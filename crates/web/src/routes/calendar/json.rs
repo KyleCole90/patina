@@ -60,6 +60,9 @@ pub(crate) struct EventRenderData {
     /// `api_conference_json` per web conference id, when `include` asked for
     /// `web_conference` (`None`: not loaded).
     pub conferences: Option<HashMap<i64, Value>>,
+    /// First `Course` ID in Postgres heap order for multi-context `effective_context_code`
+    /// strings, matching `ActiveRecord::Base.find_all_by_asset_string(ecc).first`.
+    pub effective_course_first: HashMap<String, i64>,
 }
 
 impl EventRenderData {
@@ -94,6 +97,9 @@ impl EventRenderData {
 
     pub fn effective_context(&self, event: &CalendarEventRow) -> Option<ContextRef> {
         if let Some(ecc) = event.effective_context_code.as_deref() {
+            if let Some(&cid) = self.effective_course_first.get(ecc) {
+                return Some(ContextRef::Course(cid));
+            }
             let first = ecc.split(',').next().unwrap_or("");
             if let Ok(Some(ctx)) = ContextRef::parse(first) {
                 return Some(ctx);

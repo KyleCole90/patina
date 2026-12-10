@@ -337,13 +337,17 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
 // ============================================================================
 
 /// `appointment_group_published` for a group created published, planned before
-/// its writes: an individual-signup group in one available course.
-struct AgPublished {
+/// The group's `appointment_group_published` / `_updated` / `_deleted`
+/// broadcast, planned before its writes.
+pub(super) struct AgPublished {
     n: canvas_db::notify_store::Notification,
     plan: canvas_db::notify_store::Plan,
     zones: crate::notifications::Zones,
     root_account_id: i64,
-    course_name: String,
+    first_course_name: String,
+    group_category_name: Option<String>,
+    /// `contexts_for_user(uid).map(&:name).join(", ")` per recipient.
+    user_courses: std::collections::HashMap<i64, String>,
     kind: AgNotice,
 }
 
@@ -357,7 +361,7 @@ enum AgNotice {
 }
 
 impl AgPublished {
-    async fn send(&self, call: &Call, ag: &AppointmentGroupRow, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+    pub(super) async fn send(&self, call: &Call, ag: &AppointmentGroupRow, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
         use canvas_db::notify_store as ns;
         let pool = call.ctx.app.db.default_pool();
         let available_slots = match ag.participants_per_appointment {
@@ -365,15 +369,29 @@ impl AgPublished {
             None => None,
         };
         let base = crate::notifications::base_url(&call.ctx);
-        let msg = crate::notifications::AppointmentGroupMsg {
-            ag_id: ag.id,
-            title: ag.title.as_deref().unwrap_or(""),
-            start_at: ag.start_at,
-            end_at: ag.end_at,
-            courses: &self.course_name,
-            available_slots,
-        };
-        let rendered = self.zones.render(&self.plan, || {
+        let rendered = self.zones.render_by(&self.plan, |uid| {
+            let subject_courses = self.user_courses.get(&uid).map(String::as_str).unwrap_or("");
+            let body_courses = if self.group_category_name.is_some() {
+                self.first_course_name.as_str()
+            } else {
+                subject_courses
+            };
+            let from_name = if subject_courses.is_empty() {
+                self.first_course_name.as_str()
+            } else {
+                subject_courses
+            };
+            let msg = crate::notifications::AppointmentGroupMsg {
+                ag_id: ag.id,
+                title: ag.title.as_deref().unwrap_or(""),
+                start_at: ag.start_at,
+                end_at: ag.end_at,
+                group_category: self.group_category_name.as_deref(),
+                subject_courses,
+                body_courses,
+                from_name,
+                available_slots,
+            };
             match &self.kind {
                 AgNotice::Published => crate::notifications::appointment_group_published(&base, &msg, now),
                 AgNotice::Updated => crate::notifications::appointment_group_updated(&base, &msg, now),
@@ -387,19 +405,24 @@ impl AgPublished {
     }
 }
 
-async fn plan_ag_published(
+/// Plans `appointment_group_deleted` for an existing AG by id (used when
+/// deleting the last slot cascades to `appointment_group.destroy`).
+pub(super) async fn plan_ag_deleted_by_id(
     call: &Call,
-    courses: &[canvas_db::calendar_rows::CourseCalRow],
-    has_sub_contexts: bool,
+    ag_id: i64,
+    cancel_reason: Option<String>,
 ) -> Result<Option<AgPublished>, Fallback> {
-    plan_ag_notice(call, courses, has_sub_contexts, AgNotice::Published).await
+    let pool = call.ctx.app.db.default_pool();
+    let facts = canvas_db::notify_store::appointment_facts(pool, ag_id).await?;
+    plan_ag_notice(call, &facts.all_course_ids, &facts.section_ids, facts.group_category, AgNotice::Deleted(cancel_reason)).await
 }
 
 /// The group's `kind` broadcast to `possible_users`.
 async fn plan_ag_notice(
     call: &Call,
-    courses: &[canvas_db::calendar_rows::CourseCalRow],
-    has_sub_contexts: bool,
+    course_ids: &[i64],
+    section_ids: &[i64],
+    group_category: Option<(i64, String)>,
     kind: AgNotice,
 ) -> Result<Option<AgPublished>, Fallback> {
     use canvas_db::notify_store as ns;
@@ -412,25 +435,61 @@ async fn plan_ag_notice(
     if !cdb::has_any_notification(pool, &[name]).await? {
         return Ok(None);
     }
-    let [course] = courses else {
-        return Err(Fallback("calendar broadcast notifications"));
+    let Some(&first_course_id) = course_ids.first() else {
+        return Ok(None);
     };
-    if has_sub_contexts {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
-    // `contexts.any?(&:available?)`; `possible_participants` reads published contexts
-    if !ns::course_available(pool, course.id).await? {
+    // `contexts.any?(&:available?)`
+    if !ns::course_any_available(pool, course_ids).await? {
         return Ok(None);
     }
-    let users = ns::course_students_and_observers_by_date(pool, course.id).await?;
-    let root_account_id = course.root_account_id;
+    let users = ns::ag_possible_users(pool, course_ids, section_ids, group_category.as_ref().map(|(id, _)| *id)).await?;
+    let root_account_id = ns::course_root_account_id(pool, first_course_id).await?;
     let Some((n, plan)) = crate::notifications::plan(pool, name, &users, root_account_id).await? else {
         return Ok(None);
     };
     let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
     let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
-    let course_name = ns::names(pool, "courses", &[course.id]).await?.pop().unwrap_or_default();
-    Ok(Some(AgPublished { n, plan, zones, root_account_id, course_name, kind }))
+    let first_course_name = ns::names(pool, "courses", &[first_course_id]).await?.pop().unwrap_or_default();
+    let mut user_courses = std::collections::HashMap::new();
+    for &uid in &recipients {
+        if !user_courses.contains_key(&uid) {
+            user_courses.insert(uid, ns::ag_contexts_for_user(pool, course_ids, uid).await?);
+        }
+    }
+    let group_category_name = group_category.map(|(_, n)| n);
+    Ok(Some(AgPublished {
+        n,
+        plan,
+        zones,
+        root_account_id,
+        first_course_name,
+        group_category_name,
+        user_courses,
+        kind,
+    }))
+}
+
+async fn ag_sub_parts(
+    pool: &canvas_db::PgPool,
+    subs: &[cdb::AppointmentGroupSubContextRow],
+) -> Result<(Vec<i64>, Option<(i64, String)>), Fallback> {
+    let mut section_ids = Vec::new();
+    let mut gc_id = None;
+    for s in subs {
+        match (s.sub_context_type.as_deref(), s.sub_context_id) {
+            (Some("CourseSection"), Some(id)) => section_ids.push(id),
+            (Some("GroupCategory"), Some(id)) if gc_id.is_none() => gc_id = Some(id),
+            _ => {}
+        }
+    }
+    let gc = match gc_id {
+        Some(id) => {
+            let name = canvas_db::notify_store::names(pool, "group_categories", &[id]).await?.pop().unwrap_or_default();
+            Some((id, name))
+        }
+        None => None,
+    };
+    Ok((section_ids, gc))
 }
 
 async fn create_action(call: Call, lang: Option<String>) -> Outcome {
@@ -646,7 +705,13 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         ag_row.end_at = new_slots.iter().map(|(_, e)| *e).max();
     }
 
-    let published = if publish { plan_ag_published(&call, &courses, !ag_sub_rows.is_empty()).await? } else { None };
+    let published = if publish {
+        let cids: Vec<i64> = courses.iter().map(|c| c.id).collect();
+        let (sec_ids, gc) = ag_sub_parts(pool, &tmp_subs).await?;
+        plan_ag_notice(&call, &cids, &sec_ids, gc, AgNotice::Published).await?
+    } else {
+        None
+    };
     let inserted = cdb::insert_appointment_group(pool, &ag_row, now).await?;
     for c in &courses {
         cdb::insert_appointment_group_context(
@@ -890,9 +955,9 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         Some(kind) => {
             let mut ids: Vec<i64> = old_ctxs.iter().filter(|c| c.context_type.as_deref() == Some("Course")).filter_map(|c| c.context_id).collect();
             ids.extend(new_course_ids.iter().copied());
-            let courses = cdb::courses_by_ids(pool, &ids).await?;
-            let has_subs = data.ag_sub_contexts.get(&ag.id).is_some_and(|v| !v.is_empty());
-            plan_ag_notice(&call, &courses, has_subs, kind).await?
+            let subs = data.ag_sub_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
+            let (sec_ids, gc) = ag_sub_parts(pool, subs).await?;
+            plan_ag_notice(&call, &ids, &sec_ids, gc, kind).await?
         }
         None => None,
     };
@@ -1032,9 +1097,9 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
             .filter(|c| c.context_type.as_deref() == Some("Course"))
             .filter_map(|c| c.context_id)
             .collect();
-        let courses = cdb::courses_by_ids(pool, &ids).await?;
-        let has_subs = data.ag_sub_contexts.get(&ag.id).is_some_and(|v| !v.is_empty());
-        plan_ag_notice(&call, &courses, has_subs, AgNotice::Deleted(cancel_reason)).await?
+        let subs = data.ag_sub_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
+        let (sec_ids, gc) = ag_sub_parts(pool, subs).await?;
+        plan_ag_notice(&call, &ids, &sec_ids, gc, AgNotice::Deleted(cancel_reason)).await?
     } else {
         None
     };

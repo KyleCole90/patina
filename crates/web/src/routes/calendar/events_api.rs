@@ -359,6 +359,38 @@ pub(crate) async fn load_render_data<'a>(
         data.courses.insert(c.id, c);
     }
 
+    // Match `ActiveRecord::Base.find_all_by_asset_string(ecc).first` heap order
+    // when an event's `effective_context_code` lists multiple courses.
+    let mut multi_eccs: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut multi_cids: BTreeSet<i64> = BTreeSet::new();
+    for e in &all_events {
+        if let Some(ecc) = e.effective_context_code.as_deref() {
+            if ecc.contains(',') && !multi_eccs.contains_key(ecc) {
+                let cids: Vec<i64> = ecc
+                    .split(',')
+                    .filter_map(|part| match ContextRef::parse(part.trim()) {
+                        Ok(Some(ContextRef::Course(id))) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                if cids.len() > 1 {
+                    for &id in &cids {
+                        multi_cids.insert(id);
+                    }
+                    multi_eccs.insert(ecc.to_string(), cids);
+                }
+            }
+        }
+    }
+    if !multi_cids.is_empty() {
+        let heap_order = cdb::course_ids_heap_order(pool, &multi_cids.into_iter().collect::<Vec<_>>()).await?;
+        for (ecc, cids) in multi_eccs {
+            if let Some(&first) = heap_order.iter().find(|id| cids.contains(id)) {
+                data.effective_course_first.insert(ecc, first);
+            }
+        }
+    }
+
     let acct_vec: Vec<i64> = account_ids.iter().copied().collect();
     for a in cdb::account_cals_by_ids(pool, &acct_vec).await? {
         data.accounts.insert(a.id, a);
@@ -1472,6 +1504,7 @@ async fn validate_child_event_specs(
 }
 
 /// Ports `CalendarEvent#replace_child_events` and reloads `parent` after `cache_child_event_ranges!`.
+/// Returns `(reloaded_parent, inserted_children, updated_children)` in iteration order.
 async fn replace_child_events(
     pool: &canvas_db::PgPool,
     parent: &CalendarEventRow,
@@ -1480,13 +1513,15 @@ async fn replace_child_events(
     specs: &[ChildEventSpec],
     sections_by_code: &HashMap<String, SectionCalRow>,
     now: NaiveDateTime,
-) -> Result<CalendarEventRow, Fallback> {
+) -> Result<(CalendarEventRow, Vec<CalendarEventRow>, Vec<CalendarEventRow>), Fallback> {
     let existing = cdb::calendar_events_by_parent_ids(pool, &[parent.id]).await?;
     let mut current_by_code: HashMap<String, Vec<CalendarEventRow>> = HashMap::new();
     for ch in existing {
         let code = ch.context_code.clone().unwrap_or_default();
         current_by_code.entry(code).or_default().push(ch);
     }
+    let mut inserted = Vec::new();
+    let mut updated_rows = Vec::new();
 
     for spec in specs {
         if let Some(mut list) = current_by_code.remove(&spec.context_code) {
@@ -1525,11 +1560,12 @@ async fn replace_child_events(
             if ch.user_id.is_none() {
                 ch.user_id = Some(viewer_id);
             }
-            cdb::update_calendar_event_row(pool, &ch, now).await?;
+            let saved = cdb::update_calendar_event_row(pool, &ch, now).await?;
+            updated_rows.push(saved);
         } else if let Some(sec) = sections_by_code.get(&spec.context_code) {
             let (s, e, ad, add) =
                 apply_date_defaults(spec.start_at, spec.end_at, None, true, req_tz);
-            cdb::insert_calendar_event(
+            let saved = cdb::insert_calendar_event(
                 pool,
                 &NewCalendarEvent {
                     title: parent.title.as_deref(),
@@ -1561,6 +1597,7 @@ async fn replace_child_events(
                 },
             )
             .await?;
+            inserted.push(saved);
         }
     }
 
@@ -1571,7 +1608,7 @@ async fn replace_child_events(
     let reloaded = cdb::calendar_event_by_id(pool, parent.id)
         .await?
         .unwrap_or_else(|| parent.clone());
-    Ok(reloaded)
+    Ok((reloaded, inserted, updated_rows))
 }
 
 async fn create_action(call: Call, lang: Option<String>) -> Outcome {
@@ -1589,7 +1626,6 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     let Some(ctx) = ContextRef::parse(code)? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let new_event = plan_new_event_created(&call, ctx, viewer_id).await?;
 
     // Load and validate context exists
     let (ctx_root_account_id, ctx_account_id) = match ctx {
@@ -1831,6 +1867,24 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         )));
     }
 
+    // Plan broadcasts before any DB writes: if non-empty `child_specs` are
+    // present, the parent is `hidden?` and each child section event broadcasts;
+    // otherwise the parent (or series head) broadcasts `new_event_created`.
+    let has_children = child_specs.as_ref().is_some_and(|s| !s.is_empty());
+    let new_event = if has_children {
+        None
+    } else {
+        plan_new_event_created(&call, ctx, viewer_id).await?
+    };
+    let mut child_broadcasts: HashMap<String, NewEventBroadcast> = HashMap::new();
+    if has_children {
+        for (code, sec) in &child_sections {
+            if let Some(b) = plan_new_event_for_ctx(&call, ContextRef::CourseSection(sec.id), viewer_id).await? {
+                child_broadcasts.insert(code.clone(), b);
+            }
+        }
+    }
+
     let now = call.ctx.clock.now_naive();
     let context_code = ctx.asset_string();
     let mut created: Vec<CalendarEventRow>;
@@ -1862,6 +1916,31 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         let title_str = raw_title
             .clone()
             .unwrap_or_else(|| format!("{} Event", ctx.context_type()));
+        // `create_event_series` calls `get_all_pertinent_contexts` -> `Course.require_assignment_groups`
+        // and sets `@context_enrollment` -> `update_last_activity_at`.
+        if let ContextRef::Course(cid) = ctx {
+            if cdb::course_ids_with_any_assignment_group(pool, &[cid]).await?.is_empty() {
+                cdb::create_default_assignment_group(
+                    pool,
+                    cid,
+                    ctx_root_account_id.unwrap_or(call.ctx.domain_root_account.id),
+                    now,
+                )
+                .await?;
+                let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, cid)
+                    .await
+                    .map_err(Fallback::after_write)?;
+                canvas_db::grade_calculator::recompute_final_score(pool, &students, cid, now, Default::default())
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
+            if let Some(enr) = canvas_db::recent_activity::find_context_enrollment(pool, cid, viewer_id)
+                .await
+                .map_err(Fallback::after_write)?
+            {
+                let _ = canvas_db::recent_activity::record(pool, &enr, now).await;
+            }
+        }
         created = Vec::with_capacity(dtstarts.len());
         for (i, dts) in dtstarts.into_iter().enumerate() {
             let s0 = Some(dts);
@@ -1900,6 +1979,13 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 },
             )
             .await?;
+            // `broadcast_notifications` runs in the event's after_save: only the
+            // series head (`!series_tail?`) broadcasts `new_event_created`.
+            if i == 0 {
+                if let Some(b) = &new_event {
+                    b.send(&call, &row, now).await.map_err(Fallback::after_write)?;
+                }
+            }
             associations.apply(&crate::user_content::Req::from(&call), row.id).await?;
             created.push(row);
         }
@@ -1992,7 +2078,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                         })
                         .collect()
                 };
-                row = replace_child_events(
+                let (reloaded, inserted_children, _) = replace_child_events(
                     pool,
                     &row,
                     viewer_id,
@@ -2002,6 +2088,14 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                     now,
                 )
                 .await.map_err(Fallback::after_write)?;
+                row = reloaded;
+                for ch in &inserted_children {
+                    if let Some(code) = ch.context_code.as_deref() {
+                        if let Some(b) = child_broadcasts.get(code) {
+                            b.send(&call, ch, now).await.map_err(Fallback::after_write)?;
+                        }
+                    }
+                }
             }
             created.push(row);
         }
@@ -2105,7 +2199,7 @@ pub(super) struct NewEventBroadcast {
     n: canvas_db::notify_store::Notification,
     plan: canvas_db::notify_store::Plan,
     zones: crate::notifications::Zones,
-    root_account_id: i64,
+    root_account_id: Option<i64>,
     ctx: BroadcastCtx,
 }
 
@@ -2113,8 +2207,13 @@ impl NewEventBroadcast {
     pub(super) async fn send(&self, call: &Call, row: &cdb::CalendarEventRow, now: NaiveDateTime) -> Result<(), Fallback> {
         let pool = call.ctx.app.db.default_pool();
         let base = crate::notifications::base_url(&call.ctx);
+        let rrule_nl = row
+            .series_uuid
+            .as_ref()
+            .and_then(|_| row.rrule.as_deref())
+            .and_then(super::json::rrule_to_natural_language);
         let rendered = self.zones.render(&self.plan, || {
-            crate::notifications::new_event_created(
+            let mut r = crate::notifications::new_event_created_with_rrule(
                 &base,
                 &self.ctx.path,
                 &self.ctx.name,
@@ -2122,26 +2221,31 @@ impl NewEventBroadcast {
                 row.title.as_deref().unwrap_or(""),
                 row.start_at,
                 row.end_at,
+                rrule_nl.as_deref(),
                 now,
-            )
+            );
+            r.from_name = Some(self.ctx.from_name.clone());
+            r
         });
-        canvas_db::notify_store::write(pool, &self.n, &self.plan, "CalendarEvent", row.id, Some(self.root_account_id), &rendered, now)
+        canvas_db::notify_store::write(pool, &self.n, &self.plan, "CalendarEvent", row.id, self.root_account_id, &rendered, now)
             .await?;
         Ok(())
     }
 }
 
-/// The context an event broadcast is about: its path, name and
+/// The context an event broadcast is about: its path, name, `from_name`, and
 /// `participants(include_observers: true)`.
 pub(super) struct BroadcastCtx {
     path: String,
     name: String,
-    root_account_id: i64,
+    from_name: String,
+    root_account_id: Option<i64>,
     participants: Vec<i64>,
 }
 
-/// `context.available?` and `participants(include_observers: true)` for a course
-/// or group event; `Ok(None)` when the context isn't available.
+/// `context.available?` and `participants(include_observers: true)` for a
+/// course, group, course section, or user event; `Ok(None)` when the context
+/// isn't available or doesn't broadcast.
 async fn broadcast_ctx(call: &Call, ctx: ContextRef) -> Result<Option<BroadcastCtx>, Fallback> {
     use canvas_db::notify_store as ns;
     let pool = call.ctx.app.db.default_pool();
@@ -2150,10 +2254,12 @@ async fn broadcast_ctx(call: &Call, ctx: ContextRef) -> Result<Option<BroadcastC
             if !ns::course_available(pool, course_id).await? {
                 return Ok(None);
             }
+            let name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
             Ok(Some(BroadcastCtx {
                 path: format!("/courses/{course_id}"),
-                name: ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default(),
-                root_account_id: ns::course_root_account_id(pool, course_id).await?,
+                from_name: name.clone(),
+                name,
+                root_account_id: Some(ns::course_root_account_id(pool, course_id).await?),
                 participants: ns::course_participants_with_observers_by_date(pool, course_id).await?,
             }))
         }
@@ -2165,19 +2271,44 @@ async fn broadcast_ctx(call: &Call, ctx: ContextRef) -> Result<Option<BroadcastC
             Ok(Some(BroadcastCtx {
                 path: format!("/groups/{group_id}"),
                 participants: ns::group_participants_with_observers(pool, group_id, g.course_id).await?,
+                from_name: g.name.clone(),
                 name: g.name,
-                root_account_id: g.root_account_id,
+                root_account_id: Some(g.root_account_id),
             }))
         }
-        _ => Err(Fallback("calendar broadcast notifications")),
+        ContextRef::CourseSection(section_id) => {
+            let Some(s) = ns::section_facts(pool, section_id).await? else { return Ok(None) };
+            if !s.available {
+                return Ok(None);
+            }
+            // `CourseSection` is not `is_a_context?`, so `Message#infer_from_name`
+            // falls through to `outgoing_email_default_name_for_messages`.
+            let from_name = crate::notifications::outgoing_email_default_name(pool, s.root_account_id).await?;
+            Ok(Some(BroadcastCtx {
+                path: format!("/course_sections/{section_id}"),
+                participants: ns::section_participants_with_observers_by_date(pool, section_id, s.course_id).await?,
+                name: s.name,
+                from_name,
+                root_account_id: Some(s.root_account_id),
+            }))
+        }
+        ContextRef::User(user_id) => {
+            let name = ns::names(pool, "users", &[user_id]).await?.pop().unwrap_or_default();
+            Ok(Some(BroadcastCtx {
+                path: format!("/users/{user_id}"),
+                from_name: name.clone(),
+                name,
+                root_account_id: None,
+                participants: vec![user_id],
+            }))
+        }
+        ContextRef::Account(_) | ContextRef::AppointmentGroup(_) => Ok(None),
     }
 }
 
-/// `CalendarEvent`'s `new_event_created` policy for `create`: a course or group
-/// event that isn't hidden (no child events) or in a series, to
-/// `participants(include_observers: true) - [@updating_user]` while the
-/// context is available.
-pub(super) async fn plan_new_event_created(call: &Call, ctx: ContextRef, viewer: i64) -> Result<Option<NewEventBroadcast>, Fallback> {
+/// Plans `new_event_created` for a single context `ctx` without inspecting
+/// `calendar_event[child_event_data]` (used directly for child section events).
+async fn plan_new_event_for_ctx(call: &Call, ctx: ContextRef, viewer: i64) -> Result<Option<NewEventBroadcast>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     match ctx {
         ContextRef::Account(_) | ContextRef::AppointmentGroup(_) => return Ok(None),
@@ -2188,30 +2319,32 @@ pub(super) async fn plan_new_event_created(call: &Call, ctx: ContextRef, viewer:
     if !cdb::has_any_notification(pool, &["New Event Created"]).await? {
         return Ok(None);
     }
-    let series = call.params.get("calendar_event[rrule]").is_some_and(|r| !r.trim().is_empty());
-    let children = call.params.has("calendar_event[child_event_data]");
-    if series || children {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
     let Some(mut bc) = broadcast_ctx(call, ctx).await? else { return Ok(None) };
     bc.participants.retain(|u| *u != viewer);
     let root_account_id = bc.root_account_id;
-    let Some((n, plan)) = crate::notifications::plan(pool, "New Event Created", &bc.participants, root_account_id).await? else {
+    let Some((n, plan)) = crate::notifications::plan(pool, "New Event Created", &bc.participants, root_account_id.unwrap_or(0)).await? else {
         return Ok(None);
     };
     let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
-    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
+    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id.unwrap_or(0)).await?;
     Ok(Some(NewEventBroadcast { n, plan, zones, root_account_id, ctx: bc }))
 }
 
-/// `event_date_changed` for an update, planned before its writes: the course
-/// event whose save broadcasts (the series head under `which=all`, else the event
-/// itself; none under `which=one` in a series).
+/// `CalendarEvent`'s `new_event_created` policy for `create`: to
+/// `participants(include_observers: true) - [@updating_user]` while the
+/// context is available.
+pub(super) async fn plan_new_event_created(call: &Call, ctx: ContextRef, viewer: i64) -> Result<Option<NewEventBroadcast>, Fallback> {
+    plan_new_event_for_ctx(call, ctx, viewer).await
+}
+
+/// `event_date_changed` for an update, planned before its writes: the event
+/// whose save broadcasts (the series head under `which=all`, else the event
+/// itself; none under `which=one` in a series unless converting to single).
 pub(super) struct DateChangedBroadcast {
     n: canvas_db::notify_store::Notification,
     plan: canvas_db::notify_store::Plan,
     zones: crate::notifications::Zones,
-    root_account_id: i64,
+    root_account_id: Option<i64>,
     ctx: BroadcastCtx,
     head_id: i64,
     old: (Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>),
@@ -2228,7 +2361,7 @@ impl DateChangedBroadcast {
         }
         let base = crate::notifications::base_url(ctx);
         let rendered = self.zones.render(&self.plan, || {
-            crate::notifications::event_date_changed(
+            let mut r = crate::notifications::event_date_changed(
                 &base,
                 &self.ctx.path,
                 &self.ctx.name,
@@ -2237,12 +2370,49 @@ impl DateChangedBroadcast {
                 head.start_at,
                 head.end_at,
                 now,
-            )
+            );
+            r.from_name = Some(self.ctx.from_name.clone());
+            r
         });
-        canvas_db::notify_store::write(pool, &self.n, &self.plan, "CalendarEvent", head.id, Some(self.root_account_id), &rendered, now)
+        canvas_db::notify_store::write(pool, &self.n, &self.plan, "CalendarEvent", head.id, self.root_account_id, &rendered, now)
             .await?;
         Ok(())
     }
+}
+
+async fn plan_date_changed_for_event(
+    call: &Call,
+    event: &cdb::CalendarEventRow,
+    viewer: i64,
+) -> Result<Option<DateChangedBroadcast>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if event.workflow_state != "active" {
+        return Ok(None);
+    }
+    let ctx = match event.context_type.as_str() {
+        "Course" => ContextRef::Course(event.context_id),
+        "Group" => ContextRef::Group(event.context_id),
+        "CourseSection" => ContextRef::CourseSection(event.context_id),
+        "User" if event.context_id != viewer => ContextRef::User(event.context_id),
+        _ => return Ok(None),
+    };
+    let Some(mut bc) = broadcast_ctx(call, ctx).await? else { return Ok(None) };
+    bc.participants.retain(|u| *u != viewer);
+    let root_account_id = bc.root_account_id;
+    let Some((n, plan)) = crate::notifications::plan(pool, "Event Date Changed", &bc.participants, root_account_id.unwrap_or(0)).await? else {
+        return Ok(None);
+    };
+    let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
+    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id.unwrap_or(0)).await?;
+    Ok(Some(DateChangedBroadcast {
+        n,
+        plan,
+        zones,
+        root_account_id,
+        ctx: bc,
+        head_id: event.id,
+        old: (event.start_at, event.end_at),
+    }))
 }
 
 pub(super) async fn plan_event_date_changed(call: &Call, raw_id: &str) -> Result<Option<DateChangedBroadcast>, Fallback> {
@@ -2255,18 +2425,17 @@ pub(super) async fn plan_event_date_changed(call: &Call, raw_id: &str) -> Result
     let Ok(id) = parse_id(raw_id) else { return Ok(None) };
     let Some(event) = cdb::calendar_event_by_id(pool, id).await? else { return Ok(None) };
     // `!appointment_group && !account`; a user's own event has no one else to tell
-    let ctx = match event.context_type.as_str() {
-        "Course" => ContextRef::Course(event.context_id),
-        "Group" => ContextRef::Group(event.context_id),
-        "User" if event.context_id == viewer => return Ok(None),
-        "AppointmentGroup" | "Account" => return Ok(None),
-        _ => return Err(Fallback("calendar broadcast notifications")),
-    };
-    if call.params.has("calendar_event[rrule]") {
-        return Err(Fallback("calendar broadcast notifications"));
+    if matches!(event.context_type.as_str(), "AppointmentGroup" | "Account")
+        || (event.context_type == "User" && event.context_id == viewer)
+    {
+        return Ok(None);
     }
+    let change_to_single = event.series_uuid.is_some()
+        && call.params.has("calendar_event[rrule]")
+        && call.params.get("calendar_event[rrule]").map(str::trim).unwrap_or("").is_empty();
     let head = match (&event.series_uuid, call.params.get("which").unwrap_or("one")) {
         (None, _) => event.clone(),
+        (Some(_), _) if change_to_single => event.clone(),
         (Some(_), "one") => return Ok(None),
         // `update_all` lands on the series head; none, no broadcast
         (Some(uuid), "all") => {
@@ -2278,7 +2447,7 @@ pub(super) async fn plan_event_date_changed(call: &Call, raw_id: &str) -> Result
             head
         }
         // `which=following`: the target event heads the series it updates
-        // (a new series when it wasn't the head and its dates moved)
+        // (a new series when it wasn't the head and its dates moved or rrule changed)
         (Some(_), "following") => event.clone(),
         // an invalid `which` is refused before any save
         _ => return Ok(None),
@@ -2287,24 +2456,7 @@ pub(super) async fn plan_event_date_changed(call: &Call, raw_id: &str) -> Result
     if head.workflow_state != "active" || !cdb::calendar_events_by_parent_ids(pool, &[head.id]).await?.is_empty() {
         return Ok(None);
     }
-    let Some(mut bc) = broadcast_ctx(call, ctx).await? else { return Ok(None) };
-    // `participants(include_observers: true) - [@updating_user]`
-    bc.participants.retain(|u| *u != viewer);
-    let root_account_id = bc.root_account_id;
-    let Some((n, plan)) = crate::notifications::plan(pool, "Event Date Changed", &bc.participants, root_account_id).await? else {
-        return Ok(None);
-    };
-    let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
-    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
-    Ok(Some(DateChangedBroadcast {
-        n,
-        plan,
-        zones,
-        root_account_id,
-        ctx: bc,
-        head_id: head.id,
-        old: (head.start_at, head.end_at),
-    }))
+    plan_date_changed_for_event(call, &head, viewer).await
 }
 
 async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
@@ -2394,6 +2546,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
             return Err(Fallback("web_conference calendar_event update"));
         }
     }
+    let orig_event = event.clone();
     let (orig_title, orig_start) = (event.title.clone(), event.start_at);
     let sanitized_desc: Option<Option<String>> = match call.params.value("calendar_event[description]") {
         None => None,
@@ -2815,11 +2968,36 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         )));
     }
 
-    if event.user_id.is_none() {
+    // Plan broadcasts for child section events created/updated by `replace_child_events`.
+    let mut child_new_broadcasts: HashMap<String, NewEventBroadcast> = HashMap::new();
+    let mut child_date_broadcasts: HashMap<i64, DateChangedBroadcast> = HashMap::new();
+    if let Some(ref specs) = child_specs {
+        let existing_children = data.child_events.get(&event.id).map(Vec::as_slice).unwrap_or(&[]);
+        let has_dc = cdb::has_any_notification(pool, &["Event Date Changed"]).await?;
+        for sp in specs {
+            if let Some(ch) = existing_children.iter().find(|c| c.context_code.as_deref() == Some(sp.context_code.as_str())) {
+                if has_dc && (sp.start_at != ch.start_at || sp.end_at != ch.end_at) {
+                    if let Some(b) = plan_date_changed_for_event(&call, ch, viewer_id).await? {
+                        child_date_broadcasts.insert(ch.id, b);
+                    }
+                }
+            } else if let Some(sec) = child_sections.get(&sp.context_code) {
+                if let Some(b) = plan_new_event_for_ctx(&call, ContextRef::CourseSection(sec.id), viewer_id).await? {
+                    child_new_broadcasts.insert(sp.context_code.clone(), b);
+                }
+            }
+        }
+    }
+
+    if event.context_type != "User" {
         event.user_id = Some(viewer_id);
     }
     let now = call.ctx.clock.now_naive();
-    let mut updated = cdb::update_calendar_event_row(pool, &event, now).await?;
+    let mut updated = if event != orig_event {
+        cdb::update_calendar_event_row(pool, &event, now).await?
+    } else {
+        event.clone()
+    };
     let mut conference_patch: Option<(bool, Vec<i64>)> = None;
     // the autosave, the assignment of `web_conference`, then `sync_conference`
     let title_change = (updated.title != orig_title).then(|| updated.title.clone().unwrap_or_default());
@@ -2847,7 +3025,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         a.apply(&crate::user_content::Req::from(&call), event.id).await?;
     }
     if let Some(ref specs) = child_specs {
-        updated = replace_child_events(
+        let (reloaded, inserted_children, updated_children) = replace_child_events(
             pool,
             &updated,
             viewer_id,
@@ -2857,6 +3035,19 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
             now,
         )
         .await.map_err(Fallback::after_write)?;
+        updated = reloaded;
+        for ch in &updated_children {
+            if let Some(b) = child_date_broadcasts.get(&ch.id) {
+                b.send(&call.ctx).await.map_err(Fallback::after_write)?;
+            }
+        }
+        for ch in &inserted_children {
+            if let Some(code) = ch.context_code.as_deref() {
+                if let Some(b) = child_new_broadcasts.get(code) {
+                    b.send(&call, ch, now).await.map_err(Fallback::after_write)?;
+                }
+            }
+        }
     }
     cdb::sync_child_events_from_parent(pool, &updated).await?;
     if let Some(pid) = updated.parent_calendar_event_id {
@@ -3079,7 +3270,7 @@ async fn update_series_event(
                 target_event.all_day_date = add;
             }
         }
-        if target_event.user_id.is_none() {
+        if target_event.context_type != "User" {
             target_event.user_id = Some(viewer_id);
         }
         let updated = cdb::update_calendar_event_row(pool, &target_event, now).await?;
@@ -3263,6 +3454,9 @@ async fn update_series_event(
                 single.all_day_date = add;
             }
         }
+        if single.context_type != "User" {
+            single.user_id = Some(viewer_id);
+        }
         let saved = cdb::update_calendar_event_row(pool, &single, now).await?;
         sync_event_associations(call, saved.id, old_desc_single.as_deref(), &saved, false).await.map_err(Fallback::after_write)?;
         for other in &events {
@@ -3304,19 +3498,40 @@ async fn update_series_event(
                         ev.all_day_date = add;
                     }
                 }
-                if ev.user_id.is_none() {
+                if ev.context_type != "User" {
                     ev.user_id = Some(viewer_id);
                 }
                 let saved = cdb::update_calendar_event_row(pool, &ev, now).await?;
                 sync_event_associations(call, saved.id, old_desc_ev.as_deref(), &saved, false).await.map_err(Fallback::after_write)?;
                 updated_events.push(saved);
             } else {
-                // Create additional event in series
-                let mut template = target_event.clone();
-                if let Some((_, new_root)) = moved_ctx {
-                    template.root_account_id = new_root;
-                }
-                apply_mutable_non_date_fields(call, &mut template, sanitized_desc);
+                // `target_event.context.calendar_events.build(params_for_update)`:
+                // built from `params_for_update` only (default title, no `updating_user=`).
+                let (ctx_type, ctx_id, ctx_root) = match moved_ctx {
+                    Some((nc, nr)) => (nc.context_type().to_string(), nc.id(), nr),
+                    None => (
+                        target_event.context_type.clone(),
+                        target_event.context_id,
+                        target_event.root_account_id,
+                    ),
+                };
+                let ctx_code = ContextRef::from_type_id(&ctx_type, ctx_id)
+                    .map(|c| c.asset_string())
+                    .unwrap_or_default();
+                let param_title: Option<String> = match call.params.value("calendar_event[title]") {
+                    Some(Param::Null) | None => None,
+                    Some(v) => v.text().map(str::to_string),
+                };
+                let title_str = param_title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| format!("{ctx_type} Event"));
+                let param_desc: Option<&str> = sanitized_desc.and_then(|d| d.as_deref());
+                let param_loc_name = call.params.get("calendar_event[location_name]");
+                let param_loc_addr = call.params.get("calendar_event[location_address]");
+                let param_comments = call.params.get("calendar_event[comments]");
+                let param_tz_edited = call.params.get("calendar_event[time_zone_edited]");
+                let param_imp = call.params.boolean("calendar_event[important_dates]");
+                let param_blackout = call.params.boolean("calendar_event[blackout_date]");
                 let (s, e, ad, add) = apply_date_defaults(
                     s0,
                     e0,
@@ -3324,39 +3539,34 @@ async fn update_series_event(
                     true,
                     edited_tz,
                 );
-                let ctx_code = template.context_code.clone().unwrap_or_else(|| {
-                    ContextRef::from_type_id(&template.context_type, template.context_id)
-                        .map(|c| c.asset_string())
-                        .unwrap_or_default()
-                });
                 let inserted = cdb::insert_calendar_event(
                     pool,
                     &NewCalendarEvent {
-                        title: template.title.as_deref(),
-                        description: template.description.as_deref(),
-                        location_name: template.location_name.as_deref(),
-                        location_address: template.location_address.as_deref(),
+                        title: Some(&title_str),
+                        description: param_desc,
+                        location_name: param_loc_name,
+                        location_address: param_loc_addr,
                         start_at: s,
                         end_at: e,
-                        context_id: template.context_id,
-                        context_type: &template.context_type,
+                        context_id: ctx_id,
+                        context_type: &ctx_type,
                         workflow_state: "active",
-                        user_id: Some(viewer_id),
+                        user_id: None,
                         all_day: ad,
                         all_day_date: add,
                         context_code: &ctx_code,
-                        time_zone_edited: template.time_zone_edited.as_deref(),
+                        time_zone_edited: param_tz_edited,
                         parent_calendar_event_id: None,
                         effective_context_code: None,
                         participants_per_appointment: None,
                         override_participants_per_appointment: None,
-                        comments: template.comments.as_deref(),
-                        root_account_id: template.root_account_id,
-                        important_dates: template.important_dates,
+                        comments: param_comments,
+                        root_account_id: ctx_root,
+                        important_dates: param_imp,
                         rrule: new_rrule.as_deref(),
                         series_uuid: Some(&new_series_uuid),
-                        series_head: Some(false),
-                        blackout_date: template.blackout_date,
+                        series_head: None,
+                        blackout_date: param_blackout,
                         now,
                     },
                 )
@@ -3415,7 +3625,7 @@ async fn update_series_event(
 /// the writes commit (Rails broadcasts after the transaction, so the message
 /// counts the open slots then).
 pub(super) struct ReservationBroadcast {
-    root_account_id: i64,
+    root_account_id: Option<i64>,
     /// `appointment_canceled_by_user` (when the participant cancels), then
     /// `appointment_deleted_for_user`, in policy order.
     parts: Vec<(canvas_db::notify_store::Notification, canvas_db::notify_store::Plan, bool)>,
@@ -3431,10 +3641,13 @@ struct CanceledMsg {
     /// Who can read the reservation (the instructors) among the recipients.
     readers: Vec<i64>,
     title: String,
-    start_at: chrono::NaiveDateTime,
+    start_at: Option<chrono::NaiveDateTime>,
     updating_user: String,
     attendee: String,
-    course: String,
+    group_attendees: Option<String>,
+    first_course_name: String,
+    /// `contexts_for_user(uid)` per recipient.
+    user_courses: HashMap<i64, String>,
     cancel_reason: Option<String>,
 }
 
@@ -3451,17 +3664,25 @@ impl ReservationBroadcast {
                         Some(ppa) if *canceled => Some(ns::available_slots_current(pool, m.ag_id, ppa, now, 0).await?),
                         _ => None,
                     };
-                    let msg = crate::notifications::ReservationMsg {
-                        ag_id: m.ag_id,
-                        title: &m.title,
-                        start_at: m.start_at,
-                        attendee: &m.attendee,
-                        courses: &m.course,
-                        available_slots: slots,
-                        updating_user: &m.updating_user,
-                        cancel_reason: m.cancel_reason.as_deref(),
-                    };
                     m.zones.render_by(plan, |uid| {
+                        let uc = m.user_courses.get(&uid).map(String::as_str).unwrap_or("");
+                        let body_courses = if m.group_attendees.is_some() {
+                            m.first_course_name.as_str()
+                        } else {
+                            uc
+                        };
+                        let msg = crate::notifications::ReservationMsg {
+                            ag_id: m.ag_id,
+                            title: &m.title,
+                            start_at: m.start_at,
+                            attendee: &m.attendee,
+                            group_attendees: m.group_attendees.as_deref(),
+                            subject_courses: uc,
+                            body_courses,
+                            available_slots: slots,
+                            updating_user: &m.updating_user,
+                            cancel_reason: m.cancel_reason.as_deref(),
+                        };
                         if *canceled {
                             let can_read = m.readers.contains(&uid);
                             crate::notifications::appointment_canceled_by_user(&base, &msg, can_read, now)
@@ -3471,10 +3692,72 @@ impl ReservationBroadcast {
                     })
                 }
             };
-            ns::write(pool, n, plan, "CalendarEvent", event_id, Some(self.root_account_id), &rendered, now).await?;
+            ns::write(pool, n, plan, "CalendarEvent", event_id, self.root_account_id, &rendered, now).await?;
         }
         Ok(())
     }
+}
+
+/// Instructors from `instructors` who grant `:read` on the reservation event
+/// (`parent_event.grants_right?(user, :manage)` or `context.grants_right?(user, :read)`).
+async fn ag_reservation_readers(
+    call: &Call,
+    ag_id: i64,
+    ag_active: bool,
+    participant: ContextRef,
+    instructors: &[i64],
+) -> Result<Vec<i64>, Fallback> {
+    if !ag_active || instructors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let Some(ag_row) = cdb::appointment_group_by_id(pool, ag_id).await? else {
+        return Ok(Vec::new());
+    };
+    let ag_ctxs = cdb::appointment_group_contexts_for_groups(pool, &[ag_id]).await?;
+    let ag_subs = cdb::appointment_group_sub_contexts_for_groups(pool, &[ag_id]).await?;
+    let mut course_ids: Vec<CourseId> = ag_ctxs
+        .iter()
+        .filter(|c| c.context_type.as_deref() == Some("Course"))
+        .filter_map(|c| c.context_id.map(CourseId))
+        .collect();
+    course_ids.sort_unstable();
+    course_ids.dedup();
+    let sec_ids: Vec<i64> = ag_subs
+        .iter()
+        .filter(|s| s.sub_context_type.as_deref() == Some("CourseSection"))
+        .filter_map(|s| s.sub_context_id)
+        .collect();
+    let mut users: Vec<UserId> = instructors.iter().copied().map(UserId).collect();
+    let mut groups = Vec::new();
+    match participant {
+        ContextRef::Group(gid) => groups.push(gid),
+        ContextRef::User(uid) => users.push(UserId(uid)),
+        _ => {}
+    }
+    users.sort_unstable();
+    users.dedup();
+    let scope = GroupScope {
+        users,
+        courses: course_ids,
+        course_sections: sec_ids,
+        groups,
+        ..GroupScope::default()
+    };
+    let mut perm = CalPerm::load(call, &scope).await?;
+    let out = perm
+        .ask(|p| {
+            instructors
+                .iter()
+                .copied()
+                .filter(|&uid| {
+                    ag_rights(p, &ag_row, &ag_ctxs, &ag_subs, Some(UserId(uid)), false).manage
+                        || context_grants(p, participant, Some(UserId(uid)), "read", None)
+                })
+                .collect::<Vec<i64>>()
+        })
+        .await?;
+    Ok(out)
 }
 
 /// `CalendarEvent`'s policy for a deleted reservation by `updating_user`:
@@ -3497,30 +3780,44 @@ pub(super) async fn plan_reservation_delete(
         return Ok(None);
     }
     let facts = ns::appointment_facts(pool, ag_id).await?;
-    if facts.has_sub_contexts || event.context_type != "User" {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
-    let participant = event.context_id;
-    let canceled_by_user = participant == updating_user;
-    // `User.observing_students_in_course(participant, active course contexts)`
-    let observers = ns::observing_students_in_course(pool, &[participant], &facts.course_ids).await?;
-    let root_account_id = match facts.course_ids.first() {
-        Some(&c) => ns::course_root_account_id(pool, c).await?,
-        None => return Err(Fallback("calendar broadcast notifications")),
+    let is_group = event.context_type == "Group";
+    let (canceled_by_user, mut for_user, by_user_observers, attendee_name, group_attendees) = if is_group {
+        let group_id = event.context_id;
+        let Some(g) = ns::group_facts(pool, group_id).await? else { return Ok(None) };
+        let canceled_by_user = match &facts.group_category {
+            Some((gc_id, _)) => ns::user_group_in_category(pool, updating_user, *gc_id).await? == Some(group_id),
+            None => false,
+        };
+        let for_user = ns::group_participants_with_observers(pool, group_id, g.course_id).await?;
+        let by_user_obs = ns::observing_students_in_course(pool, &[updating_user], &facts.course_ids).await?;
+        let member_names = ns::group_member_names(pool, group_id).await?;
+        (canceled_by_user, for_user, by_user_obs, g.name, Some(crate::notifications::to_sentence(&member_names)))
+    } else if event.context_type == "User" {
+        let participant = event.context_id;
+        let canceled_by_user = participant == updating_user;
+        let observers = ns::observing_students_in_course(pool, &[participant], &facts.course_ids).await?;
+        let mut for_user = vec![participant];
+        for_user.extend(observers.iter().copied());
+        let name = ns::names(pool, "users", &[participant]).await?.pop().unwrap_or_default();
+        (canceled_by_user, for_user, observers, name, None)
+    } else {
+        return Ok(None);
+    };
+    let root_account_id = match facts.all_course_ids.first() {
+        Some(&c) => Some(ns::course_root_account_id(pool, c).await?),
+        None => None,
     };
     let mut parts = Vec::new();
-    let readers = ns::course_instructor_ids(pool, &facts.course_ids).await?;
+    let instructors = ns::ag_instructor_ids(pool, &facts.all_course_ids, &facts.section_ids, is_group).await?;
     if canceled_by_user {
-        let mut users = readers.clone();
-        users.extend(observers.iter().copied());
-        if let Some((n, plan)) = crate::notifications::plan(pool, names[0], &users, root_account_id).await? {
+        let mut users = instructors.clone();
+        users.extend(by_user_observers);
+        if let Some((n, plan)) = crate::notifications::plan(pool, names[0], &users, root_account_id.unwrap_or(0)).await? {
             parts.push((n, plan, true));
         }
     }
-    let mut users = vec![participant];
-    users.extend(observers);
-    users.retain(|u| *u != updating_user);
-    if let Some((n, plan)) = crate::notifications::plan(pool, names[1], &users, root_account_id).await? {
+    for_user.retain(|u| *u != updating_user);
+    if let Some((n, plan)) = crate::notifications::plan(pool, names[1], &for_user, root_account_id.unwrap_or(0)).await? {
         parts.push((n, plan, false));
     }
     if parts.is_empty() {
@@ -3530,21 +3827,35 @@ pub(super) async fn plan_reservation_delete(
     if recipients.is_empty() {
         return Ok(Some(ReservationBroadcast { root_account_id, parts, msg: None }));
     }
-    if facts.course_ids.len() != 1 {
-        return Err(Fallback("calendar broadcast notifications"));
+    let participant_ctx = if is_group {
+        ContextRef::Group(event.context_id)
+    } else {
+        ContextRef::User(event.context_id)
+    };
+    let readers = ag_reservation_readers(call, ag_id, ag_active, participant_ctx, &instructors).await?;
+    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id.unwrap_or(0)).await?;
+    let first_course_name = match facts.all_course_ids.first() {
+        Some(&c) => ns::names(pool, "courses", &[c]).await?.pop().unwrap_or_default(),
+        None => String::new(),
+    };
+    let mut user_courses = HashMap::new();
+    for &uid in &recipients {
+        if !user_courses.contains_key(&uid) {
+            user_courses.insert(uid, ns::ag_contexts_for_user(pool, &facts.all_course_ids, uid).await?);
+        }
     }
-    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
-    let start_at = event.start_at.ok_or(Fallback("calendar broadcast notifications"))?;
     let msg = CanceledMsg {
         ag_id,
         ppa: facts.participants_per_appointment,
         ag_active,
         readers,
         title: event.title.clone().unwrap_or_default(),
-        start_at,
+        start_at: event.start_at,
         updating_user: ns::names(pool, "users", &[updating_user]).await?.pop().unwrap_or_default(),
-        attendee: ns::names(pool, "users", &[participant]).await?.pop().unwrap_or_default(),
-        course: ns::names(pool, "courses", &facts.course_ids).await?.pop().unwrap_or_default(),
+        attendee: attendee_name,
+        group_attendees,
+        first_course_name,
+        user_courses,
         cancel_reason: cancel_reason.map(str::to_string),
         zones,
     };
@@ -3568,17 +3879,6 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
     let Some(event) = cdb::calendar_event_by_id(pool, id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    // Slot destroy cascades to child appointments, which fire the per-user notifications.
-    // A reservation's own broadcasts are planned below, once the delete is allowed.
-    if event.context_type == "AppointmentGroup"
-        && cdb::has_any_notification(
-            pool,
-            &["Appointment Canceled By User", "Appointment Deleted For User"],
-        )
-        .await?
-    {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
 
     if let Some(series_uuid) = event.series_uuid.clone() {
         let which = call.params.get("which").unwrap_or("one");
@@ -3628,12 +3928,35 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         }
     }
 
-    let broadcast = match (parent, ag_id) {
+    let cancel_reason = call.params.get("cancel_reason");
+    let (broadcast, mut slot_child_broadcasts, ag_deleted_broadcast) = match (parent, ag_id) {
         (Some(_), Some(aid)) => {
             let ag_active = cdb::appointment_group_by_id(pool, aid).await?.is_some_and(|g| g.workflow_state == "active");
-            plan_reservation_delete(&call, &event, aid, ag_active, viewer_id, call.params.get("cancel_reason")).await?
+            let b = plan_reservation_delete(&call, &event, aid, ag_active, viewer_id, cancel_reason).await?;
+            (b, Vec::new(), None)
         }
-        _ => None,
+        (None, Some(aid)) if event.context_type == "AppointmentGroup" => {
+            let ag_active = cdb::appointment_group_by_id(pool, aid).await?.is_some_and(|g| g.workflow_state == "active");
+            let mut cbs = Vec::new();
+            if let Some(children) = data.child_events.get(&event.id) {
+                let mut ordered: Vec<&cdb::CalendarEventRow> = children.iter().collect();
+                ordered.sort_by_key(|c| c.id);
+                for ch in ordered {
+                    if let Some(b) = plan_reservation_delete(&call, ch, aid, ag_active, viewer_id, cancel_reason).await? {
+                        cbs.push((ch.id, b));
+                    }
+                }
+            }
+            let appts = cdb::appointment_group_appointments(pool, &[aid]).await?;
+            let is_last_slot = appts.iter().all(|a| a.id == event.id);
+            let ag_del = if ag_active && is_last_slot {
+                super::appointment_groups::plan_ag_deleted_by_id(&call, aid, None).await?
+            } else {
+                None
+            };
+            (None, cbs, ag_del)
+        }
+        _ => (None, Vec::new(), None),
     };
 
     // `updating_user = @current_user` on the event and each child (`user ||= user`)
@@ -3645,6 +3968,7 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
             cdb::soft_delete_calendar_event(pool, ch.id, now).await?;
         }
     }
+    let mut deleted_ag_row = None;
     if let Some(aid) = ag_id {
         if event.context_type == "AppointmentGroup" {
             cdb::update_appointment_group_cached_dates(pool, aid, now).await?;
@@ -3653,7 +3977,7 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         if rem_appts.is_empty() {
             if let Some(mut ag_row) = cdb::appointment_group_by_id(pool, aid).await? {
                 ag_row.workflow_state = "deleted".into();
-                cdb::update_appointment_group(pool, &ag_row, now).await?;
+                deleted_ag_row = Some(cdb::update_appointment_group(pool, &ag_row, now).await?);
             }
         }
     }
@@ -3672,7 +3996,13 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
     }
     cdb::touch_context(pool, &event.context_type, event.context_id, now).await?;
     if let Some(b) = broadcast {
-        b.send(&call, event.id, now).await?;
+        b.send(&call, event.id, now).await.map_err(Fallback::after_write)?;
+    }
+    for (ch_id, b) in slot_child_broadcasts.drain(..) {
+        b.send(&call, ch_id, now).await.map_err(Fallback::after_write)?;
+    }
+    if let (Some(b), Some(ag_row)) = (ag_deleted_broadcast, deleted_ag_row.as_ref()) {
+        b.send(&call, ag_row, now).await.map_err(Fallback::after_write)?;
     }
 
     let excludes = param_strings(&call.params, "excludes");
@@ -3924,16 +4254,18 @@ async fn participants_action(call: Call, raw_id: String, lang: Option<String>) -
 struct ReservedBroadcast {
     items: Vec<(canvas_db::notify_store::Notification, canvas_db::notify_store::Plan, bool)>,
     zones: crate::notifications::Zones,
-    root_account_id: i64,
+    root_account_id: Option<i64>,
     ag_id: i64,
     ppa: Option<i32>,
     /// Who can read the reservation (the instructors) among the recipients.
     readers: Vec<i64>,
     title: String,
-    start_at: chrono::NaiveDateTime,
+    start_at: Option<chrono::NaiveDateTime>,
     attendee: String,
+    group_attendees: Option<String>,
     updating_user: String,
-    course: String,
+    first_course_name: String,
+    user_courses: HashMap<i64, String>,
 }
 
 impl ReservedBroadcast {
@@ -3945,23 +4277,31 @@ impl ReservedBroadcast {
             None => None,
         };
         let base = crate::notifications::base_url(&call.ctx);
-        let msg = crate::notifications::ReservationMsg {
-            ag_id: self.ag_id,
-            title: &self.title,
-            start_at: self.start_at,
-            attendee: &self.attendee,
-            courses: &self.course,
-            available_slots: slots,
-            updating_user: &self.updating_user,
-            cancel_reason: None,
-        };
         for (n, plan, by_user) in &self.items {
             let rendered =
                 self.zones.render_by(plan, |uid| {
                     let can_read = self.readers.contains(&uid);
+                    let uc = self.user_courses.get(&uid).map(String::as_str).unwrap_or("");
+                    let body_courses = if self.group_attendees.is_some() {
+                        self.first_course_name.as_str()
+                    } else {
+                        uc
+                    };
+                    let msg = crate::notifications::ReservationMsg {
+                        ag_id: self.ag_id,
+                        title: &self.title,
+                        start_at: self.start_at,
+                        attendee: &self.attendee,
+                        group_attendees: self.group_attendees.as_deref(),
+                        subject_courses: uc,
+                        body_courses,
+                        available_slots: slots,
+                        updating_user: &self.updating_user,
+                        cancel_reason: None,
+                    };
                     crate::notifications::appointment_reserved(&base, &msg, reservation_id, *by_user, can_read, now)
                 });
-            ns::write(pool, n, plan, "CalendarEvent", reservation_id, Some(self.root_account_id), &rendered, now).await?;
+            ns::write(pool, n, plan, "CalendarEvent", reservation_id, self.root_account_id, &rendered, now).await?;
         }
         Ok(())
     }
@@ -3981,37 +4321,49 @@ async fn plan_reserved(
         return Ok(None);
     }
     let facts = ns::appointment_facts(pool, ag_id).await?;
-    let ContextRef::User(student) = participant else {
-        return Err(Fallback("calendar broadcast notifications"));
+    let is_group = matches!(participant, ContextRef::Group(_));
+    let (reserved_by_user, mut for_user, by_user_observers, attendee_name, group_attendees) = match participant {
+        ContextRef::User(student) => {
+            let observers = ns::observing_students_in_course(pool, &[student], &facts.course_ids).await?;
+            let mut for_user = vec![student];
+            for_user.extend(observers.iter().copied());
+            let name = ns::names(pool, "users", &[student]).await?.pop().unwrap_or_default();
+            (student == viewer, for_user, observers, name, None)
+        }
+        ContextRef::Group(group_id) => {
+            let Some(g) = ns::group_facts(pool, group_id).await? else { return Ok(None) };
+            let by_user = match &facts.group_category {
+                Some((gc_id, _)) => ns::user_group_in_category(pool, viewer, *gc_id).await? == Some(group_id),
+                None => false,
+            };
+            let for_user = ns::group_participants_with_observers(pool, group_id, g.course_id).await?;
+            let by_user_obs = ns::observing_students_in_course(pool, &[viewer], &facts.course_ids).await?;
+            let member_names = ns::group_member_names(pool, group_id).await?;
+            (by_user, for_user, by_user_obs, g.name, Some(crate::notifications::to_sentence(&member_names)))
+        }
+        _ => return Ok(None),
     };
-    let [course_id] = facts.course_ids[..] else {
-        return Err(Fallback("calendar broadcast notifications"));
+    let root_account_id = match facts.all_course_ids.first() {
+        Some(&c) => Some(ns::course_root_account_id(pool, c).await?),
+        None => None,
     };
-    if facts.has_sub_contexts {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
-    // both lists add the participant's observers (`observing_students_in_course`)
-    let observers = ns::observing_students_in_course(pool, &[student], &facts.course_ids).await?;
-    let root_account_id = ns::course_root_account_id(pool, course_id).await?;
     let mut items = Vec::new();
     let mut recipients = Vec::new();
     let mut lists: Vec<(&str, Vec<i64>, bool)> = Vec::new();
-    let readers = ns::course_instructor_ids(pool, &facts.course_ids).await?;
-    if student == viewer {
+    let instructors = ns::ag_instructor_ids(pool, &facts.all_course_ids, &facts.section_ids, is_group).await?;
+    if reserved_by_user {
         // `appointment_reserved_by_user` to the instructors and observers
-        let mut by_user = readers.clone();
-        by_user.extend(observers.iter().copied());
+        let mut by_user = instructors.clone();
+        by_user.extend(by_user_observers);
         lists.push((names[0], by_user, true));
     }
     // `appointment_reserved_for_user`: `participants(include_observers: true) - [@updating_user]`
-    let mut for_user = vec![student];
-    for_user.extend(observers);
     for_user.retain(|u| *u != viewer);
     if !for_user.is_empty() {
         lists.push((names[1], for_user, false));
     }
     for (name, users, by_user) in lists {
-        if let Some((n, plan)) = crate::notifications::plan(pool, name, &users, root_account_id).await? {
+        if let Some((n, plan)) = crate::notifications::plan(pool, name, &users, root_account_id.unwrap_or(0)).await? {
             recipients.extend(plan.deliveries.iter().map(|d| d.user_id));
             items.push((n, plan, by_user));
         }
@@ -4019,8 +4371,18 @@ async fn plan_reserved(
     if items.is_empty() {
         return Ok(None);
     }
-    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
-    let start_at = slot.start_at.ok_or(Fallback("calendar broadcast notifications"))?;
+    let readers = ag_reservation_readers(call, ag_id, true, participant, &instructors).await?;
+    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id.unwrap_or(0)).await?;
+    let first_course_name = match facts.all_course_ids.first() {
+        Some(&c) => ns::names(pool, "courses", &[c]).await?.pop().unwrap_or_default(),
+        None => String::new(),
+    };
+    let mut user_courses = HashMap::new();
+    for &uid in &recipients {
+        if !user_courses.contains_key(&uid) {
+            user_courses.insert(uid, ns::ag_contexts_for_user(pool, &facts.all_course_ids, uid).await?);
+        }
+    }
     Ok(Some(ReservedBroadcast {
         items,
         zones,
@@ -4029,10 +4391,12 @@ async fn plan_reserved(
         ppa: facts.participants_per_appointment,
         readers,
         title: slot.title.clone().unwrap_or_default(),
-        start_at,
-        attendee: ns::names(pool, "users", &[student]).await?.pop().unwrap_or_default(),
+        start_at: slot.start_at,
+        attendee: attendee_name,
+        group_attendees,
         updating_user: ns::names(pool, "users", &[viewer]).await?.pop().unwrap_or_default(),
-        course: ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default(),
+        first_course_name,
+        user_courses,
     }))
 }
 
@@ -4238,6 +4602,7 @@ async fn reserve_action(
             }
         }
         for r in &existing_res {
+            cdb::fill_calendar_event_user(pool, r.id, viewer_id).await?;
             cdb::soft_delete_calendar_event(pool, r.id, now).await?;
             if let Some(pid) = r.parent_calendar_event_id {
                 let rem = cdb::calendar_events_by_parent_ids(pool, &[pid]).await?;

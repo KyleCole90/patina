@@ -778,33 +778,309 @@ pub async fn in_any_module(pool: &PgPool, content_type: &str, content_id: i64) -
 /// What the appointment notifications read about an appointment group.
 #[derive(Clone, Debug)]
 pub struct AppointmentFacts {
-    /// Active course contexts (`active_contexts.grep(Course)`), by id.
+    /// Active course contexts (`active_contexts.grep(Course)`), in `agc.id` order.
     pub course_ids: Vec<i64>,
-    /// Any sub contexts (sections or a group set): not modeled.
-    pub has_sub_contexts: bool,
+    /// All course contexts (`contexts.grep(Course)`), in `agc.id` order.
+    pub all_course_ids: Vec<i64>,
+    /// `CourseSection` sub-contexts, in `agsc.id` order.
+    pub section_ids: Vec<i64>,
+    /// `GroupCategory` sub-context (if group signup): `(id, name)`.
+    pub group_category: Option<(i64, String)>,
     pub participants_per_appointment: Option<i32>,
 }
 
 pub async fn appointment_facts(pool: &PgPool, ag_id: i64) -> Result<AppointmentFacts, sqlx::Error> {
-    let course_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT c.id FROM public.appointment_group_contexts agc JOIN public.courses c ON c.id = agc.context_id \
-         WHERE agc.appointment_group_id = $1 AND agc.context_type = 'Course' AND c.workflow_state <> 'deleted' ORDER BY agc.id",
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT c.id, c.workflow_state FROM public.appointment_group_contexts agc JOIN public.courses c ON c.id = agc.context_id \
+         WHERE agc.appointment_group_id = $1 AND agc.context_type = 'Course' ORDER BY agc.id",
     )
     .bind(ag_id)
     .fetch_all(pool)
     .await?;
-    let has_sub_contexts: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.appointment_group_sub_contexts WHERE appointment_group_id = $1)",
+    let all_course_ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    let course_ids: Vec<i64> = rows.into_iter().filter(|(_, s)| s != "deleted").map(|(id, _)| id).collect();
+    let subs: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT sub_context_type, sub_context_id FROM public.appointment_group_sub_contexts \
+         WHERE appointment_group_id = $1 ORDER BY id",
     )
     .bind(ag_id)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await?;
+    let mut section_ids = Vec::new();
+    let mut gc_id = None;
+    for (st, sid) in subs {
+        if st == "CourseSection" {
+            section_ids.push(sid);
+        } else if st == "GroupCategory" && gc_id.is_none() {
+            gc_id = Some(sid);
+        }
+    }
+    let group_category = match gc_id {
+        Some(id) => {
+            let name: Option<String> = sqlx::query_scalar("SELECT name FROM public.group_categories WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?
+                .flatten();
+            Some((id, name.unwrap_or_default()))
+        }
+        None => None,
+    };
     let ppa: Option<i32> =
         sqlx::query_scalar("SELECT participants_per_appointment FROM public.appointment_groups WHERE id = $1")
             .bind(ag_id)
             .fetch_one(pool)
             .await?;
-    Ok(AppointmentFacts { course_ids, has_sub_contexts, participants_per_appointment: ppa })
+    Ok(AppointmentFacts { course_ids, all_course_ids, section_ids, group_category, participants_per_appointment: ppa })
+}
+
+/// `AppointmentGroup#possible_users`: students + observers in published courses
+/// or selected sections, or accepted members of groups in the selected group
+/// category.
+pub async fn ag_possible_users(
+    pool: &PgPool,
+    course_ids: &[i64],
+    section_ids: &[i64],
+    group_category_id: Option<i64>,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let mut out: Vec<i64> = Vec::new();
+    let mut push_uniq = |ids: Vec<i64>| {
+        for u in ids {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    };
+    if let Some(gc_id) = group_category_id {
+        let group_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.groups WHERE group_category_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+        )
+        .bind(gc_id)
+        .fetch_all(pool)
+        .await?;
+        for gid in group_ids {
+            let members: Vec<i64> = sqlx::query_scalar(
+                "SELECT DISTINCT gm.user_id FROM public.group_memberships gm \
+                 WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' ORDER BY gm.user_id",
+            )
+            .bind(gid)
+            .fetch_all(pool)
+            .await?;
+            push_uniq(members);
+        }
+        return Ok(out);
+    }
+    if !section_ids.is_empty() {
+        for &sid in section_ids {
+            let course_id: Option<i64> =
+                sqlx::query_scalar("SELECT course_id FROM public.course_sections WHERE id = $1")
+                    .bind(sid)
+                    .fetch_optional(pool)
+                    .await?;
+            let Some(cid) = course_id else { continue };
+            let students: Vec<i64> = sqlx::query_scalar(
+                "SELECT e.user_id FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+                 WHERE e.course_id = $1 AND e.course_section_id = $2 AND e.workflow_state = 'active' AND es.state = 'active' \
+                   AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') ORDER BY e.id",
+            )
+            .bind(cid)
+            .bind(sid)
+            .fetch_all(pool)
+            .await?;
+            let observers = observing_students_in_course(pool, &students, &[cid]).await?;
+            push_uniq(students);
+            push_uniq(observers);
+        }
+        return Ok(out);
+    }
+    for &cid in course_ids {
+        let published: bool = sqlx::query_scalar(
+            "SELECT workflow_state IN ('available', 'completed') FROM public.courses WHERE id = $1",
+        )
+        .bind(cid)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(false);
+        if published {
+            push_uniq(course_students_and_observers_by_date(pool, cid).await?);
+        }
+    }
+    Ok(out)
+}
+
+/// `AppointmentGroup#instructors`: `contexts.map(&:participating_instructors)`,
+/// restricted to `section_ids` when `participant_type == "User"` and sections
+/// are selected.
+pub async fn ag_instructor_ids(
+    pool: &PgPool,
+    course_ids: &[i64],
+    section_ids: &[i64],
+    is_group: bool,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if is_group || section_ids.is_empty() {
+        return course_instructor_ids(pool, course_ids).await;
+    }
+    let mut out: Vec<i64> = Vec::new();
+    for cid in course_ids {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT e.user_id FROM public.enrollments e WHERE e.course_id = $1 AND e.workflow_state = 'active' \
+             AND e.type IN ('TaEnrollment', 'TeacherEnrollment') \
+             AND (e.limit_privileges_to_course_section IS NULL OR e.limit_privileges_to_course_section <> true \
+                  OR e.course_section_id = ANY($2)) ORDER BY e.id",
+        )
+        .bind(cid)
+        .bind(section_ids)
+        .fetch_all(pool)
+        .await?;
+        for u in ids {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `AppointmentGroup#contexts_for_user(user).map(&:name).join(", ")`:
+/// AG courses the user has an active student/observer enrollment in or a
+/// currentish instructor/designer enrollment (`manage_calendar`) in, in
+/// `Course.where(id:)` heap order.
+pub async fn ag_contexts_for_user(
+    pool: &PgPool,
+    ag_course_ids: &[i64],
+    user_id: i64,
+) -> Result<String, sqlx::Error> {
+    if ag_course_ids.is_empty() {
+        return Ok(String::new());
+    }
+    let matched: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT e.course_id FROM public.enrollments e \
+         WHERE e.user_id = $1 AND e.course_id = ANY($2) AND e.workflow_state = 'active' \
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment', 'ObserverEnrollment', \
+                          'TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')",
+    )
+    .bind(user_id)
+    .bind(ag_course_ids)
+    .fetch_all(pool)
+    .await?;
+    if matched.is_empty() {
+        return Ok(String::new());
+    }
+    let list = matched.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+    let rows: Vec<Option<String>> = sqlx::query_scalar(&format!(
+        "SELECT \"courses\".\"name\" FROM \"public\".\"courses\" WHERE \"courses\".\"id\" IN ({list})"
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|n| n.unwrap_or_default()).collect::<Vec<_>>().join(", "))
+}
+
+/// `Group#participants.map(&:name)` in Postgres's `DISTINCT` order (matching
+/// `participating_users.distinct.all`).
+pub async fn group_member_names(pool: &PgPool, group_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT DISTINCT u.id, u.name FROM public.users u \
+         INNER JOIN public.group_memberships gm ON u.id = gm.user_id \
+         WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
+         ORDER BY u.id",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(_, n)| n.unwrap_or_default()).collect())
+}
+
+/// Whether `user_id`'s `participant_for` group in `group_category_id` is
+/// `group_id`.
+pub async fn user_group_in_category(
+    pool: &PgPool,
+    user_id: i64,
+    group_category_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT g.id FROM public.groups g INNER JOIN public.group_memberships gm ON gm.group_id = g.id \
+         WHERE gm.user_id = $1 AND gm.workflow_state = 'accepted' AND g.workflow_state <> 'deleted' \
+           AND g.group_category_id = $2 ORDER BY g.id LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(group_category_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether any course in `course_ids` has `workflow_state = 'available'`.
+pub async fn course_any_available(pool: &PgPool, course_ids: &[i64]) -> Result<bool, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.courses WHERE id = ANY($1) AND workflow_state = 'available')",
+    )
+    .bind(course_ids)
+    .fetch_one(pool)
+    .await
+}
+
+/// What a `CourseSection`-context broadcast reads about the section.
+#[derive(Clone, Debug)]
+pub struct SectionFacts {
+    pub name: String,
+    pub course_id: i64,
+    pub available: bool,
+    pub root_account_id: i64,
+}
+
+pub async fn section_facts(pool: &PgPool, section_id: i64) -> Result<Option<SectionFacts>, sqlx::Error> {
+    let row: Option<(Option<String>, i64, String, i64)> = sqlx::query_as(
+        "SELECT s.name, s.course_id, c.workflow_state, c.root_account_id \
+         FROM public.course_sections s JOIN public.courses c ON c.id = s.course_id WHERE s.id = $1",
+    )
+    .bind(section_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(name, course_id, state, root_account_id)| SectionFacts {
+        name: name.unwrap_or_default(),
+        course_id,
+        available: state == "available",
+        root_account_id,
+    }))
+}
+
+/// `CourseSection#participants(include_observers: true, by_date: true)`:
+/// `participating_students_by_date + participating_admins_by_date +
+/// participating_observers_by_date`.
+pub async fn section_participants_with_observers_by_date(
+    pool: &PgPool,
+    section_id: i64,
+    course_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let students: Vec<i64> = sqlx::query_scalar(
+        "SELECT e.user_id FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.course_section_id = $2 AND e.workflow_state = 'active' AND es.state = 'active' \
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') ORDER BY e.id",
+    )
+    .bind(course_id)
+    .bind(section_id)
+    .fetch_all(pool)
+    .await?;
+    let admins: Vec<i64> = sqlx::query_scalar(
+        "SELECT e.user_id FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.workflow_state = 'active' AND es.state = 'active' \
+           AND e.type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment') \
+           AND (e.course_section_id = $2 OR NOT COALESCE(e.limit_privileges_to_course_section, false)) ORDER BY e.id",
+    )
+    .bind(course_id)
+    .bind(section_id)
+    .fetch_all(pool)
+    .await?;
+    let observers = observing_students_in_course(pool, &students, &[course_id]).await?;
+    let mut out = Vec::new();
+    for u in students.into_iter().chain(admins).chain(observers) {
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    Ok(out)
 }
 
 /// `contexts.map(&:participating_instructors).flatten.uniq`.

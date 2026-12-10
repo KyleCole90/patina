@@ -286,6 +286,22 @@ pub(crate) async fn suppressed(
     Ok(false)
 }
 
+/// `Message#outgoing_email_default_name_for_messages`: the root account's
+/// `outgoing_email_default_name` setting, defaulting to `"Instructure Canvas"`.
+pub(crate) async fn outgoing_email_default_name(
+    pool: &canvas_db::PgPool,
+    root_account_id: i64,
+) -> Result<String, crate::api::Fallback> {
+    if root_account_id > 0 {
+        let text = ns::account_settings(pool, root_account_id).await?;
+        let settings = canvas_policy::facts::Settings::parse(text.as_deref());
+        if let Some(name) = settings.get("outgoing_email_default_name").and_then(|v| v.as_str()) {
+            return Ok(name.to_string());
+        }
+    }
+    Ok("Instructure Canvas".to_string())
+}
+
 /// The page a wiki page message is about.
 pub(crate) struct WikiPageMsg<'a> {
     pub course_id: i64,
@@ -322,23 +338,36 @@ pub(crate) fn updated_wiki_page(base: &str, p: &WikiPageMsg) -> Result<Rendered,
     })
 }
 
+/// ActiveSupport's `Array#to_sentence` in English.
+pub(crate) fn to_sentence(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
+    }
+}
+
 /// A reservation (a child calendar event of an appointment group slot).
 pub(crate) struct ReservationMsg<'a> {
     pub ag_id: i64,
     pub title: &'a str,
-    pub start_at: chrono::NaiveDateTime,
-    /// The participant (`asset.context.name`): a user.
+    pub start_at: Option<chrono::NaiveDateTime>,
+    /// The participant (`asset.context.name`): user name or group name.
     pub attendee: &'a str,
-    /// `contexts_for_user(recipient)` names joined.
-    pub courses: &'a str,
+    /// For group signups (`participant_type == "Group"`): `asset.participants.map(&:name).to_sentence`.
+    pub group_attendees: Option<&'a str>,
+    /// `contexts_for_user(recipient)` names joined (for `appointment_reserved_by_user` subject).
+    pub subject_courses: &'a str,
+    /// `contexts.first.name` for Group, else `contexts_for_user(recipient)` names joined.
+    pub body_courses: &'a str,
     pub available_slots: Option<i64>,
     pub updating_user: &'a str,
     pub cancel_reason: Option<&'a str>,
 }
 
-/// `appointment_canceled_by_user.email.erb` and `.email.html.erb` for a user
-/// appointment group; `can_read` (an instructor, not an observer) adds the
-/// slots count and the link.
+/// `appointment_canceled_by_user.email.erb` and `.email.html.erb`; `can_read`
+/// (an instructor, not an observer) adds the slots count and the link.
 pub(crate) fn appointment_canceled_by_user(
     base: &str,
     m: &ReservationMsg,
@@ -347,15 +376,19 @@ pub(crate) fn appointment_canceled_by_user(
 ) -> Rendered {
     let slots = m.available_slots.filter(|_| can_read);
     let link = format!("{base}/appointment_groups/{}", m.ag_id);
-    let when = canvas_serializers::locked_for::datetime_string_event(m.start_at, now);
+    let when = m.start_at.map(|s| canvas_serializers::locked_for::datetime_string_event(s, now)).unwrap_or_default();
     let reason = m.cancel_reason.unwrap_or("none given");
     let mut body = format!(
-        "\n{u} canceled his/her reservation for \"{t}\".\n\nAppointment details:\nDate/time: {when}\nAttendee: {a}\nCourse: {c}\n",
+        "\n{u} canceled his/her reservation for \"{t}\".\n\nAppointment details:\nDate/time: {when}\n",
         u = m.updating_user,
         t = m.title,
-        a = m.attendee,
-        c = m.courses
     );
+    if let Some(att) = m.group_attendees {
+        body.push_str(&format!("Attendees: {att}\nGroup: {}\n", m.attendee));
+    } else {
+        body.push_str(&format!("Attendee: {}\n", m.attendee));
+    }
+    body.push_str(&format!("Course: {}\n", m.body_courses));
     if let Some(n) = slots {
         body.push_str(&format!("Available time slots: {n}\n"));
     }
@@ -377,10 +410,15 @@ pub(crate) fn appointment_canceled_by_user(
         html_escape(m.title)
     );
     inner.push_str(&row("    ", "Date/Time", &when));
-    inner.push_str(&row("      ", "Attendee", m.attendee));
+    if let Some(att) = m.group_attendees {
+        inner.push_str(&row("      ", "Attendees", att));
+        inner.push_str(&row("      ", "Group", m.attendee));
+    } else {
+        inner.push_str(&row("      ", "Attendee", m.attendee));
+    }
     inner.push_str(&format!(
         "    <tr>\n      <td style=\"padding-right: 10px;\" valign=\"top\">Course:</td>\n      <td valign=\"top\">{}</td>\n    </tr>\n",
-        html_escape(m.courses)
+        html_escape(m.body_courses)
     ));
     if let Some(n) = slots {
         inner.push_str(&row("      ", "Available time slots", &n.to_string()));
@@ -391,18 +429,17 @@ pub(crate) fn appointment_canceled_by_user(
     ));
     let footer = format!("<a href=\"{}\">\n    Click here to view the appointment\n  </a>", html_escape(&link));
     Rendered {
-        subject: format!("Reservation canceled for {} ({})", m.title, m.courses),
+        subject: format!("Reservation canceled for {} ({})", m.title, m.body_courses),
         body: with_footer(base, &body),
         html_body: layout(base, &inner, can_read.then_some(footer.as_str())),
         url: Some(link),
-        from_name: Some(m.updating_user.to_string()),
+        from_name: Some(m.attendee.to_string()),
         reply_to_name: None,
     }
 }
 
-/// `appointment_deleted_for_user.email.erb` and `.email.html.erb` for a user
-/// appointment group's reservation deleted by someone else; `ag_active` adds
-/// the sign-up line.
+/// `appointment_deleted_for_user.email.erb` and `.email.html.erb` for a
+/// reservation deleted by someone else; `ag_active` adds the sign-up line.
 pub(crate) fn appointment_deleted_for_user(
     base: &str,
     m: &ReservationMsg,
@@ -410,15 +447,19 @@ pub(crate) fn appointment_deleted_for_user(
     now: chrono::NaiveDateTime,
 ) -> Rendered {
     let link = format!("{base}/appointment_groups/{}", m.ag_id);
-    let when = canvas_serializers::locked_for::datetime_string_event(m.start_at, now);
+    let when = m.start_at.map(|s| canvas_serializers::locked_for::datetime_string_event(s, now)).unwrap_or_default();
     let reason = m.cancel_reason.unwrap_or("none given");
     let mut body = format!(
-        "\n{u} canceled your time slot for \"{t}\".\n\nAppointment details:\nDate/time: {when}\nAttendee: {a}\nCourse: {c}\n\nReason for canceling:\n{reason}\n\n",
+        "\n{u} canceled your time slot for \"{t}\".\n\nAppointment details:\nDate/time: {when}\n",
         u = m.updating_user,
         t = m.title,
-        a = m.attendee,
-        c = m.courses
     );
+    if let Some(att) = m.group_attendees {
+        body.push_str(&format!("Attendees: {att}\nGroup: {}\n", m.attendee));
+    } else {
+        body.push_str(&format!("Attendee: {}\n", m.attendee));
+    }
+    body.push_str(&format!("Course: {}\n\nReason for canceling:\n{reason}\n\n", m.body_courses));
     if ag_active {
         body.push_str(&format!("Sign up for a different time slot at the following link: {link}\n"));
     }
@@ -434,8 +475,13 @@ pub(crate) fn appointment_deleted_for_user(
         html_escape(m.title)
     );
     inner.push_str(&row("    ", "Date/Time", &when));
-    inner.push_str(&row("      ", "Attendee", m.attendee));
-    inner.push_str(&row("    ", "Course", m.courses));
+    if let Some(att) = m.group_attendees {
+        inner.push_str(&row("      ", "Attendees", att));
+        inner.push_str(&row("      ", "Group", m.attendee));
+    } else {
+        inner.push_str(&row("      ", "Attendee", m.attendee));
+    }
+    inner.push_str(&row("    ", "Course", m.body_courses));
     inner.push_str(&format!(
         "</table>\n<p style=\"font-weight: bold;\">Reason for canceling</p>\n<p>{}</p>\n",
         html_escape(reason)
@@ -445,7 +491,7 @@ pub(crate) fn appointment_deleted_for_user(
         html_escape(&link)
     );
     Rendered {
-        subject: format!("Your time slot for {} has been canceled ({})", m.title, m.courses),
+        subject: format!("Your time slot for {} has been canceled ({})", m.title, m.body_courses),
         body: with_footer(base, &body),
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
@@ -454,8 +500,7 @@ pub(crate) fn appointment_deleted_for_user(
     }
 }
 
-/// `appointment_group_deleted.email.erb` and `.email.html.erb` for an
-/// individual-signup group.
+/// `appointment_group_deleted.email.erb` and `.email.html.erb`.
 pub(crate) fn appointment_group_deleted(
     base: &str,
     m: &AppointmentGroupMsg,
@@ -468,7 +513,7 @@ pub(crate) fn appointment_group_deleted(
     let body = format!(
         "\nAll appointments for \"{t}\" have been canceled.\n\nAppointment details:\nDate(s): {dates}\nCourse: {c}<br>\n\nReason for canceling:\n{reason}\n",
         t = m.title,
-        c = m.courses
+        c = m.body_courses
     );
     let row = |label: &str, value: &str| {
         format!(
@@ -483,18 +528,18 @@ pub(crate) fn appointment_group_deleted(
     if m.end_at.is_some() {
         inner.push_str(&row("Date(s)", &dates));
     }
-    inner.push_str(&row("Course", m.courses));
+    inner.push_str(&row("Course", m.body_courses));
     inner.push_str(&format!(
         "</table>\n<p style=\"font-weight: bold;\">Reason for canceling</p>\n<p>{}</p>\n",
         html_escape(reason)
     ));
     let footer = format!("<a href=\"{}\">\n    View the appointment\n  </a>", html_escape(&link));
     Rendered {
-        subject: format!("Appointments for {} have been canceled ({})", m.title, m.courses),
+        subject: format!("Appointments for {} have been canceled ({})", m.title, m.subject_courses),
         body: with_footer(base, &body),
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
-        from_name: Some(m.courses.to_string()),
+        from_name: Some(m.from_name.to_string()),
         reply_to_name: None,
     }
 }
@@ -703,8 +748,9 @@ pub(crate) fn event_date_changed(
     }
 }
 
-/// `new_event_created.email.erb` and `.email.html.erb` for a course or group event
-/// (non-series); `ctx_path` is the context's path (`/courses/1`).
+/// `new_event_created.email.erb` and `.email.html.erb`; `ctx_path` is the
+/// context's path (`/courses/1`, `/groups/1`, `/course_sections/1`, `/users/1`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn new_event_created(
     base: &str,
     ctx_path: &str,
@@ -713,6 +759,22 @@ pub(crate) fn new_event_created(
     title: &str,
     start_at: Option<chrono::NaiveDateTime>,
     end_at: Option<chrono::NaiveDateTime>,
+    now: chrono::NaiveDateTime,
+) -> Rendered {
+    new_event_created_with_rrule(base, ctx_path, course_name, event_id, title, start_at, end_at, None, now)
+}
+
+/// [`new_event_created`] with an optional series recurrence description (`rrule_to_natural_language`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_event_created_with_rrule(
+    base: &str,
+    ctx_path: &str,
+    course_name: &str,
+    event_id: i64,
+    title: &str,
+    start_at: Option<chrono::NaiveDateTime>,
+    end_at: Option<chrono::NaiveDateTime>,
+    rrule_nl: Option<&str>,
     now: chrono::NaiveDateTime,
 ) -> Rendered {
     let link = format!("{base}{ctx_path}/calendar_events/{event_id}");
@@ -725,13 +787,25 @@ pub(crate) fn new_event_created(
         (None, Some(e)) => format!("from  to {}", dt(e)),
     };
     let sentence = format!("There's a new event scheduled for {course_name} that you should be aware of:");
-    let body = format!("\n{sentence}\n\n{title}\n\n  {when}\n\nYou can see details here:\n{link}\n");
-    let inner = format!(
-        "\n<p>{}</p>\n\n<p><strong>{}</strong></p>\n\n<p><em>\n    {}\n</em>\n</p>\n\n",
-        html_escape(&sentence),
-        html_escape(title),
-        html_escape(&when),
-    );
+    let body = match rrule_nl {
+        Some(nl) => format!("\n{sentence}\n\n{title}\n\n  {when}\n  {nl}\n\nYou can see details here:\n{link}\n"),
+        None => format!("\n{sentence}\n\n{title}\n\n  {when}\n\nYou can see details here:\n{link}\n"),
+    };
+    let inner = match rrule_nl {
+        Some(nl) => format!(
+            "\n<p>{}</p>\n\n<p><strong>{}</strong></p>\n\n<p><em>\n    {}\n</em>\n    <div>\n      {}\n    </div>\n</p>\n\n",
+            html_escape(&sentence),
+            html_escape(title),
+            html_escape(&when),
+            html_escape(nl),
+        ),
+        None => format!(
+            "\n<p>{}</p>\n\n<p><strong>{}</strong></p>\n\n<p><em>\n    {}\n</em>\n</p>\n\n",
+            html_escape(&sentence),
+            html_escape(title),
+            html_escape(&when),
+        ),
+    };
     let footer = format!("<a href=\"{}\">\n    You can see details here\n  </a>", html_escape(&link));
     Rendered {
         subject: format!("New Event - {title}, {course_name}"),
@@ -850,15 +924,20 @@ pub(crate) fn peer_review_invitation(
     }
 }
 
-/// What `appointment_group_published` shows: an individual-signup group in one
-/// course.
+/// What `appointment_group_published` / `_updated` / `_deleted` show.
 pub(crate) struct AppointmentGroupMsg<'a> {
     pub ag_id: i64,
     pub title: &'a str,
     pub start_at: Option<chrono::NaiveDateTime>,
     pub end_at: Option<chrono::NaiveDateTime>,
-    /// `contexts_for_user(user)` names joined.
-    pub courses: &'a str,
+    /// `Some(group_category.name)` for Group signup, else Individual.
+    pub group_category: Option<&'a str>,
+    /// `contexts_for_user(user)` names joined (for subject).
+    pub subject_courses: &'a str,
+    /// `contexts.first.name` for Group signup, else `contexts_for_user(user)`.
+    pub body_courses: &'a str,
+    /// `infer_from_name`: `subject_courses` if non-empty, else `contexts.first.name`.
+    pub from_name: &'a str,
     /// `available_slots(current_only: true)` when the group limits participants.
     pub available_slots: Option<i64>,
 }
@@ -901,9 +980,13 @@ fn appointment_group_notice(base: &str, m: &AppointmentGroupMsg, now: chrono::Na
     } else {
         format!("Time slots for \"{}\" are now available for signup.", m.title)
     };
+    let signup_type = match m.group_category {
+        Some(cat) => format!("Group ({cat})"),
+        None => "Individual".to_string(),
+    };
     let mut body = format!(
-        "\n{sentence}\n\nAppointment details:\nDate(s): {dates}\nSignup Type: Individual\nCourse: {}\n",
-        m.courses
+        "\n{sentence}\n\nAppointment details:\nDate(s): {dates}\nSignup Type: {signup_type}\nCourse: {}\n",
+        m.body_courses
     );
     if let Some(n) = m.available_slots {
         body.push_str(&format!("Available time slots: {n}\n"));
@@ -920,8 +1003,8 @@ fn appointment_group_notice(base: &str, m: &AppointmentGroupMsg, now: chrono::Na
         html_escape(&sentence)
     );
     inner.push_str(&row("    ", "Date(s)", &dates));
-    inner.push_str(&row("    ", "Signup Type", "Individual"));
-    inner.push_str(&row("    ", "Course", m.courses));
+    inner.push_str(&row("    ", "Signup Type", &signup_type));
+    inner.push_str(&row("    ", "Course", m.body_courses));
     if let Some(n) = m.available_slots {
         inner.push_str(&row("      ", "Available time slots", &n.to_string()));
     }
@@ -929,22 +1012,21 @@ fn appointment_group_notice(base: &str, m: &AppointmentGroupMsg, now: chrono::Na
     let footer = format!("<a href=\"{}\">\n    Sign up for a time slot\n  </a>", html_escape(&link));
     Rendered {
         subject: if updated {
-            format!("Appointment \"{}\" has been updated ({})", m.title, m.courses)
+            format!("Appointment \"{}\" has been updated ({})", m.title, m.subject_courses)
         } else {
-            format!("Appointment \"{}\" is available for signup ({})", m.title, m.courses)
+            format!("Appointment \"{}\" is available for signup ({})", m.title, m.subject_courses)
         },
         body: with_footer(base, &body),
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
-        from_name: Some(m.courses.to_string()),
+        from_name: Some(m.from_name.to_string()),
         reply_to_name: None,
     }
 }
 
 /// `appointment_reserved_by_user` (to the instructors and observers) and
-/// `appointment_reserved_for_user` (to the participant), for a user
-/// appointment group. A `by_user` recipient who can't read the reservation (an
-/// observer) gets no slots count or link.
+/// `appointment_reserved_for_user` (to the participant). A `by_user` recipient
+/// who can't read the reservation (an observer) gets no slots count or link.
 pub(crate) fn appointment_reserved(
     base: &str,
     m: &ReservationMsg,
@@ -956,17 +1038,21 @@ pub(crate) fn appointment_reserved(
     let unread = by_user && !can_read;
     let slots = m.available_slots.filter(|_| !unread);
     let link = format!("{base}/appointment_groups/{}?event_id={reservation_id}", m.ag_id);
-    let when = canvas_serializers::locked_for::datetime_string_event(m.start_at, now);
+    let when = m.start_at.map(|s| canvas_serializers::locked_for::datetime_string_event(s, now)).unwrap_or_default();
     let sentence = if by_user {
         format!("{} has signed up for \"{}\".", m.updating_user, m.title)
     } else {
         format!("{} has signed you up for \"{}\".", m.updating_user, m.title)
     };
     let mut body = format!(
-        "\n{sentence}\n\nAppointment details:\nDate/time: {when}\nAttendee: {a}\nCourse: {c}\n",
-        a = m.attendee,
-        c = m.courses
+        "\n{sentence}\n\nAppointment details:\nDate/time: {when}\n"
     );
+    if let Some(att) = m.group_attendees {
+        body.push_str(&format!("Attendees: {att}\nGroup: {}\n", m.attendee));
+    } else {
+        body.push_str(&format!("Attendee: {}\n", m.attendee));
+    }
+    body.push_str(&format!("Course: {}\n", m.body_courses));
     if let Some(n) = slots {
         body.push_str(&format!("Available time slots: {n}\n"));
     }
@@ -988,8 +1074,13 @@ pub(crate) fn appointment_reserved(
         html_escape(&sentence)
     );
     inner.push_str(&row("    ", "Date/time", &when));
-    inner.push_str(&row("      ", "Attendee", m.attendee));
-    inner.push_str(&row("    ", "Course", m.courses));
+    if let Some(att) = m.group_attendees {
+        inner.push_str(&row("      ", "Attendees", att));
+        inner.push_str(&row("      ", "Group", m.attendee));
+    } else {
+        inner.push_str(&row("      ", "Attendee", m.attendee));
+    }
+    inner.push_str(&row("    ", "Course", m.body_courses));
     if let Some(n) = slots {
         inner.push_str(&row("      ", "Available time slots", &n.to_string()));
     }
@@ -1000,7 +1091,7 @@ pub(crate) fn appointment_reserved(
         format!("<a href=\"{}\">\n    Sign up for a different time slot\n  </a>", html_escape(&link))
     };
     let subject = if by_user {
-        format!("User signed up for \"{}\" ({})", m.title, m.courses)
+        format!("User signed up for \"{}\" ({})", m.title, m.subject_courses)
     } else {
         format!("You have been signed up for \"{}\"", m.title)
     };
@@ -1009,7 +1100,7 @@ pub(crate) fn appointment_reserved(
         body: with_footer(base, &body),
         html_body: layout(base, &inner, (!unread).then_some(footer.as_str())),
         url: Some(link),
-        // `asset.context`: the participant
+        // `asset.context`: the participant (User or Group)
         from_name: Some(m.attendee.to_string()),
         reply_to_name: None,
     }

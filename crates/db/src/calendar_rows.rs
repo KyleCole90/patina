@@ -8,7 +8,7 @@ use chrono::{NaiveDate, NaiveDateTime};
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 
 /// Row from `public.calendar_events`.
-#[derive(Clone, Debug, FromRow)]
+#[derive(Clone, Debug, PartialEq, FromRow)]
 pub struct CalendarEventRow {
     pub id: i64,
     pub title: Option<String>,
@@ -1341,6 +1341,21 @@ pub async fn courses_by_ids(
     sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
 }
 
+/// Course IDs in Postgres heap order (no `ORDER BY`), matching
+/// `ActiveRecord::Base.find_all_by_asset_string` -> `Course.where(id: ...).first`.
+pub async fn course_ids_heap_order(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar("SELECT id FROM public.courses WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
 pub async fn terms_by_ids(
     pool: &PgPool,
     ids: &[i64],
@@ -2110,10 +2125,12 @@ pub async fn user_all_observer_enrollments(
 
 /// Updates only `rrule` and `updated_at` on a calendar event (used when shortening
 /// the front half of a recurring series).
-/// `updating_user=`'s `self.user ||= user` on an event saved without other
-/// changes to `user_id`.
+/// `updating_user=`'s `self.user ||= user`. Because `CalendarEvent` aliases
+/// `user` to `context_user` (`context if context_type == "User"`), the reader
+/// is nil for non-User contexts so `self.user = user` always sets `user_id`,
+/// while for `User` contexts `self.user` is truthy so `user_id` is left alone.
 pub async fn fill_calendar_event_user(pool: &PgPool, id: i64, user_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.calendar_events SET user_id = $2 WHERE id = $1 AND user_id IS NULL")
+    sqlx::query("UPDATE public.calendar_events SET user_id = $2 WHERE id = $1 AND context_type <> 'User'")
         .bind(id)
         .bind(user_id)
         .execute(pool)
