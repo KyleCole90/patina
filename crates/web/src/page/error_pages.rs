@@ -613,7 +613,7 @@ pub async fn render_not_acceptable(
 
 /// [`render_not_acceptable`] for `status`: 406 renders `500_message`, 400
 /// (`ActionController::ParameterMissing`) `400_message`.
-async fn render_unreported(
+pub(crate) async fn render_unreported(
     req: &mut crate::page::Req,
     shell: Option<&crate::page::Shell>,
     headers: &axum::http::HeaderMap,
