@@ -1563,7 +1563,7 @@ pub fn infer_filename_from_url(url: &str) -> Option<String> {
 
 /// `Attachment.clone_url_strand(url)`: returns `Some(host_suffix)` for
 /// `["file_download", host_suffix]`, or `None` for plain `"file_download"`.
-fn clone_url_strand_suffix(url: &str) -> Option<String> {
+pub(crate) fn clone_url_strand_suffix(url: &str) -> Option<String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
@@ -1712,7 +1712,7 @@ pub fn mimetype(filename: &str) -> &'static str {
     }
 }
 
-fn extension_for_mime(mime: &str) -> Option<&'static str> {
+pub(crate) fn extension_for_mime(mime: &str) -> Option<&'static str> {
     Some(match mime {
         "text/plain" => "txt",
         "text/html" => "html",
