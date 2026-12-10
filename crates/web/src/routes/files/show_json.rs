@@ -59,9 +59,6 @@ async fn show_json(call: Call, raw_uid: String, raw_id: String) -> Result<Respon
     if ct.starts_with("video/") || ct.starts_with("audio/") || att.media_entry_id.is_some() {
         return Err(Fallback("files#show JSON media"));
     }
-    if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "canvadocs").await? {
-        return Err(Fallback("files#show JSON canvadocs"));
-    }
     if matches!(att.workflow_state.as_deref(), Some("pending_upload" | "processing")) {
         return Err(Fallback("files#show JSON preview processing"));
     }
@@ -95,6 +92,7 @@ async fn show_json(call: Call, raw_uid: String, raw_id: String) -> Result<Respon
     };
     let arows = AttachmentRows::load(pool, &need, domain_root.0).await?;
     let facts = &perm.facts;
+    let enc_key = call.ctx.app.encryption_keys.first().map(String::as_str);
     let body = perm
         .flags
         .settle(&perm.env, |features| {
@@ -107,7 +105,12 @@ async fn show_json(call: Call, raw_uid: String, raw_id: String) -> Result<Respon
                 &call.origin,
                 att.id,
                 &AttachmentUrlOpts { verifier: verifier.as_deref(), location: None },
-                &AttachmentOpts { includes: &includes, in_app, ..AttachmentOpts::default() },
+                &AttachmentOpts {
+                    includes: &includes,
+                    in_app,
+                    encryption_key: enc_key,
+                    ..AttachmentOpts::default()
+                },
             )
         })
         .await
@@ -121,9 +124,20 @@ async fn show_json(call: Call, raw_uid: String, raw_id: String) -> Result<Respon
         out.insert("public_url".into(), Value::String(u));
     }
     out.extend(body);
-    // `doc_preview_json`: no canvadocs, so a nil session URL unless locked
+    // `doc_preview_json`: `canvadoc_session_url` unless locked
     if out.get("locked_for_user") != Some(&Value::Bool(true)) {
-        out.insert("canvadoc_session_url".into(), Value::Null);
+        let iwork = perm
+            .ask(|p| p.feature_enabled(domain_root, "docviewer_enable_iwork_files"))
+            .await?;
+        let cd_url = crate::file_store::doc_preview_canvadoc_url(
+            &arows,
+            &att,
+            viewer,
+            iwork,
+            enc_key,
+            call.params.get("access_token"),
+        );
+        out.insert("canvadoc_session_url".into(), cd_url.map_or(Value::Null, Value::String));
     }
     let mut wrapper = Map::new();
     wrapper.insert("attachment".into(), Value::Object(out));
@@ -143,6 +157,9 @@ async fn show_json(call: Call, raw_uid: String, raw_id: String) -> Result<Respon
         now,
     )
     .await?;
-    res.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    let h = res.headers_mut();
+    h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    h.insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(axum::http::header::PRAGMA, HeaderValue::from_static("no-cache"));
     Ok(res)
 }

@@ -1053,11 +1053,6 @@ pub async fn complete_upload_begin(
 
     // Bail before mutating DB on unported serializer includes or unknown context callbacks.
     let req_includes = call.params.array("include");
-    // `include[]=preview_url` is `canvadoc_url`: nil unless Canvadocs is on
-    let preview_url_null = req_includes.iter().any(|s| s == "preview_url");
-    if preview_url_null && canvas_db::gradebook_rows::plugin_setting_enabled(call.ctx.app.db.default_pool(), "canvadocs").await? {
-        return Err(Fallback("create_success preview_url (canvadoc)"));
-    }
     if req_includes.iter().any(|s| s == "avatar") {
         return Err(Fallback("create_success avatar_json"));
     }
@@ -1135,7 +1130,9 @@ pub async fn complete_upload_finish(
     let mut includes = Vec::new();
     // an explicit `include[]=preview_url` replaces the implicit `enhanced_preview_url`
     let preview_url = call.params.array("include").iter().any(|s| s == "preview_url");
-    if !preview_url && matches!(
+    if preview_url {
+        includes.push("preview_url".to_string());
+    } else if matches!(
         att.context_type.as_deref(),
         Some("User" | "Course" | "Group")
     ) {
@@ -1178,6 +1175,7 @@ pub async fn complete_upload_finish(
     } else {
         None
     };
+    let enc_key = call.ctx.app.encryption_keys.first().map(String::as_str);
     let mut map = pflags
         .settle(&env, |features| {
             let p = Policy::new(&facts, features, now);
@@ -1194,6 +1192,7 @@ pub async fn complete_upload_finish(
                     omit_verifier_in_app: true,
                     in_app,
                     blueprint_course_id: bp_course,
+                    encryption_key: enc_key,
                     ..AttachmentOpts::default()
                 },
             )
@@ -1202,15 +1201,59 @@ pub async fn complete_upload_finish(
         .map_err(crate::api::raised::db_err)?
         .map_err(|u| Fallback(u.0))?;
 
-    if preview_url {
-        // `canvadoc_url` is nil while Canvadocs is off (checked before the upload completed)
-        map.insert("preview_url".into(), Value::Null);
-    }
-    // `doc_preview_json(@attachment)` adds `canvadoc_session_url: null` when unlocked (no canvadocs).
+    // `doc_preview_json(@attachment)` adds `canvadoc_session_url` when unlocked.
     if map.get("locked_for_user") != Some(&Value::Bool(true)) {
-        map.insert("canvadoc_session_url".into(), Value::Null);
+        let iwork = pflags
+            .settle(&env, |features| {
+                let p = Policy::new(&facts, features, now);
+                p.feature_enabled(AccountId(domain_root), "docviewer_enable_iwork_files")
+            })
+            .await
+            .map_err(crate::api::raised::db_err)?;
+        let url = doc_preview_canvadoc_url(
+            &arows,
+            &att,
+            viewer,
+            iwork,
+            enc_key,
+            call.params.get("access_token"),
+        );
+        map.insert("canvadoc_session_url".into(), url.map_or(Value::Null, Value::String));
     }
     Ok(call.json(Value::Object(map)))
+}
+
+/// `Attachment#canvadoc_url(user, {}, access_token:)` using preloaded [`AttachmentRows`].
+pub(crate) fn doc_preview_canvadoc_url(
+    arows: &AttachmentRows,
+    att: &AttachmentRow,
+    viewer: Option<i64>,
+    iwork_enabled: bool,
+    encryption_key: Option<&str>,
+    query_access_token: Option<&str>,
+) -> Option<String> {
+    if arows.canvadocs_enabled != Some(true) {
+        return None;
+    }
+    let for_sub = att
+        .folder_id
+        .is_some_and(|fid| arows.canvadoc_submission_folders.contains(&fid));
+    if !canvas_serializers::attachment::is_canvadocable(
+        att.content_type.as_deref(),
+        for_sub,
+        iwork_enabled,
+    ) {
+        return None;
+    }
+    let key = encryption_key?;
+    let user_gid = viewer.map(|v| arows.default_shard_id * 10_000_000_000_000 + v);
+    Some(canvas_serializers::attachment::canvadoc_session_url(
+        serde_json::Map::new(),
+        user_gid,
+        att.id,
+        key,
+        query_access_token,
+    ))
 }
 
 // ---------------------------------------------------------------------------

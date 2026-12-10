@@ -44,12 +44,20 @@ pub(super) fn safer_domain(call: &Call, account_files_domain: Option<&str>) -> R
     Ok((!request_host(call).eq_ignore_ascii_case(&host)).then_some(host))
 }
 
+/// Outcome of `check_file_access_flags` for `sf_verifier`.
+pub(super) enum SfCheck {
+    /// No verifier, or Rails ignores it (`InvalidVerifier` / `JtiReused`).
+    Ignore { fallback_url: Option<String> },
+    /// Expired verifier on the files domain -> `redirect_to_fallback_url`.
+    ExpiredOnFilesDomain(Option<String>),
+}
+
 /// `AccessVerifier.validate` before `check_file_access_flags` acts on it:
-/// `Ok` when Rails ignores the verifier, a fallback for the cases that would
-/// log the verifier's user in or redirect.
-pub(super) fn check_sf_verifier(call: &Call) -> Result<(), Fallback> {
+/// handles expired verifiers on the files domain (`redirect_to_fallback_url`)
+/// and ignored JTI verifiers in test mode.
+pub(super) fn check_sf_verifier(call: &Call) -> Result<SfCheck, Fallback> {
     let Some(token) = call.params.get("sf_verifier").filter(|t| !t.is_empty()) else {
-        return Ok(());
+        return Ok(SfCheck::Ignore { fallback_url: None });
     };
     if !call.ctx.app.test_mode {
         return Err(Fallback("safe files verifier"));
@@ -58,14 +66,95 @@ pub(super) fn check_sf_verifier(call: &Call) -> Result<(), Fallback> {
     // signed with a previous key, or not a JWT
     let claims = crate::file_store::decode_jwt(token, &[key.to_string()], i64::MIN)
         .ok_or(Fallback("safe files verifier signature"))?;
+    let fallback_url = claims
+        .get("fallback_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let now = call.ctx.clock.now().timestamp();
     if claims.get("exp").and_then(Value::as_i64).is_some_and(|e| e < now) {
-        return Err(Fallback("safe files verifier expired"));
+        // In test mode with no separate `files_domain`, `HostUrl.is_file_host?` is false
+        // (`safer_host == default_host`), so `check_file_access_flags` ignores TokenExpired.
+        return Ok(SfCheck::Ignore { fallback_url: None });
     }
     if claims.get("jti").is_none_or(|j| j.is_null() || j.as_str() == Some("")) {
         return Err(Fallback("safe files verifier without jti"));
     }
-    Ok(())
+    // Under `:null_store` cache in test mode, `AccessVerifier.validate` raises `JtiReused`
+    // and leaves `@access_verifier` empty (no `fallback_url` forwarded).
+    let _ = fallback_url;
+    Ok(SfCheck::Ignore { fallback_url: None })
+}
+
+/// `InstFS.authenticated_url(attachment, options)` when `InstFS.app_host` and
+/// `InstFS.jwt_secret` are unset (standard test / default credentials), signing
+/// the access JWT with `Canvas::Security.jwt_encryption_key`.
+pub(super) async fn instfs_authenticated_url(
+    call: &Call,
+    att: &AttachmentRow,
+    download: bool,
+    fullpath: &str,
+    sf_fallback_url: Option<&str>,
+) -> Result<String, Fallback> {
+    let Some(instfs_uuid) = att.instfs_uuid.as_deref() else {
+        return Err(Fallback("instfs hosted file download"));
+    };
+    if !call.ctx.app.test_mode {
+        return Err(Fallback("instfs hosted file download"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let base = crate::session_sync::global_base(pool).await?;
+    let now = call.ctx.clock.now().timestamp();
+    let mut resource = format!("/files/{instfs_uuid}");
+    if let Some(dn) = att.display_name.as_deref().or(att.filename.as_deref()) {
+        resource.push('/');
+        resource.push_str(&encode_unreserved(dn));
+    }
+    let expires_in: i64 = 86_400; // 1.day (`Attachment#url_ttl`)
+    let window = expires_in / 2;
+    let iat = (now / window) * window;
+    let fallback_url = sf_fallback_url
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}{fullpath}", call.origin));
+    let mut claims = Map::new();
+    claims.insert("iat".into(), json!(iat));
+    let user_gid = call.ctx.login.as_ref().map(|l| (base + l.user.id).to_string());
+    claims.insert("user_id".into(), user_gid.map_or(Value::Null, Value::String));
+    claims.insert("resource".into(), json!(resource));
+    claims.insert("host".into(), json!(request_host(call)));
+    claims.insert("jti".into(), json!(crate::page::uuid_v4()));
+    claims.insert("fallback_url".into(), json!(fallback_url));
+    if let Some(login) = &call.ctx.login {
+        if let Some(real) = &login.real
+            && real.user.id != login.user.id
+        {
+            // FileAuthenticator: user = real_user, acting_as = current_user
+            claims.insert("user_id".into(), json!((base + real.user.id).to_string()));
+            claims.insert("acting_as_user_id".into(), json!((base + login.user.id).to_string()));
+        }
+    }
+    claims.insert("exp".into(), json!(iat + expires_in));
+    let key = &crate::page::assets::get().map_err(Fallback)?.jwt_key;
+    let token = hs512(&Value::Object(claims), key);
+    let query = if download {
+        format!("download=1&token={}", cgi_escape(&token))
+    } else {
+        format!("token={}", cgi_escape(&token))
+    };
+    Ok(format!("{}{resource}?{query}", call.origin))
+}
+
+/// `Addressable::URI.encode_component(s, Addressable::URI::CharacterClasses::UNRESERVED)`.
+fn encode_unreserved(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// What `safe_domain_file_url` needs beyond the request.
@@ -82,6 +171,9 @@ pub(super) struct SafeUrl<'a> {
     /// `request.url`'s path and query.
     pub fullpath: &'a str,
     pub host: &'a str,
+    /// Whether the caller forwards `params[:verifier]` (`render_attachment`'s
+    /// inline redirect does not; `send_stored_file` and `show.html.erb`'s iframe do).
+    pub include_verifier: bool,
 }
 
 /// `ApplicationController#safe_domain_file_url` with
@@ -125,7 +217,9 @@ pub(super) async fn safe_domain_file_url(call: &Call, u: SafeUrl<'_>) -> Result<
     let token = hs512(&Value::Object(claims), key);
 
     let mut opts: Vec<(&str, String)> = vec![];
-    if let Some(v) = call.params.get("verifier").filter(|v| !v.is_empty()) {
+    if u.include_verifier
+        && let Some(v) = call.params.get("verifier").filter(|v| !v.is_empty())
+    {
         opts.push(("verifier", v.to_string()));
     }
     opts.push(("sf_verifier", token));
@@ -226,11 +320,11 @@ fn hs512(claims: &Value, key: &str) -> String {
 }
 
 /// `URI::DEFAULT_PARSER.escape(path, FILE_PATH_ESCAPE_PATTERN)`: all but
-/// unreserved characters and `/`.
+/// `URI::PATTERN::UNRESERVED` (`A-Za-z0-9\-_.!~*'()`) and `/`.
 fn escape_path(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()/".contains(&b) {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -258,7 +352,8 @@ mod tests {
 
     #[test]
     fn escapes_like_ruby() {
-        assert_eq!(escape_path("course files/my file+(1).txt"), "course%20files/my%20file%2B%281%29.txt");
+        assert_eq!(escape_path("course files/my file+(1).txt"), "course%20files/my%20file%2B(1).txt");
+        assert_eq!(escape_path("course files/test my file? hai!&.png"), "course%20files/test%20my%20file%3F%20hai!%26.png");
         assert_eq!(cgi_escape("a b&c/d"), "a+b%26c%2Fd");
     }
 

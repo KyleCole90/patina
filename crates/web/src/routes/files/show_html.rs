@@ -60,10 +60,29 @@ struct View {
     verifier: Option<String>,
     /// Inline content: the files domain URL its iframe loads.
     iframe: Option<String>,
+    /// Canvadocs signed session URL when `attachment.canvadocable?` is true.
+    canvadoc_url: Option<String>,
     /// A Google Docs previewable file in a module: viewing it is a module read.
     module_read: bool,
     /// `locked_for?`: the view explains the lock, with a 403.
     lock: Option<Locked>,
+}
+
+/// Deferred module-prerequisite / sequential-progress evaluation, run only
+/// after `Shell::load` and `CourseShell::load` succeed so no fallback can
+/// follow a `context_module_progressions` write.
+struct ModuleEval {
+    att: fdb::AttachmentRow,
+    cid: i64,
+    owner: Owner,
+    verifier: Option<String>,
+    iframe: Option<String>,
+    inline_redirect: Option<String>,
+    canvadoc_url: Option<String>,
+    module_read: bool,
+    course_id: i64,
+    tags: Vec<crate::routes::modules::progression::ItemTag>,
+    initial_lock: AttachmentLock,
 }
 
 enum Locked {
@@ -77,9 +96,19 @@ async fn show_page(req: Req, raw_cid: String, raw_id: String) -> Result<Response
 }
 
 async fn show_page_in(req: Req, owner: Owner, raw_cid: String, raw_id: String) -> Result<Response, Fallback> {
+    show_page_in_opts(req, owner, raw_cid, raw_id, false).await
+}
+
+async fn show_page_in_opts(
+    req: Req,
+    owner: Owner,
+    raw_cid: String,
+    raw_id: String,
+    lookup_by_id: bool,
+) -> Result<Response, Fallback> {
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
-    let view = load(&call, owner, &raw_cid, &raw_id, &fullpath).await;
+    let view = load(&call, owner, &raw_cid, &raw_id, &fullpath, lookup_by_id).await;
     let module_item = call.params.has("module_item_id");
     if module_item && matches!(view, Ok(Loaded::Redirect(_))) {
         // the access log runs on the files domain redirect too
@@ -99,7 +128,13 @@ async fn show_page_in(req: Req, owner: Owner, raw_cid: String, raw_id: String) -
         Loaded::Page(v) => {
             req.ctx.localized = true;
             let (att, module_read) = (v.att.clone(), v.module_read);
-            let res = render(&req, v).await?;
+            let shell = Shell::load(&req).await?;
+            let ctx = match v.owner {
+                Owner::Course => Some(CourseShell::load(&req, &shell, v.cid, &[]).await?),
+                Owner::User => None,
+            };
+            let zone = if v.lock.is_some() { Some(shell.zone()?) } else { None };
+            let res = render(&req, &shell, ctx, zone, v).await?;
             // the page rendered: now its writes, so a fallback can't repeat them
             if module_read && let Some(me) = req.ctx.login.as_ref().map(|l| l.user.id) {
                 // `attachment.context_module_action(@current_user, :read)` in `render_attachment`
@@ -119,22 +154,116 @@ async fn show_page_in(req: Req, owner: Owner, raw_cid: String, raw_id: String) -
             }
             Ok(res)
         }
+        Loaded::NeedsModuleEval(ev) => {
+            // Check every read-only fallback BEFORE `gated_tag_locks_including_pending`
+            // can create/update a `context_module_progressions` row.
+            req.ctx.localized = true;
+            let pool = req.ctx.app.db.default_pool();
+            if ev.module_read && (ev.att.context_type.as_deref() != Some("Course") || ev.att.context_id.is_none()) {
+                return Err(Fallback("files#show HTML module action non-course file"));
+            }
+            if module_item && req.ctx.login.is_some() {
+                if ev.att.context_type.as_deref() != Some("Course") || ev.att.context_id.is_none() {
+                    return Err(Fallback("files#show HTML module item non-course file"));
+                }
+                if canvas_db::settings::plugin_setting(pool, "asset_user_access_logs").await?.is_some() {
+                    return Err(Fallback("asset_user_access_logs plugin"));
+                }
+            }
+            if module_item && ev.inline_redirect.is_some() {
+                return Err(Fallback("files#show HTML module item inline redirect"));
+            }
+            let shell = Shell::load(&req).await?;
+            let ctx = match ev.owner {
+                Owner::Course => Some(CourseShell::load(&req, &shell, ev.cid, &[]).await?),
+                Owner::User => None,
+            };
+            let zone = shell.zone()?;
+            let viewer = req.ctx.login.as_ref().map(|l| l.user.id);
+            let locked_by_module = match viewer {
+                Some(uid) => {
+                    let locks = crate::routes::modules::progression::gated_tag_locks_including_pending(
+                        &req.ctx,
+                        ev.course_id,
+                        uid,
+                        &ev.tags,
+                        true,
+                    )
+                    .await?;
+                    ev.tags.iter().all(|t| locks.get(&t.tag_id).copied().unwrap_or(true))
+                }
+                None => true,
+            };
+            if !locked_by_module && let Some(url) = ev.inline_redirect {
+                let mut res = crate::redirect::found(&url);
+                let h = res.headers_mut();
+                h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+                h.insert("cache-control", HeaderValue::from_static("no-store"));
+                h.insert("pragma", HeaderValue::from_static("no-cache"));
+                return Ok(res);
+            }
+            let lock = if locked_by_module {
+                let folder_locked = match ev.att.folder_id {
+                    Some(fid) => fdb::folder_by_id(pool, fid)
+                        .await
+                        .map_err(crate::api::raised::db_err)?
+                        .filter(|f| f.locked.unwrap_or(false))
+                        .map(|f| f.name.unwrap_or_default()),
+                    None => None,
+                };
+                match folder_locked {
+                    Some(name) => Some(Locked::Folder(name)),
+                    None => Some(Locked::Item(ev.initial_lock)),
+                }
+            } else {
+                None
+            };
+            let is_locked = lock.is_some();
+            let (att, module_read) = (ev.att.clone(), ev.module_read);
+            let view = View {
+                att: ev.att,
+                cid: ev.cid,
+                owner: ev.owner,
+                verifier: ev.verifier,
+                iframe: if is_locked { None } else { ev.iframe },
+                canvadoc_url: ev.canvadoc_url,
+                module_read,
+                lock,
+            };
+            let res = render(&req, &shell, ctx, Some(zone), view)
+                .await
+                .map_err(Fallback::after_write)?;
+            if !is_locked && module_read && let Some(me) = viewer {
+                if let Some(course) = att.context_id.filter(|_| att.context_type.as_deref() == Some("Course")) {
+                    crate::routes::discussions::module_action::context_module_action(
+                        &req.ctx,
+                        course,
+                        me,
+                        &[("Attachment", att.id)],
+                        crate::routes::discussions::module_action::ModuleAction::Read,
+                    )
+                    .await
+                    .map_err(Fallback::after_write)?;
+                }
+            }
+            if module_item {
+                log_module_item_access(&req.ctx, &att)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
+            Ok(res)
+        }
         Loaded::NotFound(course) => not_found(&req, course).await,
         Loaded::Redirect(_) => unreachable!(),
     }
 }
 
-/// `log_attachment_access(@attachment) if params[:module_item_id]`: the
-/// after_action's `AssetUserAccess.log` in the file's own context.
-async fn log_module_item_access(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow) -> Result<(), Fallback> {
+pub(super) async fn log_course_attachment_access(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow) -> Result<(), Fallback> {
     let Some(login) = &ctx.login else { return Ok(()) };
     if att.context_type.as_deref() != Some("Course") {
         return Err(Fallback("files#show HTML module item non-course file"));
     }
     let pool = ctx.app.db.default_pool();
-    if canvas_db::settings::plugin_setting(pool, "asset_user_access_logs").await?.is_some() {
-        return Err(Fallback("asset_user_access_logs plugin"));
-    }
     let cid = att.context_id.ok_or(Fallback("files#show HTML module item context"))?;
     let course = canvas_db::page_env_store::course_env(pool, cid).await?.ok_or(Fallback("files#show HTML module item context"))?;
     let me = login.user.id;
@@ -154,6 +283,19 @@ async fn log_module_item_access(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow)
     )
     .await?;
     Ok(())
+}
+
+/// `log_attachment_access(@attachment) if params[:module_item_id]`: the
+/// after_action's `AssetUserAccess.log` in the file's own context.
+async fn log_module_item_access(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow) -> Result<(), Fallback> {
+    if ctx.login.is_none() {
+        return Ok(());
+    }
+    let pool = ctx.app.db.default_pool();
+    if canvas_db::settings::plugin_setting(pool, "asset_user_access_logs").await?.is_some() {
+        return Err(Fallback("asset_user_access_logs plugin"));
+    }
+    log_course_attachment_access(ctx, att).await
 }
 
 /// `rescue_action_in_public` for RecordNotFound: `shared/errors/404_message`
@@ -197,14 +339,31 @@ async fn not_found(req: &Req, course: Option<i64>) -> Result<Response, Fallback>
 
 enum Loaded {
     Page(View),
+    NeedsModuleEval(Box<ModuleEval>),
     /// No such file in the context (a course's id, for its context).
     NotFound(Option<i64>),
     /// Inline content off to the safe files domain, which sends the browser back with `fd_cookie_set`.
     Redirect(String),
 }
 
-async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: &str) -> Result<Loaded, Fallback> {
-    for p in ["sf_verifier", "module_item_id", "download", "preview", "inline", "verifier", "access_token", "location", "instfs_id"] {
+async fn load(
+    call: &Call,
+    owner: Owner,
+    raw_cid: &str,
+    raw_id: &str,
+    fullpath: &str,
+    lookup_by_id: bool,
+) -> Result<Loaded, Fallback> {
+    match super::safe_domain::check_sf_verifier(call)? {
+        super::safe_domain::SfCheck::Ignore { .. } => {}
+        super::safe_domain::SfCheck::ExpiredOnFilesDomain(Some(url)) => {
+            return Ok(Loaded::Redirect(url));
+        }
+        super::safe_domain::SfCheck::ExpiredOnFilesDomain(None) => {
+            return Err(Fallback("files#show HTML unauthorized"));
+        }
+    }
+    for p in ["module_item_id", "download", "preview", "inline", "verifier", "access_token", "location", "instfs_id"] {
         // the owner's own files keep a `verifier` in their links; a course
         // file opened from a module only logs the access too
         let allowed = (owner == Owner::User && p == "verifier") || (owner == Owner::Course && p == "module_item_id");
@@ -214,13 +373,20 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
     }
     let cid = parse_numeric_id(raw_cid)?;
     let id = parse_numeric_id(raw_id)?;
-    if owner == Owner::User && viewer_id(call) != Some(cid) {
+    let viewer = viewer_id(call);
+    let logged_out_other_user = owner == Owner::User && viewer.is_none();
+    if owner == Owner::User && viewer != Some(cid) && !logged_out_other_user {
         return Err(Fallback("files#show HTML another user's files"));
     }
     let verifier = call.params.get("verifier").filter(|v| !v.is_empty()).map(str::to_string);
     let pool = call.ctx.app.db.default_pool();
     let kind = if owner == Owner::User { "User" } else { "Course" };
-    let Some(att) = fdb::attachment_or_replacement(pool, kind, cid, id).await? else {
+    let att_opt = if lookup_by_id || (owner == Owner::User && (viewer.is_none() || viewer == Some(cid))) {
+        fdb::attachment_by_id(pool, id).await?
+    } else {
+        fdb::attachment_or_replacement(pool, kind, cid, id).await?
+    };
+    let Some(att) = att_opt else {
         // `attachment_or_replacement` raises RecordNotFound: the 404 page
         return Ok(Loaded::NotFound((owner == Owner::Course).then_some(cid)));
     };
@@ -237,33 +403,68 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
     if ct.starts_with("video/") || ct.starts_with("audio/") || att.media_entry_id.is_some() {
         return Err(Fallback("files#show HTML media"));
     }
-    if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "canvadocs").await? {
-        return Err(Fallback("files#show HTML canvadocs"));
-    }
     let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let canvadocs_on = fdb::canvadocs_plugin_enabled(pool).await?;
     let services = canvas_db::accounts::layout(pool, domain_root.0).await?.and_then(|a| a.allowed_services);
-    // `context_module_action(@current_user, :read)` only matters for a file in a module
-    let module_read = google_docs_previewable(services.as_deref(), ct) && fdb::attachment_has_module_tags(pool, att.id).await?;
     if matches!(att.workflow_state.as_deref(), Some("pending_upload" | "processing")) {
         return Err(Fallback("files#show HTML preview processing"));
     }
-    let viewer = viewer_id(call);
     let now = call.ctx.clock.now_naive();
     let mut perm = FilePerm::load(call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
     if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), None, "read", domain_root, now).await? {
         return Err(Fallback("files#show HTML unauthorized"));
     }
+    let canvadoc_url = if canvadocs_on {
+        let for_sub = match att.folder_id {
+            Some(fid) => !fdb::canvadoc_submission_folder_ids(pool, &[fid]).await?.is_empty(),
+            None => false,
+        };
+        let iwork = perm
+            .ask(|p| p.feature_enabled(domain_root, "docviewer_enable_iwork_files"))
+            .await?;
+        if canvas_serializers::attachment::is_canvadocable(att.content_type.as_deref(), for_sub, iwork) {
+            let key = call
+                .ctx
+                .app
+                .encryption_keys
+                .first()
+                .ok_or(Fallback("files#show HTML canvadocs"))?;
+            let shard = canvas_db::default_shard_id(pool).await?;
+            let user_gid = viewer.map(|v| shard * 10_000_000_000_000 + v);
+            let mut entries = serde_json::Map::new();
+            entries.insert("anonymous_instructor_annotations".into(), serde_json::Value::Null);
+            entries.insert("enable_annotations".into(), serde_json::Value::Null);
+            entries.insert("submission_id".into(), serde_json::Value::Null);
+            Some(canvas_serializers::attachment::canvadoc_session_url(
+                entries,
+                user_gid,
+                att.id,
+                key,
+                call.params.get("access_token"),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // `context_module_action(@current_user, :read)` only matters for a file in a module
+    let module_read = (canvadoc_url.is_some() || google_docs_previewable(services.as_deref(), ct))
+        && fdb::attachment_has_module_tags(pool, att.id).await?;
+    let inline_content = inline_content && canvadoc_url.is_none();
     // `locked_for?(@current_user, check_policies: true)`
     let me = viewer.map(canvas_policy::ids::UserId);
     let lock = perm
         .ask(|p| p.facts.files.attachments.get(&att.id).and_then(|pa| p.attachment_locked_for(pa, me, true)))
         .await?;
-    if matches!(lock, Some(AttachmentLock::ContextModule { complex: true, .. })) {
-        return Err(Fallback("files#show HTML locked by module prerequisites"));
-    }
+    let complex_lock = if matches!(lock, Some(AttachmentLock::ContextModule { complex: true, .. })) {
+        lock.clone()
+    } else {
+        None
+    };
     // `@attachment.folder.locked?` picks the view's message
     let folder_locked = match att.folder_id {
-        Some(fid) if lock.is_some() => perm
+        Some(fid) if lock.is_some() && complex_lock.is_none() => perm
             .ask(|p| p.facts.files.folders.get(&fid).is_some_and(|f| p.folder_locked(f)))
             .await?
             .then_some(fid),
@@ -277,8 +478,11 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
         }
         (Some(l), None) => Some(Locked::Item(l)),
     };
-    if owner == Owner::User && (!inline_content || lock.is_some()) {
-        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, module_read, lock }));
+    if complex_lock.is_none() && owner == Owner::User && (!inline_content || lock.is_some()) {
+        if logged_out_other_user {
+            return Err(Fallback("files#show HTML another user's files"));
+        }
+        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, canvadoc_url, module_read, lock }));
     }
     let course = if owner == Owner::User { None } else { Some(canvas_flags::Target::load(&perm.env, canvas_db::feature_flags::ContextRef::Course(cid))
         .await
@@ -289,21 +493,45 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
             return Err(Fallback("files#show HTML study_assist"));
         }
     }
-    if lock.is_some() {
+    if complex_lock.is_none() && lock.is_some() {
         // `render :show, status: :forbidden`, before the files domain redirect
-        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, module_read, lock }));
+        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, canvadoc_url, module_read, lock }));
     }
-    if inline_content {
+    let (iframe, inline_redirect) = if inline_content {
         let files_domain = perm.facts.accounts.get(&domain_root).and_then(|a| a.settings.str("files_domain"));
         let safer = super::safe_domain::safer_domain(call, files_domain)?;
-        if att.context_type.as_deref() != Some(kind) || att.context_id != Some(cid) {
-            return Err(Fallback("files#show HTML inline content"));
-        }
-        let host = match safer {
-            Some(h) if !call.params.has("fd_cookie_set") => h,
+        let prefix = if owner == Owner::User { "users" } else { "courses" };
+        let ctx_matches = att.context_type.as_deref() == Some(kind) && att.context_id == Some(cid);
+        let relative = ctx_matches.then_some((prefix, cid));
+        match safer {
+            Some(h) if !call.params.has("fd_cookie_set") => {
+                let query = fullpath.split_once('?').map(|(_, q)| q).unwrap_or("");
+                let return_url = format!("{}{fullpath}{}fd_cookie_set=1", call.origin, if query.is_empty() { "?" } else { "&" });
+                let url = super::safe_domain::safe_domain_file_url(
+                    call,
+                    super::safe_domain::SafeUrl {
+                        att: &att,
+                        permission: Some(&["read"]),
+                        fallback: None,
+                        download: false,
+                        return_url: Some(return_url),
+                        relative,
+                        fullpath,
+                        host: &h,
+                        include_verifier: false,
+                    },
+                )
+                .await?;
+                if module_read {
+                    return Err(Fallback("files#show HTML google docs preview in a module redirect"));
+                }
+                (None, Some(url))
+            }
             // the files domain set its cookie: render the iframe onto it
             _ => {
-                let prefix = if owner == Owner::User { "users" } else { "courses" };
+                if logged_out_other_user {
+                    return Err(Fallback("files#show HTML another user's files"));
+                }
                 let mut download = format!("/{prefix}/{cid}/files/{}/download?download_frd=1", att.id);
                 if let Some(v) = &verifier {
                     download.push_str(&format!("&verifier={}", urlencode(v)));
@@ -316,45 +544,62 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
                         fallback: Some(download),
                         download: false,
                         return_url: None,
-                        relative: Some((prefix, cid)),
+                        relative,
                         fullpath,
                         host: &super::safe_domain::file_host(call),
+                        include_verifier: true,
                     },
                 )
                 .await?;
-                return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: Some(src), module_read, lock: None }));
+                (Some(src), None)
             }
-        };
-        let query = fullpath.split_once('?').map(|(_, q)| q).unwrap_or("");
-        let return_url = format!("{}{fullpath}{}fd_cookie_set=1", call.origin, if query.is_empty() { "?" } else { "&" });
-        let url = super::safe_domain::safe_domain_file_url(
-            call,
-            super::safe_domain::SafeUrl {
-                att: &att,
-                permission: Some(&["read"]),
-                fallback: None,
-                download: false,
-                return_url: Some(return_url),
-                relative: Some((if owner == Owner::User { "users" } else { "courses" }, cid)),
-                fullpath,
-                host: &host,
-            },
-        )
-        .await?;
-        if module_read {
-            return Err(Fallback("files#show HTML google docs preview in a module redirect"));
         }
+    } else {
+        (None, None)
+    };
+    if let Some(initial_lock) = complex_lock {
+        let tags = perm.facts.files.attachment_module_tags.get(&att.id).map(Vec::as_slice).unwrap_or(&[]);
+        let Some(course_id) = tags.first().map(|t| t.course_id.0) else {
+            return Err(Fallback("files#show HTML locked by module prerequisites"));
+        };
+        if tags.iter().any(|t| t.course_id.0 != course_id) {
+            return Err(Fallback("files#show HTML locked by module prerequisites"));
+        }
+        let items: Vec<crate::routes::modules::progression::ItemTag> = tags
+            .iter()
+            .map(|t| crate::routes::modules::progression::ItemTag {
+                tag_id: t.tag_id,
+                context_module_id: t.module_id,
+                position: t.position,
+            })
+            .collect();
+        return Ok(Loaded::NeedsModuleEval(Box::new(ModuleEval {
+            att,
+            cid,
+            owner,
+            verifier,
+            iframe,
+            inline_redirect,
+            canvadoc_url,
+            module_read,
+            course_id,
+            tags: items,
+            initial_lock,
+        })));
+    }
+    if let Some(url) = inline_redirect {
         return Ok(Loaded::Redirect(url));
     }
-    Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, module_read, lock: None }))
+    Ok(Loaded::Page(View { att, cid, owner, verifier, iframe, canvadoc_url, module_read, lock: None }))
 }
 
-async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
-    let shell = Shell::load(req).await?;
-    let ctx = match v.owner {
-        Owner::Course => Some(CourseShell::load(req, &shell, v.cid, &[]).await?),
-        Owner::User => None,
-    };
+async fn render(
+    req: &Req,
+    shell: &Shell,
+    ctx: Option<CourseShell>,
+    zone: Option<crate::routes::calendar::tz::CalTz>,
+    v: View,
+) -> Result<Response, Fallback> {
     let att = &v.att;
     let name = att.display_name.clone().unwrap_or_default();
     let prefix = if v.owner == Owner::User { "users" } else { "courses" };
@@ -395,9 +640,13 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
             None,
         )
     } else {
+        let cd_attr = match &v.canvadoc_url {
+            Some(u) => format!("data-canvadoc_session_url=\"{}\" ", h(u)),
+            None => String::new(),
+        };
         (
             format!(
-                "<div id=\"doc_preview\" data-attachment_name=\"{}\" data-attachment_id=\"{}\" data-mimetype=\"{}\" data-attachment_view_inline_ping_url=\"{}://{}{base}/inline_view{ping_q}\"></div>",
+                "<div id=\"doc_preview\" {cd_attr}data-attachment_name=\"{}\" data-attachment_id=\"{}\" data-mimetype=\"{}\" data-attachment_view_inline_ping_url=\"{}://{}{base}/inline_view{ping_q}\"></div>",
                 h(&name),
                 att.id,
                 h(ct),
@@ -427,7 +676,10 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
                     // `lock_explanation` adds `js_bundle :prerequisites_lookup`
                     js_bundles.push("prerequisites_lookup");
                 }
-                let zone = shell.zone()?;
+                let zone = match zone {
+                    Some(z) => z,
+                    None => shell.zone()?,
+                };
                 let text = canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
                     canvas_serializers::locked_for::lock_explanation(&info, "file", course, &shell.base_url, now)
                 })
@@ -503,7 +755,7 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
             }
         }
     };
-    let mut res = page::render(req, &shell, page).await?;
+    let mut res = page::render(req, shell, page).await?;
     if v.lock.is_some() {
         *res.status_mut() = axum::http::StatusCode::FORBIDDEN;
     }
@@ -567,16 +819,34 @@ pub(super) async fn bare_file_show_html(
     raw_id: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    for p in ["sf_verifier", "module_item_id", "inline", "verifier", "access_token", "location", "instfs_id", "replacement_chain_context_type"] {
+    for p in ["module_item_id", "inline", "verifier", "access_token", "location", "instfs_id", "replacement_chain_context_type"] {
         if req.params.has(p) {
             return Err(Fallback("files#show bare HTML special param"));
         }
     }
     let id = parse_numeric_id(&raw_id)?;
+    let me = req.ctx.login.as_ref().map(|l| l.user.id);
+    let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
+    let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
+    match super::safe_domain::check_sf_verifier(&call)? {
+        super::safe_domain::SfCheck::Ignore { .. } => {}
+        super::safe_domain::SfCheck::ExpiredOnFilesDomain(Some(url)) => {
+            let mut res = crate::redirect::found(&url);
+            let h = res.headers_mut();
+            h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+            h.insert("cache-control", HeaderValue::from_static("no-store"));
+            h.insert("pragma", HeaderValue::from_static("no-cache"));
+            return Ok(res);
+        }
+        super::safe_domain::SfCheck::ExpiredOnFilesDomain(None) => {
+            return Err(Fallback("files#show HTML unauthorized"));
+        }
+    }
+    let pool = call.ctx.app.db.default_pool();
     // `Attachment.find` raises RecordNotFound, the viewer as `@context`
-    let Some(att) = fdb::attachment_by_id(req.ctx.app.db.default_pool(), id).await? else {
+    let Some(att) = fdb::attachment_by_id(pool, id).await? else {
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
-            ctx: req.ctx.login.as_ref().map(|l| ("User", l.user.id)),
+            ctx: me.map(|uid| ("User", uid)),
             tab: Some("files"),
             robots_noindex: true,
             ..Default::default()
@@ -585,31 +855,28 @@ pub(super) async fn bare_file_show_html(
     if att.file_state.as_deref() == Some("deleted") {
         return Err(Fallback("files#show bare HTML deleted file"));
     }
-    let me = req.ctx.login.as_ref().map(|l| l.user.id);
-    if let Some(me) = me
-        && att.context_type.as_deref() == Some("User")
-        && att.context_id == Some(me)
-    {
-        return show_page_in(req, Owner::User, me.to_string(), raw_id).await;
-    }
-    let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
-    let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let now = call.ctx.clock.now_naive();
-    let pool = call.ctx.app.db.default_pool();
     let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
     let can_read = check_attachment_access(pool, &mut perm, &att, me, None, None, "read", domain_root, now).await?;
-    if can_read {
-        return Err(Fallback("files#show bare HTML outside the viewer's files"));
-    }
     let Call { ctx, params, .. } = call;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
+    if can_read {
+        if let Some(me) = me {
+            return show_page_in_opts(req, Owner::User, me.to_string(), raw_id, true).await;
+        }
+        return Err(Fallback("files#show bare HTML outside the viewer's files"));
+    }
     if me.is_none() {
         let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
-        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie)
-            .map(crate::routes::auth::login_redirect::no_cache);
+        let mut res = crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie)
+            .map(crate::routes::auth::login_redirect::no_cache)?;
+        res.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+        return Ok(res);
     }
     let shell = Shell::load(&req).await?;
     // `get_context` makes the viewer the implicit context of `/files/:id`
-    crate::routes::groups_collab::pages::render_unauthorized_user_context(&req, &shell, &headers, me.unwrap_or_default()).await
+    let mut res = crate::routes::groups_collab::pages::render_unauthorized_user_context(&req, &shell, &headers, me.unwrap_or_default()).await?;
+    res.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    Ok(res)
 }

@@ -286,18 +286,23 @@ async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw
     let (parts, body) = req.into_parts();
     let again = parts.clone();
     let mut res = api::serve(app.clone(), Request::from_parts(parts, body), move |call| async move {
+        let mut ctx_spec: Option<(&'static str, String)> = None;
         if let Some(raw) = question_id {
             if question(&call, &raw).await?.is_none() {
                 return Err(not_found_in_tab());
             }
-            if call.ctx.login.is_some() {
+            if mode == Show::Inline || !download {
                 return Err(Fallback("files#show in an assessment question"));
             }
-        }
-        if mode == Show::Inline || !download {
+            if call.ctx.login.is_some() {
+                ctx_spec = Some(("AssessmentQuestion", raw));
+            }
+        } else if mode == Show::Inline || !download {
             return Err(Fallback("files#show page with no context"));
         }
-        if let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) {
+        if ctx_spec.is_none()
+            && let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id)
+        {
             let id = parse_numeric_id(&raw_file)?;
             let pool = call.ctx.app.db.default_pool();
             if let Some(att) = fdb::attachment_by_id(pool, id).await? {
@@ -309,7 +314,7 @@ async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw
                 }
             }
         }
-        file_download_with_cors(call, None, Some(raw_file), fullpath, origin).await
+        file_download_with_cors(call, ctx_spec, Some(raw_file), fullpath, origin).await
     })
     .await;
     if let Some(m) = res.extensions_mut().get_mut::<ErrorAt>() {

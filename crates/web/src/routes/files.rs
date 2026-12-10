@@ -678,6 +678,43 @@ impl<'a> FilePerm<'a> {
             .await
             .map_err(crate::api::raised::db_err)
     }
+
+    async fn course_grants_any(
+        &mut self,
+        course: CourseId,
+        viewer: Option<UserId>,
+        rights: &[&str],
+    ) -> Result<bool, Fallback> {
+        if self.facts.courses.contains_key(&course) {
+            return self
+                .ask(|p| {
+                    let c = &p.facts.courses[&course];
+                    rights.iter().any(|r| p.grants(c, viewer, r))
+                })
+                .await;
+        }
+        let mut scope = FilesScope {
+            courses: vec![course],
+            users: viewer.into_iter().collect(),
+            ..FilesScope::default()
+        };
+        scope.accounts.extend(self.env.site_admin_id.map(AccountId));
+        scope
+            .accounts
+            .extend(self.env.domain_root_account_id.map(AccountId));
+        let facts = load_files(self.env.pool, &scope).await?;
+        let now = self.now;
+        self.flags
+            .settle(&self.env, |features| {
+                let p = Policy::new(&facts, features, now);
+                facts
+                    .courses
+                    .get(&course)
+                    .is_some_and(|c| rights.iter().any(|r| p.grants(c, viewer, r)))
+            })
+            .await
+            .map_err(crate::api::raised::db_err)
+    }
 }
 
 fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
@@ -991,6 +1028,7 @@ async fn render_attachment_list(
     let arows = AttachmentRows::load(pool, &need, domain_root).await?;
     let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
     let in_app_flag = in_app(call);
+    let enc_key = call.ctx.app.encryption_keys.first().map(String::as_str);
     let mut out = Vec::with_capacity(ids.len());
     for aid in ids {
         let obj = perm
@@ -1010,6 +1048,7 @@ async fn render_attachment_list(
                         omit_verifier_in_app,
                         in_app: in_app_flag,
                         blueprint_course_id,
+                        encryption_key: enc_key,
                         ..AttachmentOpts::default()
                     },
                 )
@@ -1072,6 +1111,7 @@ async fn single_attachment_obj(
     let arows = AttachmentRows::load(pool, &need, domain_root).await?;
     let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
     let in_app_flag = in_app(call);
+    let enc_key = call.ctx.app.encryption_keys.first().map(String::as_str);
     let mut retried = false;
     let mut obj = loop {
         let r = perm
@@ -1089,6 +1129,7 @@ async fn single_attachment_obj(
                     omit_verifier_in_app,
                     in_app: in_app_flag,
                     blueprint_course_id,
+                    encryption_key: enc_key,
                     ..AttachmentOpts::default()
                 },
             )
@@ -5069,7 +5110,7 @@ pub(super) fn apply_limited_cors(headers: &mut axum::http::HeaderMap, origin: Op
 use crate::page::error_pages::ErrorAt as UnauthorizedPage;
 
 fn unauthorized_page_marker(ctx: Option<(&'static str, i64)>) -> Response {
-    marker(UnauthorizedPage { ctx, tab: Some("files"), js_env_from_view: true, login_no_store: true, ..Default::default() })
+    marker(UnauthorizedPage { ctx, tab: Some("files"), robots_noindex: true, js_env_from_view: true, login_no_store: true, ..Default::default() })
 }
 
 /// [`unauthorized_page_marker`] for `folders#show` (no active tab).
@@ -5129,6 +5170,12 @@ pub(crate) async fn render_unauthorized_marker(
         if k.as_str().starts_with("access-control-") {
             page.headers_mut().insert(k.clone(), v.clone());
         }
+    }
+    if marked.robots_noindex && page.extensions().get::<crate::proxy::Proxied>().is_none() {
+        page.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-robots-tag"),
+            HeaderValue::from_static("noindex, nofollow"),
+        );
     }
     page
 }
@@ -5337,13 +5384,46 @@ async fn file_download_action(
     fullpath: String,
     file_path: Option<String>,
 ) -> Outcome {
-    safe_domain::check_sf_verifier(&call)?;
+    let sf_fallback_url = match safe_domain::check_sf_verifier(&call)? {
+        safe_domain::SfCheck::Ignore { fallback_url } => fallback_url,
+        safe_domain::SfCheck::ExpiredOnFilesDomain(Some(url)) => {
+            let mut res = crate::redirect::found(&url);
+            let h = res.headers_mut();
+            h.insert(
+                axum::http::header::HeaderName::from_static("x-robots-tag"),
+                HeaderValue::from_static("noindex, nofollow"),
+            );
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+            return Ok(res);
+        }
+        safe_domain::SfCheck::ExpiredOnFilesDomain(None) => {
+            return Ok(unauthorized_page_marker(None));
+        }
+    };
     let store = LocalStore::from_env(call.ctx.app.test_mode)?;
     let pool = call.ctx.app.db.default_pool();
 
-    let ctx_kind = ctx_spec.as_ref().map(|(k, _)| *k);
+    let mut ctx_kind = ctx_spec.as_ref().map(|(k, _)| *k);
     let mut ctx_spec_parsed: Option<(&'static str, i64)> = None;
     let att = match ctx_spec {
+        Some(("AssessmentQuestion", cid)) => {
+            let qid = parse_numeric_id(&cid)?;
+            ctx_spec_parsed = Some(("AssessmentQuestion", qid));
+            let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback("download missing id"))?)?;
+            match fdb::attachment_or_replacement(pool, "AssessmentQuestion", qid, id).await? {
+                Some(a) => a,
+                None => {
+                    return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+                        ctx: None,
+                        no_context: true,
+                        tab: Some("files"),
+                        robots_noindex: true,
+                        ..Default::default()
+                    }));
+                }
+            }
+        }
         Some((kind, cid)) => {
             let rctx = match resolve_context(&call, kind, &cid).await? {
                 Ok(c) => c,
@@ -5414,19 +5494,45 @@ async fn file_download_action(
                 }
             } else {
                 let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback("download missing id"))?)?;
-                match fdb::attachment_or_replacement(pool, rctx.context_type, rctx.context_id, id)
-                    .await?
-                {
-                    Some(a) => a,
-                    // `attachment_or_replacement` raises RecordNotFound in the context
-                    None => {
-                        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
-                            ctx: ctx_spec_parsed,
-                            tab: Some("files"),
-                            robots_noindex: true,
-                            student_view: true,
-                            ..Default::default()
-                        }));
+                let viewer = viewer_id(&call);
+                // `if @context.nil? || @current_user.nil? || @context == @current_user`
+                if viewer.is_none() || (rctx.context_type == "User" && viewer == Some(rctx.context_id)) {
+                    match fdb::attachment_by_id(pool, id).await? {
+                        Some(a) => {
+                            let keep_ctx = (rctx.context_type == "User" && viewer == Some(rctx.context_id))
+                                || (a.context_type.as_deref() == Some(rctx.context_type)
+                                    && a.context_id == Some(rctx.context_id));
+                            if !keep_ctx {
+                                ctx_spec_parsed = None;
+                                ctx_kind = None;
+                            }
+                            a
+                        }
+                        None => {
+                            return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+                                ctx: ctx_spec_parsed,
+                                tab: Some("files"),
+                                robots_noindex: true,
+                                student_view: true,
+                                ..Default::default()
+                            }));
+                        }
+                    }
+                } else {
+                    match fdb::attachment_or_replacement(pool, rctx.context_type, rctx.context_id, id)
+                        .await?
+                    {
+                        Some(a) => a,
+                        // `attachment_or_replacement` raises RecordNotFound in the context
+                        None => {
+                            return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+                                ctx: ctx_spec_parsed,
+                                tab: Some("files"),
+                                robots_noindex: true,
+                                student_view: true,
+                                ..Default::default()
+                            }));
+                        }
                     }
                 }
             }
@@ -5518,18 +5624,47 @@ async fn file_download_action(
             ))
     {
         true
-    } else if inline_content && !download_frd {
+    } else if inline_content && !download_frd && ctx_kind != Some("AssessmentQuestion") {
         if file_path.is_none() && call.params.has("wrap") {
-            return Err(Fallback("inline wrap redirect"));
+            let target = match ctx_spec_parsed {
+                Some(("Course", cid)) => format!("{}/courses/{cid}/files/{}", call.origin, att.id),
+                Some(("Group", gid)) => format!("{}/groups/{gid}/files/{}", call.origin, att.id),
+                Some(("User", uid)) => format!("{}/users/{uid}/files/{}", call.origin, att.id),
+                Some(("Account", aid)) => format!("{}/accounts/{aid}/files/{}", call.origin, att.id),
+                _ => format!("{}/files/{}", call.origin, att.id),
+            };
+            let mut res = crate::redirect::found(&target);
+            let h = res.headers_mut();
+            h.insert(
+                axum::http::header::HeaderName::from_static("x-robots-tag"),
+                HeaderValue::from_static("noindex, nofollow"),
+            );
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+            return Ok(res);
         }
         true
     } else {
         false
     };
 
-    // `render_or_redirect_to_stored_file`: off to the safe files domain
-    if let Some(host) = safe_domain::safer_domain(&call, files_domain.as_deref())? {
-        if att.instfs_uuid.is_some() || att.media_entry_id.is_some() {
+    let is_preview = call.params.get("preview").is_some_and(|s| !s.is_empty());
+    let log_course_access = !is_preview
+        && viewer.is_some()
+        && matches!(ctx_spec_parsed, Some(("Course", _)))
+        && att.context_type.as_deref() == Some("Course");
+    if log_course_access
+        && canvas_db::settings::plugin_setting(pool, "asset_user_access_logs")
+            .await?
+            .is_some()
+    {
+        return Err(Fallback("asset_user_access_logs plugin"));
+    }
+
+    // `render_or_redirect_to_stored_file`: build the response before any DB write
+    // so no fallback can follow `asset_user_accesses` logging.
+    let res = if let Some(host) = safe_domain::safer_domain(&call, files_domain.as_deref())? {
+        if att.media_entry_id.is_some() {
             return Err(Fallback("safer files domain redirect"));
         }
         let relative = match (att.context_type.as_deref(), att.context_id, ctx_kind) {
@@ -5538,6 +5673,7 @@ async fn file_download_action(
             (Some("Account"), Some(id), Some("Account")) => Some(("accounts", id)),
             (Some("User"), Some(id), Some("User")) => Some(("users", id)),
             (Some("User"), Some(id), None) if viewer == Some(id) => Some(("users", id)),
+            (_, _, Some("AssessmentQuestion")) => None,
             (_, _, Some(_)) => return Err(Fallback("safer files domain redirect")),
             _ => None,
         };
@@ -5552,6 +5688,7 @@ async fn file_download_action(
                 relative,
                 fullpath: &fullpath,
                 host: &host,
+                include_verifier: true,
             },
         )
         .await?;
@@ -5561,10 +5698,41 @@ async fn file_download_action(
             HeaderValue::from_static("noindex, nofollow"),
         );
         // write-safety: a response header, not a row
-        file_store::set_cache_header(res.headers_mut(), &att, att.filename.as_deref().unwrap_or(""), now);
-        return Ok(res);
+        if att.instfs_uuid.is_none() {
+            file_store::set_cache_header(res.headers_mut(), &att, att.filename.as_deref().unwrap_or(""), now);
+        } else {
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        }
+        res
+    } else if att.instfs_uuid.is_some() {
+        let url = safe_domain::instfs_authenticated_url(
+            &call,
+            &att,
+            !inline,
+            &fullpath,
+            sf_fallback_url.as_deref(),
+        )
+        .await?;
+        let mut res = crate::redirect::found(&url);
+        let h = res.headers_mut();
+        h.insert(
+            axum::http::header::HeaderName::from_static("x-robots-tag"),
+            HeaderValue::from_static("noindex, nofollow"),
+        );
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        res
+    } else {
+        file_store::send_local_file(pool, &store, &att, inline, now).await?
+    };
+
+    if log_course_access {
+        show_html::log_course_attachment_access(&call.ctx, &att)
+            .await
+            .map_err(Fallback::after_write)?;
     }
-    file_store::send_local_file(pool, &store, &att, inline, now).await
+    Ok(res)
 }
 
 async fn course_file_preview(
@@ -5655,10 +5823,6 @@ async fn preview_checks<'a>(
     }
     if att.instfs_uuid.is_some() {
         return Err(Fallback("file_preview instfs"));
-    }
-    // `canvadoc_url` is nil while Canvadocs is off.
-    if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "canvadocs").await? {
-        return Err(Fallback("file_preview canvadocs"));
     }
     Ok((att, rctx, user_id, perm))
 }
@@ -5793,14 +5957,44 @@ async fn file_preview_action(
     let pool = call.ctx.app.db.default_pool();
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let now = call.ctx.clock.now_naive();
-    if fdb::attachment_has_module_tags(pool, att.id).await? {
-        return Err(Fallback("file_preview context_module_action"));
-    }
+    let has_module_tags = fdb::attachment_has_module_tags(pool, att.id).await?;
+    let canvadoc_url = if fdb::canvadocs_plugin_enabled(pool).await? {
+        let for_sub = match att.folder_id {
+            Some(fid) => !fdb::canvadoc_submission_folder_ids(pool, &[fid]).await?.is_empty(),
+            None => false,
+        };
+        let iwork = perm
+            .ask(|p| p.feature_enabled(domain_root, "docviewer_enable_iwork_files"))
+            .await?;
+        if canvas_serializers::attachment::is_canvadocable(att.content_type.as_deref(), for_sub, iwork) {
+            let key = call
+                .ctx
+                .app
+                .encryption_keys
+                .first()
+                .ok_or(Fallback("file_preview canvadocs"))?;
+            let shard = canvas_db::default_shard_id(pool).await?;
+            let user_gid = Some(shard * 10_000_000_000_000 + user_id);
+            Some(canvas_serializers::attachment::canvadoc_session_url(
+                serde_json::Map::new(),
+                user_gid,
+                att.id,
+                key,
+                None,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let ct = att.content_type.as_deref().unwrap_or("");
     let services = canvas_db::accounts::layout(pool, domain_root.0)
         .await?
         .and_then(|a| a.allowed_services);
-    let location = if google_docs_previewable(services.as_deref(), ct) {
+    let location = if let Some(cd_path) = canvadoc_url {
+        format!("{}{cd_path}", call.origin)
+    } else if google_docs_previewable(services.as_deref(), ct) {
         let root_acc = AccountId(att.root_account_id.unwrap_or(domain_root.0));
         if perm
             .ask(|p| p.feature_enabled(root_acc, "file_association_access"))
@@ -5838,8 +6032,26 @@ async fn file_preview_action(
         )
     });
 
-    log_preview_access(&call.ctx, kind, &rctx, &att, user_id).await?;
-    let global_user = canvas_db::default_shard_id(pool).await? * 10_000_000_000_000 + user_id;
+    if has_module_tags
+        && let Some(cid) = att.context_id.filter(|_| att.context_type.as_deref() == Some("Course"))
+    {
+        crate::routes::discussions::module_action::context_module_action(
+            &call.ctx,
+            cid,
+            user_id,
+            &[("Attachment", att.id)],
+            crate::routes::discussions::module_action::ModuleAction::Read,
+        )
+        .await?;
+    }
+    log_preview_access(&call.ctx, kind, &rctx, &att, user_id)
+        .await
+        .map_err(Fallback::after_write)?;
+    let global_user = canvas_db::default_shard_id(pool)
+        .await
+        .map_err(crate::api::raised::db_err)?
+        * 10_000_000_000_000
+        + user_id;
     let mut res = match img_html {
         Some(body) => {
             let mut r = Response::new(Body::from(body));
@@ -6194,17 +6406,12 @@ async fn assessment_question_access(
     if ctype != "Course" {
         return Err(Fallback("unported attachment context_type"));
     }
-    let course = CourseId(cid);
-    if !perm.facts.courses.contains_key(&course) {
-        return Err(Fallback("unported attachment context_type"));
-    }
     let can = perm
-        .ask(|p| {
-            let c = &p.facts.courses[&course];
-            ["manage_assignments_edit", "manage_assignments_add", "manage_assignments_delete"]
-                .iter()
-                .any(|r| p.grants(c, viewer.map(UserId), r))
-        })
+        .course_grants_any(
+            CourseId(cid),
+            viewer.map(UserId),
+            &["manage_assignments_edit", "manage_assignments_add", "manage_assignments_delete"],
+        )
         .await?;
     if !can {
         // `user_can_see_through_quiz_question?`
@@ -6214,6 +6421,54 @@ async fn assessment_question_access(
         return Err(Fallback("assessment question attachment lock"));
     }
     Ok(matches!(access_type, "read" | "download"))
+}
+
+/// `Attachment#can_read_through_assignment?` + `locked_for?` for `context_type == "Assignment"`.
+async fn assignment_context_access(
+    pool: &canvas_db::PgPool,
+    perm: &mut FilePerm<'_>,
+    att: &AttachmentRow,
+    viewer: Option<i64>,
+    access_type: &str,
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    if !matches!(access_type, "read" | "download") {
+        return Ok(false);
+    }
+    let Some(aid) = att.context_id else {
+        return Ok(false);
+    };
+    let Some(course_id) = canvas_db::lti_gates_rows::assignment_course_id(pool, aid).await? else {
+        return Ok(false);
+    };
+    let can_read = if viewer.is_some() && att.user_id == viewer {
+        true
+    } else if let Some(uid) = viewer {
+        let is_grader = perm
+            .course_grants_any(CourseId(course_id), Some(UserId(uid)), &["manage_grades"])
+            .await?;
+        if is_grader {
+            true
+        } else {
+            return Err(Fallback("assignment attachment non-grader access"));
+        }
+    } else {
+        false
+    };
+    if !can_read {
+        return Ok(false);
+    }
+    if access_type == "download" {
+        if att.locked == Some(true)
+            || att.unlock_at.is_some_and(|t| now < t)
+            || att.lock_at.is_some_and(|t| now > t)
+            || att.folder_id.is_some()
+            || att.could_be_locked == Some(true)
+        {
+            return Err(Fallback("assignment attachment lock"));
+        }
+    }
+    Ok(true)
 }
 
 async fn check_attachment_access(
@@ -6281,6 +6536,9 @@ async fn check_attachment_access(
     }
     if att.context_type.as_deref() == Some("AssessmentQuestion") {
         return assessment_question_access(pool, perm, att, viewer, access_type).await;
+    }
+    if att.context_type.as_deref() == Some("Assignment") {
+        return assignment_context_access(pool, perm, att, viewer, access_type, now).await;
     }
     if !matches!(
         att.context_type.as_deref(),

@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::files_store as fdb;
 use canvas_policy::files_facts::{FileContext, FilesScope};
-use canvas_policy::ids::UserId;
+use canvas_policy::ids::{AccountId, UserId};
 use serde_json::{Map, Value, json};
 
 use super::{FilePerm, require_user, unauthorized, viewer_id};
@@ -121,9 +121,17 @@ pub(super) async fn rce_linked_file_instfs_ids(State(app): State<AppState>, req:
         let found = |id: i64| rows.iter().find(|a| a.id == id);
         let replacement_ids: Vec<i64> = rows.iter().filter_map(|a| a.replacement_attachment_id).collect();
         let replacements = fdb::attachments_by_ids(pool, &replacement_ids).await?;
-        if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "canvadocs").await? {
-            return Err(Fallback("rce_linked canvadocs enabled"));
-        }
+        let canvadocs_on = fdb::canvadocs_plugin_enabled(pool).await?;
+        let sub_folders = if canvadocs_on {
+            let fids: Vec<i64> = rows
+                .iter()
+                .chain(replacements.iter())
+                .filter_map(|a| a.folder_id)
+                .collect();
+            fdb::canvadoc_submission_folder_ids(pool, &fids).await?
+        } else {
+            std::collections::HashSet::new()
+        };
         // context -> [(url, attachment)], in first-seen order
         let mut by_context: Vec<(FileContext, Vec<(&str, &fdb::AttachmentRow)>)> = Vec::new();
         for (url, f) in &parsed {
@@ -163,6 +171,12 @@ pub(super) async fn rce_linked_file_instfs_ids(State(app): State<AppState>, req:
             }
         }
         let mut perm = FilePerm::load(&call, scope).await?;
+        let domain_root = AccountId(call.ctx.domain_root_account.id);
+        let iwork = if canvadocs_on {
+            perm.ask(|p| p.feature_enabled(domain_root, "docviewer_enable_iwork_files")).await?
+        } else {
+            false
+        };
         let mut out = Map::new();
         let with_name = match call.params.value("include_display_name") {
             None | Some(Param::Null) | Some(Param::Bool(false)) => false,
@@ -183,7 +197,13 @@ pub(super) async fn rce_linked_file_instfs_ids(State(app): State<AppState>, req:
                 continue;
             }
             for (url, att) in list {
-                let key = if att.media_entry_id.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+                let canvadocable = canvadocs_on
+                    && canvas_serializers::attachment::is_canvadocable(
+                        att.content_type.as_deref(),
+                        att.folder_id.is_some_and(|fid| sub_folders.contains(&fid)),
+                        iwork,
+                    );
+                let key = if att.media_entry_id.as_deref().is_some_and(|m| !m.trim().is_empty()) || canvadocable {
                     "canvas_instfs_ids"
                 } else {
                     "instfs_ids"
