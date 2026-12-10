@@ -230,7 +230,61 @@ async fn execute_action(
         return Err(Fallback("graphql: access token scope check"));
     }
     let user_id = login.user.id;
+    let rc = call.ctx.request_context.clone();
+    let out = execute_authenticated(call, user_id, activity).await?;
+    Ok(stamp_ge_meta(rc.as_ref(), out).await)
+}
 
+/// `GraphQLController#execute`: `RequestContext::Generator.add_meta_header("ge", any_error_occured ? "t" : "f")`.
+async fn stamp_ge_meta(rc: Option<&crate::request_context::RequestContext>, res: Response) -> Response {
+    let Some(rc) = rc else {
+        return res;
+    };
+    if res.status() != axum::http::StatusCode::OK {
+        return res;
+    }
+    let (parts, body) = res.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return Response::from_parts(parts, axum::body::Body::empty());
+    };
+    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+        let has_err = graphql_result_has_errors(&val);
+        rc.add_meta("ge", if has_err { "t" } else { "f" });
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
+fn ruby_json_present(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::Bool(true) | Value::Number(_) => true,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn graphql_result_has_errors(result: &Value) -> bool {
+    if result.get("errors").is_some_and(ruby_json_present) {
+        return true;
+    }
+    result
+        .get("data")
+        .and_then(Value::as_object)
+        .is_some_and(|data| {
+            data.values().any(|v| {
+                v.as_object()
+                    .and_then(|o| o.get("errors"))
+                    .is_some_and(ruby_json_present)
+            })
+        })
+}
+
+async fn execute_authenticated(
+    call: Call,
+    user_id: i64,
+    activity: Option<ActivitySlot>,
+) -> Outcome {
     // 2. Extract query text, operationName, and variables.
     let subject_op = matches!(call.params.get("operationName"), Some("CreateSubmission" | "CreateDiscussionEntry"));
     let vars_param = call.params.value("variables");

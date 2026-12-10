@@ -810,7 +810,51 @@ struct GradingHashes {
     account_grading_status_apollo: String,
     assigned_students_plain: String,
     assigned_students_apollo: String,
+    mark_submission_comments_read_plain: String,
+    mark_submission_comments_read_apollo: String,
 }
+
+const DOC_MARK_SUBMISSION_COMMENTS_READ_PLAIN: &str = r#"
+  mutation MarkSubmissionCommentsRead($commentIds: [ID!]!, $submissionId: ID!) {
+    markSubmissionCommentsRead(
+      input: {submissionCommentIds: $commentIds, submissionId: $submissionId}
+    ) {
+      submissionComments {
+        _id
+      }
+      errors {
+        ...StudentAssignmentError
+      }
+    }
+  }
+  fragment StudentAssignmentError on ValidationError {
+    attribute
+    message
+  }
+"#;
+
+const DOC_MARK_SUBMISSION_COMMENTS_READ_APOLLO: &str = r#"
+  mutation MarkSubmissionCommentsRead($commentIds: [ID!]!, $submissionId: ID!) {
+    markSubmissionCommentsRead(
+      input: {submissionCommentIds: $commentIds, submissionId: $submissionId}
+    ) {
+      submissionComments {
+        _id
+        __typename
+      }
+      errors {
+        ...StudentAssignmentError
+        __typename
+      }
+      __typename
+    }
+  }
+  fragment StudentAssignmentError on ValidationError {
+    attribute
+    message
+    __typename
+  }
+"#;
 
 const DOC_PEER_REVIEW_CONFIG_PLAIN: &str = r#"
   query GetPeerReviewConfiguration($assignmentId: ID!) {
@@ -2399,6 +2443,8 @@ fn hashes() -> &'static GradingHashes {
         account_grading_status_apollo: doc_hash(DOC_ACCOUNT_GRADING_STATUS_APOLLO),
         assigned_students_plain: doc_hash(DOC_ASSIGNED_STUDENTS_PLAIN),
         assigned_students_apollo: doc_hash(DOC_ASSIGNED_STUDENTS_APOLLO),
+        mark_submission_comments_read_plain: doc_hash(DOC_MARK_SUBMISSION_COMMENTS_READ_PLAIN),
+        mark_submission_comments_read_apollo: doc_hash(DOC_MARK_SUBMISSION_COMMENTS_READ_APOLLO),
     })
 }
 
@@ -2550,6 +2596,15 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 Some(assigned_students(req, false).await)
             } else if req.doc_hash == h.assigned_students_apollo {
                 Some(assigned_students(req, true).await)
+            } else {
+                None
+            }
+        }
+        "MarkSubmissionCommentsRead" => {
+            if req.doc_hash == h.mark_submission_comments_read_plain {
+                Some(mark_submission_comments_read(req, false).await)
+            } else if req.doc_hash == h.mark_submission_comments_read_apollo {
+                Some(mark_submission_comments_read(req, true).await)
             } else {
                 None
             }
@@ -8444,4 +8499,168 @@ async fn rails_order_for_moderated(
     }
     rows.sort_by_key(|s| order.iter().position(|id| *id == s.id));
     Ok(())
+}
+
+// ============================================================================
+// MarkSubmissionCommentsRead (`Mutations::MarkSubmissionCommentsRead`)
+// ============================================================================
+
+async fn mark_submission_comments_read(req: &GqlRequest, with_typename: bool) -> Outcome {
+    let raw_comment_ids: Vec<String> = match req.variables.get("commentIds") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => return super::variables::required_variable(req, "commentIds"),
+    };
+    let Some(raw_sub_id) = var_id(&req.variables, "submissionId") else {
+        return super::variables::required_variable(req, "submissionId");
+    };
+
+    // Prepare `submission_comment_ids` first (schema argument order).
+    // `relay_or_legacy_ids_prepare_func` rescues `InvalidIDError` on the first
+    // wrong-type id and returns a `GraphQL::ExecutionError`; `InvalidInput`
+    // raises immediately during argument preparation.
+    let mut comment_ids = Vec::with_capacity(raw_comment_ids.len());
+    let mut comments_wrong_type = false;
+    for raw in &raw_comment_ids {
+        match super::helpers::prepare_relay_or_legacy_id(raw, "SubmissionComment") {
+            super::helpers::Prepared::Id(t) => {
+                if let Some(id) = crate::api::find::where_id(&t) {
+                    comment_ids.push(id);
+                }
+            }
+            super::helpers::Prepared::WrongType => {
+                comments_wrong_type = true;
+                break;
+            }
+            super::helpers::Prepared::InvalidInput => {
+                return super::helpers::path_invalid_input(req, &["markSubmissionCommentsRead"], raw);
+            }
+        }
+    }
+
+    // Prepare `submission_id` (`InvalidInput` raises before resolver runs).
+    let sub_id = match super::helpers::prepared_find_id(
+        req,
+        &raw_sub_id,
+        "Submission",
+        "markSubmissionCommentsRead",
+    ) {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
+
+    // Inside a mutation InputObject, a `WrongType` prepare error becomes a
+    // `GraphQL::ExecutionError` value passed to `where(id:)`, matching no rows.
+    if comments_wrong_type {
+        comment_ids.clear();
+    }
+
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(sub) = ggdb::find_submission_for_mark_read(pool, sub_id)
+        .await
+        .map_err(super::raised::db_err)?
+    else {
+        return super::helpers::root_field_error(req, "markSubmissionCommentsRead", "not found");
+    };
+
+    let scope = GroupScope {
+        users: vec![UserId(req.user_id)],
+        courses: vec![CourseId(sub.course_id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope)
+        .await
+        .map_err(super::raised::db_err)?;
+    let cw_scope = CourseworkScope {
+        assignments: vec![sub.assignment_id],
+        submissions: vec![sub.id],
+        ..Default::default()
+    };
+    coursework_facts::load(pool, &mut facts, &cw_scope)
+        .await
+        .map_err(super::raised::db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    let can_read_comments = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            facts
+                .coursework
+                .submissions
+                .get(&sub.id)
+                .is_some_and(|s| p.grants(s, Some(UserId(req.user_id)), "read_comments"))
+        })
+        .await
+        .map_err(super::raised::db_err)?;
+    if !can_read_comments {
+        return super::helpers::root_field_error(req, "markSubmissionCommentsRead", "not found");
+    }
+
+    let input_sc_ids = ggdb::submission_comment_ids_for_mark_read(pool, sub.id, &comment_ids)
+        .await
+        .map_err(super::raised::db_err)?;
+    let created_vsc_ids: HashSet<i64> =
+        ggdb::viewed_submission_comment_ids(pool, req.user_id, &comment_ids)
+            .await
+            .map_err(super::raised::db_err)?
+            .into_iter()
+            .collect();
+
+    let mut seen = HashSet::new();
+    let mut wrote = false;
+    for &sc_id in &input_sc_ids {
+        if !created_vsc_ids.contains(&sc_id) && seen.insert(sc_id) {
+            if wrote {
+                ggdb::insert_viewed_submission_comment(pool, req.user_id, sc_id, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            } else {
+                ggdb::insert_viewed_submission_comment(pool, req.user_id, sc_id, now)
+                    .await
+                    .map_err(super::raised::db_err)?;
+                wrote = true;
+            }
+        }
+    }
+
+    let out_ids = if wrote {
+        ggdb::submission_comment_ids_where(pool, &input_sc_ids)
+            .await
+            .map_err(Fallback::after_write)?
+    } else {
+        ggdb::submission_comment_ids_where(pool, &input_sc_ids)
+            .await
+            .map_err(super::raised::db_err)?
+    };
+    let comments: Vec<Value> = out_ids
+        .into_iter()
+        .map(|id| {
+            let mut m = Map::new();
+            m.insert("_id".into(), Value::String(id.to_string()));
+            if with_typename {
+                m.insert("__typename".into(), Value::String("SubmissionComment".into()));
+            }
+            Value::Object(m)
+        })
+        .collect();
+
+    let mut payload = Map::new();
+    payload.insert("submissionComments".into(), Value::Array(comments));
+    payload.insert("errors".into(), Value::Null);
+    if with_typename {
+        payload.insert(
+            "__typename".into(),
+            Value::String("MarkSubmissionCommentsReadPayload".into()),
+        );
+    }
+    let mut data = Map::new();
+    data.insert("markSubmissionCommentsRead".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
 }

@@ -2279,3 +2279,82 @@ pub async fn rails_order_submission_ids(
     );
     sqlx::query(&sql).fetch_all(pool).await?.iter().map(|r| r.try_get("id")).collect()
 }
+
+/// Submission lookup for `Mutations::MarkSubmissionCommentsRead` (`Submission.find`).
+#[derive(Clone, Debug, FromRow)]
+pub struct SubmissionForMarkReadRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub course_id: i64,
+}
+
+pub async fn find_submission_for_mark_read(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Option<SubmissionForMarkReadRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.assignment_id, a.context_id AS course_id
+         FROM public.submissions s
+         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE s.id = $1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `submission.submission_comments.where(id: ids).limit(200).pluck(:id)`.
+pub async fn submission_comment_ids_for_mark_read(
+    pool: &PgPool,
+    submission_id: i64,
+    comment_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if comment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM public.submission_comments
+         WHERE submission_id = $1 AND provisional_grade_id IS NULL AND id = ANY($2)
+         ORDER BY created_at ASC
+         LIMIT 200",
+    )
+    .bind(submission_id)
+    .bind(comment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `ViewedSubmissionComment.create!(submission_comment_id:, user:, viewed_at:)`.
+pub async fn insert_viewed_submission_comment(
+    pool: &PgPool,
+    user_id: i64,
+    submission_comment_id: i64,
+    viewed_at: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.viewed_submission_comments (user_id, submission_comment_id, viewed_at)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(user_id)
+    .bind(submission_comment_id)
+    .bind(viewed_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `SubmissionComment.where(id: ids)` returning ids in DB scan order.
+pub async fn submission_comment_ids_where(
+    pool: &PgPool,
+    comment_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if comment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM public.submission_comments WHERE id = ANY($1)",
+    )
+    .bind(comment_ids)
+    .fetch_all(pool)
+    .await
+}

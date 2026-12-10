@@ -437,8 +437,8 @@ async fn lti_asset_processors(req: &GqlRequest, with_typename: bool) -> Outcome 
     else {
         return null_field(req, "assignment");
     };
-    if asgn.context_type != "Course" || asgn.workflow_state == "deleted" {
-        return Err(Fallback("graphql: non-course or deleted assignment"));
+    if asgn.context_type != "Course" {
+        return null_field(req, "assignment");
     }
 
     let scope = GroupScope {
@@ -515,28 +515,33 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
         return required_variable(req, "assignmentId");
     };
-    let anon_id = var_str(&req.variables, "studentAnonymousId").filter(|s| !s.is_empty());
-    if anon_id.is_some() {
-        return Err(Fallback("graphql: anonymousId submission lookup"));
-    }
-    let Some(raw_uid) = var_id(&req.variables, "studentUserId").filter(|s| !s.is_empty()) else {
-        return required_variable(req, "studentUserId");
-    };
-    // `SubmissionByAssignmentAndUser`: `find_by(assignment_id:, user_id:)` of
-    // the prepared ids (a prepare's error value finds nothing)
+    let raw_uid = var_id(&req.variables, "studentUserId");
+    let raw_anon = var_id(&req.variables, "studentAnonymousId");
+    // graphql-ruby prepares all supplied arguments before calling `QueryType#submission`
     let prepared = |raw: &str, ty: &str| super::helpers::prepared_root_id(req, raw, ty, "submission");
     let asgn_id = match prepared(&raw_aid, "Assignment") {
         Ok(t) => t.as_deref().and_then(crate::api::find::where_id),
         Err(out) => return out,
     };
-    let student_user_id = match prepared(&raw_uid, "User") {
-        Ok(t) => t.as_deref().and_then(crate::api::find::where_id),
-        Err(out) => return out,
-    };
-    let (Some(asgn_id), Some(student_user_id)) = (asgn_id, student_user_id) else {
-        return null_field(req, "submission");
+    let student_user_id = match raw_uid.as_deref() {
+        Some(raw) => match prepared(raw, "User") {
+            Ok(t) => Some(t.as_deref().and_then(crate::api::find::where_id)),
+            Err(out) => return out,
+        },
+        None => None,
     };
 
+    if raw_uid.is_none() && raw_anon.is_none() {
+        return super::helpers::root_field_error(
+            req,
+            "submission",
+            "Must specify an id or an assignment_id and user_id or an assignment_id and an anonymous_id",
+        );
+    }
+
+    let Some(asgn_id) = asgn_id else {
+        return null_field(req, "submission");
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = gdb::find_assignment_for_lti(pool, asgn_id)
         .await
@@ -544,13 +549,26 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     else {
         return null_field(req, "submission");
     };
-    if asgn.context_type != "Course" || asgn.workflow_state == "deleted" {
-        return Err(Fallback("graphql: non-course or deleted assignment"));
+    if asgn.context_type != "Course" {
+        return null_field(req, "submission");
     }
-    let Some(sub) = gdb::find_submission_for_lti(pool, asgn.id, student_user_id)
-        .await
-        .map_err(db_err)?
-    else {
+
+    let by_user = raw_uid.is_some();
+    let sub = if let Some(uid_opt) = student_user_id {
+        let Some(uid) = uid_opt else {
+            return null_field(req, "submission");
+        };
+        gdb::find_submission_for_lti(pool, asgn.id, uid)
+            .await
+            .map_err(db_err)?
+    } else if let Some(anon) = raw_anon.as_deref() {
+        gdb::find_submission_for_lti_by_anon(pool, asgn.id, anon)
+            .await
+            .map_err(db_err)?
+    } else {
+        None
+    };
+    let Some(sub) = sub else {
         return null_field(req, "submission");
     };
 
@@ -564,6 +582,7 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
         .map_err(db_err)?;
     let cw_scope = CourseworkScope {
         assignments: vec![asgn.id],
+        submissions: vec![sub.id],
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
@@ -572,27 +591,74 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
-    let (can_read_asgn, is_grader) = flags
+    let (can_read_sub, is_grader, can_view_all_grades) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let u = Some(UserId(req.user_id));
-            let a_read = facts
+            let s_read = facts
                 .coursework
-                .assignments
-                .get(&asgn.id)
-                .is_some_and(|a| p.grants(a, u, "read"));
-            let g = facts.courses.get(&CourseId(asgn.context_id)).is_some_and(|c| {
-                p.grants(c, u, "manage_grades") || p.grants(c, u, "view_all_grades")
-            });
-            (a_read, g)
+                .submissions
+                .get(&sub.id)
+                .is_some_and(|s| p.grants(s, u, "read"));
+            let view_all = facts
+                .courses
+                .get(&CourseId(asgn.context_id))
+                .is_some_and(|c| p.grants(c, u, "view_all_grades"));
+            let g = view_all
+                || facts
+                    .courses
+                    .get(&CourseId(asgn.context_id))
+                    .is_some_and(|c| p.grants(c, u, "manage_grades"));
+            (s_read, g, view_all)
         })
         .await
         .map_err(db_err)?;
 
-    if !is_grader && (sub.user_id != req.user_id || !can_read_asgn) {
-        return null_field(req, "submission");
+    if by_user && sub.user_id != req.user_id {
+        let honor_anon = if let Some(sa_id) = env.site_admin_id {
+            let sa_target = Target::account(&env, sa_id).await.map_err(db_err)?;
+            env.feature_enabled(&sa_target, "graphql_honor_anonymous_grading")
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if honor_anon {
+            let anonymize = if asgn.anonymous_grading {
+                if asgn.moderated_grading {
+                    asgn.grades_published_at.is_none()
+                } else {
+                    !canvas_db::graphql_grading::unposted_anonymous_assignment_ids(pool, &[asgn.id])
+                        .await
+                        .map_err(db_err)?
+                        .is_empty()
+                }
+            } else {
+                false
+            };
+            let nq_anon = asgn
+                .settings
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| v.get("new_quizzes")?.get("anonymous_participants").cloned())
+                .is_some_and(|v| match v {
+                    Value::Bool(b) => b,
+                    Value::String(s) => !matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "" | "0" | "f" | "false" | "off"
+                    ),
+                    Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                    _ => false,
+                });
+            let can_read_name = !(anonymize || nq_anon)
+                && (!asgn.anonymous_peer_reviews || can_view_all_grades);
+            if !can_read_name {
+                return null_field(req, "submission");
+            }
+        }
     }
-    if is_grader && !can_read_asgn {
+
+    if !can_read_sub {
         return null_field(req, "submission");
     }
 

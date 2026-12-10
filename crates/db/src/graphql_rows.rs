@@ -1554,6 +1554,11 @@ pub struct AssignmentLtiRow {
     pub context_id: i64,
     pub root_account_id: i64,
     pub workflow_state: String,
+    pub anonymous_grading: bool,
+    pub moderated_grading: bool,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub anonymous_peer_reviews: bool,
+    pub settings: Option<String>,
 }
 
 pub async fn find_assignment_for_lti(
@@ -1561,7 +1566,12 @@ pub async fn find_assignment_for_lti(
     assignment_id: i64,
 ) -> Result<Option<AssignmentLtiRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, context_type, context_id, root_account_id, workflow_state
+        "SELECT id, context_type, context_id, root_account_id, workflow_state,
+                COALESCE(anonymous_grading, false) AS anonymous_grading,
+                COALESCE(moderated_grading, false) AS moderated_grading,
+                grades_published_at,
+                COALESCE(anonymous_peer_reviews, false) AS anonymous_peer_reviews,
+                settings::text AS settings
          FROM assignments WHERE id = $1",
     )
     .bind(assignment_id)
@@ -1598,11 +1608,28 @@ pub async fn find_submission_for_lti(
     sqlx::query_as(
         "SELECT id, user_id, submission_type
          FROM submissions
-         WHERE assignment_id = $1 AND user_id = $2
+         WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
          ORDER BY id ASC LIMIT 1",
     )
     .bind(assignment_id)
     .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_submission_for_lti_by_anon(
+    pool: &PgPool,
+    assignment_id: i64,
+    anonymous_id: &str,
+) -> Result<Option<SubmissionLtiRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, submission_type
+         FROM submissions
+         WHERE assignment_id = $1 AND anonymous_id = $2 AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(anonymous_id)
     .fetch_optional(pool)
     .await
 }
