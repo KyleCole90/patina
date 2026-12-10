@@ -45,25 +45,54 @@ pub async fn find_unretired_push_channel(
     .await
 }
 
-/// Whether the user has any active `notification_endpoints` matching `token`
-/// (case-insensitive) via their `access_tokens`.
-pub async fn user_has_notification_endpoint(
+#[derive(Clone, Debug, FromRow)]
+pub struct UserNotificationEndpointRow {
+    pub id: i64,
+    pub access_token_id: i64,
+    pub arn: Option<String>,
+    pub sns_arn: Option<String>,
+}
+
+/// `@current_user.notification_endpoints.where("lower(token) = ?", token.downcase)`
+/// (`User#access_tokens` scopes to active/pending; `AccessToken#notification_endpoints`
+/// scopes to active).
+pub async fn find_user_notification_endpoints(
     pool: &PgPool,
     user_id: i64,
-    token: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM public.notification_endpoints ne
-            INNER JOIN public.access_tokens at ON at.id = ne.access_token_id
-            WHERE at.user_id = $1 AND ne.workflow_state <> 'deleted'
-              AND lower(ne.token) = lower($2)
-         )",
+    token_lower: &str,
+) -> Result<Vec<UserNotificationEndpointRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ne.id, ne.access_token_id, ne.arn, dk.sns_arn
+         FROM public.notification_endpoints ne
+         INNER JOIN public.access_tokens at ON at.id = ne.access_token_id
+         LEFT JOIN public.developer_keys dk ON dk.id = at.developer_key_id
+         WHERE at.user_id = $1
+           AND at.workflow_state IN ('active', 'pending')
+           AND ne.workflow_state = 'active'
+           AND lower(ne.token) = $2",
     )
     .bind(user_id)
-    .bind(token)
-    .fetch_one(pool)
+    .bind(token_lower)
+    .fetch_all(pool)
     .await
+}
+
+/// `Canvas::SoftDeletable#destroy` on a `NotificationEndpoint`.
+pub async fn soft_delete_notification_endpoint(
+    pool: &PgPool,
+    id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.notification_endpoints
+         SET workflow_state = 'deleted', updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Debug, FromRow)]

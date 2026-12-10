@@ -94,6 +94,13 @@ pub(crate) struct RubyError {
     pub message: String,
 }
 
+/// A Ruby exception with a runtime-constructed class name (e.g. `Aws::SNS::Errors::<code>`).
+#[derive(Debug)]
+pub(crate) struct DynamicRubyError {
+    pub class: String,
+    pub message: String,
+}
+
 /// The class and `ErrorReport` message Rails would have for `e`.
 fn describe(e: &dyn Any, debug: &dyn std::fmt::Debug) -> (String, String) {
     let sql = e.downcast_ref::<canvas_db::Error>().or_else(|| match e
@@ -120,6 +127,9 @@ fn describe(e: &dyn Any, debug: &dyn std::fmt::Debug) -> (String, String) {
     }
     if let Some(r) = e.downcast_ref::<RubyError>() {
         return (r.class.to_string(), r.message.clone());
+    }
+    if let Some(r) = e.downcast_ref::<DynamicRubyError>() {
+        return (r.class.clone(), r.message.clone());
     }
     if let Some(e) = e.downcast_ref::<canvas_core::yaml::Error>() {
         return (e.ruby_class().to_string(), e.ruby_message());

@@ -43,18 +43,25 @@ fn tables() -> [&'static [Route]; 2] {
 }
 
 /// The (controller, action) whose route matches; literal segments beat
-/// dynamic ones, as Rails' routes list the specific route first.
+/// dynamic ones across both tables (ties prefer the suite table), as Rails'
+/// routes list the specific route first.
 pub(crate) fn find(method: &str, path: &str) -> Option<(&'static str, &'static str)> {
     let path = path.strip_suffix(".json").unwrap_or(path);
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
-    tables().into_iter().find_map(|t| find_in(t, method, &segs))
+    let [suite, full] = tables();
+    match (find_in(suite, method, &segs), find_in(full, method, &segs)) {
+        (Some((ls, rs)), Some((lf, rf))) => Some(if lf > ls { rf } else { rs }),
+        (Some((_, rs)), None) => Some(rs),
+        (None, Some((_, rf))) => Some(rf),
+        (None, None) => None,
+    }
 }
 
 fn find_in(
     table: &'static [Route],
     method: &str,
     segs: &[&str],
-) -> Option<(&'static str, &'static str)> {
+) -> Option<(usize, (&'static str, &'static str))> {
     table
         .iter()
         .filter(|r| r.method == method)
@@ -78,10 +85,9 @@ fn find_in(
                     return None;
                 }
             }
-            Some((literals, r))
+            Some((literals, (r.controller, r.action)))
         })
         .max_by_key(|(l, _)| *l)
-        .map(|(_, r)| (r.controller, r.action))
 }
 
 #[cfg(test)]
@@ -94,6 +100,10 @@ mod tests {
         assert_eq!(
             super::find("POST", "/api/v1/groups/1/discussion_topics/4/entries"),
             Some(("discussion_topics_api", "add_entry"))
+        );
+        assert_eq!(
+            super::find("DELETE", "/api/v1/users/self/communication_channels/push"),
+            Some(("communication_channels", "delete_push_token"))
         );
     }
 }

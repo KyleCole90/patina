@@ -64,6 +64,17 @@ pub(crate) enum SnsResult {
     Error { code: String, message: String },
 }
 
+/// Outcome of a low-level SNS Query API call when the caller handles every
+/// error itself (e.g. after a DB write, where proxying is forbidden).
+pub(crate) enum SnsCallError {
+    /// An SNS XML `<Error>` response (`Aws::SNS::Errors::<code>`).
+    Sns { code: String, message: String },
+    /// Transport / socket failure (`Seahorse::Client::NetworkingError`).
+    Network(String),
+    /// Non-2xx response without an SNS `<Code>` tag.
+    Unexpected(String),
+}
+
 /// `Aws::ARNParser.parse(arn).region`.
 pub(crate) fn arn_region(arn: &str) -> Option<&str> {
     let parts: Vec<&str> = arn.splitn(6, ':').collect();
@@ -85,18 +96,49 @@ pub(crate) async fn create_platform_endpoint(
         ("Token", token),
         ("Version", "2010-03-31"),
     ];
-    let res = call(creds, region, &params).await?;
-    match res {
+    match call_raw(creds, region, &params).await {
         Ok(body) => tag(&body, "EndpointArn")
             .map(|a| SnsResult::Arn(xml_unescape(&a)))
             .ok_or(Fallback("SNS response without EndpointArn")),
-        Err(e) => Ok(e),
+        Err(SnsCallError::Sns { code, message }) => Ok(SnsResult::Error { code, message }),
+        Err(SnsCallError::Network(_)) => Err(Fallback("SNS networking error")),
+        Err(SnsCallError::Unexpected(_)) => Err(Fallback("SNS error without a code")),
     }
+}
+
+/// `sns_client.get_endpoint_attributes(endpoint_arn:).attributes`.
+pub(crate) async fn get_endpoint_attributes(
+    creds: &SnsCreds,
+    region: &str,
+    endpoint_arn: &str,
+) -> Result<std::collections::HashMap<String, String>, SnsCallError> {
+    let params = [
+        ("Action", "GetEndpointAttributes"),
+        ("EndpointArn", endpoint_arn),
+        ("Version", "2010-03-31"),
+    ];
+    let body = call_raw(creds, region, &params).await?;
+    Ok(parse_attributes_xml(&body))
+}
+
+/// `sns_client.delete_endpoint(endpoint_arn:)`.
+pub(crate) async fn delete_endpoint(
+    creds: &SnsCreds,
+    region: &str,
+    endpoint_arn: &str,
+) -> Result<(), SnsCallError> {
+    let params = [
+        ("Action", "DeleteEndpoint"),
+        ("EndpointArn", endpoint_arn),
+        ("Version", "2010-03-31"),
+    ];
+    let _ = call_raw(creds, region, &params).await?;
+    Ok(())
 }
 
 /// One signed Query API request (`Aws::Query::Handler`, params sorted by
 /// name, `Seahorse::Util.uri_escape`d). `Ok(body)` on 2xx.
-async fn call(creds: &SnsCreds, region: &str, params: &[(&str, &str)]) -> Result<Result<String, SnsResult>, Fallback> {
+async fn call_raw(creds: &SnsCreds, region: &str, params: &[(&str, &str)]) -> Result<String, SnsCallError> {
     let mut sorted: Vec<&(&str, &str)> = params.iter().collect();
     sorted.sort_by_key(|(k, _)| *k);
     let body = sorted.iter().map(|(k, v)| format!("{}={}", uri_escape(k), uri_escape(v))).collect::<Vec<_>>().join("&");
@@ -154,19 +196,34 @@ async fn call(creds: &SnsCreds, region: &str, params: &[(&str, &str)]) -> Result
         headers.push(("X-Amz-Security-Token", t));
     }
     tracing::info!(url = %endpoint, action = params[0].1, "sns call");
-    // a connection failure raises `Seahorse::Client::NetworkingError`, whose
-    // message names the socket error: Rails reports it itself
     let res = canvas_http::post_with_headers(&format!("{endpoint}/"), &headers, body.as_bytes())
         .await
-        .map_err(|_| Fallback("SNS networking error"))?;
+        .map_err(|e| SnsCallError::Network(format!("{e:?}")))?;
     let text = String::from_utf8_lossy(&res.body).into_owned();
     if (200..300).contains(&res.status) {
-        return Ok(Ok(text));
+        return Ok(text);
     }
     let (Some(code), message) = (tag(&text, "Code"), tag(&text, "Message")) else {
-        return Err(Fallback("SNS error without a code"));
+        return Err(SnsCallError::Unexpected(format!("HTTP {} without SNS error code", res.status)));
     };
-    Ok(Err(SnsResult::Error { code, message: xml_unescape(&message.unwrap_or_default()) }))
+    Err(SnsCallError::Sns { code, message: xml_unescape(&message.unwrap_or_default()) })
+}
+
+fn parse_attributes_xml(xml: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("<entry>") {
+        let after = &rest[i + "<entry>".len()..];
+        let Some(end) = after.find("</entry>") else {
+            break;
+        };
+        let entry = &after[..end];
+        if let (Some(k), Some(v)) = (tag(entry, "key"), tag(entry, "value")) {
+            out.insert(xml_unescape(&k), xml_unescape(&v));
+        }
+        rest = &after[end + "</entry>".len()..];
+    }
+    out
 }
 
 fn tag(xml: &str, name: &str) -> Option<String> {
@@ -212,5 +269,9 @@ mod tests {
         assert_eq!(arn_region("arn:aws:sns:us-west-2:123:app/GCM/x"), Some("us-west-2"));
         assert_eq!(arn_region("nope"), None);
         assert_eq!(uri_escape("a b/c~"), "a%20b%2Fc~");
+        let xml = "<Attributes><entry><key>CustomUserData</key><value>10000000000042</value></entry><entry><key>Enabled</key><value>true</value></entry></Attributes>";
+        let attrs = parse_attributes_xml(xml);
+        assert_eq!(attrs.get("CustomUserData").map(String::as_str), Some("10000000000042"));
+        assert_eq!(attrs.get("Enabled").map(String::as_str), Some("true"));
     }
 }
