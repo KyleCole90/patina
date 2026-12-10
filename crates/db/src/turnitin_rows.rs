@@ -8,6 +8,7 @@ pub struct TurnitinSubmission {
     pub id: i64,
     pub user_id: i64,
     pub submission_type: Option<String>,
+    pub excused: Option<bool>,
     pub attempt: Option<i32>,
     pub group_id: Option<i64>,
     pub attachment_id: Option<i64>,
@@ -17,7 +18,7 @@ pub struct TurnitinSubmission {
 
 pub async fn submission(pool: &PgPool, id: i64) -> Result<Option<TurnitinSubmission>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, user_id, submission_type, attempt, group_id, attachment_id, attachment_ids, turnitin_data \
+        "SELECT id, user_id, submission_type, excused, attempt, group_id, attachment_id, attachment_ids, turnitin_data \
          FROM public.submissions WHERE id = $1",
     )
     .bind(id)
@@ -100,25 +101,16 @@ pub async fn vericite_enabled(pool: &PgPool) -> Result<bool, sqlx::Error> {
         .await
 }
 
-/// Non-permanent "grading" ignores on the assignment (`delete_ignores` may delete them).
-pub async fn grading_ignores_exist(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.ignores WHERE asset_type = 'Assignment' AND asset_id = $1 \
-         AND purpose = 'grading' AND permanent = false)",
-    )
-    .bind(assignment_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// The `save`: `turnitin_data` (when it changed) and `updated_at`, then
-/// `touch_user` and `delete_ignores`' "submitting" ignore.
+/// `touch_user` and `delete_ignores` (`submitting` and non-permanent `grading` ignores).
+#[allow(clippy::too_many_arguments)]
 pub async fn save(
     pool: &PgPool,
     submission_id: i64,
     turnitin_data: Option<&str>,
     user_id: i64,
     assignment_id: i64,
+    has_submission_or_excused: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     if let Some(data) = turnitin_data {
@@ -129,13 +121,39 @@ pub async fn save(
             .execute(pool)
             .await?;
     }
-    sqlx::query(
-        "DELETE FROM public.ignores WHERE asset_type = 'Assignment' AND asset_id = $1 AND user_id = $2 AND purpose = 'submitting'",
-    )
-    .bind(assignment_id)
-    .bind(user_id)
-    .execute(pool)
-    .await?;
+    if has_submission_or_excused {
+        sqlx::query(
+            "DELETE FROM public.ignores WHERE asset_type = 'Assignment' AND asset_id = $1 AND user_id = $2 AND purpose = 'submitting'",
+        )
+        .bind(assignment_id)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+        let any_needs_grading: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM public.submissions
+                WHERE assignment_id = $1
+                  AND submission_type IS NOT NULL
+                  AND (excused = FALSE OR excused IS NULL)
+                  AND (workflow_state = 'pending_review'
+                       OR (workflow_state IN ('submitted', 'graded')
+                           AND (score IS NULL OR grade_matches_current_submission = FALSE)))
+             )",
+        )
+        .bind(assignment_id)
+        .fetch_one(pool)
+        .await?;
+        if !any_needs_grading {
+            sqlx::query(
+                "DELETE FROM public.ignores
+                 WHERE asset_type = 'Assignment' AND asset_id = $1
+                   AND purpose = 'grading' AND permanent = FALSE",
+            )
+            .bind(assignment_id)
+            .execute(pool)
+            .await?;
+        }
+    }
     sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1").bind(user_id).bind(now).execute(pool).await?;
     Ok(())
 }

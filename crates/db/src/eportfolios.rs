@@ -686,7 +686,7 @@ pub async fn create_eportfolio_zip_attachment(
              'inherit', FALSE \
          ) RETURNING {cols}"
     );
-    sqlx::query_as(&sql)
+    let row = sqlx::query_as(&sql)
         .bind(eportfolio_id)
         .bind(uuid)
         .bind(now)
@@ -694,7 +694,14 @@ pub async fn create_eportfolio_zip_attachment(
         .bind(format!("account_{root_account_id}"))
         .bind(root_account_id)
         .fetch_one(pool)
-        .await
+        .await?;
+    // `Attachment#touch_context_if_appropriate`
+    sqlx::query("UPDATE public.eportfolios SET updated_at = $2 WHERE id = $1")
+        .bind(eportfolio_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(row)
 }
 
 /// The owner's recent submissions as `eportfolios#recent_submissions` orders

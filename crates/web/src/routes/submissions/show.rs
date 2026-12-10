@@ -904,6 +904,9 @@ async fn submission_show_action(
 
     let updated_plagiarism_icons =
         env.feature_enabled(&course_root_target, "new_gradebook_plagiarism_indicator").await?;
+    let current_submission_graded = sub.workflow_state == "graded"
+        && (sub.submitted_at.is_none()
+            || sub.graded_at.is_some_and(|g| sub.submitted_at.is_some_and(|s| g >= s)));
     let plagiarism_html = crate::routes::submissions::show_vericite::header_html(
         pool,
         &crate::routes::submissions::show_vericite::Facts {
@@ -915,6 +918,9 @@ async fn submission_show_action(
             course_id: cid,
             course_account_id: course.account_id,
             posted,
+            current_submission_graded,
+            assignment_due_at: asg.due_at,
+            now,
             viewer,
             read_grade_for_plagiarism: perms.asg_user_can_read_grades || viewer == target_uid || perms.can_read_grade_sub,
             manage_or_view_all_grades: perms.can_manage_grades || perms.can_view_all_grades,
@@ -2193,8 +2199,7 @@ fn submission_attributes_json(
     m.insert("late_policy_status".into(), json!(sub.late_policy_status));
     m.insert(
         "points_deducted".into(),
-        sub.points_deducted
-            .map_or(Value::Null, |v| json!(format!("{v:.1}"))),
+        sub.points_deducted.map_or(Value::Null, json_f64),
     );
     m.insert("grading_period_id".into(), json!(sub.grading_period_id));
     m.insert(

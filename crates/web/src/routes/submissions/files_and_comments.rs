@@ -907,12 +907,16 @@ async fn web_submissions_index_action(
                 let default_shard = canvas_db::default_shard_id(pool).await?;
                 let shard_id = shard_id_from_default(default_shard);
                 let (job, opts) = ruby_jobs::content_zipper_process_attachment(created.id, shard_id);
-                // `ContentZipper.delay` from the controller: an outside sender in test
-                let job = match job {
-                    ruby_jobs::RubyJob::PerformableMethod(pm) => {
-                        ruby_jobs::RubyJob::PerformableMethod(pm.sender(ruby_jobs::Sender::Other))
+                // `ContentZipper.delay` from the controller: `Rails.env.local?` records `Sender::Other`
+                let job = if call.ctx.app.test_mode {
+                    match job {
+                        ruby_jobs::RubyJob::PerformableMethod(pm) => {
+                            ruby_jobs::RubyJob::PerformableMethod(pm.sender(ruby_jobs::Sender::Other))
+                        }
+                        other => other,
                     }
-                    other => other,
+                } else {
+                    job
                 };
                 let mut conn = pool.acquire().await.map_err(canvas_db::Error::from)?;
                 ruby_jobs::enqueue(&mut conn, &job, &opts, now)
@@ -1559,7 +1563,15 @@ async fn comment_api_update_action(
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(sub_id) = comment.submission_id else {
-        return Err(Fallback("submission_comment missing submission_id"));
+        // `SubmissionComment#set_policy` (:update): non-author short-circuits to 403;
+        // author hits `can_grader_modify_comment?` (if published) or `update` callbacks (`attempt`/`infer_details`)
+        if comment.author_id != Some(viewer) {
+            return Ok(unauthorized(&call));
+        }
+        if comment.draft && comment.attempt.is_some() {
+            return Err(Fallback::nil_method("attempt"));
+        }
+        return Err(Fallback::nil_method("assignment"));
     };
 
     // Load submission + assignment to check policy (`SubmissionComment#set_policy` :update)
@@ -1671,7 +1683,8 @@ async fn comment_api_destroy_action(
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(sub_id) = comment.submission_id else {
-        return Err(Fallback("submission_comment missing submission_id"));
+        // `SubmissionComment#set_policy` (:delete) or controller line 68 both dereference `submission.assignment`
+        return Err(Fallback::nil_method("assignment"));
     };
 
     let need = AssignmentNeed {
@@ -1863,7 +1876,23 @@ async fn web_comment_update_action(
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(sub_id) = comment.submission_id else {
-        return Err(Fallback("submission_comment missing submission_id"));
+        // `SubmissionComment#set_policy` (:update): non-author short-circuits to 403;
+        // published author hits `can_grader_modify_comment?`; draft author parses strong params then `update` raises
+        if comment.author_id != Some(viewer) {
+            return Ok(unauthorized(&call));
+        }
+        if !comment.draft {
+            return Err(Fallback::nil_method("assignment"));
+        }
+        match call.params.require("submission_comment") {
+            Ok(Param::Hash(_)) => {}
+            Ok(other) => return Err(Fallback::no_method_on("permit", other)),
+            Err(_) => return Err(Fallback::parameter_missing_at(Default::default())),
+        }
+        if comment.attempt.is_some() {
+            return Err(Fallback::nil_method("attempt"));
+        }
+        return Err(Fallback::nil_method("assignment"));
     };
 
     let need = AssignmentNeed {
@@ -1913,7 +1942,7 @@ async fn web_comment_update_action(
 
     let sc_map = match call.params.require("submission_comment") {
         Ok(Param::Hash(m)) => m,
-        Ok(_) => return Err(Fallback("submission_comments#update non-hash submission_comment param")),
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
         Err(_) => return Err(Fallback::parameter_missing_at(Default::default())),
     };
     let new_text = sc_map.get("comment").and_then(Param::text);
@@ -2011,7 +2040,12 @@ async fn web_comment_destroy_action(
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(sub_id) = comment.submission_id else {
-        return Err(Fallback("submission_comment missing submission_id"));
+        // Draft author passes policy then rolls back on `after_destroy :refresh_submission_comment_read_state`;
+        // all others hit `can_grader_modify_comment?` -> `submission.assignment`
+        if comment.author_id == Some(viewer) && comment.draft {
+            return Err(Fallback::nil_method("refresh_comment_read_state"));
+        }
+        return Err(Fallback::nil_method("assignment"));
     };
 
     let need = AssignmentNeed {

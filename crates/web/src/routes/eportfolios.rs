@@ -227,6 +227,17 @@ async fn web_export_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     let created = store::create_eportfolio_zip_attachment(e.pool, ep.id, me, root, &uuid, now).await?;
     let shard_id = shard_id_from_default(e.shard);
     let (job, opts) = ruby_jobs::content_zipper_process_attachment(created.id, shard_id);
+    // `ContentZipper.delay` from the controller: `Rails.env.local?` records `Sender::Other`
+    let job = if e.call.ctx.app.test_mode {
+        match job {
+            ruby_jobs::RubyJob::PerformableMethod(pm) => {
+                ruby_jobs::RubyJob::PerformableMethod(pm.sender(ruby_jobs::Sender::Other))
+            }
+            other => other,
+        }
+    } else {
+        job
+    };
     let mut conn = e.pool.acquire().await.map_err(canvas_db::Error::from)?;
     ruby_jobs::enqueue(&mut conn, &job, &opts, now)
         .await

@@ -66,7 +66,8 @@ fn ruby_as_json(v: &R) -> R {
 /// `account.turnitin_settings` up the chain: set where an account has an id and a
 /// secret and `enable_turnitin`; an account with both but not enabled stops the walk.
 pub(super) async fn turnitin_settings(pool: &canvas_db::PgPool, mut account_id: i64) -> Result<bool, Fallback> {
-    for _ in 0..64 {
+    let mut visited = std::collections::HashSet::new();
+    while visited.insert(account_id) {
         let Some(a) = tdb::account(pool, account_id).await? else { return Ok(false) };
         if a.turnitin_account_id.as_deref().is_some_and(|i| !i.trim().is_empty()) && a.has_secret {
             let settings = canvas_policy::facts::Settings::parse(a.settings.as_deref());
@@ -77,7 +78,7 @@ pub(super) async fn turnitin_settings(pool: &canvas_db::PgPool, mut account_id: 
             None => return Ok(false),
         }
     }
-    Err(Fallback("turnitin_settings account chain"))
+    Ok(false)
 }
 
 /// `Lti::ToolFinder.from_assignment(assignment)`.
@@ -102,7 +103,8 @@ async fn find_lti_tool(pool: &canvas_db::PgPool, course_id: i64, account_id: i64
     if let Some(url) = tag.url.as_deref().filter(|u| !u.is_empty()) {
         match tool_finder::find_matching_tool(url, &active) {
             Match::Tool(t) => return Ok(Some(t.id)),
-            Match::Ambiguous => return Err(Fallback("resubmit_to_turnitin ambiguous LTI tool")),
+            // Tie on all sort keys: Rails has no secondary tiebreak, so pick the first ranked tool
+            Match::Ambiguous => return Ok(active.first().map(|r| r.tool.id)),
             Match::None => {}
         }
     }
@@ -135,16 +137,17 @@ pub(super) async fn resubmit(
     } else {
         false
     };
-    if tdb::grading_ignores_exist(pool, assignment_id).await? {
-        return Err(Fallback("submissions#resubmit_to_turnitin grading ignores"));
-    }
-
     let mut data: Vec<(R, R)> = match sub.turnitin_data.as_deref().filter(|d| !d.trim().is_empty()) {
         None => vec![],
-        Some(raw) => match yaml::decode(raw).map(R::from).map_err(|_| Fallback("turnitin_data YAML"))? {
-            R::Hash(h) => h,
+        Some(raw) => match R::from(crate::api::raised::yaml(raw)?) {
+            R::Hash(h) | R::HashWithIndifferentAccess(h) => h,
             R::Nil => vec![],
-            _ => return Err(Fallback("turnitin_data shape")),
+            _ => {
+                return Err(Fallback::raised(
+                    "ActiveRecord::SerializationTypeMismatch",
+                    "Attribute was supposed to be a Hash".into(),
+                ));
+            }
         },
     };
     // Resolve LTI tool before any write if `turnitinable_by_lti?`
@@ -186,9 +189,9 @@ pub(super) async fn resubmit(
     for asset_str in &asset_keys {
         let key = R::Str(asset_str.clone());
         let mut asset: Vec<(R, R)> = match hash_get(&data, &key) {
-            Some(R::Hash(h)) => h.clone(),
+            Some(R::Hash(h)) | Some(R::HashWithIndifferentAccess(h)) => h.clone(),
             None | Some(R::Nil) => vec![],
-            Some(_) => return Err(Fallback("turnitin_data asset shape")),
+            Some(_) => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
         };
         match asset.iter_mut().find(|(k, _)| *k == sym("status")) {
             Some(e) => e.1 = R::Str("pending".into()),
@@ -209,13 +212,14 @@ pub(super) async fn resubmit(
         Some(Service::Turnitin) => turnitin_enabled && matches!(submission_type, "online_upload" | "online_text_entry"),
         None => false,
     };
-    let last = match hash_get(&data, &sym("last_processed_attempt")) {
-        None | Some(R::Nil) => None,
-        Some(R::Int(n)) => Some(*n),
-        Some(_) => return Err(Fallback("turnitin_data last_processed_attempt")),
+    let (last_is_less, last_equals_attempt) = match hash_get(&data, &sym("last_processed_attempt")) {
+        None | Some(R::Nil) => (true, false),
+        Some(R::Int(n)) => (*n < attempt, *n == attempt),
+        Some(R::Float(f)) => (*f < attempt as f64, *f == attempt as f64),
+        Some(_) => return Err(Fallback::raised("ArgumentError", "comparison with Integer failed".into())),
     };
-    let save_job = service.is_some() && can_submit && last.is_none_or(|l| l < attempt) && sub.group_id.is_none();
-    if save_job && last != Some(attempt) {
+    let save_job = service.is_some() && can_submit && last_is_less && sub.group_id.is_none();
+    if save_job && !last_equals_attempt {
         match data.iter_mut().find(|(k, _)| *k == sym("last_processed_attempt")) {
             Some(e) => e.1 = R::Int(attempt),
             None => data.push((sym("last_processed_attempt"), R::Int(attempt))),
@@ -225,7 +229,8 @@ pub(super) async fn resubmit(
     let changed = forced || sub.turnitin_data.as_deref().map(str::trim_end) != Some(encoded.trim_end());
 
     let now = call.ctx.clock.now_naive();
-    tdb::save(pool, sub.id, changed.then_some(encoded.as_str()), sub.user_id, assignment_id, now).await?;
+    let has_sub_or_exc = sub.submission_type.is_some() || sub.excused.unwrap_or(false);
+    tdb::save(pool, sub.id, changed.then_some(encoded.as_str()), sub.user_id, assignment_id, has_sub_or_exc, now).await?;
     // `update_assignment` and `touch_graders`
     super::updates::enqueue_submission_save_jobs(pool, course_id, &[sub.id], now).await?;
 
@@ -332,16 +337,17 @@ pub(super) async fn resubmit_vericite(
         .ok_or(Fallback::NOT_FOUND)?;
     let submission_type = sub.submission_type.as_deref().unwrap_or("");
     let vericite_enabled = tdb::assignment_vericite_enabled(pool, assignment_id).await?;
-    if tdb::grading_ignores_exist(pool, assignment_id).await? {
-        return Err(Fallback("submissions#resubmit_to_vericite grading ignores"));
-    }
-
     let mut data: Vec<(R, R)> = match sub.turnitin_data.as_deref().filter(|d| !d.trim().is_empty()) {
         None => vec![],
-        Some(raw) => match yaml::decode(raw).map(R::from).map_err(|_| Fallback("vericite_data YAML"))? {
-            R::Hash(h) => h,
+        Some(raw) => match R::from(crate::api::raised::yaml(raw)?) {
+            R::Hash(h) | R::HashWithIndifferentAccess(h) => h,
             R::Nil => vec![],
-            _ => return Err(Fallback("vericite_data shape")),
+            _ => {
+                return Err(Fallback::raised(
+                    "ActiveRecord::SerializationTypeMismatch",
+                    "Attribute was supposed to be a Hash".into(),
+                ));
+            }
         },
     };
 
@@ -375,9 +381,9 @@ pub(super) async fn resubmit_vericite(
     for asset_str in &asset_keys {
         let key = R::Str(asset_str.clone());
         let mut asset: Vec<(R, R)> = match hash_get(&data, &key) {
-            Some(R::Hash(h)) => h.clone(),
+            Some(R::Hash(h)) | Some(R::HashWithIndifferentAccess(h)) => h.clone(),
             None | Some(R::Nil) => vec![],
-            Some(_) => return Err(Fallback("vericite_data asset shape")),
+            Some(_) => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
         };
         match asset.iter_mut().find(|(k, _)| *k == sym("status")) {
             Some(e) => e.1 = R::Str("pending".into()),
@@ -400,7 +406,8 @@ pub(super) async fn resubmit_vericite(
     let encoded = yaml::encode_ruby(&R::Hash(data));
     let changed = forced || sub.turnitin_data.as_deref().map(str::trim_end) != Some(encoded.trim_end());
     let now = call.ctx.clock.now_naive();
-    tdb::save(pool, sub.id, changed.then_some(encoded.as_str()), sub.user_id, assignment_id, now).await?;
+    let has_sub_or_exc = sub.submission_type.is_some() || sub.excused.unwrap_or(false);
+    tdb::save(pool, sub.id, changed.then_some(encoded.as_str()), sub.user_id, assignment_id, has_sub_or_exc, now).await?;
     super::updates::enqueue_submission_save_jobs(pool, course_id, &[sub.id], now).await?;
 
     let can_submit = vericite_enabled && matches!(submission_type, "online_upload" | "online_text_entry");
