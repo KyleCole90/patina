@@ -46,28 +46,39 @@ pub fn required_variable(req: &GqlRequest, _name: &str) -> Outcome {
 
 /// [`required_variable`] for any variable.
 pub fn invalid(req: &GqlRequest) -> Outcome {
-    match coerce(&req.raw_query, &req.variables) {
+    match coerce_with_op(&req.raw_query, Some(req.op_name.as_str()), &req.variables, true) {
         Coerced::Errors(errors) => Ok(req.call.json(json!({ "errors": errors }))),
-        _ => Err(Fallback("graphql: variable Rust can't coerce")),
+        Coerced::Valid => Ok(req.call.json(json!({ "errors": [] }))),
+        Coerced::Unknown => Err(Fallback::raised(
+            "TypeError",
+            "no implicit conversion into String".into(),
+        )),
     }
 }
 
 /// graphql-ruby's coercion of `vars` for the single operation of `doc`.
 pub fn coerce(doc: &str, vars: &Map<String, Value>) -> Coerced {
-    let Some(defs) = definitions(doc) else { return Coerced::Unknown };
+    coerce_with_op(doc, None, vars, false)
+}
+
+fn coerce_with_op(doc: &str, op_name: Option<&str>, vars: &Map<String, Value>, extended: bool) -> Coerced {
+    let Some(defs) = definitions(doc, op_name) else { return Coerced::Unknown };
     let Some(schema) = schema() else { return Coerced::Unknown };
     let mut errors = Vec::new();
     let mut problems_seen = 0;
+    let max_problems = if extended { 100 } else { 50 };
     for d in defs {
         let provided = vars.get(&d.name);
-        let problems = match validate(schema, &d.ty, provided) {
+        let problems = match validate(schema, &d.ty, provided, extended) {
             Ok(p) => p,
             Err(Unknown) => return Coerced::Unknown,
         };
         problems_seen += problems.len();
-        // `validate_max_errors` (100) cuts lists and variables short
-        if problems_seen > 50 {
-            return Coerced::Unknown;
+        if problems_seen > max_problems {
+            if !extended {
+                return Coerced::Unknown;
+            }
+            break;
         }
         if problems.is_empty() {
             continue;
@@ -100,12 +111,15 @@ struct Def {
 }
 
 /// The operation's variable definitions, with the position of each `$`.
-fn definitions(doc: &str) -> Option<Vec<Def>> {
+fn definitions(doc: &str, op_name: Option<&str>) -> Option<Vec<Def>> {
     let d = async_graphql_parser::parse_query(doc).ok()?;
     let op = match &d.operations {
         DocumentOperations::Single(op) => op,
         DocumentOperations::Multiple(ops) if ops.len() == 1 => ops.values().next()?,
-        DocumentOperations::Multiple(_) => return None,
+        DocumentOperations::Multiple(ops) => {
+            let name = op_name.filter(|s| !s.is_empty())?;
+            ops.get(name)?
+        }
     };
     Some(
         op.node
@@ -219,7 +233,7 @@ impl Problem {
 }
 
 /// `type.validate_input(value, ctx)`. `None` is an absent value (nil).
-fn validate(schema: &HashMap<String, Kind>, ty: &Type, value: Option<&Value>) -> Result<Vec<Problem>, Unknown> {
+fn validate(schema: &HashMap<String, Kind>, ty: &Type, value: Option<&Value>, extended: bool) -> Result<Vec<Problem>, Unknown> {
     let value = value.filter(|v| !v.is_null());
     let Some(value) = value else {
         return Ok(if ty.nullable { vec![] } else { vec![Problem::new("Expected value to not be null".into())] });
@@ -230,7 +244,7 @@ fn validate(schema: &HashMap<String, Kind>, ty: &Type, value: Option<&Value>) ->
             let items: Vec<&Value> = match value {
                 Value::Array(items) => {
                     // deep_munge compacts only the outer array; Rust's params dropped inner nulls too
-                    if items.iter().any(Value::is_array) {
+                    if !extended && items.iter().any(Value::is_array) {
                         return Err(Unknown);
                     }
                     items.iter().collect()
@@ -239,34 +253,34 @@ fn validate(schema: &HashMap<String, Kind>, ty: &Type, value: Option<&Value>) ->
             };
             let mut out = Vec::new();
             for (i, item) in items.into_iter().enumerate() {
-                out.extend(validate(schema, of, Some(item))?.into_iter().map(|p| p.under(Seg::Index(i))));
+                out.extend(validate(schema, of, Some(item), extended)?.into_iter().map(|p| p.under(Seg::Index(i))));
             }
             Ok(out)
         }
         BaseType::Named(name) => match schema.get(name.as_str()).ok_or(Unknown)? {
-            Kind::Scalar => scalar(name, value).map(|p| p.into_iter().collect()),
+            Kind::Scalar => scalar(name, value, extended).map(|p| p.into_iter().collect()),
             Kind::Enum(values) => {
                 if value.as_str().is_some_and(|s| values.iter().any(|v| v == s)) {
                     return Ok(vec![]);
                 }
-                Ok(vec![Problem::new(format!("Expected {} to be one of: {}", ruby_json(value)?, values.join(", ")))])
+                Ok(vec![Problem::new(format!("Expected {} to be one of: {}", ruby_json_ext(value, extended)?, values.join(", ")))])
             }
             Kind::Input(fields) => {
                 let Value::Object(input) = value else {
-                    return Ok(vec![Problem::new(format!("Expected {} to be a key-value object.", ruby_json(value)?))]);
+                    return Ok(vec![Problem::new(format!("Expected {} to be a key-value object.", ruby_json_ext(value, extended)?))]);
                 };
                 let mut out = Vec::new();
                 for (k, v) in input {
                     match fields.iter().find(|(n, _, _)| n == k) {
                         None => out.push(Problem::new(format!("Field is not defined on {name}")).under(Seg::Key(k.clone()))),
                         Some((_, fty, _)) => out.extend(
-                            validate(schema, fty, Some(v))?.into_iter().map(|p| p.under(Seg::Key(k.clone()))),
+                            validate(schema, fty, Some(v), extended)?.into_iter().map(|p| p.under(Seg::Key(k.clone()))),
                         ),
                     }
                 }
                 for (n, fty, has_default) in fields {
                     if !input.contains_key(n) && !fty.nullable && !has_default {
-                        out.extend(validate(schema, fty, None)?.into_iter().map(|p| p.under(Seg::Key(n.clone()))));
+                        out.extend(validate(schema, fty, None, extended)?.into_iter().map(|p| p.under(Seg::Key(n.clone()))));
                     }
                 }
                 Ok(out)
@@ -276,7 +290,7 @@ fn validate(schema: &HashMap<String, Kind>, ty: &Type, value: Option<&Value>) ->
 }
 
 /// A scalar's `validate_non_null_input`.
-fn scalar(name: &str, value: &Value) -> Result<Option<Problem>, Unknown> {
+fn scalar(name: &str, value: &Value, extended: bool) -> Result<Option<Problem>, Unknown> {
     let fits = match name {
         "Int" => value.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
         "Float" => value.is_number(),
@@ -286,16 +300,19 @@ fn scalar(name: &str, value: &Value) -> Result<Option<Problem>, Unknown> {
         // `coerce_input` hands these back as given
         "URL" | "JSON" => true,
         "ISO8601DateTime" => match value.as_str() {
-            Some(s) => iso8601_date_time(s).ok_or(Unknown)?,
+            Some(s) => iso8601_date_time(s).unwrap_or(false),
             None => false,
         },
         "DateTime" => {
             // a non-string raises TypeError, a Rails 500
             let s = value.as_str().ok_or(Unknown)?;
-            if zone_iso8601(s).ok_or(Unknown)? {
+            if zone_iso8601(s).unwrap_or(false) {
                 return Ok(None);
             }
-            let m = format!("{} is not an iso8601 formatted date", super::helpers::ruby_inspect(s).ok_or(Unknown)?);
+            let m = format!(
+                "{} is not an iso8601 formatted date",
+                super::helpers::ruby_inspect(s).unwrap_or_else(|| format!("{s:?}"))
+            );
             return Ok(Some(Problem { path: Vec::new(), explanation: m.clone(), message: Some(m) }));
         }
         _ => return Err(Unknown),
@@ -303,26 +320,43 @@ fn scalar(name: &str, value: &Value) -> Result<Option<Problem>, Unknown> {
     if fits {
         return Ok(None);
     }
-    Ok(Some(Problem::new(format!("Could not coerce value {} to {name}", ruby_json(value)?))))
+    Ok(Some(Problem::new(format!("Could not coerce value {} to {name}", ruby_json_ext(value, extended)?))))
 }
 
 /// A JSON float as Ruby writes it, where Ruby and Rust agree: shortest
-/// round-trip digits, no exponent.
-fn ruby_float(f: f64) -> Result<String, Unknown> {
+/// round-trip digits, no exponent (or exponent when `extended` is true).
+fn ruby_float(f: f64, extended: bool) -> Result<String, Unknown> {
     if f != 0.0 && !(1e-4..1e15).contains(&f.abs()) {
-        return Err(Unknown);
+        if !extended {
+            return Err(Unknown);
+        }
+        let e = format!("{f:e}");
+        if let Some((m, exp)) = e.split_once('e') {
+            let exp_n: i32 = exp.parse().unwrap_or(0);
+            return Ok(if exp_n >= 0 {
+                format!("{m}e+{exp_n:02}")
+            } else {
+                format!("{m}e-{:02}", exp_n.abs())
+            });
+        }
+        return Ok(e);
     }
     let s = format!("{f}");
     Ok(if s.contains('.') { s } else { format!("{s}.0") })
 }
 
+#[cfg(test)]
+fn ruby_json(value: &Value) -> Result<String, Unknown> {
+    ruby_json_ext(value, false)
+}
+
 /// `GraphQL::Language.serialize(value)` on a params value, as Canvas'
 /// generator writes it: `/` and non-ASCII escaped, and `<`, `>`, `&`.
-fn ruby_json(value: &Value) -> Result<String, Unknown> {
+fn ruby_json_ext(value: &Value, extended: bool) -> Result<String, Unknown> {
     Ok(match value {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) if n.is_f64() => ruby_float(n.as_f64().ok_or(Unknown)?)?,
+        Value::Number(n) if n.is_f64() => ruby_float(n.as_f64().ok_or(Unknown)?, extended)?,
         Value::Number(n) => n.to_string(),
         Value::String(s) => {
             let mut out = String::from("\"");
@@ -350,12 +384,19 @@ fn ruby_json(value: &Value) -> Result<String, Unknown> {
             out
         }
         Value::Array(items) => {
-            format!("[{}]", items.iter().map(ruby_json).collect::<Result<Vec<_>, _>>()?.join(","))
+            format!(
+                "[{}]",
+                items
+                    .iter()
+                    .map(|i| ruby_json_ext(i, extended))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(",")
+            )
         }
         Value::Object(map) => {
             let parts: Vec<String> = map
                 .iter()
-                .map(|(k, v)| Ok(format!("{}:{}", ruby_json(&Value::String(k.clone()))?, ruby_json(v)?)))
+                .map(|(k, v)| Ok(format!("{}:{}", ruby_json_ext(&Value::String(k.clone()), extended)?, ruby_json_ext(v, extended)?)))
                 .collect::<Result<_, Unknown>>()?;
             format!("{{{}}}", parts.join(","))
         }
