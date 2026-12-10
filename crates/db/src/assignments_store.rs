@@ -6950,3 +6950,307 @@ pub async fn assignment_sis_source_id_taken(
     .fetch_one(pool)
     .await
 }
+
+/// `@context_enrollment` (or an active/pending `ObserverEnrollment`) with its
+/// `enrollment_states` fields for `Enrollment#state_based_on_date`.
+#[derive(Debug, Clone, FromRow)]
+pub struct ContextEnrollmentInfo {
+    pub enrollment_type: String,
+    pub workflow_state: String,
+    pub es_state: String,
+    pub restricted_access: bool,
+}
+
+impl ContextEnrollmentInfo {
+    /// `Enrollment#state_based_on_date` + `EnrollmentState#get_effective_state`.
+    pub fn state_based_on_date(&self) -> &str {
+        if matches!(self.workflow_state.as_str(), "invited" | "active" | "completed") {
+            if self.restricted_access {
+                "inactive"
+            } else if self.es_state == "pending_invited" {
+                "invited"
+            } else if self.es_state == "pending_active" {
+                "accepted"
+            } else {
+                self.es_state.as_str()
+            }
+        } else {
+            self.workflow_state.as_str()
+        }
+    }
+}
+
+/// `@context_enrollment` (`ApplicationController#get_context`): the user's
+/// highest-ranked non-deleted enrollment in `course_id` with its state.
+pub async fn context_enrollment_info(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<ContextEnrollmentInfo>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.type AS enrollment_type, e.workflow_state, \
+                es.state AS es_state, COALESCE(es.restricted_access, false) AS restricted_access \
+         FROM public.enrollments e \
+         JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted' \
+         ORDER BY CASE WHEN es.restricted_access THEN 3 WHEN es.state = 'active' THEN 0 \
+                       WHEN es.state IN ('invited', 'creation_pending', 'pending_active', 'pending_invited') THEN 1 \
+                       WHEN es.state = 'completed' THEN 2 WHEN es.state = 'inactive' THEN 3 \
+                       WHEN es.state = 'rejected' THEN 4 WHEN es.state = 'deleted' THEN 5 ELSE 6 END, \
+                  CASE e.type WHEN 'TeacherEnrollment' THEN 0 WHEN 'TaEnrollment' THEN 1 \
+                       WHEN 'DesignerEnrollment' THEN 2 WHEN 'StudentEnrollment' THEN 3 \
+                       WHEN 'StudentViewEnrollment' THEN 4 WHEN 'ObserverEnrollment' THEN 5 ELSE 6 END \
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `ObserverEnrollment.active_or_pending.where(course:, user:, associated_user:).first`.
+pub async fn active_or_pending_observer_enrollment_for(
+    pool: &PgPool,
+    course_id: i64,
+    observer_id: i64,
+    student_id: i64,
+) -> Result<Option<ContextEnrollmentInfo>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.type AS enrollment_type, e.workflow_state, \
+                es.state AS es_state, COALESCE(es.restricted_access, false) AS restricted_access \
+         FROM public.enrollments e \
+         JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.user_id = $2 AND e.associated_user_id = $3 \
+           AND e.type = 'ObserverEnrollment' \
+           AND e.workflow_state IN ('active', 'invited', 'creation_pending') \
+         ORDER BY e.id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(observer_id)
+    .bind(student_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ObservedUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub sortable_name: Option<String>,
+    pub short_name: Option<String>,
+}
+
+/// Users for `ObserverEnrollmentsHelper#observed_users`.
+pub async fn observed_user_rows(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<Vec<ObservedUserRow>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, created_at, sortable_name, short_name \
+         FROM public.users WHERE id = ANY($1)",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active student section IDs for `AbstractAssignment#enrollment_active_for_assignment?`.
+pub async fn user_active_student_section_ids(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT course_section_id FROM public.enrollments \
+         WHERE user_id = $1 AND course_id = $2 \
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND workflow_state = 'active'",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Representative user IDs for a group-graded assignment (`AbstractAssignment#representatives`),
+/// used by `downloadable_submissions?` on `assignments#show`.
+pub async fn assignment_group_representative_ids(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    group_category_id: i64,
+    vis: &crate::gradebook_rows::EnrollmentVisibilityFilter,
+    visible_assigned_ids: Option<&[i64]>,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if vis.none {
+        return Ok(vec![]);
+    }
+    // `context.students_visible_to(user, include: [:inactive])`: active, invited, creation_pending, inactive
+    let students: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (u.id) u.id, COALESCE(u.sortable_name, ''), e.workflow_state \
+         FROM public.users u \
+         JOIN public.enrollments e ON e.user_id = u.id \
+         WHERE e.course_id = $1 \
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted') \
+           AND ($2 OR e.type <> 'StudentViewEnrollment') \
+           AND ($3::int8[] IS NULL OR e.course_section_id = ANY($3)) \
+           AND ($4::int8[] IS NULL OR e.user_id = ANY($4)) \
+         ORDER BY u.id, CASE e.workflow_state WHEN 'active' THEN 1 WHEN 'inactive' THEN 2 ELSE 100 END",
+    )
+    .bind(course_id)
+    .bind(vis.allow_student_view)
+    .bind(vis.section_ids.as_deref())
+    .bind(vis.restricted_user_ids.as_deref())
+    .fetch_all(pool)
+    .await?;
+
+    let mut visible_students: std::collections::HashMap<i64, (i32, String)> =
+        std::collections::HashMap::new();
+    for (uid, sname, ws) in students {
+        if let Some(allowed) = visible_assigned_ids {
+            if !allowed.contains(&uid) {
+                continue;
+            }
+        }
+        let prio = match ws.as_str() {
+            "active" => 1,
+            "inactive" => 2,
+            _ => 100,
+        };
+        visible_students.insert(uid, (prio, sname));
+    }
+    if visible_students.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // Active groups in `group_category_id` and their accepted members
+    let memberships: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT g.id, gm.user_id \
+         FROM public.groups g \
+         JOIN public.group_memberships gm ON gm.group_id = g.id \
+         WHERE g.group_category_id = $1 \
+           AND g.workflow_state <> 'deleted' \
+           AND gm.workflow_state = 'accepted'",
+    )
+    .bind(group_category_id)
+    .fetch_all(pool)
+    .await?;
+
+    // Submissions for this assignment: (user_id, has_submission, excused)
+    let sub_rows: Vec<(i64, bool, bool)> = sqlx::query_as(
+        "SELECT user_id, submission_type IS NOT NULL, COALESCE(excused, false) \
+         FROM public.submissions \
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+    let mut has_sub: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut not_excused: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for (uid, hs, exc) in sub_rows {
+        if hs {
+            has_sub.insert(uid);
+        }
+        if !exc {
+            not_excused.insert(uid);
+        }
+    }
+
+    let mut by_group: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
+    let mut in_any_group: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for (gid, uid) in memberships {
+        in_any_group.insert(uid);
+        if visible_students.contains_key(&uid) {
+            by_group.entry(gid).or_default().push(uid);
+        }
+    }
+
+    let mut reps = Vec::new();
+    for (_, mut members) in by_group {
+        members.sort_unstable();
+        members.dedup();
+        let non_excused: Vec<i64> = members.iter().copied().filter(|u| not_excused.contains(u)).collect();
+        let mut candidates = if non_excused.is_empty() { members } else { non_excused };
+        candidates.sort_by(|a, b| {
+            let (pa, sa) = &visible_students[a];
+            let (pb, sb) = &visible_students[b];
+            pa.cmp(pb).then_with(|| sa.cmp(sb)).then_with(|| a.cmp(b))
+        });
+        let rep = candidates
+            .iter()
+            .copied()
+            .find(|u| has_sub.contains(u))
+            .or_else(|| candidates.first().copied());
+        if let Some(r) = rep {
+            reps.push(r);
+        }
+    }
+    // Ungrouped visible students are each their own representative
+    for &uid in visible_students.keys() {
+        if !in_any_group.contains(&uid) {
+            reps.push(uid);
+        }
+    }
+    Ok(reps)
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct GradingStandardEnvRow {
+    pub data: Option<String>,
+    pub version: Option<i32>,
+    pub points_based: bool,
+    pub scaling_factor: f64,
+}
+
+pub async fn grading_standard_env_by_id(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<GradingStandardEnvRow>, sqlx::Error> {
+    if id <= 0 {
+        return Ok(None);
+    }
+    sqlx::query_as(
+        "SELECT data, version, COALESCE(points_based, false) AS points_based, \
+                COALESCE(scaling_factor::float8, 1.0) AS scaling_factor \
+         FROM public.grading_standards WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn observer_has_active_observation_link(
+    pool: &PgPool,
+    observer_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.user_observers \
+         WHERE observer_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(observer_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_in_any_group(
+    pool: &PgPool,
+    group_ids: &[i64],
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    if group_ids.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.group_memberships \
+         WHERE group_id = ANY($1) AND user_id = $2 AND workflow_state = 'accepted')",
+    )
+    .bind(group_ids)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}

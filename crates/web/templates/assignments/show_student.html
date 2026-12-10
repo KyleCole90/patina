@@ -82,7 +82,8 @@
   </div>
 {% endif %}<div id="assignment_show" class="assignment content_underline_links" data-lti-page-content="true">
     <!--Student View-->
-    <div class='assignment-title'>
+    {% if show_confetti %}<div id="confetti-container"></div>
+    {% endif %}<div class='assignment-title'>
       <div class='title-content'>
         <h1 class="title">
           {{ title }}

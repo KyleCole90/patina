@@ -766,6 +766,7 @@ async fn insert_show_conditional_release_env(
     a_row: &adb::Assignment,
     asg_id: i64,
     unlocked: bool,
+    now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
     insert_conditional_release_js_env(
         env,
@@ -782,13 +783,6 @@ async fn insert_show_conditional_release_env(
     let Some(Value::Object(mut cyoe)) = env.remove("CONDITIONAL_RELEASE_ENV") else {
         return Ok(false);
     };
-    if unlocked
-        && (a_row.grading_standard_id.is_some()
-            || course_grading_standard_id.is_some()
-            || store::account_chain_has_default_grading_standard(pool, account_ids).await?)
-    {
-        return Err(Fallback("assignments#show conditional_release custom grading scheme"));
-    }
     let rules = cyoe.shift_remove("active_rules");
     let rule = rules
         .as_ref()
@@ -804,7 +798,16 @@ async fn insert_show_conditional_release_env(
         .unwrap_or(Value::Null);
     let mut m = Map::new();
     if unlocked {
-        m.insert("assignment".into(), cr_assignment_attributes(asg_id, a_row));
+        let scheme = assignment_grading_scheme_map(
+            pool,
+            course_env.id,
+            course_grading_standard_id,
+            a_row.grading_standard_id,
+            account_ids,
+            now,
+        )
+        .await?;
+        m.insert("assignment".into(), cr_assignment_attributes(asg_id, a_row, scheme));
     }
     m.extend(cyoe);
     let triggers = !rule.is_null();
@@ -828,7 +831,7 @@ async fn student_group_filter_env(
     use canvas_serializers::Rows;
     use canvas_serializers::group::{GroupNeed, GroupRows, group_category_json};
     let pool = req.ctx.app.db.default_pool();
-    let me = shell.user.id;
+    let me: Option<i64> = (!shell.anonymous).then_some(shell.user.id);
     let can_view_tags = ["manage_tags_add", "manage_tags_manage", "manage_tags_delete"]
         .iter()
         .any(|r| ctx.can(r));
@@ -845,13 +848,13 @@ async fn student_group_filter_env(
     let need = GroupNeed {
         categories: cats.clone(),
         include_category_groups: true,
-        viewer: Some(me),
+        viewer: me,
         ..Default::default()
     };
     let gr = GroupRows::load(pool, &need).await?;
     let rows = Rows::load(pool, &gr.serializer_need(None), shell.root.id).await?;
-    let mut scope = gr.policy_scope(Some(me), shell.root.id);
-    let r_scope = rows.policy_scope(Some(me), shell.root.id);
+    let mut scope = gr.policy_scope(me, shell.root.id);
+    let r_scope = rows.policy_scope(me, shell.root.id);
     scope.users.extend(r_scope.users);
     scope.accounts.extend(r_scope.accounts);
     scope.accounts.push(AccountId(shell.site_admin));
@@ -866,7 +869,7 @@ async fn student_group_filter_env(
     let list = pflags
         .settle(&fenv, |features| {
             let p = Policy::new(&facts, features, now);
-            let v = View { p: &p, rows: &rows, viewer: Some(me), domain_root: shell.root.id, origin: &origin };
+            let v = View { p: &p, rows: &rows, viewer: me, domain_root: shell.root.id, origin: &origin };
             cats.iter()
                 .map(|c| group_category_json(&v, &gr, c.id, &includes, now).map(Value::Object))
                 .collect::<Result<Vec<Value>, Unported>>()
@@ -875,22 +878,26 @@ async fn student_group_filter_env(
 
     // `get_preference(:gradebook_settings, @context.global_id).dig("filter_rows_by", "student_group_id")`,
     // kept when it names an active group of an eligible category
-    let shard = canvas_db::default_shard_id(pool).await?;
-    let settings = crate::routes::gradebook::get_gradebook_settings_map(
-        pool,
-        me,
-        &crate::routes::gradebook::PrefSubKey::Int(crate::routes::gradebook::global_id(shard, course_id)),
-    )
-    .await?;
-    let selected = settings
-        .get("filter_rows_by")
-        .and_then(|f| f.get("student_group_id"))
-        .filter(|v| !v.is_null() && v.as_str() != Some(""))
-        .cloned()
-        .filter(|v| {
-            let as_id = v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
-            as_id.is_some_and(|gid| gr.category_groups.values().flatten().any(|g| *g == gid))
-        });
+    let selected = if let Some(uid) = me {
+        let shard = canvas_db::default_shard_id(pool).await?;
+        let settings = crate::routes::gradebook::get_gradebook_settings_map(
+            pool,
+            uid,
+            &crate::routes::gradebook::PrefSubKey::Int(crate::routes::gradebook::global_id(shard, course_id)),
+        )
+        .await?;
+        settings
+            .get("filter_rows_by")
+            .and_then(|f| f.get("student_group_id"))
+            .filter(|v| !v.is_null() && v.as_str() != Some(""))
+            .cloned()
+            .filter(|v| {
+                let as_id = v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+                as_id.is_some_and(|gid| gr.category_groups.values().flatten().any(|g| *g == gid))
+            })
+    } else {
+        None
+    };
     Ok((Value::Array(list), selected))
 }
 
@@ -919,7 +926,7 @@ pub(super) fn default_tool_env(root_settings: &Settings) -> Vec<(&'static str, V
 
 /// `ConditionalRelease::Service.assignment_attributes`, for callers that already
 /// ruled out a non-default grading standard.
-fn cr_assignment_attributes(id: i64, a: &adb::Assignment) -> Value {
+fn cr_assignment_attributes(id: i64, a: &adb::Assignment, grading_scheme: Map<String, Value>) -> Value {
     json!({
         "id": id,
         "title": a.title,
@@ -927,10 +934,7 @@ fn cr_assignment_attributes(id: i64, a: &adb::Assignment) -> Value {
         "points_possible": a.points_possible,
         "grading_type": a.grading_type,
         "submission_types": a.submission_types,
-        "grading_scheme": DEFAULT_GRADING_SCHEME
-            .iter()
-            .map(|(label, bound)| ((*label).to_string(), json!(bound)))
-            .collect::<Map<String, Value>>(),
+        "grading_scheme": Value::Object(grading_scheme),
     })
 }
 
@@ -951,6 +955,18 @@ fn redirect_with_flash(
     flash_key: &str,
     msg: &str,
 ) -> Result<Response, Fallback> {
+    let cookie = session_flash_cookie(req, headers, flash_key, msg);
+    let mut res = crate::routes::modules::redirect_302(loc, true)?;
+    res.headers_mut().append(axum::http::header::SET_COOKIE, cookie);
+    Ok(res)
+}
+
+fn session_flash_cookie(
+    req: &Req,
+    headers: &axum::http::HeaderMap,
+    flash_key: &str,
+    msg: &str,
+) -> axum::http::HeaderValue {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
     let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
@@ -963,10 +979,201 @@ fn redirect_with_flash(
             ("flashes", marshal_hash(vec![(flash_key, val)])),
         ]),
     );
-    let cookie = sess.to_set_cookie(key, now);
-    let mut res = crate::routes::modules::redirect_302(loc, true)?;
-    res.headers_mut().append(axum::http::header::SET_COOKIE, cookie);
-    Ok(res)
+    sess.to_set_cookie(key, now)
+}
+
+async fn rewrite_assignment_description(
+    req: &Req,
+    shell: &Shell,
+    fenv: &canvas_flags::Env<'_>,
+    root_target: &Target,
+    course_id: i64,
+    asg_id: i64,
+    desc_raw: &str,
+    viewer: Option<i64>,
+    with_location: bool,
+) -> Result<String, Fallback> {
+    if desc_raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    if syllabus_body_is_plain(desc_raw) {
+        return Ok(desc_raw.to_string());
+    }
+    let faa = with_location && fenv.feature_enabled(root_target, "file_association_access").await?;
+    let loc = format!("assignment_{asg_id}");
+    let c = crate::user_content::Content {
+        ctx_type: "Course",
+        ctx_id: course_id,
+        media_ctx: None,
+        location: faa.then_some(loc.as_str()),
+        viewer,
+        is_public: false,
+    };
+    let ureq = crate::user_content::Req { ctx: &req.ctx, origin: &shell.base_url, no_verifiers: false };
+    crate::user_content::rewrite_html(&ureq, desc_raw, &c).await
+}
+
+struct A2ObserverState {
+    observer_options: Value,
+    student_to_view: Option<i64>,
+    active_enrollment: Option<store::ContextEnrollmentInfo>,
+    is_observer: bool,
+    is_student_ctx: bool,
+    delete_obs_cookie: Option<axum::http::HeaderValue>,
+}
+
+async fn resolve_a2_observer(
+    pool: &canvas_db::PgPool,
+    shell: &Shell,
+    course_id: i64,
+    me: i64,
+    headers: &axum::http::HeaderMap,
+) -> Result<A2ObserverState, Fallback> {
+    // `ObserverEnrollmentsHelper#observed_users(@current_user, session, @context.id)`
+    let (has_own, mut obs_rows) = canvas_db::k5_rows::observed_users_for_course(pool, me, course_id).await?;
+    if obs_rows.len() > 1 {
+        obs_rows.sort_by(|a, b| {
+            let ka = canvas_core::icu_collation::collation_key(a.1.as_deref().unwrap_or(""));
+            let kb = canvas_core::icu_collation::collation_key(b.1.as_deref().unwrap_or(""));
+            ka.cmp(&kb).then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    let mut uids: Vec<i64> = Vec::with_capacity(obs_rows.len() + usize::from(has_own));
+    if has_own {
+        uids.push(me);
+    }
+    for (uid, _) in &obs_rows {
+        if !uids.contains(uid) {
+            uids.push(*uid);
+        }
+    }
+    let rows = store::observed_user_rows(pool, &uids).await?;
+    let by_id: HashMap<i64, &store::ObservedUserRow> = rows.iter().map(|r| (r.id, r)).collect();
+    let users_json: Vec<Value> = uids
+        .iter()
+        .filter_map(|uid| by_id.get(uid))
+        .map(|u| {
+            let name = u.name.as_deref().unwrap_or("");
+            json!({
+                "id": u.id.to_string(),
+                "name": name,
+                "created_at": u.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                "sortable_name": u.sortable_name.as_deref().unwrap_or(name),
+                "short_name": u.short_name.as_deref().unwrap_or(name),
+            })
+        })
+        .collect();
+
+    let cookie_name = format!("k5_observed_user_for_{me}");
+    let cookie_hdr = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+    let cookie_val = cookie_hdr.and_then(|hdr| {
+        hdr.split(';').find_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            (k.trim() == cookie_name).then_some(v.trim())
+        })
+    });
+    let selected = cookie_val
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|id| uids.contains(id))
+        .or_else(|| uids.first().copied());
+    let delete_obs_cookie = if cookie_val.is_some() && selected.is_some() && selected == uids.first().copied() {
+        axum::http::HeaderValue::from_str(&format!(
+            "{cookie_name}=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT"
+        ))
+        .ok()
+    } else {
+        None
+    };
+
+    let ctx_enr = store::context_enrollment_info(pool, course_id, me).await?;
+    let is_observer = ctx_enr.as_ref().is_some_and(|e| e.enrollment_type == "ObserverEnrollment");
+    let is_student_ctx = ctx_enr
+        .as_ref()
+        .is_some_and(|e| matches!(e.enrollment_type.as_str(), "StudentEnrollment" | "StudentViewEnrollment"));
+    let (student_to_view, active_enrollment) = if is_observer {
+        if let Some(sel_id) = selected {
+            match store::active_or_pending_observer_enrollment_for(pool, course_id, me, sel_id).await? {
+                Some(enr) => (Some(sel_id), Some(enr)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (Some(me), ctx_enr)
+    };
+
+    let can_add_observee = store::observer_has_active_observation_link(pool, me).await?;
+    let observer_options = json!({
+        "OBSERVED_USERS_LIST": users_json,
+        "CAN_ADD_OBSERVEE": can_add_observee,
+    });
+    let _ = shell;
+    Ok(A2ObserverState {
+        observer_options,
+        student_to_view,
+        active_enrollment,
+        is_observer,
+        is_student_ctx,
+        delete_obs_cookie,
+    })
+}
+
+/// `AbstractAssignment#enrollment_active_for_assignment?(user)`
+async fn enrollment_active_for_assignment(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    asg_id: i64,
+    a_row: &adb::Assignment,
+    rows: &AssignmentRows,
+    student_id: i64,
+) -> Result<bool, Fallback> {
+    let active_sections = store::user_active_student_section_ids(pool, course_id, student_id).await?;
+    if active_sections.is_empty() {
+        return Ok(false);
+    }
+    let module_ids = store::assignment_context_module_ids(pool, asg_id).await?;
+    let mod_ovs = if module_ids.is_empty() {
+        vec![]
+    } else {
+        store::active_overrides_for_object_with_modules(pool, "assignment_id", asg_id, &module_ids).await?
+    };
+    let mut all_ovs: Vec<(Option<String>, Option<i64>, i64)> = Vec::new();
+    if !module_ids.is_empty() {
+        for o in &mod_ovs {
+            all_ovs.push((o.set_type.clone(), o.set_id, o.id));
+        }
+    } else {
+        for o in &rows.overrides {
+            if o.assignment_id == Some(asg_id) && o.workflow_state == "active" {
+                all_ovs.push((o.set_type.clone(), o.set_id, o.id));
+            }
+        }
+    }
+    if all_ovs.is_empty() {
+        return Ok(true);
+    }
+    if !a_row.only_visible_to_overrides || all_ovs.iter().any(|(st, _, _)| st.as_deref() == Some("Course")) {
+        return Ok(true);
+    }
+    // Check ADHOC, Group, CourseSection in priority order
+    let adhoc_ids: Vec<i64> = all_ovs.iter().filter(|(st, _, _)| st.as_deref() == Some("ADHOC")).map(|(_, _, id)| *id).collect();
+    if !adhoc_ids.is_empty() {
+        let pairs = store::override_list_adhoc_students(pool, &adhoc_ids, course_id).await?;
+        if pairs.iter().any(|(_, u)| *u == student_id) {
+            return Ok(true);
+        }
+    }
+    let group_ids: Vec<i64> = all_ovs.iter().filter(|(st, _, _)| st.as_deref() == Some("Group")).filter_map(|(_, sid, _)| *sid).collect();
+    if !group_ids.is_empty() && store::user_in_any_group(pool, &group_ids, student_id).await? {
+        return Ok(true);
+    }
+    for (st, sid, _) in &all_ovs {
+        if st.as_deref() == Some("CourseSection") && sid.is_some_and(|s| active_sections.contains(&s)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The classic `assignments/peer_reviews.html.erb` page.
@@ -1461,10 +1668,8 @@ impl GradingStandardForm {
     }
 
     fn from_row(row: &store::EditGradingStandardRow, course_id: i64, assessed: bool) -> Result<Self, Fallback> {
-        if row.version.unwrap_or(1) != 2 {
-            return Err(Fallback("assignments#edit grading standard upgrade_data"));
-        }
-        let data = scheme_data(row.data.as_deref()).ok_or(Fallback("assignments#edit grading standard data"))?;
+        let raw_data = scheme_data(row.data.as_deref()).ok_or(Fallback("assignments#edit grading standard data"))?;
+        let data = upgrade_scheme_data(raw_data, row.version.unwrap_or(1))?;
         let first_name = data.first().map(|(n, _)| n.clone()).ok_or(Fallback("assignments#edit empty grading standard"))?;
         // `context_url(grading_standard.context || @context, :context_grading_standard_url, id)`
         let (kind, cid) = match (row.context_type.as_deref(), row.context_id) {
@@ -1482,6 +1687,114 @@ impl GradingStandardForm {
             rows: grading_scheme_template_rows(&data),
         })
     }
+}
+
+/// `GradingStandard.upgrade_data(data, version)` + `data=` rounding to 4 decimals.
+fn upgrade_scheme_data(
+    mut data: Vec<(String, SchemeBound)>,
+    version: i32,
+) -> Result<Vec<(String, SchemeBound)>, Fallback> {
+    match version {
+        2 => Ok(data),
+        1 => {
+            if !data.is_empty() {
+                for i in 0..data.len() - 1 {
+                    let next_val = match data[i + 1].1 {
+                        SchemeBound::Float(f) => f,
+                        SchemeBound::Int(n) => n as f64,
+                    };
+                    let v = ((next_val + 0.01) * 10_000.0).round() / 10_000.0;
+                    data[i].1 = SchemeBound::Float(v);
+                }
+                if let Some(last) = data.last_mut() {
+                    last.1 = SchemeBound::Int(0);
+                }
+            }
+            Ok(data)
+        }
+        _ => Err(Fallback("assignments#edit grading standard upgrade_data")),
+    }
+}
+
+fn scheme_bound_json(b: SchemeBound) -> Value {
+    match b {
+        SchemeBound::Float(f) => json!(f),
+        SchemeBound::Int(n) => json!(n),
+    }
+}
+
+/// Resolve `Course#grading_standard_or_default` (`grading_scheme`, `points_based`, `scaling_factor`).
+pub(super) async fn course_grading_standard_env(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    course_gs_id: Option<i64>,
+    account_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(Value, bool, f64), Fallback> {
+    let gs_id = if let Some(id) = course_gs_id.filter(|&i| i > 0) {
+        Some(id)
+    } else {
+        let concluded = canvas_db::submissions_grading::load_grading_course(pool, course_id)
+            .await?
+            .is_some_and(|c| c.is_concluded(now));
+        if concluded {
+            None
+        } else {
+            let nearest_first: Vec<i64> = account_ids.iter().rev().copied().collect();
+            store::account_chain_default_grading_standard_id(pool, &nearest_first).await?
+        }
+    };
+    if let Some(id) = gs_id {
+        if let Some(row) = store::grading_standard_env_by_id(pool, id).await? {
+            if let Some(raw) = scheme_data(row.data.as_deref()) {
+                let data = upgrade_scheme_data(raw, row.version.unwrap_or(1))?;
+                let arr = Value::Array(
+                    data.into_iter()
+                        .map(|(n, b)| json!([n, scheme_bound_json(b)]))
+                        .collect(),
+                );
+                return Ok((arr, row.points_based, row.scaling_factor));
+            }
+        }
+    }
+    Ok((default_grading_scheme_json(), false, 1.0))
+}
+
+async fn assignment_grading_scheme_map(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    course_gs_id: Option<i64>,
+    asg_gs_id: Option<i64>,
+    account_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<Map<String, Value>, Fallback> {
+    if let Some(id) = asg_gs_id.filter(|&i| i > 0) {
+        if let Some(row) = store::grading_standard_env_by_id(pool, id).await? {
+            if let Some(raw) = scheme_data(row.data.as_deref()) {
+                let data = upgrade_scheme_data(raw, row.version.unwrap_or(1))?;
+                return Ok(data
+                    .into_iter()
+                    .map(|(n, b)| (n, scheme_bound_json(b)))
+                    .collect());
+            }
+        }
+    }
+    let (arr, _, _) =
+        course_grading_standard_env(pool, course_id, course_gs_id, account_ids, now).await?;
+    let mut map = Map::new();
+    if let Value::Array(items) = arr {
+        for item in items {
+            if let Value::Array(mut pair) = item {
+                if pair.len() == 2 {
+                    let v = pair.pop().unwrap();
+                    if let Some(k) = pair.pop().and_then(|x| x.as_str().map(str::to_string)) {
+                        map.insert(k, v);
+                    }
+                }
+            }
+        }
+    }
+    Ok(map)
 }
 
 /// A `grading_standards.data` bound: Ruby Floats and Integers print differently
@@ -1993,8 +2306,14 @@ async fn show_assignment_inner(
     req.ctx.localized = true;
     let shell = if borderless {
         Shell::load_borderless(&req).await?
-    } else {
+    } else if req.ctx.login.is_some() {
         Shell::load_k5(&req).await?
+    } else if crate::routes::auth::login_redirect::anon_can_read_course(&req, course_id).await? {
+        Shell::load_anonymous(&req).await?
+    } else {
+        let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie)
+            .map(crate::routes::auth::login_redirect::no_cache);
     };
     let ctx = CourseShell::load_opts(
         &req,
@@ -2029,22 +2348,24 @@ async fn show_assignment_inner(
         return record_not_found_page(&req, &shell, ctx, &headers, student_view).await;
     };
     if asg_page.workflow_state == "deleted" {
-        return Err(Fallback("assignments#show deleted flash redirect"));
+        let loc = format!("{}/courses/{course_id}/assignments", shell.base_url);
+        let msg = crate::i18n::t(&shell.locale, "assignments.notices.assignment_delete", "This assignment has been deleted", &[]);
+        return redirect_with_flash(&req, &headers, &loc, "notice", &msg);
     }
 
-    let me = shell.user.id;
+    let me: Option<i64> = (!shell.anonymous).then_some(shell.user.id);
     let now = req.ctx.clock.now_naive();
 
     // Load full assignment rows & policy once so visibility, lock_info, and permissions match Rails.
     let need = AssignmentNeed {
         course: Some(course_id),
         assignments: vec![asg_id],
-        viewer: Some(me),
+        viewer: me,
         include_peer_review: pr_alloc,
         ..AssignmentNeed::default()
     };
     let rows = AssignmentRows::load(pool, &need, shell.root.id, now).await?;
-    let (mut gscope, cw_scope) = rows.policy_scopes(Some(me), shell.root.id);
+    let (mut gscope, cw_scope) = rows.policy_scopes(me, shell.root.id);
     gscope.accounts.push(AccountId(shell.site_admin));
     let mut facts = load_groups(pool, &gscope).await?;
     load_coursework(pool, &mut facts, &cw_scope).await?;
@@ -2062,14 +2383,14 @@ async fn show_assignment_inner(
                 .assignments
                 .get(&asg_id)
                 .ok_or(Unported("show assignment policy fact missing"))?;
-            let can_read = p.grants(a_fact, Some(UserId(me)), "read");
+            let can_read = p.grants(a_fact, me.map(UserId), "read");
             if !can_read {
                 return Ok((false, false, None, (None, None, None), false, false, false, false, false));
             }
             let v = View {
                 p: &p,
                 rows: &rows.base,
-                viewer: Some(me),
+                viewer: me,
                 domain_root: shell.root.id,
                 origin: &shell.base_url,
             };
@@ -2081,15 +2402,15 @@ async fn show_assignment_inner(
             };
             let a_row = &rows.assignments[&asg_id];
             // `visible_to_user?`: `DifferentiableAssignment.filter` counts observed students
-            let visible = av.assignment_visible_to_viewer_with_observed(a_row, Some(me));
+            let visible = me.is_none() || av.assignment_visible_to_viewer_with_observed(a_row, me);
             let lock = av.assignment_lock_info(a_row)?;
-            let eff_dates = av.overridden_dates_for(a_row, Some(me));
-            let can_update = p.grants(a_fact, Some(UserId(me)), "update");
-            let can_grade = p.grants(a_fact, Some(UserId(me)), "grade");
-            let can_manage_assign_to = p.grants(a_fact, Some(UserId(me)), "manage_assign_to");
+            let eff_dates = av.overridden_dates_for(a_row, me);
+            let can_update = p.grants(a_fact, me.map(UserId), "update");
+            let can_grade = p.grants(a_fact, me.map(UserId), "grade");
+            let can_manage_assign_to = p.grants(a_fact, me.map(UserId), "manage_assign_to");
             // the `submit` policy also needs `!locked_for?(user)`, module locks included
-            let can_submit = p.grants(a_fact, Some(UserId(me)), "submit") && lock.is_none();
-            let can_read_own_sub = p.grants(a_fact, Some(UserId(me)), "read_own_submission");
+            let can_submit = p.grants(a_fact, me.map(UserId), "submit") && lock.is_none();
+            let can_read_own_sub = p.grants(a_fact, me.map(UserId), "read_own_submission");
             Ok::<_, Unported>((
                 true,
                 visible,
@@ -2108,8 +2429,9 @@ async fn show_assignment_inner(
                 if m == crate::routes::modules::progression::GATED_LOCK
                     && rows.module_tag_locks.is_none() =>
             {
+                let Some(uid) = me else { break Err(Unported(m)) };
                 let locks = crate::routes::modules::progression::assignment_gated_locks(
-                    &req.ctx, course_id, me, &rows, asg_id,
+                    &req.ctx, course_id, uid, &rows, asg_id,
                 )
                 .await?;
                 rows.module_tag_locks = Some(locks);
@@ -2130,6 +2452,11 @@ async fn show_assignment_inner(
     ) = settled?;
 
     if !can_read {
+        if shell.anonymous {
+            let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+            return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie)
+                .map(crate::routes::auth::login_redirect::no_cache);
+        }
         // `js_env({ ASSIGNMENT_POINTS_POSSIBLE: nil })` ran first
         let mut env = Map::new();
         env.insert("ASSIGNMENT_POINTS_POSSIBLE".into(), Value::Null);
@@ -2151,8 +2478,6 @@ async fn show_assignment_inner(
             "error",
             "The assignment you requested is not available to your course section.",
         );
-    }    if req.params.has("confetti") {
-        return Err(Fallback("assignments#show confetti param"));
     }
 
     // Redirect linked quiz / discussion_topic (before view rendering).
@@ -2210,25 +2535,29 @@ async fn show_assignment_inner(
         return Err(Fallback("assignments#show plagiarism or annotation or asset_processor"));
     }
     // `asset_processor_eula_js_env`: `Lti::EulaUiService.eula_launch_urls`
-    let eula_launch_urls = if fenv.feature_enabled(&root_target, "lti_asset_processor").await? {
-        crate::routes::lti::eula_launch_urls(pool, &shell.default_host, me, asg_id).await?
-    } else {
-        json!([])
+    let eula_launch_urls = match me {
+        Some(uid) if fenv.feature_enabled(&root_target, "lti_asset_processor").await? => {
+            crate::routes::lti::eula_launch_urls(pool, &shell.default_host, uid, asg_id).await?
+        }
+        _ => json!([]),
     };
 
-    let is_admin = ctx.can("read_as_admin");
+    let is_admin = me.is_some() && ctx.can("read_as_admin");
     let in_module = store::assignment_in_any_context_module(pool, asg_id).await?;
     // `MarkDonePresenter.new(self, @context, params["module_item_id"], @current_user, @assignment)`
-    let mark_done = if in_module && !is_admin {
-        mark_done_state(&req, pool, course_id, asg_id, me, ctx.can("participate_as_student")).await?
-    } else {
-        None
+    let mark_done = match me {
+        Some(uid) if in_module && !is_admin => {
+            mark_done_state(&req, pool, course_id, asg_id, uid, ctx.can("participate_as_student")).await?
+        }
+        _ => None,
     };
 
     // `context_module_action(:read)` unless locked without `can_view`.
-    if !lock.as_ref().is_some_and(|l| l.can_view != Some(true)) {
-        let tags = crate::routes::modules::progression::assignment_all_tags(&rows, asg_id);
-        crate::routes::modules::progression::read_action(&req.ctx, course_id, me, &tags).await?;
+    if let Some(uid) = me {
+        if !lock.as_ref().is_some_and(|l| l.can_view != Some(true)) {
+            let tags = crate::routes::modules::progression::assignment_all_tags(&rows, asg_id);
+            crate::routes::modules::progression::read_action(&req.ctx, course_id, uid, &tags).await?;
+        }
     }
 
     let a2_student = fenv
@@ -2254,275 +2583,293 @@ async fn show_assignment_inner(
         return Err(Fallback("assignments#show student view in a locale"));
     }
     // --- Branch A: A2 Student View (`render_a2_student_view?`) ---
-    if a2_student
+    let mut a2_fallthrough_obs: Option<Value> = None;
+    let mut a2_fallthrough_notice: Option<String> = None;
+    let mut a2_delete_cookie: Option<axum::http::HeaderValue> = None;
+    if let Some(uid) = me {
+      if a2_student
         && !is_admin
         && !is_quiz_lti
         && a2_param_ok
         && req.params.get("display") != Some("borderless")
-    {
-        if is_external_tool {
-            return Err(Fallback("assignments#show a2 external_tool"));
-        }
-        if store::user_is_active_observer(pool, course_id, me).await? {
-            return Err(Fallback("assignments#show a2 observer"));
-        }
-        if index_meta.grading_standard_id.is_some()
-            || store::account_chain_has_default_grading_standard(pool, &account_ids).await?
-        {
-            return Err(Fallback("assignments#show a2 custom grading standard"));
-        }
-        let user_sub = store::find_user_submission_page(pool, asg_id, me).await?;
-        let has_submitted_or_graded = user_sub.as_ref().is_some_and(|s| {
-            s.submission_type.is_some() || s.grade.is_some() || s.score.is_some() || s.excused == Some(true)
-        });
-        if has_submitted_or_graded && can_read_own_sub && ctx.can("read_grades") && in_module {
-            return Err(Fallback("assignments#show a2 submission module action"));
-        }
-        if !store::user_has_active_student_enrollment(pool, course_id, me).await? {
-            return Err(Fallback("assignments#show a2 non-student enrollment"));
-        }
-
-        let reviewee_id_param = req.params.get("reviewee_id").filter(|s| !s.is_empty());
-        let anon_asset_param = req.params.get("anonymous_asset_id").filter(|s| !s.is_empty());
-        let peer_review_mode_param = reviewee_id_param.is_some() || anon_asset_param.is_some();
-
-        let current_a2_sub = store::find_a2_submission_by_user(pool, asg_id, me).await?;
-        let target_a2_sub = if let (Some(rid_s), false) = (reviewee_id_param, a_row.anonymous_peer_reviews) {
-            if let Ok(rid) = rid_s.parse::<i64>() {
-                store::find_a2_submission_by_user(pool, asg_id, rid).await?
-            } else {
-                None
+      {
+        let a2_obs = resolve_a2_observer(pool, &shell, course_id, uid, &headers).await?;
+        a2_delete_cookie = a2_obs.delete_obs_cookie;
+        if let Some(student_id) = a2_obs.student_to_view {
+            if is_external_tool {
+                return Err(Fallback("assignments#show a2 external_tool"));
             }
-        } else if let Some(aid_s) = anon_asset_param {
-            store::find_a2_submission_by_anonymous_id(pool, asg_id, aid_s).await?
-        } else {
-            current_a2_sub.clone()
-        };
+            let user_sub = store::find_user_submission_page(pool, asg_id, uid).await?;
+            let has_submitted_or_graded = user_sub.as_ref().is_some_and(|s| {
+                s.submission_type.is_some() || s.grade.is_some() || s.score.is_some() || s.excused == Some(true)
+            });
+            if has_submitted_or_graded && can_read_own_sub && ctx.can("read_grades") && in_module {
+                return Err(Fallback("assignments#show a2 submission module action"));
+            }
+            let (grading_scheme_json, gs_points_based, gs_scaling_factor) =
+                course_grading_standard_env(pool, course_id, index_meta.grading_standard_id, &account_ids, now).await?;
+            let can_submit_from_sec =
+                enrollment_active_for_assignment(pool, course_id, asg_id, a_row, &rows, student_id).await?;
+            let enr_state_json = a2_obs
+                .active_enrollment
+                .as_ref()
+                .map(|e| Value::String(e.state_based_on_date().to_string()))
+                .unwrap_or(Value::Null);
 
-        let non_digital = matches!(
-            a_row.submission_types.as_deref(),
-            Some("none" | "on_paper" | "not_graded")
-        );
-        let is_submitted = |s: &store::A2SubmissionRow| non_digital || s.submission_type.is_some();
-        let peer_review_available = target_a2_sub.as_ref().is_some_and(is_submitted)
-            && current_a2_sub.as_ref().is_some_and(is_submitted);
-        let peer_review_mode_enabled = target_a2_sub.is_some() && peer_review_mode_param;
+            let reviewee_id_param = req.params.get("reviewee_id").filter(|s| !s.is_empty());
+            let anon_asset_param = req.params.get("anonymous_asset_id").filter(|s| !s.is_empty());
+            let peer_review_mode_param = reviewee_id_param.is_some() || anon_asset_param.is_some();
 
-        let mod_item_ctx: Option<Value> =
-            mark_done.map(|(id, module_id, done)| json!({ "done": done, "id": id, "module_id": module_id }));
-
-        // Log asset access just like Rails `log_asset_access(@assignment, "assignments", @assignment.assignment_group)`
-        let ag_code = a_row
-            .assignment_group_id
-            .map(|gid| format!("assignment_group_{gid}"))
-            .unwrap_or_else(|| "unknown".into());
-        let _ = canvas_db::courses_rows::log_course_asset_access(
-            pool,
-            me,
-            course_id,
-            course_env.root_account_id,
-            &format!("assignment_{asg_id}"),
-            "assignments",
-            &ag_code,
-            // `@context_membership`: get_context's enrollment
-            canvas_db::assignments_store::context_enrollment_type(pool, course_id, me).await?.as_deref(),
-            Some(&title),
-            now,
-        )
-        .await;
-
-        let stickers = fenv
-            .feature_enabled(&course_target, "submission_stickers")
-            .await?;
-        let orig_reports = fenv
-            .feature_enabled(&site_admin_target, "originality_reports_for_a2")
-            .await?;
-        let enhanced_rubrics = fenv
-            .feature_enabled(&course_target, "enhanced_rubrics")
-            .await?;
-        let confetti = fenv
-            .feature_enabled(&root_target, "confetti_for_assignments")
-            .await?;
-        let emojis = fenv
-            .feature_enabled(&course_target, "submission_comment_emojis")
-            .await?;
-        let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id)
-            .await?;
-        let course_pacing = course_setting_bool(course_env.settings.as_deref(), "enable_course_paces");
-        let graphql_sub_id = target_a2_sub
-            .as_ref()
-            .map(|s| Value::String(B64_STD.encode(format!("Submission-{}", s.id))))
-            .unwrap_or(Value::Null);
-        let peer_display_name = if a_row.anonymous_peer_reviews {
-            Value::String("Anonymous student".into())
-        } else if let Some(ref s) = target_a2_sub {
-            if s.user_id == me {
-                Value::String(shell.user.name.clone().unwrap_or_default())
-            } else {
-                match store::user_name_by_id(pool, s.user_id).await? {
-                    Some(n) => Value::String(n),
-                    None => Value::Null,
+            let current_a2_sub = store::find_a2_submission_by_user(pool, asg_id, student_id).await?;
+            let target_a2_sub = if let (Some(rid_s), false) = (reviewee_id_param, a_row.anonymous_peer_reviews) {
+                if let Ok(rid) = rid_s.parse::<i64>() {
+                    store::find_a2_submission_by_user(pool, asg_id, rid).await?
+                } else {
+                    None
                 }
-            }
-        } else {
-            Value::Null
-        };
+            } else if let Some(aid_s) = anon_asset_param {
+                store::find_a2_submission_by_anonymous_id(pool, asg_id, aid_s).await?
+            } else {
+                current_a2_sub.clone()
+            };
 
-        let mut env = Map::new();
-        env.insert("ASSIGNMENT_POINTS_POSSIBLE".into(), Value::Null);
-        env.insert(
-            "media_comment_asset_string".into(),
-            Value::String(format!("user_{me}")),
-        );
-        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), eula_launch_urls.clone());
-        env.insert(
-            "OBSERVER_OPTIONS".into(),
-            // `observed_users`: a student with an own enrollment sees only themself.
-            json!({
-                "OBSERVED_USERS_LIST": [{
-                    "id": me.to_string(),
-                    "name": shell.user.name.as_deref().unwrap_or(""),
-                    "created_at": shell.user.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                    "sortable_name": canvas_db::courses_rows::user_sortable_name(pool, me)
-                        .await?
-                        .unwrap_or_else(|| shell.user.name.clone().unwrap_or_default()),
-                    "short_name": shell.user.short_name(),
-                }],
-                "CAN_ADD_OBSERVEE": shell.root_settings.get("self_registration").is_some_and(|v| {
-                    matches!(v.as_str(), Some("all" | "observer"))
-                }),
-            }),
-        );
-        env.insert("enrollment_state".into(), json!("active"));
-        env.insert("can_submit_assignment_from_section".into(), json!(true));
-        env.insert("stickers_enabled".into(), json!(stickers));
+            let non_digital = matches!(
+                a_row.submission_types.as_deref(),
+                Some("none" | "on_paper" | "not_graded")
+            );
+            let is_submitted = |s: &store::A2SubmissionRow| non_digital || s.submission_type.is_some();
+            let peer_review_available = target_a2_sub.as_ref().is_some_and(is_submitted)
+                && current_a2_sub.as_ref().is_some_and(is_submitted);
+            let peer_review_mode_enabled = target_a2_sub.is_some() && peer_review_mode_param;
 
-        let files_tab_enabled = ctx.tab_enabled(page::nav::TAB_FILES);
-        insert_rce_js_env(
-            &mut env,
-            &RceInputs {
+            let a2_mark_done = if student_id != uid && in_module {
+                mark_done_state(&req, pool, course_id, asg_id, student_id, true).await?
+            } else {
+                mark_done
+            };
+            let mod_item_ctx: Option<Value> =
+                a2_mark_done.map(|(id, module_id, done)| json!({ "done": done, "id": id, "module_id": module_id }));
+
+            // Log asset access just like Rails `log_asset_access(@assignment, "assignments", @assignment.assignment_group)`
+            let ag_code = a_row
+                .assignment_group_id
+                .map(|gid| format!("assignment_group_{gid}"))
+                .unwrap_or_else(|| "unknown".into());
+            let _ = canvas_db::courses_rows::log_course_asset_access(
                 pool,
-                test_mode: req.ctx.app.test_mode,
-                domain: &req.host,
-                has_user: true,
-                context: RceContext::Course {
-                    account_id: course_env.account_id,
-                    can_upload_files: ctx.can("manage_files_add"),
-                    can_edit_files: ctx.can("manage_files_edit"),
-                    read_as_admin: false,
-                    files_tab_enabled,
-                },
-                account_chain: Some(&account_chain),
-            },
-        )
-        .await?;
+                uid,
+                course_id,
+                course_env.root_account_id,
+                &format!("assignment_{asg_id}"),
+                "assignments",
+                &ag_code,
+                // `@context_membership`: get_context's enrollment
+                canvas_db::assignments_store::context_enrollment_type(pool, course_id, uid).await?.as_deref(),
+                Some(&title),
+                now,
+            )
+            .await;
 
-        env.insert("a2_student_view".into(), json!(true));
-        env.insert("peer_review_mode_enabled".into(), json!(peer_review_mode_enabled));
-        env.insert("peer_review_available".into(), json!(peer_review_available));
-        env.insert("peer_display_name".into(), peer_display_name);
-        env.insert("originality_reports_for_a2_enabled".into(), json!(orig_reports));
-        env.insert("restrict_quantitative_data".into(), json!(rqd));
-        env.insert("grading_scheme".into(), default_grading_scheme_json());
-        env.insert("points_based".into(), json!(false));
-        env.insert("scaling_factor".into(), json!(1.0));
-        env.insert("enhanced_rubrics_enabled".into(), json!(enhanced_rubrics));
-        env.insert("course_pacing_enabled".into(), json!(course_pacing));
-        env.insert(
-            "peer_review_allocation_and_grading".into(),
-            json!(pr_alloc && has_pr_sub),
-        );
-        if peer_review_mode_param {
-            let rev_sub_id = current_a2_sub
+            let stickers = fenv
+                .feature_enabled(&course_target, "submission_stickers")
+                .await?;
+            let orig_reports = fenv
+                .feature_enabled(&site_admin_target, "originality_reports_for_a2")
+                .await?;
+            let enhanced_rubrics = fenv
+                .feature_enabled(&course_target, "enhanced_rubrics")
+                .await?;
+            let confetti = fenv
+                .feature_enabled(&root_target, "confetti_for_assignments")
+                .await?;
+            let emojis = fenv
+                .feature_enabled(&course_target, "submission_comment_emojis")
+                .await?;
+            let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id)
+                .await?;
+            let course_pacing = course_setting_bool(course_env.settings.as_deref(), "enable_course_paces");
+            let graphql_sub_id = target_a2_sub
                 .as_ref()
                 .map(|s| Value::String(B64_STD.encode(format!("Submission-{}", s.id))))
                 .unwrap_or(Value::Null);
-            env.insert(
-                "reviewee_id".into(),
-                if a_row.anonymous_peer_reviews {
-                    Value::Null
+            let peer_display_name = if a_row.anonymous_peer_reviews {
+                Value::String("Anonymous student".into())
+            } else if let Some(ref s) = target_a2_sub {
+                if s.user_id == uid {
+                    Value::String(shell.user.name.clone().unwrap_or_default())
                 } else {
-                    reviewee_id_param.map_or(Value::Null, |s| Value::String(s.to_string()))
+                    match store::user_name_by_id(pool, s.user_id).await? {
+                        Some(n) => Value::String(n),
+                        None => Value::Null,
+                    }
+                }
+            } else {
+                Value::Null
+            };
+
+            let mut env = Map::new();
+            env.insert("ASSIGNMENT_POINTS_POSSIBLE".into(), Value::Null);
+            env.insert(
+                "media_comment_asset_string".into(),
+                Value::String(format!("user_{uid}")),
+            );
+            if a2_obs.is_student_ctx {
+                env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), eula_launch_urls.clone());
+            }
+            env.insert("OBSERVER_OPTIONS".into(), a2_obs.observer_options);
+            env.insert("enrollment_state".into(), enr_state_json);
+            env.insert("can_submit_assignment_from_section".into(), json!(can_submit_from_sec));
+            env.insert("stickers_enabled".into(), json!(stickers));
+
+            let files_tab_enabled = ctx.tab_enabled(page::nav::TAB_FILES);
+            insert_rce_js_env(
+                &mut env,
+                &RceInputs {
+                    pool,
+                    test_mode: req.ctx.app.test_mode,
+                    domain: &req.host,
+                    has_user: true,
+                    context: RceContext::Course {
+                        account_id: course_env.account_id,
+                        can_upload_files: ctx.can("manage_files_add"),
+                        can_edit_files: ctx.can("manage_files_edit"),
+                        read_as_admin: false,
+                        files_tab_enabled,
+                    },
+                    account_chain: Some(&account_chain),
+                },
+            )
+            .await?;
+
+            env.insert("a2_student_view".into(), json!(true));
+            env.insert("peer_review_mode_enabled".into(), json!(peer_review_mode_enabled));
+            env.insert("peer_review_available".into(), json!(peer_review_available));
+            env.insert("peer_display_name".into(), peer_display_name);
+            env.insert("originality_reports_for_a2_enabled".into(), json!(orig_reports));
+            env.insert("restrict_quantitative_data".into(), json!(rqd));
+            env.insert("grading_scheme".into(), grading_scheme_json);
+            env.insert("points_based".into(), json!(gs_points_based));
+            env.insert("scaling_factor".into(), json!(gs_scaling_factor));
+            env.insert("enhanced_rubrics_enabled".into(), json!(enhanced_rubrics));
+            env.insert("course_pacing_enabled".into(), json!(course_pacing));
+            env.insert(
+                "peer_review_allocation_and_grading".into(),
+                json!(pr_alloc && has_pr_sub),
+            );
+            if peer_review_mode_param {
+                let rev_sub_id = current_a2_sub
+                    .as_ref()
+                    .map(|s| Value::String(B64_STD.encode(format!("Submission-{}", s.id))))
+                    .unwrap_or(Value::Null);
+                env.insert(
+                    "reviewee_id".into(),
+                    if a_row.anonymous_peer_reviews {
+                        Value::Null
+                    } else {
+                        reviewee_id_param.map_or(Value::Null, |s| Value::String(s.to_string()))
+                    },
+                );
+                env.insert(
+                    "anonymous_asset_id".into(),
+                    anon_asset_param.map_or(Value::Null, |s| Value::String(s.to_string())),
+                );
+                env.insert("REVIEWER_SUBMISSION_ID".into(), rev_sub_id);
+            }
+            env.insert("belongs_to_unpublished_module".into(), json!(false));
+            if let Some(cmi) = mod_item_ctx {
+                env.insert("CONTEXT_MODULE_ITEM".into(), cmi);
+            }
+            env.insert("ASSIGNMENT_ID".into(), Value::String(raw_asg.to_string()));
+            env.insert("CONFETTI_ENABLED".into(), json!(confetti));
+            env.insert("EMOJIS_ENABLED".into(), json!(emojis));
+            env.insert("EMOJI_DENY_LIST".into(), emoji_deny_list(&account_chain));
+            env.insert("COURSE_ID".into(), json!(course_id));
+            env.insert("ISOBSERVER".into(), json!(a2_obs.is_observer));
+            env.insert("ORIGINALITY_REPORTS_FOR_A2".into(), json!(orig_reports));
+            // `assignment_prereqs`: the lock hash when locked by `unlock_at`, the module
+            // item sequence when locked without `can_view`.
+            let prereqs = match &lock {
+                // a module lock carries its module: `@locked` as a whole
+                Some(l) if l.unlock_at.is_some() && l.context_module.is_some() => Value::Object(l.to_json()),
+                Some(l) if l.unlock_at.is_some() => {
+                    let mut m = Map::new();
+                    m.insert("unlock_at".into(), json!(l.unlock_at.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())));
+                    m.insert("asset_string".into(), json!(l.asset_string));
+                    Value::Object(m)
+                }
+                Some(l) if l.can_view != Some(true) => {
+                    // `context_module_sequence_items_by_asset_id(@assignment.id, "Assignment")`
+                    let course_row = canvas_db::modules_rows::find_course(pool, course_id)
+                        .await?
+                        .ok_or(Fallback::NOT_FOUND)?;
+                    crate::routes::modules::sequence_items_by_asset_id(
+                        &req.ctx,
+                        &shell.base_url,
+                        false,
+                        &course_row,
+                        Some(uid),
+                        is_admin,
+                        "Assignment",
+                        &asg_id.to_string(),
+                    )
+                    .await?
+                }
+                _ => json!({}),
+            };
+            env.insert("PREREQS".into(), prereqs);
+            env.insert("SUBMISSION_ID".into(), graphql_sub_id);
+
+            let mut flash_now = show_flash_now(&req);
+            if a2_obs.active_enrollment.as_ref().is_some_and(|e| {
+                e.workflow_state == "invited" && e.state_based_on_date() == "invited"
+            }) {
+                let accept_url = format!(
+                    "{}/courses/{course_id}/enrollment_invitation?accept=true",
+                    shell.base_url
+                );
+                let html = format!(
+                    "You&#39;ll need to <a data-method=\"POST\" data-url=\"{accept_url}\" href=\"#\">accept the enrollment invitation</a> before you can fully participate in this course."
+                );
+                flash_now.push(("html_notice", html));
+            }
+
+            let page = ctx.page_k5_mode(
+                &shell,
+                Page {
+                    flash_now,
+                    title: None,
+                    js_bundles: vec!["assignments_show_student"],
+                    css_bundles: vec!["assignments_2_student"],
+                    env,
+                    crumbs: vec![
+                        Crumb::link(
+                            "Assignments",
+                            format!("/courses/{course_id}/assignments"),
+                        ),
+                        Crumb::link(
+                            title,
+                            format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
+                        ),
+                    ],
+                    active_tab: Some("assignments".into()),
+                    context_in_env: true,
+                    content: String::new(),
+                    ..Page::default()
                 },
             );
-            env.insert(
-                "anonymous_asset_id".into(),
-                anon_asset_param.map_or(Value::Null, |s| Value::String(s.to_string())),
-            );
-            env.insert("REVIEWER_SUBMISSION_ID".into(), rev_sub_id);
-        }
-        env.insert("belongs_to_unpublished_module".into(), json!(false));
-        if let Some(cmi) = mod_item_ctx {
-            env.insert("CONTEXT_MODULE_ITEM".into(), cmi);
-        }
-        env.insert("ASSIGNMENT_ID".into(), Value::String(raw_asg.to_string()));
-        env.insert("CONFETTI_ENABLED".into(), json!(confetti));
-        env.insert("EMOJIS_ENABLED".into(), json!(emojis));
-        env.insert("EMOJI_DENY_LIST".into(), emoji_deny_list(&account_chain));
-        env.insert("COURSE_ID".into(), json!(course_id));
-        env.insert("ISOBSERVER".into(), json!(false));
-        env.insert("ORIGINALITY_REPORTS_FOR_A2".into(), json!(orig_reports));
-        // `assignment_prereqs`: the lock hash when locked by `unlock_at`, the module
-        // item sequence when locked without `can_view`.
-        let prereqs = match &lock {
-            // a module lock carries its module: `@locked` as a whole
-            Some(l) if l.unlock_at.is_some() && l.context_module.is_some() => Value::Object(l.to_json()),
-            Some(l) if l.unlock_at.is_some() => {
-                let mut m = Map::new();
-                m.insert("unlock_at".into(), json!(l.unlock_at.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())));
-                m.insert("asset_string".into(), json!(l.asset_string));
-                Value::Object(m)
+            let mut res = page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await?;
+            if let Some(c) = a2_delete_cookie {
+                res.headers_mut().append(axum::http::header::SET_COOKIE, c);
             }
-            Some(l) if l.can_view != Some(true) => {
-                // `context_module_sequence_items_by_asset_id(@assignment.id, "Assignment")`
-                let course_row = canvas_db::modules_rows::find_course(pool, course_id)
-                    .await?
-                    .ok_or(Fallback::NOT_FOUND)?;
-                crate::routes::modules::sequence_items_by_asset_id(
-                    &req.ctx,
-                    &shell.base_url,
-                    false,
-                    &course_row,
-                    Some(me),
-                    is_admin,
-                    "Assignment",
-                    &asg_id.to_string(),
-                )
-                .await?
-            }
-            _ => json!({}),
-        };
-        env.insert("PREREQS".into(), prereqs);
-        env.insert("SUBMISSION_ID".into(), graphql_sub_id);
-
-        let page = ctx.page_k5_mode(
-            &shell,
-            Page {
-                flash_now: show_flash_now(&req),
-                title: Some(title.clone()),
-                js_bundles: vec!["assignments_show_student"],
-                css_bundles: vec!["assignments_2_student"],
-                env,
-                crumbs: vec![
-                    Crumb::link(
-                        "Assignments",
-                        format!("/courses/{course_id}/assignments"),
-                    ),
-                    Crumb::link(
-                        title,
-                        format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
-                    ),
-                ],
-                active_tab: Some("assignments".into()),
-                context_in_env: true,
-                content: String::new(),
-                ..Page::default()
-            },
-        );
-        return page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await;
+            return Ok(res);
+        } else {
+            a2_fallthrough_obs = Some(a2_obs.observer_options);
+            a2_fallthrough_notice = Some("No student is being observed.".into());
+        }
+      }
     }
 
-    // --- Branch A2: Classic Student / Observer View (`!is_admin`) ---
+    // --- Branch A2: Classic Student / Observer / Public View (`!is_admin`) ---
     if !is_admin {
         let lock_summary = lock.as_ref().map(|l| ClassicLockInfo {
             unlock_at: l.unlock_at,
@@ -2540,6 +2887,7 @@ async fn show_assignment_inner(
             &root_target,
             &site_admin_target,
             &account_target,
+            &headers,
             course_id,
             asg_id,
             a_row,
@@ -2559,10 +2907,15 @@ async fn show_assignment_inner(
             mark_done,
             borderless,
             has_grading_periods,
+            a2_fallthrough_obs,
+            a2_fallthrough_notice,
+            a2_delete_cookie,
             now,
         )
         .await;
     }
+
+    let me = me.expect("is_admin requires login");
 
     if lock.is_some() {
         return Err(Fallback("assignments#show locked"));
@@ -2674,8 +3027,8 @@ async fn show_assignment_inner(
         "SETTINGS".into(),
         json!({
             "open_registration": false,
-            "collapse_global_nav": shell.prefs.truthy("collapse_global_nav"),
-            "release_notes_badge_disabled": false,
+            "collapse_global_nav": if shell.anonymous { Value::Null } else { json!(shell.prefs.truthy("collapse_global_nav")) },
+            "release_notes_badge_disabled": if shell.anonymous { Value::Null } else { json!(false) },
             "can_add_pronouns": shell.root_settings.truthy("can_add_pronouns"),
             "show_sections_in_course_tray": shell.root_settings.not_false("show_sections_in_course_tray"),
             "enable_content_a11y_checker": a11y_checker,
@@ -2702,7 +3055,18 @@ async fn show_assignment_inner(
             return Err(Fallback("assignments#show view in a locale"));
         }
         // `content_tag_redirect` runs before the RCE env and the A2 teacher views
-        let desc = a_row.description.as_deref().unwrap_or("");
+        let desc = rewrite_assignment_description(
+            &req,
+            &shell,
+            &fenv,
+            &root_target,
+            course_id,
+            asg_id,
+            a_row.description.as_deref().unwrap_or(""),
+            Some(me),
+            false,
+        )
+        .await?;
         tool_page::guard(
             &req,
             &shell,
@@ -2712,7 +3076,7 @@ async fn show_assignment_inner(
             course_id,
             asg_id,
             is_quiz_lti,
-            desc,
+            &desc,
             user_sub.as_ref().is_some_and(|s| s.submission_type.is_some() || s.grade.is_some() || s.score.is_some() || s.excused == Some(true)),
         )
         .await?;
@@ -2735,7 +3099,7 @@ async fn show_assignment_inner(
             lti_context_id: a_row.lti_context_id.as_deref(),
             submission_types: a_row.submission_types.as_deref().unwrap_or(""),
             omit_from_final_grade: a_row.omit_from_final_grade,
-            description: desc,
+            description: &desc,
             overview: None,
             can_update,
             can_edit_assignments: ctx.can("manage_assignments_edit"),
@@ -2937,16 +3301,19 @@ async fn show_assignment_inner(
     if store::assignment_has_reupload_progress(pool, asg_id).await? {
         return Err(Fallback("assignments#show reupload progress"));
     }
-    // If description contains Canvas links or images that `user_content` rewrites, fall back.
     let desc_raw = a_row.description.as_deref().unwrap_or("");
-    if desc_raw.contains("data-api-endpoint")
-        || desc_raw.contains("/courses/")
-        || desc_raw.contains("/files/")
-        || desc_raw.contains("<iframe")
-        || desc_raw.contains("<script")
-    {
-        return Err(Fallback("assignments#show complex description html"));
-    }
+    let desc_rewritten = rewrite_assignment_description(
+        &req,
+        &shell,
+        &fenv,
+        &root_target,
+        course_id,
+        asg_id,
+        desc_raw,
+        Some(me),
+        true,
+    )
+    .await?;
     // the override table has dates to localize
     let active_ovs: Vec<&adb::AssignmentOverride> = rows
         .overrides
@@ -3093,6 +3460,7 @@ async fn show_assignment_inner(
         a_row,
         asg_id,
         true,
+        now,
     )
     .await?;
     // the view's rubric partial adds this after the controller's env
@@ -3103,14 +3471,8 @@ async fn show_assignment_inner(
         );
     }
 
-    // `OverrideListPresenter#visible_due_dates` for a viewer with full
-    // enrollment visibility (`overrides_for_assignment_and_user`'s admin path)
-    let admin_visibility = ["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]
-        .iter()
-        .any(|r| ctx.can(r));
-    if !admin_visibility {
-        return Err(Fallback("assignments#show override table without admin rights"));
-    }
+    // `OverrideListPresenter#visible_due_dates`: we are inside the `is_admin`
+    // (`read_as_admin`) branch so full admin visibility applies.
     let limited_viewer = store::viewer_limited_to_sections(pool, course_id, me).await?;
     let can_manage = ["manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete"]
         .iter()
@@ -3145,8 +3507,57 @@ async fn show_assignment_inner(
         // (no concluded students), or a group assignment's representatives
         let downloadable_ids = if subs.is_empty() {
             vec![]
-        } else if a_row.group_category_id.is_some() && !a_row.grade_group_students_individually {
-            return Err(Fallback("assignments#show download button for a group assignment"));
+        } else if let Some(gc_id) = a_row.group_category_id.filter(|_| !a_row.grade_group_students_individually) {
+            let visible_assigned = if a_row.only_visible_to_overrides || in_module {
+                let vneed = AssignmentNeed {
+                    course: Some(course_id),
+                    assignments: vec![asg_id],
+                    include_visibility: true,
+                    ..AssignmentNeed::default()
+                };
+                let vrows = AssignmentRows::load(pool, &vneed, shell.root.id, now).await?;
+                let (mut vgscope, vcw_scope) = vrows.policy_scopes(None, shell.root.id);
+                vgscope.accounts.push(AccountId(shell.site_admin));
+                let mut vfacts = load_groups(pool, &vgscope).await?;
+                load_coursework(pool, &mut vfacts, &vcw_scope).await?;
+                let mut vpflags = PolicyFlags::new(&req.ctx.app.flags);
+                let vis_ids: Vec<i64> = vpflags
+                    .settle(&fenv, |features| {
+                        let p = Policy::new(&vfacts, features, now);
+                        let v = View {
+                            p: &p,
+                            rows: &vrows.base,
+                            viewer: None,
+                            domain_root: shell.root.id,
+                            origin: &shell.base_url,
+                        };
+                        let av = AssignmentView {
+                            view: &v,
+                            rows: &vrows,
+                            encryption_key: &enc_key,
+                            jwt_key,
+                        };
+                        let va = &vrows.assignments[&asg_id];
+                        student_ids
+                            .iter()
+                            .copied()
+                            .filter(|&uid| av.assignment_visible_to_student(va, uid, false))
+                            .collect::<Vec<_>>()
+                    })
+                    .await?;
+                Some(vis_ids)
+            } else {
+                None
+            };
+            store::assignment_group_representative_ids(
+                pool,
+                course_id,
+                asg_id,
+                gc_id,
+                &vis,
+                visible_assigned.as_deref(),
+            )
+            .await?
         } else {
             store::visible_active_student_user_ids(pool, course_id, &vis).await?
         };
@@ -3199,7 +3610,7 @@ async fn show_assignment_inner(
     let description_html = if desc_raw.trim().is_empty() {
         crate::i18n::t_inferred(l, "No additional details were added for this assignment.", &[])
     } else {
-        desc_raw.to_string()
+        desc_rewritten
     };
     // `allowed_extensions.to_sentence` when the assignment takes uploads
     let file_types_display = if a_row.submission_types.as_deref().is_some_and(|st| st.contains("online_upload")) {
@@ -3691,6 +4102,7 @@ async fn show_classic_student_view(
     root_target: &Target,
     site_admin_target: &Target,
     account_target: &Target,
+    headers: &axum::http::HeaderMap,
     course_id: i64,
     asg_id: i64,
     a_row: &adb::Assignment,
@@ -3710,10 +4122,13 @@ async fn show_classic_student_view(
     mark_done: Option<(i64, i64, bool)>,
     borderless: bool,
     has_grading_periods: bool,
+    a2_fallthrough_obs: Option<Value>,
+    a2_fallthrough_notice: Option<String>,
+    a2_delete_cookie: Option<axum::http::HeaderValue>,
     now: NaiveDateTime,
 ) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
-    let me = shell.user.id;
+    let me: Option<i64> = (!shell.anonymous).then_some(shell.user.id);
 
     // Course paces disables unlock_at / lock_at date locks (`abstract_assignment.rb:2041-2045`).
     let enable_course_paces =
@@ -3732,27 +4147,40 @@ async fn show_classic_student_view(
     let has_active_rubric = active_rubric.is_some();
 
     let desc_raw = a_row.description.as_deref().unwrap_or("");
-    if desc_raw.contains("data-api-endpoint")
-        || desc_raw.contains("/courses/")
-        || desc_raw.contains("/files/")
-        || desc_raw.contains("<iframe")
-        || desc_raw.contains("<script")
-    {
-        return Err(Fallback("assignments#show complex description html"));
-    }
+    let is_ext_tool = a_row.submission_types.as_deref() == Some("external_tool");
+    let desc_rewritten = rewrite_assignment_description(
+        req,
+        shell,
+        fenv,
+        root_target,
+        course_id,
+        asg_id,
+        desc_raw,
+        me,
+        !is_ext_tool,
+    )
+    .await?;
 
-    let is_student_enrolled = store::user_has_active_student_enrollment(pool, course_id, me).await?;
-    let is_observer = !is_student_enrolled && store::user_is_active_observer(pool, course_id, me).await?;
+    let is_student_enrolled = match me {
+        Some(uid) => store::user_has_active_student_enrollment(pool, course_id, uid).await?,
+        None => false,
+    };
+    let is_observer = match me {
+        Some(uid) if !is_student_enrolled => store::user_is_active_observer(pool, course_id, uid).await?,
+        _ => false,
+    };
     let active_ovs: Vec<&adb::AssignmentOverride> = rows
         .overrides
         .iter()
         .filter(|o| o.assignment_id == Some(asg_id) && o.workflow_state == "active")
         .collect();
-    if is_observer && !active_ovs.is_empty() {
-        // Check if observer observes >1 distinct student (could trigger `multiple_due_dates?`).
-        let obs_student_count = store::observer_observed_student_count(pool, course_id, me).await?;
-        if obs_student_count > 1 {
-            return Err(Fallback("assignments#show observer multiple students"));
+    if let Some(uid) = me {
+        if is_observer && !active_ovs.is_empty() {
+            // Check if observer observes >1 distinct student (could trigger `multiple_due_dates?`).
+            let obs_student_count = store::observer_observed_student_count(pool, course_id, uid).await?;
+            if obs_student_count > 1 {
+                return Err(Fallback("assignments#show observer multiple students"));
+            }
         }
     }
 
@@ -3795,7 +4223,10 @@ async fn show_classic_student_view(
         tool_page::homework_tools(req, shell, course_env.account_id, course_env.root_account_id, &hw_tools).await?;
 
     // Load student submission & comments
-    let raw_sub = store::find_student_submission_for_page(pool, asg_id, me).await?;
+    let raw_sub = match me {
+        Some(uid) => store::find_student_submission_for_page(pool, asg_id, uid).await?,
+        None => None,
+    };
     let can_read_submissions = can_read_own_sub && ctx.can("read_grades");
     let current_user_sub = if can_read_submissions {
         raw_sub
@@ -3885,18 +4316,23 @@ async fn show_classic_student_view(
 
     let mut env = Map::new();
     env.insert("ASSIGNMENT_POINTS_POSSIBLE".into(), Value::Null);
-    env.insert(
-        "media_comment_asset_string".into(),
-        Value::String(format!("user_{me}")),
-    );
-    if is_student_enrolled {
-        // `Lti::EulaUiService.eula_launch_urls`
-        let urls = if fenv.feature_enabled(root_target, "lti_asset_processor").await? {
-            crate::routes::lti::eula_launch_urls(pool, &shell.default_host, me, asg_id).await?
-        } else {
-            json!([])
-        };
-        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), urls);
+    if let Some(uid) = me {
+        env.insert(
+            "media_comment_asset_string".into(),
+            Value::String(format!("user_{uid}")),
+        );
+        if is_student_enrolled {
+            // `Lti::EulaUiService.eula_launch_urls`
+            let urls = if fenv.feature_enabled(root_target, "lti_asset_processor").await? {
+                crate::routes::lti::eula_launch_urls(pool, &shell.default_host, uid, asg_id).await?
+            } else {
+                json!([])
+            };
+            env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), urls);
+        }
+    }
+    if let Some(obs_opts) = a2_fallthrough_obs {
+        env.insert("OBSERVER_OPTIONS".into(), obs_opts);
     }
     env.insert("COURSE_ID".into(), json!(course_id));
     env.insert(
@@ -3943,8 +4379,8 @@ async fn show_classic_student_view(
         "SETTINGS".into(),
         json!({
             "open_registration": false,
-            "collapse_global_nav": shell.prefs.truthy("collapse_global_nav"),
-            "release_notes_badge_disabled": false,
+            "collapse_global_nav": if shell.anonymous { Value::Null } else { json!(shell.prefs.truthy("collapse_global_nav")) },
+            "release_notes_badge_disabled": if shell.anonymous { Value::Null } else { json!(false) },
             "can_add_pronouns": shell.root_settings.truthy("can_add_pronouns"),
             "show_sections_in_course_tray": shell.root_settings.not_false("show_sections_in_course_tray"),
             "enable_content_a11y_checker": a11y_checker,
@@ -4007,7 +4443,7 @@ async fn show_classic_student_view(
             lti_context_id: a_row.lti_context_id.as_deref(),
             submission_types: "external_tool",
             omit_from_final_grade: a_row.omit_from_final_grade,
-            description: desc_raw,
+            description: &desc_rewritten,
             overview,
             can_update,
             can_edit_assignments: ctx.can("manage_assignments_edit"),
@@ -4032,7 +4468,7 @@ async fn show_classic_student_view(
             pool,
             test_mode: req.ctx.app.test_mode,
             domain: &req.host,
-            has_user: true,
+            has_user: !shell.anonymous,
             context: RceContext::Course {
                 account_id: course_env.account_id,
                 can_upload_files: ctx.can("manage_files_add"),
@@ -4055,7 +4491,7 @@ async fn show_classic_student_view(
             &shell.base_url,
             false,
             &course_row,
-            Some(me),
+            me,
             false,
             "Assignment",
             &asg_id.to_string(),
@@ -4109,7 +4545,7 @@ async fn show_classic_student_view(
     env.insert("EMOJI_DENY_LIST".into(), emoji_deny_list(account_chain));
     env.insert(
         "USER_ASSET_STRING".into(),
-        Value::String(format!("user_{me}")),
+        me.map_or(Value::Null, |uid| Value::String(format!("user_{uid}"))),
     );
     env.insert(
         "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
@@ -4165,29 +4601,32 @@ async fn show_classic_student_view(
         a_row,
         asg_id,
         lock.is_none(),
+        now,
     )
     .await?;
 
     // Log asset access just like Rails `log_asset_access(@assignment, "assignments", @assignment.assignment_group)`
     let title = a_row.title.clone().unwrap_or_default();
-    let ag_code = a_row
-        .assignment_group_id
-        .map(|gid| format!("assignment_group_{gid}"))
-        .unwrap_or_else(|| "unknown".into());
-    let _ = canvas_db::courses_rows::log_course_asset_access(
-        pool,
-        me,
-        course_id,
-        course_env.root_account_id,
-        &format!("assignment_{asg_id}"),
-        "assignments",
-        &ag_code,
-        // `@context_membership`: get_context's enrollment
-        canvas_db::assignments_store::context_enrollment_type(pool, course_id, me).await?.as_deref(),
-        Some(&title),
-        now,
-    )
-    .await;
+    if let Some(uid) = me {
+        let ag_code = a_row
+            .assignment_group_id
+            .map(|gid| format!("assignment_group_{gid}"))
+            .unwrap_or_else(|| "unknown".into());
+        let _ = canvas_db::courses_rows::log_course_asset_access(
+            pool,
+            uid,
+            course_id,
+            course_env.root_account_id,
+            &format!("assignment_{asg_id}"),
+            "assignments",
+            &ag_code,
+            // `@context_membership`: get_context's enrollment
+            canvas_db::assignments_store::context_enrollment_type(pool, course_id, uid).await?.as_deref(),
+            Some(&title),
+            now,
+        )
+        .await;
+    }
 
     // Lock explanation
     // `lock_explanation(@locked, "assignment", @context)`: an html_safe string
@@ -4243,10 +4682,11 @@ async fn show_classic_student_view(
 
     // Submit assignment form (`!@locked && can_do(@assignment, @current_user, :submit)`)
     let show_submit_form = lock.is_none() && can_submit;
-    let submit = if show_submit_form {
-        Some(submit_form(req, fenv, course_target, root_target, course_env, account_chain, a_row, me, &hw_tool_tabs).await?)
-    } else {
-        None
+    let submit = match me {
+        Some(uid) if show_submit_form => {
+            Some(submit_form(req, fenv, course_target, root_target, course_env, account_chain, a_row, uid, &hw_tool_tabs).await?)
+        }
+        _ => None,
     };
     if let Some(f) = &submit {
         env.insert("SUBMIT_ASSIGNMENT".into(), f.env.clone());
@@ -4270,8 +4710,9 @@ async fn show_classic_student_view(
     let description_html = if desc_raw.trim().is_empty() {
         "No additional details were added for this assignment.".to_string()
     } else {
-        desc_raw.to_string()
+        desc_rewritten
     };
+    let show_confetti = !show_locked_page && req.params.get("confetti") == Some("true") && confetti;
 
     let lti_asset_processor = fenv
         .feature_enabled(root_target, "lti_asset_processor")
@@ -4346,6 +4787,7 @@ async fn show_classic_student_view(
             mark_done_checked => mark_done.is_some_and(|m| m.2),
             mark_done_url => mark_done.map(|(id, module_id, _)| format!("/api/v1/courses/{course_id}/modules/{module_id}/items/{id}/done")).unwrap_or_default(),
             show_locked_page => show_locked_page,
+            show_confetti => show_confetti,
             omit_from_final_grade => a_row.omit_from_final_grade,
             title => &title,
             assignment_id => asg_id,
@@ -4382,7 +4824,7 @@ async fn show_classic_student_view(
 
     // Sidebar (`_assignment_sidebar` + `_submission_sidebar`)
     let mut emit_progress_pill_bundle = false;
-    let right_side = if let Some(sub) = current_user_sub {
+    let right_side = if let (Some(me), Some(sub)) = (me, current_user_sub) {
         let proxy_submitter_name = if let Some(pid) = sub.proxy_submitter_id {
             store::user_short_name(pool, pid).await?
         } else {
@@ -4543,6 +4985,9 @@ async fn show_classic_student_view(
     {
         js_bundles.push("prerequisites_lookup");
     }
+    if show_confetti {
+        js_bundles.push("confetti");
+    }
     if let Some(f) = &submit {
         js_bundles.push("submit_assignment");
         css_bundles.push("tinymce");
@@ -4570,10 +5015,14 @@ async fn show_classic_student_view(
         course_env.account_id,
     )
     .await?;
+    let mut flash_now = show_flash_now(&req);
+    if let Some(ref notice) = a2_fallthrough_notice {
+        flash_now.push(("notice", notice.clone()));
+    }
     let page = ctx.page_k5_mode(
         shell,
         Page {
-            flash_now: show_flash_now(&req),
+            flash_now,
             title: Some(title.clone()),
             js_bundles,
             css_bundles,
@@ -4595,7 +5044,16 @@ async fn show_classic_student_view(
             ..Page::default()
         },
     );
-    page::render(req, shell, Page { immersive_reader_page: true, ..page }).await
+    let mut res = page::render(req, shell, Page { immersive_reader_page: true, ..page }).await?;
+    if let Some(ref notice) = a2_fallthrough_notice {
+        let cookie = session_flash_cookie(req, headers, "notice", notice);
+        res.headers_mut().append(axum::http::header::SET_COOKIE, cookie);
+        res.extensions_mut().insert(page::FlashSwept);
+    }
+    if let Some(c) = a2_delete_cookie {
+        res.headers_mut().append(axum::http::header::SET_COOKIE, c);
+    }
+    Ok(res)
 }
 
 // ---------------------------------------------------------------------------
@@ -4897,12 +5355,16 @@ async fn render_classic_edit_or_new(
     let nearest_first: Vec<i64> = account_ids.iter().rev().copied().collect();
     let course_default_gs = match index_meta.grading_standard_id {
         Some(id) => Some(id),
-        None => match store::account_chain_default_grading_standard_id(pool, &nearest_first).await? {
-            Some(_) if store::course_may_be_concluded(pool, course_id).await? => {
-                return Err(Fallback("assignments#edit account grading standard concluded course"));
+        None => {
+            let concluded = canvas_db::submissions_grading::load_grading_course(pool, course_id)
+                .await?
+                .is_some_and(|c| c.is_concluded(req.ctx.clock.now_naive()));
+            if concluded {
+                None
+            } else {
+                store::account_chain_default_grading_standard_id(pool, &nearest_first).await?
             }
-            other => other,
-        },
+        }
     };
     let default_tool = default_tool_env(&root_settings);
     if store::course_has_active_lti2_tool_proxy(pool, course_id, &account_ids).await? {
@@ -5688,8 +6150,18 @@ async fn render_classic_edit_or_new(
     // the row is there: `rows.assignments.get(&aid)` was checked above
     let cr_row = asg_id.and_then(|aid| rows.assignments.get(&aid).map(|a| (aid, a)));
     if let (Some((aid, a)), Some(Value::Object(cyoe))) = (cr_row, env.get("CONDITIONAL_RELEASE_ENV")) {
+        let acct_ids: Vec<i64> = account_chain.iter().map(|ac| ac.id).collect();
+        let scheme = assignment_grading_scheme_map(
+            pool,
+            course_id,
+            index_meta.grading_standard_id,
+            a.grading_standard_id,
+            &acct_ids,
+            now,
+        )
+        .await?;
         let mut m = Map::new();
-        m.insert("assignment".into(), cr_assignment_attributes(aid, a));
+        m.insert("assignment".into(), cr_assignment_attributes(aid, a, scheme));
         m.extend(cyoe.clone());
         env.insert("CONDITIONAL_RELEASE_ENV".into(), Value::Object(m));
     }
@@ -6028,7 +6500,12 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
     // `syllabus_user_content` passes `user: nil, is_public: true` without `read`.
     let can_read = ctx.can("read");
     if !ctx.tab_enabled(page::nav::TAB_SYLLABUS) {
-        return Err(Fallback("assignments#syllabus tab disabled"));
+        return crate::routes::discussions::pages::redirect_course_tab_disabled(
+            &req,
+            &headers,
+            &shell.base_url,
+            course_id,
+        );
     }
     if ctx.elementary_homeroom() && !ctx.can("read_announcements") {
         return Err(Fallback("assignments#syllabus homeroom course home right side"));
@@ -6047,10 +6524,16 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
         None
     };
     let groups = if summary && weighted_periods.is_none() {
-        let g = store::syllabus_assignment_groups(pool, course_id).await?;
+        let mut g = store::syllabus_assignment_groups(pool, course_id).await?;
         if weighted && g.windows(2).any(|w| w[0].0 == w[1].0) {
             // Rails orders ties by an ICU collation key on `name`.
-            return Err(Fallback("assignments#syllabus group position tie"));
+            g.sort_by(|a, b| {
+                a.0.cmp(&b.0).then_with(|| {
+                    let ka = canvas_core::icu_collation::collation_key(a.1.as_deref().unwrap_or(""));
+                    let kb = canvas_core::icu_collation::collation_key(b.1.as_deref().unwrap_or(""));
+                    ka.cmp(&kb).then_with(|| a.1.cmp(&b.1))
+                })
+            });
         }
         g
     } else {

@@ -133,11 +133,15 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
 
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
-    if index_meta.grading_standard_id.is_some()
-        || store::account_chain_has_default_grading_standard(pool, &account_ids).await?
-    {
-        return Err(Fallback("assignments#index custom grading standard"));
-    }
+    let (grading_scheme_json, points_based, scaling_factor) =
+        super::pages::course_grading_standard_env(
+            pool,
+            course_id,
+            index_meta.grading_standard_id,
+            &account_ids,
+            req.ctx.clock.now_naive(),
+        )
+        .await?;
 
     let root_settings = account_chain
         .first()
@@ -393,11 +397,6 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
     let show_speed_grader = !large_roster
         && (ctx.can("manage_grades") || ctx.can("view_all_grades"));
 
-    let grading_scheme: Vec<Value> = DEFAULT_GRADING_SCHEME
-        .iter()
-        .map(|(label, bound)| json!([label, bound]))
-        .collect();
-
     env.insert("ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(), json!(assign_to_tags));
     env.insert("CAN_MANAGE_DIFFERENTIATION_TAGS".into(), json!(can_manage_tags));
     env.insert(
@@ -426,9 +425,9 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
             "new_quizzes_by_default": new_quizzes_by_default,
         }),
     );
-    env.insert("grading_scheme".into(), Value::Array(grading_scheme));
-    env.insert("points_based".into(), json!(false));
-    env.insert("scaling_factor".into(), json!(1.0));
+    env.insert("grading_scheme".into(), grading_scheme_json);
+    env.insert("points_based".into(), json!(points_based));
+    env.insert("scaling_factor".into(), json!(scaling_factor));
 
     if let Some(due_time) =
         course_inherited_string(course_env.settings.as_deref(), &account_chain, "default_due_time")

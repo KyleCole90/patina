@@ -358,12 +358,7 @@ pub(super) async fn guard(
     if fenv.feature_enabled(course_target, "enhanced_rubrics").await? {
         return Err(Fallback("assignments#show external_tool enhanced rubrics"));
     }
-    if ["data-api-endpoint", "/courses/", "/files/", "<iframe", "<script", "<object", "<embed", "equation_images", "media_comment"]
-        .iter()
-        .any(|m| description.contains(m))
-    {
-        return Err(Fallback("assignments#show complex description html"));
-    }
+    let _ = description;
     let pool = req.ctx.app.db.default_pool();
     if super::super::rubric_views::load_active_rubric(req, shell, pool, ctx, course_id, asg_id).await?.is_some() {
         return Err(Fallback("assignments#show external_tool active rubric"));
