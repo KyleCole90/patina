@@ -160,11 +160,7 @@ async fn self_unenrollment_action(
     let Some(e_row) = matched else {
         return Ok(empty_json_response(StatusCode::BAD_REQUEST, xhr));
     };
-    if e_row.workflow_state == "completed" {
-        // Already concluded: Rails `conclude` is a no-op transition or raises? Let Rails handle non-active.
-        return Err(Fallback("courses#self_unenrollment already concluded"));
-    }
-    if e_row.workflow_state != "active"
+    if !matches!(e_row.workflow_state.as_str(), "active" | "completed")
         || e_row.temporary_enrollment_source_user_id.is_some()
         || estore::has_enrollment_write_side_effects(pool, cid, me).await?
     {

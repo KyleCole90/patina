@@ -137,11 +137,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
 
     let params = &call.params;
     // Complex or side-effectful settings that trigger validations, jobs, or K5/Horizon logic -> fallback
-    for p in [
-        "enable_course_paces",
-        "horizon_course",
-        "default_discussion_settings",
-    ] {
+    for p in ["enable_course_paces", "horizon_course"] {
         if params.has(p) {
             return Err(Fallback("update_settings complex param"));
         }
@@ -151,14 +147,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     let chain = cdb::account_chain(pool, course.account_id).await?;
 
     // Parse existing settings YAML preserving all keys
-    let mut yaml_entries: Vec<(YamlVal, YamlVal)> = match course.settings.as_deref() {
-        None | Some("") => vec![],
-        Some(raw_yaml) => match yaml::decode(raw_yaml) {
-            Ok(YamlVal::Hash(entries)) | Ok(YamlVal::HashWithIndifferentAccess(entries)) => entries,
-            Ok(YamlVal::Nil) => vec![],
-            _ => return Err(Fallback("course settings non-hash YAML")),
-        },
-    };
+    let mut yaml_entries = decode_settings_yaml(course.settings.as_deref())?;
     let old_entries = yaml_entries.clone();
 
     // Helper: set/delete a symbol key in settings YAML
@@ -188,9 +177,37 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         }
     }
 
+    // 1b. default_discussion_settings (`dds_params.permit(...).to_h`)
+    if let Some(Param::Hash(dds)) = params.value("default_discussion_settings") {
+        let mut entries: Vec<(YamlVal, YamlVal)> = Vec::new();
+        for key in [
+            "anonymous_state",
+            "disallow_threaded_replies",
+            "require_initial_post",
+            "podcast_enabled",
+            "podcast_has_student_posts",
+            "allow_rating",
+            "only_graders_can_rate",
+            "expanded",
+            "expanded_locked",
+            "sort_order",
+            "sort_order_locked",
+        ] {
+            if let Some(v) = dds.get(key) {
+                if let Some(yv) = scalar_param_to_yaml(v) {
+                    entries.push((YamlVal::Str(key.to_string()), yv));
+                }
+            }
+        }
+        set_yaml(
+            "default_discussion_settings",
+            Some(YamlVal::HashWithIndifferentAccess(entries)),
+        );
+    }
+
     // 2. conditional_release (locked check + disabling triggers release_mastery_paths_content_in_course)
     let mut disable_conditional_release = false;
-    if params.has("conditional_release") {
+    if params.has("conditional_release") && is_scalar_param(params.value("conditional_release")) {
         let (_, locked) = resolve_inherited_bool(&chain, "conditional_release", false)?;
         if !locked {
             let b = param_to_bool(params.value("conditional_release"))?;
@@ -254,7 +271,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         ("default_student_gradebook_view", "default_student_gradebook_view"),
     ];
     for &(param_name, yaml_key) in bool_yaml_settings {
-        if params.has(param_name) {
+        if params.has(param_name) && is_scalar_param(params.value(param_name)) {
             let b = param_to_bool(params.value(param_name))?;
             set_yaml(yaml_key, Some(YamlVal::Bool(b)));
         }
@@ -262,7 +279,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
 
     // 5. DB column settings
     let mut allow_student_organized_groups = course.allow_student_organized_groups;
-    if params.has("allow_student_organized_groups") {
+    if params.has("allow_student_organized_groups") && is_scalar_param(params.value("allow_student_organized_groups")) {
         let b = param_to_bool(params.value("allow_student_organized_groups"))?;
         if allow_student_organized_groups != Some(b) {
             audit_changes.insert(
@@ -274,7 +291,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     }
 
     let mut show_announcements_on_home_page = course.show_announcements_on_home_page;
-    if params.has("show_announcements_on_home_page") {
+    if params.has("show_announcements_on_home_page") && is_scalar_param(params.value("show_announcements_on_home_page")) {
         let b = param_to_bool(params.value("show_announcements_on_home_page"))?;
         if show_announcements_on_home_page != Some(b) {
             audit_changes.insert(
@@ -286,16 +303,19 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     }
 
     let mut home_page_announcement_limit = course.home_page_announcement_limit;
-    if params.has("home_page_announcement_limit") {
-        let raw_lim = params.get("home_page_announcement_limit").unwrap_or("");
-        let parsed: Option<i32> = if raw_lim.is_empty() {
-            None
-        } else {
-            let n: i32 = raw_lim.parse().map_err(|_| Fallback("non-integer announcement limit"))?;
-            if !(1..=15).contains(&n) {
-                return Err(Fallback("home_page_announcement_limit validation"));
+    if params.has("home_page_announcement_limit") && is_scalar_param(params.value("home_page_announcement_limit")) {
+        let parsed: Option<i32> = match params.get("home_page_announcement_limit") {
+            None | Some("") => None,
+            Some(raw_lim) => {
+                let n = crate::api::paginate::ruby_to_i(raw_lim);
+                let n32 = i32::try_from(n).map_err(|_| {
+                    Fallback::raised(
+                        "ActiveModel::RangeError",
+                        format!("{n} is out of range for ActiveModel::Type::Integer with limit 4 bytes"),
+                    )
+                })?;
+                Some(n32)
             }
-            Some(n)
         };
         if home_page_announcement_limit != parsed {
             audit_changes.insert(
@@ -309,7 +329,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     // the homeroom columns are plain attributes here (`update_settings` runs no
     // homeroom sync), assigned in the permit list's order
     let mut homeroom_course = course.homeroom_course;
-    if params.has("homeroom_course") {
+    if params.has("homeroom_course") && is_scalar_param(params.value("homeroom_course")) {
         let b = param_to_bool(params.value("homeroom_course"))?;
         if homeroom_course != b {
             audit_changes.insert("homeroom_course".into(), json!([homeroom_course, b]));
@@ -317,7 +337,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         }
     }
     let mut sync_enrollments_from_homeroom = course.sync_enrollments_from_homeroom;
-    if params.has("sync_enrollments_from_homeroom") {
+    if params.has("sync_enrollments_from_homeroom") && is_scalar_param(params.value("sync_enrollments_from_homeroom")) {
         let b = param_to_bool(params.value("sync_enrollments_from_homeroom"))?;
         if sync_enrollments_from_homeroom != b {
             audit_changes.insert("sync_enrollments_from_homeroom".into(), json!([sync_enrollments_from_homeroom, b]));
@@ -325,16 +345,24 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         }
     }
     let mut homeroom_course_id = course.homeroom_course_id;
-    if params.has("homeroom_course_id") {
+    if params.has("homeroom_course_id") && is_scalar_param(params.value("homeroom_course_id")) {
         let next = match params.get("homeroom_course_id").map(str::trim) {
             None | Some("") => None,
-            Some(v) => Some(v.parse::<i64>().map_err(|_| Fallback("update_settings complex param"))?),
+            Some(v) => canvas_core::id::GlobalId::parse(v).map(|g| g.local()),
         };
         if homeroom_course_id != next {
             audit_changes.insert("homeroom_course_id".into(), json!([homeroom_course_id, next]));
             homeroom_course_id = next;
         }
     }
+
+    let col_changed = allow_student_organized_groups != course.allow_student_organized_groups
+        || show_announcements_on_home_page != course.show_announcements_on_home_page
+        || home_page_announcement_limit != course.home_page_announcement_limit
+        || homeroom_course != course.homeroom_course
+        || sync_enrollments_from_homeroom != course.sync_enrollments_from_homeroom
+        || homeroom_course_id != course.homeroom_course_id;
+    let yaml_changed = yaml_entries != old_entries;
 
     // Diff settings keys for Auditors::Course: `changed_settings` walks
     // `Course.settings_options` in definition order
@@ -350,21 +378,23 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     let now = call.ctx.clock.now_naive();
 
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-    let upd = CourseSettingsUpdate {
-        allow_student_forum_attachments: course.allow_student_forum_attachments,
-        allow_student_organized_groups,
-        show_announcements_on_home_page,
-        home_page_announcement_limit,
-        homeroom_course,
-        sync_enrollments_from_homeroom,
-        homeroom_course_id,
-        horizon_course: course.horizon_course,
-        settings_yaml: new_yaml.clone(),
-        updated_at: now,
-    };
-    cdb::save_course_settings(&mut tx, course.id, &upd)
-        .await
-        .map_err(Fallback::after_write)?;
+    if col_changed || yaml_changed {
+        let upd = CourseSettingsUpdate {
+            allow_student_forum_attachments: course.allow_student_forum_attachments,
+            allow_student_organized_groups,
+            show_announcements_on_home_page,
+            home_page_announcement_limit,
+            homeroom_course,
+            sync_enrollments_from_homeroom,
+            homeroom_course_id,
+            horizon_course: course.horizon_course,
+            settings_yaml: new_yaml.clone(),
+            updated_at: now,
+        };
+        cdb::save_course_settings(&mut tx, course.id, &upd)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
 
     super::writes::remove_empty_changes(&mut audit_changes);
     if !audit_changes.is_empty() {
@@ -473,18 +503,7 @@ async fn new_quizzes_selection_update_action(call: Call, raw: String, lang: Opti
             .body(axum::body::Body::empty())
             .expect("empty 204"));
     }
-    // Check expiration date calculation + YAML Date serialization -> delegate complex Date/Hash merge if existing engine_selected
-    let existing_settings = match course.settings.as_deref() {
-        None | Some("") => vec![],
-        Some(raw_yaml) => match yaml::decode(raw_yaml) {
-            Ok(YamlVal::Hash(entries)) | Ok(YamlVal::HashWithIndifferentAccess(entries)) => entries,
-            Ok(YamlVal::Nil) => vec![],
-            _ => return Err(Fallback("course settings non-hash YAML")),
-        },
-    };
-    if get_yaml_val(&existing_settings, "engine_selected").is_some() {
-        return Err(Fallback("existing engine_selected merge"));
-    }
+    let existing_settings = decode_settings_yaml(course.settings.as_deref())?;
     let selected = call.params.get("newquizzes_engine_selected").map(str::to_string);
     let now = call.ctx.clock.now_naive();
     let exp = now.date() + chrono::Duration::days(30);
@@ -501,21 +520,30 @@ async fn new_quizzes_selection_update_action(call: Call, raw: String, lang: Opti
         (YamlVal::Symbol("newquizzes_engine_selected".into()), sel_val),
         (YamlVal::Symbol("expiration".into()), YamlVal::Date(exp_yaml)),
     ]);
+    // `update_user_engine_choice`: `{ user_id: sel_obj }.reverse_merge!(old[:engine_selected])`
+    let mut engine_entries = vec![(YamlVal::Symbol("user_id".into()), sel_obj)];
+    if let Some(YamlVal::Hash(prev) | YamlVal::HashWithIndifferentAccess(prev)) =
+        get_yaml_val(&existing_settings, "engine_selected")
+    {
+        for (k, v) in prev {
+            if !matches!(k, YamlVal::Symbol(s) if s == "user_id") {
+                engine_entries.push((k.clone(), v.clone()));
+            }
+        }
+    }
     let mut new_entries = vec![(
         YamlVal::Symbol("engine_selected".into()),
-        YamlVal::Hash(vec![(YamlVal::Symbol("user_id".into()), sel_obj)]),
+        YamlVal::Hash(engine_entries),
     )];
-    // reverse_merge!(old_settings)
+    // `new_settings.reverse_merge!(old_settings)`
     for (k, v) in existing_settings {
-        new_entries.push((k, v));
+        if !matches!(&k, YamlVal::Symbol(s) if s == "engine_selected") {
+            new_entries.push((k, v));
+        }
     }
     let mut out = Map::new();
     for (k, v) in &new_entries {
-        let key = match k {
-            YamlVal::Symbol(s) | YamlVal::Str(s) => s.clone(),
-            _ => return Err(Fallback("non-string settings key")),
-        };
-        out.insert(key, yaml_to_json(Some(v)));
+        out.insert(yaml_key_to_string(k), yaml_to_json(Some(v)));
     }
     let encoded = yaml::encode(&YamlVal::Hash(new_entries));
     let pool = call.ctx.app.db.default_pool();
@@ -599,12 +627,10 @@ pub(crate) async fn build_course_settings_json(call: &Call, course: &CourseFull)
         None | Some("") => json!({}),
         Some(raw_yaml) => {
             if raw_yaml.contains("default_discussion_settings") {
-                match yaml::decode(raw_yaml) {
-                    Ok(doc) => match doc.get("default_discussion_settings") {
-                        None | Some(YamlVal::Nil) => json!({}),
-                        Some(v) => yaml_to_json(Some(v)),
-                    },
-                    Err(_) => return Err(Fallback("unparsable default_discussion_settings YAML")),
+                let doc = crate::api::raised::yaml(raw_yaml)?;
+                match doc.get("default_discussion_settings") {
+                    None | Some(YamlVal::Nil) => json!({}),
+                    Some(v) => yaml_to_json(Some(v)),
                 }
             } else {
                 json!({})
@@ -725,38 +751,83 @@ pub(crate) async fn flag_enabled(call: &Call, ctx: ContextRef, name: &str) -> Re
         .map_err(crate::routes::courses::flag_error)
 }
 
-pub(crate) fn bool_setting(s: &Settings, key: &str, default: bool) -> Result<bool, Fallback> {
-    match s.get(key) {
-        None => Ok(default),
-        Some(v) => v.as_bool().ok_or(Fallback("non-boolean course setting")),
+pub(crate) fn decode_settings_yaml(raw: Option<&str>) -> Result<Vec<(YamlVal, YamlVal)>, Fallback> {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    match crate::api::raised::yaml(raw)? {
+        YamlVal::Hash(entries) | YamlVal::HashWithIndifferentAccess(entries) => Ok(entries),
+        YamlVal::Nil => Ok(vec![]),
+        _ => Err(Fallback::raised(
+            "ActiveRecord::SerializationTypeMismatch",
+            "Attribute was supposed to be a Hash".into(),
+        )),
     }
+}
+
+pub(crate) fn yaml_key_to_string(k: &YamlVal) -> String {
+    match k {
+        YamlVal::Symbol(s) | YamlVal::Str(s) | YamlVal::BigDecimal(s) => s.clone(),
+        YamlVal::Int(n) => n.to_string(),
+        YamlVal::Float(f) => f.to_string(),
+        YamlVal::Bool(b) => b.to_string(),
+        YamlVal::Nil => String::new(),
+        YamlVal::Date(d) => format!("{:04}-{:02}-{:02}", d.year, d.month, d.day),
+        YamlVal::Time(t) | YamlVal::DateTime(t) => format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            t.year, t.month, t.day, t.hour, t.min, t.sec
+        ),
+        _ => String::new(),
+    }
+}
+
+fn is_scalar_param(v: Option<&Param>) -> bool {
+    !matches!(v, Some(Param::List(_) | Param::Hash(_)))
+}
+
+fn scalar_param_to_yaml(v: &Param) -> Option<YamlVal> {
+    match v {
+        Param::Null => Some(YamlVal::Nil),
+        Param::Bool(b) => Some(YamlVal::Bool(*b)),
+        Param::Str(s) => Some(YamlVal::Str(s.clone())),
+        Param::Num(s) => {
+            if let Ok(n) = s.parse::<i64>() {
+                Some(YamlVal::Int(n))
+            } else if let Ok(f) = s.parse::<f64>() {
+                Some(YamlVal::Float(f))
+            } else {
+                Some(YamlVal::Str(s.clone()))
+            }
+        }
+        Param::List(_) | Param::Hash(_) => None,
+    }
+}
+
+fn yaml_scalar_to_string(v: &yaml_rust2::Yaml) -> Option<String> {
+    match v {
+        yaml_rust2::Yaml::Null => None,
+        yaml_rust2::Yaml::String(s) => (!s.is_empty()).then(|| s.clone()),
+        yaml_rust2::Yaml::Integer(n) => Some(n.to_string()),
+        yaml_rust2::Yaml::Real(s) => (!s.is_empty()).then(|| s.clone()),
+        yaml_rust2::Yaml::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn bool_setting(s: &Settings, key: &str, default: bool) -> Result<bool, Fallback> {
+    Ok(match s.get(key) {
+        None => default,
+        Some(yaml_rust2::Yaml::Boolean(b)) => *b,
+        Some(_) => true,
+    })
 }
 
 pub(crate) fn str_setting(s: &Settings, key: &str) -> Result<Option<String>, Fallback> {
-    match s.get(key) {
-        None => Ok(None),
-        Some(v) => Ok(Some(
-            v.as_str()
-                .ok_or(Fallback("non-string course setting"))?
-                .to_string(),
-        )
-        .filter(|x| !x.is_empty())),
-    }
+    Ok(s.get(key).and_then(yaml_scalar_to_string))
 }
 
 fn str_or_int_setting(s: &Settings, key: &str) -> Result<Option<String>, Fallback> {
-    match s.get(key) {
-        None => Ok(None),
-        Some(v) => {
-            if let Some(st) = v.as_str() {
-                Ok(if st.is_empty() { None } else { Some(st.to_string()) })
-            } else if let Some(n) = v.as_i64() {
-                Ok(Some(n.to_string()))
-            } else {
-                Err(Fallback("unexpected setting type"))
-            }
-        }
-    }
+    str_setting(s, key)
 }
 
 /// Resolves an `Account` inheritable boolean setting (`{ value, locked }`) across the chain
@@ -779,20 +850,24 @@ pub(crate) fn resolve_inherited_bool(
         let Some(entry) = doc.get(key) else {
             continue;
         };
-        if locked {
+        if matches!(entry, YamlVal::Nil) || locked {
             continue;
         }
-        if let Some(v) = entry.get("value") {
-            match v {
-                YamlVal::Bool(b) => val = *b,
-                YamlVal::Nil => {}
-                _ => return Err(Fallback("non-bool inherited account setting")),
+        match entry {
+            YamlVal::Hash(_) | YamlVal::HashWithIndifferentAccess(_) => {
+                if let Some(v) = entry.get("value") {
+                    match v {
+                        YamlVal::Bool(b) => val = *b,
+                        YamlVal::Nil => {}
+                        _ => val = true,
+                    }
+                }
+                if let Some(l) = entry.get("locked") {
+                    locked = !matches!(l, YamlVal::Bool(false) | YamlVal::Nil);
+                }
             }
-        }
-        if let Some(l) = entry.get("locked") {
-            if let Some(lb) = l.as_bool() {
-                locked = lb;
-            }
+            YamlVal::Bool(b) => val = *b,
+            _ => val = true,
         }
     }
     Ok((val, locked))
@@ -815,19 +890,27 @@ fn resolve_inherited_str(
         let Some(entry) = doc.get(key) else {
             continue;
         };
-        if locked {
+        if matches!(entry, YamlVal::Nil) || locked {
             continue;
         }
-        if let Some(v) = entry.get("value") {
-            match v {
-                YamlVal::Str(st) if !st.is_empty() => val = Some(st.clone()),
-                YamlVal::Str(_) | YamlVal::Nil => {}
-                _ => return Err(Fallback("non-str inherited account setting")),
+        let raw_v = match entry {
+            YamlVal::Hash(_) | YamlVal::HashWithIndifferentAccess(_) => {
+                if let Some(l) = entry.get("locked") {
+                    locked = !matches!(l, YamlVal::Bool(false) | YamlVal::Nil);
+                }
+                entry.get("value")
             }
-        }
-        if let Some(l) = entry.get("locked") {
-            if let Some(lb) = l.as_bool() {
-                locked = lb;
+            other => Some(other),
+        };
+        if let Some(v) = raw_v {
+            match v {
+                YamlVal::Nil => {}
+                other => {
+                    let st = yaml_key_to_string(other);
+                    if !st.is_empty() {
+                        val = Some(st);
+                    }
+                }
             }
         }
     }
@@ -844,10 +927,7 @@ pub(crate) fn course_inherited_bool(
     if locked {
         return Ok(acct_val);
     }
-    match s.get(key) {
-        None => Ok(acct_val),
-        Some(v) => v.as_bool().ok_or(Fallback("non-bool course inherited setting")),
-    }
+    bool_setting(s, key, acct_val)
 }
 
 fn course_inherited_str(
@@ -866,17 +946,21 @@ fn course_inherited_str(
 }
 
 pub(crate) fn param_to_bool(v: Option<&Param>) -> Result<bool, Fallback> {
-    match v {
-        None => Ok(false),
-        Some(Param::Bool(b)) => Ok(*b),
-        Some(Param::Null) => Ok(false),
-        Some(Param::Num(s)) => Ok(s != "0"),
-        Some(Param::Str(s)) => Ok(matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on" | "t"
-        )),
-        _ => Err(Fallback("non-scalar boolean param")),
-    }
+    Ok(match v {
+        None | Some(Param::Null) | Some(Param::List(_)) | Some(Param::Hash(_)) => false,
+        Some(Param::Bool(b)) => *b,
+        Some(Param::Num(s)) => s != "0",
+        Some(Param::Str(s)) => {
+            let lower = s.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "yes" | "y" | "true" | "t" | "on" | "1") {
+                true
+            } else if matches!(lower.as_str(), "no" | "n" | "false" | "f" | "off" | "0") {
+                false
+            } else {
+                crate::api::paginate::ruby_to_i(s) != 0
+            }
+        }
+    })
 }
 
 /// `DefaultDueTimeHelper#normalize_due_time`: `Time.zone.parse(due_time)&.strftime("%H:%M:%S")`,

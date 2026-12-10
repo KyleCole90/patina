@@ -79,14 +79,14 @@ pub(super) fn store_in_session(sess: &mut SessionHash, course_id: i64, inv: &Inv
 /// with the writes of the enrollments API's accept and reject.
 pub(super) async fn transition(ctx: &Ctx, course: &CourseFull, enrollment_id: i64, to: &str) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
-    let e = estore::enrollment_in_course(pool, course.id, enrollment_id).await?.ok_or(Fallback("enrollment row"))?;
+    let e = estore::enrollment_in_course(pool, course.id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
     if estore::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
         return Err(Fallback("invitation accept or reject with side effects"));
     }
     let now = ctx.clock.now_naive();
     let (state, start, until) = if to == "active" {
         let ecourse = estore::course_by_id(pool, course.id).await?.ok_or(Fallback::NOT_FOUND)?;
-        let sec = estore::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
+        let sec = estore::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let term = estore::term_by_id(pool, ecourse.root_account_id, ecourse.enrollment_term_id).await?;
         let overrides = estore::term_overrides(pool, &[ecourse.enrollment_term_id]).await?;
         crate::routes::enrollments::compute_enrollment_state(

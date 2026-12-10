@@ -453,14 +453,7 @@ async fn run_course_update(
         && root_settings.truthy("prevent_course_renaming_by_teachers");
 
     // Parse existing YAML settings
-    let mut yaml_entries: Vec<(YamlVal, YamlVal)> = match course.settings.as_deref() {
-        None | Some("") => vec![],
-        Some(raw_yaml) => match yaml::decode(raw_yaml) {
-            Ok(YamlVal::Hash(entries)) | Ok(YamlVal::HashWithIndifferentAccess(entries)) => entries,
-            Ok(YamlVal::Nil) => vec![],
-            _ => return Err(Fallback("course settings non-hash YAML")),
-        },
-    };
+    let mut yaml_entries = super::settings::decode_settings_yaml(course.settings.as_deref())?;
     let old_entries = yaml_entries.clone();
 
     let mut set_yaml = |key: &str, val: Option<YamlVal>| {
@@ -825,10 +818,13 @@ async fn run_course_update(
     // roles through their save callbacks
     if cm.contains_key("default_wiki_editing_roles") {
         let next = match cm.get("default_wiki_editing_roles") {
-            Some(Param::Null) => None,
-            _ => Some(get_str("default_wiki_editing_roles").ok_or(Fallback("default_wiki_editing_roles shape"))?),
+            Some(Param::Null) => Some(None),
+            Some(Param::List(_) | Param::Hash(_)) => None,
+            _ => get_str("default_wiki_editing_roles").map(Some),
         };
-        if next != fields.default_wiki_editing_roles {
+        if let Some(next) = next
+            && next != fields.default_wiki_editing_roles
+        {
             audit_changes.insert(
                 "default_wiki_editing_roles".into(),
                 json!([fields.default_wiki_editing_roles, next]),
@@ -850,7 +846,11 @@ async fn run_course_update(
             if next != fields.sis_source_id {
                 if let Some(ref s) = next {
                     if cdb::sis_course_id_taken(pool, course.root_account_id, s, course.id).await? {
-                        return Err(Fallback("course update duplicate sis_source_id"));
+                        let msg = format!("SIS ID \"{s}\" is already in use");
+                        errors.insert(
+                            "sis_source_id".into(),
+                            json!([{ "attribute": "sis_source_id", "message": msg, "type": msg }]),
+                        );
                     }
                 }
                 audit_changes.insert("sis_source_id".into(), json!([fields.sis_source_id, next]));
@@ -1511,18 +1511,14 @@ async fn run_course_update(
     // Non-API web JSON renders `@course.as_json(methods: ...)`: the readers it
     // can't reproduce fall back before writing
     if !api_req && accept_json {
-        if fields.grading_standard_id.is_some() {
-            return Err(Fallback("courses#update web json grading_standard_title"));
-        }
-        if fields.self_enrollment == Some(true) && fields.self_enrollment_code.is_none() {
-            return Err(Fallback("courses#update web json self_enrollment_code"));
-        }
-        if !matches!(chain.last().and_then(|a| a.default_time_zone.as_deref()), None | Some("" | "UTC" | "Etc/UTC")) {
-            return Err(Fallback("courses#update web json root time_zone"));
-        }
-        if flag_enabled(&call, ContextRef::Course(course.id), "canvas_k6_theme").await? && course.tab_configuration.is_none() {
-            return Err(Fallback("courses#update web json k6 tab_configuration"));
-        }
+        precheck_web_course_json(
+            &call,
+            course.id,
+            fields.self_enrollment,
+            fields.self_enrollment_code.as_deref(),
+            course.tab_configuration.is_some(),
+        )
+        .await?;
     }
 
     fields.settings_yaml = if course.settings.is_none() && yaml_entries.is_empty() {
@@ -2370,10 +2366,15 @@ async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
         ("self_enrollment_limit", json!(r.self_enrollment_limit)),
         ("integration_id", json!(r.integration_id)),
         // `TimeZone#as_json` is the tzinfo identifier; no course zone means the
-        // root account's (UTC, checked before the write)
+        // root account's `default_time_zone` (falling back to UTC)
         (
             "time_zone",
-            json!(match r.time_zone.as_deref().filter(|z| !z.is_empty()) {
+            json!(match r
+                .time_zone
+                .as_deref()
+                .filter(|z| !z.is_empty())
+                .or_else(|| chain.last().and_then(|a| a.default_time_zone.as_deref()).filter(|z| !z.is_empty()))
+            {
                 None | Some("UTC" | "Etc/UTC") => "Etc/UTC".to_string(),
                 Some(z) => crate::routes::calendar::tz::CalTz::resolve(Some(z))?.iana,
             }),
@@ -2397,12 +2398,40 @@ async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
         ("quota", json!(quota)),
         ("account_name", json!(r.account_name)),
         ("term_name", json!(r.term_name)),
-        ("grading_standard_title", json!(Value::Null)),
+        ("grading_standard_title", {
+            let gs_id = r
+                .grading_standard_id
+                .or_else(|| chain.iter().find_map(|a| a.grading_standard_id));
+            match gs_id {
+                None => Value::Null,
+                Some(id) => match canvas_db::courses_settings_rows::grading_standard(pool, id).await? {
+                    Some(gs) => json!(gs.title.unwrap_or_else(|| "Default Grading Scheme".into())),
+                    None if r.grading_standard_id.is_some() => json!("Default Grading Scheme"),
+                    None => Value::Null,
+                },
+            }
+        }),
         ("storage_quota_mb", json!(quota / 1_000_000)),
     ];
     let course: Map<String, Value> = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     let body = json!({ "course": Value::Object(course) });
     Ok(call.json(body))
+}
+
+async fn precheck_web_course_json(
+    call: &Call,
+    course_id: i64,
+    self_enrollment: Option<bool>,
+    self_enrollment_code: Option<&str>,
+    has_tab_config: bool,
+) -> Result<(), Fallback> {
+    if self_enrollment == Some(true) && self_enrollment_code.is_none() {
+        return Err(Fallback("courses#update web json self_enrollment_code"));
+    }
+    if flag_enabled(call, ContextRef::Course(course_id), "canvas_k6_theme").await? && !has_tab_config {
+        return Err(Fallback("courses#update web json k6 tab_configuration"));
+    }
+    Ok(())
 }
 
 fn render_web_update_redirect(
@@ -2413,9 +2442,8 @@ fn render_web_update_redirect(
     flash_msg: &str,
     allow_continue_to: bool,
 ) -> Outcome {
-    let Some(headers) = headers_opt else {
-        return Err(Fallback("courses#update web missing headers"));
-    };
+    let empty_headers = HeaderMap::new();
+    let headers = headers_opt.unwrap_or(&empty_headers);
     if allow_continue_to {
         if let Some(ct) = call.params.get("continue_to").filter(|s| !s.is_empty()) {
             let safe = (ct.starts_with('/') && !ct.starts_with("//")) || ct.starts_with(&call.origin);
@@ -4553,9 +4581,6 @@ async fn handle_course_event_only(
 
     // Pre-check web response guards before any write so no Fallback can happen after commit.
     if !api_req && !accept_json {
-        if headers_opt.is_none() {
-            return Err(Fallback("courses#update web missing headers"));
-        }
         if let Some(ct) = call.params.get("continue_to").filter(|s| !s.is_empty()) {
             if !ct.starts_with('/') && !ct.starts_with(&call.origin) {
                 return Err(Fallback("courses#update web external continue_to"));
@@ -4563,19 +4588,14 @@ async fn handle_course_event_only(
         }
     }
     if !api_req && accept_json {
-        let chain = cdb::account_chain(pool, course.account_id).await?;
-        if course.grading_standard_id.is_some() {
-            return Err(Fallback("courses#update web json grading_standard_title"));
-        }
-        if course.self_enrollment == Some(true) && course.self_enrollment_code.is_none() {
-            return Err(Fallback("courses#update web json self_enrollment_code"));
-        }
-        if !matches!(chain.last().and_then(|a| a.default_time_zone.as_deref()), None | Some("" | "UTC" | "Etc/UTC")) {
-            return Err(Fallback("courses#update web json root time_zone"));
-        }
-        if flag_enabled(call, ContextRef::Course(course.id), "canvas_k6_theme").await? && course.tab_configuration.is_none() {
-            return Err(Fallback("courses#update web json k6 tab_configuration"));
-        }
+        precheck_web_course_json(
+            call,
+            course.id,
+            course.self_enrollment,
+            course.self_enrollment_code.as_deref(),
+            course.tab_configuration.is_some(),
+        )
+        .await?;
     }
 
     let norm_ev = if ev == "conclude" { "complete" } else { ev };
@@ -4863,35 +4883,52 @@ async fn update_nav_action(
             continue;
         }
         let Some(obj) = item.as_object() else {
-            return Err(Fallback("update_nav non-object tab"));
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'with_indifferent_access'".into(),
+            ));
         };
-        if obj.get("type").and_then(Value::as_str) == Some("link") {
+        let is_link = obj.get("type").and_then(Value::as_str) == Some("link")
+            || obj.get("href").and_then(Value::as_str) == Some("context_nav_menu_link")
+            || obj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("context_nav_menu_link_"));
+        if is_link {
             return Err(Fallback("update_nav custom nav_menu_link"));
         }
-        // Rails stores the whole tab hash; the React form sends label, href, ...
-        if obj.keys().any(|k| k != "id" && k != "hidden") {
-            return Err(Fallback("update_nav full tab hash"));
-        }
-        let Some(id_val) = obj.get("id") else {
-            return Err(Fallback("update_nav missing tab id"));
+        let Some(id_val) = obj.get("id").filter(|v| !v.is_null()) else {
+            // `NavMenuLinkTabs.sync_course_links_with_tabs`: nil id (non-link) is skipped
+            continue;
         };
         let mut entry: Vec<(YamlVal, YamlVal)> = Vec::new();
-        let yaml_id = if let Some(n) = id_val.as_i64() {
-            YamlVal::Int(n)
-        } else if let Some(s) = id_val.as_str() {
-            if let Ok(n) = s.parse::<i64>() {
-                YamlVal::Int(n)
+        for (k, v) in obj {
+            if k == "id" {
+                let yaml_id = match id_val {
+                    Value::Number(n) => n
+                        .as_i64()
+                        .map(YamlVal::Int)
+                        .unwrap_or_else(|| json_to_yaml(id_val)),
+                    Value::String(s) => s
+                        .parse::<i64>()
+                        .map(YamlVal::Int)
+                        .unwrap_or_else(|_| YamlVal::Str(s.clone())),
+                    other => json_to_yaml(other),
+                };
+                entry.push((YamlVal::Str("id".into()), yaml_id));
+            } else if k == "hidden" && obj.len() <= 2 {
+                if v.as_bool() == Some(true) {
+                    entry.push((YamlVal::Str("hidden".into()), YamlVal::Bool(true)));
+                }
             } else {
-                YamlVal::Str(s.to_string())
+                entry.push((YamlVal::Str(k.clone()), json_to_yaml(v)));
             }
-        } else {
-            return Err(Fallback("update_nav complex tab id"));
-        };
-        entry.push((YamlVal::Str("id".into()), yaml_id));
-        if obj.get("hidden").and_then(Value::as_bool) == Some(true) {
-            entry.push((YamlVal::Str("hidden".into()), YamlVal::Bool(true)));
         }
-        yaml_tabs.push(YamlVal::Hash(entry));
+        yaml_tabs.push(if obj.keys().any(|k| k != "id" && k != "hidden") {
+            YamlVal::HashWithIndifferentAccess(entry)
+        } else {
+            YamlVal::Hash(entry)
+        });
     }
     let encoded = yaml::encode(&YamlVal::Array(yaml_tabs));
     let pool = call.ctx.app.db.default_pool();
@@ -4961,6 +4998,29 @@ async fn parse_course_timestamp(call: &Call, p: Option<&Param>) -> Result<Option
     }
 }
 
+fn json_to_yaml(v: &Value) -> YamlVal {
+    match v {
+        Value::Null => YamlVal::Nil,
+        Value::Bool(b) => YamlVal::Bool(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                YamlVal::Int(i)
+            } else if let Some(f) = n.as_f64() {
+                YamlVal::Float(f)
+            } else {
+                YamlVal::Str(n.to_string())
+            }
+        }
+        Value::String(s) => YamlVal::Str(s.clone()),
+        Value::Array(arr) => YamlVal::Array(arr.iter().map(json_to_yaml).collect()),
+        Value::Object(map) => YamlVal::Hash(
+            map.iter()
+                .map(|(k, v)| (YamlVal::Str(k.clone()), json_to_yaml(v)))
+                .collect(),
+        ),
+    }
+}
+
 /// `Course#invite_uninvited_students` (`do_offer`, run inline in test):
 /// `invite!` on each `creation_pending` enrollment. Each enrollment loads its
 /// course afresh, so its state is computed against the unpublished course.
@@ -4981,8 +5041,8 @@ async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fa
     let now = call.ctx.clock.now_naive();
     let mut plans = Vec::new();
     for id in ids {
-        let e = estore::enrollment_in_course(pool, course_id, id).await?.ok_or(Fallback("enrollment row"))?;
-        let sec = estore::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
+        let e = estore::enrollment_in_course(pool, course_id, id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let sec = estore::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let st = crate::routes::enrollments::compute_enrollment_state(
             "invited", &e.kind, e.start_at, e.end_at, &course, &sec, term.as_ref(), &overrides, now,
         );

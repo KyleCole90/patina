@@ -560,19 +560,43 @@ async fn youtube_migration_scan_action(
             "total_pages": 0,
         })));
     };
-    if prog.results.is_some() {
-        return Err(Fallback("youtube_migration_scan non-empty YAML results"));
-    }
-    let page = call.params.get("page").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1).max(1);
-    let per_page = call.params.get("per_page").and_then(|s| s.parse::<i64>().ok()).unwrap_or(25).clamp(1, 100);
+    let page = call.params.get("page").map(crate::api::paginate::ruby_to_i).unwrap_or(1).max(1);
+    let per_page = call.params.get("per_page").map(crate::api::paginate::ruby_to_i).unwrap_or(25).clamp(1, 100);
+    let (all_resources, total_count): (Vec<Value>, i64) = match prog.results.as_deref().filter(|s| !s.trim().is_empty()) {
+        None => (vec![], 0),
+        Some(raw) => {
+            let doc = crate::api::raised::yaml(raw)?;
+            let res = match doc.get("resources") {
+                Some(canvas_core::yaml::Value::Hash(entries) | canvas_core::yaml::Value::HashWithIndifferentAccess(entries)) => {
+                    entries.iter().map(|(_, v)| super::settings::yaml_to_json(Some(v))).collect()
+                }
+                _ => vec![],
+            };
+            let tc = match doc.get("total_count") {
+                Some(canvas_core::yaml::Value::Int(n)) => *n,
+                Some(canvas_core::yaml::Value::Str(s)) => crate::api::paginate::ruby_to_i(s),
+                _ => 0,
+            };
+            (res, tc)
+        }
+    };
+    let len = all_resources.len() as i64;
+    let total_pages = if len == 0 { 0 } else { (len + per_page - 1) / per_page };
+    let start = ((page - 1).saturating_mul(per_page)) as usize;
+    let end = start.saturating_add(per_page as usize).min(all_resources.len());
+    let paginated = if start < all_resources.len() {
+        all_resources[start..end].to_vec()
+    } else {
+        vec![]
+    };
     Ok(call.json(json!({
         "id": prog.id,
         "workflow_state": prog.workflow_state,
-        "resources": [],
-        "total_count": 0,
+        "resources": paginated,
+        "total_count": total_count,
         "page": page,
         "per_page": per_page,
-        "total_pages": 0,
+        "total_pages": total_pages,
     })))
 }
 
@@ -606,12 +630,20 @@ async fn youtube_migration_conversion_status_action(
     let key = format!("{rt}|{rid}");
     let pool = call.ctx.app.db.default_pool();
     let rows = cdb::pending_youtube_convert_progresses(pool, course_id, &key).await?;
-    if rows.iter().any(|r| r.results.is_some()) {
-        return Err(Fallback("youtube_migration_conversion_status YAML results"));
+    let mut list: Vec<Value> = Vec::with_capacity(rows.len());
+    for r in rows {
+        let original_embed = match r.results.as_deref().filter(|s| !s.trim().is_empty()) {
+            None => Value::Null,
+            Some(raw) => {
+                let doc = crate::api::raised::yaml(raw)?;
+                super::settings::yaml_to_json(doc.get("original_embed"))
+            }
+        };
+        list.push(json!({
+            "id": r.id,
+            "workflow_state": r.workflow_state,
+            "original_embed": original_embed,
+        }));
     }
-    let list: Vec<Value> = rows
-        .into_iter()
-        .map(|r| json!({ "id": r.id, "workflow_state": r.workflow_state, "original_embed": null }))
-        .collect();
     Ok(call.json(json!({ "conversions": list })))
 }

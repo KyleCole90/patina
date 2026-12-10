@@ -83,10 +83,8 @@ async fn update_scan_action(call: Call, raw_course: String, raw_scan: String, la
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    match call.params.require("new_quizzes_scan_status") {
-        Ok(p) if p.text().is_some() => {}
-        Ok(_) => return Err(Fallback("youtube scan update non-scalar new_quizzes_scan_status")),
-        Err(e) => return Ok(call.error(e)),
+    if let Err(e) = call.params.require("new_quizzes_scan_status") {
+        return Ok(call.error(e));
     }
     let pool = call.ctx.app.db.default_pool();
     let (found, stuck) = canvas_db::courses_rows::youtube_scan_state(pool, course_id, ruby_to_i(&raw_scan)).await?;
@@ -175,7 +173,9 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
     }
     let assets = match call.params.value("assets") {
         None | Some(api::Param::Null) => return Err(Fallback::nil_method("split")),
-        Some(_) => call.params.get("assets").ok_or(Fallback("courses#locks non-string assets"))?,
+        Some(_) => call.params.get("assets").ok_or_else(|| {
+            Fallback::raised("NoMethodError", "undefined method 'split'".into())
+        })?,
     };
 
     // `asset.split("_")`, the last part the id, the rest the type

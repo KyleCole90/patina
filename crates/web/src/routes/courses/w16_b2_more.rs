@@ -425,7 +425,7 @@ async fn move_enrollment_action(
     if cdb::has_duplicate_section_enrollment(pool, course.id, eid, enr.user_id, sec_id, &enr.r#type, enr.associated_user_id).await? {
         let raw = cdb::enrollment_row_json(pool, eid)
             .await?
-            .ok_or(Fallback("move_enrollment dup row"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let mut val: serde_json::Value = serde_json::from_str(&raw).expect("row_to_json is JSON");
         fix_pg_timestamps(&mut val);
         if let Some(obj) = val.as_object_mut() {

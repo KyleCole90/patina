@@ -1144,6 +1144,7 @@ async fn effective_due_dates_action(
 
     // Validate `assignment_ids[]`: Rails `params.permit(assignment_ids: [])`
     // silently drops non-array scalar `assignment_ids` (returning all assignments).
+    let mut saw_assignment_ids = false;
     let assignment_ids: Option<Vec<i64>> = match call.params.value("assignment_ids") {
         Some(Param::List(items)) => {
             let mut parsed = Vec::with_capacity(items.len());
@@ -1158,7 +1159,10 @@ async fn effective_due_dates_action(
                         json!({ "errors": "assignment_ids param is invalid" }),
                     )));
                 }
-                parsed.push(s.parse().map_err(|_| Fallback("assignment_id overflow"))?);
+                saw_assignment_ids = true;
+                if let Ok(id) = s.parse::<i64>() {
+                    parsed.push(id);
+                }
             }
             if parsed.is_empty() {
                 None
@@ -1168,6 +1172,9 @@ async fn effective_due_dates_action(
         }
         _ => None,
     };
+    if saw_assignment_ids && assignment_ids.is_none() {
+        return Ok(call.json(json!({})));
+    }
 
     let pool = call.ctx.app.db.default_pool();
     if cdb::course_has_grading_periods(pool, course.id, course.enrollment_term_id).await? {
@@ -1343,14 +1350,7 @@ async fn save_restored_syllabus(call: &Call, course: &cdb::CourseFull, body: Opt
     let assoc = crate::user_content::plan_associations(&crate::user_content::Req::from(call), body, &owner, Some(me)).await?;
     let now = call.ctx.clock.now_naive();
     // `update_syllabus_timestamp`: a `Time#to_s` string setting
-    let mut entries = match course.settings.as_deref().filter(|s| !s.trim().is_empty()) {
-        None => vec![],
-        Some(raw) => match yaml::decode(raw) {
-            Ok(YamlVal::Hash(e)) => e,
-            Ok(YamlVal::Nil) => vec![],
-            _ => return Err(Fallback("restore_version settings yaml")),
-        },
-    };
+    let mut entries = super::settings::decode_settings_yaml(course.settings.as_deref())?;
     let stamp = YamlVal::Str(now.format("%Y-%m-%d %H:%M:%S UTC").to_string());
     match entries.iter_mut().find(|(k, _)| matches!(k, YamlVal::Symbol(s) | YamlVal::Str(s) if s == "syllabus_updated_at")) {
         Some(e) => e.1 = stamp,
@@ -2184,8 +2184,7 @@ fn syllabus_a11y_scan_json(
     let mut issue_vals = Vec::new();
     if completed {
         for iss in issues {
-            let meta: Value =
-                serde_json::from_str(&iss.metadata).map_err(|_| Fallback("a11y issue metadata"))?;
+            let meta: Value = serde_json::from_str(&iss.metadata).unwrap_or(Value::Null);
             let rule = a11y_rules::RULES.iter().find(|r| r.id == iss.rule_type);
             let why = match rule.and_then(|r| r.why.as_ref()) {
                 None => Value::Null,
@@ -2265,7 +2264,7 @@ pub(super) async fn course_progress_evaluated(call: &Call, course_id: i64, user_
     // `incomplete_modules` evaluates every visible module for the user
     let course = match crate::routes::modules::find_course(call, &course_id.to_string()).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("course_progress course")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {

@@ -915,7 +915,7 @@ fn logins_fieldset(
 async fn enrollment_user(pool: &canvas_db::PgPool, enrollment_id: i64) -> Result<i64, Fallback> {
     cdb::enrollment_user_id(pool, enrollment_id)
         .await?
-        .ok_or(Fallback("roster_user enrollment row"))
+        .ok_or(Fallback::NOT_FOUND)
 }
 
 /// `context/roster_user.html.erb`: the right side and content.
@@ -1170,7 +1170,7 @@ async fn profiles_view(
     } else {
         let profile_target = canvas_db::users_rows::find_user_for_profile_settings(pool, target)
             .await?
-            .ok_or(Fallback("roster_user profile user row"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let form = crate::routes::users::other_profile_form(req, shell, &profile_target, true).await?;
         let mut c = String::from("<div class=\"header-block legacy\">\n<div  class=\"account-info-block\">\n");
         c.push_str(avatar.unwrap_or(""));

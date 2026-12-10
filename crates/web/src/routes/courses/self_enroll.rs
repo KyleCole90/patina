@@ -126,9 +126,12 @@ async fn new_page(mut req: Req, code: String) -> Result<Response, Fallback> {
         let dash = format!("{base}/");
         let course_url = format!("{base}/courses/{}", course.id);
         if req.params.get("enrolled").is_some_and(|v| !v.is_empty()) {
-            if req.params.get("just_created").is_some() {
-                return Err(Fallback("self_enrollments#new just_created"));
-            }
+            let reg_qs = match req.params.get("just_created") {
+                Some(v) => format!("?registration_success={}", html_escape(&urlencoding_component(v))),
+                None => String::new(),
+            };
+            let dash = format!("{dash}{reg_qs}");
+            let course_url = format!("{course_url}{reg_qs}");
             let enrolled_p = mt_course(
                 l,
                 "self_enrollments.successfully_enrolled.already_enrolled",

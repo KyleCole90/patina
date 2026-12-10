@@ -1132,9 +1132,28 @@ async fn users_action(call: Call, raw: String, lang: Option<String>, wins: bool)
         Some(_) => vec![],
     };
     let settings = Settings::parse(course.settings.as_deref());
-    if settings.truthy("hide_sections_on_course_users_page") {
-        return Err(Fallback("sections_hidden_on_roster_page?"));
-    }
+    let hide_sections = if settings.truthy("hide_sections_on_course_users_page") {
+        if let Some(uid) = me {
+            let active_secs = cdb::course_active_sections(pool, course.id).await?;
+            if active_secs.len() > 1 {
+                let viewer_active = db::course_enrollments_for_users(
+                    pool,
+                    course.id,
+                    &[uid],
+                    EnrollmentFilter::States(&["active".to_string()]),
+                    None,
+                )
+                .await?;
+                !viewer_active.is_empty() && viewer_active.iter().all(|e| e.kind == "StudentEnrollment")
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let groups = if include_group_ids { db::course_group_memberships(pool, course.id, &ids).await? } else { vec![] };
     let tagged = if rights.manage_tags { db::users_with_differentiation_tags(pool, course.id, &ids).await? } else { vec![] };
 
@@ -1189,8 +1208,11 @@ async fn users_action(call: Call, raw: String, lang: Option<String>, wins: bool)
                         }),
                         None => !confirmed.contains(&id),
                     };
-                    let excludes: Vec<String> =
+                    let mut excludes: Vec<String> =
                         if unconfirmed { vec!["pseudonym".into(), "personal_info".into()] } else { vec![] };
+                    if hide_sections {
+                        excludes.push("course_section_id".into());
+                    }
                     let mut json = v.user_json(&UserArgs {
                         user: id,
                         includes: &includes,
