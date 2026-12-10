@@ -46,12 +46,11 @@ fn value_to_bool(v: &Param) -> bool {
 /// `unlock_at=` with a param: the attribute cast in `Time.zone`.
 async fn parse_unlock_at(call: &Call, v: &Param) -> Result<Option<NaiveDateTime>, Fallback> {
     match v {
-        Param::Null => Ok(None),
+        Param::Null | Param::Num(_) | Param::Bool(_) | Param::List(_) | Param::Hash(_) => Ok(None),
         Param::Str(t) => {
             let zone = crate::time_parse::request_zone(&call.ctx).await?;
             Ok(crate::time_parse::ar_cast(&zone, t, call.ctx.clock.now_naive()))
         }
-        _ => Err(Fallback("context_modules_api unlock_at shape")),
     }
 }
 
@@ -72,17 +71,25 @@ fn parse_prereq_ids(v: &Param) -> Result<Vec<i64>, Fallback> {
         Param::List(list) => {
             let mut out = Vec::with_capacity(list.len());
             for item in list {
-                let raw = item
-                    .text()
-                    .ok_or(Fallback("context_modules_api prereq id shape"))?;
-                let id = ruby_to_i(raw);
+                let id = match item {
+                    Param::Null | Param::Bool(_) => 0,
+                    Param::Str(s) | Param::Num(s) => ruby_to_i(s),
+                    other => {
+                        let n = crate::api::raised::param_to_i(other)
+                            .map_err(crate::api::raised::before_write)?;
+                        i64::try_from(n).unwrap_or(0)
+                    }
+                };
                 if id > 0 {
                     out.push(id);
                 }
             }
             Ok(out)
         }
-        _ => Err(Fallback("context_modules_api prereq ids shape")),
+        other => Err(Fallback::raised(
+            "NoMethodError",
+            format!("undefined method 'map' for {}", crate::api::raised::receiver(other)),
+        )),
     }
 }
 
@@ -127,22 +134,32 @@ pub(super) async fn create_action(call: Call, raw_course: String, lang: Option<S
         Some(Param::Str(_) | Param::List(_)) => {
             return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".to_string()));
         }
-        Some(v @ (Param::Bool(true) | Param::Num(_))) if !matches!(crate::api::raised::receiver(v), "an instance of Integer") => {
+        Some(v @ Param::Num(_)) if matches!(crate::api::raised::receiver(v), "an instance of Integer") => {
+            return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".to_string()));
+        }
+        Some(v) => {
             return Err(Fallback::raised(
                 "NoMethodError",
                 format!("undefined method '[]' for {}", crate::api::raised::receiver(v)),
             ));
         }
-        Some(_) => return Err(Fallback("context_modules_api create module as an integer")),
     };
-    if matches!(m.get("name"), Some(Param::List(l)) if !l.is_empty()) || matches!(m.get("name"), Some(Param::Hash(h)) if !h.is_empty()) {
-        // present, so past the name check, then dropped by `permit`
-        return Err(Fallback("context_modules_api create with a list or hash name"));
-    }
-    let name = m.get("name").and_then(Param::text).unwrap_or("");
-    if name.trim().is_empty() {
-        return Ok(bad_request_msg(&call, "missing module name"));
-    }
+    let non_empty_complex_name = matches!(m.get("name"), Some(Param::List(l)) if !l.is_empty())
+        || matches!(m.get("name"), Some(Param::Hash(h)) if !h.is_empty());
+    let name: Option<String> = if non_empty_complex_name {
+        // present, so past the name check, then dropped by `permit` -> saves NULL
+        None
+    } else {
+        let s = match m.get("name") {
+            Some(Param::Str(s) | Param::Num(s)) => s.clone(),
+            Some(Param::Bool(true)) => "t".into(),
+            _ => String::new(),
+        };
+        if s.trim().is_empty() {
+            return Ok(bad_request_msg(&call, "missing module name"));
+        }
+        Some(s)
+    };
 
     let unlock_at = match m.get("unlock_at") {
         None | Some(Param::List(_) | Param::Hash(_)) => None,
@@ -196,13 +213,10 @@ pub(super) async fn create_action(call: Call, raw_course: String, lang: Option<S
         let Some(opt_name) = names.get(&pid) else {
             continue;
         };
-        let Some(n) = opt_name else {
-            return Err(Fallback("context_modules_api create prereq without name"));
-        };
         prereqs.push(Prerequisite {
             id: pid,
             kind: "context_module".into(),
-            name: Some(n.clone()),
+            name: opt_name.clone(),
         });
     }
 
@@ -213,7 +227,7 @@ pub(super) async fn create_action(call: Call, raw_course: String, lang: Option<S
         pool,
         course.id,
         course.root_account_id,
-        name,
+        name.as_deref(),
         my_init_pos,
         unlock_at,
         req_seq,
@@ -244,7 +258,7 @@ pub(super) async fn create_action(call: Call, raw_course: String, lang: Option<S
         .map_err(crate::api::Fallback::after_write)
 }
 
-enum TagPublishOp {
+pub(super) enum TagPublishOp {
     TagOnly {
         tag_id: i64,
         state: &'static str,
@@ -327,7 +341,7 @@ pub(super) async fn update_action(
         None | Some(Param::List(_) | Param::Hash(_)) => cm.name.clone(),
         Some(Param::Null) => None,
         Some(Param::Str(s) | Param::Num(s)) => Some(s.clone()),
-        Some(_) => return Err(Fallback("context_modules_api update name shape")),
+        Some(Param::Bool(b)) => Some(if *b { "t" } else { "f" }.into()),
     };
     let unlock_at = match m.get("unlock_at") {
         None | Some(Param::List(_) | Param::Hash(_)) => cm.unlock_at,
@@ -386,13 +400,10 @@ pub(super) async fn update_action(
                 let Some(opt_n) = names.get(&pid) else {
                     continue;
                 };
-                let Some(n) = opt_n else {
-                    return Err(Fallback("context_modules_api update prereq without name"));
-                };
                 out.push(Prerequisite {
                     id: pid,
                     kind: "context_module".into(),
-                    name: Some(n.clone()),
+                    name: opt_n.clone(),
                 });
             }
             out
@@ -487,14 +498,6 @@ pub(super) async fn update_action(
         ));
     }
 
-    // Publishing saves the module's tags and assets, which run
-    // `update_course_pace_module_items`; nothing else here saves a tag.
-    if has_published_param
-        && course_has_course_paces_setting(&course)
-        && mdb::course_has_published_paces(pool, course.id).await?
-    {
-        return Err(Fallback("context_modules_api update with course_paces"));
-    }
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
 
     // 1. Apply module workflow_state + tag/asset publish/unpublish (Rails runs this before @module.update)
@@ -502,78 +505,7 @@ pub(super) async fn update_action(
     if wf_changed {
         mdb::update_module_workflow_state(&mut tx, cm.id, &new_wf_state, now).await?;
     }
-    let mut extra_touched_mods: Vec<i64> = Vec::new();
-    for op in tag_ops {
-        match op {
-            TagPublishOp::TagOnly { tag_id, state } => {
-                mdb::update_tag_workflow_state(&mut tx, tag_id, state, now).await?;
-            }
-            TagPublishOp::Assignment {
-                tag_id,
-                tag_state,
-                asg_id,
-                asg_state,
-            } => {
-                mdb::update_tag_workflow_state(&mut tx, tag_id, tag_state, now).await?;
-                mdb::update_assignment_workflow_state_conn(&mut tx, asg_id, asg_state, now)
-                    .await?;
-                let touched = mdb::sync_content_tags_workflow_state_conn(
-                    &mut tx,
-                    "Assignment",
-                    asg_id,
-                    tag_id,
-                    tag_state,
-                    now,
-                )
-                .await?;
-                extra_touched_mods.extend(touched);
-            }
-            TagPublishOp::WikiPage {
-                tag_id,
-                tag_state,
-                page,
-            } => {
-                mdb::update_tag_workflow_state(&mut tx, tag_id, tag_state, now).await?;
-                if page.workflow_state != tag_state {
-                    let saved = pdb::update_wiki_page(
-                        &mut tx,
-                        &UpdateWikiPage {
-                            id: page.id,
-                            title: page.title.as_deref().unwrap_or(""),
-                            url: page.url.as_deref().unwrap_or(""),
-                            body: page.body.as_deref(),
-                            workflow_state: tag_state,
-                            user_id: Some(me_id),
-                            editing_roles: page.editing_roles.as_deref(),
-                            revised_at: Some(now),
-                            todo_date: page.todo_date,
-                            publish_at: page.publish_at,
-                            now,
-                        },
-                    )
-                    .await?;
-                    let yaml = encode_wiki_version_yaml(&saved);
-                    pdb::insert_version(&mut tx, saved.id, &yaml, now).await?;
-                    pdb::touch_wiki_and_context(&mut tx, saved.wiki_id, "Course", course.id, now)
-                        .await?;
-                    let touched = mdb::sync_content_tags_workflow_state_conn(
-                        &mut tx,
-                        "WikiPage",
-                        page.id,
-                        tag_id,
-                        tag_state,
-                        now,
-                    )
-                    .await?;
-                    extra_touched_mods.extend(touched);
-                }
-            }
-            TagPublishOp::WarnOnly { .. } | TagPublishOp::UnpublishBlocked => {}
-        }
-    }
-    if !extra_touched_mods.is_empty() {
-        mdb::touch_context_modules_conn(&mut tx, &uniq_i64(extra_touched_mods), now).await?;
-    }
+    let saved_tags = apply_tag_publish_ops(&mut *tx, &course, Some(me_id), tag_ops, now).await?;
 
     // 2. Apply module attribute updates
     let attrs_changed = name != cm.name
@@ -603,6 +535,9 @@ pub(super) async fn update_action(
     }
     mdb::touch_course_conn(&mut tx, course.id, now).await?;
     tx.commit().await?;
+    if !saved_tags.is_empty() {
+        super::course_paces::after_tag_saves(pool, &course, &saved_tags, now).await?;
+    }
 
     crate::master_courses::mark_downstream_if_child(
         pool,
@@ -704,7 +639,104 @@ pub(super) async fn update_action(
     Ok(call.json(val))
 }
 
-async fn plan_module_tags_publish(
+pub(super) async fn apply_tag_publish_ops(
+    tx: &mut canvas_db::PgConnection,
+    course: &CourseRow,
+    me_id: Option<i64>,
+    tag_ops: Vec<TagPublishOp>,
+    now: NaiveDateTime,
+) -> Result<Vec<super::course_paces::SavedTag>, Fallback> {
+    let mut extra_touched_mods: Vec<i64> = Vec::new();
+    let mut saved_tags: Vec<super::course_paces::SavedTag> = Vec::new();
+    for op in tag_ops {
+        match op {
+            TagPublishOp::TagOnly { tag_id, state } => {
+                mdb::update_tag_workflow_state(tx, tag_id, state, now).await?;
+                saved_tags.push(super::course_paces::SavedTag {
+                    id: tag_id,
+                    deleted: false,
+                    position_changed: false,
+                });
+            }
+            TagPublishOp::Assignment {
+                tag_id,
+                tag_state,
+                asg_id,
+                asg_state,
+            } => {
+                mdb::update_tag_workflow_state(tx, tag_id, tag_state, now).await?;
+                mdb::update_assignment_workflow_state_conn(tx, asg_id, asg_state, now).await?;
+                let touched = mdb::sync_content_tags_workflow_state_conn(
+                    tx,
+                    "Assignment",
+                    asg_id,
+                    tag_id,
+                    tag_state,
+                    now,
+                )
+                .await?;
+                extra_touched_mods.extend(touched);
+                saved_tags.push(super::course_paces::SavedTag {
+                    id: tag_id,
+                    deleted: false,
+                    position_changed: false,
+                });
+            }
+            TagPublishOp::WikiPage {
+                tag_id,
+                tag_state,
+                page,
+            } => {
+                mdb::update_tag_workflow_state(tx, tag_id, tag_state, now).await?;
+                if page.workflow_state != tag_state {
+                    let saved = pdb::update_wiki_page(
+                        tx,
+                        &UpdateWikiPage {
+                            id: page.id,
+                            title: page.title.as_deref().unwrap_or(""),
+                            url: page.url.as_deref().unwrap_or(""),
+                            body: page.body.as_deref(),
+                            workflow_state: tag_state,
+                            user_id: me_id.or(page.user_id),
+                            editing_roles: page.editing_roles.as_deref(),
+                            revised_at: Some(now),
+                            todo_date: page.todo_date,
+                            publish_at: page.publish_at,
+                            now,
+                        },
+                    )
+                    .await?;
+                    let yaml = encode_wiki_version_yaml(&saved);
+                    pdb::insert_version(tx, saved.id, &yaml, now).await?;
+                    pdb::touch_wiki_and_context(tx, saved.wiki_id, "Course", course.id, now)
+                        .await?;
+                    let touched = mdb::sync_content_tags_workflow_state_conn(
+                        tx,
+                        "WikiPage",
+                        page.id,
+                        tag_id,
+                        tag_state,
+                        now,
+                    )
+                    .await?;
+                    extra_touched_mods.extend(touched);
+                }
+                saved_tags.push(super::course_paces::SavedTag {
+                    id: tag_id,
+                    deleted: false,
+                    position_changed: false,
+                });
+            }
+            TagPublishOp::WarnOnly { .. } | TagPublishOp::UnpublishBlocked => {}
+        }
+    }
+    if !extra_touched_mods.is_empty() {
+        mdb::touch_context_modules_conn(tx, &uniq_i64(extra_touched_mods), now).await?;
+    }
+    Ok(saved_tags)
+}
+
+pub(super) async fn plan_module_tags_publish(
     pool: &canvas_db::PgPool,
     perm: &ModPerm<'_>,
     course: &CourseRow,
@@ -810,7 +842,7 @@ async fn plan_module_tags_publish(
             }
             "WikiPage" => {
                 let Some(wid) = course.wiki_id else {
-                    return Err(Fallback("context_modules_api publish wiki missing"));
+                    continue;
                 };
                 let Some(pid) = tag.content_id else {
                     continue;

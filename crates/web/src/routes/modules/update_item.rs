@@ -142,8 +142,27 @@ pub(crate) async fn update_item_action(
     }
     let me = me.expect("require_web_user returned without a login");
 
-    if !matches!(call.params.value("content_tag"), Some(Param::Hash(_))) {
-        return Err(Fallback("context_modules#update_item missing content_tag"));
+    match call.params.value("content_tag") {
+        Some(Param::Hash(_)) => {}
+        None | Some(Param::Null) => return Err(Fallback::nil_method("[]")),
+        Some(Param::Str(_) | Param::List(_)) => {
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".into(),
+            ));
+        }
+        Some(v @ Param::Num(_)) if matches!(crate::api::raised::receiver(v), "an instance of Integer") => {
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".into(),
+            ));
+        }
+        Some(other) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method '[]' for {}", crate::api::raised::receiver(other)),
+            ));
+        }
     }
 
     let is_horizon = is_horizon_course(&perm, &course).await?;
@@ -151,44 +170,47 @@ pub(crate) async fn update_item_action(
     let p = |k: &str| call.params.value(&format!("content_tag[{k}]"));
 
     // Rails checks `if params[:content_tag][:title]` (in Ruby: truthy for any string including `""`, falsey for nil/false).
-    let title_param: Option<&str> = match p("title") {
+    let title_owned: Option<String> = match p("title") {
         None | Some(Param::Null) | Some(Param::Bool(false)) => None,
-        Some(Param::Str(s) | Param::Num(s)) => Some(s.as_str()),
-        Some(_) => return Err(Fallback("context_modules#update_item title shape")),
+        Some(Param::Str(s) | Param::Num(s)) => Some(s.clone()),
+        Some(Param::Bool(true)) => Some("t".into()),
+        Some(Param::List(_) | Param::Hash(_)) => None,
     };
+    let title_param: Option<&str> = title_owned.as_deref();
     let new_title: Option<String> = match title_param {
         Some(s) => Some(s.to_string()),
         None => tag.title.clone(),
     };
 
+    let mut invalid_url = false;
+    let mut reassociated_tool: Option<i64> = None;
     let new_url: Option<String> = if is_link_item_type(ct) {
         match p("url") {
             None | Some(Param::Null) | Some(Param::Bool(false)) => tag.url.clone(),
-            Some(Param::Str(raw)) => {
-                let Some(u) = super::add_item::validated_url(raw)? else {
-                    if is_horizon {
-                        // the estimated duration is written before the save fails
-                        return Err(Fallback("context_modules#update_item invalid url in a horizon course"));
+            Some(Param::Str(raw) | Param::Num(raw)) => match super::add_item::validated_url(raw)? {
+                Some(u) => {
+                    if ct == "ContextExternalTool" {
+                        let old_host = tag.url.as_deref().and_then(url_host);
+                        let new_host = url_host(&u);
+                        if old_host != new_host || tag.content_id.is_none() {
+                            if let Some(t) =
+                                super::add_item::tool_from_url_simple(pool, &course, Some(&u), None).await?
+                            {
+                                reassociated_tool = Some(t.id);
+                            }
+                        }
                     }
-                    return Ok(super::web_status_json(
-                        &call,
-                        axum::http::StatusCode::BAD_REQUEST,
-                        super::add_item::invalid_url_errors(),
-                    ));
-                };
-                let u = &u;
-                if ct == "ContextExternalTool" {
-                    let old_host = tag.url.as_deref().and_then(url_host);
-                    let new_host = url_host(u);
-                    if old_host != new_host || tag.content_id.is_none() {
-                        return Err(Fallback(
-                            "context_modules#update_item external tool reassociate",
-                        ));
-                    }
+                    Some(u)
                 }
-                Some(u.clone())
+                None => {
+                    invalid_url = true;
+                    tag.url.clone()
+                }
+            },
+            Some(Param::Bool(true) | Param::List(_) | Param::Hash(_)) => {
+                invalid_url = true;
+                tag.url.clone()
             }
-            Some(_) => return Err(Fallback("context_modules#update_item url shape")),
         }
     } else {
         tag.url.clone()
@@ -203,7 +225,8 @@ pub(crate) async fn update_item_action(
                 crate::api::raised::int4(crate::api::paginate::ruby_to_i128(s))
                     .map_err(crate::api::raised::before_write)?,
             ),
-            Some(_) => return Err(Fallback("context_modules#update_item indent shape")),
+            Some(Param::Bool(true)) => Some(1),
+            Some(Param::List(_) | Param::Hash(_)) => Some(0),
         }
     } else {
         tag.indent
@@ -211,30 +234,24 @@ pub(crate) async fn update_item_action(
 
     let new_tab: Option<bool> = match p("new_tab") {
         None | Some(Param::Null) | Some(Param::Bool(false)) => tag.new_tab,
-        Some(Param::Bool(true)) => Some(true),
+        Some(Param::Bool(true) | Param::List(_) | Param::Hash(_)) => Some(true),
         Some(Param::Str(s) | Param::Num(s)) => match s.as_str() {
             "" => None,
             "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF" => Some(false),
             _ => Some(true),
         },
-        Some(_) => return Err(Fallback("context_modules#update_item new_tab shape")),
     };
 
     let horizon_duration: Option<Option<String>> = if is_horizon {
         let minutes = match p("estimated_duration_minutes") {
-            None | Some(Param::Null) => 0,
+            None | Some(Param::Null | Param::Bool(_)) => 0,
             Some(Param::Str(s) | Param::Num(s)) => ruby_to_i(s),
-            Some(_) => {
-                return Err(Fallback(
-                    "context_modules#update_item estimated_duration_minutes shape",
-                ));
+            Some(other) => {
+                let n = crate::api::raised::param_to_i(other)
+                    .map_err(crate::api::raised::before_write)?;
+                i64::try_from(n).unwrap_or(0)
             }
         };
-        if minutes < 0 {
-            return Err(Fallback(
-                "context_modules#update_item negative estimated_duration_minutes",
-            ));
-        }
         Some(if minutes == 0 {
             None
         } else {
@@ -246,18 +263,22 @@ pub(crate) async fn update_item_action(
 
     // Plan asset rename BEFORE writing `content_tags` so any unsupported asset edge case
     // falls back cleanly without a partial DB write.
-    let rename_plan = plan_asset_rename(
-        pool,
-        &perm,
-        &course,
-        &tag,
-        title_param,
-        new_title.as_deref(),
-    )
-    .await?;
+    let rename_plan = if invalid_url {
+        AssetRenamePlan::None
+    } else {
+        plan_asset_rename(
+            pool,
+            &perm,
+            &course,
+            &tag,
+            title_param,
+            new_title.as_deref(),
+        )
+        .await?
+    };
 
     // Validate preference YAML decoding before any write (for link items).
-    let pref_raw = if is_link_item_type(ct) {
+    let pref_raw = if !invalid_url && is_link_item_type(ct) {
         let raw = mdb::user_preferences_raw(pool, me).await?;
         let parsed = decode_prefs_hash(raw.as_deref())?;
         Some(parsed)
@@ -265,20 +286,18 @@ pub(crate) async fn update_item_action(
         None
     };
 
-    // Renaming a submittable saves it, and its save runs
-    // `update_course_pace_module_items` on every tag it has.
-    if title_param.is_some()
-        && matches!(ct, "DiscussionTopic" | "WikiPage" | "Quizzes::Quiz")
-        && course_has_course_paces_setting(&course)
-        && mdb::course_has_published_paces(pool, course.id).await?
-    {
-        return Err(Fallback("context_modules#update_item with course_paces"));
-    }
     let now = call.ctx.clock.now_naive();
 
     // 1. Estimated duration (Horizon courses only), matching Rails order before `@tag.save`.
     if let Some(duration) = horizon_duration {
         apply_estimated_duration(pool, &tag, duration.as_deref(), now).await?;
+    }
+    if invalid_url {
+        return Ok(super::web_status_json(
+            &call,
+            axum::http::StatusCode::BAD_REQUEST,
+            super::add_item::invalid_url_errors(),
+        ));
     }
 
     // 2. `@tag.save` (only executes UPDATE if columns changed; always runs `update_could_be_locked`
@@ -335,6 +354,11 @@ pub(crate) async fn update_item_action(
             now,
         )
         .await?;
+        if let Some(tid) = reassociated_tool {
+            let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+            mdb::set_tag_content_id_conn(&mut tx, tag.id, tid).await?;
+            tx.commit().await?;
+        }
         crate::master_courses::mark_downstream_if_child(
             pool,
             "ContentTag",
@@ -452,8 +476,10 @@ pub(super) async fn plan_asset_rename(
     }
     match ct {
         "Assignment" => {
-            if safe.trim().is_empty()
-                || asset.has_sub_assignments
+            if safe.trim().is_empty() {
+                return Ok(AssetRenamePlan::None);
+            }
+            if asset.has_sub_assignments
                 || asset.submission_types.as_deref().is_some_and(|s| {
                     s.contains("online_quiz")
                         || s.contains("discussion_topic")
@@ -471,7 +497,7 @@ pub(super) async fn plan_asset_rename(
         }
         "Quizzes::Quiz" => {
             if safe.trim().is_empty() {
-                return Err(Fallback("context_modules#update_item blank quiz title"));
+                return Ok(AssetRenamePlan::None);
             }
             let sync_assignment_id = asset.assignment_id.filter(|_| {
                 matches!(
@@ -486,8 +512,10 @@ pub(super) async fn plan_asset_rename(
             })
         }
         "DiscussionTopic" => {
-            if safe.trim().is_empty()
-                || asset.group_category_id.is_some()
+            if safe.trim().is_empty() {
+                return Ok(AssetRenamePlan::None);
+            }
+            if asset.group_category_id.is_some()
                 || asset.root_topic_id.is_some()
                 || asset.is_announcement
             {
@@ -502,19 +530,22 @@ pub(super) async fn plan_asset_rename(
             })
         }
         "WikiPage" => {
-            if safe.trim().is_empty() || asset.assignment_id.is_some() {
+            if safe.trim().is_empty() {
+                return Ok(AssetRenamePlan::None);
+            }
+            if asset.assignment_id.is_some() {
                 return Err(Fallback(
                     "context_modules#update_item wiki_page rename edge case",
                 ));
             }
             let Some(wiki_id) = asset.wiki_id else {
-                return Err(Fallback("context_modules#update_item wiki_page missing wiki"));
+                return Ok(AssetRenamePlan::None);
             };
             let Some(page) = pdb::find_page_by_id(pool, wiki_id, asset.id, true).await? else {
                 return Ok(AssetRenamePlan::None);
             };
             if page.workflow_state == "deleted" {
-                return Err(Fallback("context_modules#update_item deleted wiki_page"));
+                return Ok(AssetRenamePlan::None);
             }
             let front = mdb::wiki_front_page_url(pool, wiki_id).await?;
             if front.is_some() && front == page.url {
@@ -522,7 +553,7 @@ pub(super) async fn plan_asset_rename(
             }
             let base_url = Some(crate::stringex::url_for(&safe))
                 .filter(|u| !u.trim().is_empty())
-                .ok_or(Fallback("context_modules#update_item wiki_page complex url"))?;
+                .unwrap_or_else(|| page.url.clone().unwrap_or_else(|| "page".to_string()));
             let permanent_links = match perm.env.site_admin_id {
                 Some(sa) => perm.account_feature_enabled(sa, "permanent_page_links").await?,
                 None => false,
@@ -543,7 +574,7 @@ pub(super) async fn plan_asset_rename(
                 base_url,
             })
         }
-        _ => Err(Fallback("context_modules#update_item unknown asset rename")),
+        _ => Ok(AssetRenamePlan::None),
     }
 }
 
@@ -688,7 +719,10 @@ pub(super) fn decode_prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, 
     match crate::api::raised::yaml(s)? {
         Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
         Yaml::Nil => Ok(vec![]),
-        _ => Err(Fallback("update_item prefs non-hash")),
+        _ => Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method '[]' for user preferences".into(),
+        )),
     }
 }
 

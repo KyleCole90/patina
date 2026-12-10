@@ -262,7 +262,7 @@ async fn serialize_users(
             Ok(list)
         })
         .await?;
-    out.map_err(|e| Fallback(e.0))
+    Ok(out?)
 }
 
 pub(crate) async fn load_menu_tools_for_course(
@@ -459,7 +459,7 @@ async fn items_html_action(
 
     let (page_items, link_header) = if call.params.get("no_pagination").is_none() {
         let p = ApiPage::from_params(&call.params, total_items)
-            .ok_or(Fallback("items_html invalid pagination"))?;
+            .ok_or(Fallback::INVALID_PAGE)?;
         let base_url = format!(
             "{}/courses/{}/modules/{}/items_html",
             call.origin, course.id, cm.id
@@ -545,10 +545,9 @@ async fn bulk_items_html_action(
                 json!({ "error": "All module_ids must be numeric" }),
             ));
         }
-        let id = raw
-            .parse::<i64>()
-            .map_err(|_| Fallback("bulk_items_html huge module_id"))?;
-        parsed_ids.push((raw.clone(), id));
+        if let Ok(id) = raw.parse::<i64>() {
+            parsed_ids.push((raw.clone(), id));
+        }
     }
     if parsed_ids.len() > 40 {
         return Ok(web_status_json(
@@ -579,8 +578,14 @@ async fn bulk_items_html_action(
         match call.params.get("per_page") {
             Some(raw) => {
                 let n: i64 = raw.parse().unwrap_or(0);
-                if n <= 0 {
-                    return Err(Fallback("bulk_items_html non-positive per_page"));
+                if n == 0 {
+                    return Err(Fallback::raised("FloatDomainError", "Infinity".into()));
+                }
+                if n < 0 {
+                    return Err(Fallback::raised(
+                        "ArgumentError",
+                        "attempt to take negative size".into(),
+                    ));
                 }
                 n as usize
             }
@@ -709,7 +714,7 @@ async fn module_html_action(
     // module_html never sets @viewable_module_ids, so Rails' prerequisites
     // partial raises (500) for a student when the module has prerequisites.
     if is_student && cm.prerequisites.as_deref().is_some_and(|p| p.contains("id")) {
-        return Err(Fallback("module_html student prerequisites Rails 500"));
+        return Err(Fallback::nil_method("include?"));
     }
 
     let mod_show_setting =
@@ -800,8 +805,8 @@ async fn index_page(
     {
         return Err(Fallback("context_modules#index k5 subject course"));
     }
-    let (page, effects) = match index_build(&req, &shell, cid, course_row, cookie_header.as_deref(), false, false).await {
-        Err(Fallback(UNAUTHORIZED)) => {
+    let (page, effects) = match index_build(&req, &shell, cid, course_row, cookie_header.as_deref(), false, false).await? {
+        IndexOutcome::Unauthorized => {
             // `authorized_action(@context, @current_user, :read)`
             let opts = LoadOpts { horizon: true, any_root: true, ..LoadOpts::default() };
             let ctx = CourseShell::load_opts(&req, &shell, cid, INDEX_RIGHTS, opts).await?;
@@ -819,7 +824,15 @@ async fn index_page(
             )
             .await;
         }
-        r => r?,
+        IndexOutcome::TabDisabled => {
+            return crate::routes::discussions::pages::redirect_course_tab_disabled(
+                &req,
+                &headers,
+                &shell.base_url,
+                cid,
+            );
+        }
+        IndexOutcome::Page(page, effects) => (page, effects),
     };
     let resp = page::render(&req, &shell, page).await?;
     if let Some(effects) = effects {
@@ -828,7 +841,11 @@ async fn index_page(
     Ok(resp)
 }
 
-const UNAUTHORIZED: &str = "context_modules#index unauthorized";
+enum IndexOutcome<'a> {
+    Page(Page, Option<IndexEffects<'a>>),
+    Unauthorized,
+    TabDisabled,
+}
 
 /// The classic modules content `courses#show` renders when the course
 /// home view is modules (`_content_next` with `course_home: true`).
@@ -871,7 +888,10 @@ async fn course_home_classic_inner(
         return Err(Fallback::NOT_FOUND);
     };
     let name = course_row.name.clone().unwrap_or_default();
-    let (mut page, _) = index_build(req, shell, cid, course_row, None, true, k5_subject_home).await?;
+    let mut page = match index_build(req, shell, cid, course_row, None, true, k5_subject_home).await? {
+        IndexOutcome::Page(page, _) => page,
+        IndexOutcome::Unauthorized | IndexOutcome::TabDisabled => return Err(Fallback::UNAUTHORIZED),
+    };
     // `_content_next` with `course_home: true` swaps the h1 for these.
     const H1: &str = r##"<h1 class="context-modules-title screenreader-only">Course Modules</h1>"##;
     page.content = page.content.replacen(
@@ -899,7 +919,7 @@ async fn index_build<'a>(
     cookie_header: Option<&str>,
     course_home: bool,
     k5_subject_home: bool,
-) -> Result<(Page, Option<IndexEffects<'a>>), Fallback> {
+) -> Result<IndexOutcome<'a>, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let ctx = if k5_subject_home {
         CourseShell::load_k5(req, shell, cid, INDEX_RIGHTS).await?
@@ -920,11 +940,11 @@ async fn index_build<'a>(
     .await?;
     let horizon_course = ctx.horizon_course();
     if !ctx.can("read") {
-        return Err(Fallback(UNAUTHORIZED));
+        return Ok(IndexOutcome::Unauthorized);
     }
     let is_student = ctx.can("participate_as_student");
     if is_student && !course_home && !ctx.tab_enabled(TAB_MODULES) {
-        return Err(Fallback("context_modules#index modules tab disabled"));
+        return Ok(IndexOutcome::TabDisabled);
     }
 
     let can_read_as_admin = ctx.can("read_as_admin");
@@ -1666,7 +1686,10 @@ async fn index_build<'a>(
     };
 
     if course_home {
-        return Ok((Page { js_bundles, env, content, keyboard_navigation, csp, ..Page::default() }, None));
+        return Ok(IndexOutcome::Page(
+            Page { js_bundles, env, content, keyboard_navigation, csp, ..Page::default() },
+            None,
+        ));
     }
     // Side effects run once the page renders (render can still fall back)
     let effects = IndexEffects {
@@ -1698,7 +1721,7 @@ async fn index_build<'a>(
         csp,
         ..Page::default()
     });
-    Ok((page, Some(effects)))
+    Ok(IndexOutcome::Page(page, Some(effects)))
 }
 
 /// `load_modules`' progression evaluation and `log_asset_access`.
@@ -2113,10 +2136,10 @@ async fn build_module_file_details(
     let mut out = Map::new();
     for tag in att_tags {
         let Some(cid) = tag.content_id else {
-            return Err(Fallback("module_file_details missing attachment content_id"));
+            continue;
         };
         let Some(att) = atts.get(&cid) else {
-            return Err(Fallback("module_file_details missing attachment row"));
+            continue;
         };
         if att.usage_rights_id.is_some() {
             return Err(Fallback("module_file_details attachment usage_rights"));
@@ -2181,6 +2204,30 @@ pub(super) fn datetime_string_in(
 
 const URL_SHOW_RIGHTS: &[&str] = &["read", "read_as_admin", "participate_as_student"];
 
+/// `ApplicationHelper#iframe`: extracts `v` from `http(s)://www.youtube.com/watch?v=...`.
+fn youtube_watch_video_id(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let (host, after_host) = rest.split_once('/')?;
+    if host != "www.youtube.com" {
+        return None;
+    }
+    let (path, query) = after_host.split_once('?')?;
+    if path != "watch" {
+        return None;
+    }
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "v" && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// `ContextModulesController#item_redirect` -> `content_tag_redirect` for `ExternalUrl`:
 /// renders `context_modules/url_show`.
 pub(super) async fn external_url_page(
@@ -2207,9 +2254,9 @@ pub(super) async fn external_url_page(
     }) else {
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
     };
-    let cm_id = tag.context_module_id.ok_or(Fallback("item_redirect url_show module"))?;
+    let cm_id = tag.context_module_id.ok_or_else(|| Fallback::nil_method("unpublished?"))?;
     let Some(cm) = mdb::context_modules_by_ids(pool, &[cm_id]).await?.into_iter().next() else {
-        return Err(Fallback("item_redirect url_show module"));
+        return Err(Fallback::nil_method("unpublished?"));
     };
     let Some(course) = mdb::find_course(pool, cid).await? else {
         return Err(Fallback::NOT_FOUND);
@@ -2231,13 +2278,16 @@ pub(super) async fn external_url_page(
     if (tag.unpublished() || cm.unpublished()) && !can_view_unpub {
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
     }
-    if req.params.get("follow_redirect").is_some() && tag.new_tab == Some(true) {
-        return Err(Fallback("item_redirect url_show follow_redirect"));
-    }
+    let follow_redirect = req.params.get("follow_redirect").is_some()
+        && tag.new_tab == Some(true)
+        && flag_enabled_on(
+            &req,
+            &shell,
+            ContextRef::Account(shell.site_admin),
+            "module_external_url_seamless_redirect",
+        )
+        .await?;
     let url = tag.url.clone().unwrap_or_default();
-    if url.contains("youtube.com") {
-        return Err(Fallback("item_redirect url_show youtube iframe"));
-    }
 
     // `@progression = evaluate_for(user)`; `uncollapse!`.
     let now = req.ctx.clock.now_naive();
@@ -2294,6 +2344,9 @@ pub(super) async fn external_url_page(
         &[super::progression::ItemTag { tag_id: tag.id, context_module_id: cm.id, position: tag.position }],
     )
     .await?;
+    if follow_redirect {
+        return super::redirect_302(&url, false);
+    }
 
     let l = shell.locale.as_str();
     let h = crate::redirect::html_escape;
@@ -2329,8 +2382,18 @@ pub(super) async fn external_url_page(
             ));
         }
         let left = crate::i18n::direction(l, "left");
+        let iframe_tag = if let Some(vid) = youtube_watch_video_id(&url) {
+            let embed = h(&format!("//www.youtube.com/embed/{vid}"));
+            format!(
+                "<iframe src=\"{embed}\" id=\"file_content\" title=\"Youtube video player\" style=\"width:100%; height: 400px; float:{left};\" width=\"640\" height=\"480\" frameborder=\"0\" allowfullscreen=\"allowfullscreen\"></iframe>"
+            )
+        } else {
+            format!(
+                "<iframe src=\"{u}\" id=\"file_content\" title=\"{t}\" style=\"width:100%; height: 400px; float:{left};\"></iframe>"
+            )
+        };
         content.push_str(&format!(
-            "<ul style=\"margin-top:0\" class=\"ui-listview ui-listview-no-rounded-bottom\">\n<li class=\"active\">\n<span style=\"font-size:18px; text-align: center; padding: .2em\" class=\"ui-listview-text\">\n<a href=\"{u}\">{t}</a>\n</span>\n</li>\n<li>\n<span style=\"padding:0\" class=\"ui-listview-text\">\n<iframe src=\"{u}\" id=\"file_content\" title=\"{t}\" style=\"width:100%; height: 400px; float:{left};\"></iframe>\n<div class=\"clear\"></div>\n</span>\n</li>\n</ul>\n"
+            "<ul style=\"margin-top:0\" class=\"ui-listview ui-listview-no-rounded-bottom\">\n<li class=\"active\">\n<span style=\"font-size:18px; text-align: center; padding: .2em\" class=\"ui-listview-text\">\n<a href=\"{u}\">{t}</a>\n</span>\n</li>\n<li>\n<span style=\"padding:0\" class=\"ui-listview-text\">\n{iframe_tag}\n<div class=\"clear\"></div>\n</span>\n</li>\n</ul>\n"
         ));
     }
     content.push_str(&footer);
@@ -2393,8 +2456,7 @@ pub(super) async fn lock_explanation_page(
         manually_locked: None,
         missing_permission: None,
     };
-    let expl = canvas_serializers::locked_for::lock_explanation(&info, "", Some(cid), &shell.base_url, now)
-        .map_err(|e| Fallback(e.0))?;
+    let expl = canvas_serializers::locked_for::lock_explanation(&info, "", Some(cid), &shell.base_url, now)?;
     let mut js = vec!["module_sequence_footer"];
     // `lock_explanation` adds `js_bundle :prerequisites_lookup` unless the module is unpublished.
     if !cm.unpublished() {

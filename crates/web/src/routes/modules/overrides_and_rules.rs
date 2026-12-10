@@ -115,7 +115,7 @@ async fn convert_tag_overrides_action(
 
     use canvas_db::assignment_versions as av;
     let now = call.ctx.clock.now_naive();
-    let version_err = |_| Fallback("convert_tag_overrides override version yaml");
+    let version_err = Fallback::after_write;
     if !students.is_empty() {
         // `create!(set_type: "ADHOC")`: `set_title_if_needed` runs before any
         // student is attached
@@ -299,15 +299,21 @@ async fn overrides_index_action(
     let ov_students = mdb::override_students_for_overrides(pool, &adhoc_ids).await?;
     let all_student_ids = uniq_i64(ov_students.values().flatten().copied());
 
-    // Check if viewer has section-limited enrollments (if so, fallback for exact `visible_enrollments_for`)
     let visible_users: HashSet<i64> = if all_student_ids.is_empty() {
         HashSet::new()
     } else {
         let uid = me.expect("require_user returned without a login");
         if mdb::user_has_section_limited_enrollment(pool, course.id, uid).await? {
-            return Err(Fallback("module_assignment_overrides limited section visibility"));
+            let enrs = mdb::course_enrollments_for_users(pool, course.id, &[uid]).await?;
+            let sec_ids: Vec<i64> = uniq_i64(
+                enrs.iter()
+                    .filter(|e| matches!(e.workflow_state.as_str(), "active" | "invited" | "creation_pending"))
+                    .map(|e| e.course_section_id),
+            );
+            mdb::course_student_user_ids(pool, course.id, Some(&sec_ids)).await?
+        } else {
+            mdb::course_student_user_ids(pool, course.id, None).await?
         }
-        mdb::course_student_user_ids(pool, course.id, None).await?
     };
 
     let user_names = mdb::user_names_by_ids(pool, &all_student_ids).await?;
@@ -443,13 +449,64 @@ async fn overrides_bulk_update_action(
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
     let course_gid = default_shard * 10_000_000_000_000 + course.id;
 
+    struct ParsedOverride {
+        id: Option<i64>,
+        title: Option<String>,
+        sec_id: Option<i64>,
+        group_id: Option<i64>,
+        student_ids: Option<Vec<i64>>,
+    }
+    let mut parsed_overrides = Vec::with_capacity(items.len());
     let mut update_ids = Vec::new();
     for ov in items {
-        if let Some(id_val) = ov.get("id").filter(|v| param_present(v)) {
-            let raw = param_as_str(id_val)
-                .ok_or(Fallback("module_assignment_overrides non-scalar id"))?;
-            update_ids.push(parse_id(&raw, "non-numeric override id")?);
-        }
+        let id = match ov.get("id").filter(|v| param_present(v)) {
+            Some(v) => {
+                let n = crate::api::raised::param_to_i(v).map_err(crate::api::raised::before_write)?;
+                let id_i64 = i64::try_from(n).unwrap_or(0);
+                update_ids.push(id_i64);
+                Some(id_i64)
+            }
+            None => None,
+        };
+        let title = ov.get("title").filter(|v| param_present(v)).and_then(param_as_str);
+        let sec_id = match ov.get("course_section_id").filter(|v| param_present(v)) {
+            Some(v) => match param_as_str(v) {
+                Some(raw) => match crate::api::find::find_id(&raw)? {
+                    Some(id) => Some(id),
+                    None => return Ok(call.error(ApiError::NotFound)),
+                },
+                None => return Ok(call.error(ApiError::NotFound)),
+            },
+            None => None,
+        };
+        let group_id = match ov.get("group_id").filter(|v| param_present(v)) {
+            Some(v) if allow_tags => match param_as_str(v) {
+                Some(raw) => match crate::api::find::find_id(&raw)? {
+                    Some(id) => Some(id),
+                    None => return Ok(call.error(ApiError::NotFound)),
+                },
+                None => return Ok(call.error(ApiError::NotFound)),
+            },
+            _ => None,
+        };
+        let student_ids = match ov.get("student_ids").filter(|v| param_present(v)) {
+            Some(Param::List(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for s in arr {
+                    let n = crate::api::raised::param_to_i(s).map_err(crate::api::raised::before_write)?;
+                    out.push(i64::try_from(n).unwrap_or(0));
+                }
+                Some(uniq_i64(out))
+            }
+            Some(other) => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method 'map' for {}", crate::api::raised::receiver(other)),
+                ));
+            }
+            None => None,
+        };
+        parsed_overrides.push(ParsedOverride { id, title, sec_id, group_id, student_ids });
     }
 
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
@@ -460,44 +517,13 @@ async fn overrides_bulk_update_action(
         .collect();
     mdb::delete_module_overrides(&mut tx, module_id, &to_delete, now).await?;
 
-    for ov in items {
-        let opt_title = ov
-            .get("title")
-            .filter(|v| param_present(v))
-            .and_then(param_as_str);
-        let opt_sec = match ov.get("course_section_id").filter(|v| param_present(v)) {
-            Some(v) => {
-                let raw = param_as_str(v).ok_or(Fallback("non-scalar course_section_id"))?;
-                Some(parse_id(&raw, "non-numeric course_section_id")?)
-            }
-            None => None,
-        };
-        let opt_group = match ov.get("group_id").filter(|v| param_present(v)) {
-            Some(v) if allow_tags => {
-                let raw = param_as_str(v).ok_or(Fallback("non-scalar group_id"))?;
-                Some(parse_id(&raw, "non-numeric group_id")?)
-            }
-            _ => None,
-        };
-        let opt_students: Option<Vec<i64>> =
-            match ov.get("student_ids").filter(|v| param_present(v)) {
-                Some(Param::List(arr)) => {
-                    let mut out = Vec::with_capacity(arr.len());
-                    for s in arr {
-                        let raw = param_as_str(s).ok_or(Fallback("non-scalar student_id"))?;
-                        out.push(parse_id(&raw, "non-numeric student_id")?);
-                    }
-                    Some(uniq_i64(out))
-                }
-                Some(_) => return Err(Fallback("non-list student_ids")),
-                None => None,
-            };
+    for ov in parsed_overrides {
+        let opt_title = ov.title;
+        let opt_sec = ov.sec_id;
+        let opt_group = ov.group_id;
+        let opt_students = ov.student_ids;
 
-        if let Some(id_val) = ov.get("id").filter(|v| param_present(v)) {
-            let oid = parse_id(
-                &param_as_str(id_val).expect("the update_ids loop checked every id"),
-                "non-numeric override id",
-            )?;
+        if let Some(oid) = ov.id {
             let Some((_, cur_set_type, cur_set_id, cur_title)) =
                 mdb::find_active_module_override(&mut tx, module_id, oid).await?
             else {
@@ -520,7 +546,7 @@ async fn overrides_bulk_update_action(
                 new_title = sec_name;
             } else if let Some(gid) = opt_group {
                 let Some(gname) = mdb::non_collab_group_name(&mut tx, course.id, gid).await? else {
-                    return Err(Fallback("module_assignment_overrides missing group"));
+                    return Ok(call.error(ApiError::NotFound));
                 };
                 if new_set_type == "ADHOC" {
                     mdb::clear_override_students(&mut tx, oid).await?;
@@ -570,7 +596,7 @@ async fn overrides_bulk_update_action(
                 .await?;
             } else if let Some(gid) = opt_group {
                 let Some(gname) = mdb::non_collab_group_name(&mut tx, course.id, gid).await? else {
-                    return Err(Fallback("module_assignment_overrides missing group"));
+                    return Ok(call.error(ApiError::NotFound));
                 };
                 mdb::insert_module_override_row(
                     &mut tx,
@@ -790,13 +816,25 @@ fn parse_cr_ranges(
     let Some(val) = raw else {
         return Ok(None);
     };
+    if matches!(val, Param::Null) {
+        return Ok(None);
+    }
     let Param::List(list) = val else {
-        return Err(Fallback("conditional_release scoring_ranges non-list"));
+        return Err(Fallback::raised(
+            "NoMethodError",
+            format!("undefined method 'each' for {}", crate::api::raised::receiver(val)),
+        ));
     };
     let mut out = Vec::with_capacity(list.len());
     for (r_idx, item) in list.iter().enumerate() {
         let Param::Hash(map) = item else {
-            return Err(Fallback("conditional_release scoring_range non-hash"));
+            return Err(Fallback::raised(
+                "ArgumentError",
+                format!(
+                    "Hash or Array expected for attribute 'scoring_ranges_attributes', got {}",
+                    crate::api::raised::receiver(item)
+                ),
+            ));
         };
         let id = if allow_id {
             parse_opt_i64_param(map.get("id")).ok().flatten()
@@ -827,12 +865,18 @@ fn parse_cr_ranges(
                 .or(Some((r_idx + 1) as i32))
         };
         let assignment_sets = match map.get("assignment_sets") {
-            None => None,
+            None | Some(Param::Null) => None,
             Some(Param::List(slist)) => {
                 let mut sets = Vec::with_capacity(slist.len());
                 for (s_idx, sitem) in slist.iter().enumerate() {
                     let Param::Hash(smap) = sitem else {
-                        return Err(Fallback("conditional_release assignment_set non-hash"));
+                        return Err(Fallback::raised(
+                            "ArgumentError",
+                            format!(
+                                "Hash or Array expected for attribute 'assignment_sets_attributes', got {}",
+                                crate::api::raised::receiver(sitem)
+                            ),
+                        ));
                     };
                     let sid = if allow_id {
                         parse_opt_i64_param(smap.get("id")).ok().flatten()
@@ -849,12 +893,18 @@ fn parse_cr_ranges(
                             .or(Some((s_idx + 1) as i32))
                     };
                     let associations = match smap.get("assignment_set_associations") {
-                        None => None,
+                        None | Some(Param::Null) => None,
                         Some(Param::List(alist)) => {
                             let mut assocs = Vec::with_capacity(alist.len());
                             for (a_idx, aitem) in alist.iter().enumerate() {
                                 let Param::Hash(amap) = aitem else {
-                                    return Err(Fallback("conditional_release assoc non-hash"));
+                                    return Err(Fallback::raised(
+                                        "ArgumentError",
+                                        format!(
+                                            "Hash or Array expected for attribute 'assignment_set_associations_attributes', got {}",
+                                            crate::api::raised::receiver(aitem)
+                                        ),
+                                    ));
                                 };
                                 let aid = if allow_id {
                                     parse_opt_i64_param(amap.get("id")).ok().flatten()
@@ -880,7 +930,12 @@ fn parse_cr_ranges(
                             }
                             Some(assocs)
                         }
-                        Some(_) => return Err(Fallback("conditional_release assocs non-list")),
+                        Some(other) => {
+                            return Err(Fallback::raised(
+                                "NoMethodError",
+                                format!("undefined method 'each' for {}", crate::api::raised::receiver(other)),
+                            ));
+                        }
                     };
                     sets.push(CrSetInput {
                         id: sid,
@@ -890,7 +945,12 @@ fn parse_cr_ranges(
                 }
                 Some(sets)
             }
-            Some(_) => return Err(Fallback("conditional_release assignment_sets non-list")),
+            Some(other) => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method 'each' for {}", crate::api::raised::receiver(other)),
+                ));
+            }
         };
         out.push(CrRangeInput {
             id,

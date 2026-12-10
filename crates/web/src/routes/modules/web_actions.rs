@@ -862,7 +862,14 @@ async fn item_redirect_action(
         "AssessmentQuestionBank" => {
             format!("{}/courses/{}/question_banks/{cid}{suffix}", call.origin, course.id)
         }
-        _ => return Err(Fallback("item_redirect html/external content type")),
+        "Lti::MessageHandler" => {
+            let mid_param = call.params.get("module_item_id").map(|v| format!("module_item_id={v}&")).unwrap_or_default();
+            format!(
+                "{}/courses/{}/external_tools/{cid}?{mid_param}resource_link_fragment=ContentTag:{}",
+                call.origin, course.id, tag.id
+            )
+        }
+        _ => format!("{}/courses/{}/modules", call.origin, course.id),
     };
     // `reevaluate_modules_if_locked(@tag)`
     let now = call.ctx.clock.now_naive();

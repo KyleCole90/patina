@@ -45,9 +45,9 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
     }) else {
         return Err(Fallback::not_found_at(at));
     };
-    let cm_id = tag.context_module_id.ok_or(Fallback("item_redirect external tool module"))?;
+    let cm_id = tag.context_module_id.ok_or_else(|| Fallback::nil_method("unpublished?"))?;
     let Some(cm) = mdb::context_modules_by_ids(pool, &[cm_id]).await?.into_iter().next() else {
-        return Err(Fallback("item_redirect external tool module"));
+        return Err(Fallback::nil_method("unpublished?"));
     };
     let Some(course) = mdb::find_course(pool, cid).await? else {
         return Err(Fallback::NOT_FOUND);
@@ -98,7 +98,9 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
     if locked {
         return super::lock_explanation_page(&req, &shell, ctx, cid, &cm, tag.id, &title, &footer, now).await;
     }
-    let url = tag.url.clone().filter(|u| !u.is_empty()).ok_or(Fallback("item_redirect external tool url"))?;
+    let Some(url) = tag.url.clone().filter(|u| !u.is_empty()) else {
+        return super::super::redirect_302(&format!("{}/courses/{cid}/modules", shell.base_url), false);
+    };
     let launch = tag_launch(
         &req,
         &shell,

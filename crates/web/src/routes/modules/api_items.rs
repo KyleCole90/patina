@@ -578,8 +578,17 @@ async fn index_action(
 
     let search_term = call.params.get("search_term").filter(|s| !s.is_empty());
     if let Some(st) = search_term {
-        if st.chars().count() < 2 || st.chars().count() > 255 {
-            return Err(Fallback("search_term validation"));
+        if st.chars().count() < 2 {
+            return Ok(call.error(ApiError::Json(
+                axum::http::StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "errors": [{
+                        "field": "search_term",
+                        "code": "invalid",
+                        "message": "2 or more characters is required"
+                    }]
+                }),
+            )));
         }
     }
 
@@ -1068,9 +1077,6 @@ pub(crate) async fn destroy_tag_db(
     me: Option<i64>,
     now: chrono::NaiveDateTime,
 ) -> Result<mdb::ContentTagRow, Fallback> {
-    if tag.content_type_str() == "LearningOutcome" {
-        return Err(Fallback("content_tag destroy LearningOutcome"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let slm_info = mdb::tag_assignment_info_for_slm(pool, tag).await?;
     // test mode runs the recompute inline; it changes something only when
@@ -1210,7 +1216,12 @@ async fn redirect_action(
         };
         super::progression::read_action(&call.ctx, course.id, uid, std::slice::from_ref(&item)).await?;
     }
-    let url = tag.url.as_deref().ok_or(Fallback("external_url missing url"))?;
+    let Some(url) = tag.url.as_deref() else {
+        return Err(Fallback::raised(
+            "ActionController::ActionControllerError",
+            "Cannot redirect to nil!".into(),
+        ));
+    };
     redirect_302(url, false)
 }
 
@@ -1302,6 +1313,7 @@ async fn progression_item_action(
                     false
                 };
                 if this_mod_locked {
+                    let mut still_locked = true;
                     if let (Some(cid), ct) = (tag.content_id, tag.content_type_str()) {
                         if matches!(
                             ct,
@@ -1316,15 +1328,25 @@ async fn progression_item_action(
                                     && ot.context_module_id != Some(cm.id)
                             });
                             if other_mod {
-                                return Err(Fallback("mark_item_read multi-module locked_for"));
+                                let lock = super::redirect_lock::content_locked_for(
+                                    &mut perm,
+                                    course.id,
+                                    ct,
+                                    cid,
+                                    uid,
+                                )
+                                .await?;
+                                still_locked = lock.locked;
                             }
                         }
                     }
-                    return Ok(super::web_status_json(
-                        &call,
-                        axum::http::StatusCode::FORBIDDEN,
-                        serde_json::json!({ "message": "The module item is locked." }),
-                    ));
+                    if still_locked {
+                        return Ok(super::web_status_json(
+                            &call,
+                            axum::http::StatusCode::FORBIDDEN,
+                            serde_json::json!({ "message": "The module item is locked." }),
+                        ));
+                    }
                 }
             }
             if is_student {
@@ -1663,8 +1685,8 @@ async fn duplicate_action(
     .await;
     match body {
         Ok(b) => Ok(call.json(b)),
-        Err(Fallback(reason)) => {
-            tracing::error!(reason, new_tag, "duplicate render failed after write");
+        Err(fb) => {
+            tracing::error!(reason = fb.0, new_tag, "duplicate render failed after write");
             Ok(call.error(ApiError::Status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)))
         }
     }
@@ -1703,9 +1725,6 @@ impl CopyTitle {
         // `title_base[0...-1]` drops the last character
         let mut search = base.clone();
         search.pop();
-        if search.contains(['%', '_', '\\']) {
-            return Err(Fallback("duplicate copy title LIKE pattern"));
-        }
         Ok(CopyTitle { potential, base, num, search })
     }
 

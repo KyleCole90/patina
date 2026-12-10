@@ -1107,6 +1107,26 @@ pub(crate) async fn read_action(
     user_id: i64,
     tags: &[ItemTag],
 ) -> Result<(), Fallback> {
+    simple_item_action(ctx, course_id, user_id, tags, &["must_view"]).await
+}
+
+/// `ContextModule#update_for(tag, :contributed, user)` for a topic's module tags.
+pub(crate) async fn contribute_action(
+    ctx: &crate::ctx::Ctx,
+    course_id: i64,
+    user_id: i64,
+    tags: &[ItemTag],
+) -> Result<(), Fallback> {
+    simple_item_action(ctx, course_id, user_id, tags, &["must_contribute", "must_view"]).await
+}
+
+async fn simple_item_action(
+    ctx: &crate::ctx::Ctx,
+    course_id: i64,
+    user_id: i64,
+    tags: &[ItemTag],
+    req_kinds: &[&str],
+) -> Result<(), Fallback> {
     if tags.is_empty() {
         return Ok(());
     }
@@ -1145,16 +1165,16 @@ pub(crate) async fn read_action(
             continue;
         }
         let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
-        if !reqs.iter().any(|r| r.id == t.tag_id && r.kind == "must_view") {
+        let Some(req) = reqs.iter().find(|r| r.id == t.tag_id && req_kinds.contains(&r.kind.as_str())) else {
             continue;
-        }
+        };
         let mut met = mdb::parse_requirements_met(prog.requirements_met.as_deref()).map_err(crate::api::raised::stored_yaml)?;
-        if met.iter().any(|r| r.id == t.tag_id && r.kind == "must_view") {
+        if met.iter().any(|r| r.id == t.tag_id && r.kind == req.kind) {
             continue;
         }
         met.push(mdb::RequirementMet {
             id: t.tag_id,
-            kind: "must_view".into(),
+            kind: req.kind.clone(),
             min_score: None,
             min_percentage: None,
         });

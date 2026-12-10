@@ -89,30 +89,38 @@ pub(crate) async fn create_module_action(
     if !can_create {
         return web_unauthorized_in(&call, is_json, course.id);
     }
+    let cm_param = match call.params.require("context_module") {
+        Ok(Param::Hash(_)) => {}
+        Ok(other) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'permit' for {}", crate::api::raised::receiver(other)),
+            ));
+        }
+        Err(e) => return Ok(call.error(e)),
+    };
+    let _ = cm_param;
     let p = |k: &str| call.params.value(&format!("context_module[{k}]"));
-    // Rails saves a blank name (no presence validation here); not modeled.
-    let Some(name) = call
-        .params
-        .get("context_module[name]")
-        .filter(|n| !n.trim().is_empty())
-    else {
-        return Err(Fallback("context_modules#create blank or missing name"));
+    let name: Option<String> = match p("name") {
+        None | Some(Param::Null | Param::List(_) | Param::Hash(_)) => None,
+        Some(Param::Str(s) | Param::Num(s)) => Some(s.clone()),
+        Some(Param::Bool(b)) => Some(if *b { "t" } else { "f" }.into()),
     };
     let unlock_at = match p("unlock_at") {
-        None => None,
+        None | Some(Param::List(_) | Param::Hash(_) | Param::Num(_) | Param::Bool(_)) => None,
         Some(v) if is_default_module_param("unlock_at", v) => None,
         Some(Param::Str(t)) => {
             let zone = crate::time_parse::request_zone(&call.ctx).await?;
             crate::time_parse::ar_cast(&zone, t, call.ctx.clock.now_naive())
         }
-        Some(_) => return Err(Fallback("context_modules#create unlock_at value")),
+        Some(Param::Null) => None,
     };
-    let require_seq = call
-        .params
-        .has("context_module[require_sequential_progress]")
-        .then(|| call.params.boolean("context_module[require_sequential_progress]"));
+    let require_seq = match p("require_sequential_progress") {
+        None | Some(Param::List(_) | Param::Hash(_)) => None,
+        Some(v) => v.ar_bool(),
+    };
     let completion_events: Option<String> = match p("publish_final_grade") {
-        None => None,
+        None | Some(Param::List(_) | Param::Hash(_)) => None,
         Some(v) => {
             let on = match v {
                 Param::Bool(b) => *b,
@@ -121,19 +129,17 @@ pub(crate) async fn create_module_action(
                     s.to_ascii_lowercase().as_str(),
                     "yes" | "y" | "true" | "t" | "on" | "1"
                 ),
-                _ => return Err(Fallback("context_modules#create publish_final_grade shape")),
+                Param::List(_) | Param::Hash(_) => false,
             };
             on.then(|| "publish_final_grade".to_string())
         }
     };
     let requirement_count: Option<i32> = match p("requirement_count") {
-        None | Some(Param::Null) => None,
-        Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => None,
-        Some(Param::Str(s) | Param::Num(s)) if s.bytes().all(|b| b.is_ascii_digit()) => {
-            // the module's save raises before it writes
-            Some(int4(ruby_to_i128(s)).map_err(before_write)?)
-        }
-        Some(_) => return Err(Fallback("context_modules#create requirement_count value")),
+        None | Some(Param::Null | Param::List(_) | Param::Hash(_)) => None,
+        Some(v) => crate::api::raised::ar_integer(v)
+            .map(int4)
+            .transpose()
+            .map_err(before_write)?,
     };
 
     let pool = call.ctx.app.db.default_pool();
@@ -142,7 +148,7 @@ pub(crate) async fn create_module_action(
     let my_pos = max_pos + 1;
 
     let new_prereqs: Vec<mdb::Prerequisite> = match p("prerequisites") {
-        None | Some(Param::Null) => vec![],
+        None | Some(Param::Null | Param::List(_) | Param::Hash(_)) => vec![],
         Some(Param::Str(s)) => {
             let modules = mdb::not_deleted_module_names_positions(pool, course.id).await?;
             let names: HashMap<i64, Option<String>> =
@@ -153,20 +159,17 @@ pub(crate) async fn create_module_action(
             for piece in s.split(',') {
                 let Some(id) = module_ref_id(piece) else { continue };
                 let Some(n) = names.get(&id) else { continue };
-                let Some(n) = n else {
-                    return Err(Fallback("context_modules#create prerequisite without name"));
-                };
                 if positions.get(&id).copied().unwrap_or(0) < my_pos {
                     res.push(mdb::Prerequisite {
                         id,
                         kind: "context_module".into(),
-                        name: Some(n.clone()),
+                        name: n.clone(),
                     });
                 }
             }
             res
         }
-        Some(_) => return Err(Fallback("context_modules#create prerequisites shape")),
+        Some(Param::Num(_) | Param::Bool(_)) => vec![],
     };
     let prereqs_yaml = mdb::dump_prerequisites(&new_prereqs);
     // A newly created module has no tags yet, so confirm_valid_requirements yields [].
@@ -175,7 +178,7 @@ pub(crate) async fn create_module_action(
         pool,
         course.id,
         course.root_account_id,
-        name,
+        name.as_deref(),
         my_pos,
         unlock_at,
         require_seq,
@@ -232,7 +235,7 @@ pub(crate) async fn reorder_modules_action(
         return web_unauthorized_in(&call, is_json, course.id);
     }
     let Some(raw_order) = call.params.get("order") else {
-        return Err(Fallback("context_modules#reorder missing order"));
+        return Err(Fallback::nil_method("split"));
     };
     let order_ids: Vec<i64> = raw_order
         .split(',')
@@ -394,7 +397,7 @@ pub(crate) async fn reorder_items_action(
 
     // Rails: `params[:order].split(",").map(&:to_i)` (raises on a missing order).
     let Some(raw_order) = call.params.get("order") else {
-        return Err(Fallback("reorder_items missing order"));
+        return Err(Fallback::nil_method("split"));
     };
     let order: Vec<i64> = raw_order.split(',').map(ruby_to_i).collect();
 
@@ -500,7 +503,7 @@ pub(super) async fn module_as_json_with_tags(
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("module vanished after write"))?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     let mut val = context_module_as_json(&cm)?;
     // `has_many :content_tags, -> { order(position, title) }`: deleted tags included.
     let tags = mdb::module_all_tags_ordered(pool, cm.id).await?;
@@ -595,24 +598,173 @@ fn is_default_module_param(key: &str, v: &Param) -> bool {
     }
 }
 
-/// Ruby `String#to_f` for the plain decimals the module tray sends.
-fn ruby_to_f(v: &Param) -> Result<f64, Fallback> {
-    let s = v.text().ok_or(Fallback("context_modules#update min_score shape"))?;
-    let s = s.trim_start();
-    let end = s
-        .char_indices()
-        .take_while(|(i, c)| c.is_ascii_digit() || *c == '.' || (*i == 0 && (*c == '-' || *c == '+')))
-        .map(|(i, c)| i + c.len_utf8())
-        .last()
-        .unwrap_or(0);
-    let head = &s[..end];
-    if head.matches('.').count() > 1 || head.ends_with('.') {
-        return Err(Fallback("context_modules#update min_score format"));
+/// Ruby `#to_f` on a param (`String#to_f`, `Integer/Float#to_f`, `NilClass#to_f`).
+pub(super) fn ruby_to_f(v: &Param) -> Result<f64, Fallback> {
+    match v {
+        Param::Null => Ok(0.0),
+        Param::Str(s) | Param::Num(s) => Ok(ruby_str_to_f(s)),
+        other => Err(Fallback::raised(
+            "NoMethodError",
+            format!("undefined method 'to_f' for {}", crate::api::raised::receiver(other)),
+        )),
     }
-    if head.is_empty() || head == "-" || head == "+" {
-        return Ok(0.0);
+}
+
+/// Ruby `String#to_f`: leading whitespace, optional sign, digits with optional
+/// single underscores, optional `.digits`, optional `[eE][+-]?digits`; trailing junk ignored.
+pub(super) fn ruby_str_to_f(s: &str) -> f64 {
+    let b = s.trim_start().as_bytes();
+    let mut i = 0;
+    let mut out = String::new();
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        out.push(b[i] as char);
+        i += 1;
     }
-    Ok(head.parse().expect("an optional sign, digits and one inner dot parse as f64"))
+    let mut have_digits = false;
+    let mut prev_us = false;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_digit() {
+            out.push(c as char);
+            have_digits = true;
+            prev_us = false;
+            i += 1;
+        } else if c == b'_' && have_digits && !prev_us && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+            prev_us = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+        out.push('.');
+        i += 1;
+        prev_us = false;
+        while i < b.len() {
+            let c = b[i];
+            if c.is_ascii_digit() {
+                out.push(c as char);
+                have_digits = true;
+                prev_us = false;
+                i += 1;
+            } else if c == b'_' && !prev_us && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+                prev_us = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if !have_digits {
+        return 0.0;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let save = i;
+        let mut j = i + 1;
+        let mut exp = String::new();
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            exp.push(b[j] as char);
+            j += 1;
+        }
+        let mut exp_digits = false;
+        let mut exp_us = false;
+        while j < b.len() {
+            let c = b[j];
+            if c.is_ascii_digit() {
+                exp.push(c as char);
+                exp_digits = true;
+                exp_us = false;
+                j += 1;
+            } else if c == b'_' && exp_digits && !exp_us && j + 1 < b.len() && b[j + 1].is_ascii_digit() {
+                exp_us = true;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if exp_digits {
+            out.push('e');
+            out.push_str(&exp);
+        } else {
+            let _ = save;
+        }
+    }
+    out.parse::<f64>().unwrap_or(0.0)
+}
+
+/// `DiscussionTopic#recalculate_context_module_actions!` (inline in test mode, delayed job in prod).
+pub(super) async fn recalculate_discussion_progressions(
+    call: &Call,
+    course: &CourseRow,
+    topic_ids: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    if topic_ids.is_empty() {
+        return Ok(());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if !call.ctx.app.test_mode {
+        let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+        let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+        let gid = |id: i64| {
+            if default_shard == 0 {
+                id
+            } else {
+                default_shard * 10_000_000_000_000 + id
+            }
+        };
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+        for &tid in topic_ids {
+            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                canvas_jobs::ruby::PerformableMethod::on_record(
+                    "DiscussionTopic",
+                    tid,
+                    "recalculate_context_module_actions!",
+                ),
+            );
+            let opts = canvas_jobs::ruby::RubyOptions {
+                strand: canvas_jobs::queue::Strand::N(
+                    "evaluate_discussion_topic_progressions".into(),
+                    Some(format!("course_{}", gid(course.id))),
+                ),
+                singleton: Some(format!("evaluate_discussion_topic_progressions:{}", gid(tid))),
+                shard_id: shard_opt,
+                ..canvas_jobs::ruby::RubyOptions::default()
+            };
+            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+        return Ok(());
+    }
+    let course_tags = mdb::course_context_module_tags(pool, course.id, true)
+        .await
+        .map_err(Fallback::after_write)?;
+    for &tid in topic_ids {
+        let item_tags: Vec<super::progression::ItemTag> = course_tags
+            .iter()
+            .filter(|t| t.content_type_str() == "DiscussionTopic" && t.content_id == Some(tid))
+            .filter_map(|t| {
+                Some(super::progression::ItemTag {
+                    tag_id: t.id,
+                    context_module_id: t.context_module_id?,
+                    position: t.position,
+                })
+            })
+            .collect();
+        if item_tags.is_empty() {
+            continue;
+        }
+        let posters = mdb::discussion_topic_poster_ids(pool, tid)
+            .await
+            .map_err(Fallback::after_write)?;
+        for uid in posters {
+            super::progression::contribute_action(&call.ctx, course.id, uid, &item_tags)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+    }
+    Ok(())
 }
 
 /// `PUT /courses/:course_id/modules/:id` (`ContextModulesController#update`)
@@ -653,38 +805,78 @@ pub(crate) async fn update_module_action(
     if !can_update {
         return web_unauthorized_in(&call, wants_json(accept.as_deref()), course.id);
     }
-    if call.params.has("publish") || call.params.has("unpublish") {
-        return Err(Fallback("context_modules#update publish or unpublish"));
-    }
-    if !matches!(call.params.value("context_module"), Some(Param::Hash(_))) {
-        return Err(Fallback("context_modules#update missing context_module"));
-    }
+    let want_publish = call.params.value("publish").is_some_and(|v| !matches!(v, Param::Null | Param::Bool(false)));
+    let want_unpublish = !want_publish
+        && call.params.value("unpublish").is_some_and(|v| !matches!(v, Param::Null | Param::Bool(false)));
+    let pub_tag_ops = if want_publish {
+        let tags = mdb::module_non_deleted_tags(pool, cm.id).await?;
+        super::api_modules_writes::plan_module_tags_publish(pool, &perm, &course, &tags, true).await?
+    } else {
+        vec![]
+    };
+    match call.params.require("context_module") {
+        Ok(Param::Hash(_)) => {}
+        Ok(other) => {
+            if want_publish || want_unpublish {
+                let now = call.ctx.clock.now_naive();
+                let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+                let target_wf = if want_publish { "active" } else { "unpublished" };
+                if cm.workflow_state != target_wf {
+                    mdb::update_module_workflow_state(&mut tx, cm.id, target_wf, now).await?;
+                }
+                if want_publish {
+                    super::api_modules_writes::apply_tag_publish_ops(&mut *tx, &course, me, pub_tag_ops, now).await?;
+                }
+                tx.commit().await?;
+                return Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "NoMethodError",
+                    message: format!("undefined method 'permit' for {}", crate::api::raised::receiver(other)),
+                }));
+            }
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'permit' for {}", crate::api::raised::receiver(other)),
+            ));
+        }
+        Err(e) => {
+            if want_publish || want_unpublish {
+                let now = call.ctx.clock.now_naive();
+                let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+                let target_wf = if want_publish { "active" } else { "unpublished" };
+                if cm.workflow_state != target_wf {
+                    mdb::update_module_workflow_state(&mut tx, cm.id, target_wf, now).await?;
+                }
+                if want_publish {
+                    super::api_modules_writes::apply_tag_publish_ops(&mut *tx, &course, me, pub_tag_ops, now).await?;
+                }
+                tx.commit().await?;
+            }
+            return Ok(call.error(e));
+        }
+    };
     let p = |k: &str| call.params.value(&format!("context_module[{k}]"));
 
     let name: Option<String> = match p("name") {
-        None => cm.name.clone(),
+        None | Some(Param::List(_) | Param::Hash(_)) => cm.name.clone(),
         Some(Param::Null) => None,
-        Some(Param::Str(s)) => Some(s.clone()),
-        Some(_) => return Err(Fallback("context_modules#update name shape")),
+        Some(Param::Str(s) | Param::Num(s)) => Some(s.clone()),
+        Some(Param::Bool(b)) => Some(if *b { "t" } else { "f" }.into()),
     };
     let unlock_at = match p("unlock_at") {
-        None => cm.unlock_at,
+        None | Some(Param::List(_) | Param::Hash(_) | Param::Num(_) | Param::Bool(_)) => cm.unlock_at,
         Some(v) if is_default_module_param("unlock_at", v) => None,
         Some(Param::Str(t)) => {
             let zone = crate::time_parse::request_zone(&call.ctx).await?;
             crate::time_parse::ar_cast(&zone, t, call.ctx.clock.now_naive())
         }
-        Some(_) => return Err(Fallback("context_modules#update unlock_at value")),
+        Some(Param::Null) => None,
     };
     let require_seq = match p("require_sequential_progress") {
-        None => cm.require_sequential_progress,
-        Some(v) => match v {
-            Param::List(_) | Param::Hash(_) => return Err(Fallback("context_modules#update non-scalar boolean")),
-            v => v.ar_bool(),
-        },
+        None | Some(Param::List(_) | Param::Hash(_)) => cm.require_sequential_progress,
+        Some(v) => v.ar_bool(),
     };
     let completion_events: Option<String> = match p("publish_final_grade") {
-        None => cm.completion_events.clone(),
+        None | Some(Param::List(_) | Param::Hash(_)) => cm.completion_events.clone(),
         Some(v) => {
             let on = match v {
                 Param::Bool(b) => *b,
@@ -693,7 +885,7 @@ pub(crate) async fn update_module_action(
                     s.to_ascii_lowercase().as_str(),
                     "yes" | "y" | "true" | "t" | "on" | "1"
                 ),
-                _ => return Err(Fallback("context_modules#update publish_final_grade shape")),
+                Param::List(_) | Param::Hash(_) => false,
             };
             let mut events: Vec<String> = cm
                 .completion_events
@@ -715,14 +907,12 @@ pub(crate) async fn update_module_action(
         }
     };
     let requirement_count = match p("requirement_count") {
-        None => cm.requirement_count,
+        None | Some(Param::List(_) | Param::Hash(_)) => cm.requirement_count,
         Some(Param::Null) => None,
-        Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => None,
-        Some(Param::Str(s) | Param::Num(s)) if s.bytes().all(|b| b.is_ascii_digit()) => {
-            // `update` raises before it writes; publish/unpublish are proxied
-            Some(int4(ruby_to_i128(s)).map_err(before_write)?)
-        }
-        Some(_) => return Err(Fallback("context_modules#update requirement_count value")),
+        Some(v) => crate::api::raised::ar_integer(v)
+            .map(int4)
+            .transpose()
+            .map_err(before_write)?,
     };
 
     // Prerequisites: the setter, then `validate_prerequisites` on save.
@@ -733,25 +923,18 @@ pub(crate) async fn update_module_action(
     let positions: HashMap<i64, i32> =
         modules.iter().map(|(id, _, pos)| (*id, pos.unwrap_or(0))).collect();
     let set_prereqs: Vec<mdb::Prerequisite> = match p("prerequisites") {
-        None => old_prereqs.clone(),
-        Some(Param::Null) => vec![],
+        None | Some(Param::List(_) | Param::Hash(_)) => old_prereqs.clone(),
+        Some(Param::Null | Param::Num(_) | Param::Bool(_)) => vec![],
         Some(Param::Str(s)) => {
             let mut res = vec![];
             for piece in s.split(',') {
                 let Some(id) = module_ref_id(piece) else { continue };
                 let Some(n) = names.get(&id) else { continue };
-                let Some(n) = n else {
-                    return Err(Fallback("context_modules#update prerequisite without name"));
-                };
-                res.push(mdb::Prerequisite { id, kind: "context_module".into(), name: Some(n.clone()) });
+                res.push(mdb::Prerequisite { id, kind: "context_module".into(), name: n.clone() });
             }
             res
         }
-        Some(_) => return Err(Fallback("context_modules#update prerequisites shape")),
     };
-    if set_prereqs.iter().any(|pre| pre.name.is_none()) {
-        return Err(Fallback("context_modules#update stored prerequisite without name"));
-    }
     let my_pos = cm.position.unwrap_or(0);
     let new_prereqs: Vec<mdb::Prerequisite> = set_prereqs
         .into_iter()
@@ -807,6 +990,7 @@ pub(crate) async fn update_module_action(
         min_percentage: r.min_percentage.filter(|_| r.kind == "min_percentage"),
         ..r
     };
+    let mut recalc_topics: Vec<i64> = Vec::new();
     let first: Vec<mdb::CompletionRequirement> = match p("completion_requirements") {
         None => validate(dedupe(old_reqs.clone()).into_iter().map(normalize).collect()),
         Some(Param::Hash(h)) => {
@@ -815,15 +999,16 @@ pub(crate) async fn update_module_action(
                 let Param::Hash(req) = req else { continue };
                 let id = match req.get("id") {
                     None | Some(Param::Null) => ruby_to_i(key),
-                    Some(v) => ruby_to_i(v.text().ok_or(Fallback("requirement id shape"))?),
+                    Some(v) => i64::try_from(crate::api::raised::param_to_i(v).map_err(before_write)?).unwrap_or(0),
                 };
                 let kind = match req.get("type") {
-                    None | Some(Param::Null) => String::new(),
-                    Some(v) => v.text().ok_or(Fallback("requirement type shape"))?.to_string(),
+                    None | Some(Param::Null | Param::List(_) | Param::Hash(_)) => String::new(),
+                    Some(Param::Bool(b)) => b.to_string(),
+                    Some(v) => v.text().unwrap_or("").to_string(),
                 };
                 let num = |k: &str| -> Result<Option<f64>, Fallback> {
                     match req.get(k) {
-                        Some(v) if kind == k && !matches!(v, Param::Null) => ruby_to_f(v).map(Some),
+                        Some(v) if kind == k && !matches!(v, Param::Null | Param::Bool(false)) => ruby_to_f(v).map(Some),
                         _ => Ok(None),
                     }
                 };
@@ -835,18 +1020,69 @@ pub(crate) async fn update_module_action(
                 });
             }
             let valid = validate(parsed);
-            let added_contribute = valid.iter().any(|r| {
-                r.kind == "must_contribute"
-                    && tags.get(&r.id).is_some_and(|t| t.content_type_str() == "DiscussionTopic")
+            for r in &valid {
+                if r.kind == "must_contribute"
                     && !old_reqs.iter().any(|o| o.id == r.id && o.kind == r.kind)
-            });
-            if added_contribute {
-                return Err(Fallback("context_modules#update discussion must_contribute recalc"));
+                {
+                    if let Some(t) = tags.get(&r.id) {
+                        if t.content_type_str() == "DiscussionTopic" {
+                            if let Some(cid) = t.content_id {
+                                recalc_topics.push(cid);
+                            }
+                        }
+                    }
+                }
             }
             valid
         }
-        Some(Param::Null | Param::Str(_)) => vec![],
-        Some(_) => return Err(Fallback("context_modules#update completion_requirements shape")),
+        Some(Param::List(list)) => {
+            let mut parsed = vec![];
+            for req in list {
+                let Param::Hash(req) = req else {
+                    return Err(Fallback::raised(
+                        "TypeError",
+                        "no implicit conversion of Symbol into Integer".into(),
+                    ));
+                };
+                let id = match req.get("id") {
+                    None | Some(Param::Null) => 0,
+                    Some(v) => i64::try_from(crate::api::raised::param_to_i(v).map_err(before_write)?).unwrap_or(0),
+                };
+                let kind = match req.get("type") {
+                    None | Some(Param::Null | Param::List(_) | Param::Hash(_)) => String::new(),
+                    Some(Param::Bool(b)) => b.to_string(),
+                    Some(v) => v.text().unwrap_or("").to_string(),
+                };
+                let num = |k: &str| -> Result<Option<f64>, Fallback> {
+                    match req.get(k) {
+                        Some(v) if kind == k && !matches!(v, Param::Null | Param::Bool(false)) => ruby_to_f(v).map(Some),
+                        _ => Ok(None),
+                    }
+                };
+                parsed.push(mdb::CompletionRequirement {
+                    min_score: num("min_score")?,
+                    min_percentage: num("min_percentage")?,
+                    id,
+                    kind,
+                });
+            }
+            let valid = validate(parsed);
+            for r in &valid {
+                if r.kind == "must_contribute"
+                    && !old_reqs.iter().any(|o| o.id == r.id && o.kind == r.kind)
+                {
+                    if let Some(t) = tags.get(&r.id) {
+                        if t.content_type_str() == "DiscussionTopic" {
+                            if let Some(cid) = t.content_id {
+                                recalc_topics.push(cid);
+                            }
+                        }
+                    }
+                }
+            }
+            valid
+        }
+        Some(Param::Null | Param::Str(_) | Param::Num(_) | Param::Bool(_)) => vec![],
     };
     let new_reqs = validate(dedupe(first).into_iter().map(normalize).collect());
 
@@ -886,6 +1122,22 @@ pub(crate) async fn update_module_action(
             crate::master_courses::locked_error_active_model_json(&msg),
         ));
     }
+    if want_publish || want_unpublish {
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+        let target_wf = if want_publish { "active" } else { "unpublished" };
+        if cm.workflow_state != target_wf {
+            mdb::update_module_workflow_state(&mut tx, cm.id, target_wf, now).await?;
+        }
+        let saved_tags = if want_publish {
+            super::api_modules_writes::apply_tag_publish_ops(&mut *tx, &course, me, pub_tag_ops, now).await?
+        } else {
+            vec![]
+        };
+        tx.commit().await?;
+        if !saved_tags.is_empty() {
+            super::course_paces::after_tag_saves(pool, &course, &saved_tags, now).await?;
+        }
+    }
     if changed {
         mdb::update_context_module_settings(
             pool,
@@ -911,6 +1163,9 @@ pub(crate) async fn update_module_action(
             now,
         )
         .await?;
+    }
+    if !recalc_topics.is_empty() {
+        recalculate_discussion_progressions(&call, &course, &uniq_i64(recalc_topics), now).await?;
     }
     mdb::touch_course(pool, course.id, now).await?;
 

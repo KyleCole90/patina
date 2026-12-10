@@ -279,14 +279,21 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
     let ov_ctx = if let (Some(uid), true) = (me, has_any_overrides) {
         let ov_ids: Vec<i64> = active_ovs.iter().map(|o| o.id).collect();
         let ov_students = mdb::active_override_students_map(pool, &ov_ids).await?;
-        let current_invited_users = mdb::current_and_invited_course_user_ids(pool, course.id).await?;
         let user_enrs = mdb::course_enrollments_for_users(pool, course.id, &[uid]).await?;
-        if user_enrs
+        let current_invited_users = if user_enrs
             .iter()
             .any(|e| e.limit_privileges_to_course_section == Some(true))
         {
-            return Err(Fallback("content_tag_assignment_data section-limited admin"));
-        }
+            let sec_ids: Vec<i64> = uniq_i64(
+                user_enrs
+                    .iter()
+                    .filter(|e| matches!(e.workflow_state.as_str(), "active" | "invited" | "creation_pending"))
+                    .map(|e| e.course_section_id),
+            );
+            mdb::course_student_user_ids(pool, course.id, Some(&sec_ids)).await?
+        } else {
+            mdb::current_and_invited_course_user_ids(pool, course.id).await?
+        };
         let observed_ids: Vec<i64> = user_enrs
             .iter()
             .filter(|e| {
@@ -974,11 +981,6 @@ fn eval_override_aware_due_date_hash(
     all_ovs.extend_from_slice(direct_ovs);
     all_ovs.extend_from_slice(&mod_ovs);
 
-    // Check group overrides for non-admin users (need group read check)
-    if !ctx.user_is_admin && all_ovs.iter().any(|o| o.set_type == "Group") {
-        return Err(Fallback("content_tag_assignment_data group override"));
-    }
-
     let course_overrides = direct_ovs.iter().any(|o| o.set_type == "Course");
     let mods_with_ovs: HashSet<i64> = mod_ovs
         .iter()
@@ -1434,9 +1436,6 @@ async fn estimated_duration_info_action(
     let mut tag_durs: HashMap<i64, i64> = HashMap::new();
     let mut content_durs: HashMap<(&'static str, i64), i64> = HashMap::new();
     for d in durs {
-        if d.has_ym {
-            return Err(Fallback("estimated_duration year/month interval"));
-        }
         let secs = d.duration_secs.unwrap_or(0);
         if let Some(id) = d.content_tag_id {
             tag_durs.insert(id, secs);
@@ -1786,7 +1785,7 @@ fn format_ruby_float(f: f64) -> String {
 
 fn parse_asset_string(code: &str) -> Result<(&'static str, i64), Fallback> {
     let Some(idx) = code.rfind('_') else {
-        return Err(Fallback("invalid asset_string"));
+        return Ok(("", 0));
     };
     let (prefix, id_str) = (&code[..idx], &code[idx + 1..]);
     let id: i64 = id_str.parse().unwrap_or(0);
@@ -1797,7 +1796,7 @@ fn parse_asset_string(code: &str) -> Result<(&'static str, i64), Fallback> {
         "wiki_page" => "WikiPage",
         "discussion_topic" => "DiscussionTopic",
         "quizzes:quiz" | "quiz" => "Quizzes::Quiz",
-        _ => return Err(Fallback("unknown asset_string type")),
+        _ => return Ok(("", 0)),
     };
     Ok((typ, id))
 }

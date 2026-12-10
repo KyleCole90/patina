@@ -61,27 +61,7 @@ fn ruby_to_i(s: &str) -> i64 {
 }
 
 fn ruby_to_f(v: &Param) -> Result<f64, Fallback> {
-    let s = v
-        .text()
-        .ok_or(Fallback("module_items_api min_score shape"))?;
-    let s = s.trim_start();
-    let end = s
-        .char_indices()
-        .take_while(|(i, c)| {
-            c.is_ascii_digit() || *c == '.' || (*i == 0 && (*c == '-' || *c == '+'))
-        })
-        .map(|(i, c)| i + c.len_utf8())
-        .last()
-        .unwrap_or(0);
-    let head = &s[..end];
-    if head.matches('.').count() > 1 || head.ends_with('.') {
-        return Err(Fallback("module_items_api min_score format"));
-    }
-    if head.is_empty() || head == "-" || head == "+" {
-        return Ok(0.0);
-    }
-    head.parse()
-        .map_err(|_| Fallback("module_items_api min_score format"))
+    super::web_writes::ruby_to_f(v)
 }
 
 fn value_to_bool(v: &Param) -> bool {
@@ -138,7 +118,20 @@ fn parse_comp_req(v: Option<&Param>) -> Result<CompReqOp, Fallback> {
         return Ok(CompReqOp::Clear);
     }
     let Param::Hash(h) = v else {
-        return Err(Fallback("module_items_api invalid completion_requirement"));
+        return match v {
+            Param::Str(_) | Param::List(_) => Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".into(),
+            )),
+            Param::Num(_) if matches!(crate::api::raised::receiver(v), "an instance of Integer") => Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".into(),
+            )),
+            other => Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method '[]' for {}", crate::api::raised::receiver(other)),
+            )),
+        };
     };
     let kind = h.get("type").and_then(Param::text).unwrap_or("");
     if !VALID_REQ_TYPES.contains(&kind) {
@@ -253,18 +246,35 @@ pub(super) async fn create_action(
                 let mut out = Vec::with_capacity(list.len());
                 for item in list {
                     let Param::Hash(h) = item else {
-                        return Err(Fallback("module_items_api bulk non-hash item"));
+                        return Err(Fallback::raised(
+                            "NoMethodError",
+                            format!("undefined method 'slice' for {}", crate::api::raised::receiver(item)),
+                        ));
                     };
                     out.push(h);
                 }
                 out
             }
-            _ => return Err(Fallback("module_items_api module_items shape")),
+            Some(other) => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method 'map' for {}", crate::api::raised::receiver(other)),
+                ));
+            }
+            None => vec![],
         }
     } else {
         match call.params.value("module_item") {
             Some(Param::Hash(h)) => vec![h],
-            _ => return Err(Fallback("module_items_api module_item shape")),
+            None | Some(Param::Null | Param::Bool(false)) => {
+                return Ok(bad_request_msg(&call, "missing module item parameter"));
+            }
+            Some(other) => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method 'slice' for {}", crate::api::raised::receiver(other)),
+                ));
+            }
         }
     };
 
@@ -375,26 +385,26 @@ pub(super) async fn create_action(
             "external_url" => ("ExternalUrl", None),
             "context_module_sub_header" => ("ContextModuleSubHeader", None),
             _ if is_tool => ("ContextExternalTool", None),
-            _ => return Err(Fallback("module_items_api unknown item type")),
+            _ => return Ok(bad_request_msg(&call, "Could not find content")),
         };
 
         let mut invalid_url = false;
         let (url, new_tab) = if kind == "external_url" || is_tool {
             let u = match item.get("external_url") {
                 None | Some(Param::Null) => None,
-                Some(Param::Str(s)) => {
+                Some(Param::Str(s) | Param::Num(s)) => {
                     let v = super::add_item::validated_url(s)?;
                     invalid_url = v.is_none();
                     v
                 }
-                Some(_) => return Err(Fallback("module_items_api non-string external_url")),
+                Some(Param::Bool(_) | Param::List(_) | Param::Hash(_)) => {
+                    invalid_url = true;
+                    None
+                }
             };
             let nt = match item.get("new_tab") {
-                None => None,
-                Some(v) => match v {
-            Param::List(_) | Param::Hash(_) => return Err(Fallback("module_items_api non-scalar boolean")),
-            v => v.ar_bool(),
-        },
+                None | Some(Param::List(_) | Param::Hash(_)) => None,
+                Some(v) => v.ar_bool(),
             };
             (u, nt)
         } else {
@@ -450,35 +460,51 @@ pub(super) async fn create_action(
                 })
                 .to_string(),
             ),
-            (true, Some(_)) => return Err(Fallback("module_items_api non-hash iframe")),
+            (true, Some(Param::Null | Param::Bool(false))) => None,
+            (true, Some(other)) => {
+                return match other {
+                    Param::Str(_) | Param::List(_) => Err(Fallback::raised(
+                        "TypeError",
+                        "no implicit conversion of Symbol into Integer".into(),
+                    )),
+                    Param::Num(_) if matches!(crate::api::raised::receiver(other), "an instance of Integer") => Err(Fallback::raised(
+                        "TypeError",
+                        "no implicit conversion of Symbol into Integer".into(),
+                    )),
+                    _ => Err(Fallback::raised(
+                        "NoMethodError",
+                        format!("undefined method '[]' for {}", crate::api::raised::receiver(other)),
+                    )),
+                };
+            }
             _ => None,
         };
         let title = match item.get("title") {
             Some(Param::Str(s)) => s.clone(),
             Some(Param::Num(s)) => s.clone(),
-            Some(Param::Null) | None if is_tool => {
+            Some(Param::Bool(true)) => "t".into(),
+            Some(Param::Null | Param::Bool(false) | Param::List(_) | Param::Hash(_)) | None if is_tool => {
                 tool.as_ref().map_or_else(|| "No title".to_string(), |t| t.name.clone())
             }
-            Some(Param::Null) | None => resolved_asset
+            Some(Param::Null | Param::Bool(false) | Param::List(_) | Param::Hash(_)) | None => resolved_asset
                 .as_ref()
                 .and_then(|a| a.title.clone())
                 .unwrap_or_else(|| "No title".to_string()),
-            Some(_) => return Err(Fallback("module_items_api title shape")),
         };
 
         let indent = match item.get("indent") {
             None | Some(Param::Null) => Ok(Some(0)),
             Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => Ok(None),
-            Some(v @ (Param::Str(_) | Param::Num(_))) => param_to_i(v).and_then(int4).map(Some),
-            Some(_) => return Err(Fallback("module_items_api indent shape")),
+            Some(Param::Bool(b)) => Ok(Some(if *b { 1 } else { 0 })),
+            Some(Param::List(_) | Param::Hash(_)) => Ok(Some(0)),
+            Some(v) => param_to_i(v).and_then(int4).map(Some),
         };
 
         // `determine_position` only takes a positive `to_i`; a larger one than
         // the column holds matches no conflict and raises on the tag's insert.
         let explicit_position = match item.get("position") {
-            None | Some(Param::Null) => None,
-            Some(v @ (Param::Str(_) | Param::Num(_))) => Some(param_to_i(v).and_then(int4)),
-            Some(_) => return Err(Fallback("module_items_api position shape")),
+            None | Some(Param::Null | Param::Bool(false)) => None,
+            Some(v) => Some(param_to_i(v).and_then(int4)),
         };
         if invalid_url {
             // `add_item` resolves a position conflict before the save fails
@@ -731,15 +757,23 @@ pub(super) async fn update_action(
         return Ok(bad_request_msg(&call, "missing module item parameter"));
     };
     let Param::Hash(mi) = raw_mi else {
-        return Err(Fallback("module_items_api update module_item shape"));
+        return match raw_mi {
+            Param::Null | Param::Bool(false) => Ok(bad_request_msg(&call, "missing module item parameter")),
+            other => Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'slice' for {}", crate::api::raised::receiver(other)),
+            )),
+        };
     };
 
     let ct = tag.content_type_str();
-    let title_param: Option<&str> = match mi.get("title") {
+    let title_owned: Option<String> = match mi.get("title") {
         None | Some(Param::Null) | Some(Param::Bool(false)) => None,
-        Some(Param::Str(s) | Param::Num(s)) => Some(s.as_str()),
-        Some(_) => return Err(Fallback("module_items_api update title shape")),
+        Some(Param::Str(s) | Param::Num(s)) => Some(s.clone()),
+        Some(Param::Bool(true)) => Some("t".into()),
+        Some(Param::List(_) | Param::Hash(_)) => None,
     };
+    let title_param: Option<&str> = title_owned.as_deref();
     let new_title = match title_param {
         Some(s) => Some(s.to_string()),
         None => tag.title.clone(),
@@ -749,7 +783,7 @@ pub(super) async fn update_action(
     let new_url = if matches!(ct, "ExternalUrl" | "ContextExternalTool") {
         match mi.get("external_url") {
             None | Some(Param::Null) | Some(Param::Bool(false)) => tag.url.clone(),
-            Some(Param::Str(u)) => {
+            Some(Param::Str(u) | Param::Num(u)) => {
                 let Some(normalized) = super::add_item::validated_url(u)? else {
                     // a move or a publish writes before the save fails
                     if mi.contains_key("module_id") || mi.contains_key("published") {
@@ -783,7 +817,12 @@ pub(super) async fn update_action(
                 }
                 Some(normalized)
             }
-            Some(_) => return Err(Fallback("module_items_api update external_url shape")),
+            Some(Param::Bool(true) | Param::List(_) | Param::Hash(_)) => {
+                if mi.contains_key("module_id") || mi.contains_key("published") {
+                    return Err(Fallback("module_items_api update invalid url with a move or publish"));
+                }
+                return Ok(call.enc.render(axum::http::StatusCode::BAD_REQUEST, super::add_item::invalid_url_errors()));
+            }
         }
     } else {
         tag.url.clone()
@@ -801,7 +840,8 @@ pub(super) async fn update_action(
                 tag.indent
             }
         },
-        Some(_) => return Err(Fallback("module_items_api update indent shape")),
+        Some(Param::Bool(true)) => Some(1),
+        Some(Param::List(_) | Param::Hash(_)) => Some(0),
     };
 
     let new_tab = match mi.get("new_tab") {
@@ -814,10 +854,7 @@ pub(super) async fn update_action(
     let target_cm_id = match mi.get("module_id") {
         None | Some(Param::Null) | Some(Param::Bool(false)) => old_cm_id,
         Some(v) => {
-            let raw = v
-                .text()
-                .ok_or(Fallback("module_items_api update module_id shape"))?;
-            let parsed = ruby_to_i(raw);
+            let parsed = i64::try_from(param_to_i(v).map_err(before_write)?).unwrap_or(0);
             if parsed == old_cm_id {
                 old_cm_id
             } else {
@@ -856,13 +893,7 @@ pub(super) async fn update_action(
 
     let explicit_position = match mi.get("position") {
         None | Some(Param::Null) | Some(Param::Bool(false)) => None,
-        Some(v) => {
-            let raw = v
-                .text()
-                .ok_or(Fallback("module_items_api update position shape"))?;
-            // `insert_at`'s `update_attribute` raises after `@tag.save`
-            Some(int4(crate::api::paginate::ruby_to_i128(raw)))
-        }
+        Some(v) => Some(param_to_i(v).and_then(int4)),
     };
     let (explicit_position, position_err) = match explicit_position {
         Some(Ok(p)) => (Some(p), None),
@@ -871,10 +902,11 @@ pub(super) async fn update_action(
     };
 
     let mut comp_req = parse_comp_req(mi.get("completion_requirement"))?;
-    if matches!(&comp_req, CompReqOp::Set { kind, .. } if kind == "must_contribute" && ct == "DiscussionTopic")
-    {
-        return Err(Fallback("module_items_api update discussion must_contribute"));
-    }
+    let recalc_discussion_id = if matches!(&comp_req, CompReqOp::Set { kind, .. } if kind == "must_contribute" && ct == "DiscussionTopic") {
+        tag.content_id
+    } else {
+        None
+    };
 
     if title_param.is_some() && mi.contains_key("published") && ct == "WikiPage" {
         return Err(Fallback("module_items_api update wiki_page title and published"));
@@ -941,14 +973,6 @@ pub(super) async fn update_action(
         ));
     }
 
-    // A move, a publish or a submittable's rename saves more tags (the old
-    // module's list, the asset's tags) through `update_course_pace_module_items`.
-    let paced = course_has_course_paces_setting(&course) && mdb::course_has_published_paces(pool, course.id).await?;
-    let renames_submittable =
-        title_param.is_some() && matches!(ct, "DiscussionTopic" | "WikiPage" | "Quizzes::Quiz");
-    if paced && (moving_module || mi.contains_key("published") || renames_submittable) {
-        return Err(Fallback("module_items_api update with course_paces"));
-    }
     // `@tag.save`, then `insert_at`'s save when the position moves
     let mut pace_saves = vec![SavedTag { id: tag.id, deleted: false, position_changed: false }];
     if explicit_position.is_some_and(|p| tag.position != Some(p)) {
@@ -970,7 +994,7 @@ pub(super) async fn update_action(
         let old_cm = old_mods
             .into_iter()
             .next()
-            .ok_or(Fallback("old module missing"))?;
+            .ok_or(Fallback::AFTER_WRITE)?;
         let mut old_reqs = mdb::parse_completion_requirements(old_cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         if let Some(pos) = old_reqs.iter().position(|r| r.id == tag.id) {
             let moved = old_reqs.remove(pos);
@@ -1113,6 +1137,9 @@ pub(super) async fn update_action(
     if title_param.is_some() {
         apply_asset_rename(pool, &course, me_id, rename_plan, now).await?;
     }
+    if let Some(tid) = recalc_discussion_id {
+        super::web_writes::recalculate_discussion_progressions(&call, &course, &[tid], now).await?;
+    }
 
     for mid in uniq_i64(need_reval_mods) {
         reevaluate_stale_progressions(pool, &mut perm, &course, mid, now)
@@ -1230,7 +1257,7 @@ async fn plan_publish(
         }
         "WikiPage" => {
             let Some(wid) = course.wiki_id else {
-                return Err(Fallback("module_items_api update publish wiki missing"));
+                return Ok(Ok(PublishPlan::TagOnly { target_state }));
             };
             let Some(pid) = tag.content_id else {
                 return Ok(Ok(PublishPlan::TagOnly { target_state }));
@@ -1267,7 +1294,7 @@ async fn apply_comp_req_conn(
     let cm = mods
         .into_iter()
         .next()
-        .ok_or(Fallback("module missing for comp_req"))?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     let mut reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     reqs.retain(|r| r.id != tag_id);
     if let CompReqOp::Set {
@@ -1333,7 +1360,7 @@ async fn reevaluate_stale_progressions(
             return Ok(());
         };
         for prog in mdb::stale_module_progressions(pool, cm_id).await? {
-            let uid = prog.user_id.ok_or_else(|| Fallback::after_write(Fallback("progression without user")))?;
+            let uid = prog.user_id.ok_or(Fallback::AFTER_WRITE)?;
             if mdb::concluded_enrollment_user(pool, course.id, uid).await? {
                 if prog.current != Some(true) {
                     mdb::mark_progression_current(pool, prog.id).await?;

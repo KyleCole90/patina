@@ -2146,8 +2146,10 @@ pub async fn estimated_durations_batch(
     }
     sqlx::query_as(
         "SELECT id,
-                EXTRACT(EPOCH FROM duration)::bigint AS duration_secs,
-                (EXTRACT(YEAR FROM duration) <> 0 OR EXTRACT(MONTH FROM duration) <> 0) AS has_ym,
+                (EXTRACT(EPOCH FROM duration)
+                 - EXTRACT(YEAR FROM duration) * 648
+                 + EXTRACT(MONTH FROM duration) * 37746)::bigint AS duration_secs,
+                false AS has_ym,
                 content_tag_id, assignment_id, attachment_id, quiz_id, wiki_page_id, discussion_topic_id
          FROM public.estimated_durations
          WHERE content_tag_id = ANY($1)
@@ -2645,7 +2647,7 @@ pub async fn insert_context_module(
     pool: &PgPool,
     course_id: i64,
     root_account_id: i64,
-    name: &str,
+    name: Option<&str>,
     position: i32,
     unlock_at: Option<NaiveDateTime>,
     require_sequential_progress: Option<bool>,
@@ -6465,17 +6467,29 @@ pub async fn upsert_module_override_students(
 }
 
 
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1);
+    for ch in prefix.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 /// `Assignment.active.for_course(course_id).starting_with_title(prefix).pluck(:title)`.
 pub async fn active_assignment_titles_starting_with(
     pool: &PgPool,
     course_id: i64,
     prefix: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let pattern = format!("{prefix}%");
+    let pattern = escape_like_prefix(prefix);
     sqlx::query_scalar(
         "SELECT title FROM public.assignments
          WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' AND type = 'Assignment'
-           AND title ILIKE $2",
+           AND title ILIKE $2 ESCAPE '\\'",
     )
     .bind(course_id)
     .bind(pattern)
@@ -6515,13 +6529,24 @@ pub async fn module_tag_id_positions(pool: &PgPool, module_id: i64) -> Result<Ve
 /// `ContextModule.not_deleted.where(context_id:).starting_with_name(prefix).pluck(:name)`
 /// (no `context_type` filter, as in Rails).
 pub async fn module_names_starting_with(pool: &PgPool, context_id: i64, prefix: &str) -> Result<Vec<String>, sqlx::Error> {
-    let pattern = format!("{prefix}%");
+    let pattern = escape_like_prefix(prefix);
     sqlx::query_scalar(
         "SELECT name FROM public.context_modules
-         WHERE context_id = $1 AND workflow_state <> 'deleted' AND name ILIKE $2 AND name IS NOT NULL",
+         WHERE context_id = $1 AND workflow_state <> 'deleted' AND name ILIKE $2 ESCAPE '\\' AND name IS NOT NULL",
     )
     .bind(context_id)
     .bind(pattern)
+    .fetch_all(pool)
+    .await
+}
+
+/// `DiscussionTopic#posters`: distinct user_ids with active entries on a topic.
+pub async fn discussion_topic_poster_ids(pool: &PgPool, topic_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.discussion_entries
+         WHERE discussion_topic_id = $1 AND workflow_state = 'active' AND user_id IS NOT NULL",
+    )
+    .bind(topic_id)
     .fetch_all(pool)
     .await
 }

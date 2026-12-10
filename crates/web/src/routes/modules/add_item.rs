@@ -24,6 +24,7 @@ use super::{
     jwt_encryption_key, parse_id, require_web_user, wants_json, web_json,
     web_status_json, web_unauthorized, web_unauthorized_in,
 };
+use crate::api::params::Param;
 use crate::api::{ApiError, Call, Fallback};
 
 /// `String#underscore` for the item type names the add-item dialogs send.
@@ -155,12 +156,32 @@ pub(crate) async fn add_item_action(
     // `launch_dimensions` -> `params[:item][:link_settings]`, which only the tool branch of
     // `ContextModule#add_item` stores.
     let link_settings = if is_tool && call.params.has("item[iframe]") {
-        if call.params.get("item[iframe]").is_some() {
-            return Err(Fallback("add_item non-hash iframe param"));
+        match call.params.value("item[iframe]") {
+            Some(Param::Hash(_)) => {
+                let w = call.params.get("item[iframe][width]");
+                let h = call.params.get("item[iframe][height]");
+                Some(json!({ "selection_width": w, "selection_height": h }).to_string())
+            }
+            None | Some(Param::Null | Param::Bool(false)) => None,
+            Some(Param::Str(_) | Param::List(_)) => {
+                return Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion of Symbol into Integer".into(),
+                ));
+            }
+            Some(v @ Param::Num(_)) if matches!(crate::api::raised::receiver(v), "an instance of Integer") => {
+                return Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion of Symbol into Integer".into(),
+                ));
+            }
+            Some(other) => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method '[]' for {}", crate::api::raised::receiver(other)),
+                ));
+            }
         }
-        let w = call.params.get("item[iframe][width]");
-        let h = call.params.get("item[iframe][height]");
-        Some(json!({ "selection_width": w, "selection_height": h }).to_string())
     } else {
         None
     };
@@ -332,8 +353,8 @@ pub(crate) async fn add_item_action(
     // write-safety: every error arm below answers the 500 itself
     match render_added(&call, &course, &cm, &mut perm, tag_id, me, now).await {
         Ok(res) => Ok(res),
-        Err(Fallback(reason)) => {
-            tracing::error!(reason, tag_id, "add_item render failed after write");
+        Err(fb) => {
+            tracing::error!(reason = fb.0, tag_id, "add_item render failed after write");
             Ok(call.error(ApiError::Status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)))
         }
     }
@@ -387,7 +408,7 @@ pub(super) async fn added_tag_json(
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("add_item tag reload"))?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     let all_mods = mdb::course_modules(pool, course.id, true).await?;
     let data = load_fragment_data(
         pool,

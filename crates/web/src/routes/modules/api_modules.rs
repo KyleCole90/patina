@@ -167,40 +167,64 @@ async fn relock_action(
         }
     }
 
-    // In test_mode, `delay_if_production` runs `evaluate_all_progressions` synchronously
-    // when any unlocked progression exists; fall back only in that case.
-    if call.ctx.app.test_mode && mdb::module_has_unlocked_progressions(pool, &to_relock).await? {
-        return Err(Fallback("relock_progressions test_mode sync evaluate"));
-    }
-
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
     let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
 
     let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+    let mut inline_eval_mods: Vec<i64> = Vec::new();
     for &mid in &to_relock {
         let affected = mdb::relock_module_progressions(&mut conn, mid).await?;
-        if affected > 0 && !call.ctx.app.test_mode {
-            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-                canvas_jobs::ruby::PerformableMethod::on_record(
-                    "ContextModule",
-                    mid,
-                    "evaluate_all_progressions",
-                ),
-            );
-            let opts = canvas_jobs::ruby::RubyOptions {
-                strand: canvas_jobs::queue::Strand::N(
-                    "evaluate_module_progressions".into(),
-                    Some(to_gid(course.id).to_string()),
-                ),
-                singleton: Some(format!("evaluate_module_progressions:{}", to_gid(mid))),
-                shard_id: shard_opt,
-                ..canvas_jobs::ruby::RubyOptions::default()
-            };
-            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        if affected > 0 {
+            if call.ctx.app.test_mode {
+                inline_eval_mods.push(mid);
+            } else {
+                let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                    canvas_jobs::ruby::PerformableMethod::on_record(
+                        "ContextModule",
+                        mid,
+                        "evaluate_all_progressions",
+                    ),
+                );
+                let opts = canvas_jobs::ruby::RubyOptions {
+                    strand: canvas_jobs::queue::Strand::N(
+                        "evaluate_module_progressions".into(),
+                        Some(to_gid(course.id).to_string()),
+                    ),
+                    singleton: Some(format!("evaluate_module_progressions:{}", to_gid(mid))),
+                    shard_id: shard_opt,
+                    ..canvas_jobs::ruby::RubyOptions::default()
+                };
+                canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
+        }
+    }
+    drop(conn);
+    for mid in inline_eval_mods {
+        if let Some(m) = all_mods.iter().find(|m| m.id == mid) {
+            for prog in mdb::stale_module_progressions(pool, mid)
                 .await
-                .map_err(Fallback::after_write)?;
+                .map_err(Fallback::after_write)?
+            {
+                let uid = prog.user_id.ok_or(Fallback::AFTER_WRITE)?;
+                if mdb::concluded_enrollment_user(pool, course.id, uid)
+                    .await
+                    .map_err(Fallback::after_write)?
+                {
+                    if prog.current != Some(true) {
+                        mdb::mark_progression_current(pool, prog.id)
+                            .await
+                            .map_err(Fallback::after_write)?;
+                    }
+                    continue;
+                }
+                super::progression::evaluate_existing(pool, &mut perm, &course, m, prog, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
         }
     }
 
@@ -284,10 +308,19 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
     let inc_durations = includes.iter().any(|s| s == "estimated_durations");
     let search_term = call.params.get("search_term").filter(|s| !s.is_empty());
 
-    // SearchTermHelper.validate_search_term rejects <2 chars or >255 chars? Wait: handle short terms in Rails
+    // SearchTermHelper.validate_search_term rejects < 2 chars (`SearchTermTooShortError`).
     if let Some(st) = search_term {
-        if st.chars().count() < 2 || st.chars().count() > 255 {
-            return Err(Fallback("search_term validation"));
+        if st.chars().count() < 2 {
+            return Ok(call.error(ApiError::Json(
+                axum::http::StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "errors": [{
+                        "field": "search_term",
+                        "code": "invalid",
+                        "message": "2 or more characters is required"
+                    }]
+                }),
+            )));
         }
     }
 
@@ -573,7 +606,7 @@ async fn show_action(
                 only: None,
             })
             .map_err(Fallback::from)?
-            .ok_or(Fallback("module_json returned nil"))
+            .ok_or(Fallback::AFTER_WRITE)
         })
         .await?;
 
@@ -883,96 +916,30 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
         })));
     }
 
-    // Sync publish / unpublish: handle when `skip_content_tags` is true or all tags are simple
-    // (SubHeader / ExternalUrl with no underlying asset state to sync).
     let target_state = if event == "publish" { "active" } else { "unpublished" };
-    let mut tags_to_update: Vec<i64> = Vec::new();
-    // `ContentTag#trigger_publish!` / `trigger_unpublish!` for wiki page tags: the tag
-    // follows the event, then `update_asset_workflow_state!` syncs the page and its
-    // other tags. Page tag ids are kept to check that no page is visited twice.
-    let mut page_syncs: Vec<(i64, canvas_db::pages_store::WikiPageRow)> = Vec::new();
+    let want_pub = event == "publish";
+    let mut all_tag_ops: Vec<super::api_modules_writes::TagPublishOp> = Vec::new();
     if !skip_content_tags {
         for cm in &found_mods {
             let tags = mdb::module_non_deleted_tags(pool, cm.id).await?;
-            for tag in tags {
-                let ct = tag.content_type_str();
-                if matches!(ct, "ContextModuleSubHeader" | "ExternalUrl") {
-                    if tag.workflow_state != target_state {
-                        tags_to_update.push(tag.id);
-                    }
-                    continue;
-                }
-                if ct != "WikiPage" {
-                    return Err(Fallback("batch_update_context_modules content item sync"));
-                }
-                let (Some(wid), Some(pid)) = (course.wiki_id, tag.content_id) else {
-                    return Err(Fallback("batch_update_context_modules content item sync"));
-                };
-                let Some(page) =
-                    canvas_db::pages_store::find_page_by_id(pool, wid, pid, true).await?
-                else {
-                    return Err(Fallback("batch_update_context_modules content item sync"));
-                };
-                if page.publish_at.is_some()
-                    || page.assignment_id.is_some()
-                    || page_syncs.iter().any(|(_, p)| p.id == page.id)
-                {
-                    return Err(Fallback("batch_update_context_modules content item sync"));
-                }
-                let can_change = event == "publish" || {
-                    let front = mdb::wiki_front_page_url(pool, wid).await?;
-                    !(front.is_some() && front == page.url)
-                };
-                let was = if tag.workflow_state == "active" { "active" } else { "unpublished" };
-                let tag_state = match (event, tag.workflow_state.as_str()) {
-                    ("publish", "unpublished") => "active",
-                    ("unpublish", "active") if can_change => "unpublished",
-                    _ => was,
-                };
-                if tag_state != tag.workflow_state {
-                    tags_to_update.push(tag.id);
-                }
-                let page_pub = page.workflow_state == "active";
-                let sync_page = match tag_state {
-                    "active" => !page_pub,
-                    "unpublished" => page_pub && can_change,
-                    _ => false,
-                };
-                if sync_page {
-                    page_syncs.push((tag.id, page));
-                }
-            }
+            let ops = super::api_modules_writes::plan_module_tags_publish(pool, &perm, &course, &tags, want_pub).await?;
+            all_tag_ops.extend(ops);
         }
     }
 
-    // `publish_items!` saves each tag through `update_course_pace_module_items`
-    if !skip_content_tags
-        && super::course_has_course_paces_setting(&course)
-        && mdb::course_has_published_paces(pool, course.id).await?
-    {
-        return Err(Fallback("batch_update_context_modules with course_paces"));
-    }
     let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     for cm in &found_mods {
         if cm.workflow_state != target_state {
             mdb::update_module_workflow_state(&mut tx, cm.id, target_state, now).await?;
         }
     }
-    for tid in tags_to_update {
-        mdb::update_tag_workflow_state(&mut tx, tid, target_state, now).await?;
-    }
-    // `publish_items!(progress: nil)` passes no user, so the page keeps its user.
-    {
-        for (tag_id, page) in &page_syncs {
-            let state = if page.workflow_state == "active" { "unpublished" } else { "active" };
-            super::api_items_writes::apply_wiki_publish(
-                &mut tx, course.id, None, page, *tag_id, state, now,
-            )
-            .await?;
-        }
-    }
+    let saved_tags =
+        super::api_modules_writes::apply_tag_publish_ops(&mut *tx, &course, None, all_tag_ops, now).await?;
     mdb::touch_course_conn(&mut tx, course.id, now).await?;
     tx.commit().await?;
+    if !saved_tags.is_empty() {
+        super::course_paces::after_tag_saves(pool, &course, &saved_tags, now).await?;
+    }
 
     Ok(call.json(serde_json::json!({
         "completed": found_ids,
@@ -1027,12 +994,9 @@ async fn duplicate_action(
     for t in &tags {
         let quiz = match (t.content_type_str(), t.content_id) {
             ("Quizzes::Quiz", _) => true,
-            ("Assignment", Some(aid)) => {
-                let a = mdb::add_item_asset(pool, course.id, "assignment", aid)
-                    .await?
-                    .ok_or(Fallback("module duplicate deleted assignment content"))?;
-                a.submission_types.as_deref() == Some("online_quiz")
-            }
+            ("Assignment", Some(aid)) => mdb::add_item_asset(pool, course.id, "assignment", aid)
+                .await?
+                .is_some_and(|a| a.submission_types.as_deref() == Some("online_quiz")),
             _ => false,
         };
         if quiz {
@@ -1108,7 +1072,7 @@ async fn duplicate_module_rows(
         pool,
         course.id,
         course.root_account_id,
-        &name,
+        Some(&name),
         max_pos + 1,
         None,
         old.require_sequential_progress,
@@ -1174,8 +1138,8 @@ async fn duplicate_module_rows(
             }
             Ok(call.json(body))
         }
-        Err(Fallback(reason)) => {
-            tracing::error!(reason, module = created.id, "module duplicate render failed after write");
+        Err(fb) => {
+            tracing::error!(reason = fb.0, module = created.id, "module duplicate render failed after write");
             Ok(call.error(ApiError::Status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)))
         }
     }
@@ -1234,7 +1198,7 @@ pub(crate) async fn render_single_module_json(
                 only: None,
             })
             .map_err(Fallback::from)?
-            .ok_or(Fallback("module_json returned nil"))
+            .ok_or(Fallback::AFTER_WRITE)
         })
         .await?;
     Ok(call.json(Value::Object(obj?)))
