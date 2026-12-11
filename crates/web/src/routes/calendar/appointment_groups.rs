@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 use super::events_api::load_render_data;
 use super::json::{EventJsonOpts, appointment_group_json, calendar_event_json};
 use super::{
-    CalPerm, ContextRef, Outcome, ag_participant_type, ag_rights, collation_key,
+    CalPerm, ContextRef, Outcome, ag_participant_type, ag_rights, icu_ranks,
     course_concluded, ensure_single_shard, invalid_page, param_strings, parse_id,
     require_user, unauthorized, user_appointment_context_codes,
     user_manageable_appointment_context_codes,
@@ -589,7 +589,14 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 return Err(Fallback("invalid group_category sub_context"));
             };
             if gc.context_type.as_deref() != Some("Course") || gc.context_id != Some(courses[0].id) {
-                return Err(Fallback("group_category wrong course"));
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": { "appointment_group_sub_contexts": [{
+                        "attribute": "appointment_group_sub_contexts",
+                        "message": "is invalid",
+                        "type": "invalid",
+                    }] } }),
+                )));
             }
             ag_sub_rows.push(("GroupCategory".into(), gc.id, sub_codes[0].clone()));
         } else {
@@ -612,7 +619,14 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                         return Err(Fallback("invalid course_section sub_context"));
                     };
                     if !course_ids.contains(&sec.course_id) {
-                        return Err(Fallback("course_section not in AG courses"));
+                        return Ok(call.error(ApiError::Json(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "errors": { "appointment_group_sub_contexts": [{
+                                "attribute": "appointment_group_sub_contexts",
+                                "message": "is invalid",
+                                "type": "invalid",
+                            }] } }),
+                        )));
                     }
                     ag_sub_rows.push(("CourseSection".into(), sec.id, sc.clone()));
                 }
@@ -818,6 +832,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     };
 
     let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
+    let orig_ag = ag.clone();
     let ag_r = data.ag_rights.get(&ag.id);
     if !ag_r.is_some_and(|r| r.update) {
         return Ok(unauthorized(&call));
@@ -855,29 +870,57 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     }
     let found: HashSet<i64> = cdb::courses_by_ids(pool, &new_course_ids).await?.iter().map(|c| c.id).collect();
     new_course_ids.retain(|cid| found.contains(cid));
+    let group_category_only =
+        old_subs.len() == 1 && old_subs[0].sub_context_type.as_deref() == Some("GroupCategory");
+    if group_category_only {
+        new_course_ids.clear();
+    }
+    let old_course_ids: Vec<i64> = old_ctxs
+        .iter()
+        .filter(|c| c.context_type.as_deref() == Some("Course"))
+        .filter_map(|c| c.context_id)
+        .collect();
+    let all_course_ids: Vec<i64> = old_course_ids
+        .iter()
+        .chain(new_course_ids.iter())
+        .copied()
+        .collect();
     let sub_codes = param_strings(&call.params, "appointment_group[sub_context_codes]");
+    let mut new_sub_rows: Vec<(String, i64, String)> = Vec::new();
     if !sub_codes.is_empty() {
-        let old_course_ids: Vec<i64> = old_ctxs
-            .iter()
-            .filter(|c| c.context_type.as_deref() == Some("Course"))
-            .filter_map(|c| c.context_id)
-            .collect();
         let old_sections: HashSet<String> = cdb::all_sections_for_courses(pool, &old_course_ids)
             .await?
             .iter()
             .map(|s| format!("course_section_{}", s.id))
             .collect();
-        let adds_sub = sub_codes.iter().any(|c| {
-            !old_subs.iter().any(|s| s.sub_context_code.as_deref() == Some(c.as_str())) && !old_sections.contains(c)
-        });
-        if adds_sub {
-            return Err(Fallback("appointment_group sub context update"));
+        let existing_sub_codes: HashSet<&str> = old_subs
+            .iter()
+            .filter_map(|s| s.sub_context_code.as_deref())
+            .collect();
+        for sc in &sub_codes {
+            if existing_sub_codes.contains(sc.as_str()) || old_sections.contains(sc) {
+                continue;
+            }
+            if let Some(rest) = sc.strip_prefix("course_section_") {
+                let sid = parse_id(rest)?;
+                let Some(sec) = cdb::sections_by_ids(pool, &[sid]).await?.pop() else {
+                    return Err(Fallback("invalid course_section sub_context"));
+                };
+                if !all_course_ids.contains(&sec.course_id) {
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "errors": { "appointment_group_sub_contexts": [{
+                            "attribute": "appointment_group_sub_contexts",
+                            "message": "is invalid",
+                            "type": "invalid",
+                        }] } }),
+                    )));
+                }
+                if !new_sub_rows.iter().any(|(_, _, code)| code == sc) {
+                    new_sub_rows.push(("CourseSection".into(), sec.id, sc.clone()));
+                }
+            }
         }
-    }
-    let group_category_only =
-        old_subs.len() == 1 && old_subs[0].sub_context_type.as_deref() == Some("GroupCategory");
-    if group_category_only {
-        new_course_ids.clear();
     }
 
     let publish = call.params.get("appointment_group[publish]") == Some("1");
@@ -956,7 +999,12 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
             let mut ids: Vec<i64> = old_ctxs.iter().filter(|c| c.context_type.as_deref() == Some("Course")).filter_map(|c| c.context_id).collect();
             ids.extend(new_course_ids.iter().copied());
             let subs = data.ag_sub_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
-            let (sec_ids, gc) = ag_sub_parts(pool, subs).await?;
+            let (mut sec_ids, gc) = ag_sub_parts(pool, subs).await?;
+            for (st, sid, _) in &new_sub_rows {
+                if st == "CourseSection" && !sec_ids.contains(sid) {
+                    sec_ids.push(*sid);
+                }
+            }
             plan_ag_notice(&call, &ids, &sec_ids, gc, kind).await?
         }
         None => None,
@@ -966,6 +1014,9 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     let ag_ctxs = old_ctxs;
     for cid in &new_course_ids {
         cdb::insert_appointment_group_context(pool, ag.id, "Course", *cid, &format!("course_{cid}"), now).await?;
+    }
+    for (st, sid, sc) in &new_sub_rows {
+        cdb::insert_appointment_group_sub_context(pool, ag.id, st, *sid, sc, now).await?;
     }
     let ecc = old_codes
         .iter()
@@ -1028,7 +1079,23 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     ag.start_at = all_starts.min();
     ag.end_at = all_ends.max();
 
-    let updated = cdb::update_appointment_group(pool, &ag, now).await?;
+    let ag_changed = ag.workflow_state != orig_ag.workflow_state
+        || ag.title != orig_ag.title
+        || ag.description != orig_ag.description
+        || ag.location_name != orig_ag.location_name
+        || ag.location_address != orig_ag.location_address
+        || ag.participants_per_appointment != orig_ag.participants_per_appointment
+        || ag.max_appointments_per_participant != orig_ag.max_appointments_per_participant
+        || ag.min_appointments_per_participant != orig_ag.min_appointments_per_participant
+        || ag.participant_visibility != orig_ag.participant_visibility
+        || ag.allow_observer_signup != orig_ag.allow_observer_signup
+        || ag.start_at != orig_ag.start_at
+        || ag.end_at != orig_ag.end_at;
+    let updated = if ag_changed {
+        cdb::update_appointment_group(pool, &ag, now).await?
+    } else {
+        ag
+    };
     // update_appointments: a context change rewrites every slot's root account and contexts
     if new_course_ids.is_empty() {
         cdb::sync_appointment_group_events(pool, &updated, None, None).await?;
@@ -1275,7 +1342,8 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
             Param::Str(c) => Some(c.clone()),
             _ => return Err(Fallback("appointment_group users context_code")),
         },
-        Some(_) => return Err(Fallback("appointment_group users normalize_recipients with context_code")),
+        Some(Param::List(_)) => None,
+        Some(_) => return Err(Fallback("appointment_group users context_code")),
     };
     let id = parse_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
@@ -1327,23 +1395,26 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
     // Load users and sort by (ICU(sortable_name), id)
     let user_rows = cdb::users_by_ids(pool, &student_ids).await?;
     // Filter out fake_student (normalize_recipients filters out test students)
-    let mut keyed: Vec<(Vec<u8>, i64)> = Vec::new();
-    for u in &user_rows {
-        let prefs = canvas_policy::facts::Settings::parse(u.preferences.as_deref());
-        if prefs.truthy("fake_student") {
-            continue;
-        }
-        let k = collation_key(u.sortable_name.as_deref().unwrap_or(""))
-            .ok_or(Fallback("user sortable_name ICU sort key"))?;
-        keyed.push((k, u.id));
-    }
+    let kept_users: Vec<_> = user_rows
+        .iter()
+        .filter(|u| {
+            let prefs = canvas_policy::facts::Settings::parse(u.preferences.as_deref());
+            !prefs.truthy("fake_student")
+        })
+        .collect();
+    let names: Vec<String> = kept_users
+        .iter()
+        .map(|u| u.sortable_name.as_deref().unwrap_or("").to_string())
+        .collect();
+    let ranks = icu_ranks(pool, &names).await?;
+    let mut keyed: Vec<(usize, i64)> = ranks
+        .into_iter()
+        .zip(kept_users.iter().map(|u| u.id))
+        .collect();
     if let Some(code) = context_code.as_deref().filter(|_| !keyed.is_empty()) {
         use crate::routes::inbox::address_book::AddressBook;
         use crate::routes::inbox::conversations::normalize_recipients;
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("site_admin lookup"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         let mut ab = AddressBook::load(&call, viewer_id, &[], &[]).await?;
         let raw: Vec<String> = keyed.iter().map(|(_, id)| id.to_string()).collect();
         let kept: HashSet<i64> =
@@ -1437,24 +1508,31 @@ async fn groups_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         .filter_map(|s| s.sub_context_id)
         .collect();
     // `possible_participants` sorts by `[Canvas::ICU.collation_key(name), id]`
-    // (`collation_key(nil)` is nil: all-nil names sort by id; Ruby can't
-    // compare nil with a key, so a mix goes to Rails)
-    let mut keyed = Vec::new();
-    for g in cdb::groups_in_categories(pool, &cat_ids).await? {
-        let key = match g.name.as_deref() {
-            None => None,
-            Some(n) => Some(
-                canvas_core::icu_collation::collation_key(n)
-                    .ok_or(Fallback("appointment group groups name outside ICU table"))?,
-            ),
-        };
-        keyed.push((key, g));
+    // (`collation_key(nil)` is nil: all-nil names sort by id; Ruby raises
+    // ArgumentError when comparing nil with a sort key string).
+    let raw_groups = cdb::groups_in_categories(pool, &cat_ids).await?;
+    let has_nil = raw_groups.iter().any(|g| g.name.is_none());
+    let has_named = raw_groups.iter().any(|g| g.name.is_some());
+    if has_nil && has_named {
+        return Err(Fallback::raised(
+            "ArgumentError",
+            "comparison of Array with Array failed".into(),
+        ));
     }
-    if keyed.iter().any(|k| k.0.is_none()) && keyed.iter().any(|k| k.0.is_some()) {
-        return Err(Fallback("appointment group groups nil and named"));
-    }
-    keyed.sort_by(|a, b| (&a.0, a.1.id).cmp(&(&b.0, b.1.id)));
-    let groups: Vec<_> = keyed.into_iter().map(|(_, g)| g).collect();
+    let groups: Vec<_> = if has_nil {
+        let mut g = raw_groups;
+        g.sort_by_key(|x| x.id);
+        g
+    } else {
+        let names: Vec<String> = raw_groups
+            .iter()
+            .map(|g| g.name.as_deref().unwrap_or("").to_string())
+            .collect();
+        let ranks = icu_ranks(pool, &names).await?;
+        let mut keyed: Vec<(usize, _)> = ranks.into_iter().zip(raw_groups).collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        keyed.into_iter().map(|(_, g)| g).collect()
+    };
     let registered_ids: HashSet<i64> = data
         .ag_all_reservations
         .get(&ag.id)

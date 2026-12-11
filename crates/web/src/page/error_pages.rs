@@ -168,7 +168,7 @@ pub async fn exception_page(
         team: "unknown".to_string(),
         in_context: false,
     };
-    raised_page(app, parts, body, raise, path_parameters, false).await
+    raised_page(app, parts, body, raise, path_parameters, false, None).await
 }
 
 /// [`crate::api::Fallback::RAISED`]: the 500 Rails answers for the exception
@@ -177,6 +177,7 @@ pub async fn exception_page(
 /// context's shell so the 500 page carries its navigation and `js_env`; false
 /// for an error Rails can't have ([`crate::api::Fallback::TEMPLATE_ERROR`]).
 pub(crate) async fn raised(app: &AppState, parts: Parts, body: Body, context_to_rails: bool) -> Response {
+    let at = crate::after_write::take_error_at();
     let raise = crate::after_write::page_raise(&parts);
     let Some(raise) = raise.filter(|_| !parts.uri.path().starts_with("/api/")) else {
         return crate::after_write::respond(app, &parts, body).await;
@@ -185,7 +186,7 @@ pub(crate) async fn raised(app: &AppState, parts: Parts, body: Body, context_to_
         use axum::response::IntoResponse;
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let mut res = raised_page(app.clone(), parts, bytes, raise, &[], context_to_rails).await;
+    let mut res = raised_page(app.clone(), parts, bytes, raise, &[], context_to_rails, at).await;
     // the rescue renders on a fresh response: `no-cache`, no `Pragma`
     res.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
     res.headers_mut().remove(header::PRAGMA);
@@ -229,6 +230,7 @@ async fn raised_page(
     raise: crate::after_write::PageRaise,
     path_parameters: &'static [(&'static str, &'static str)],
     with_context: bool,
+    error_at: Option<ErrorAt>,
 ) -> Response {
     let crate::after_write::PageRaise { class, message, meta_headers, team, in_context } = raise;
     let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -277,10 +279,16 @@ async fn raised_page(
             Some(_) => crate::page::Shell::load(&req).await?,
             None => crate::page::Shell::load_anonymous(&req).await?,
         };
-        let layout = if with_context && in_context {
-            if let Some(ctx) = resolve_route_context(&req, &routed).await? {
-                let at = ErrorAt { ctx: Some(ctx), ..ErrorAt::default() };
+        let layout = if with_context {
+            if let Some(at) = error_at.filter(|a| a.ctx.is_some()) {
                 context_layout(&req, &shell, &parts2.headers, at).await?
+            } else if in_context {
+                if let Some(ctx) = resolve_route_context(&req, &routed).await? {
+                    let at = ErrorAt { ctx: Some(ctx), ..ErrorAt::default() };
+                    context_layout(&req, &shell, &parts2.headers, at).await?
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -950,7 +958,12 @@ async fn context_layout(
     Ok(match at.ctx {
         None => None,
         Some(("Course", id)) => {
-            let c = CourseShell::load_any_root(req, shell, id, &[]).await?;
+            let load = crate::page::context::LoadOpts {
+                any_root: true,
+                defer_badge: at.no_badge,
+                ..Default::default()
+            };
+            let c = CourseShell::load_opts(req, shell, id, &[], load).await?;
             let student_view_button =
                 (at.student_view && c.can("use_student_view")).then(|| format!("/courses/{id}/student_view/1"));
             Some(Box::new(move |p| c.page(crate::page::Page { student_view_button, ..p })))

@@ -427,9 +427,15 @@ pub(crate) async fn render_assignment_events_for_user(
         }
         if include_submission {
             for (aid, list) in by_asg {
-                // Ruby: `subs.max_by(&:submitted_at)` (note: if any nil, fallback if >1)
-                if list.len() > 1 && list.iter().any(|(_, sat)| sat.is_none()) {
-                    return Err(Fallback("multiple submissions with nil submitted_at"));
+                // Ruby: `subs.max_by(&:submitted_at)` raises ArgumentError when mixing nil and Time
+                if list.len() > 1
+                    && list.iter().any(|(_, sat)| sat.is_none())
+                    && list.iter().any(|(_, sat)| sat.is_some())
+                {
+                    return Err(Fallback::raised(
+                        "ArgumentError",
+                        "comparison of ActiveSupport::TimeWithZone with nil failed".into(),
+                    ));
                 }
                 if let Some(&(best_id, _)) = list.iter().max_by_key(|(_, sat)| *sat) {
                     best_sub_by_asg.insert(aid, best_id);
@@ -893,9 +899,15 @@ fn expand_page_assignments(
             if !active_ovs.is_empty() && !admin_courses.contains(&base.context_id) {
                 // An observer following no one: `overrides_for(observer)` (adhoc, section
                 // and course overrides that reach the observer's own enrollments); with
-                // none, the base dates
+                // none (or no user), the base dates
                 let Some(uid) = target_user_id else {
-                    return Err(Fallback("observer assignment overrides in calendar"));
+                    out.push(ExpandedAssignment {
+                        base_id: base.id,
+                        effective: base.clone(),
+                        applied_overrides: vec![],
+                        is_student_override: false,
+                    });
+                    continue;
                 };
                 let my_sections: HashSet<i64> = p
                     .facts
@@ -1522,7 +1534,7 @@ pub(crate) async fn feed_assignments(
         domain_root_account_id: Some(domain_root),
         local: call.ctx.app.test_mode,
     };
-    let Some((stubs, _)) = visible_assignment_stubs(
+    let Some((mut stubs, _)) = visible_assignment_stubs(
         call,
         &flag_env,
         Some(uid),
@@ -1538,9 +1550,7 @@ pub(crate) async fn feed_assignments(
     else {
         return Ok(vec![]);
     };
-    if stubs.len() > 1000 {
-        return Err(Fallback("calendar feed over 1000 assignments"));
-    }
+    stubs.truncate(1000);
 
     let course_ids: Vec<i64> = stubs
         .iter()

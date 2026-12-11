@@ -136,18 +136,21 @@ struct ResolvedCtx {
 }
 
 impl ResolvedCtx {
+    fn error_at(&self) -> crate::page::error_pages::ErrorAt {
+        use crate::page::error_pages::ErrorAt;
+        match self.ctx_ref {
+            ContextRef::Course(id) => ErrorAt::new("Course", id, None),
+            ContextRef::Group(id) => ErrorAt::new("Group", id, None),
+            ContextRef::Account(id) => ErrorAt::new("Account", id, None),
+            ContextRef::User(id) => ErrorAt::new("User", id, None),
+            _ => ErrorAt::default(),
+        }
+    }
+
     /// `CalendarEvent.find` raising inside `@context` (no tab, and no
     /// `rce_js_env` outside `new` and `edit`).
     fn event_nf(&self) -> Fallback {
-        use crate::page::error_pages::ErrorAt;
-        let (kind, id) = self.asset_string.rsplit_once('_').unwrap_or_default();
-        let kind = match kind {
-            "course" => "Course",
-            "group" => "Group",
-            "account" => "Account",
-            _ => return Fallback("calendar_events web event not found in a user"),
-        };
-        Fallback::not_found_at(ErrorAt::new(kind, id.parse().expect("asset_string has an i64 id"), None))
+        Fallback::not_found_at(self.error_at())
     }
 }
 
@@ -360,11 +363,36 @@ fn finish_web(res: Response, xhr: bool) -> Response {
     if xhr { res } else { no_cache(res) }
 }
 
-fn web_unauth(call: &Call, json_fmt: bool, xhr: bool) -> Outcome {
+fn web_unauth(call: &Call, resolved: &ResolvedCtx, json_fmt: bool, xhr: bool) -> Outcome {
     if !json_fmt && !xhr {
-        return Err(Fallback("calendar_events web unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(resolved.error_at()));
     }
     Ok(finish_web(unauthorized(call), xhr))
+}
+
+fn web_validation_errors(title: Option<&str>, comments: Option<&str>) -> Option<Value> {
+    let mut errors = Map::new();
+    if title.is_some_and(|t| t.chars().count() > 255) {
+        errors.insert(
+            "title".into(),
+            json!([{
+                "attribute": "title",
+                "message": "is too long (maximum is 255 characters)",
+                "type": "too_long",
+            }]),
+        );
+    }
+    if comments.is_some_and(|c| c.chars().count() > 255) {
+        errors.insert(
+            "comments".into(),
+            json!([{
+                "attribute": "comments",
+                "message": "is too long (maximum is 255 characters)",
+                "type": "too_long",
+            }]),
+        );
+    }
+    (!errors.is_empty()).then(|| json!({ "errors": errors }))
 }
 
 async fn create_action(
@@ -387,12 +415,21 @@ async fn create_action(
     let Some(resolved) = resolve_context(&call, kind, &raw_ctx, viewer_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    if resolved.deleted_course {
-        return Err(Fallback("calendar_events web deleted course"));
+    // `get_context`: `course_scope = @token ? Course : Course.active`
+    if resolved.deleted_course
+        && call
+            .ctx
+            .login
+            .as_ref()
+            .is_none_or(|l| !matches!(l.source, crate::auth::Source::Token(_)))
+    {
+        return Err(Fallback::NOT_FOUND);
     }
 
-    let Some(Param::Hash(ce_pairs)) = call.params.value("calendar_event") else {
-        return Err(Fallback("calendar_events web missing calendar_event param"));
+    let ce_pairs = match call.params.value("calendar_event") {
+        Some(Param::Hash(h)) => h,
+        None | Some(Param::Null) => return Err(Fallback::parameter_missing_at(resolved.error_at())),
+        Some(other) => return Err(Fallback::no_method_on("permit", other)),
     };
     if let Some(why) = has_complex_cal_params(ce_pairs) {
         return Err(Fallback(why));
@@ -440,7 +477,7 @@ async fn create_action(
         .ask(|p| calendar_event_grants(p, &temp, None, false, Some(UserId(viewer_id)), "create", None))
         .await?;
     if !can_create {
-        return web_unauth(&call, json_fmt, xhr);
+        return web_unauth(&call, &resolved, json_fmt, xhr);
     }
 
     // `LinkedAttachmentHandler` after the save
@@ -452,13 +489,14 @@ async fn create_action(
         Some(resolved.root_account_id),
     )
     .await?;
-    if temp.title.as_deref().is_some_and(|t| t.chars().count() > 255)
-        || temp.comments.as_deref().is_some_and(|c| c.chars().count() > 255)
-    {
+    if let Some(errs) = web_validation_errors(temp.title.as_deref(), temp.comments.as_deref()) {
+        if json_fmt {
+            return Ok(finish_web(
+                call.error(crate::api::ApiError::Json(StatusCode::BAD_REQUEST, errs)),
+                xhr,
+            ));
+        }
         return Err(Fallback("calendar_events web validation error"));
-    }
-    if temp.important_dates || temp.blackout_date {
-        return Err(Fallback("calendar_events web important_dates or blackout_date"));
     }
 
     let user_row = cdb::users_by_ids(pool, &[viewer_id]).await?.pop();
@@ -508,11 +546,11 @@ async fn create_action(
             override_participants_per_appointment: None,
             comments: temp.comments.as_deref(),
             root_account_id: Some(resolved.root_account_id),
-            important_dates: false,
+            important_dates: temp.important_dates,
             rrule: None,
             series_uuid: None,
             series_head: None,
-            blackout_date: false,
+            blackout_date: temp.blackout_date,
             now,
         },
     )
@@ -558,7 +596,8 @@ async fn update_action(
     };
 
     let pool = call.ctx.app.db.default_pool();
-    let id = parse_id(&raw_id)?;
+    let raw_id = raw_id.strip_suffix(".json").unwrap_or(&raw_id);
+    let id = parse_id(raw_id)?;
     let Some(mut event) = cdb::calendar_event_by_id(pool, id).await? else {
         // Rails' rescue: the 404 page, or `render_xhr_exception`'s JSON
         return Err(resolved.event_nf());
@@ -581,16 +620,18 @@ async fn update_action(
         .ask(|p| calendar_event_grants(p, &event, None, false, Some(UserId(viewer_id)), "update", None))
         .await?;
     if !can_update {
-        return web_unauth(&call, json_fmt, xhr);
+        return web_unauth(&call, &resolved, json_fmt, xhr);
     }
 
-    let Some(Param::Hash(ce_pairs)) = call.params.value("calendar_event") else {
-        return Err(Fallback("calendar_events web missing calendar_event param"));
+    let ce_pairs = match call.params.value("calendar_event") {
+        Some(Param::Hash(h)) => h,
+        None | Some(Param::Null) => return Err(Fallback::parameter_missing_at(resolved.error_at())),
+        Some(other) => return Err(Fallback::no_method_on("permit", other)),
     };
     if let Some(why) = has_complex_cal_params(ce_pairs) {
         return Err(Fallback(why));
     }
-    let date_changed = super::events_api::plan_event_date_changed(&call, &raw_id).await?;
+    let date_changed = super::events_api::plan_event_date_changed(&call, raw_id).await?;
 
     let user_row = cdb::users_by_ids(pool, &[viewer_id]).await?.pop();
     let root_tz = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?;
@@ -600,11 +641,7 @@ async fn update_action(
     )?;
 
     if cal_param_has(ce_pairs, "title") {
-        let t = cal_param_str(ce_pairs, "title").map(str::to_string);
-        if t.as_deref().is_some_and(|s| s.chars().count() > 255) {
-            return Err(Fallback("calendar_events web validation error"));
-        }
-        event.title = t;
+        event.title = cal_param_str(ce_pairs, "title").map(str::to_string);
     }
     if cal_param_has(ce_pairs, "description") {
         event.description = sanitize_description(cal_param_str(ce_pairs, "description").map(str::to_string))?;
@@ -616,17 +653,25 @@ async fn update_action(
         event.location_address = cal_param_str(ce_pairs, "location_address").map(str::to_string);
     }
     if cal_param_has(ce_pairs, "comments") {
-        let c = cal_param_str(ce_pairs, "comments").map(str::to_string);
-        if c.as_deref().is_some_and(|s| s.chars().count() > 255) {
-            return Err(Fallback("calendar_events web validation error"));
-        }
-        event.comments = c;
+        event.comments = cal_param_str(ce_pairs, "comments").map(str::to_string);
     }
     if cal_param_has(ce_pairs, "time_zone_edited") {
         event.time_zone_edited = cal_param_str(ce_pairs, "time_zone_edited").map(str::to_string);
     }
-    if cal_param_has(ce_pairs, "important_dates") || cal_param_has(ce_pairs, "blackout_date") {
-        return Err(Fallback("calendar_events web important_dates or blackout_date"));
+    if cal_param_has(ce_pairs, "important_dates") {
+        event.important_dates = cal_param_bool(ce_pairs, "important_dates");
+    }
+    if cal_param_has(ce_pairs, "blackout_date") {
+        event.blackout_date = cal_param_bool(ce_pairs, "blackout_date");
+    }
+    if let Some(errs) = web_validation_errors(event.title.as_deref(), event.comments.as_deref()) {
+        if json_fmt {
+            return Ok(finish_web(
+                call.error(crate::api::ApiError::Json(StatusCode::BAD_REQUEST, errs)),
+                xhr,
+            ));
+        }
+        return Err(Fallback("calendar_events web validation error"));
     }
 
     let dates_touched = cal_param_has(ce_pairs, "start_at")
@@ -742,7 +787,8 @@ async fn destroy_action(
     };
 
     let pool = call.ctx.app.db.default_pool();
-    let id = parse_id(&raw_id)?;
+    let raw_id = raw_id.strip_suffix(".json").unwrap_or(&raw_id);
+    let id = parse_id(raw_id)?;
     let Some(event) = cdb::calendar_event_by_id(pool, id).await? else {
         // Rails' rescue: the 404 page, or `render_xhr_exception`'s JSON
         return Err(resolved.event_nf());
@@ -763,7 +809,7 @@ async fn destroy_action(
         .ask(|p| calendar_event_grants(p, &event, None, false, Some(UserId(viewer_id)), "delete", None))
         .await?;
     if !can_delete {
-        return web_unauth(&call, json_fmt, xhr);
+        return web_unauth(&call, &resolved, json_fmt, xhr);
     }
 
     let now = call.ctx.clock.now_naive();

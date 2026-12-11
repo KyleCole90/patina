@@ -8,10 +8,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use canvas_db::calendar_rows::{self as cdb, AccountCalRow};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
@@ -19,13 +18,13 @@ use serde_json::{Map, Value, json};
 
 use super::json::account_calendar_json;
 use super::{
-    CalPerm, Outcome, collation_key, ensure_single_shard, invalid_page, parse_id,
+    CalPerm, Outcome, ensure_single_shard, icu_ranks, invalid_page, parse_id,
     require_user, unauthorized,
 };
-use crate::api::{self, ApiError, Call, Encoding, Fallback, Page, Params};
-use crate::ctx::{Ctx, CtxError};
+use crate::AppState;
+use crate::api::params::Param;
+use crate::api::{self, ApiError, Call, Fallback, Page};
 use crate::routes::courses::{accept_language, english};
-use crate::{AppState, proxy};
 
 pub async fn index(State(app): State<AppState>, req: Request) -> Response {
     let lang = accept_language(&req);
@@ -75,27 +74,17 @@ pub async fn visible_calendars_count(
 }
 
 /// `PUT /api/v1/accounts/:account_id/account_calendars` takes a JSON array body,
-/// which `api::serve_json` rejects (it expects an object), so we build `Ctx`
-/// directly and parse the JSON array here.
+/// which `api::serve_json_any` files under `_json`.
 pub async fn bulk_update(
     State(app): State<AppState>,
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, 1 << 20).await else {
-        return proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
-    };
-    let outcome = match Ctx::build(&app, &parts).await {
-        Ok(ctx) => bulk_update_inner(ctx, &parts, &bytes, account_id, lang).await,
-        Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
-        Err(e) => return e.into_response(),
-    };
-    match outcome {
-        Ok(res) => res,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
-    }
+    api::serve_json_any(app, req, move |call| {
+        bulk_update_action(call, account_id, lang)
+    })
+    .await
 }
 
 async fn find_active_account(call: &Call, raw: &str) -> Result<Result<AccountCalRow, Response>, Fallback> {
@@ -202,13 +191,13 @@ async fn index_action(call: Call, lang: Option<String>) -> Outcome {
         });
     }
     // Sort by ICU collation key of name
-    let mut keyed: Vec<(Vec<u8>, AccountCalRow)> = Vec::with_capacity(accounts.len());
-    for a in accounts {
-        let k = collation_key(a.name.as_deref().unwrap_or(""))
-            .ok_or(Fallback("account name ICU sort key"))?;
-        keyed.push((k, a));
-    }
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    let names: Vec<String> = accounts
+        .iter()
+        .map(|a| a.name.as_deref().unwrap_or("").to_string())
+        .collect();
+    let ranks = icu_ranks(pool, &names).await?;
+    let mut keyed: Vec<(usize, AccountCalRow)> = ranks.into_iter().zip(accounts).collect();
+    keyed.sort_by_key(|(r, _)| *r);
     let sorted: Vec<AccountCalRow> = keyed.into_iter().map(|(_, a)| a).collect();
 
     let total = sorted.len();
@@ -372,9 +361,9 @@ async fn all_calendars_action(call: Call, raw_account: String, lang: Option<Stri
         ids.extend(cdb::sub_account_ids_recursive(pool, account.id).await?);
         let vis_filter = filter.map(|f| f == "visible");
         let rows = cdb::search_active_accounts(pool, &ids, vis_filter, search_term).await?;
-        sort_accounts_by_name_id(rows)?
+        sort_accounts_by_name_id(pool, rows).await?
     } else {
-        let subs = sort_accounts_by_name_id(cdb::direct_sub_accounts(pool, account.id).await?)?;
+        let subs = sort_accounts_by_name_id(pool, cdb::direct_sub_accounts(pool, account.id).await?).await?;
         let mut all = Vec::with_capacity(1 + subs.len());
         all.push(account.clone());
         all.extend(subs);
@@ -394,14 +383,23 @@ async fn all_calendars_action(call: Call, raw_account: String, lang: Option<Stri
     Ok(api::with_link(call.json(Value::Array(rendered)), &link))
 }
 
-fn sort_accounts_by_name_id(accounts: Vec<AccountCalRow>) -> Result<Vec<AccountCalRow>, Fallback> {
-    let mut keyed: Vec<(Vec<u8>, i64, AccountCalRow)> = Vec::with_capacity(accounts.len());
-    for a in accounts {
-        let k = collation_key(a.name.as_deref().unwrap_or(""))
-            .ok_or(Fallback("account name ICU sort key"))?;
-        let id = a.id;
-        keyed.push((k, id, a));
-    }
+async fn sort_accounts_by_name_id(
+    pool: &canvas_db::PgPool,
+    accounts: Vec<AccountCalRow>,
+) -> Result<Vec<AccountCalRow>, Fallback> {
+    let names: Vec<String> = accounts
+        .iter()
+        .map(|a| a.name.as_deref().unwrap_or("").to_string())
+        .collect();
+    let ranks = icu_ranks(pool, &names).await?;
+    let mut keyed: Vec<(usize, i64, AccountCalRow)> = ranks
+        .into_iter()
+        .zip(accounts)
+        .map(|(r, a)| {
+            let id = a.id;
+            (r, id, a)
+        })
+        .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok(keyed.into_iter().map(|(_, _, a)| a).collect())
 }
@@ -446,41 +444,11 @@ async fn visible_calendars_count_action(
     Ok(call.json(json!({ "count": visible.len() })))
 }
 
-async fn bulk_update_inner(
-    ctx: Ctx,
-    parts: &axum::http::request::Parts,
-    bytes: &[u8],
+async fn bulk_update_action(
+    call: Call,
     raw_account: String,
     lang: Option<String>,
 ) -> Outcome {
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
-        return Err(Fallback("check_pending_otp"));
-    }
-    let params = Params::from_query(parts.uri.query().unwrap_or(""));
-    if params.get("session_token").is_some() {
-        return Err(Fallback("initiate_session_from_token"));
-    }
-    if params.malformed() {
-        return Err(Fallback("param shape Rack refuses"));
-    }
-    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    let submitted = [params.get("authenticity_token"), h("x-csrf-token")];
-    if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-        return Err(Fallback("CSRF token"));
-    }
-    let ct = h("content-type").unwrap_or("");
-    if !ct.starts_with("application/json") {
-        return Err(Fallback("bulk_update non-JSON body"));
-    }
-    let scheme = h("x-forwarded-proto").unwrap_or("http");
-    let host = h("host").unwrap_or("localhost");
-    let call = Call {
-        enc: Encoding::from_headers(&parts.headers),
-        origin: format!("{scheme}://{host}"),
-        ctx,
-        params,
-    };
-
     english(&call, lang.as_deref()).await?;
     let user_id = match require_user(&call)? {
         Ok(id) => id,
@@ -510,12 +478,17 @@ async fn bulk_update_inner(
         return Ok(unauthorized(&call));
     }
 
-    let parsed: Value = serde_json::from_slice(bytes).map_err(|_| Fallback("invalid JSON"))?;
-    let Some(items) = parsed.as_array() else {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "errors": "Expected array of objects" }),
-        )));
+    // `params.permit(_json: %i[id visible auto_subscribe]).to_h[:_json]`:
+    // non-hash entries are dropped when permitting an array of hashes.
+    let items: Vec<&indexmap::IndexMap<String, Param>> = match call.params.value("_json") {
+        Some(Param::List(list)) => list
+            .iter()
+            .filter_map(|p| match p {
+                Param::Hash(h) => Some(h),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     };
     if items.is_empty() {
         return Ok(call.error(ApiError::Json(
@@ -526,34 +499,29 @@ async fn bulk_update_inner(
     let mut parsed_items: Vec<(i64, Option<bool>, Option<bool>)> = Vec::with_capacity(items.len());
     let mut seen_ids: HashSet<i64> = HashSet::new();
     let mut seen_raw: HashSet<String> = HashSet::new();
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({ "errors": "Missing key(s)" }),
-            )));
-        };
+    for obj in items {
         let Some(raw_id) = obj.get("id") else {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
                 json!({ "errors": "Missing key(s)" }),
             )));
         };
-        let raw_key = raw_id.to_string();
+        let raw_val = raw_id.to_json();
+        let raw_key = raw_val.to_string();
         if !seen_raw.insert(raw_key) {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
                 json!({ "errors": "Duplicate IDs" }),
             )));
         }
-        let id = match raw_id {
+        let id = match &raw_val {
             Value::Number(n) => n.as_i64().unwrap_or(0),
             Value::String(s) => api::paginate::ruby_to_i(s),
             _ => 0,
         };
         seen_ids.insert(id);
-        let vis = obj.get("visible").and_then(json_to_opt_bool);
-        let auto = obj.get("auto_subscribe").and_then(json_to_opt_bool);
+        let vis = obj.get("visible").map(Param::to_json).as_ref().and_then(json_to_opt_bool);
+        let auto = obj.get("auto_subscribe").map(Param::to_json).as_ref().and_then(json_to_opt_bool);
         parsed_items.push((id, vis, auto));
     }
 

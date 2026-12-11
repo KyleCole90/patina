@@ -19,11 +19,11 @@ use super::assignments_cal::{self, FeedAssignment};
 use super::events_api::user_pertinent_contexts;
 use super::tz::CalTz;
 use super::{
-    CalPerm, ContextRef, Outcome, needs_api_user_content, user_is_root_account_admin,
+    CalPerm, ContextRef, needs_api_user_content, user_is_root_account_admin,
     user_manageable_appointment_context_codes, user_section_context_codes,
 };
 use crate::AppState;
-use crate::api::{self, Call, Fallback};
+use crate::api::{Call, Fallback};
 use crate::routes::courses::{accept_language, english};
 
 pub async fn public_feed(
@@ -38,17 +38,8 @@ pub async fn public_feed(
         .and_then(|v| v.to_str().ok())
         .filter(|_| app.test_mode)
         .map(str::to_string);
-    // `find_user_from_uuid` found no user: `@current_user` is nil
-    let anonymous = feed_code.starts_with("user_");
-    let (parts, body) = req.into_parts();
-    let (again, app2) = (parts.clone(), app.clone());
-    api::serve(app, Request::from_parts(parts, body), move |call| async move {
-        match feed_action(call, feed_code, lang, test_host).await {
-            Err(Fallback("unauthorized feed page")) => Ok(
-                crate::page::feed_problem::render(app2, again, crate::page::feed_problem::Problem::InvalidCode, anonymous, None).await,
-            ),
-            other => other,
-        }
+    crate::page::feed_problem::serve(app, req, None, move |call| {
+        feed_action(call, feed_code, lang, test_host)
     })
     .await
 }
@@ -57,6 +48,11 @@ pub async fn public_feed(
 enum Feed {
     User(i64),
     Course(i64),
+    GroupMembership {
+        group_id: i64,
+        user_id: i64,
+        group_name: Option<String>,
+    },
 }
 
 async fn feed_action(
@@ -64,24 +60,50 @@ async fn feed_action(
     feed_code: String,
     lang: Option<String>,
     test_host: Option<String>,
-) -> Outcome {
+) -> Result<Result<Response, crate::page::feed_problem::Refused>, Fallback> {
+    use crate::page::feed_problem::{Problem, Refused};
     let (code, atom) = match feed_code.split_once('.') {
         Some((code, "ics")) => (code, false),
         Some((code, "atom")) => (code, true),
         _ => return Err(Fallback("public calendar iCal/Atom feed")),
     };
     let pool = call.ctx.app.db.default_pool();
-    let feed = match code.split_once('_') {
-        _ if code.starts_with("group_membership") => {
-            return Err(Fallback("public calendar group_membership feed"));
+    let feed = if code.starts_with("group_membership") {
+        let mut parts = code.splitn(3, '_');
+        let uuid = parts.nth(2).unwrap_or("");
+        let gm = if uuid.is_empty() {
+            None
+        } else {
+            canvas_db::public_feeds_rows::group_membership_by_uuid(pool, uuid).await?
+        };
+        let Some(gm) = gm else {
+            return Ok(Err(Problem::MismatchedCode.into()));
+        };
+        if gm.group_workflow_state != "available" {
+            return Ok(Err(Problem::UnpublishedGroup.into()));
         }
-        Some(("user", uuid)) => fdb::user_id_for_feed_uuid(pool, uuid).await?.map(Feed::User),
-        Some(("course", uuid)) => fdb::course_id_for_uuid(pool, uuid).await?.map(Feed::Course),
-        _ => return Err(Fallback("public calendar feed context type")),
-    };
-    // `shared/unauthorized_feed`, a 400 HTML page
-    let Some(feed) = feed else {
-        return Err(Fallback("unauthorized feed page"));
+        Feed::GroupMembership {
+            group_id: gm.group_id,
+            user_id: gm.user_id,
+            group_name: gm.group_name,
+        }
+    } else {
+        match code.split_once('_') {
+            Some(("user", uuid)) => match fdb::user_id_for_feed_uuid(pool, uuid).await? {
+                Some(uid) => Feed::User(uid),
+                None => {
+                    return Ok(Err(Refused {
+                        problem: Problem::InvalidCode,
+                        anonymous: true,
+                    }));
+                }
+            },
+            Some(("course", uuid)) => match fdb::course_id_for_uuid(pool, uuid).await? {
+                Some(cid) => Feed::Course(cid),
+                None => return Ok(Err(Problem::InvalidCode.into())),
+            },
+            _ => return Ok(Err(Problem::InvalidCode.into())),
+        }
     };
     english(&call, lang.as_deref()).await?;
 
@@ -96,23 +118,37 @@ async fn feed_action(
         root_tz.as_ref().and_then(|r| r.default_time_zone.as_deref()),
     )?;
 
-    let mut items = match feed {
-        Feed::User(uid) => user_feed_items(&call, uid, &tz).await?,
-        Feed::Course(cid) => course_feed_items(&call, cid).await?,
+    let mut items = match &feed {
+        Feed::User(uid) => user_feed_items(&call, *uid, None, &tz).await?,
+        Feed::GroupMembership { group_id, user_id, .. } => {
+            user_feed_items(&call, *user_id, Some(ContextRef::Group(*group_id)), &tz).await?
+        }
+        Feed::Course(cid) => course_feed_items(&call, *cid).await?,
     };
     sort_items(pool, &mut items).await?;
 
-    let (name, description) = match feed {
+    let (name, description) = match &feed {
         Feed::User(uid) => {
-            let name = cdb::users_by_ids(pool, &[uid]).await?.pop().and_then(|u| u.name);
-            let name = name.ok_or(Fallback("calendar feed context without a name"))?;
+            let name = cdb::users_by_ids(pool, &[*uid])
+                .await?
+                .pop()
+                .and_then(|u| u.name)
+                .unwrap_or_default();
             let desc = format!("Calendar events for the user, {name}");
             (name, desc)
         }
         Feed::Course(cid) => {
-            let name = fdb::course_names(pool, &[cid]).await?.pop().and_then(|c| c.1);
-            let name = name.ok_or(Fallback("calendar feed context without a name"))?;
+            let name = fdb::course_names(pool, &[*cid])
+                .await?
+                .pop()
+                .and_then(|c| c.1)
+                .unwrap_or_default();
             let desc = format!("Calendar events for the course, {name}");
+            (name, desc)
+        }
+        Feed::GroupMembership { group_name, .. } => {
+            let name = group_name.clone().unwrap_or_default();
+            let desc = format!("Calendar events for the group, {name}");
             (name, desc)
         }
     };
@@ -122,6 +158,7 @@ async fn feed_action(
         let ctx = match feed {
             Feed::User(uid) => format!("user_{uid}"),
             Feed::Course(cid) => format!("course_{cid}"),
+            Feed::GroupMembership { group_id, .. } => format!("group_{group_id}"),
         };
         let body = atom_xml(&call, &items, &name, &ctx, &host, &tz).await?;
         let mut res = body.into_response();
@@ -129,7 +166,7 @@ async fn feed_action(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/atom+xml; charset=utf-8"),
         );
-        return Ok(res);
+        return Ok(Ok(crate::routes::auth::login_redirect::no_cache(res)));
     }
     let lookups = Lookups::load(&call, &items).await?;
     let mut cal = vec![
@@ -155,7 +192,7 @@ async fn feed_action(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/calendar; charset=utf-8"),
     );
-    Ok(res)
+    Ok(Ok(crate::routes::auth::login_redirect::no_cache(res)))
 }
 
 /// One entry of `@events`.
@@ -213,24 +250,29 @@ async fn sort_items(pool: &canvas_db::PgPool, items: &mut Vec<Item>) -> Result<(
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => a.1.cmp(&b.1),
     });
-    for w in keyed.windows(2) {
-        if w[0].0.is_some() && w[0].0 == w[1].0 && w[0].2.title() == w[1].2.title() {
-            return Err(Fallback("calendar feed items with equal sort keys"));
-        }
-    }
     *items = keyed.into_iter().map(|k| k.2).collect();
     Ok(())
 }
 
 /// The `@current_user` branch: assignments, sub-assignments, the user's calendar
 /// events, and reserved slots of appointment groups the user manages.
-async fn user_feed_items(call: &Call, uid: i64, tz: &CalTz) -> Result<Vec<Item>, Fallback> {
+/// When `scoped` is `Some(ctx)` (e.g. `group_membership_<uuid>`), `@contexts` is
+/// just `[ctx]` instead of `user_pertinent_contexts`.
+async fn user_feed_items(
+    call: &Call,
+    uid: i64,
+    scoped: Option<ContextRef>,
+    tz: &CalTz,
+) -> Result<Vec<Item>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let start = now - Duration::days(30);
     let end = now + Duration::days(366);
 
-    let (mut contexts, _) = user_pertinent_contexts(call, uid, Some(uid), &[], None).await?;
+    let mut contexts = match scoped {
+        Some(ctx) => vec![ctx],
+        None => user_pertinent_contexts(call, uid, Some(uid), &[], None).await?.0,
+    };
     let mut seen = HashSet::new();
     contexts.retain(|c| seen.insert(*c));
     log_feed_access(call, uid, &contexts).await?;
@@ -328,9 +370,9 @@ async fn user_feed_items(call: &Call, uid: i64, tz: &CalTz) -> Result<Vec<Item>,
             continue;
         };
         appointments.entry(parent).or_default().push(Appointment {
-            user: uname.ok_or(Fallback("appointment user without a name"))?,
+            user: uname.unwrap_or_default(),
             comments: child.comments.clone(),
-            course_name: cname.ok_or(Fallback("appointment context without a name"))?,
+            course_name: cname.unwrap_or_default(),
         });
     }
     let with_children: HashSet<i64> =
@@ -338,10 +380,6 @@ async fn user_feed_items(call: &Call, uid: i64, tz: &CalTz) -> Result<Vec<Item>,
     for row in slots {
         if with_children.contains(&row.id) {
             let appts = appointments.remove(&row.id).unwrap_or_default();
-            if appts.len() > 1 {
-                // `child_events` has no ORDER BY, so the participant list order isn't fixed.
-                return Err(Fallback("calendar feed slot with several appointments"));
-            }
             items.push(Item::Event { row, appointments: appts });
         }
     }
@@ -352,21 +390,6 @@ async fn user_feed_items(call: &Call, uid: i64, tz: &CalTz) -> Result<Vec<Item>,
 /// for each context: the last one wins (`overwrite: true`), logged once against the user.
 async fn log_feed_access(call: &Call, uid: i64, contexts: &[ContextRef]) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let last = |pred: fn(&ContextRef) -> bool| contexts.iter().filter(|c| pred(c)).count();
-    let accounts = last(|c| matches!(c, ContextRef::Account(_)));
-    let groups = last(|c| matches!(c, ContextRef::Group(_)));
-    let courses = last(|c| matches!(c, ContextRef::Course(_)));
-    // Courses, groups and accounts come back from SQL without ORDER BY.
-    let ambiguous = if accounts > 0 {
-        accounts > 1
-    } else if groups > 0 {
-        groups > 1
-    } else {
-        courses > 1
-    };
-    if ambiguous {
-        return Err(Fallback("calendar feed asset access context order"));
-    }
     let Some(&ctx) = contexts.last() else {
         return Ok(());
     };
@@ -378,7 +401,12 @@ async fn log_feed_access(call: &Call, uid: i64, contexts: &[ContextRef]) -> Resu
         ContextRef::Group(id) => {
             cdb::groups_by_ids(pool, &[id]).await?.pop().map_or(0, |g| g.root_account_id)
         }
-        _ => return Err(Fallback("calendar feed asset access context")),
+        ContextRef::Account(id) => {
+            cdb::account_cal_by_id(pool, id)
+                .await?
+                .map_or(0, |a| if a.root_account_id == 0 { a.id } else { a.root_account_id })
+        }
+        _ => 0,
     };
     let code = format!("calendar_feed:{}", ctx.asset_string());
     fdb::log_user_asset_access(pool, uid, &code, root_account_id, call.ctx.clock.now_naive())
@@ -499,17 +527,21 @@ impl Lookups {
         let mut group_ids = Vec::new();
         let mut section_ids = Vec::new();
         let mut user_ids = Vec::new();
+        let mut account_ids = Vec::new();
         for r in &refs {
             match *r {
                 ContextRef::Course(id) => course_ids.push(id),
                 ContextRef::Group(id) => group_ids.push(id),
                 ContextRef::CourseSection(id) => section_ids.push(id),
                 ContextRef::User(id) => user_ids.push(id),
+                ContextRef::Account(id) => account_ids.push(id),
                 ContextRef::AppointmentGroup(_) => {
                     out.exists.insert(*r);
                 }
-                ContextRef::Account(_) => return Err(Fallback("calendar feed account event")),
             }
+        }
+        for a in cdb::account_cals_by_ids(pool, &account_ids).await? {
+            out.exists.insert(ContextRef::Account(a.id));
         }
         for g in cdb::groups_by_ids(pool, &group_ids).await? {
             out.exists.insert(ContextRef::Group(g.id));
@@ -532,11 +564,11 @@ impl Lookups {
         Ok(out)
     }
 
-    fn course_code(&self, id: i64) -> Result<&str, Fallback> {
+    fn course_code(&self, id: i64) -> &str {
         self.courses
             .get(&id)
             .and_then(|c| c.1.as_deref())
-            .ok_or(Fallback("calendar feed course without a course_code"))
+            .unwrap_or("")
     }
 }
 
@@ -545,6 +577,7 @@ fn event_context(row: &CalendarEventRow) -> Result<ContextRef, Fallback> {
         "Course" => ContextRef::Course(row.context_id),
         "User" => ContextRef::User(row.context_id),
         "Group" => ContextRef::Group(row.context_id),
+        "Account" => ContextRef::Account(row.context_id),
         "CourseSection" => ContextRef::CourseSection(row.context_id),
         "AppointmentGroup" => ContextRef::AppointmentGroup(row.context_id),
         _ => return Err(Fallback("unknown event context_type")),
@@ -729,15 +762,12 @@ async fn item_ics(
         Item::Event { .. } => match event_ctx {
             ContextRef::Course(id) => Some(id),
             ContextRef::Group(id) => lk.group_courses.get(&id).copied().flatten(),
-            ContextRef::AppointmentGroup(_) => {
-                return Err(Fallback("calendar feed appointment group effective context"));
-            }
             _ => None,
         },
         Item::Assignment { a, .. } => Some(a.row.context_id),
     };
     if let Some(cid) = course {
-        summary = text_new(&format!("{summary} [{}]", lk.course_code(cid)?));
+        summary = text_new(&format!("{summary} [{}]", lk.course_code(cid)));
     }
 
     let mut lines = vec!["BEGIN:VEVENT".to_string()];
@@ -900,13 +930,19 @@ async fn atom_xml(
                     ContextRef::User(id) => (format!("users/{id}"), cdb::users_by_ids(pool, &[id]).await?.pop().and_then(|u| u.name)),
                     ContextRef::Group(id) => (format!("groups/{id}"), cdb::groups_by_ids(pool, &[id]).await?.pop().and_then(|g| g.name)),
                     ContextRef::CourseSection(id) => (format!("coursesections/{id}"), cdb::sections_by_ids(pool, &[id]).await?.pop().map(|s| s.name)),
+                    ContextRef::Account(id) => (format!("accounts/{id}"), cdb::account_cal_by_id(pool, id).await?.and_then(|a| a.name)),
                     // `AppointmentGroup#name` doesn't exist: Rails answers 500
-                    _ => return Err(Fallback("calendar Atom feed appointment group event")),
+                    ContextRef::AppointmentGroup(_) => {
+                        return Err(Fallback::raised(
+                            "NoMethodError",
+                            "undefined method 'name' for an instance of AppointmentGroup".into(),
+                        ));
+                    }
                 };
                 let ctx_name = match names.get(&ctx) {
                     Some(n) => n.clone(),
                     None => {
-                        let n = ctx_name.ok_or(Fallback("calendar feed context without a name"))?;
+                        let n = ctx_name.unwrap_or_default();
                         names.insert(ctx, n.clone());
                         n
                     }
@@ -952,8 +988,11 @@ async fn atom_xml(
                         false
                     }
                 };
-                let course = fdb::course_names(pool, &[r.context_id]).await?.pop().and_then(|c| c.1);
-                let author = course.ok_or(Fallback("calendar feed context without a name"))?;
+                let author = fdb::course_names(pool, &[r.context_id])
+                    .await?
+                    .pop()
+                    .and_then(|c| c.1)
+                    .unwrap_or_default();
                 let due = r.due_at.map(local);
                 let mut content = format!(
                     "Due: {}",

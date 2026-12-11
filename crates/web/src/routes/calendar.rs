@@ -204,7 +204,15 @@ pub fn routes() -> Router<AppState> {
             ported(post(events_web::course_create)),
         )
         .route(
+            "/courses/{course_id}/calendar_events.json",
+            ported(post(events_web::course_create)),
+        )
+        .route(
             "/groups/{group_id}/calendar_events",
+            ported(post(events_web::group_create)),
+        )
+        .route(
+            "/groups/{group_id}/calendar_events.json",
             ported(post(events_web::group_create)),
         )
         .route(
@@ -212,7 +220,15 @@ pub fn routes() -> Router<AppState> {
             ported(post(events_web::user_create)),
         )
         .route(
+            "/users/{user_id}/calendar_events.json",
+            ported(post(events_web::user_create)),
+        )
+        .route(
             "/accounts/{account_id}/calendar_events",
+            ported(post(events_web::account_create)),
+        )
+        .route(
+            "/accounts/{account_id}/calendar_events.json",
             ported(post(events_web::account_create)),
         )
         .route(
@@ -351,10 +367,73 @@ impl<'a> CalPerm<'a> {
     }
 }
 
+/// Context passed to [`check_limited_access`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LimitedAccessCtx {
+    /// `@context.nil?`: checks `@current_user.student_in_limited_access_account?`.
+    None,
+    /// `@context.is_a?(User)`: checks `@context.student_in_limited_access_account?`.
+    User(i64),
+    /// `@context` is Account/Course/Group/CourseSection with `context_account`: checks
+    /// `context_account.limited_access_for_user?(@current_user)`.
+    Account(i64),
+}
+
+/// Evaluates `User#student_in_limited_access_account?` for `user_id`.
+pub(crate) async fn user_in_limited_access_account(
+    ctx: &crate::ctx::Ctx,
+    user_id: i64,
+) -> Result<bool, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let env = Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let root_target = Target::account(&env, ctx.domain_root_account.id).await?;
+    if !env
+        .feature_enabled(&root_target, "allow_limited_access_for_students")
+        .await?
+    {
+        return Ok(false);
+    }
+    let account_ids = cdb::user_active_student_course_account_ids(pool, user_id).await?;
+    if account_ids.is_empty() {
+        return Ok(false);
+    }
+    let mut scope = GroupScope {
+        accounts: account_ids.iter().copied().map(AccountId).collect(),
+        ..GroupScope::default()
+    };
+    if let Some(sa) = site_admin {
+        scope.accounts.push(AccountId(sa));
+    }
+    scope.accounts.push(AccountId(ctx.domain_root_account.id));
+    let facts = load_groups(pool, &scope).await?;
+    let mut flags = PolicyFlags::new(&ctx.app.flags);
+    let now = ctx.clock.now_naive();
+    let limited = flags
+        .settle(&env, |features| {
+            let p = Policy::new(&facts, features, now);
+            account_ids.iter().any(|&aid| {
+                p.feature_enabled(p.root_of(AccountId(aid)), "allow_limited_access_for_students")
+                    && facts
+                        .accounts
+                        .get(&AccountId(aid))
+                        .is_some_and(|a| a.settings.truthy("enable_limited_access_for_students"))
+            })
+        })
+        .await?;
+    Ok(limited)
+}
+
 /// Checks `check_limited_access_for_students` before_action.
 pub(crate) async fn check_limited_access(
     call: &Call,
-    context_account_id: Option<i64>,
+    ctx: LimitedAccessCtx,
 ) -> Result<Option<Response>, Fallback> {
     let app = &call.ctx.app;
     let pool = app.db.default_pool();
@@ -373,24 +452,51 @@ pub(crate) async fn check_limited_access(
     {
         return Ok(None);
     }
-    let Some(login) = &call.ctx.login else {
-        return Ok(None);
+    let limited = match ctx {
+        LimitedAccessCtx::User(uid) => user_in_limited_access_account(&call.ctx, uid).await?,
+        LimitedAccessCtx::None => match &call.ctx.login {
+            Some(l) => user_in_limited_access_account(&call.ctx, l.user.id).await?,
+            None => false,
+        },
+        LimitedAccessCtx::Account(aid) => match &call.ctx.login {
+            Some(l) => {
+                let scope = GroupScope {
+                    accounts: vec![AccountId(aid)],
+                    ..GroupScope::default()
+                };
+                let mut perm = CalPerm::load(call, &scope).await?;
+                let acct_limited = perm
+                    .ask(|p| {
+                        p.feature_enabled(p.root_of(AccountId(aid)), "allow_limited_access_for_students")
+                            && p.facts
+                                .accounts
+                                .get(&AccountId(aid))
+                                .is_some_and(|a| a.active && a.settings.truthy("enable_limited_access_for_students"))
+                    })
+                    .await?;
+                acct_limited
+                    && cdb::user_active_student_course_account_ids(pool, l.user.id)
+                        .await?
+                        .contains(&aid)
+            }
+            None => false,
+        },
     };
-    if context_account_id.is_some()
-        || !cdb::user_active_student_course_account_ids(pool, login.user.id)
-            .await?
-            .is_empty()
-    {
-        return Err(Fallback("allow_limited_access_for_students"));
+    if limited {
+        Ok(Some(unauthorized(call)))
+    } else {
+        Ok(None)
     }
-    Ok(None)
 }
 
 /// Checks `check_restricted_file_access_for_students` before_action (for create).
 pub(crate) async fn check_restricted_file_access(
     call: &Call,
-) -> Result<(), Fallback> {
-    // Only triggers if root account or course account has restricted_file_access_for_students feature/setting.
+    context_root_account_id: Option<i64>,
+) -> Result<Option<Response>, Fallback> {
+    let Some(login) = &call.ctx.login else {
+        return Ok(None);
+    };
     let app = &call.ctx.app;
     let pool = app.db.default_pool();
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
@@ -401,14 +507,14 @@ pub(crate) async fn check_restricted_file_access(
         domain_root_account_id: Some(call.ctx.domain_root_account.id),
         local: app.test_mode,
     };
-    let root_target = Target::account(&env, call.ctx.domain_root_account.id).await?;
-    if env
-        .feature_enabled(&root_target, "restrict_student_access")
-        .await?
+    let root_id = context_root_account_id.unwrap_or(call.ctx.domain_root_account.id);
+    let root_target = Target::account(&env, root_id).await?;
+    if env.feature_enabled(&root_target, "restrict_student_access").await?
+        && cdb::user_has_student_enrollment(pool, login.user.id).await?
     {
-        return Err(Fallback("restrict_student_access"));
+        return Ok(Some(unauthorized(call)));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Parsed Canvas context reference (`course_123`, `user_5`, `group_9`, `account_1`, `course_section_4`, `appointment_group_7`).
@@ -560,7 +666,7 @@ pub(crate) async fn get_user_pref(
     key: &str,
 ) -> Result<Option<YVal>, Fallback> {
     let root = match user.preferences.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => ryaml::decode(raw).map_err(|_| Fallback("user preferences yaml"))?,
+        Some(raw) if !raw.trim().is_empty() => crate::api::raised::yaml(raw)?,
         _ => return Ok(None),
     };
     let Some(val) = root.get(key) else {
@@ -573,7 +679,7 @@ pub(crate) async fn get_user_pref(
         if ext_raw.trim().is_empty() {
             return Ok(None);
         }
-        let decoded = ryaml::decode(&ext_raw).map_err(|_| Fallback("external preference yaml"))?;
+        let decoded = crate::api::raised::yaml(&ext_raw)?;
         return Ok(Some(decoded));
     }
     Ok(Some(val.clone()))
@@ -645,10 +751,15 @@ pub(crate) async fn set_user_pref(
     };
 
     let mut entries: Vec<(YVal, YVal)> = match user.preferences.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => match ryaml::decode(raw) {
-            Ok(YVal::Hash(e)) | Ok(YVal::HashWithIndifferentAccess(e)) => e,
-            Ok(YVal::Nil) => vec![],
-            _ => return Err(Fallback("user preferences yaml write")),
+        Some(raw) if !raw.trim().is_empty() => match crate::api::raised::yaml(raw)? {
+            YVal::Hash(e) | YVal::HashWithIndifferentAccess(e) => e,
+            YVal::Nil => vec![],
+            _ => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    "undefined method '[]=' for non-Hash preferences".to_string(),
+                ));
+            }
         },
         _ => vec![],
     };
@@ -746,10 +857,59 @@ pub(crate) async fn get_user_custom_colors(
             }
         }
     }
-    if high_contrast && !map.is_empty() {
-        return Err(Fallback("high contrast custom colors"));
+    if high_contrast {
+        for color in map.values_mut() {
+            if let Some(darkened) = apply_high_contrast(color) {
+                *color = darkened;
+            }
+        }
     }
     Ok(map)
+}
+
+/// `User#apply_contrast` for one hex color against `"ffffff"` (`WCAGColorContrast.ratio >= 4.5`).
+fn apply_high_contrast(raw: &str) -> Option<String> {
+    fn wcag_white_ratio(hex_no_hash: &str) -> Option<f64> {
+        if !matches!(hex_no_hash.len(), 3 | 6) || !hex_no_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        // The gem doubles a 3-digit color as a string: "abc" reads as "abcabc".
+        let rgb = if hex_no_hash.len() == 3 {
+            hex_no_hash.repeat(2)
+        } else {
+            hex_no_hash.to_string()
+        };
+        let chan = |i: usize| {
+            let c = u8::from_str_radix(&rgb[i..i + 2], 16).ok()? as f64 / 255.0;
+            Some(if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+        };
+        let lum = 0.2126 * chan(0)? + 0.7152 * chan(2)? + 0.0722 * chan(4)?;
+        Some(1.05 / (lum + 0.05))
+    }
+
+    let mut color = raw.to_string();
+    loop {
+        let stripped: String = color.chars().filter(|&c| c != '#').collect();
+        if wcag_white_ratio(&stripped)? >= 4.5 {
+            return Some(color);
+        }
+        if color.len() == 4 {
+            let expanded: String = stripped.chars().flat_map(|c| [c, c]).collect();
+            color = format!("#{expanded}");
+        }
+        let hex = color.strip_prefix('#')?;
+        if hex.len() != 6 {
+            return None;
+        }
+        let mut out = String::with_capacity(7);
+        out.push('#');
+        for i in [0, 2, 4] {
+            let v = u8::from_str_radix(&hex[i..i + 2], 16).ok()?;
+            let d = (f64::from(v) * 0.85).round().clamp(0.0, 255.0) as u8;
+            out.push_str(&format!("{d:02x}"));
+        }
+        color = out;
+    }
 }
 
 /// `User#appointment_context_codes(include_observers:)`.
@@ -1599,6 +1759,46 @@ pub(crate) fn user_has_non_utc_tz(user: Option<&UserCalRow>, root_tz: Option<&st
 /// for a discontiguous contraction the port doesn't model.
 pub(crate) fn collation_key(s: &str) -> Option<Vec<u8>> {
     canvas_core::icu_collation::collation_key(s)
+}
+
+/// Dense ICU root-collation (`und-u-kn-true`) ranks for `keys`. Uses the
+/// in-memory table when all keys fit, falling back to Postgres
+/// `COLLATE public."und-u-kn-true"` otherwise. Equal strings get equal ranks
+/// so secondary tie-breakers (e.g. `id`) match Ruby `sort_by`.
+pub(crate) async fn icu_ranks(
+    pool: &canvas_db::PgPool,
+    keys: &[String],
+) -> Result<Vec<usize>, Fallback> {
+    if keys.len() <= 1 {
+        return Ok(vec![0; keys.len()]);
+    }
+    if let Some(byte_keys) = keys
+        .iter()
+        .map(|s| collation_key(s))
+        .collect::<Option<Vec<_>>>()
+    {
+        let mut idx: Vec<usize> = (0..keys.len()).collect();
+        idx.sort_by(|&a, &b| byte_keys[a].cmp(&byte_keys[b]));
+        let mut ranks = vec![0usize; keys.len()];
+        let mut r = 0usize;
+        for w in idx.windows(2) {
+            if byte_keys[w[0]] != byte_keys[w[1]] {
+                r += 1;
+            }
+            ranks[w[1]] = r;
+        }
+        return Ok(ranks);
+    }
+    let order = canvas_db::inbox_store::icu_sort_order(pool, keys).await?;
+    let mut ranks = vec![0usize; keys.len()];
+    let mut r = 0usize;
+    for w in order.windows(2) {
+        if keys[w[0]] != keys[w[1]] {
+            r += 1;
+        }
+        ranks[w[1]] = r;
+    }
+    Ok(ranks)
 }
 
 /// Sorts `v` by [`collation_key`] of `text`, then `tie`; `why` when a key

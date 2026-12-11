@@ -27,8 +27,8 @@ use super::rrule::{
 };
 use super::tz::CalTz;
 use super::{
-    CalPerm, ContextRef, Outcome, ag_eligible_group, ag_eligible_user, ag_participant_type,
-    ag_rights, collation_key, calendar_event_grants, check_limited_access,
+    CalPerm, ContextRef, LimitedAccessCtx, Outcome, ag_eligible_group, ag_eligible_user, ag_participant_type,
+    ag_rights, calendar_event_grants, check_limited_access, icu_ranks,
     check_restricted_file_access, context_grants, course_concluded,
     course_friendly_name, course_is_public_for_calendar, course_section_visibility,
     ensure_single_shard, get_enabled_account_calendar_ids, get_selected_calendar_contexts,
@@ -679,7 +679,7 @@ pub(crate) async fn load_render_data<'a>(
 async fn index_action(call: Call, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     ensure_single_shard(&call).await?;
-    if let Some(res) = check_limited_access(&call, None).await? {
+    if let Some(res) = check_limited_access(&call, LimitedAccessCtx::None).await? {
         return Ok(res);
     }
     let user_id = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -1255,7 +1255,7 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
         Err(res) => return Ok(res),
     };
     ensure_single_shard(&call).await?;
-    if let Some(res) = check_limited_access(&call, None).await? {
+    if let Some(res) = check_limited_access(&call, LimitedAccessCtx::None).await? {
         return Ok(res);
     }
     if raw_id.starts_with("assignment_") {
@@ -1360,12 +1360,12 @@ fn parse_child_event_specs(
         }
         Some(Param::Hash(h)) => h.values().collect(),
         Some(Param::List(l)) => l.iter().collect(),
-        Some(_) => return Err(Fallback("non-collection child_event_data")),
+        Some(other) => return Err(Fallback::no_method_on("values", other)),
     };
     let mut specs = Vec::with_capacity(items.len());
     for item in items {
         let Param::Hash(_) = item else {
-            return Err(Fallback("non-hash child_event_data entry"));
+            return Err(Fallback::no_method_on("[]", item));
         };
         let context_code = item
             .get("context_code")
@@ -1628,7 +1628,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     };
 
     // Load and validate context exists
-    let (ctx_root_account_id, ctx_account_id) = match ctx {
+    let (ctx_root_account_id, limited_ctx) = match ctx {
         ContextRef::Course(cid) => {
             let Some(c) = cdb::courses_by_ids(pool, &[cid]).await?.pop() else {
                 return Ok(call.error(ApiError::NotFound));
@@ -1639,41 +1639,57 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                     json!({ "error": "cannot create event for deleted course" }),
                 )));
             }
-            (Some(c.root_account_id), Some(c.account_id))
+            (Some(c.root_account_id), LimitedAccessCtx::Account(c.account_id))
         }
         ContextRef::User(uid) => {
             let Some(_u) = cdb::users_by_ids(pool, &[uid]).await?.pop() else {
                 return Ok(call.error(ApiError::NotFound));
             };
-            (Some(0), None)
+            (Some(0), LimitedAccessCtx::User(uid))
         }
         ContextRef::Group(gid) => {
             let Some(g) = cdb::groups_by_ids(pool, &[gid]).await?.pop() else {
                 return Ok(call.error(ApiError::NotFound));
             };
-            (Some(g.root_account_id), None)
+            let acct_id = if g.context_type == "Course" {
+                cdb::courses_by_ids(pool, &[g.context_id])
+                    .await?
+                    .pop()
+                    .map_or(g.root_account_id, |c| c.account_id)
+            } else if g.context_type == "Account" {
+                g.context_id
+            } else {
+                g.root_account_id
+            };
+            (Some(g.root_account_id), LimitedAccessCtx::Account(acct_id))
         }
         ContextRef::Account(aid) => {
             let Some(a) = cdb::account_cal_by_id(pool, aid).await? else {
                 return Ok(call.error(ApiError::NotFound));
             };
-            (Some(a.root_account_id), Some(a.id))
+            (Some(a.root_account_id), LimitedAccessCtx::Account(a.id))
         }
         ContextRef::CourseSection(sid) => {
             let Some(s) = cdb::sections_by_ids(pool, &[sid]).await?.pop() else {
                 return Ok(call.error(ApiError::NotFound));
             };
-            (Some(s.root_account_id), None)
+            let acct_id = cdb::courses_by_ids(pool, &[s.course_id])
+                .await?
+                .pop()
+                .map_or(s.root_account_id, |c| c.account_id);
+            (Some(s.root_account_id), LimitedAccessCtx::Account(acct_id))
         }
         ContextRef::AppointmentGroup(_) => {
             return Err(Fallback("appointment_group slot create"));
         }
     };
 
-    if let Some(res) = check_limited_access(&call, ctx_account_id).await? {
+    if let Some(res) = check_limited_access(&call, limited_ctx).await? {
         return Ok(res);
     }
-    check_restricted_file_access(&call).await?;
+    if let Some(res) = check_restricted_file_access(&call, ctx_root_account_id.filter(|&id| id > 0)).await? {
+        return Ok(res);
+    }
 
     let user_row = cdb::users_by_ids(pool, &[viewer_id]).await?.pop();
     let root_tz = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?;
@@ -1755,16 +1771,6 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             StatusCode::BAD_REQUEST,
             json!({ "message": "only a maximum of 200 events can be created" }),
         )));
-    }
-    if dup_count > 0 {
-        // Monthly duplicate arithmetic / edge cases: handle daily & weekly directly, fallback monthly
-        let freq = call
-            .params
-            .get("calendar_event[duplicate][frequency]")
-            .unwrap_or("weekly");
-        if freq == "monthly" {
-            return Err(Fallback("monthly calendar_event duplicate"));
-        }
     }
 
     let raw_title = call.params.get("calendar_event[title]").map(str::to_string);
@@ -1910,7 +1916,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             Err(RruleError::Unported(why)) => return Err(Fallback(why)),
         };
         if dtstarts.is_empty() {
-            return Err(Fallback("empty rrule series"));
+            return Err(Fallback::nil_method("[]="));
         }
         let series_uuid = generate_uuid_v4();
         let title_str = raw_title
@@ -2004,18 +2010,60 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             .unwrap_or("weekly");
 
         let total_count = if dup_count > 0 { dup_count + 1 } else { 1 };
+        if dup_count > 0 {
+            // `create_event_and_duplicates` -> `duplicate` calls `get_all_pertinent_contexts`
+            // -> `Course.require_assignment_groups` and sets `@context_enrollment` -> `update_last_activity_at`.
+            if let ContextRef::Course(cid) = ctx {
+                if cdb::course_ids_with_any_assignment_group(pool, &[cid]).await?.is_empty() {
+                    cdb::create_default_assignment_group(
+                        pool,
+                        cid,
+                        ctx_root_account_id.unwrap_or(call.ctx.domain_root_account.id),
+                        now,
+                    )
+                    .await?;
+                    let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, cid)
+                        .await
+                        .map_err(Fallback::after_write)?;
+                    canvas_db::grade_calculator::recompute_final_score(pool, &students, cid, now, Default::default())
+                        .await
+                        .map_err(Fallback::after_write)?;
+                }
+                if let Some(enr) = canvas_db::recent_activity::find_context_enrollment(pool, cid, viewer_id)
+                    .await
+                    .map_err(Fallback::after_write)?
+                {
+                    let _ = canvas_db::recent_activity::record(pool, &enr, now).await;
+                }
+            }
+        }
         created = Vec::with_capacity(total_count as usize);
 
-        for i in 0..total_count {
-            let offset = if dup_count > 0 {
-                let steps = dup_interval * i;
-                match dup_freq {
-                    "daily" => Duration::days(steps),
-                    _ => Duration::weeks(steps),
+        let shift_dup = |t: NaiveDateTime, steps: i64| -> NaiveDateTime {
+            if steps == 0 {
+                return t;
+            }
+            match dup_freq {
+                "monthly" => {
+                    let local = req_tz.utc_to_local(t);
+                    let shifted = if steps > 0 {
+                        local
+                            .checked_add_months(chrono::Months::new(steps as u32))
+                            .unwrap_or(local)
+                    } else {
+                        local
+                            .checked_sub_months(chrono::Months::new(steps.unsigned_abs() as u32))
+                            .unwrap_or(local)
+                    };
+                    req_tz.local_to_utc(shifted)
                 }
-            } else {
-                Duration::zero()
-            };
+                "daily" => t + Duration::days(steps),
+                _ => t + Duration::weeks(steps),
+            }
+        };
+
+        for i in 0..total_count {
+            let steps = if dup_count > 0 { dup_interval * i } else { 0 };
             let title_str = if dup_count > 0 && dup_append {
                 format!("{} {}", raw_title.as_deref().unwrap_or(""), i + 1)
             } else {
@@ -2023,8 +2071,8 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                     .clone()
                     .unwrap_or_else(|| format!("{} Event", ctx.context_type()))
             };
-            let s0 = base_start.map(|t| t + offset);
-            let e0 = base_end.map(|t| t + offset);
+            let s0 = base_start.map(|t| shift_dup(t, steps));
+            let e0 = base_end.map(|t| shift_dup(t, steps));
             let (start_at, end_at, all_day, all_day_date) =
                 apply_date_defaults(s0, e0, explicit_all_day, true, &edited_tz);
 
@@ -2066,15 +2114,15 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             }
             associations.apply(&crate::user_content::Req::from(&call), row.id).await?;
             if let Some(ref specs) = child_specs {
-                let shifted: Vec<ChildEventSpec> = if offset.is_zero() {
+                let shifted: Vec<ChildEventSpec> = if steps == 0 {
                     specs.clone()
                 } else {
                     specs
                         .iter()
                         .map(|sp| ChildEventSpec {
                             context_code: sp.context_code.clone(),
-                            start_at: sp.start_at.map(|t| t + offset),
-                            end_at: sp.end_at.map(|t| t + offset),
+                            start_at: sp.start_at.map(|t| shift_dup(t, steps)),
+                            end_at: sp.end_at.map(|t| shift_dup(t, steps)),
                         })
                         .collect()
                 };
@@ -2478,7 +2526,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         Err(res) => return Ok(res),
     };
     ensure_single_shard(&call).await?;
-    if let Some(res) = check_limited_access(&call, None).await? {
+    if let Some(res) = check_limited_access(&call, LimitedAccessCtx::None).await? {
         return Ok(res);
     }
     if let Some(rest) = raw_id.strip_prefix("assignment_") {
@@ -2706,9 +2754,9 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         if let Some(v) = call.params.value("calendar_event[participants_per_appointment]") {
             let limit = match v {
                 Param::Null => None,
-                _ => match v.text().map(str::trim) {
-                    None | Some("") => None,
-                    Some(t) => Some(t.parse::<i32>().map_err(|_| Fallback("participants_per_appointment value"))?),
+                _ => match crate::api::raised::ar_integer(v) {
+                    None => None,
+                    Some(n) => Some(crate::api::raised::int4(n).map_err(crate::api::raised::before_write)?),
                 },
             };
             // participants_per_appointment=: the group's own limit clears an
@@ -2795,9 +2843,6 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         && child_specs.is_some()
     {
         return Err(Fallback("calendar_event child events attachment associations"));
-    }
-    if let Some(Some(d)) = &sanitized_desc {
-        super::check_description_renders(&call, Some(d), &event.context_type, event.context_id).await?;
     }
     if let Some(Some(d)) = &sanitized_desc {
         super::check_description_renders(&call, Some(d), &event.context_type, event.context_id).await?;
@@ -3160,27 +3205,14 @@ async fn update_series_event(
         )));
     }
 
+    let now_for_cast = call.ctx.clock.now_naive();
     let param_start: Option<NaiveDateTime> = match call.params.value("calendar_event[start_at]") {
         None | Some(Param::Null) => None,
-        Some(v) => match v.text().filter(|s| !s.is_empty()) {
-            None => None,
-            Some(s) => Some(
-                req_tz
-                    .parse_write_timestamp(s)
-                    .ok_or(Fallback("non-ISO timestamp parse"))?,
-            ),
-        },
+        Some(v) => v.text().and_then(|s| crate::time_parse::ar_cast(req_tz, s, now_for_cast)),
     };
     let param_end: Option<NaiveDateTime> = match call.params.value("calendar_event[end_at]") {
         None | Some(Param::Null) => None,
-        Some(v) => match v.text().filter(|s| !s.is_empty()) {
-            None => None,
-            Some(s) => Some(
-                req_tz
-                    .parse_write_timestamp(s)
-                    .ok_or(Fallback("non-ISO timestamp parse"))?,
-            ),
-        },
+        Some(v) => v.text().and_then(|s| crate::time_parse::ar_cast(req_tz, s, now_for_cast)),
     };
 
     if converting_single_to_series {
@@ -4469,12 +4501,17 @@ async fn reserve_action(
         None => None,
     };
 
+    enum ParticipantTarget {
+        User(i64),
+        Group(i64),
+    }
+
     let manages = ag_r.is_some_and(|r| r.manage);
-    let target: Option<ContextRef> = if let (Some(pid), true) = (param_pid, manages) {
+    let target: Option<ParticipantTarget> = if let (Some(pid), true) = (param_pid, manages) {
         // Admin reserving on behalf of a possible participant
         if group_type {
             let groups = cdb::groups_in_categories(pool, &category_ids).await?;
-            groups.iter().any(|g| g.id == pid).then_some(ContextRef::Group(pid))
+            groups.iter().any(|g| g.id == pid).then_some(ParticipantTarget::Group(pid))
         } else {
             let course_ids: Vec<i64> = ag_ctxs
                 .iter()
@@ -4492,12 +4529,12 @@ async fn reserve_action(
                 (!sec_ids.is_empty()).then_some(sec_ids.as_slice()),
             )
             .await?;
-            students.contains(&pid).then_some(ContextRef::User(pid))
+            students.contains(&pid).then_some(ParticipantTarget::User(pid))
         }
     } else if group_type {
-        // `participant_for`: the user's current group in the category
-        let [cat] = category_ids[..] else {
-            return Err(Fallback("appointment group category count"));
+        // `participant_for`: the user's first current group in the first category
+        let Some(&cat) = category_ids.first() else {
+            return Err(Fallback::nil_method("id"));
         };
         let mine: Vec<i64> = cdb::user_current_groups(pool, viewer_id, None, None)
             .await?
@@ -4505,15 +4542,12 @@ async fn reserve_action(
             .filter(|g| g.group_category_id == Some(cat))
             .map(|g| g.id)
             .collect();
-        if mine.len() > 1 {
-            return Err(Fallback("user in several groups of the category"));
-        }
         mine.first()
             .filter(|gid| param_pid.is_none_or(|pid| pid == **gid))
-            .map(|gid| ContextRef::Group(*gid))
+            .map(|gid| ParticipantTarget::Group(*gid))
     } else {
         match data.ag_participant.get(&ag.id) {
-            Some(ContextRef::User(uid)) if param_pid.is_none_or(|pid| pid == *uid) => Some(ContextRef::User(*uid)),
+            Some(ContextRef::User(uid)) if param_pid.is_none_or(|pid| pid == *uid) => Some(ParticipantTarget::User(*uid)),
             _ => None,
         }
     };
@@ -4553,9 +4587,8 @@ async fn reserve_action(
         return Ok(res);
     };
     let (p_type, participant_id, p_code_str) = match participant {
-        ContextRef::Group(gid) => ("Group", gid, format!("group_{gid}")),
-        ContextRef::User(uid) => ("User", uid, format!("user_{uid}")),
-        _ => return Err(Fallback("appointment participant type")),
+        ParticipantTarget::Group(gid) => ("Group", gid, format!("group_{gid}")),
+        ParticipantTarget::User(uid) => ("User", uid, format!("user_{uid}")),
     };
     let existing_res: Vec<CalendarEventRow> = data
         .ag_all_reservations
@@ -4581,7 +4614,11 @@ async fn reserve_action(
         return Ok(res);
     }
 
-    let reserved = plan_reserved(&call, &event, ag.id, participant, viewer_id).await?;
+    let participant_ctx = match participant {
+        ParticipantTarget::Group(gid) => ContextRef::Group(gid),
+        ParticipantTarget::User(uid) => ContextRef::User(uid),
+    };
+    let reserved = plan_reserved(&call, &event, ag.id, participant_ctx, viewer_id).await?;
     let cancel_existing = call.params.boolean("cancel_existing");
     let mut canceled_broadcasts = Vec::new();
     let mut active_res = existing_res.clone();
@@ -4773,18 +4810,24 @@ async fn visible_contexts_action(call: Call, lang: Option<String>) -> Outcome {
         .await?;
 
     // Pertinent courses (favorites first, sorted by name)
-    let mut courses = cdb::user_pertinent_courses(pool, user_id, None, None).await?;
+    let courses = cdb::user_pertinent_courses(pool, user_id, None, None).await?;
     let fav_ids: HashSet<i64> = cdb::user_favorite_course_ids(pool, user_id)
         .await?
         .into_iter()
         .collect();
-    let mut keyed_courses: Vec<(u8, Vec<u8>, CourseCalRow)> = Vec::with_capacity(courses.len());
-    for c in courses.drain(..) {
-        let fav = if fav_ids.contains(&c.id) { 0 } else { 1 };
-        let k = collation_key(c.name.as_deref().unwrap_or(""))
-            .ok_or(Fallback("course name ICU sort key"))?;
-        keyed_courses.push((fav, k, c));
-    }
+    let names: Vec<String> = courses
+        .iter()
+        .map(|c| c.name.as_deref().unwrap_or("").to_string())
+        .collect();
+    let ranks = icu_ranks(pool, &names).await?;
+    let mut keyed_courses: Vec<(u8, usize, CourseCalRow)> = ranks
+        .into_iter()
+        .zip(courses)
+        .map(|(r, c)| {
+            let fav = if fav_ids.contains(&c.id) { 0 } else { 1 };
+            (fav, r, c)
+        })
+        .collect();
     keyed_courses.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let courses: Vec<CourseCalRow> = keyed_courses.into_iter().map(|(_, _, c)| c).collect();
 
@@ -5044,66 +5087,15 @@ async fn get_course_timetable_action(
 
     let json_val = match course.settings.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
-            let y = ryaml::decode(raw).map_err(|_| Fallback("timetable_data yaml"))?;
+            let y = crate::api::raised::yaml(raw)?;
             match y.get("timetable_data") {
-                Some(td) => yaml_to_json(td)?,
+                Some(td) => crate::api::raised::yaml_json_utc(td)?,
                 None => json!({}),
             }
         }
         _ => json!({}),
     };
     Ok(call.json(json_val))
-}
-
-fn yaml_to_json(v: &YVal) -> Result<Value, Fallback> {
-    Ok(match v {
-        YVal::Nil => Value::Null,
-        YVal::Bool(b) => Value::Bool(*b),
-        YVal::Int(n) => json!(n),
-        YVal::Float(f) => json!(f),
-        YVal::Str(s) | YVal::Symbol(s) => Value::String(s.clone()),
-        YVal::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(yaml_to_json)
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        YVal::Hash(entries) | YVal::HashWithIndifferentAccess(entries) => {
-            let mut m = Map::new();
-            for (k, val) in entries {
-                let ks = match k {
-                    YVal::Str(s) | YVal::Symbol(s) => s.clone(),
-                    YVal::Int(n) => n.to_string(),
-                    _ => return Err(Fallback("non-string timetable yaml key")),
-                };
-                m.insert(ks, yaml_to_json(val)?);
-            }
-            Value::Object(m)
-        }
-        YVal::Time(t) => Value::String(format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            t.year, t.month, t.day, t.hour, t.min, t.sec
-        )),
-        // `TimeWithZone#as_json` in UTC: the `utc` time with a `Z`
-        YVal::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => {
-            let get = |k: &str| ivars.iter().find(|(n, _)| matches!(n, YVal::Str(s) if s == k)).map(|(_, v)| v);
-            let zone = match get("zone") {
-                Some(YVal::Object { ivars: z, .. }) => z
-                    .iter()
-                    .find(|(n, _)| matches!(n, YVal::Str(s) if s == "name"))
-                    .and_then(|(_, v)| match v {
-                        YVal::Str(s) => Some(s.clone()),
-                        _ => None,
-                    }),
-                _ => None,
-            };
-            match (get("utc"), zone.as_deref()) {
-                (Some(utc @ YVal::Time(_)), Some("Etc/UTC" | "UTC")) => yaml_to_json(utc)?,
-                _ => return Err(Fallback("unsupported yaml value in timetable_data")),
-            }
-        }
-        _ => return Err(Fallback("unsupported yaml value in timetable_data")),
-    })
 }
 
 async fn set_course_timetable_events_action(
@@ -5163,19 +5155,20 @@ async fn set_course_timetable_events_action(
 
     let event_items: Vec<&crate::api::Param> = match call.params.value("events") {
         Some(crate::api::Param::List(items)) => items.iter().collect(),
-        Some(crate::api::Param::Hash(map)) => {
+        Some(other @ crate::api::Param::Hash(map)) => {
             // Rack indexed hash: {"0" => {...}, "1" => {...}}
             let mut indexed: Vec<(usize, &crate::api::Param)> = Vec::new();
             for (k, v) in map {
                 let Ok(idx) = k.parse::<usize>() else {
-                    return Err(Fallback("non-array events param"));
+                    return Err(Fallback::no_method_on("map", other));
                 };
                 indexed.push((idx, v));
             }
             indexed.sort_by_key(|(i, _)| *i);
             indexed.into_iter().map(|(_, v)| v).collect()
         }
-        _ => return Err(Fallback("missing or non-array events param")),
+        None | Some(crate::api::Param::Null) => return Err(Fallback::nil_method("map")),
+        Some(other) => return Err(Fallback::no_method_on("map", other)),
     };
 
     let ctx_asset = match section_id {
@@ -5206,7 +5199,7 @@ async fn set_course_timetable_events_action(
 
     for item in event_items {
         let crate::api::Param::Hash(m) = item else {
-            return Err(Fallback("non-map timetable event item"));
+            return Err(Fallback::no_method_on("to_unsafe_h", item));
         };
         let get_str = |k: &str| m.get(k).and_then(crate::api::Param::text);
         let start_dt = get_str("start_at").and_then(parse_dt);
@@ -5360,8 +5353,10 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
     let course_tz = course.time_zone.as_deref().and_then(crate::time_parse::known_zone).unwrap_or(root_tz);
     let now = call.ctx.clock.now_naive();
 
-    let Some(crate::api::Param::Hash(timetables)) = call.params.value("timetables") else {
-        return Err(Fallback("set_course_timetable timetables param"));
+    let timetables = match call.params.value("timetables") {
+        Some(crate::api::Param::Hash(h)) => h,
+        None | Some(crate::api::Param::Null) => return Err(Fallback::nil_method("to_unsafe_h")),
+        Some(other) => return Err(Fallback::no_method_on("to_unsafe_h", other)),
     };
     let sections = cdb::timetable_sections(pool, course_id).await?;
     let term = cdb::terms_by_ids(pool, &[course.enrollment_term_id]).await?.pop();
@@ -5396,7 +5391,13 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
     let mut builders: Vec<Builder> = Vec::new();
     for (key, val) in timetables {
         let crate::api::Param::List(items) = val else {
-            return Err(Fallback("set_course_timetable non-array timetables"));
+            return match val {
+                crate::api::Param::Hash(_) => Err(Fallback::raised(
+                    "NoMethodError",
+                    "undefined method 'slice!' for an instance of Array".into(),
+                )),
+                _ => Err(Fallback::no_method_on("each", val)),
+            };
         };
         let section = if key == "all" {
             None
@@ -5416,7 +5417,13 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
         let mut parsed: Vec<(Vec<(String, String)>, Option<String>, Option<String>, Option<String>)> = Vec::new();
         for item in items {
             let crate::api::Param::Hash(h) = item else {
-                return Err(Fallback("set_course_timetable non-hash timetable"));
+                return match item {
+                    crate::api::Param::Str(_) | crate::api::Param::List(_) => Err(Fallback::raised(
+                        "ArgumentError",
+                        "wrong number of arguments (given 6, expected 1..2)".into(),
+                    )),
+                    _ => Err(Fallback::no_method_on("slice!", item)),
+                };
             };
             let mut fields = Vec::new();
             for (k, v) in h {
@@ -5464,7 +5471,7 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
                 .iter()
                 .find(|(f, _)| f == "weekdays")
                 .map(|(_, v)| v.clone())
-                .ok_or(Fallback("set_course_timetable missing weekdays"))?;
+                .ok_or_else(|| Fallback::nil_method("split"))?;
             let names: Vec<String> = raw_wd
                 .split(',')
                 .map(|w| {
@@ -5568,10 +5575,10 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
         }
         data.push((RubyValue::Str(b.key.clone()), RubyValue::Array(list)));
     }
-    let mut settings = match course.settings.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(raw) => match ryaml::decode(raw).map_err(|_| Fallback("course settings yaml"))? {
+    let settings = match course.settings.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => match crate::api::raised::yaml(raw)? {
             YVal::Hash(h) => h,
-            _ => return Err(Fallback("course settings yaml")),
+            _ => vec![],
         },
         None => vec![],
     };

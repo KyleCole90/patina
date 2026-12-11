@@ -578,19 +578,30 @@ pub(crate) fn calendar_event_json(
         let confs = data.conferences.as_ref().ok_or(Fallback("web_conference serializer"))?;
         // a disabled plugin's conference isn't rendered
         if let Some(conf) = confs.get(&wid) {
-            if conf["context_type"].as_str() != Some("Course") {
-                return Err(Fallback("web_conference serializer non-course context"));
-            }
             let cid = conf["context_id"].as_i64().ok_or(Fallback("web_conference serializer"))?;
-            let c = p.facts.courses.get(&CourseId(cid)).ok_or(Fallback("web_conference serializer context facts"))?;
-            // WebConference policy `:read`
             let participant = viewer.is_some_and(|v| conf["users"].as_array().is_some_and(|a| a.contains(&json!(v))));
-            let manages = viewer.is_some()
-                && p.grants(c, viewer_uid, "create_conferences")
-                && ["manage_course_content_add", "manage_course_content_delete", "manage_course_content_edit"]
-                    .iter()
-                    .any(|r| p.grants(c, viewer_uid, r));
-            if (participant && p.grants(c, viewer_uid, "read")) || manages {
+            let allowed = match conf["context_type"].as_str() {
+                Some("Course") => {
+                    let c = p.facts.courses.get(&CourseId(cid)).ok_or(Fallback("web_conference serializer context facts"))?;
+                    let manages = viewer.is_some()
+                        && p.grants(c, viewer_uid, "create_conferences")
+                        && ["manage_course_content_add", "manage_course_content_delete", "manage_course_content_edit"]
+                            .iter()
+                            .any(|r| p.grants(c, viewer_uid, r));
+                    (participant && p.grants(c, viewer_uid, "read")) || manages
+                }
+                Some("Group") => {
+                    let g = p.facts.group_facts.groups.get(&cid).ok_or(Fallback("web_conference serializer context facts"))?;
+                    let manages = viewer.is_some()
+                        && p.grants(g, viewer_uid, "create_conferences")
+                        && ["manage_course_content_add", "manage_course_content_delete", "manage_course_content_edit"]
+                            .iter()
+                            .any(|r| p.grants(g, viewer_uid, r));
+                    (participant && p.grants(g, viewer_uid, "read")) || manages
+                }
+                _ => false,
+            };
+            if allowed {
                 h.insert("web_conference".into(), conf.clone());
             }
         }
