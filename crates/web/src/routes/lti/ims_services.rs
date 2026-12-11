@@ -860,6 +860,44 @@ pub async fn tool_consumer_profile_show_with_id(
     .await
 }
 
+pub async fn course_tool_consumer_profile_show(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    serve_lti_service(app, req, move |call| tcp_course_show_action(call, course_id, None)).await
+}
+
+pub async fn course_tool_consumer_profile_show_with_id(
+    State(app): State<AppState>,
+    Path((course_id, tcp_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    serve_lti_service(app, req, move |call| {
+        tcp_course_show_action(call, course_id, Some(tcp_id))
+    })
+    .await
+}
+
+async fn tcp_course_show_action(
+    call: ServiceCall,
+    raw_course_id: String,
+    tcp_id_param: Option<String>,
+) -> Outcome {
+    let shard = call.default_shard().await?;
+    let cid = call.local_id(&raw_course_id, shard)?;
+    let Some(course) = db::find_course(&call.pool, cid)
+        .await?
+        .filter(|c| c.workflow_state != "deleted")
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let root_account = db::find_account(&call.pool, course.root_account_id)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?;
+    tcp_render(call, shard, "courses", course.id, root_account, tcp_id_param).await
+}
+
 async fn tcp_show_action(
     call: ServiceCall,
     raw_account_id: String,
@@ -887,6 +925,17 @@ async fn tcp_show_action(
             .await?
             .ok_or(Fallback::NOT_FOUND)?
     };
+    tcp_render(call, shard, "accounts", account.id, root_account, tcp_id_param).await
+}
+
+async fn tcp_render(
+    call: ServiceCall,
+    shard: i64,
+    ctx_segment: &str,
+    ctx_id: i64,
+    root_account: canvas_db::lti_rows::AccountRow,
+    tcp_id_param: Option<String>,
+) -> Outcome {
 
     // Check Bearer token for custom developer key TCP
     let dev_key_tcp = if call
@@ -924,12 +973,12 @@ async fn tcp_show_action(
 
     let matched_tcp = dev_key_tcp.filter(|t| t.uuid == tcp_uuid);
     let tcp_url = format!(
-        "{}/api/lti/accounts/{}/tool_consumer_profile/{}",
-        call.origin, account.id, tcp_uuid
+        "{}/api/lti/{}/{}/tool_consumer_profile/{}",
+        call.origin, ctx_segment, ctx_id, tcp_uuid
     );
     let endpoint_slug = format!("{}/", call.origin);
 
-    let mut services = default_tcp_services(&tcp_url, &endpoint_slug, account.id);
+    let mut services = default_tcp_services(&tcp_url, &endpoint_slug, ctx_segment, ctx_id);
 
     if let Some(ref custom) = matched_tcp {
         if let Some(raw_svcs) = custom.services.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -990,7 +1039,10 @@ async fn tcp_show_action(
         }
     }
 
-    let profile_guid = tcp_uuid.as_str();
+    let profile_guid = matched_tcp
+        .as_ref()
+        .map(|t| t.uuid.as_str())
+        .unwrap_or(DEFAULT_TCP_UUID);
 
     // `IMS::LTI::Models::ToolConsumerProfile#to_json`: attributes in the
     // models' definition order, the JSON-LD keys last
@@ -1262,12 +1314,12 @@ fn default_tcp_capabilities() -> Vec<String> {
 }
 
 /// `Lti::ToolConsumerProfile::DEFAULT_SERVICES` as `RestService` JSON.
-fn default_tcp_services(tcp_url: &str, endpoint_slug: &str, account_id: i64) -> Vec<Value> {
+fn default_tcp_services(tcp_url: &str, endpoint_slug: &str, ctx_segment: &str, ctx_id: i64) -> Vec<Value> {
     vec![
         rest_service(
             &tcp_url,
             "ToolProxy.collection",
-            &format!("{endpoint_slug}api/lti/accounts/{}/tool_proxy", account_id),
+            &format!("{endpoint_slug}api/lti/{ctx_segment}/{ctx_id}/tool_proxy"),
             &["application/vnd.ims.lti.v2.toolproxy+json"],
             &["POST"],
         ),
@@ -1281,7 +1333,7 @@ fn default_tcp_services(tcp_url: &str, endpoint_slug: &str, account_id: i64) -> 
         rest_service(
             &tcp_url,
             "vnd.Canvas.authorization",
-            &format!("{endpoint_slug}api/lti/accounts/{}/authorize", account_id),
+            &format!("{endpoint_slug}api/lti/{ctx_segment}/{ctx_id}/authorize"),
             &["application/json"],
             &["POST"],
         ),
@@ -1724,7 +1776,7 @@ async fn accept_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64) 
     if e.account_flag(ctx.root_account_id(), "lti2_rereg").await? {
         capabilities.push("ToolProxyUpdateRequest".into());
     }
-    let services: Vec<(String, Vec<String>)> = default_tcp_services(&tcp_url, "", 0)
+    let services: Vec<(String, Vec<String>)> = default_tcp_services(&tcp_url, "", "accounts", 0)
         .iter()
         .map(|s| {
             let id = s["@id"].as_str().unwrap_or_default();

@@ -186,6 +186,57 @@ impl Attrs {
         Ok(())
     }
 
+    /// `validate_scopes!`, `validates_as_url :redirect_uri`, `validate_redirect_uris`.
+    /// Returns `Ok(Ok(self))` on valid, `Ok(Err(errors))` for ActiveModel 400 errors
+    /// `(attribute, message, type)`, or `Err(Fallback)` when Rails would rewrite a URL.
+    pub fn validate_for_save(&self) -> Result<Result<(), Vec<(&'static str, String, String)>>, Fallback> {
+        let mut errs: Vec<(&'static str, String, String)> = Vec::new();
+        let mut seen = Vec::new();
+        let mut bad_scopes = Vec::new();
+        for s in &self.scopes {
+            if !seen.contains(s) {
+                seen.push(s.clone());
+                if !scopes::known(s) {
+                    bad_scopes.push(s.clone());
+                }
+            }
+        }
+        if !bad_scopes.is_empty() {
+            let msg = format!("cannot contain {}", bad_scopes.join(", "));
+            errs.push(("scopes", msg.clone(), msg));
+        }
+        if let Some(uri) = &self.fields.redirect_uri {
+            match check_url(uri) {
+                UrlCheck::Valid => {}
+                UrlCheck::Invalid => {
+                    errs.push(("redirect_uri", "is not a valid URL".into(), "is not a valid URL".into()));
+                }
+                UrlCheck::MaybeRewrite => return Err(Fallback("redirect URI Rails would rewrite or reject")),
+            }
+        }
+        let mut uris_invalid = false;
+        for uri in &self.fields.redirect_uris {
+            match check_url(uri) {
+                UrlCheck::Valid => {}
+                UrlCheck::Invalid => {
+                    uris_invalid = true;
+                    break;
+                }
+                UrlCheck::MaybeRewrite => return Err(Fallback("redirect URI Rails would rewrite or reject")),
+            }
+        }
+        if uris_invalid {
+            errs.push(("redirect_uris", "is not a valid URI".into(), "is not a valid URI".into()));
+        } else if self.fields.redirect_uris.iter().any(|u| u.chars().count() > 4096) {
+            errs.push(("redirect_uris", "a redirect_uri is too long".into(), "a redirect_uri is too long".into()));
+        }
+        if errs.is_empty() {
+            Ok(Ok(()))
+        } else {
+            Ok(Err(errs))
+        }
+    }
+
     /// The `before_validation` callbacks and validations of `save`, then the
     /// `before_save` callbacks; `has_jwk` is `public_jwk` or
     /// `public_jwk_url` present. `stored` is the record before this write:
@@ -247,28 +298,54 @@ pub fn blank(s: &str) -> bool {
     s.chars().all(char::is_whitespace)
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UrlCheck {
+    Valid,
+    Invalid,
+    MaybeRewrite,
+}
+
+/// Classifies `CanvasHttp.validate_url(value, allowed_schemes: nil)`:
+/// - `Valid`: accepted unchanged.
+/// - `Invalid`: rejected with `CanvasHttp::Error` / `URI::Error`.
+/// - `MaybeRewrite`: schemeless host or edge case Rails may rewrite by prepending `http://`.
+pub(crate) fn check_url(v: &str) -> UrlCheck {
+    if v.is_empty() || v.chars().any(char::is_whitespace) || !v.is_ascii() {
+        return UrlCheck::Invalid;
+    }
+    if let Some((scheme, rest)) = v.split_once("://") {
+        let mut sc = scheme.chars();
+        if !sc.next().is_some_and(|c| c.is_ascii_alphabetic())
+            || !sc.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        {
+            return UrlCheck::Invalid;
+        }
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+        let host = host.split(':').next().unwrap_or("");
+        if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c)) {
+            return UrlCheck::Invalid;
+        }
+        if !rest.chars().all(|c| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)) {
+            return UrlCheck::Invalid;
+        }
+        return UrlCheck::Valid;
+    }
+    if v.starts_with('/') || v.contains(':') || !v.chars().all(|c| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)) {
+        return UrlCheck::Invalid;
+    }
+    UrlCheck::MaybeRewrite
+}
+
 /// `CanvasHttp.validate_url(value, allowed_schemes: nil)` for a value it
 /// returns unchanged: no surrounding whitespace, a scheme and a host, and
 /// only characters `URI.parse` takes. Anything else Rails would rewrite or
 /// reject.
 pub(crate) fn valid_url(v: &str) -> Result<(), Fallback> {
-    let ok = (|| {
-        let (scheme, rest) = v.split_once("://")?;
-        let mut sc = scheme.chars();
-        if !sc.next()?.is_ascii_alphabetic() || !sc.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
-            return None;
-        }
-        let host = rest.split(['/', '?', '#']).next()?;
-        let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-        let host = host.split(':').next()?;
-        if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c)) {
-            return None;
-        }
-        rest.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c))
-            .then_some(())
-    })();
-    ok.ok_or(Fallback("redirect URI Rails would rewrite or reject"))
+    match check_url(v) {
+        UrlCheck::Valid => Ok(()),
+        UrlCheck::Invalid | UrlCheck::MaybeRewrite => Err(Fallback("redirect URI Rails would rewrite or reject")),
+    }
 }
 
 #[cfg(test)]

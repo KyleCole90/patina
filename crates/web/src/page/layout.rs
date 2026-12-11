@@ -37,6 +37,8 @@ fn templates() -> &'static Environment<'static> {
         e.add_template("layout.html", include_str!("templates/layout.html")).expect("layout template");
         e.add_template("borderless_lti.html", include_str!("templates/borderless_lti.html"))
             .expect("borderless_lti template");
+        e.add_template("in_rce_lti.html", include_str!("templates/in_rce_lti.html"))
+            .expect("in_rce_lti template");
         e.add_template("mobile_embed.html", include_str!("templates/mobile_embed.html"))
             .expect("mobile_embed template");
         e.add_template("bare.html", include_str!("templates/bare.html"))
@@ -362,7 +364,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     page.borderless_lti |= bare;
     // only the application layout sets badge counts
     let badge_write = page.context.as_mut().and_then(|c| c.course.as_mut()).and_then(|c| c.badge_write.take());
-    let badge_write = badge_write.filter(|_| !page.borderless_lti && !page.mobile_embed);
+    let badge_write = badge_write.filter(|_| !page.borderless_lti && !page.mobile_embed && !page.in_rce_lti);
     // write-safety: `preflight` refused these when the shell loaded
     let a = assets::get().map_err(Fallback)?;
     // write-safety: `preflight`
@@ -403,7 +405,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         && (shell.flag(Owner::Root, "immersive_reader_wiki_pages")
             || shell.flag(Owner::User, "user_immersive_reader_wiki_pages"));
     let tutorials_enabled =
-        if !page.borderless_lti && !page.mobile_embed && shell.flag(Owner::Root, "new_user_tutorial")
+        if !page.borderless_lti && !page.mobile_embed && !page.in_rce_lti && shell.flag(Owner::Root, "new_user_tutorial")
         {
         let fenv = canvas_flags::Env {
             pool,
@@ -492,7 +494,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     for (k, v) in course.iter().flat_map(|c| c.features.iter()) {
         js_env["FEATURES"][*k] = v.clone();
     }
-    let minimal_layout = page.borderless_lti || page.mobile_embed;
+    let minimal_layout = page.borderless_lti || page.mobile_embed || page.in_rce_lti;
     if top_nav && !minimal_layout {
         js_env.insert("INIT_DRAWER_LAYOUT_MUTEX".into(), json!("init-drawer-layout"));
     }
@@ -510,7 +512,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             }
         }
     }
-    if !page.borderless_lti {
+    if !page.borderless_lti && !page.in_rce_lti {
         if !page.mobile_embed {
             if let Some(badge) = course.and_then(|c| c.badge) {
                 js_env.insert("badge_counts".into(), json!({ "submissions": badge }));
@@ -528,6 +530,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             }
         }
         js_env.insert("notices".into(), notices);
+    }
+    if page.in_rce_lti {
+        js_env.insert("IN_RCE".into(), json!(true));
+        js_env.insert("IGNORE_LTI_POST_MESSAGES".into(), json!(true));
     }
     let csp = page.csp.take().or_else(|| match &page.context {
         Some(c) => c.csp.clone(),
@@ -571,42 +577,51 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .iter()
         .any(|b| page.js_bundles.contains(b));
     let mut bundles: Vec<(&str, &str)> = vec![];
-    let action_bundles: Vec<(&str, &str)> = if deferred_after {
-        page.js_bundles
-            .iter()
-            .copied()
-            .map(|b| (b, "window.bundles"))
-            .chain(page.deferred_js_bundles.iter().copied().map(|b| (b, "window.deferredBundles")))
-            .collect()
-    } else {
-        page.deferred_js_bundles
-            .iter()
-            .copied()
-            .map(|b| (b, "window.deferredBundles"))
-            .chain(page.js_bundles.iter().copied().map(|b| (b, "window.bundles")))
-            .collect()
-    };
-    for (b, raw_container) in action_bundles
-        .into_iter()
-        .chain((!page.no_headers).then_some(("navigation_header", "window.bundles")))
-        .chain((top_nav && !minimal_layout).then_some(("top_navigation_tools", "window.bundles")))
-        .chain(blueprint.map(|bp| {
-            (
-                if bp.is_master { "blueprint_course_master" } else { "blueprint_course_child" },
-                "window.bundles",
-            )
-        }))
-    {
-        let container = if raw_container == "window.deferredBundles"
-            || defer_js_bundle(&deferred_js_setting, b)
+    if !page.in_rce_lti {
+        let action_bundles: Vec<(&str, &str)> = if deferred_after {
+            page.js_bundles
+                .iter()
+                .copied()
+                .map(|b| (b, "window.bundles"))
+                .chain(page.deferred_js_bundles.iter().copied().map(|b| (b, "window.deferredBundles")))
+                .collect()
+        } else {
+            page.deferred_js_bundles
+                .iter()
+                .copied()
+                .map(|b| (b, "window.deferredBundles"))
+                .chain(page.js_bundles.iter().copied().map(|b| (b, "window.bundles")))
+                .collect()
+        };
+        for (b, raw_container) in action_bundles
+            .into_iter()
+            .chain((!page.no_headers).then_some(("navigation_header", "window.bundles")))
+            .chain((top_nav && !minimal_layout).then_some(("top_navigation_tools", "window.bundles")))
+            .chain(blueprint.map(|bp| {
+                (
+                    if bp.is_master { "blueprint_course_master" } else { "blueprint_course_child" },
+                    "window.bundles",
+                )
+            }))
         {
+            let container = if raw_container == "window.deferredBundles"
+                || defer_js_bundle(&deferred_js_setting, b)
+            {
+                "window.deferredBundles"
+            } else {
+                "window.bundles"
+            };
+            if !bundles.iter().any(|(name, c)| *name == b && *c == container) {
+                bundles.push((b, container));
+            }
+        }
+    } else if !page.no_headers {
+        let container = if defer_js_bundle(&deferred_js_setting, "navigation_header") {
             "window.deferredBundles"
         } else {
             "window.bundles"
         };
-        if !bundles.iter().any(|(name, c)| *name == b && *c == container) {
-            bundles.push((b, container));
-        }
+        bundles.push(("navigation_header", container));
     }
     let entries = a.entries();
     let mut preloads: Vec<String> = vec![];
@@ -619,7 +634,14 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     }
     // `_new_nav_header` adds nav_tourpoints after the head's
     // include_js_bundles ran, so `_foot`'s second call emits it.
-    let foot_bundles: Vec<(&str, &str)> =
+    // `lti/in_rce_launch` adds its `js_bundles` after `_head`.
+    let foot_bundles: Vec<(&str, &str)> = if page.in_rce_lti {
+        page.js_bundles
+            .iter()
+            .copied()
+            .map(|b| (b, if defer_js_bundle(&deferred_js_setting, b) { "window.deferredBundles" } else { "window.bundles" }))
+            .collect()
+    } else {
         (tours && !page.no_headers && !minimal_layout && !bundles.iter().any(|(b, _)| *b == "nav_tourpoints"))
             .then_some((
                 "nav_tourpoints",
@@ -630,7 +652,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 },
             ))
             .into_iter()
-            .collect();
+            .collect()
+    };
     let foot_preloads: Vec<String> = foot_bundles
         .iter()
         .flat_map(|(b, _)| a.scripts_for(b))
@@ -813,6 +836,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     };
     let template_name = if bare {
         "bare.html"
+    } else if page.in_rce_lti {
+        "in_rce_lti.html"
     } else if page.borderless_lti {
         "borderless_lti.html"
     } else if page.mobile_embed {
@@ -820,6 +845,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     } else {
         "layout.html"
     };
+    let forwarding_js = a
+        .url_for("javascripts/lti_post_message_forwarding.js")
+        .unwrap_or_default();
     let dashboard_url = shell.dashboard_url()?;
     let html = templates()
         .get_template(template_name)
@@ -923,6 +951,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                     "{}/post_message_forwarding?rev={}&token={}",
                     shell.base_url, a.forwarding_rev, parent_domain_jwt(&shell.host, &a.jwt_key)
                 ),
+                forwarding_js,
                 high_contrast => hc,
                 dashboard_url => &dashboard_url,
                 avatar_url => shell.avatar_url,
@@ -989,9 +1018,15 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if let Some(m) = &shell.masquerade {
         set(h, "x-canvas-real-user-id", &shell.global_id(m.real_user_id).to_string());
     }
-    // set_response_headers: `HostUrl.context_hosts` is the default host
+    // set_response_headers: `HostUrl.context_hosts` is the default host, plus extra frame ancestors
     let csp_header = csp_header.unwrap_or_default();
-    set(h, "content-security-policy", &format!("{csp_header}frame-ancestors 'self' {};", shell.default_host));
+    let mut ancestors = vec![shell.default_host.as_str()];
+    for extra in &page.extra_frame_ancestors {
+        if !ancestors.contains(&extra.as_str()) {
+            ancestors.push(extra.as_str());
+        }
+    }
+    set(h, "content-security-policy", &format!("{csp_header}frame-ancestors 'self' {};", ancestors.join(" ")));
     let masked = canvas_core::csrf::mask(&req.ctx.csrf.token, random_pad());
     h.append(header::SET_COOKIE, HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).expect("cookie"));
     // `observed_users` inside `use_classic_font?` deletes the picker cookie

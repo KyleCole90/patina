@@ -194,6 +194,7 @@ pub struct ReportRow {
     pub submission_user_id: Option<i64>,
     pub submission_lti_id: Option<String>,
     pub submission_type: Option<String>,
+    pub submission_attempt: Option<i32>,
 }
 
 pub async fn asset_report(pool: &PgPool, id: i64) -> Result<Option<ReportRow>, sqlx::Error> {
@@ -201,7 +202,8 @@ pub async fn asset_report(pool: &PgPool, id: i64) -> Result<Option<ReportRow>, s
         "SELECT r.lti_asset_processor_id AS asset_processor_id, r.report_type, r.visible_to_owner, r.extensions::text AS extensions,
                 a.uuid::text AS asset_uuid, a.attachment_id AS asset_attachment_id,
                 a.discussion_entry_version_id AS asset_entry_version_id, a.submission_attempt AS asset_attempt,
-                s.id AS submission_id, s.user_id AS submission_user_id, s.lti_id AS submission_lti_id, s.submission_type
+                s.id AS submission_id, s.user_id AS submission_user_id, s.lti_id AS submission_lti_id, s.submission_type,
+                s.attempt AS submission_attempt
          FROM public.lti_asset_reports r
          JOIN public.lti_assets a ON a.id = r.lti_asset_id
          LEFT JOIN public.submissions s ON s.id = a.submission_id
@@ -217,6 +219,7 @@ pub async fn asset_report(pool: &PgPool, id: i64) -> Result<Option<ReportRow>, s
 pub struct ProcessorRow {
     pub context_external_tool_id: i64,
     pub assignment_id: i64,
+    pub url: Option<String>,
     pub report: Option<String>,
     pub custom: Option<String>,
     pub course_id: Option<i64>,
@@ -226,7 +229,7 @@ pub struct ProcessorRow {
 
 pub async fn asset_processor(pool: &PgPool, id: i64) -> Result<Option<ProcessorRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT p.context_external_tool_id, p.assignment_id, p.report::text AS report, p.custom::text AS custom,
+        "SELECT p.context_external_tool_id, p.assignment_id, p.url, p.report::text AS report, p.custom::text AS custom,
                 CASE WHEN a.context_type = 'Course' THEN a.context_id END AS course_id,
                 a.title AS assignment_title, a.lti_context_id AS assignment_lti_context_id
          FROM public.lti_asset_processors p JOIN public.assignments a ON a.id = p.assignment_id
@@ -267,5 +270,113 @@ pub async fn assignment_by_lti_context_id(
     )
     .bind(lti_context_id)
     .fetch_optional(pool)
+    .await
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct SisPseudonymRow {
+    pub id: i64,
+    pub sis_user_id: Option<String>,
+    pub sis_communication_channel_id: Option<i64>,
+}
+
+/// `SisPseudonym.for(user, context, type: :trusted, require_sis: true)`:
+/// 1) course enrollment's `sis_pseudonym_id` (`ORDER BY e.id LIMIT 1`),
+/// 2) home root_account pseudonym,
+/// 3) any non-deleted pseudonym with non-null `sis_user_id`.
+pub async fn sis_pseudonym(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: Option<i64>,
+    root_account_id: i64,
+) -> Result<Option<SisPseudonymRow>, sqlx::Error> {
+    if let Some(cid) = course_id {
+        if let Some(row) = sqlx::query_as::<_, SisPseudonymRow>(
+            "SELECT p.id, p.sis_user_id, p.sis_communication_channel_id
+             FROM public.enrollments e
+             JOIN public.pseudonyms p ON p.id = e.sis_pseudonym_id
+             WHERE e.course_id = $1 AND e.user_id = $2 AND e.sis_pseudonym_id IS NOT NULL
+               AND p.sis_user_id IS NOT NULL AND p.workflow_state <> 'deleted'
+             ORDER BY e.id LIMIT 1",
+        )
+        .bind(cid)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?
+        {
+            return Ok(Some(row));
+        }
+    }
+    if let Some(row) = sqlx::query_as::<_, SisPseudonymRow>(
+        "SELECT p.id, p.sis_user_id, p.sis_communication_channel_id
+         FROM public.pseudonyms p
+         WHERE p.user_id = $1 AND p.account_id = $2
+           AND p.workflow_state <> 'deleted' AND p.sis_user_id IS NOT NULL
+         ORDER BY (p.sis_user_id IS NULL), p.unique_id, p.position LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(Some(row));
+    }
+    sqlx::query_as::<_, SisPseudonymRow>(
+        "SELECT p.id, p.sis_user_id, p.sis_communication_channel_id
+         FROM public.pseudonyms p
+         WHERE p.user_id = $1 AND p.workflow_state <> 'deleted' AND p.sis_user_id IS NOT NULL
+         ORDER BY (p.sis_user_id IS NULL), p.unique_id, p.position LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `sis_ps.sis_communication_channel&.path || sis_ps.communication_channels.ordered.active.first&.path`.
+pub async fn sis_email_for_pseudonym(
+    pool: &PgPool,
+    pseudonym_id: i64,
+    sis_cc_id: Option<i64>,
+) -> Result<Option<String>, sqlx::Error> {
+    if let Some(cc_id) = sis_cc_id {
+        if let Some(path) = sqlx::query_scalar::<_, String>(
+            "SELECT path FROM public.communication_channels WHERE id = $1",
+        )
+        .bind(cc_id)
+        .fetch_optional(pool)
+        .await?
+        {
+            return Ok(Some(path));
+        }
+    }
+    sqlx::query_scalar(
+        "SELECT path FROM public.communication_channels
+         WHERE pseudonym_id = $1 AND workflow_state = 'active'
+         ORDER BY position, id LIMIT 1",
+    )
+    .bind(pseudonym_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Associated observees' `(user_id, lti_id, lti_context_id)` for LTI 1.3 (`role_scope_mentor` uses `lti_id`)
+/// and LTI 1.1 (`LtiUserCreator#current_course_observee_lti_context_ids` uses `lti_context_id`).
+pub async fn current_observee_ids(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.lti_id, u.lti_context_id
+         FROM public.enrollments e
+         JOIN public.users u ON u.id = e.associated_user_id
+         WHERE e.user_id = $1 AND e.course_id = $2
+           AND e.type = 'ObserverEnrollment'
+           AND e.workflow_state NOT IN ('deleted', 'rejected', 'completed', 'inactive')
+         ORDER BY e.id",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_all(pool)
     .await
 }

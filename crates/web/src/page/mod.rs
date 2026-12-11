@@ -219,6 +219,11 @@ pub struct Page {
     /// `layout: "borderless_lti"`: renders `layouts/borderless_lti.html.erb`
     /// (`_head`, `yield`, `_foot` — no `<body>` or `#application` chrome).
     pub borderless_lti: bool,
+    /// `render template: "lti/in_rce_launch", layout: false`: renders
+    /// `in_rce_lti.html` (`_head`, `<body>`, launch iframe, `_foot`, forwarding script).
+    pub in_rce_lti: bool,
+    /// Extra `frame-ancestors` entries added via `set_extra_csp_frame_ancestor!`.
+    pub extra_frame_ancestors: Vec<String>,
     /// `active_path?` is false for every global nav link: the
     /// `external_tools` controller with an account `@context`.
     pub account_external_tool: bool,

@@ -49,11 +49,7 @@ async fn action(call: &ServiceCall, raw_id: &str) -> Result<Response, Fallback> 
         zone = p.default_time_zone;
         cur = p.parent_account_id;
     }
-    let zone = match zone {
-        Some(z) => z,
-        None if call.app.test_mode => "UTC".into(),
-        None => return Err(Fallback("account lookup default zone outside test")),
-    };
+    let zone = zone.unwrap_or_else(|| "UTC".into());
     let tz = match zone.as_str() {
         "UTC" => "Etc/UTC".to_string(),
         z if z.contains('/') => z.to_string(),

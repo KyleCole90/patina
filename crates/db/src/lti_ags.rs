@@ -378,16 +378,31 @@ pub struct ScoreSubmission {
     pub root_account_id: Option<i64>,
     pub cached_due_date: Option<NaiveDateTime>,
     pub grader_id: Option<i64>,
+    pub attempt: Option<i32>,
+    pub extra_attempts: Option<i32>,
+    pub submitted_at: Option<NaiveDateTime>,
 }
 
 pub async fn submission_for(pool: &PgPool, assignment_id: i64, user_id: i64) -> Result<Option<ScoreSubmission>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, score, root_account_id, cached_due_date, grader_id FROM public.submissions WHERE assignment_id = $1 AND user_id = $2 LIMIT 1",
+        "SELECT id, score, root_account_id, cached_due_date, grader_id, attempt, extra_attempts, submitted_at
+         FROM public.submissions WHERE assignment_id = $1 AND user_id = $2 LIMIT 1",
     )
     .bind(assignment_id)
     .bind(user_id)
     .fetch_optional(pool)
     .await
+}
+
+/// `Progress.find(id).update!(created_at: submitted_at)` in `ScoresController`.
+pub async fn set_progress_created_at(pool: &PgPool, id: i64, created_at: NaiveDateTime, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.progresses SET created_at = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(created_at)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -448,6 +463,20 @@ pub async fn nrps_user_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sq
          WHERE e.course_id = $1 AND e.workflow_state = 'active' ORDER BY u.id",
     )
     .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn nrps_user_ids_by_types(pool: &PgPool, course_id: i64, types: &[&str]) -> Result<Vec<i64>, sqlx::Error> {
+    if types.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT u.id FROM public.users u JOIN public.enrollments e ON e.user_id = u.id
+         WHERE e.course_id = $1 AND e.workflow_state = 'active' AND e.type = ANY($2) ORDER BY u.id",
+    )
+    .bind(course_id)
+    .bind(types)
     .fetch_all(pool)
     .await
 }
@@ -707,6 +736,7 @@ pub async fn active_asset_processor(pool: &PgPool, id: i64) -> Result<Option<Ass
 #[derive(Clone, Debug, FromRow)]
 pub struct Asset {
     pub id: i64,
+    pub submission_id: Option<i64>,
     pub attachment_id: Option<i64>,
     pub discussion_entry_version_id: Option<i64>,
     pub submission_attempt: Option<i32>,
@@ -717,7 +747,7 @@ pub struct Asset {
 
 pub async fn asset_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<Asset>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT x.id, x.attachment_id, x.discussion_entry_version_id, x.submission_attempt,
+        "SELECT x.id, x.submission_id, x.attachment_id, x.discussion_entry_version_id, x.submission_attempt,
                 s.assignment_id, s.attempt, s.body
          FROM public.lti_assets x LEFT JOIN public.submissions s ON s.id = x.submission_id
          WHERE x.uuid::text = $1 LIMIT 1",
@@ -822,4 +852,477 @@ pub async fn update_public_jwk(pool: &PgPool, id: i64, jwk: Option<&str>, requir
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// `tool.update!(asset_processor_eula_required:)`.
+pub async fn update_tool_eula_required(pool: &PgPool, id: i64, required: bool, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    let changed: Option<i64> = sqlx::query_scalar(
+        "UPDATE public.context_external_tools
+         SET asset_processor_eula_required = $2, updated_at = $3
+         WHERE id = $1 AND asset_processor_eula_required IS DISTINCT FROM $2
+         RETURNING id",
+    )
+    .bind(id)
+    .bind(required)
+    .bind(now)
+    .fetch_optional(pool)
+    .await?;
+    Ok(changed.is_some())
+}
+
+/// `group.participating_group_memberships.order(:user_id)` user ids.
+pub async fn nrps_group_user_ids(pool: &PgPool, group_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT gm.user_id FROM public.group_memberships gm
+         JOIN public.users u ON u.id = gm.user_id
+         WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted'
+         ORDER BY gm.user_id ASC",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// A `groups` row as NRPS `group_index` reads it.
+#[derive(Clone, Debug, FromRow)]
+pub struct NrpsGroup {
+    pub id: i64,
+    pub name: String,
+    pub context_type: String,
+    pub context_id: i64,
+    pub root_account_id: i64,
+    pub leader_id: Option<i64>,
+    pub lti_context_id: Option<String>,
+    pub workflow_state: String,
+}
+
+pub async fn find_nrps_group(pool: &PgPool, id: i64) -> Result<Option<NrpsGroup>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, context_type, context_id, root_account_id, leader_id, lti_context_id, workflow_state
+         FROM public.groups WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn set_group_lti_context_id(pool: &PgPool, id: i64, lti_context_id: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.groups SET lti_context_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(lti_context_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+// --- SupportHelpers::AssetProcessorController ---
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SupportAssignment {
+    pub id: i64,
+    pub title: Option<String>,
+    pub submission_types: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SupportSubmission {
+    pub id: i64,
+    pub attempt: Option<i32>,
+    pub workflow_state: String,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SupportProcessor {
+    pub id: i64,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub context_external_tool_id: i64,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SupportTool {
+    pub id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    pub url: Option<String>,
+    pub domain: Option<String>,
+    pub workflow_state: String,
+    pub lti_version: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SupportNoticeHandler {
+    pub id: i64,
+    pub context_external_tool_id: i64,
+    pub notice_type: String,
+    pub url: String,
+    pub max_batch_size: Option<i32>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SupportAsset {
+    pub id: i64,
+    pub attachment_id: Option<i64>,
+    pub submission_attempt: Option<i32>,
+    pub uuid: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub attachment_name: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SupportAssetReport {
+    pub id: i64,
+    pub lti_asset_id: i64,
+    pub lti_asset_processor_id: i64,
+    pub processing_progress: String,
+    pub report_type: String,
+    pub title: Option<String>,
+    pub result: Option<String>,
+    pub comment: Option<String>,
+    pub indication_color: Option<String>,
+    pub indication_alt: Option<String>,
+    pub error_code: Option<String>,
+    pub priority: i32,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub extensions: String,
+    pub timestamp: NaiveDateTime,
+    pub workflow_state: String,
+    pub visible_to_owner: bool,
+}
+
+pub async fn find_support_assignment(pool: &PgPool, id: i64) -> Result<Option<SupportAssignment>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, submission_types, created_at, updated_at FROM public.assignments WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_support_submission(pool: &PgPool, assignment_id: i64, user_id: i64) -> Result<Option<SupportSubmission>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, attempt, workflow_state, submitted_at, created_at, updated_at
+         FROM public.submissions WHERE assignment_id = $1 AND user_id = $2
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn list_support_processors(pool: &PgPool, assignment_id: i64) -> Result<Vec<SupportProcessor>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, url, context_external_tool_id, workflow_state, created_at, updated_at
+         FROM public.lti_asset_processors WHERE assignment_id = $1 ORDER BY id DESC",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_support_tools(pool: &PgPool, tool_ids: &[i64]) -> Result<Vec<SupportTool>, sqlx::Error> {
+    if tool_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT id, name, description, url, domain, workflow_state, lti_version, created_at, updated_at
+         FROM public.context_external_tools WHERE id = ANY($1)",
+    )
+    .bind(tool_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_support_notice_handlers(pool: &PgPool, tool_ids: &[i64]) -> Result<Vec<SupportNoticeHandler>, sqlx::Error> {
+    if tool_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT id, context_external_tool_id, notice_type, url, max_batch_size, workflow_state, created_at, updated_at
+         FROM public.lti_notice_handlers WHERE context_external_tool_id = ANY($1) ORDER BY id DESC",
+    )
+    .bind(tool_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_support_assets(pool: &PgPool, submission_id: i64) -> Result<Vec<SupportAsset>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.attachment_id, a.submission_attempt, a.uuid::text AS uuid,
+                a.created_at, a.updated_at, att.display_name AS attachment_name
+         FROM public.lti_assets a
+         LEFT JOIN public.attachments att ON att.id = a.attachment_id
+         WHERE a.submission_id = $1 ORDER BY a.id DESC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_support_asset_reports(pool: &PgPool, asset_ids: &[i64]) -> Result<Vec<SupportAssetReport>, sqlx::Error> {
+    if asset_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT id, lti_asset_id, lti_asset_processor_id, processing_progress, report_type,
+                title, result, comment, indication_color, indication_alt, error_code, priority,
+                created_at, updated_at, extensions::text AS extensions, timestamp, workflow_state,
+                visible_to_owner
+         FROM public.lti_asset_reports WHERE lti_asset_id = ANY($1) ORDER BY id DESC",
+    )
+    .bind(asset_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn support_course_exists(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.courses WHERE id = $1)")
+        .bind(course_id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn support_discussion_assignment_id(pool: &PgPool, topic_id: i64) -> Result<Option<Option<i64>>, sqlx::Error> {
+    let row: Option<(Option<i64>,)> = sqlx::query_as(
+        "SELECT assignment_id FROM public.discussion_topics WHERE id = $1",
+    )
+    .bind(topic_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(a,)| a))
+}
+
+pub async fn support_ap_bulk_has_candidates(
+    pool: &PgPool,
+    assignment_id: Option<i64>,
+    course_id: Option<i64>,
+    tool_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM public.submissions s
+           JOIN public.assignments a ON a.id = s.assignment_id
+           JOIN public.lti_asset_processors ap ON ap.assignment_id = a.id
+           WHERE s.workflow_state <> 'deleted'
+             AND (s.group_id IS NULL OR s.user_id = s.real_submitter_id)
+             AND ($1::bigint IS NULL OR a.id = $1)
+             AND ($2::bigint IS NULL OR (a.context_type = 'Course' AND a.context_id = $2))
+             AND ($3::bigint IS NULL OR ap.context_external_tool_id = $3)
+         )",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .bind(tool_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn support_ap_discussion_bulk_has_candidates(
+    pool: &PgPool,
+    topic_id: Option<i64>,
+    course_id: Option<i64>,
+    tool_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM public.discussion_topics dt
+           JOIN public.lti_asset_processors ap ON ap.assignment_id = dt.assignment_id AND ap.workflow_state <> 'deleted'
+           JOIN public.discussion_entries de ON de.discussion_topic_id = dt.id AND de.workflow_state <> 'deleted'
+           JOIN public.discussion_entry_versions dev ON dev.discussion_entry_id = de.id
+           WHERE dt.assignment_id IS NOT NULL
+             AND ($1::bigint IS NULL OR dt.id = $1)
+             AND ($2::bigint IS NULL OR (dt.context_type = 'Course' AND dt.context_id = $2))
+             AND ($3::bigint IS NULL OR ap.context_external_tool_id = $3)
+         )",
+    )
+    .bind(topic_id)
+    .bind(course_id)
+    .bind(tool_id)
+    .fetch_one(pool)
+    .await
+}
+
+// --- Lti::AssetProcessorController (resubmit_notice / resubmit_discussion_notices_all) ---
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ApAssignmentCtx {
+    pub id: i64,
+    pub context_type: String,
+    pub context_id: i64,
+    pub root_account_id: i64,
+    pub submission_types: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ApSubmissionRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub attempt: Option<i32>,
+    pub submission_type: Option<String>,
+    pub group_id: Option<i64>,
+    pub real_submitter_id: Option<i64>,
+}
+
+pub async fn find_ap_assignment_by_processor(pool: &PgPool, processor_id: i64) -> Result<Option<(i64, Option<ApAssignmentCtx>)>, sqlx::Error> {
+    let ap_asg: Option<i64> = sqlx::query_scalar(
+        "SELECT assignment_id FROM public.lti_asset_processors WHERE id = $1",
+    )
+    .bind(processor_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(asg_id) = ap_asg else {
+        return Ok(None);
+    };
+    let asg = find_ap_assignment(pool, asg_id).await?;
+    Ok(Some((asg_id, asg)))
+}
+
+pub async fn find_ap_assignment(pool: &PgPool, assignment_id: i64) -> Result<Option<ApAssignmentCtx>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_type, context_id, root_account_id, submission_types
+         FROM public.assignments WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_ap_student_by_anonymous_id(pool: &PgPool, assignment_id: i64, anon_id: &str) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM public.submissions WHERE assignment_id = $1 AND anonymous_id = $2 AND workflow_state <> 'deleted' LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(anon_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn find_ap_active_submission(pool: &PgPool, assignment_id: i64, user_id: i64) -> Result<Option<ApSubmissionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, attempt, submission_type, group_id, real_submitter_id
+         FROM public.submissions
+         WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_discussion_topic_for_assignment(pool: &PgPool, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted' ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn discussion_student_has_entry_versions(pool: &PgPool, topic_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM public.discussion_entries de
+           JOIN public.discussion_entry_versions dev ON dev.discussion_entry_id = de.id
+           WHERE de.discussion_topic_id = $1 AND de.user_id = $2 AND de.workflow_state <> 'deleted'
+         )",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Submission version YAMLs ordered newest-first (`versions.sort_by(&:created_at).reverse_each`).
+pub async fn submission_version_yamls(pool: &PgPool, submission_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT yaml FROM public.versions
+         WHERE versionable_type = 'Submission' AND versionable_id = $1 AND yaml IS NOT NULL
+         ORDER BY created_at DESC, id DESC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `DiscussionEntryVersion#message`.
+pub async fn discussion_entry_version_message(
+    pool: &PgPool,
+    entry_version_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<String>>(
+        "SELECT message FROM public.discussion_entry_versions WHERE id = $1",
+    )
+    .bind(entry_version_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten())
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct NrpsResourceLinkRow {
+    pub id: i64,
+    pub context_external_tool_id: i64,
+    pub tool_developer_key_id: Option<i64>,
+    pub tool_root_account_id: Option<i64>,
+    pub has_assignment: bool,
+    pub has_content_tag: bool,
+}
+
+/// NRPS `rlid` lookup for `Lti::IMS::Providers::MembershipsProvider#validate_tool!`.
+pub async fn nrps_resource_link(
+    pool: &PgPool,
+    course_id: i64,
+    rlid_uuid: &str,
+) -> Result<Option<NrpsResourceLinkRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT rl.id, rl.context_external_tool_id,
+                t.developer_key_id AS tool_developer_key_id,
+                t.root_account_id AS tool_root_account_id,
+                EXISTS(
+                    SELECT 1 FROM public.lti_line_items li
+                    JOIN public.assignments a ON a.id = li.assignment_id
+                    WHERE li.lti_resource_link_id = rl.id
+                      AND a.context_id = $1 AND a.context_type = 'Course'
+                      AND a.workflow_state <> 'deleted'
+                ) AS has_assignment,
+                EXISTS(
+                    SELECT 1 FROM public.content_tags ct
+                    WHERE ct.associated_asset_type = 'Lti::ResourceLink'
+                      AND ct.associated_asset_id = rl.id
+                      AND ct.workflow_state <> 'deleted'
+                ) AS has_content_tag
+         FROM public.lti_resource_links rl
+         LEFT JOIN public.context_external_tools t ON t.id = rl.context_external_tool_id
+         WHERE rl.resource_link_uuid = $2::uuid
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(rlid_uuid)
+    .fetch_optional(pool)
+    .await
 }

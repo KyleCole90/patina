@@ -402,6 +402,18 @@ fn api_key() -> String {
     out
 }
 
+fn validation_400(errs: &[(&'static str, String, String)]) -> ApiError {
+    let mut map = serde_json::Map::new();
+    for (attr, msg, ty) in errs {
+        map.entry((*attr).to_string())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .expect("array")
+            .push(json!({ "attribute": attr, "message": msg, "type": ty }));
+    }
+    ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": Value::Object(map) }))
+}
+
 async fn create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let Some(context) = e.account(param(&params, "account_id")).await? else {
         return e.render(ApiError::NotFound);
@@ -417,10 +429,13 @@ async fn create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         return e.render(ApiError::NotFound);
     }
     let Submitted::Hash { empty: false, attrs, .. } = input::read(e.call)? else {
-        return Err(Fallback("params.require(:developer_key)"));
+        return e.render(ApiError::param_missing("developer_key"));
     };
     let mut new = Attrs::new_record();
     new.assign(&attrs)?;
+    if let Err(errs) = new.validate_for_save()? {
+        return e.render(validation_400(&errs));
+    }
     let mut saved = new.saved(false, None)?;
     // `@key.account = @context if params[:account_id] && @context != Account.site_admin`
     let account_id = (context.id != e.site_admin).then_some(context.id);
@@ -505,6 +520,9 @@ async fn update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         }
     }
     new.scopes = kept;
+    if let Err(errs) = new.validate_for_save()? {
+        return e.render(validation_400(&errs));
+    }
     let has_jwk = key.public_jwk_url.is_some();
     let saved = new.saved(has_jwk, Some(&old))?;
     if saved.fields.workflow_state != "active" && e.default_key().await? == key.id {
@@ -597,11 +615,13 @@ async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let raw = param(&params, "developer_key_id");
     let chain = store::account_chain(e.pool, account.id).await?;
     let owned = store::nondeleted_ids_in(e.pool, &chain).await?;
-    let found_owned = owned.iter().any(|&id| (e.shard * canvas_core::id::IDS_PER_SHARD + id).to_string() == raw);
-    if !raw.bytes().all(|b| b.is_ascii_digit()) || raw.is_empty() {
-        return Err(Fallback("developer_key_id to_i"));
+    let parsed_gid = crate::api::paginate::ruby_to_i(raw);
+    if parsed_gid <= 0 {
+        return e.render(ApiError::NotFound);
     }
-    let Some(key) = store::find(e.pool, e.local_id(raw)?).await? else {
+    let parsed_str = parsed_gid.to_string();
+    let found_owned = owned.iter().any(|&id| (e.shard * canvas_core::id::IDS_PER_SHARD + id).to_string() == raw);
+    let Some(key) = store::find(e.pool, e.local_id(&parsed_str)?).await? else {
         return e.render(ApiError::NotFound);
     };
     if !found_owned && !(key.account_id.is_none() && key.workflow_state == "active") {
@@ -611,18 +631,22 @@ async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         return e.render(ApiError::NotFound);
     }
     json::plain(&key)?;
-    let state = e.call.params.get("developer_key_account_binding[workflow_state]").map(str::to_string);
-    let Some(state) = state.filter(|s| matches!(s.as_str(), "on" | "off" | "allow")) else {
-        return Err(Fallback("binding workflow_state"));
+    let raw_state = e.call.params.get("developer_key_account_binding[workflow_state]").map(str::to_string);
+    let state = match raw_state.as_deref() {
+        None | Some("") => return e.render(ApiError::param_missing("developer_key_account_binding")),
+        Some("on" | "off" | "allow") => raw_state.expect("matched"),
+        Some(_) => return Err(Fallback("binding workflow_state")),
     };
     let is_default = key.name.as_deref() == Some("User-Generated")
         && canvas_db::settings::get(e.pool, "User-Generated_developer_key_id").await?.as_deref()
             == Some(key.id.to_string().as_str());
-    if is_default && state != "on" {
+    let existing = store::find_binding(e.pool, account.id, key.id).await?;
+    if is_default && existing.is_some() && state != "on" {
         return Err(Fallback("default key binding"));
     }
+    let state = if is_default && existing.is_none() { "on".to_string() } else { state };
     let now = e.call.ctx.clock.now_naive();
-    let (binding, created) = match store::find_binding(e.pool, account.id, key.id).await? {
+    let (binding, created) = match existing {
         Some(mut b) => {
             if b.workflow_state != state {
                 store::set_binding_state(e.pool, b.id, &state, now).await?;

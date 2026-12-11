@@ -50,13 +50,23 @@ pub async fn show(State(app): State<AppState>, Path((course_id, id)): Path<(Stri
     cache_headers(serve_lti_service(app, req, move |call| async move { show_action(&call, &course_id, &id, &host).await }).await)
 }
 
-/// `verify_course_not_concluded_for_user` with no user param:
+/// `verify_course_not_concluded_for_user`:
 /// `course.completed? || course.soft_concluded_for_all?(teacher/TA types)`.
 pub(super) async fn concluded(call: &ServiceCall, course_id: i64) -> Result<Option<Response>, Fallback> {
-    if call.params.get("userId").is_some() || call.params.get("user_id").is_some() {
-        return Err(Fallback("AGS line items user param"));
+    let Some(res) = concluded_any(call, course_id).await? else {
+        return Ok(None);
+    };
+    if call.params.value("userId").is_some() || call.params.value("user_id").is_some() {
+        let user = super::ags_scores::gradebook_user(call, course_id).await?;
+        match user {
+            None => return Ok(Some(res)),
+            Some(u) if !super::ags_scores::passback_enrollment(call, course_id, u).await? => {
+                return Ok(Some(super::ags_scores::concluded_for_student()));
+            }
+            Some(_) => return Ok(None),
+        }
     }
-    concluded_any(call, course_id).await
+    Ok(Some(res))
 }
 
 /// `verify_course_not_concluded`'s error when `course_concluded?(context)`.
@@ -157,23 +167,26 @@ async fn index_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Re
     let rlid = text("resource_link_id")?.filter(|s| !s.trim().is_empty());
     let (tag, resource_id) = (text("tag")?, text("resource_id")?);
     let items = rows::index(&call.pool, adv.course.id, adv.dk_global, rlid.as_deref(), tag.as_deref(), resource_id.as_deref()).await?;
-    // `pagination_args`: `limit` is the per_page as given, unclamped
+    // `pagination_args`: `limit` overrides `per_page`, unclamped (0 returns `[]` with `per_page=0` Link)
     let Some(mut page) = Page::from_params(&call.params, items.len()) else {
         return Ok(not_found());
     };
+    let base = format!("{}/api/lti/courses/{}/line_items", call.origin, adv.course.id);
     if let Some(limit) = call.params.get("limit") {
-        if call.params.get("per_page").is_some() || !limit.bytes().all(|b| b.is_ascii_digit()) || ruby_to_i(limit) < 1 {
-            return Err(Fallback("AGS line items limit param"));
+        let n = ruby_to_i(limit);
+        if n <= 0 {
+            let res = json_with(StatusCode::OK, &Value::Array(vec![]), CONTAINER_MIME_TYPE);
+            let link = super::ags_writes::zero_limit_link_header(&base, page.current, &call.params);
+            return Ok(crate::api::with_link(res, &link));
         }
-        page.per_page = ruby_to_i(limit);
+        page.per_page = n;
     }
     let launch = include_launch_url(call);
     let mut out = Vec::new();
     for li in page.slice(&items) {
         out.push(serialize(call, li, host, raw_course_id, launch, &zone).await?);
     }
-    let base = format!("{}/api/lti/courses/{}/line_items", call.origin, adv.course.id);
-    let mut res = json_with(StatusCode::OK, &Value::Array(out), CONTAINER_MIME_TYPE);
+    let res = json_with(StatusCode::OK, &Value::Array(out), CONTAINER_MIME_TYPE);
     let link = page.link_header(&base, &call.params);
     Ok(crate::api::with_link(res, &link))
 }
@@ -216,7 +229,9 @@ async fn show_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, host
         ));
     }
     if li.assignment_workflow_state == "deleted" {
-        return Err(Fallback("AGS line item of a deleted assignment (head 404)"));
+        let mut res = axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND);
+        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        return Ok(res);
     }
     let body = serialize(call, &li, host, raw_course_id, include_launch_url(call), &zone).await?;
     Ok(json_with(StatusCode::OK, &body, MIME_TYPE))

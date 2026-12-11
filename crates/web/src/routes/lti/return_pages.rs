@@ -19,11 +19,10 @@ pub async fn deep_linking_cancel(State(app): State<AppState>, req: Request) -> R
         let shell = Shell::load_anonymous(&req).await?;
         let locale = shell.locale.clone();
         let text = |k: &str| -> Result<Option<String>, Fallback> {
-            match req.params.value(k) {
-                None | Some(Param::Null) => Ok(None),
-                Some(Param::Str(s) | Param::Num(s)) => Ok(Some(s.clone())),
-                Some(_) => Err(Fallback("deep_linking_cancel non-string param")),
-            }
+            Ok(match req.params.value(k) {
+                None | Some(Param::Null) => None,
+                Some(p) => Some(super::ags_writes::ruby_param_to_s(p)),
+            })
         };
         let said = |k: &str, default: &str| -> Result<Option<String>, Fallback> {
             Ok(text(k)?.map(|m| {
@@ -58,6 +57,29 @@ pub async fn deep_linking_cancel(State(app): State<AppState>, req: Request) -> R
         page.js_bundles.push("deep_linking_response");
         page.env.insert("deep_link_response".into(), Value::Object(resp));
         page::render(&req, &shell, page).await
+    })
+    .await
+}
+
+/// `POST /test/mock_lti/subscription_handler`: `render status: :ok` with no
+/// template raises `ActionView::MissingTemplate` (500 error page, logged out,
+/// rescued at `:info` with no ErrorReport).
+pub async fn mock_lti_subscription_handler(State(app): State<AppState>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    page::serve_csrf_exempt(app, req, move |mut req| async move {
+        if !req.ctx.app.test_mode {
+            return Err(Fallback("mock_lti outside the test environment"));
+        }
+        req.ctx.login = None;
+        let shell = Shell::load_anonymous(&req).await?;
+        crate::page::error_pages::render_unreported(
+            &mut req,
+            Some(&shell),
+            &headers,
+            crate::page::error_pages::NotFound::default(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await
     })
     .await
 }

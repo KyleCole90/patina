@@ -28,6 +28,15 @@ const SCORE_SUBMISSION_TYPES: &[&str] = &["none", "basic_lti_launch", "online_te
 /// `EXTENSION_PARAMS`' scalar keys, in permit order.
 const EXTENSION_KEYS: &[&str] =
     &["new_submission", "preserve_score", "submission_type", "prioritize_non_tool_grade", "submission_data", "submitted_at"];
+const CONTENT_ITEM_KEYS: &[&str] = &["type", "url", "title", "media_type"];
+
+#[derive(Clone, Debug)]
+struct FileContentItem {
+    item_type: String,
+    url: Option<String>,
+    title: Option<String>,
+    media_type: Option<String>,
+}
 
 pub async fn create(State(app): State<AppState>, Path((course_id, li)): Path<(String, String)>, req: Request) -> Response {
     let host = default_host(&app, &req);
@@ -71,31 +80,69 @@ fn to_f(p: &Param) -> f64 {
     cut.replace('_', "").parse().unwrap_or(0.0)
 }
 
-/// `parse_timestamp`: `Time.zone.iso8601`; a string only `Time.zone.parse`
-/// reads isn't modeled.
-fn parse_timestamp(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
-    let Some(t) = raw.filter(|t| !t.trim().is_empty()) else {
-        return Ok(None);
-    };
-    match DateTime::parse_from_rfc3339(t) {
-        Ok(d) => Ok(Some(d.with_timezone(&Utc).naive_utc())),
-        Err(_) => Err(Fallback("AGS scores non-ISO 8601 timestamp")),
+/// `parse_timestamp`: `Time.zone.iso8601`, falling back to `Time.zone.parse`
+/// unless `enforce_iso8601_for_lti_scores == "true"`.
+fn parse_timestamp(
+    raw: Option<&str>,
+    zone: &crate::routes::calendar::tz::CalTz,
+    now: NaiveDateTime,
+    enforce_iso8601: bool,
+) -> Option<NaiveDateTime> {
+    let t = raw.filter(|t| !t.trim().is_empty())?;
+    if let Ok(d) = DateTime::parse_from_rfc3339(t.trim()) {
+        return Some(d.with_timezone(&Utc).naive_utc());
     }
+    if enforce_iso8601 {
+        return None;
+    }
+    crate::time_parse::zone_parse(zone, t.trim(), now).ok().flatten()
 }
 
-/// The extension hash `scores_params` keeps (`EXTENSION_PARAMS`), as JSON.
-fn extension(call: &ServiceCall) -> Result<Option<Map<String, Value>>, Fallback> {
+/// The extension hash `scores_params` keeps (`EXTENSION_PARAMS`), as JSON,
+/// plus any `type: "file"` content items for preflighting.
+fn extension(call: &ServiceCall) -> Result<(Option<Map<String, Value>>, Vec<FileContentItem>), Fallback> {
     let Some(p) = call.params.value(AGS_EXT_SUBMISSION) else {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     };
     let Param::Hash(h) = p else {
         return Err(Fallback("AGS scores non-hash submission extension"));
     };
-    if h.contains_key("content_items") {
-        return Err(Fallback("AGS scores content items"));
-    }
     let mut out = Map::new();
+    let mut file_items = Vec::new();
     for (k, v) in h {
+        if k == "content_items" {
+            let Param::List(items) = v else {
+                continue;
+            };
+            let mut permitted_items = Vec::with_capacity(items.len());
+            for item in items {
+                let Param::Hash(ih) = item else { continue };
+                let mut obj = Map::new();
+                for ck in CONTENT_ITEM_KEYS {
+                    if let Some(cv) = ih.get(*ck) {
+                        let j = match cv {
+                            Param::Str(s) => json!(s),
+                            Param::Num(n) => serde_json::from_str(n).map_err(|_| Fallback("AGS scores extension number"))?,
+                            Param::Bool(b) => json!(b),
+                            Param::Null => Value::Null,
+                            _ => continue,
+                        };
+                        obj.insert((*ck).to_string(), j);
+                    }
+                }
+                if obj.get("type").and_then(Value::as_str) == Some("file") {
+                    file_items.push(FileContentItem {
+                        item_type: "file".to_string(),
+                        url: obj.get("url").and_then(Value::as_str).map(str::to_string),
+                        title: obj.get("title").and_then(Value::as_str).map(str::to_string),
+                        media_type: obj.get("media_type").and_then(Value::as_str).map(str::to_string),
+                    });
+                }
+                permitted_items.push(Value::Object(obj));
+            }
+            out.insert("content_items".to_string(), Value::Array(permitted_items));
+            continue;
+        }
         if !EXTENSION_KEYS.contains(&k.as_str()) {
             continue;
         }
@@ -109,7 +156,7 @@ fn extension(call: &ServiceCall) -> Result<Option<Map<String, Value>>, Fallback>
         };
         out.insert(k.clone(), j);
     }
-    Ok(Some(out))
+    Ok((Some(out), file_items))
 }
 
 fn ext_text<'a>(ext: Option<&'a Map<String, Value>>, k: &str) -> Option<&'a Value> {
@@ -220,12 +267,17 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         return Err(Fallback("AGS scores assignment in a transitional state"));
     }
     // `verify_valid_timestamp`
+    let zone = super::ags_line_items::service_zone(call, adv.course.root_account_id).await?;
+    let enforce_iso8601 = canvas_db::settings::get(pool, "enforce_iso8601_for_lti_scores")
+        .await?
+        .as_deref()
+        == Some("true");
     let ts_param = call.params.value("timestamp");
     let ts_raw = match ts_param {
         Some(Param::Str(s)) => s.clone(),
         _ => return Err(Fallback("AGS scores non-string timestamp")),
     };
-    let Some(timestamp) = parse_timestamp(Some(&ts_raw))? else {
+    let Some(timestamp) = parse_timestamp(Some(&ts_raw), &zone, now, enforce_iso8601) else {
         return Ok(bad(StatusCode::BAD_REQUEST, &format!("Provided timestamp of {ts_raw} not a valid timestamp")));
     };
     let all_results = rows::results_for_user(pool, li.id, user).await?;
@@ -237,7 +289,6 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         && r.updated_at > timestamp
     {
         // `result.updated_at` interpolated: `TimeWithZone#iso8601(3)` in `Time.zone`
-        let zone = super::ags_line_items::service_zone(call, adv.course.root_account_id).await?;
         let iso = crate::page::env_helpers::iso8601_in(&zone, r.updated_at);
         let shown_at = format!("{}{}{}", &iso[..19], r.updated_at.format("%.3f"), &iso[19..]);
         return Ok(bad(
@@ -265,7 +316,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, "ScoreGiven must be greater than or equal to 0"));
         }
     }
-    let ext = extension(call)?;
+    let (ext, file_items) = extension(call)?;
     // `verify_valid_submitted_at`
     let submitted_raw = match call.params.value("submission[submittedAt]") {
         Some(Param::Str(s)) if !s.is_empty() => Some(s.clone()),
@@ -276,7 +327,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         },
         Some(_) => return Err(Fallback("AGS scores non-string submittedAt")),
     };
-    let submitted_at = parse_timestamp(submitted_raw.as_deref())?;
+    let submitted_at = parse_timestamp(submitted_raw.as_deref(), &zone, now, enforce_iso8601);
     if let (Some(raw), None) = (&submitted_raw, submitted_at) {
         if !raw.trim().is_empty() {
             return Ok(bad(StatusCode::BAD_REQUEST, &format!("Provided submitted_at timestamp of {raw} not a valid timestamp")));
@@ -288,12 +339,16 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         return Ok(bad(StatusCode::BAD_REQUEST, &format!("Provided submitted_at timestamp of {raw} in the future")));
     }
     // `submission_type`; `verify_valid_content_item_submission_type`
-    let submission_type = match ext_text(ext.as_ref(), "submission_type") {
-        None => "external_tool".to_string(),
-        Some(Value::String(s)) => s.clone(),
-        Some(_) => return Err(Fallback("AGS scores non-string submission_type")),
+    let submission_type = if !file_items.is_empty() {
+        "online_upload".to_string()
+    } else {
+        match ext_text(ext.as_ref(), "submission_type") {
+            None => "external_tool".to_string(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err(Fallback("AGS scores non-string submission_type")),
+        }
     };
-    if submission_type == "online_upload" {
+    if file_items.is_empty() && submission_type == "online_upload" {
         return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, "Content items must be provided with submission type 'online_upload'"));
     }
     let new_flag = ext.as_ref().and_then(|_| call.params.value(&format!("{AGS_EXT_SUBMISSION}[new_submission]"))).and_then(Param::ar_bool);
@@ -302,11 +357,19 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     // `verify_attempts_for_online_upload`: `find_or_create_submission`
     let existing_sub = rows::submission_for(pool, asg.id, user).await?;
     if new_submission {
-        if existing_sub.is_none() {
-            return Err(Fallback("AGS scores creates the submission"));
-        }
-        if asg.allowed_attempts.is_some_and(|a| a > 0) {
-            return Err(Fallback("AGS scores allowed attempts"));
+        if let Some(allowed) = asg.allowed_attempts.filter(|&a| a > 0) {
+            let max_att = allowed + existing_sub.as_ref().and_then(|s| s.extra_attempts).unwrap_or(0);
+            let used = existing_sub.as_ref().and_then(|s| s.attempt).unwrap_or(0);
+            let same_submitted_at = existing_sub
+                .as_ref()
+                .and_then(|s| s.submitted_at)
+                .is_some_and(|sa| Some(sa) == submitted_at);
+            if max_att - used <= 0 && !same_submitted_at {
+                return Ok(bad(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "The maximum number of allowed attempts has been reached for this submission",
+                ));
+            }
         }
     }
     let ext_flag = |k: &str| ext.as_ref().and_then(|_| call.params.value(&format!("{AGS_EXT_SUBMISSION}[{k}]"))).and_then(Param::ar_bool);
@@ -319,30 +382,43 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     };
     let activity = call.params.value("activityProgress").and_then(Param::text).map(str::to_string);
     let grading = grading_progress.and_then(Param::text).map(str::to_string);
-    // `Lti::Result` validations
-    if activity.as_deref().is_some_and(|a| !ACTIVITY_PROGRESS_TYPES.contains(&a))
-        || grading.as_deref().is_some_and(|g| !GRADING_PROGRESS_TYPES.contains(&g))
-    {
-        return Err(Fallback("AGS scores invalid progress (RecordInvalid)"));
-    }
-    let num = |p: Option<&Param>| -> Result<Option<f64>, Fallback> {
+    // `Lti::Result` validations (collected before any write; returned after `submit_homework` if `should_submit`)
+    let mut result_errors: Vec<super::ags_writes::FieldError> = Vec::new();
+    let parse_opt_num = |p: Option<&Param>| -> Result<(Option<f64>, bool), Fallback> {
         match p {
-            None | Some(Param::Null) => Ok(None),
-            Some(Param::Num(n)) => n.parse().map(Some).map_err(|_| Fallback("AGS scores number")),
-            Some(Param::Str(s)) => s.trim().parse().map(Some).map_err(|_| Fallback("AGS scores non-numeric score (RecordInvalid)")),
+            None | Some(Param::Null) => Ok((None, false)),
+            Some(Param::Num(n)) => Ok((Some(n.parse().map_err(|_| Fallback("AGS scores number"))?), false)),
+            Some(Param::Str(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Ok((None, false))
+                } else if let Ok(v) = t.parse::<f64>()
+                    && v.is_finite()
+                {
+                    Ok((Some(v), false))
+                } else {
+                    Ok((None, true))
+                }
+            }
             Some(_) => Err(Fallback("AGS scores score type")),
         }
     };
-    let result_score = num(score_given)?;
-    let result_maximum = num(score_max)?;
-    if result_score.is_some() && result_maximum.is_none() {
-        return Err(Fallback("AGS scores result_maximum missing (RecordInvalid)"));
+    let (result_score, score_nan) = parse_opt_num(score_given)?;
+    let (result_maximum, max_nan) = parse_opt_num(score_max)?;
+    if (result_score.is_some() || score_nan) && result_maximum.is_none() && !max_nan {
+        result_errors.push(("result_maximum", ("can't be blank", "blank")));
     }
-    if is_assignment_li && (preserve || reset_score) {
-        return Err(Fallback("AGS scores reset or preserve the submission score"));
+    if score_nan {
+        result_errors.push(("result_score", ("is not a number", "not_a_number")));
     }
-    if is_assignment_li && prioritize && existing_sub.as_ref().is_some_and(|s| s.score.is_some()) {
-        return Err(Fallback("AGS scores prioritize a non-tool grade"));
+    if max_nan {
+        result_errors.push(("result_maximum", ("is not a number", "not_a_number")));
+    }
+    if activity.as_deref().is_some_and(|a| !ACTIVITY_PROGRESS_TYPES.contains(&a)) {
+        result_errors.push(("activity_progress", ("is not included in the list", "inclusion")));
+    }
+    if grading.as_deref().is_some_and(|g| !GRADING_PROGRESS_TYPES.contains(&g)) {
+        result_errors.push(("grading_progress", ("is not included in the list", "inclusion")));
     }
     if comment.as_deref().is_some_and(|c| !c.trim().is_empty()) && is_assignment_li {
         return Err(Fallback("AGS scores submission comment"));
@@ -363,11 +439,20 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         },
         _ => None,
     };
-    if submission_type == "online_text_entry" && body_or_url.as_deref().is_some_and(|b| b.contains('<') || b.contains('&')) {
-        return Err(Fallback("AGS scores html submission body"));
-    }
-    if !SCORE_SUBMISSION_TYPES.contains(&submission_type.as_str()) && new_submission && NEEDS_GRADING.contains(&activity.as_deref().unwrap_or("")) {
-        return Err(Fallback("AGS scores unlisted submission_type"));
+    let body_or_url = if submission_type == "online_text_entry" {
+        match body_or_url {
+            Some(b) => Some(crate::user_content::sanitize(&b)?),
+            None => None,
+        }
+    } else {
+        body_or_url
+    };
+    if !file_items.is_empty() {
+        // InstFS or non-local storage uses `InstFS.upload_preflight_json` + `CanvasHttp.post`.
+        let _store = crate::file_store::LocalStore::from_env(call.app.test_mode)?;
+        if file_items.iter().any(|i| i.url.as_deref().is_none_or(|u| u.is_empty())) {
+            return Err(Fallback("AGS scores content item without url"));
+        }
     }
     let flags = canvas_flags::Env {
         pool,
@@ -387,6 +472,17 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         sg::GradeError::Db(e) => Fallback::from(e),
         _ => Fallback("AGS scores grade error"),
     };
+    let should_submit = is_assignment_li && new_submission && NEEDS_GRADING.contains(&activity.as_deref().unwrap_or(""));
+    if should_submit {
+        if !SCORE_SUBMISSION_TYPES.contains(&submission_type.as_str()) {
+            return Err(Fallback("AGS scores unlisted submission_type"));
+        }
+        // a human grade a late policy could change would update the result
+        if existing_sub.as_ref().is_some_and(|s| s.score.is_some() && !s.grader_id.is_some_and(|g| g < 0)) {
+            return Err(Fallback("AGS scores submit over a human grade"));
+        }
+        sg::submit_homework_precheck(pool, asg.id, user, now).await.map_err(grade_err)?;
+    }
 
     // the module actions `submit_homework` and `grade_student` run inline
     let module_env = crate::routes::modules::module_action::ActionEnv {
@@ -394,15 +490,150 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         clock: &call.clock,
         domain_root_account_id: call.domain_root_account_id.unwrap_or(adv.course.root_account_id),
     };
+    let mut wrote = false;
+    // `compute_preflights_and_attachments`
+    let mut att_ids: Vec<i64> = Vec::with_capacity(file_items.len());
+    let mut resp_content_items: Vec<Value> = Vec::with_capacity(file_items.len());
+    if !file_items.is_empty() {
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
+        let folder_id = sg::get_or_create_submissions_folder(
+            pool,
+            "User",
+            user,
+            0,
+            course_id,
+            &adv.course.name,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+        wrote = true;
+        let att_root_account_id = call.domain_root_account_id.unwrap_or(adv.course.root_account_id);
+        let att_namespace = format!("account_{att_root_account_id}");
+        for item in &file_items {
+            let url_str = item.url.as_deref().unwrap_or("");
+            let raw_name = item
+                .title
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| crate::file_store::infer_filename_from_url(url_str));
+            let content_type = infer_content_item_mime(item);
+            let raw_filename = raw_name.as_deref().unwrap_or("File");
+            let mut sanitized = crate::file_store::sanitize_filename(raw_filename);
+            let display_name = crate::file_store::truncate_filename(raw_filename, 255);
+            if !sanitized.contains('.')
+                && let Some(ext) = crate::file_store::extension_for_mime(&content_type)
+            {
+                sanitized.push('.');
+                sanitized.push_str(ext);
+            }
+            let uuid = crate::file_store::generate_uuid();
+            let att = canvas_db::files_store::insert_attachment(
+                pool,
+                &canvas_db::files_store::NewAttachment {
+                    context_type: "User",
+                    context_id: user,
+                    root_account_id: att_root_account_id,
+                    folder_id: Some(folder_id),
+                    user_id: Some(user),
+                    filename: &sanitized,
+                    display_name: &display_name,
+                    content_type: &content_type,
+                    uuid: &uuid,
+                    locked: false,
+                    file_state: "deleted",
+                    workflow_state: "unattached",
+                    category: "uncategorized",
+                    namespace: Some(att_namespace.as_str()),
+                    size: None,
+                    md5: None,
+                    now,
+                },
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+            let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+            let prog = canvas_jobs::progress::create(
+                &mut tx,
+                "upload_via_url",
+                "Assignment",
+                asg.id,
+                Some(user),
+                now,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+            sg::set_progress_completion(&mut tx, prog.id, 0.0)
+                .await
+                .map_err(Fallback::after_write)?;
+            tx.commit().await.map_err(Fallback::after_write)?;
+            if let Some(sa) = submitted_at {
+                rows::set_progress_created_at(pool, prog.id, sa, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
+            let executor = canvas_jobs::ruby::RubyValue::Struct {
+                class: "Services::SubmitHomeworkService::CloneUrlExecutor".into(),
+                fields: vec![
+                    (canvas_jobs::ruby::RubyValue::Str("url".into()), canvas_jobs::ruby::RubyValue::Str(url_str.to_string())),
+                    (
+                        canvas_jobs::ruby::RubyValue::Str("duplicate_handling".into()),
+                        canvas_jobs::ruby::RubyValue::Str("overwrite".into()),
+                    ),
+                    (canvas_jobs::ruby::RubyValue::Str("check_quota".into()), canvas_jobs::ruby::RubyValue::Bool(false)),
+                    (
+                        canvas_jobs::ruby::RubyValue::Str("opts".into()),
+                        canvas_jobs::ruby::RubyValue::Hash(vec![(
+                            canvas_jobs::ruby::RubyValue::Symbol("progress".into()),
+                            canvas_jobs::ruby::RubyValue::ActiveRecord {
+                                class: "Progress".into(),
+                                id: prog.id,
+                            },
+                        )]),
+                    ),
+                ],
+            };
+            let job = canvas_jobs::ruby::RubyJob::Struct {
+                class: "Services::SubmitHomeworkService::CopyWorker".into(),
+                fields: vec![
+                    ("attachment_id".into(), canvas_jobs::ruby::RubyValue::Int(att.id)),
+                    ("progress_id".into(), canvas_jobs::ruby::RubyValue::Int(prog.id)),
+                    ("clone_url_executor".into(), executor),
+                ],
+                tag: None,
+            };
+            let strand = match crate::file_store::clone_url_strand_suffix(url_str) {
+                Some(host_part) => canvas_jobs::queue::Strand::N("file_download".into(), Some(host_part)),
+                None => canvas_jobs::queue::Strand::N("file_download".into(), None),
+            };
+            let job_opts = canvas_jobs::ruby::RubyOptions {
+                priority: canvas_jobs::queue::priority::HIGH,
+                strand,
+                shard_id,
+                ..canvas_jobs::ruby::RubyOptions::default()
+            };
+            let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+            canvas_jobs::ruby::enqueue(&mut conn, &job, &job_opts, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            att_ids.push(att.id);
+            resp_content_items.push(json!({
+                "type": item.item_type,
+                "url": item.url,
+                "title": item.title,
+                "progress": format!("http://{host}/api/lti/courses/{course_id}/progress/{}", prog.id),
+            }));
+        }
+    }
     // `submit_homework` if `new_submission? && trigger_submission?`
-    let mut submitted = false;
-    if is_assignment_li && new_submission && NEEDS_GRADING.contains(&activity.as_deref().unwrap_or("")) {
+    if should_submit {
         let listed = SCORE_SUBMISSION_TYPES.contains(&submission_type.as_str());
         let opts = sg::SubmitHomeworkOpts {
             submission_type: listed.then_some(submission_type.as_str()),
             body: (submission_type == "online_text_entry").then_some(body_or_url.as_deref()).flatten(),
             url: matches!(submission_type.as_str(), "basic_lti_launch" | "online_url").then_some(body_or_url.as_deref()).flatten(),
-            attachment_ids: None,
+            attachment_ids: (!att_ids.is_empty()).then_some(att_ids),
             media_comment_id: None,
             media_comment_type: None,
             submitted_at,
@@ -417,47 +648,84 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             encryption_key: &ek,
             request_id: &request_id,
         };
-        // a human grade a late policy could change would update the result
-        if existing_sub.as_ref().is_some_and(|s| s.score.is_some() && !s.grader_id.is_some_and(|g| g < 0)) {
-            return Err(Fallback("AGS scores submit over a human grade"));
+        let done = crate::routes::modules::module_action::with_module_actions_env(
+            module_env,
+            sg::submit_homework(pool, asg.id, user, &opts, now),
+        )
+        .await;
+        match done {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(if wrote { Fallback::after_write(grade_err(e)) } else { grade_err(e) }),
+            Err(f) => return Err(if wrote { Fallback::after_write(f) } else { f }),
         }
-        crate::routes::modules::module_action::with_module_actions_env(module_env, sg::submit_homework(pool, asg.id, user, &opts, now))
-            .await?
-            .map_err(grade_err)?;
-        submitted = true;
+        wrote = true;
     }
-    // `update_or_create_result`: `score_submission`
+    // `update_or_create_result`: `Lti::Result` validation errors roll back before scoring/upsert
+    if !result_errors.is_empty() {
+        return Ok(super::ags_writes::record_invalid(&result_errors));
+    }
+    let has_existing_score = existing_sub.as_ref().is_some_and(|s| s.score.is_some());
+    let mut resave_leading: Option<&[&str]> = None;
+    let mut already_sent_to_stream = false;
     let submission_id = if is_assignment_li {
-        let (grade, score) = if asg.grading_type.as_deref() == Some("pass_fail") {
-            (Some(if result_score.unwrap_or(0.0) > 0.0 { "pass" } else { "fail" }), None)
+        if preserve || reset_score || (prioritize && has_existing_score) {
+            let clear_score = (preserve || reset_score) && !preserve;
+            if clear_score {
+                already_sent_to_stream = true;
+            }
+            resave_leading = Some(if clear_score {
+                &["assignment_id", "score", "workflow_state", "grade"][..]
+            } else {
+                &["assignment_id", "workflow_state", "grade"][..]
+            });
+            let done = crate::routes::modules::module_action::with_module_actions_env(
+                module_env,
+                sg::ags_reset_or_save_submission(pool, asg.id, user, clear_score, post_manually, checkpoints, &request_id, now),
+            )
+            .await;
+            let sid = match done {
+                Ok(Ok(id)) => id,
+                Ok(Err(e)) => return Err(if wrote { Fallback::after_write(grade_err(e)) } else { grade_err(e) }),
+                Err(f) => return Err(if wrote { Fallback::after_write(f) } else { f }),
+            };
+            wrote = true;
+            Some(sid)
         } else {
-            let res_max = result_maximum.unwrap_or(0.0);
-            let scale = if res_max.is_nan() || res_max.abs() < f64::EPSILON { 1.0 } else { li.score_maximum / res_max };
-            (None, Some(result_score.unwrap_or(0.0) * scale))
-        };
-        let opts = sg::GradeStudentOpts {
-            grader_id: -adv.tool.id,
-            grade,
-            score,
-            excuse: None,
-            prefer_points_over_scheme: false,
-            sub_assignment_tag: None,
-            submission_type: None,
-            url: None,
-            body: None,
-            post_manually,
-            discussion_checkpoints_enabled: checkpoints,
-            grader_is_account_admin: false,
-            request_id: &request_id,
-        };
-        // `rescue Assignment::GradeError => e`: 422 with its message
-        let graded = crate::routes::modules::module_action::with_module_actions_env(module_env, sg::grade_student(pool, asg.id, user, &opts, now));
-        let ids = match graded.await? {
-            Ok(ids) => ids,
-            Err(sg::GradeError::BadRequest(m) | sg::GradeError::Forbidden(m)) => return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, &m)),
-            Err(e) => return Err(if submitted { Fallback::after_write(grade_err(e)) } else { grade_err(e) }),
-        };
-        Some(*ids.first().ok_or_else(|| Fallback::after_write(Fallback("AGS scores graded no submission")))?)
+            resave_leading = Some(&["assignment_id", "user_id", "grade", "grader_id", "excused", "score"][..]);
+            let (grade, score) = if asg.grading_type.as_deref() == Some("pass_fail") {
+                (Some(if result_score.unwrap_or(0.0) > 0.0 { "pass" } else { "fail" }), None)
+            } else {
+                let res_max = result_maximum.unwrap_or(0.0);
+                let scale = if res_max.is_nan() || res_max.abs() < f64::EPSILON { 1.0 } else { li.score_maximum / res_max };
+                (None, Some(result_score.unwrap_or(0.0) * scale))
+            };
+            let opts = sg::GradeStudentOpts {
+                grader_id: -adv.tool.id,
+                grade,
+                score,
+                excuse: None,
+                prefer_points_over_scheme: false,
+                sub_assignment_tag: None,
+                submission_type: None,
+                url: None,
+                body: None,
+                post_manually,
+                discussion_checkpoints_enabled: checkpoints,
+                grader_is_account_admin: false,
+                request_id: &request_id,
+            };
+            // `rescue Assignment::GradeError => e`: 422 with its message
+            let graded = crate::routes::modules::module_action::with_module_actions_env(module_env, sg::grade_student(pool, asg.id, user, &opts, now));
+            let ids = match graded.await {
+                Ok(Ok(ids)) => ids,
+                Ok(Err(sg::GradeError::BadRequest(m) | sg::GradeError::Forbidden(m))) => return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, &m)),
+                Ok(Err(e)) => return Err(if wrote { Fallback::after_write(grade_err(e)) } else { grade_err(e) }),
+                Err(f) => return Err(if wrote { Fallback::after_write(f) } else { f }),
+            };
+            wrote = true;
+            already_sent_to_stream = true;
+            Some(*ids.first().ok_or_else(|| Fallback::after_write(Fallback("AGS scores graded no submission")))?)
+        }
     } else {
         None
     };
@@ -481,13 +749,29 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
                 None => None,
             };
             let root = sub_root.unwrap_or(adv.course.root_account_id);
-            rows::insert_result(pool, li.id, user, submission_id, root, &attrs, timestamp).await?
+            rows::insert_result(pool, li.id, user, submission_id, root, &attrs, timestamp)
+                .await
+                .map_err(|e| if wrote { Fallback::after_write(e) } else { Fallback::from(e) })?
         }
         Some(r) => {
-            rows::update_result(pool, r.id, &attrs, call.params.value("comment").is_none(), timestamp).await?;
+            rows::update_result(pool, r.id, &attrs, call.params.value("comment").is_none(), timestamp)
+                .await
+                .map_err(|e| if wrote { Fallback::after_write(e) } else { Fallback::from(e) })?;
             r.id
         }
     };
+    if is_assignment_li {
+        let done = crate::routes::modules::module_action::with_module_actions_env(
+            module_env,
+            sg::ags_resave_submission(pool, asg.id, user, post_manually, checkpoints, resave_leading, already_sent_to_stream, &request_id, now),
+        )
+        .await;
+        match done {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(Fallback::after_write(grade_err(e))),
+            Err(f) => return Err(Fallback::after_write(f)),
+        }
+    }
     // `log_asset_access(assignment, "assignments", assignment_group, "participate")`
     canvas_db::calendar_web_rows::log_asset_access_participate(
         pool,
@@ -502,10 +786,31 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         asg.title.as_deref(),
         now,
     )
-    .await?;
+    .await
+    .map_err(Fallback::after_write)?;
     let body = json!({
-        AGS_EXT_SUBMISSION: { "content_items": [] },
+        AGS_EXT_SUBMISSION: { "content_items": resp_content_items },
         "resultUrl": format!("http://{host}/api/lti/courses/{course_id}/line_items/{}/results/{result_id}", li.id),
     });
     Ok(json_with(StatusCode::OK, &body, MIME_TYPE))
+}
+
+fn infer_content_item_mime(item: &FileContentItem) -> String {
+    if let Some(ct) = item.media_type.as_deref().filter(|s| !s.is_empty() && *s != "unknown/unknown") {
+        return ct.to_string();
+    }
+    if let Some(t) = item.title.as_deref() {
+        let m = crate::file_store::mimetype(t);
+        if m != "unknown/unknown" {
+            return m.to_string();
+        }
+    }
+    if let Some(u) = item.url.as_deref() {
+        let candidate = u.split(['?', '#']).next().unwrap_or(u);
+        let m = crate::file_store::mimetype(candidate);
+        if m != "unknown/unknown" {
+            return m.to_string();
+        }
+    }
+    "unknown/unknown".to_string()
 }

@@ -21,12 +21,12 @@ pub async fn course_jwt_token(State(app): State<AppState>, Path(course_id): Path
         if !e.grants_context(&ContextKind::Course(course.clone()), "read").await? {
             return e.render(e.unauthorized_error());
         }
-        jwt_token(&e, course).await
+        jwt_token(&e, ContextKind::Course(course)).await
     })
     .await
 }
 
-async fn jwt_token(e: &Env<'_>, course: db::CourseRow) -> Outcome {
+pub(crate) async fn jwt_token(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     let call = e.call;
     if call.params.get("selection").is_some() {
         return Err(Fallback("jwt_token selection param"));
@@ -39,41 +39,68 @@ async fn jwt_token(e: &Env<'_>, course: db::CourseRow) -> Outcome {
         Some(raw) => Some(e.local_id(raw)?),
         None => None,
     };
-    let chain = db::account_chain(e.pool, course.account_id).await?;
-    let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-    let tools = db::list_active_tools_for_contexts(e.pool, &[course.id], &account_ids, &[]).await?;
+    let (tools, root_account_id, return_url) = match &ctx {
+        ContextKind::Course(course) => {
+            let chain = db::account_chain(e.pool, course.account_id).await?;
+            let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+            let tools = db::list_active_tools_for_contexts(e.pool, &[course.id], &account_ids, &[]).await?;
+            (tools, course.root_account_id, format!("{}/courses/{}", call.origin, course.id))
+        }
+        ContextKind::Account(account) => {
+            let chain = db::account_chain(e.pool, account.id).await?;
+            let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+            let tools = db::list_active_tools_for_contexts(e.pool, &[], &account_ids, &[]).await?;
+            let root_id = account.root_account_id.filter(|r| *r != 0).unwrap_or(account.id);
+            (tools, root_id, format!("{}/accounts/{}", call.origin, account.id))
+        }
+    };
     let Some(tool) = find_tool_from_url(&tools, url, preferred) else {
         return e.render(ApiError::NotFound);
     };
     if tool.lti_version != "1.1" {
         return Err(Fallback("jwt_token 1.3 tool"));
     }
-    // `lis_person_contact_email_primary` and the public-only params
-    if matches!(tool.workflow_state.as_str(), "public" | "email_only") {
-        return Err(Fallback("jwt_token public tool"));
-    }
     let settings = parse_settings(tool.settings.as_deref())?;
-    if has_unported_html_variables(&settings, None) {
-        return Err(Fallback("lti custom variable expansion"));
-    }
+    let tz_iana = preflight_custom_fields_ctx(&call.ctx, &settings, None, true).await?;
     // `default_launch_url(nil)`: the tool's url
     let effective_url = tool.url.clone().filter(|s| !s.is_empty()).ok_or(Fallback("jwt_token tool without a url"))?;
     let key = call.ctx.app.encryption_keys.current();
-    let link_code = match course.lti_context_id.clone() {
-        Some(id) => id,
-        None => {
-            let computed = hmac_sha1_hex(&format!("course_{}", e.shard * IDS_PER_SHARD + course.id), key);
-            db::set_course_lti_context_id(e.pool, course.id, &computed, call.ctx.clock.now_naive()).await?;
-            computed
-        }
+    let link_code = match &ctx {
+        ContextKind::Course(course) => match course.lti_context_id.clone() {
+            Some(id) => id,
+            None => {
+                let computed = hmac_sha1_hex(&format!("course_{}", e.shard * IDS_PER_SHARD + course.id), key);
+                db::set_course_lti_context_id(e.pool, course.id, &computed, call.ctx.clock.now_naive()).await?;
+                computed
+            }
+        },
+        ContextKind::Account(account) => match account.lti_context_id.clone() {
+            Some(id) => id,
+            None => {
+                let computed = hmac_sha1_hex(&format!("account_{}", e.shard * IDS_PER_SHARD + account.id), key);
+                db::set_account_lti_context_id(e.pool, account.id, &computed, call.ctx.clock.now_naive()).await?;
+                computed
+            }
+        },
     };
     let (scheme, host) = call.origin.split_once("://").expect("api::Call builds origin as scheme://host");
     let lr = LaunchReq { ctx: &call.ctx, host, scheme };
-    // `@return_url ||= url_for(@context)`
-    let return_url = format!("{}/courses/{}", call.origin, course.id);
     let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: None };
-    let params = lti1_html_params(&lr, LtiContext::Course(&course), &tool, &settings, &effective_url, &link_code, &return_url, &shape, e.shard).await?;
-    let disable_post_only = e.account_flag(course.root_account_id, "disable_lti_post_only").await?
+    let params = match &ctx {
+        ContextKind::Course(course) => {
+            lti1_html_params(&lr, LtiContext::Course(course), &tool, &settings, &effective_url, &link_code, &return_url, &shape, e.shard, &tz_iana).await?
+        }
+        ContextKind::Account(account) => {
+            let lti_account = LtiAccount {
+                id: account.id,
+                name: account.name.clone(),
+                root_account_id,
+                sis_source_id: db::account_sis_source_id(e.pool, account.id).await?,
+            };
+            lti1_html_params(&lr, LtiContext::Account(&lti_account), &tool, &settings, &effective_url, &link_code, &return_url, &shape, e.shard, &tz_iana).await?
+        }
+    };
+    let disable_post_only = e.account_flag(root_account_id, "disable_lti_post_only").await?
         || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
     let now = call.ctx.clock.now().timestamp();
     let signed = sign_lti1_post_params(params, &effective_url, &tool.consumer_key, &tool.shared_secret, disable_post_only, now, &random_hex(24))

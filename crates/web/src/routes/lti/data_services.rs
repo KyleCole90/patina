@@ -52,7 +52,7 @@ async fn action(call: &ServiceCall, raw_id: &str, scope: &str) -> Result<Respons
     // `api_find_all(Account.root_accounts.active, [id]).first || ...find_by(lti_context_id:)`
     let by_id = match raw_id {
         "self" => call.domain_root_account_id,
-        "default" | "site_admin" => return Err(Fallback("data services special account id")),
+        "default" | "site_admin" => canvas_db::accounts::special(pool, raw_id).await?.map(|a| a.id),
         // SIS ids still go to Rails (`plain_id`)
         _ => crate::api::find::plain_id(raw_id)?,
     };
@@ -68,7 +68,7 @@ async fn action(call: &ServiceCall, raw_id: &str, scope: &str) -> Result<Respons
         },
     };
     let Some(account) = account else {
-        return Err(Fallback("data services account not found"));
+        return Ok(advantage::render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key"));
     };
     if !advantage::usable_in(call, &key.key, account.id, account.id).await? {
         return Ok(advantage::render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key"));

@@ -52,4 +52,90 @@ def launch_cases(s):
     ]
 
 
-SETS = {"launch": launch_cases}
+def vars_cases(s):
+    c, a, t = s["course"], s["asg"], s["tool"]
+    return [
+        Case("asg custom_time_zone root Alaska", f"/courses/{c}/assignments/{a}", "s1", accept=HTML, write=True),
+        Case("asg custom_time_zone user Hawaii", f"/courses/{c}/assignments/{a}", "teacher", accept=HTML, write=True),
+        Case("asg custom_time_zone outsider", f"/courses/{c}/assignments/{a}", "outsider", accept=HTML, write=True),
+        Case("asg custom_time_zone logged out", f"/courses/{c}/assignments/{a}", None, accept=HTML, write=True),
+        Case("course tool show custom vars student", f"/courses/{c}/external_tools/{t}", "s1", accept=HTML, write=True),
+        Case("course tool show custom vars teacher", f"/courses/{c}/external_tools/{t}", "teacher", accept=HTML, write=True),
+        Case("retrieve custom vars student", f"/courses/{c}/external_tools/retrieve?url=http%3A%2F%2Fvars.example.com%2Fone", "s1", accept=HTML, write=True),
+        Case("sessionless launch custom vars", f"/api/v1/courses/{c}/external_tools/sessionless_launch?id={t}", "teacher", write=True),
+        Case("sessionless launch outsider", f"/api/v1/courses/{c}/external_tools/sessionless_launch?id={t}", "outsider", write=True),
+        Case("sessionless launch logged out", f"/api/v1/courses/{c}/external_tools/sessionless_launch?id={t}", None, write=True),
+    ]
+
+
+def b2a_html_cases(s):
+    r, dk, ap = s["root"], s["dk"], s["ap"]
+    return [
+        Case("dev_keys key_id admin", f"/accounts/{r}/developer_keys/{dk}", "admin", accept=HTML),
+        Case("dev_keys key_id student", f"/accounts/{r}/developer_keys/{dk}", "s1", accept=HTML),
+        Case("dev_keys key_id logged out", f"/accounts/{r}/developer_keys/{dk}", None, accept=HTML),
+        Case("ap launch settings student", f"/asset_processors/{ap}/launch", "s1", accept=HTML),
+        Case("ap launch settings outsider", f"/asset_processors/{ap}/launch", "outsider", accept=HTML),
+        Case("ap launch settings logged out", f"/asset_processors/{ap}/launch", None, accept=HTML),
+        Case("ap launch settings missing", "/asset_processors/999999/launch", "teacher", accept=HTML),
+        Case("mock_lti subscription_handler", "/test/mock_lti/subscription_handler", None, "POST", accept=HTML, form={"x": "1"}, write=True),
+        Case("course tcp show", f"/api/lti/courses/{s['course']}/tool_consumer_profile", None),
+        Case("course tcp with id", f"/api/lti/courses/{s['course']}/tool_consumer_profile/custom-id", None),
+        Case("course tcp missing", "/api/lti/courses/999999/tool_consumer_profile", None),
+    ]
+
+
+def b2b_cases(s):
+    r, c, g = s["root"], s["course"], s["group"]
+    return [
+        # 1. GET /external_content/retrieve/oembed
+        Case("oembed logged out", "/external_content/retrieve/oembed", None),
+        Case("oembed missing token", "/external_content/retrieve/oembed", "s1"),
+        Case("oembed malformed jwt", "/external_content/retrieve/oembed?oembed_token=notajwt", "s1"),
+        Case("oembed unknown iss", f"/external_content/retrieve/oembed?oembed_token={s['oembed_bad_iss']}", "s1"),
+        Case("oembed bad sig", f"/external_content/retrieve/oembed?oembed_token={s['oembed_bad_sig']}", "s1"),
+        Case("oembed expired", f"/external_content/retrieve/oembed?oembed_token={s['oembed_expired']}", "s1"),
+        Case("oembed wrong sub", f"/external_content/retrieve/oembed?oembed_token={s['oembed_wrong_sub']}", "s1"),
+        Case("oembed valid", f"/external_content/retrieve/oembed?oembed_token={s['oembed_ok']}", "s1", write=True),
+        # 2. support_helpers/asset_processor
+        Case("sh ap details logged out", f"/api/v1/support_helpers/asset_processor/submission_details?assignment_id={s['asg']}&student_id={s['s1_id']}", None),
+        Case("sh ap details non-admin", f"/api/v1/support_helpers/asset_processor/submission_details?assignment_id={s['asg']}&student_id={s['s1_id']}", "teacher"),
+        Case("sh ap details missing asg", "/api/v1/support_helpers/asset_processor/submission_details?student_id=1", "admin"),
+        Case("sh ap details missing sub", f"/api/v1/support_helpers/asset_processor/submission_details?assignment_id={s['asg']}&student_id=999999", "admin"),
+        Case("sh ap details json", f"/api/v1/support_helpers/asset_processor/submission_details?assignment_id={s['asg']}&student_id={s['s1_id']}", "admin"),
+        Case("sh ap details dot", f"/api/v1/support_helpers/asset_processor/submission_details?assignment_id={s['asg']}&student_id={s['s1_id']}&graph=true", "admin"),
+        Case("sh ap bulk missing", "/api/v1/support_helpers/asset_processor/bulk_resubmit", "admin", "POST", json_body={}),
+        Case("sh ap bulk non-admin", "/api/v1/support_helpers/asset_processor/bulk_resubmit", "teacher", "POST", json_body={"assignment_id": s["empty_asg"]}),
+        Case("sh ap bulk disc 400", "/api/v1/support_helpers/asset_processor/bulk_resubmit", "admin", "POST", json_body={"assignment_id": s["disc_asg"]}),
+        Case("sh ap disc bulk missing", "/api/v1/support_helpers/asset_processor_discussion/bulk_resubmit", "admin", "POST", json_body={}),
+        Case("sh ap disc bulk ungraded 400", "/api/v1/support_helpers/asset_processor_discussion/bulk_resubmit", "admin", "POST", json_body={"discussion_topic_id": s["ungraded_topic"]}),
+        # 3. lti/asset_processor resubmit endpoints
+        Case("ap resubmit logged out", f"/api/lti/asset_processors/{s['ap_ext']}/notices/{s['s1_id']}/attempts/latest", None, "POST"),
+        Case("ap resubmit student 403", f"/api/lti/asset_processors/{s['ap_ext']}/notices/{s['s1_id']}/attempts/latest", "s1", "POST"),
+        Case("ap resubmit missing ap 404", f"/api/lti/asset_processors/999999/notices/{s['s1_id']}/attempts/latest", "teacher", "POST"),
+        Case("ap resubmit incompat 204", f"/api/lti/asset_processors/{s['ap_ext']}/notices/{s['s1_id']}/attempts/latest", "teacher", "POST"),
+        Case("ap disc resubmit non-disc 422", f"/api/lti/asset_processors/discussion_notices/{s['asg']}/{s['s1_id']}/resubmit_all", "teacher", "POST"),
+        Case("ap disc resubmit empty 204", f"/api/lti/asset_processors/discussion_notices/{s['disc_asg']}/{s['s1_id']}/resubmit_all", "teacher", "POST"),
+        Case("ap disc resubmit student 403", f"/api/lti/asset_processors/discussion_notices/{s['disc_asg']}/{s['s1_id']}/resubmit_all", "s1", "POST"),
+        # 4. tool_configurations_api (show, create, update, destroy)
+        Case("tc show account admin", f"/api/lti/accounts/{r}/developer_keys/{s['dk13']}/tool_configuration", "admin"),
+        Case("tc show account student 401", f"/api/lti/accounts/{r}/developer_keys/{s['dk13']}/tool_configuration", "s1"),
+        Case("tc show account plain dk 404", f"/api/lti/accounts/{r}/developer_keys/{s['plain_dk']}/tool_configuration", "admin"),
+        Case("tc show course teacher", f"/api/lti/courses/{c}/developer_keys/{s['dk13']}/tool_configuration", "teacher"),
+        Case("tc show course student 401", f"/api/lti/courses/{c}/developer_keys/{s['dk13']}/tool_configuration", "s1"),
+        Case("tc create blank 400", f"/api/lti/accounts/{r}/developer_keys/tool_configuration", "admin", "POST", json_body={"tool_configuration": {"settings": {}}}),
+        Case("tc update plain dk 404", f"/api/lti/developer_keys/{s['plain_dk']}/tool_configuration", "admin", "PUT", json_body={"tool_configuration": {"settings": {"title": "x"}}}),
+        Case("tc destroy student", f"/api/lti/developer_keys/{s['dk_del']}/tool_configuration", "s1", "DELETE", write=True),
+        Case("tc destroy admin 204", f"/api/lti/developer_keys/{s['dk_del']}/tool_configuration", "admin", "DELETE", write=True),
+        # 5. deep_linking_response (account, course, group)
+        Case("dlr bad jwt", f"/courses/{c}/deep_linking_response", None, "POST", accept=HTML, form={"JWT": "bad"}),
+        Case("dlr expired jwt", f"/courses/{c}/deep_linking_response", None, "POST", accept=HTML, form={"JWT": s["dl_jwt_expired"]}),
+        Case("dlr missing data", f"/courses/{c}/deep_linking_response", None, "POST", accept=HTML, form={"JWT": s["dl_jwt_link"]}),
+        Case("dlr link_selection ok", f"/courses/{c}/deep_linking_response", "teacher", "POST", accept=HTML, form={"JWT": s["dl_jwt_link"], "data": s["dl_data_link"]}, write=True),
+        Case("dlr ap placement ok", f"/accounts/{r}/deep_linking_response", "admin", "POST", accept=HTML, form={"JWT": s["dl_jwt_ap"], "data": s["dl_data_ap"]}, write=True),
+        Case("dlr asg_sel unauth", f"/courses/{c}/deep_linking_response", "s1", "POST", accept=HTML, form={"JWT": s["dl_jwt_link"], "data": s["dl_data_asg"]}, write=True),
+        Case("dlr group missing data", f"/groups/{g}/deep_linking_response", None, "POST", accept=HTML, form={"JWT": s["dl_jwt_link"]}),
+    ]
+
+
+SETS = {"launch": launch_cases, "vars": vars_cases, "b2a_html": b2a_html_cases, "b2b": b2b_cases}

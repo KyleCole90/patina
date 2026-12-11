@@ -32,12 +32,161 @@ pub async fn authorize(State(app): State<AppState>, req: Request) -> Response {
 }
 
 /// `Lti::KeyStorage.present_key` via `DynamicSettings.find("lti-keys", tree: :store)["jwk-present.json"]`.
-async fn present_key_configured(pool: &canvas_db::PgPool, test_mode: bool) -> bool {
+async fn present_key_raw(pool: &canvas_db::PgPool, test_mode: bool) -> Option<String> {
     crate::dynamic_settings::find(Some("lti-keys"))
         .tree("store")
         .get_failsafe(Some(pool), test_mode, "jwk-present.json")
         .await
-        .is_some_and(|v| !v.is_empty())
+        .filter(|v| !v.is_empty())
+}
+
+/// `DeveloperKey#test_cluster_only` check: `ApplicationController.test_cluster?` is `false`.
+pub(crate) async fn dev_key_test_cluster_blocked(
+    pool: &canvas_db::PgPool,
+    test_cluster_only: bool,
+) -> Result<bool, Fallback> {
+    if !test_cluster_only {
+        return Ok(false);
+    }
+    Ok(canvas_db::settings::get(pool, "dev_key_test_cluster_checks_enabled")
+        .await?
+        .is_some_and(|v| !v.trim().is_empty()))
+}
+
+pub(crate) fn origin_from_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme_l = scheme.to_ascii_lowercase();
+    if !matches!(scheme_l.as_str(), "http" | "https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => (h, p.parse::<u16>().ok()),
+        _ => (host_port, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let default_port = if scheme_l == "http" { 80 } else { 443 };
+    Some(match port.filter(|p| *p != default_port) {
+        Some(p) => format!("{scheme_l}://{host}:{p}"),
+        None => format!("{scheme_l}://{host}"),
+    })
+}
+
+pub(crate) fn valid_csp_frame_ancestor(origin: &str) -> bool {
+    (origin.starts_with("http:") || origin.starts_with("https:"))
+        && !origin.contains([' ', '*', ';'])
+}
+
+/// `Lti::Concerns::ParentFrame#parent_frame_origin`.
+pub(crate) async fn resolve_parent_frame_origin(
+    ctx: &crate::ctx::Ctx,
+    raw_pfc: Option<&str>,
+) -> Result<Option<String>, Fallback> {
+    use canvas_core::id::GlobalId;
+    use canvas_flags::Env as FlagEnv;
+    use canvas_policy::Policy;
+    use canvas_policy::ids::{AccountId, CourseId, UserId};
+    use canvas_policy::load::{Scope, load};
+    use crate::policy_flags::PolicyFlags;
+
+    let Some(login) = ctx.login.as_ref() else {
+        return Ok(None);
+    };
+    if login.pseudonym.is_none() {
+        return Ok(None);
+    }
+    let Some(raw) = raw_pfc.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Fallback("invalid parent_frame_context (CanvasErrors.capture)"));
+    }
+    let pool = ctx.app.db.default_pool();
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let Some(gid) = GlobalId::parse(raw) else {
+        return Ok(None);
+    };
+    if gid.shard() != 0 && gid.shard() != shard {
+        return Err(Fallback("cross-shard parent_frame_context"));
+    }
+    let Some(tool) = db::find_external_tool(pool, gid.local()).await? else {
+        return Ok(None);
+    };
+    if tool.workflow_state == "deleted" || tool.workflow_state == "disabled" {
+        return Ok(None);
+    }
+    let Some(dk_id) = tool.developer_key_id else {
+        return Ok(None);
+    };
+    if !db::developer_key_is_internal_service(pool, dk_id).await? {
+        return Ok(None);
+    }
+    let can_launch = if login.user.workflow_state == "fake_student" {
+        true
+    } else {
+        let Some(site_admin) = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id) else {
+            return Err(Fallback("parent_frame site_admin"));
+        };
+        let uid = Some(UserId(login.user.id));
+        let flag_env = FlagEnv {
+            pool,
+            registry: &ctx.app.flags,
+            site_admin_id: Some(site_admin),
+            domain_root_account_id: Some(ctx.domain_root_account.id),
+            local: ctx.app.test_mode,
+        };
+        let now = ctx.clock.now_naive();
+        match (tool.context_type.as_deref(), tool.context_id) {
+            (Some("Account"), Some(aid)) => {
+                let scope = Scope {
+                    users: uid.into_iter().collect(),
+                    accounts: vec![AccountId(aid), AccountId(site_admin)],
+                    courses: vec![],
+                };
+                let facts = load(pool, &scope).await?;
+                match facts.accounts.get(&AccountId(aid)) {
+                    Some(target) => PolicyFlags::new(&ctx.app.flags)
+                        .settle(&flag_env, |flags| {
+                            let p = Policy::new(&facts, flags, now);
+                            p.grants(target, uid, "read") || p.grants(target, uid, "launch_external_tool")
+                        })
+                        .await?,
+                    None => false,
+                }
+            }
+            (Some("Course"), Some(cid)) => {
+                let scope = Scope {
+                    users: uid.into_iter().collect(),
+                    accounts: vec![AccountId(site_admin)],
+                    courses: vec![CourseId(cid)],
+                };
+                let facts = load(pool, &scope).await?;
+                match facts.courses.get(&CourseId(cid)) {
+                    Some(target) => PolicyFlags::new(&ctx.app.flags)
+                        .settle(&flag_env, |flags| {
+                            let p = Policy::new(&facts, flags, now);
+                            p.grants(target, uid, "read") || p.grants(target, uid, "launch_external_tool")
+                        })
+                        .await?,
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    };
+    if !can_launch {
+        return Ok(None);
+    }
+    if let Some(u) = tool.url.as_deref().filter(|s| !s.is_empty()) {
+        return Ok(origin_from_url(u));
+    }
+    if let Some(d) = tool.domain.as_deref().filter(|s| !s.is_empty()) {
+        return Ok(Some(format!("https://{d}")));
+    }
+    Ok(None)
 }
 
 async fn authorize_action(call: Call, parts: Parts) -> Outcome {
@@ -54,11 +203,24 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     }
     // `decoded_jwt`
     let now = call.ctx.clock.now();
-    let hint = decode_canvas_jwt(param("lti_message_hint").unwrap_or_default(), now, false)
-        .map_err(|_| Fallback("authorize invalid lti_message_hint"))?;
-    if hint.get("parent_frame_context").is_some_and(|v| !v.is_null()) {
-        return Err(Fallback("authorize parent_frame_context csp"));
-    }
+    let Some(raw_hint) = param("lti_message_hint").filter(|s| !s.is_empty()) else {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": [{ "message": "lti_message_hint is missing" }] }),
+        ));
+    };
+    let Ok(hint) = decode_canvas_jwt(raw_hint, now, false) else {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "status": "bad_request", "message": "Invalid lti_message_hint" }),
+        ));
+    };
+    let raw_pfc = hint.get("parent_frame_context").and_then(|v| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+    let parent_origin = resolve_parent_frame_origin(&call.ctx, raw_pfc.as_deref()).await?;
     let verifier = hint.get("verifier").and_then(Value::as_str).ok_or(Fallback("authorize hint without verifier"))?.to_string();
     let shard = canvas_db::default_shard_id(pool).await?;
     // an id on another shard stays whole and matches no row, as in Rails
@@ -85,61 +247,63 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     };
     // `validate_current_user!`: a signed-in user whose opaque id is the login hint
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    if public_course && me.is_none() {
-        return Err(Fallback("authorize public course without a user"));
-    }
-    let hint_matches = match me {
-        None => false,
-        Some(me) => {
-            let expected = match db::find_past_lti_id(pool, me, kind, ctx_id).await? {
-                Some(old) => old,
-                None => db::user_lti_ids(pool, me)
-                    .await?
-                    .1
-                    .ok_or(Fallback("authorize user without lti_context_id (saved on read)"))?,
-            };
-            Some(expected.as_str()) == param("login_hint")
+    if !(public_course && me.is_none()) {
+        let hint_matches = match me {
+            None => false,
+            Some(me) => {
+                let expected = match db::find_past_lti_id(pool, me, kind, ctx_id).await? {
+                    Some(old) => old,
+                    None => db::user_lti_ids(pool, me)
+                        .await?
+                        .1
+                        .ok_or(Fallback("authorize user without lti_context_id (saved on read)"))?,
+                };
+                Some(expected.as_str()) == param("login_hint")
+            }
+        };
+        if !hint_matches {
+            oidc_error = Some(("login_required", "Must have an active user session".into()));
         }
-    };
-    if !hint_matches {
-        oidc_error = Some(("login_required", "Must have an active user session".into()));
     }
     // `validate_client_id!`: `DeveloperKey.find_cached(client_id.to_i).usable_in_context?`
     let client_gid: i64 = param("client_id").unwrap_or_default().parse().map_err(|_| Fallback("authorize client_id"))?;
     let dk_id = local(client_gid);
     let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("authorize developer key not found"))?;
-    if dk.test_cluster_only {
-        return Err(Fallback("authorize test_cluster_only developer key"));
-    }
-    let active = dk.workflow_state == "active";
+    let tc_blocked = dev_key_test_cluster_blocked(pool, dk.test_cluster_only).await?;
+    let active = dk.workflow_state == "active" && !tc_blocked;
     let env = super::Env::new(&call).await?;
-    let usable = if dk.is_lti_key && env.account_flag(root_account_id, "lti_deactivate_registrations").await? {
+    let usable = if !active {
+        false
+    } else if dk.is_lti_key && env.account_flag(root_account_id, "lti_deactivate_registrations").await? {
         // `usable? && lti_registration&.active?`
-        active
-            && match dk.lti_registration_id {
-                Some(rid) => canvas_db::lti13_launch::registration_state(pool, rid).await?.as_deref() == Some("active"),
-                None => false,
-            }
+        match dk.lti_registration_id {
+            Some(rid) => canvas_db::lti13_launch::registration_state(pool, rid).await?.as_deref() == Some("active"),
+            None => false,
+        }
     } else {
         let key = canvas_db::developer_keys::find(pool, dk_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let chain = db::account_chain(pool, binding_account).await?;
         let chain_root_first: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
         let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
         canvas_db::developer_keys::binding_state(pool, &key, site_admin, &chain_root_first).await?.as_deref() == Some("on")
-            && active
     };
     if !usable {
         oidc_error = Some(("unauthorized_client", "Client not authorized in requested context".into()));
     }
+    let extra_ancestors: Vec<String> = if oidc_error.is_none() {
+        parent_origin.into_iter().filter(|o| valid_csp_frame_ancestor(o)).collect()
+    } else {
+        Vec::new()
+    };
     // a request without the session cookie: retry it once, then the error screen
-    if me.is_none() {
+    if me.is_none() && !public_course {
         let retried = param("retried") == Some("true");
         let req = page_req(call, &parts);
         return if retried {
-            error_page(&req, StatusCode::UNAUTHORIZED, "Launch Error", LOGIN_REQUIRED_SCREEN.into()).await
+            error_page(&req, StatusCode::UNAUTHORIZED, "Launch Error", LOGIN_REQUIRED_SCREEN.into(), extra_ancestors).await
         } else {
             let content = missing_cookie_fix(&req);
-            error_page(&req, StatusCode::OK, "Retrying Login", content).await
+            error_page(&req, StatusCode::OK, "Retrying Login", content, extra_ancestors).await
         };
     }
     if let Some((error, description)) = oidc_error {
@@ -150,11 +314,12 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         let state = param("state").map(str::to_string);
         let req = page_req(call, &parts);
         let content = authorize_form(&req, &redirect_uri, &[("error", Some(error)), ("error_description", Some(&description)), ("state", state.as_deref())]);
-        return error_page(&req, StatusCode::OK, "", content).await;
+        return error_page(&req, StatusCode::OK, "", content, extra_ancestors).await;
     }
-    if present_key_configured(pool, call.ctx.app.test_mode).await {
-        return Err(Fallback("authorize RS256 id_token signing"));
-    }
+    let present_jwk = match present_key_raw(pool, call.ctx.app.test_mode).await {
+        Some(raw) => Some(serde_json::from_str::<serde_json::Map<String, Value>>(&raw).map_err(|_| Fallback("authorize invalid jwk-present.json"))?),
+        None => None,
+    };
     // `validate_launch_eligibility!` → `cached_launch_with_nonce`
     let redis_key = format!("{kind}:external_tool:id_token:{verifier}");
     let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(call.ctx.app.test_mode))?;
@@ -175,11 +340,67 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
                 ("state", state.as_deref()),
             ],
         );
-        return error_page(&req, StatusCode::OK, "", content).await;
+        return error_page(&req, StatusCode::OK, "", content, extra_ancestors).await;
     };
     let launch: Value = serde_json::from_str(&payload).map_err(|_| Fallback("authorize unparseable cached launch"))?;
-    if launch.get("post_payload").is_none_or(|p| !p.is_object()) {
+    let Some(mut post_payload) = launch.get("post_payload").filter(|p| p.is_object()).cloned() else {
         return Err(Fallback("authorize cached launch shape"));
+    };
+    if let Some(jwk) = present_jwk {
+        let redirect_uri = param("redirect_uri").ok_or(Fallback("authorize nil redirect_uri"))?.to_string();
+        if !redirect_uri_allowed(&dk.redirect_uris, &redirect_uri) {
+            return Ok(invalid_redirect_uri(&call));
+        }
+        if let Some(nonce) = param("nonce") {
+            if let Some(obj) = post_payload.as_object_mut() {
+                obj.insert("nonce".into(), json!(nonce));
+            }
+        }
+        if let Some(assoc) = launch.get("assoc_tool_data").and_then(Value::as_object) {
+            let ck = assoc.get("consumer_key").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+            let secret = assoc.get("shared_secret").and_then(Value::as_str).unwrap_or("");
+            if let Some(ck) = ck {
+                let claim_str = |k: &str| match post_payload.get(k) {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ => String::new(),
+                };
+                let dep_id = claim_str("https://purl.imsglobal.org/spec/lti/claim/deployment_id");
+                let iss = claim_str("iss");
+                let aud = claim_str("aud");
+                let exp = claim_str("exp");
+                let nonce = claim_str("nonce");
+                let base_str = format!("{ck}&{dep_id}&{iss}&{aud}&{exp}&{nonce}");
+                let sig = super::crypto::hmac_sha256_b64_std(secret.as_bytes(), base_str.as_bytes());
+                if let Some(obj) = post_payload.as_object_mut() {
+                    let lti1p1 = obj
+                        .entry("https://purl.imsglobal.org/spec/lti/claim/lti1p1".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(m) = lti1p1.as_object_mut() {
+                        m.insert("oauth_consumer_key".into(), json!(ck));
+                        m.insert("oauth_consumer_key_sign".into(), json!(sig));
+                    }
+                }
+            }
+        }
+        let id_token = super::crypto::sign_jwt_rs256_jwk(&post_payload, &jwk)
+            .ok_or(Fallback("authorize RS256 id_token signing"))?;
+        let state = param("state").map(str::to_string);
+        let include_storage = hint
+            .get("include_storage_target")
+            .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)));
+        let req = page_req(call, &parts);
+        let mut fields: Vec<(&str, Option<&str>)> = vec![("id_token", Some(id_token.as_str()))];
+        if let Some(ref st) = state {
+            fields.push(("state", Some(st.as_str())));
+        }
+        if include_storage {
+            fields.push(("lti_storage_target", Some("post_message_forwarding")));
+        }
+        let content = authorize_form(&req, &redirect_uri, &fields);
+        let res = error_page(&req, StatusCode::OK, "", content, extra_ancestors).await?;
+        let _ = redis.del(&redis_key);
+        return Ok(res);
     }
     // `fetch_and_delete_launch`: the launch is consumed before signing
     let _ = redis.del(&redis_key);
@@ -251,11 +472,18 @@ fn page_req(call: Call, parts: &Parts) -> page::Req {
 }
 
 /// Renders `content` in the `borderless_lti` layout (`formats: :html`).
-async fn error_page(req: &page::Req, status: StatusCode, title: &str, content: String) -> Outcome {
+async fn error_page(
+    req: &page::Req,
+    status: StatusCode,
+    title: &str,
+    content: String,
+    extra_frame_ancestors: Vec<String>,
+) -> Outcome {
     let shell = if req.ctx.login.is_some() { Shell::load_borderless(req).await? } else { Shell::load_anonymous(req).await? };
     let mut p = Page::default();
     p.title = (!title.is_empty()).then(|| title.to_string());
     p.borderless_lti = true;
+    p.extra_frame_ancestors = extra_frame_ancestors;
     p.content = content;
     let mut res = page::render(req, &shell, p).await?;
     *res.status_mut() = status;

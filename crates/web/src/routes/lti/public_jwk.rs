@@ -21,19 +21,13 @@ use crate::routes::dev_keys::json::{Lti, Opts, key_json};
 const UPDATE: &str = "https://canvas.instructure.com/lti/public_jwk/scope/update";
 const MIME_TYPE: &str = "application/vnd.ims.lis.v2.publicjwk+json; charset=utf-8";
 /// The fields `developer_key_json` shows only to a manager or the key's user.
-const SECRET: [&str; 10] = [
+pub(super) const SECRET: [&str; 10] = [
     "api_key", "redirect_uri", "redirect_uris", "access_token_count", "last_used_at",
     "unified_tool_id", "vendor_code", "public_jwk", "public_jwk_url", "allow_includes",
 ];
 
 pub async fn update(State(app): State<AppState>, req: Request) -> Response {
     cache_headers(serve_lti_service(app, req, move |call| async move { update_action(&call).await }).await)
-}
-
-/// `Schemas::Lti::PublicJwk.simple_validation_errors(jwk).nil?`
-fn jwk_valid(jwk: &Map<String, Value>) -> bool {
-    let s = |k: &str| jwk.get(k).and_then(Value::as_str);
-    ["kty", "e", "n", "kid", "alg", "use"].iter().all(|k| s(k).is_some()) && s("kty") == Some("RSA") && s("alg") == Some("RS256")
 }
 
 /// Ruby's `blank?` on the hash's JSON value.
@@ -72,15 +66,21 @@ async fn update_action(call: &ServiceCall) -> Result<Response, Fallback> {
         Some(Value::Object(h)) => Some(h),
         Some(_) => return Err(Fallback("public_jwk not a hash")),
     };
-    // `normalize_public_jwk`, `validate_public_jwk`
+    // `normalize_public_jwk`, `validate_public_jwk`, `validate_lti_fields`
     let jwk = jwk.filter(|h| !h.is_empty());
-    if jwk.is_some_and(|h| !jwk_valid(h)) {
-        return Err(Fallback("public_jwk schema (RecordInvalid)"));
+    let mut rec_errs: Vec<(Option<&str>, String, String)> = Vec::new();
+    if let Some(h) = jwk {
+        for msg in super::launches::public_jwk_validation_errors(h) {
+            rec_errs.push((Some("public_jwk"), msg.clone(), msg));
+        }
     }
-    // `validate_lti_fields`
     let jwk_url = key.public_jwk_url.as_deref().filter(|u| !blank(u));
     if key.is_lti_key && jwk.is_none() && jwk_url.is_none() {
-        return Err(Fallback("LTI key without a public jwk or url (RecordInvalid)"));
+        let msg = "developer key must have public jwk or public jwk url".to_string();
+        rec_errs.push((Some("lti_key"), msg.clone(), msg));
+    }
+    if !rec_errs.is_empty() {
+        return Ok(super::ags_writes::record_invalid_owned(&rec_errs));
     }
     // the other validations and callbacks must leave the stored row as it is
     if !matches!(key.client_type.as_str(), "public" | "confidential")

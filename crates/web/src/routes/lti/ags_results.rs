@@ -119,15 +119,19 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
     let Some(mut page) = Page::from_params(&call.params, results.len()) else {
         return Ok(not_found());
     };
+    let base = format!("{li_url}/results");
     if let Some(limit) = call.params.get("limit") {
-        if call.params.get("per_page").is_some() || !limit.bytes().all(|b| b.is_ascii_digit()) || ruby_to_i(limit) < 1 {
-            return Err(Fallback("AGS results limit param"));
+        let n = ruby_to_i(limit);
+        if n <= 0 {
+            let res = json_with(StatusCode::OK, &Value::Array(vec![]), MIME_TYPE);
+            let link = super::ags_writes::zero_limit_link_header(&base, page.current, &call.params);
+            return Ok(crate::api::with_link(res, &link));
         }
-        page.per_page = ruby_to_i(limit);
+        page.per_page = n;
     }
     let out = page.slice(&results).iter().map(|r| serialize(r, &li_url)).collect::<Result<Vec<_>, _>>()?;
-    let mut res = json_with(StatusCode::OK, &Value::Array(out), MIME_TYPE);
+    let res = json_with(StatusCode::OK, &Value::Array(out), MIME_TYPE);
     // `Api.paginate(results, self, "#{line_item_url}/results")`
-    let link = page.link_header(&format!("{li_url}/results"), &call.params);
+    let link = page.link_header(&base, &call.params);
     Ok(crate::api::with_link(res, &link))
 }

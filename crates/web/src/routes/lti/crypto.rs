@@ -14,7 +14,6 @@ use crate::routes::auth::redis_client::CmdError;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -117,6 +116,46 @@ pub fn hmac_sha1_raw(key: &[u8], data: &[u8]) -> [u8; 20] {
 
 pub fn hmac_sha1_hex(data: &str, key: &str) -> String {
     canvas_core::token::hashed(data, key)
+}
+
+pub fn hmac_sha256_b64_std(key: &[u8], data: &[u8]) -> String {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    B64_STD.encode(mac.finalize().into_bytes())
+}
+
+/// Sign `payload` as an RS256 JWS using a private RSA JWK (`n`, `e`, `d`, `p`, `q`, optional `kid`).
+/// Matches `JSON::JWT.new(payload).sign(jwk, :RS256).to_s` header order `{"typ":"JWT","alg":"RS256","kid":...}`.
+pub fn sign_jwt_rs256_jwk(payload: &Value, jwk: &Map<String, Value>) -> Option<String> {
+    use rsa::{BigUint, Pkcs1v15Sign, RsaPrivateKey};
+    use sha2::Digest;
+    if jwk.get("kty").and_then(Value::as_str) != Some("RSA") {
+        return None;
+    }
+    let dec = |k: &str| -> Option<BigUint> {
+        let s = jwk.get(k)?.as_str()?;
+        let bytes = B64_URL.decode(s.trim_end_matches('=')).ok()?;
+        Some(BigUint::from_bytes_be(&bytes))
+    };
+    let priv_key = RsaPrivateKey::from_components(
+        dec("n")?,
+        dec("e")?,
+        dec("d")?,
+        vec![dec("p")?, dec("q")?],
+    )
+    .ok()?;
+    let mut hdr = Map::new();
+    hdr.insert("typ".into(), json!("JWT"));
+    hdr.insert("alg".into(), json!("RS256"));
+    if let Some(kid) = jwk.get("kid").and_then(Value::as_str) {
+        hdr.insert("kid".into(), json!(kid));
+    }
+    let h_b64 = B64_URL.encode(Value::Object(hdr).to_string().as_bytes());
+    let p_b64 = B64_URL.encode(payload.to_string().as_bytes());
+    let signing_input = format!("{h_b64}.{p_b64}");
+    let digest = Sha256::digest(signing_input.as_bytes());
+    let sig = priv_key.sign(Pkcs1v15Sign::new::<Sha256>(), &digest).ok()?;
+    Some(format!("{signing_input}.{}", B64_URL.encode(sig)))
 }
 
 /// RFC 1321 MD5 digest, used by `Lti::ToolDefaultIconController`.

@@ -21,6 +21,7 @@ mod asset_processor_eula;
 mod public_jwk;
 mod authorize;
 mod data_services;
+mod deep_linking_response;
 pub mod crypto;
 mod external_content;
 mod bookmark;
@@ -38,7 +39,6 @@ mod reg_services;
 mod registration_writes;
 mod registrations;
 mod schema;
-mod tool_configurations_api;
 mod update_requests;
 mod resource_links;
 mod return_pages;
@@ -61,6 +61,7 @@ pub(crate) use lti_apps::lti1_launch_definition;
 mod originality_reports;
 mod progress;
 pub mod settings;
+mod tool_configurations_api;
 pub(crate) mod tool_finder;
 mod tool_settings;
 mod unregistered;
@@ -218,12 +219,20 @@ pub fn routes() -> Router<AppState> {
             ported(get(launches::account_eula_launch)),
         )
         .route(
+            "/asset_processors/{asset_processor_id}/launch",
+            ported(get(launches::launch_settings)),
+        )
+        .route(
             "/asset_processors/{asset_processor_id}/reports/{report_id}/launch",
             ported(get(launches::launch_report)),
         )
         .route("/test/mock_lti/login", ported(post(launches::mock_lti_login)))
         .route("/test/mock_lti/ui", ported(post(return_pages::mock_lti_ui)))
         .route("/test/mock_lti/jwks", ported(get(return_pages::mock_lti_jwks)))
+        .route("/test/mock_lti/subscription_handler", ported(post(return_pages::mock_lti_subscription_handler)))
+        .route("/accounts/{account_id}/deep_linking_response", ported(post(deep_linking_response::account_response)))
+        .route("/courses/{course_id}/deep_linking_response", ported(post(deep_linking_response::course_response)))
+        .route("/groups/{group_id}/deep_linking_response", ported(post(deep_linking_response::group_response)))
         .route("/deep_linking_cancel", ported(get(return_pages::deep_linking_cancel)))
         .route("/api/lti/authorize", ported(get(authorize::authorize)))
         .route("/api/lti/courses/{course_id}/line_items", ported(get(ags_line_items::index).post(ags_writes::create)))
@@ -232,19 +241,29 @@ pub fn routes() -> Router<AppState> {
         .route("/api/lti/courses/{course_id}/line_items/{line_item_id}/results", ported(get(ags_results::index)))
         .route("/api/lti/courses/{course_id}/line_items/{line_item_id}/results/{id}", ported(get(ags_results::show)))
         .route("/api/lti/courses/{course_id}/names_and_roles", ported(get(names_and_roles::course_index)))
+        .route("/api/lti/groups/{group_id}/names_and_roles", ported(get(names_and_roles::group_index)))
         .route("/api/lti/courses/{course_id}/progress/{id}", ported(get(progress::show)))
         .route("/api/lti/notice-handlers/{tool_id}", ported(get(notice_handlers::index).put(notice_handlers::update)))
         .route("/api/lti/developer_key/update_public_jwk", ported(put(public_jwk::update)))
         .route("/api/lti/asset_processor_eulas/{tool_id}/user", ported(post(asset_processor_eula::create_acceptance).delete(asset_processor_eula::delete_acceptances)))
+        .route("/api/lti/asset_processor_eulas/{tool_id}/deployment", ported(put(asset_processor_eula::update_tool_eula)))
         .route("/api/lti/accounts/{account_id}", ported(get(account_lookup::show)))
         .route("/api/lti/accounts/{account_id}/feature_flags/{feature}", ported(get(feature_flags::account_show)))
         .route("/api/lti/courses/{course_id}/feature_flags/{feature}", ported(get(feature_flags::course_show)))
         .route("/api/lti/accounts/{account_id}/data_services", ported(get(data_services::index).post(data_services::create)))
         .route("/api/lti/accounts/{account_id}/data_services/{id}", ported(get(data_services::show).put(data_services::update).delete(data_services::destroy)))
-        .route("/api/lti/accounts/{account_id}/external_tools", ported(get(account_external_tools::index)))
-        .route("/api/lti/accounts/{account_id}/external_tools/{external_tool_id}", ported(get(account_external_tools::show)))
+        .route("/api/lti/accounts/{account_id}/external_tools", ported(get(account_external_tools::index).post(account_external_tools::create)))
+        .route("/api/lti/accounts/{account_id}/external_tools/{external_tool_id}", ported(get(account_external_tools::show).delete(account_external_tools::destroy)))
         .route("/api/lti/asset_processors/{asset_processor_id}/reports", ported(post(asset_processor::create_report)))
         .route("/api/lti/asset_processors/{asset_processor_id}/assets/{asset_id}", ported(get(asset_processor::asset_show)))
+        .route(
+            "/api/lti/asset_processors/{asset_processor_id}/notices/{student_id}/attempts/{attempt}",
+            ported(post(asset_processor::resubmit_notice)),
+        )
+        .route(
+            "/api/lti/asset_processors/discussion_notices/{assignment_id}/{student_id}/resubmit_all",
+            ported(post(asset_processor::resubmit_discussion_notices_all)),
+        )
         .route("/api/lti/courses/{course_id}/jwt_token", ported(get(launches::course_jwt_token)))
         .route(
             "/api/v1/accounts/{account_id}/lti_registrations",
@@ -353,6 +372,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/lti/accounts/{account_id}/tool_consumer_profile/{tool_consumer_profile_id}",
             ported(get(ims_services::tool_consumer_profile_show_with_id)),
+        )
+        .route(
+            "/api/lti/courses/{course_id}/tool_consumer_profile",
+            ported(get(ims_services::course_tool_consumer_profile_show)),
+        )
+        .route(
+            "/api/lti/courses/{course_id}/tool_consumer_profile/{tool_consumer_profile_id}",
+            ported(get(ims_services::course_tool_consumer_profile_show_with_id)),
         )
         .route(
             "/api/lti/tool_proxy/{tool_proxy_guid}",
@@ -705,7 +732,7 @@ impl<'a> Env<'a> {
         match g.context_type.as_str() {
             "Course" => self.grants_course(g.context_id, "read").await,
             "Account" => self.grants_account(g.context_id, "read").await,
-            _ => Err(Fallback("group context read check")),
+            _ => Ok(false),
         }
     }
 

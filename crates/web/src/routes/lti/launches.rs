@@ -26,12 +26,13 @@ use super::{ContextKind, Env, Outcome, path_id, require_user};
 
 mod deep_linking;
 mod eula;
-mod jwt_token;
+pub(super) mod jwt_token;
 pub(crate) use jwt_token::course_jwt_token;
 mod report_review;
-pub(crate) use report_review::launch_report;
+pub(crate) use report_review::{launch_report, launch_settings};
 pub(crate) use eula::eula_launch_urls;
 mod resource_link;
+mod variables;
 pub(crate) use eula::{account_eula_launch, course_eula_launch};
 use crate::AppState;
 use crate::api::{self, ApiError, Fallback};
@@ -61,6 +62,9 @@ pub async fn course_generate_sessionless_launch(
             return e.render(ApiError::NotFound);
         }
         if !e.grants_course(c.id, "read").await? {
+            if e.call.ctx.login.is_none() {
+                return Ok(e.call.error(ApiError::Unauthenticated));
+            }
             return e.render(e.unauthorized_error());
         }
         generate_sessionless_launch_action(&e, ContextKind::Course(c)).await
@@ -334,9 +338,7 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
     if tool.lti_version == "1.3" {
         return Err(Fallback("lti 1.3 sessionless launch"));
     }
-    if has_unported_variables(&settings, launch_type) {
-        return Err(Fallback("lti custom variable expansion"));
-    }
+    let tz_iana = preflight_custom_fields_ctx(&e.call.ctx, &settings, launch_type, false).await?;
 
     // 4. Build LTI 1.1 OAuth 1.0a signed launch payload
     let return_url = format!("{}/{}/{}", e.call.origin, ctx.url_segment(), ctx.id());
@@ -361,6 +363,7 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
         launch_type,
         title_override,
         assignment_row.as_ref(),
+        &tz_iana,
     )
     .await?;
 
@@ -513,15 +516,65 @@ async fn external_tool_show_html_action(
     ) {
         return Err(Fallback("lti content item html launch"));
     }
-    if extension_setting_prop(&tool, &settings, placement, "required_permissions")
+    let req_perms = extension_setting_prop(&tool, &settings, placement, "required_permissions")
         .as_str()
-        .is_some_and(|s| !s.is_empty())
-    {
-        return Err(Fallback("lti required_permissions"));
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let base_url = req.base_url();
+    let success_url = if placement == "course_settings_sub_navigation" {
+        format!("{base_url}/courses/{}/settings", course.id)
+    } else {
+        format!("{base_url}/courses/{}", course.id)
+    };
+    let cancel_url = if placement == "course_home_sub_navigation" {
+        format!("{base_url}/courses/{}", course.id)
+    } else {
+        success_url.clone()
+    };
+    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
+    if let Some(ref rp) = req_perms {
+        if !visible_with_permission_check(&req, &shell, PolicyTarget::Course(course.id), &tool, &settings, Some(placement), rp).await? {
+            let tab = format!("context_external_tool_{}", tool.id);
+            let s_url = success_url.clone();
+            let c_url = cancel_url.clone();
+            let fid = tool_form_id.clone();
+            let cid_val = course.id;
+            let wrap = Box::new(move |p: Page| {
+                let mut p = cshell.page(p);
+                p.active_tab = Some(tab.into());
+                p.env.insert("redirect_return_success_url".into(), json!(s_url));
+                p.env.insert("redirect_return_cancel_url".into(), json!(c_url));
+                p.env.insert("course_id".into(), json!(cid_val));
+                p.env.insert("LTI_TOOL_FORM_ID".into(), json!(fid));
+                p
+            });
+            let res = crate::routes::groups_collab::pages::render_unauthorized_page(&req, &shell, headers, wrap, None, None, false).await?;
+            let now = req.ctx.clock.now_naive();
+            let enc_key = req.ctx.app.encryption_keys.current();
+            if course.lti_context_id.is_none() {
+                let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), enc_key);
+                let _ = db::set_course_lti_context_id(pool, course.id, &computed, now).await;
+            }
+            if let Some(ref login) = req.ctx.login {
+                let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
+                let _ = user_opaque_identifier(pool, login.user.id, "Course", course.id, computed, now).await;
+                let _ = db::log_asset_user_access(
+                    pool,
+                    login.user.id,
+                    course.id,
+                    course.root_account_id,
+                    &format!("context_external_tool_{}", tool.id),
+                    "external_tools",
+                    "external_tools",
+                    Some(tool.name.as_str()),
+                    now,
+                )
+                .await;
+            }
+            return Ok(res);
+        }
     }
-    if has_unported_html_variables(&settings, Some(placement)) {
-        return Err(Fallback("lti custom variable expansion"));
-    }
+    let tz_iana = preflight_custom_fields_ctx(&req.ctx, &settings, Some(placement), true).await?;
 
     let is_valid_display = |d: &str| {
         matches!(
@@ -555,13 +608,13 @@ async fn external_tool_show_html_action(
             display_type = ov.to_string();
         }
     }
-    if display_type == "in_rce" {
-        return Err(Fallback("lti non-application display_type"));
-    }
+    let is_in_rce = display_type == "in_rce";
     let is_borderless = display_type == "borderless";
-    if is_borderless && tool.tool_id.as_deref() == Some("quizzes-2") {
-        return Err(Fallback("lti quizzes_next borderless launch"));
-    }
+    let quizzes_alert = if is_borderless && tool.tool_id.as_deref() == Some("Quizzes 2") {
+        quizzes_next_unavailable_alert(&req, &shell, &course).await?
+    } else {
+        None
+    };
 
     let preferred_url = req
         .params
@@ -577,7 +630,6 @@ async fn external_tool_show_html_action(
         .or_else(|| tool.url.clone().filter(|s| !s.is_empty()))
         .ok_or(Fallback("missing tool launch url"))?;
 
-    let base_url = req.base_url();
     let return_url = format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", course.id);
     let key = req
         .ctx
@@ -604,6 +656,7 @@ async fn external_tool_show_html_action(
         &return_url,
         placement,
         shard,
+        &tz_iana,
     )
     .await?;
 
@@ -657,7 +710,6 @@ async fn external_tool_show_html_action(
     }
 
     let label = label_for(&tool, &settings, Some(placement), "en");
-    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
     let post_message_token = random_uuid_v4();
     let analytics_id = tool
         .tool_id
@@ -672,31 +724,59 @@ async fn external_tool_show_html_action(
     );
     let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?;
 
-    let html = render_lti_message_html(
-        &resource_url,
-        oauth_body_order(&signed),
-        Some(&tool_form_id),
-        &post_message_token,
-        launch_type_attr,
-        &analytics_id,
-        &resource_path,
-        "tool_launch",
-        &label,
-        "100%",
-        "100%",
-    );
+    let has_quizzes_alert = quizzes_alert.is_some();
+    let html = if let Some(alert) = quizzes_alert {
+        alert
+    } else if is_in_rce {
+        render_launch_iframe_body_only(
+            &resource_url,
+            oauth_body_order(&signed),
+            Some(&tool_form_id),
+            &post_message_token,
+            launch_type_attr,
+            &analytics_id,
+            &resource_path,
+            "tool_launch",
+            &label,
+            "100%",
+            "100%",
+        )
+    } else {
+        render_lti_message_html(
+            &resource_url,
+            oauth_body_order(&signed),
+            Some(&tool_form_id),
+            &post_message_token,
+            launch_type_attr,
+            &analytics_id,
+            &resource_path,
+            "tool_launch",
+            &label,
+            "100%",
+            "100%",
+        )
+    };
 
     let mut page = Page::default();
-    page.title = Some(label.clone());
-    // `add_crumb(@tool.label_for(placement, I18n.locale))`, with no link
-    page.crumbs.push(Crumb { name: label, url: None });
-    page.js_bundles.push("external_tools_show");
-    page.js_bundles.push("external_tool_redirect");
-    let enhanced_rubrics_assignments =
-        page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
-            && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Course(course.id), "enhanced_rubrics").await?;
-    if !enhanced_rubrics_assignments {
-        page.js_bundles.push("edit_rubric");
+    if is_in_rce {
+        page.title = None;
+        page.crumbs.push(Crumb { name: label, url: None });
+        page.js_bundles.push("external_tools_show");
+    } else if has_quizzes_alert {
+        page.title = None;
+        page.crumbs.push(Crumb { name: label, url: None });
+    } else {
+        page.title = Some(label.clone());
+        // `add_crumb(@tool.label_for(placement, I18n.locale))`, with no link
+        page.crumbs.push(Crumb { name: label, url: None });
+        page.js_bundles.push("external_tools_show");
+        page.js_bundles.push("external_tool_redirect");
+        let enhanced_rubrics_assignments =
+            page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
+                && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Course(course.id), "enhanced_rubrics").await?;
+        if !enhanced_rubrics_assignments {
+            page.js_bundles.push("edit_rubric");
+        }
     }
     // `set_tutorial_js_env`, after `LTI_LAUNCH_RESOURCE_URL` below
     let mut tutorial_env = serde_json::Map::new();
@@ -712,7 +792,10 @@ async fn external_tool_show_html_action(
     let mut page = cshell.page(page);
     // `set_active_tab @tool.asset_string`: the tool's course nav tab
     page.active_tab = Some(format!("context_external_tool_{}", tool.id).into());
-    if is_borderless {
+    if is_in_rce {
+        page.in_rce_lti = true;
+        page.css_bundles = vec!["external_tool_full_width"];
+    } else if is_borderless {
         page.borderless_lti = true;
     } else {
         match display_type.as_str() {
@@ -729,8 +812,8 @@ async fn external_tool_show_html_action(
             }
             "full_width_with_nav" => {
                 page.body_classes
-                    .push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
-                page.css_bundles.push("external_tool_full_width");
+                    .push("full-width ic-full-screen-lti-tool ic-full-width-with-nav");
+                page.css_bundles.push("external_tool_full_width_with_nav");
             }
             _ => {
                 page.body_classes.push("ic-framed-lti-tool");
@@ -738,16 +821,6 @@ async fn external_tool_show_html_action(
         }
     }
 
-    let success_url = if placement == "course_settings_sub_navigation" {
-        format!("{base_url}/courses/{}/settings", course.id)
-    } else {
-        format!("{base_url}/courses/{}", course.id)
-    };
-    let cancel_url = if placement == "course_home_sub_navigation" {
-        format!("{base_url}/courses/{}", course.id)
-    } else {
-        success_url.clone()
-    };
     page.env
         .insert("redirect_return_success_url".into(), json!(success_url));
     page.env
@@ -774,7 +847,12 @@ async fn external_tool_show_html_action(
 /// `ExternalToolsController#show` in an account for an LTI 1.1 tool
 /// (`account_navigation` unless a placement is named; `global_navigation`
 /// returns to the dashboard).
-pub(super) async fn account_show_html(req: page::Req, account_id: i64, raw_tool_id: String) -> Result<Response, Fallback> {
+pub(super) async fn account_show_html_with_headers(
+    req: page::Req,
+    account_id: i64,
+    raw_tool_id: String,
+    headers: &HeaderMap,
+) -> Result<Response, Fallback> {
     let shard = canvas_db::default_shard_id(req.ctx.app.db.default_pool()).await?;
     let tid = parse_local_id(&raw_tool_id, shard)?;
     for complex in [
@@ -831,18 +909,53 @@ pub(super) async fn account_show_html(req: page::Req, account_id: i64, raw_tool_
     ) {
         return Err(Fallback("lti content item html launch"));
     }
-    if extension_setting_prop(&tool, &settings, placement, "required_permissions").as_str().is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("lti required_permissions"));
+    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
+    let success_url = if placement == "global_navigation" { format!("{base_url}/") } else { back.clone() };
+    if let Some(rp) = extension_setting_prop(&tool, &settings, placement, "required_permissions").as_str().filter(|s| !s.is_empty()) {
+        if !visible_with_permission_check(&req, &shell, PolicyTarget::Account(account.id), &tool, &settings, Some(placement), rp).await? {
+            if placement == "global_navigation" {
+                return Err(Fallback("lti required_permissions global_navigation"));
+            }
+            let tab = format!("context_external_tool_{}", tool.id);
+            let s_url = success_url.clone();
+            let fid = tool_form_id.clone();
+            let wrap = Box::new(move |p: Page| {
+                let mut p = ashell.page(p);
+                p.active_tab = Some(tab.into());
+                p.account_external_tool = true;
+                p.env.insert("redirect_return_success_url".into(), json!(s_url));
+                p.env.insert("redirect_return_cancel_url".into(), json!(s_url));
+                p.env.insert("LTI_TOOL_FORM_ID".into(), json!(fid));
+                p
+            });
+            let res = crate::routes::groups_collab::pages::render_unauthorized_page(&req, &shell, headers, wrap, None, None, false).await?;
+            let now = req.ctx.clock.now_naive();
+            let enc_key = req.ctx.app.encryption_keys.current();
+            if account.lti_context_id.is_none() {
+                let computed = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + account.id), enc_key);
+                let _ = db::set_account_lti_context_id(pool, account.id, &computed, now).await;
+            }
+            if let Some(ref login) = req.ctx.login {
+                let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
+                let _ = user_opaque_identifier(pool, login.user.id, "Account", account.id, computed, now).await;
+                let _ = db::log_asset_user_access_in(
+                    pool,
+                    login.user.id,
+                    "Account",
+                    account.id,
+                    root_account_id,
+                    &format!("context_external_tool_{}", tool.id),
+                    "external_tools",
+                    "external_tools",
+                    Some(tool.name.as_str()),
+                    now,
+                )
+                .await;
+            }
+            return Ok(res);
+        }
     }
-    if has_unported_html_variables(&settings, Some(placement)) {
-        return Err(Fallback("lti custom variable expansion"));
-    }
-    if settings.get("environments").is_some() {
-        return Err(Fallback("lti retrieve environment overrides"));
-    }
-    if tool.tool_id.as_deref() == Some("quizzes-2") {
-        return Err(Fallback("lti quizzes_next borderless launch"));
-    }
+    let tz_iana = preflight_custom_fields_ctx(&req.ctx, &settings, Some(placement), true).await?;
     let valid = |d: &str| {
         matches!(
             d,
@@ -867,9 +980,7 @@ pub(super) async fn account_show_html(req: page::Req, account_id: i64, raw_tool_
     if let Some(ov) = req.params.get("display").filter(|d| valid(d)) {
         display_type = ov.to_string();
     }
-    if display_type == "in_rce" {
-        return Err(Fallback("lti non-application display_type"));
-    }
+    let is_in_rce = display_type == "in_rce";
     let is_borderless = display_type == "borderless";
 
     let preferred_url = req.params.get("launch_url").filter(|u| tool_matches_host(&tool, u)).map(str::to_string);
@@ -905,6 +1016,7 @@ pub(super) async fn account_show_html(req: page::Req, account_id: i64, raw_tool_
         &return_url,
         &shape,
         shard,
+        &tz_iana,
     )
     .await?;
     let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
@@ -942,33 +1054,54 @@ pub(super) async fn account_show_html(req: page::Req, account_id: i64, raw_tool_
         .await;
     }
     let label = label_for(&tool, &settings, Some(placement), "en");
-    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
     let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(&resource_url).unwrap_or_else(|| "unknown".into()));
     let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
     let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?;
-    let html = render_lti_message_html(
-        &resource_url,
-        oauth_body_order(&signed),
-        Some(&tool_form_id),
-        &random_uuid_v4(),
-        if is_borderless { "self" } else { "" },
-        &analytics_id,
-        &path_of_url(&resource_url),
-        "tool_launch",
-        &label,
-        "100%",
-        "100%",
-    );
+    let html = if is_in_rce {
+        render_launch_iframe_body_only(
+            &resource_url,
+            oauth_body_order(&signed),
+            Some(&tool_form_id),
+            &random_uuid_v4(),
+            if is_borderless { "self" } else { "" },
+            &analytics_id,
+            &path_of_url(&resource_url),
+            "tool_launch",
+            &label,
+            "100%",
+            "100%",
+        )
+    } else {
+        render_lti_message_html(
+            &resource_url,
+            oauth_body_order(&signed),
+            Some(&tool_form_id),
+            &random_uuid_v4(),
+            if is_borderless { "self" } else { "" },
+            &analytics_id,
+            &path_of_url(&resource_url),
+            "tool_launch",
+            &label,
+            "100%",
+            "100%",
+        )
+    };
     let mut page = Page::default();
-    page.title = Some(label.clone());
-    page.crumbs.push(Crumb { name: label, url: None });
-    page.js_bundles.push("external_tools_show");
-    page.js_bundles.push("external_tool_redirect");
-    let enhanced_rubrics_assignments =
-        page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
-            && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(account.id), "enhanced_rubrics").await?;
-    if !enhanced_rubrics_assignments {
-        page.js_bundles.push("edit_rubric");
+    if is_in_rce {
+        page.title = None;
+        page.crumbs.push(Crumb { name: label, url: None });
+        page.js_bundles.push("external_tools_show");
+    } else {
+        page.title = Some(label.clone());
+        page.crumbs.push(Crumb { name: label, url: None });
+        page.js_bundles.push("external_tools_show");
+        page.js_bundles.push("external_tool_redirect");
+        let enhanced_rubrics_assignments =
+            page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
+                && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(account.id), "enhanced_rubrics").await?;
+        if !enhanced_rubrics_assignments {
+            page.js_bundles.push("edit_rubric");
+        }
     }
     let mut tutorial_env = serde_json::Map::new();
     let fenv = canvas_flags::Env {
@@ -982,7 +1115,10 @@ pub(super) async fn account_show_html(req: page::Req, account_id: i64, raw_tool_
     let mut page = ashell.page(page);
     page.active_tab = Some(format!("context_external_tool_{}", tool.id).into());
     page.account_external_tool = true;
-    if is_borderless {
+    if is_in_rce {
+        page.in_rce_lti = true;
+        page.css_bundles = vec!["external_tool_full_width"];
+    } else if is_borderless {
         page.borderless_lti = true;
     } else {
         match display_type.as_str() {
@@ -997,13 +1133,12 @@ pub(super) async fn account_show_html(req: page::Req, account_id: i64, raw_tool_
                 page.css_bundles.push("external_tool_full_width_in_context");
             }
             "full_width_with_nav" => {
-                page.body_classes.push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
-                page.css_bundles.push("external_tool_full_width");
+                page.body_classes.push("full-width ic-full-screen-lti-tool ic-full-width-with-nav");
+                page.css_bundles.push("external_tool_full_width_with_nav");
             }
             _ => page.body_classes.push("ic-framed-lti-tool"),
         }
     }
-    let success_url = if placement == "global_navigation" { format!("{base_url}/") } else { back.clone() };
     page.env.insert("redirect_return_success_url".into(), json!(success_url));
     page.env.insert("redirect_return_cancel_url".into(), json!(success_url));
     page.env.insert("LTI_TOOL_FORM_ID".into(), json!(tool_form_id));
@@ -1054,12 +1189,7 @@ async fn user_external_tool_action(req: page::Req, raw_tool_id: String) -> Resul
         return Err(Fallback("lti 1.3 html launch"));
     }
     let settings = parse_settings(tool.settings.as_deref())?;
-    if has_unported_html_variables(&settings, Some(placement)) {
-        return Err(Fallback("lti custom variable expansion"));
-    }
-    if settings.get("environments").is_some() {
-        return Err(Fallback("lti retrieve environment overrides"));
-    }
+    let tz_iana = preflight_custom_fields_ctx(&req.ctx, &settings, Some(placement), true).await?;
     let login = req.ctx.login.as_ref().ok_or(Fallback::NOT_FOUND)?;
     let me = login.user.id;
     let key = req.ctx.app.encryption_keys.current();
@@ -1096,6 +1226,7 @@ async fn user_external_tool_action(req: page::Req, raw_tool_id: String) -> Resul
         &return_url,
         &shape,
         shard,
+        &tz_iana,
     )
     .await?;
     let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
@@ -1126,31 +1257,45 @@ async fn user_external_tool_action(req: page::Req, raw_tool_id: String) -> Resul
     if extension_setting_prop(&tool, &settings, placement, "windowTarget").as_str() == Some("_blank") {
         display_type = "borderless".into();
     }
-    if display_type == "in_rce" {
-        return Err(Fallback("lti non-application display_type"));
-    }
+    let is_in_rce = display_type == "in_rce";
     let is_borderless = display_type == "borderless";
     let label = label_for(&tool, &settings, Some(placement), "en");
     let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
     let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(&resource_url).unwrap_or_else(|| "unknown".into()));
     let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
     let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?;
-    let html = render_lti_message_html(
-        &resource_url,
-        oauth_body_order(&signed),
-        Some(&tool_form_id),
-        &random_uuid_v4(),
-        if is_borderless { "self" } else { "" },
-        &analytics_id,
-        &path_of_url(&resource_url),
-        "tool_launch",
-        &label,
-        "100%",
-        "100%",
-    );
+    let html = if is_in_rce {
+        render_launch_iframe_body_only(
+            &resource_url,
+            oauth_body_order(&signed),
+            Some(&tool_form_id),
+            &random_uuid_v4(),
+            if is_borderless { "self" } else { "" },
+            &analytics_id,
+            &path_of_url(&resource_url),
+            "tool_launch",
+            &label,
+            "100%",
+            "100%",
+        )
+    } else {
+        render_lti_message_html(
+            &resource_url,
+            oauth_body_order(&signed),
+            Some(&tool_form_id),
+            &random_uuid_v4(),
+            if is_borderless { "self" } else { "" },
+            &analytics_id,
+            &path_of_url(&resource_url),
+            "tool_launch",
+            &label,
+            "100%",
+            "100%",
+        )
+    };
     let profile = format!("{base_url}/about/{me}");
     let mut page = Page {
-        title: Some(label),
+        title: if is_in_rce { None } else { Some(label) },
         crumbs: vec![Crumb::link(shell.user.short_name().to_string(), format!("/about/{me}"))],
         active_tab: Some(format!("context_external_tool_{}", tool.id).into()),
         context_asset: Some(format!("user_{me}")),
@@ -1164,29 +1309,35 @@ async fn user_external_tool_action(req: page::Req, raw_tool_id: String) -> Resul
         })),
         ..Page::default()
     };
-    page.js_bundles.push("external_tools_show");
-    page.js_bundles.push("external_tool_redirect");
-    // `Rubric.enhanced_rubrics_assignments_enabled?(user)`: a user has no `enhanced_rubrics`
-    page.js_bundles.push("edit_rubric");
-    if is_borderless {
-        page.borderless_lti = true;
+    if is_in_rce {
+        page.in_rce_lti = true;
+        page.css_bundles = vec!["external_tool_full_width"];
+        page.js_bundles.push("external_tools_show");
     } else {
-        match display_type.as_str() {
-            "full_width" => {
-                page.tabs = None;
-                page.crumbs.clear();
-                page.body_classes.push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
-                page.css_bundles.push("external_tool_full_width");
+        page.js_bundles.push("external_tools_show");
+        page.js_bundles.push("external_tool_redirect");
+        // `Rubric.enhanced_rubrics_assignments_enabled?(user)`: a user has no `enhanced_rubrics`
+        page.js_bundles.push("edit_rubric");
+        if is_borderless {
+            page.borderless_lti = true;
+        } else {
+            match display_type.as_str() {
+                "full_width" => {
+                    page.tabs = None;
+                    page.crumbs.clear();
+                    page.body_classes.push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
+                    page.css_bundles.push("external_tool_full_width");
+                }
+                "full_width_in_context" | "in_nav_context" => {
+                    page.body_classes.push("full-width");
+                    page.css_bundles.push("external_tool_full_width_in_context");
+                }
+                "full_width_with_nav" => {
+                    page.body_classes.push("full-width ic-full-screen-lti-tool ic-full-width-with-nav");
+                    page.css_bundles.push("external_tool_full_width_with_nav");
+                }
+                _ => page.body_classes.push("ic-framed-lti-tool"),
             }
-            "full_width_in_context" | "in_nav_context" => {
-                page.body_classes.push("full-width");
-                page.css_bundles.push("external_tool_full_width_in_context");
-            }
-            "full_width_with_nav" => {
-                page.body_classes.push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
-                page.css_bundles.push("external_tool_full_width");
-            }
-            _ => page.body_classes.push("ic-framed-lti-tool"),
         }
     }
     page.env.insert("redirect_return_success_url".into(), json!(profile));
@@ -1208,13 +1359,14 @@ pub async fn course_retrieve_html(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| async move { retrieve_html_action(req, course_id).await }).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| async move { retrieve_html_action(req, course_id, &headers).await }).await
 }
 
 /// `ExternalToolsController#retrieve` in a course for an LTI 1.1 tool: the
 /// tool `Lti::ToolFinder.from_url` matches, launched at that url with no
 /// placement, returning to the course.
-async fn retrieve_html_action(req: page::Req, raw_course_id: String) -> Result<Response, Fallback> {
+async fn retrieve_html_action(req: page::Req, raw_course_id: String, headers: &HeaderMap) -> Result<Response, Fallback> {
     let shard = canvas_db::default_shard_id(req.ctx.app.db.default_pool()).await?;
     let cid = parse_local_id(&raw_course_id, shard)?;
     for complex in [
@@ -1275,15 +1427,42 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String) -> Result<R
     if matches!(prop("message_type").as_str(), Some("ContentItemSelectionRequest" | "ContentItemSelectionResponse" | "ContentItemSelection")) {
         return Err(Fallback("lti content item html launch"));
     }
-    if prop("required_permissions").as_str().is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("lti required_permissions"));
+    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
+    if let Some(rp) = prop("required_permissions").as_str().filter(|s| !s.is_empty()) {
+        if !visible_with_permission_check(&req, &shell, PolicyTarget::Course(course.id), &tool, &settings, placement, rp).await? {
+            let fid = tool_form_id.clone();
+            let wrap = Box::new(move |p: Page| {
+                let mut p = cshell.page(p);
+                p.env.insert("LTI_TOOL_FORM_ID".into(), json!(fid));
+                p
+            });
+            let res = crate::routes::groups_collab::pages::render_unauthorized_page(&req, &shell, headers, wrap, None, None, false).await?;
+            let now = req.ctx.clock.now_naive();
+            let enc_key = req.ctx.app.encryption_keys.current();
+            if course.lti_context_id.is_none() {
+                let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), enc_key);
+                let _ = db::set_course_lti_context_id(pool, course.id, &computed, now).await;
+            }
+            if let Some(ref login) = req.ctx.login {
+                let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
+                let _ = user_opaque_identifier(pool, login.user.id, "Course", course.id, computed, now).await;
+                let _ = db::log_asset_user_access(
+                    pool,
+                    login.user.id,
+                    course.id,
+                    course.root_account_id,
+                    &format!("context_external_tool_{}", tool.id),
+                    "external_tools",
+                    "external_tools",
+                    Some(tool.name.as_str()),
+                    now,
+                )
+                .await;
+            }
+            return Ok(res);
+        }
     }
-    if has_unported_html_variables(&settings, placement) {
-        return Err(Fallback("lti custom variable expansion"));
-    }
-    if settings.get("environments").is_some() {
-        return Err(Fallback("lti retrieve environment overrides"));
-    }
+    let tz_iana = preflight_custom_fields_ctx(&req.ctx, &settings, placement, true).await?;
     let is_valid_display = |d: &str| {
         matches!(
             d,
@@ -1298,13 +1477,13 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String) -> Result<R
     {
         display_type = ov.to_string();
     }
-    if display_type == "in_rce" {
-        return Err(Fallback("lti non-application display_type"));
-    }
+    let is_in_rce = display_type == "in_rce";
     let is_borderless = display_type == "borderless";
-    if is_borderless && tool.tool_id.as_deref() == Some("quizzes-2") {
-        return Err(Fallback("lti quizzes_next borderless launch"));
-    }
+    let quizzes_alert = if is_borderless && tool.tool_id.as_deref() == Some("Quizzes 2") {
+        quizzes_next_unavailable_alert(&req, &shell, &course).await?
+    } else {
+        None
+    };
 
     let base_url = req.base_url();
     // `@return_url ||= url_for(@context)`
@@ -1320,7 +1499,7 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String) -> Result<R
     };
     let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: placement };
     let lti_params =
-        lti1_html_params(&LaunchReq::of(&req), LtiContext::Course(&course), &tool, &settings, &url, &link_code, &return_url, &shape, shard).await?;
+        lti1_html_params(&LaunchReq::of(&req), LtiContext::Course(&course), &tool, &settings, &url, &link_code, &return_url, &shape, shard, &tz_iana).await?;
     let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
         .await?
         || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
@@ -1353,36 +1532,66 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String) -> Result<R
         .await;
     }
     let label = label_for(&tool, &settings, placement, "en");
-    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
     let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(&resource_url).unwrap_or_else(|| "unknown".into()));
     let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
     let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?;
-    let html = render_lti_message_html(
-        &resource_url,
-        oauth_body_order(&signed),
-        Some(&tool_form_id),
-        &random_uuid_v4(),
-        if is_borderless { "self" } else { "" },
-        &analytics_id,
-        &path_of_url(&resource_url),
-        "tool_launch",
-        &label,
-        "100%",
-        "100%",
-    );
+    let has_quizzes_alert = quizzes_alert.is_some();
+    let html = if let Some(alert) = quizzes_alert {
+        alert
+    } else if is_in_rce {
+        render_launch_iframe_body_only(
+            &resource_url,
+            oauth_body_order(&signed),
+            Some(&tool_form_id),
+            &random_uuid_v4(),
+            if is_borderless { "self" } else { "" },
+            &analytics_id,
+            &path_of_url(&resource_url),
+            "tool_launch",
+            &label,
+            "100%",
+            "100%",
+        )
+    } else {
+        render_lti_message_html(
+            &resource_url,
+            oauth_body_order(&signed),
+            Some(&tool_form_id),
+            &random_uuid_v4(),
+            if is_borderless { "self" } else { "" },
+            &analytics_id,
+            &path_of_url(&resource_url),
+            "tool_launch",
+            &label,
+            "100%",
+            "100%",
+        )
+    };
     let mut page = Page::default();
-    page.title = Some(label);
-    // `add_crumb(@tool.name)`
-    page.crumbs.push(Crumb { name: tool.name.clone(), url: None });
-    page.js_bundles.push("external_tools_show");
-    let enhanced_rubrics_assignments =
-        page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
-            && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Course(course.id), "enhanced_rubrics").await?;
-    if !enhanced_rubrics_assignments {
-        page.js_bundles.push("edit_rubric");
+    if is_in_rce {
+        page.title = None;
+        page.crumbs.push(Crumb { name: tool.name.clone(), url: None });
+        page.js_bundles.push("external_tools_show");
+    } else if has_quizzes_alert {
+        page.title = None;
+        page.crumbs.push(Crumb { name: tool.name.clone(), url: None });
+    } else {
+        page.title = Some(label);
+        // `add_crumb(@tool.name)`
+        page.crumbs.push(Crumb { name: tool.name.clone(), url: None });
+        page.js_bundles.push("external_tools_show");
+        let enhanced_rubrics_assignments =
+            page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
+                && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Course(course.id), "enhanced_rubrics").await?;
+        if !enhanced_rubrics_assignments {
+            page.js_bundles.push("edit_rubric");
+        }
     }
     let mut page = cshell.page(page);
-    if is_borderless {
+    if is_in_rce {
+        page.in_rce_lti = true;
+        page.css_bundles = vec!["external_tool_full_width"];
+    } else if is_borderless {
         page.borderless_lti = true;
     } else {
         match display_type.as_str() {
@@ -1397,8 +1606,8 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String) -> Result<R
                 page.css_bundles.push("external_tool_full_width_in_context");
             }
             "full_width_with_nav" => {
-                page.body_classes.push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
-                page.css_bundles.push("external_tool_full_width");
+                page.body_classes.push("full-width ic-full-screen-lti-tool ic-full-width-with-nav");
+                page.css_bundles.push("external_tool_full_width_with_nav");
             }
             _ => page.body_classes.push("ic-framed-lti-tool"),
         }
@@ -1520,11 +1729,6 @@ async fn resource_selection_action(
     if !lti1_placement || secure_params.is_some() {
         return Err(Fallback("resource_selection complex param"));
     }
-    // `lis_person_contact_email_primary` is `user.email`, plus `user_image` and
-    // the `HostUrl.context_host` api domain: not modeled here.
-    if matches!(tool.workflow_state.as_str(), "public" | "email_only") {
-        return Err(Fallback("resource_selection public tool"));
-    }
     let placement_rows = db::placements_for_tools(pool, &[tool.id]).await?;
     let tp: Vec<String> = placement_rows.into_iter().map(|(_, p)| p).collect();
     if !has_placement(&tool, &tp, selection_type) {
@@ -1538,18 +1742,16 @@ async fn resource_selection_action(
     ) {
         return Err(Fallback("lti content item html launch"));
     }
-    if extension_setting_prop(&tool, &settings, selection_type, "required_permissions")
+    if let Some(rp) = extension_setting_prop(&tool, &settings, selection_type, "required_permissions")
         .as_str()
-        .is_some_and(|s| !s.is_empty())
+        .filter(|s| !s.is_empty())
     {
-        return Err(Fallback("lti required_permissions"));
+        if !visible_with_permission_check(&req, &shell, PolicyTarget::Course(course.id), &tool, &settings, Some(selection_type), rp).await? {
+            let wrap = Box::new(move |p: Page| cshell.page(p));
+            return crate::routes::groups_collab::pages::render_unauthorized_page(&req, &shell, headers, wrap, None, None, false).await;
+        }
     }
-    if has_unported_html_variables(&settings, Some(selection_type)) {
-        return Err(Fallback("lti custom variable expansion"));
-    }
-    if tool.tool_id.as_deref() == Some("quizzes-2") {
-        return Err(Fallback("lti quizzes_next borderless launch"));
-    }
+    let tz_iana = preflight_custom_fields_ctx(&req.ctx, &settings, Some(selection_type), true).await?;
 
     let placement_url = extension_setting_prop(&tool, &settings, selection_type, "url")
         .as_str()
@@ -1615,6 +1817,7 @@ async fn resource_selection_action(
         &return_url,
         selection_type,
         shard,
+        &tz_iana,
     )
     .await?;
     // `LtiOutbound::ToolLaunch#set_resource_type_keys`
@@ -1820,11 +2023,14 @@ async fn lti13_resource_selection(
     if extension_setting_prop(tool, &settings, selection_type, "message_type").as_str() != Some("LtiDeepLinkingRequest") {
         return Err(Fallback("lti 1.3 html launch"));
     }
-    if extension_setting_prop(tool, &settings, selection_type, "required_permissions")
+    if let Some(rp) = extension_setting_prop(tool, &settings, selection_type, "required_permissions")
         .as_str()
-        .is_some_and(|s| !s.is_empty())
+        .filter(|s| !s.is_empty())
     {
-        return Err(Fallback("lti required_permissions"));
+        if !visible_with_permission_check(req, shell, PolicyTarget::Course(course.id), tool, &settings, Some(selection_type), rp).await? {
+            let wrap = Box::new(move |p: Page| cshell.page(p));
+            return crate::routes::groups_collab::pages::render_unauthorized_page(req, shell, headers, wrap, None, None, false).await;
+        }
     }
     let (login_url, params) =
         deep_linking::resource_selection_login(req, shell, course, tool, &settings, selection_type, secure_params).await?;
@@ -1985,7 +2191,7 @@ pub async fn authorize_redirect(State(app): State<AppState>, req: Request) -> Re
 }
 
 /// Ruby's `CGI.escape` (what `Hash#to_query` uses).
-fn cgi_escape(s: &str) -> String {
+pub(crate) fn cgi_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -2000,9 +2206,20 @@ fn cgi_escape(s: &str) -> String {
 /// `redirect_to authorize_redirect_url`: `lti_1_3_authorization_url(params:
 /// oidc_params)` moved to the hint's `canvas_domain`.
 async fn authorize_redirect_action(req: page::Req) -> Result<Response, Fallback> {
-    let hint = req.params.get("lti_message_hint").ok_or(Fallback("authorize_redirect without lti_message_hint"))?;
-    let claims = super::crypto::decode_canvas_jwt(hint, req.ctx.clock.now(), false)
-        .map_err(|_| Fallback("authorize_redirect invalid lti_message_hint"))?;
+    let json_400 = |body: Value| {
+        let mut res = (StatusCode::BAD_REQUEST, body.to_string()).into_response();
+        res.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        res
+    };
+    let Some(hint) = req.params.get("lti_message_hint").filter(|s| !s.is_empty()) else {
+        return Ok(json_400(json!({ "errors": [{ "message": "lti_message_hint is missing" }] })));
+    };
+    let Ok(claims) = super::crypto::decode_canvas_jwt(hint, req.ctx.clock.now(), false) else {
+        return Ok(json_400(json!({ "status": "bad_request", "message": "Invalid lti_message_hint" })));
+    };
     let domain = claims
         .get("canvas_domain")
         .and_then(Value::as_str)
@@ -2072,48 +2289,17 @@ fn find_tool_from_url(
     }
 }
 
-const LOGOUT_SERVICE_VAR: &str = "$Canvas.logoutService.url";
-
-/// [`has_unported_variables`] for the 1.1 HTML launches, which expand
-/// `$Canvas.logoutService.url`.
-fn has_unported_html_variables(settings: &Map<String, Value>, placement: Option<&str>) -> bool {
-    let mut s = settings.clone();
-    let strip = |m: &mut Map<String, Value>| m.retain(|_, v| v.as_str() != Some(LOGOUT_SERVICE_VAR));
-    if let Some(Value::Object(cf)) = s.get_mut("custom_fields") {
-        strip(cf);
-    }
-    if let Some(pl) = placement {
-        if let Some(Value::Object(p)) = s.get_mut(pl) {
-            if let Some(Value::Object(cf)) = p.get_mut("custom_fields") {
-                strip(cf);
-            }
-        }
-    }
-    has_unported_variables(&s, placement)
-}
-
-fn has_unported_variables(settings: &Map<String, Value>, placement: Option<&str>) -> bool {
-    let check_map = |m: &Map<String, Value>| {
-        m.values().any(|v| {
-            v.as_str()
-                .is_some_and(|s| s.starts_with('$') || s.contains("${"))
-        })
-    };
-    if let Some(Value::Object(cf)) = settings.get("custom_fields") {
-        if check_map(cf) {
-            return true;
-        }
-    }
-    if let Some(pl) = placement {
-        if let Some(Value::Object(p)) = settings.get(pl) {
-            if let Some(Value::Object(cf)) = p.get("custom_fields") {
-                if check_map(cf) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+pub(super) async fn preflight_custom_fields_ctx(
+    ctx: &crate::ctx::Ctx,
+    settings: &Map<String, Value>,
+    placement: Option<&str>,
+    allow_logout_service: bool,
+) -> Result<String, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let uid = ctx.login.as_ref().map_or(0, |l| l.user.id);
+    let (user_tz, root_tz) =
+        canvas_db::gradebook_rows::user_and_root_time_zones(pool, uid, ctx.domain_root_account.id).await?;
+    variables::preflight_custom_fields(settings, placement, allow_logout_service, user_tz.as_deref(), root_tz.as_deref())
 }
 
 fn opaque_id_for_tag(e: &Env<'_>, tag_id: i64) -> Result<String, Fallback> {
@@ -2184,6 +2370,7 @@ async fn build_lti1_launch_params(
     placement: Option<&str>,
     title_override: Option<&str>,
     assignment: Option<&db::AssignmentLookupRow>,
+    tz_iana: &str,
 ) -> Result<BTreeMap<String, String>, Fallback> {
     let mut out = BTreeMap::new();
     let root = db::find_account(e.pool, ctx.root_account_id())
@@ -2329,7 +2516,49 @@ async fn build_lti1_launch_params(
         }
     }
 
-    append_custom_fields(&mut out, settings, placement);
+    let ctx_name = match ctx {
+        ContextKind::Course(c) => c.name.as_str(),
+        ContextKind::Account(a) => a.name.as_str(),
+    };
+    let (course_id, course_name, course_wf) = match ctx {
+        ContextKind::Course(c) => (Some(c.id), Some(c.name.as_str()), Some(c.workflow_state.as_str())),
+        ContextKind::Account(_) => (None, None, None),
+    };
+    let (scheme, api_domain) = e.call.origin.split_once("://").unwrap_or(("http", e.call.origin.as_str()));
+    let ctx_opaque_ref = out.get("context_id").map(String::as_str).unwrap_or("");
+    let enroll_state_ref = out.get("custom_canvas_enrollment_state").cloned();
+    let root_guid_ref = out.get("tool_consumer_instance_guid").cloned();
+    let res_title = title_override.unwrap_or(&tool.name);
+    let ectx = variables::ExpandCtx {
+        shard: e.shard,
+        tool_id: tool.id,
+        context_opaque_id: ctx_opaque_ref,
+        context_name: ctx_name,
+        course_id,
+        course_name,
+        course_workflow_state: course_wf,
+        account_id: ctx.account_id(),
+        root_account_id: ctx.root_account_id(),
+        root_lti_guid: root_guid_ref.as_deref(),
+        user_id: e.call.ctx.login.as_ref().map(|l| l.user.id),
+        user_name: e.call.ctx.login.as_ref().and_then(|l| l.user.name.as_deref()),
+        time_zone_iana: tz_iana,
+        pseudonym_id: e.call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).map(|p| p.id),
+        pseudonym_unique_id: e.call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).map(|p| p.unique_id.as_str()),
+        enrollment_state: enroll_state_ref.as_deref(),
+        resource_link_id: link_code,
+        resource_link_title: res_title,
+        api_domain,
+        base_url: &e.call.origin,
+        scheme,
+        locale: "en",
+        allow_logout_service: false,
+        encryption_key: key,
+        now_ts: e.call.ctx.clock.now().timestamp(),
+    };
+    let mut expanded = BTreeMap::new();
+    variables::append_and_expand_custom_fields(&mut expanded, settings, placement, &ectx);
+    out.extend(expanded);
     Ok(out)
 }
 
@@ -2345,13 +2574,14 @@ async fn build_lti1_html_params(
     return_url: &str,
     placement: &str,
     shard: i64,
+    tz_iana: &str,
 ) -> Result<BTreeMap<String, String>, Fallback> {
     let shape = LaunchShape {
         resource_link_id: link_code,
         resource_link_title: &tool.name,
         resource_type: Some(placement),
     };
-    lti1_html_params(&LaunchReq::of(req), LtiContext::Course(course), tool, settings, effective_url, link_code, return_url, &shape, shard).await
+    lti1_html_params(&LaunchReq::of(req), LtiContext::Course(course), tool, settings, effective_url, link_code, return_url, &shape, shard, tz_iana).await
 }
 
 /// What a 1.1 launch reads from the request: the context, and
@@ -2466,6 +2696,7 @@ async fn lti1_html_params(
     return_url: &str,
     shape: &LaunchShape<'_>,
     shard: i64,
+    tz_iana: &str,
 ) -> Result<BTreeMap<String, String>, Fallback> {
     let mut out = BTreeMap::new();
     let pool = req.ctx.app.db.default_pool();
@@ -2513,23 +2744,58 @@ async fn lti1_html_params(
             out.insert("lis_person_name_given".into(), first.to_string());
             out.insert("lis_person_name_family".into(), last.to_string());
         }
+        let prefer_sis_email = |v: Option<&Value>| match v {
+            Some(Value::Bool(true)) => true,
+            Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
+            _ => false,
+        };
+        let wants_sis_email = prefer_sis_email(settings.get("prefer_sis_email"))
+            || prefer_sis_email(settings.get("tool_configuration").and_then(|tc| tc.get("prefer_sis_email")));
+        let sis_ps = if is_public || (include_email && wants_sis_email) {
+            canvas_db::lti13_launch::sis_pseudonym(pool, user.id, lctx.course_id(), lctx.root_account_id()).await?
+        } else {
+            None
+        };
+        let user_email = if include_email || is_public {
+            canvas_db::lti13_launch::email(pool, user.id).await?
+        } else {
+            None
+        };
         if include_email {
-            if let Some(ref p) = login.pseudonym {
-                out.insert("lis_person_contact_email_primary".into(), p.unique_id.clone());
+            let sis_em = if wants_sis_email {
+                match &sis_ps {
+                    Some(sp) => canvas_db::lti13_launch::sis_email_for_pseudonym(pool, sp.id, sp.sis_communication_channel_id).await?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if let Some(em) = sis_em.or_else(|| user_email.clone()) {
+                out.insert("lis_person_contact_email_primary".into(), em);
             }
         }
         if is_public {
-            let (avatar_url, avatar_source, sis_user_id) =
+            let (avatar_url, avatar_source, _) =
                 db::user_public_launch_facts(pool, user.id, login.pseudonym.as_ref().map(|p| p.id)).await?;
-            if avatar_url.is_some() || avatar_source.as_deref() == Some("gravatar") {
-                return Err(Fallback("lti public launch user avatar"));
-            }
-            if sis_user_id.is_some() {
-                return Err(Fallback("lti public launch lis_person_sourcedid"));
-            }
-            // `User#avatar_url` with no request: the fallback on `HostUrl.default_host`
             let host = req.ctx.test_host.clone().unwrap_or_else(|| "localhost".into());
-            out.insert("user_image".into(), format!("http://{host}/images/messages/avatar-50.png"));
+            let file_assoc = account_flag_enabled(req.ctx, lctx.root_account_id(), "file_association_access").await?;
+            let avatar = lti_user_avatar_url(
+                user.id,
+                avatar_url.as_deref(),
+                avatar_source.as_deref(),
+                user_email.as_deref(),
+                &host,
+                file_assoc,
+            );
+            out.insert("user_image".into(), avatar);
+            if let Some(sis_uid) = sis_ps.as_ref().and_then(|sp| sp.sis_user_id.as_deref()) {
+                out.insert("lis_person_sourcedid".into(), sis_uid.to_string());
+            }
+            if let LtiContext::Course(course) = lctx {
+                if let Some(csis) = canvas_db::lti13_launch::course_sis_source_id(pool, course.id).await? {
+                    out.insert("lis_course_offering_sourcedid".into(), csis);
+                }
+            }
             out.insert("custom_canvas_user_id".into(), user.id.to_string());
             if let Some(ref p) = login.pseudonym {
                 out.insert("custom_canvas_user_login_id".into(), p.unique_id.clone());
@@ -2560,7 +2826,25 @@ async fn lti1_html_params(
         )
         .await?;
         if is_public && computed.roles.contains("Mentor") {
-            return Err(Fallback("lti public launch role_scope_mentor"));
+            if let Some(cid) = lctx.course_id() {
+                let obs = canvas_db::lti13_launch::current_observee_ids(pool, user.id, cid).await?;
+                let mut mentor_ids = Vec::with_capacity(obs.len());
+                for (obs_id, _, obs_ctx_id) in obs {
+                    let oid = match obs_ctx_id {
+                        Some(s) => s,
+                        None => {
+                            let c = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + obs_id), key);
+                            user_opaque_identifier(pool, obs_id, lctx.db_type(), lctx.id(), c, req.ctx.clock.now_naive()).await?
+                        }
+                    };
+                    if !mentor_ids.contains(&oid) {
+                        mentor_ids.push(oid);
+                    }
+                }
+                if !mentor_ids.is_empty() {
+                    out.insert("role_scope_mentor".into(), mentor_ids.join(","));
+                }
+            }
         }
         out.insert("roles".into(), computed.roles);
         out.insert("ext_roles".into(), computed.ext_roles);
@@ -2591,18 +2875,47 @@ async fn lti1_html_params(
     out.insert("tool_consumer_info_version".into(), "cloud".into());
     out.insert("oauth_callback".into(), "about:blank".into());
 
-    append_custom_fields(&mut out, settings, shape.resource_type);
-    // `$Canvas.logoutService.url`: `lti_logout_service_url(Lti::LogoutService.create_token(tool, current_pseudonym))`
-    if out.values().any(|v| v == LOGOUT_SERVICE_VAR) {
-        if let Some(pid) = req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).map(|p| p.id) {
-            let payload = format!("{}-{pid}-{}-{}", tool.id, req.ctx.clock.now().timestamp(), random_hex(8));
-            let token = format!("{payload}-{}", hmac_sha1_hex(&payload, key));
-            let url = format!("{}/api/lti/v1/logout_service/{token}", req.base_url());
-            for v in out.values_mut().filter(|v| *v == LOGOUT_SERVICE_VAR) {
-                *v = url.clone();
-            }
-        }
-    }
+    let api_domain = req.ctx.test_host.as_deref().unwrap_or("localhost");
+    let base_url = req.base_url();
+    let (course_id, course_name, course_wf) = match lctx {
+        LtiContext::Course(c) => (Some(c.id), Some(c.name.as_str()), Some(c.workflow_state.as_str())),
+        LtiContext::Account(_) => (None, None, None),
+    };
+    let enroll_state_ref = out
+        .get("custom_canvas_enrollment_state")
+        .filter(|s| s.as_str() != "$Canvas.enrollment.enrollmentState")
+        .cloned();
+    let root_guid_ref = out.get("tool_consumer_instance_guid").cloned();
+    let ectx = variables::ExpandCtx {
+        shard,
+        tool_id: tool.id,
+        context_opaque_id: context_id,
+        context_name: lctx.name(),
+        course_id,
+        course_name,
+        course_workflow_state: course_wf,
+        account_id: lctx.account_id(),
+        root_account_id: lctx.root_account_id(),
+        root_lti_guid: root_guid_ref.as_deref(),
+        user_id: req.ctx.login.as_ref().map(|l| l.user.id),
+        user_name: req.ctx.login.as_ref().and_then(|l| l.user.name.as_deref()),
+        time_zone_iana: tz_iana,
+        pseudonym_id: req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).map(|p| p.id),
+        pseudonym_unique_id: req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).map(|p| p.unique_id.as_str()),
+        enrollment_state: enroll_state_ref.as_deref(),
+        resource_link_id: shape.resource_link_id,
+        resource_link_title: shape.resource_link_title,
+        api_domain,
+        base_url: &base_url,
+        scheme: req.scheme,
+        locale: "en",
+        allow_logout_service: true,
+        encryption_key: key,
+        now_ts: req.ctx.clock.now().timestamp(),
+    };
+    let mut expanded = BTreeMap::new();
+    variables::append_and_expand_custom_fields(&mut expanded, settings, shape.resource_type, &ectx);
+    out.extend(expanded);
     Ok(out)
 }
 
@@ -2760,9 +3073,7 @@ async fn tag_launch_inner(
         return Err(Fallback("assignments#show external_tool public tool"));
     }
     let settings = parse_settings(tool.settings.as_deref())?;
-    if has_unported_html_variables(&settings, None) {
-        return Err(Fallback("lti custom variable expansion"));
-    }
+    let tz_iana = preflight_custom_fields_ctx(&req.ctx, &settings, None, true).await?;
     let set = |k: &str| settings.get(k).filter(|v| !v.is_null() && **v != Value::Bool(false));
     if set("post_only").is_some() || set("selection_width").is_some() || set("selection_height").is_some() {
         return Err(Fallback("assignments#show external_tool launch settings"));
@@ -2804,7 +3115,7 @@ async fn tag_launch_inner(
         resource_type: None,
     };
     let mut params =
-        lti1_html_params(&LaunchReq::of(req), LtiContext::Course(&course), &tool, &settings, &url, &context_id, &return_url, &shape, shard).await?;
+        lti1_html_params(&LaunchReq::of(req), LtiContext::Course(&course), &tool, &settings, &url, &context_id, &return_url, &shape, shard, &tz_iana).await?;
 
     if let Some(a) = assignment {
         // `ToolLaunch#for_assignment!`
@@ -3101,37 +3412,6 @@ async fn compute_lti_roles(
     })
 }
 
-fn append_custom_fields(
-    out: &mut BTreeMap<String, String>,
-    settings: &Map<String, Value>,
-    placement: Option<&str>,
-) {
-    let mut apply = |m: &Map<String, Value>| {
-        for (k, v) in m {
-            let clean_k: String = k
-                .to_ascii_lowercase()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect();
-            let val = match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            out.insert(format!("custom_{clean_k}"), val);
-        }
-    };
-    if let Some(Value::Object(cf)) = settings.get("custom_fields") {
-        apply(cf);
-    }
-    if let Some(pl) = placement {
-        if let Some(Value::Object(p)) = settings.get(pl) {
-            if let Some(Value::Object(cf)) = p.get("custom_fields") {
-                apply(cf);
-            }
-        }
-    }
-}
-
 fn host_of_url(raw: &str) -> Option<String> {
     let rest = raw
         .strip_prefix("https://")
@@ -3260,8 +3540,70 @@ fn render_launch_iframe_html<K: AsRef<str>, V: AsRef<str>>(
     selection_width: &str,
     selection_height: &str,
 ) -> String {
+    render_launch_iframe_inner(
+        resource_url,
+        params,
+        tool_form_id,
+        post_message_token,
+        launch_type_attr,
+        analytics_id,
+        resource_path,
+        message_type,
+        label,
+        selection_width,
+        selection_height,
+        true,
+    )
+}
+
+/// `lti/_launch_iframe` without the insecure-content alert (for `in_rce_launch`).
+#[allow(clippy::too_many_arguments)]
+fn render_launch_iframe_body_only<K: AsRef<str>, V: AsRef<str>>(
+    resource_url: &str,
+    params: impl IntoIterator<Item = (K, V)>,
+    tool_form_id: Option<&str>,
+    post_message_token: &str,
+    launch_type_attr: &str,
+    analytics_id: &str,
+    resource_path: &str,
+    message_type: &str,
+    label: &str,
+    selection_width: &str,
+    selection_height: &str,
+) -> String {
+    render_launch_iframe_inner(
+        resource_url,
+        params,
+        tool_form_id,
+        post_message_token,
+        launch_type_attr,
+        analytics_id,
+        resource_path,
+        message_type,
+        label,
+        selection_width,
+        selection_height,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_launch_iframe_inner<K: AsRef<str>, V: AsRef<str>>(
+    resource_url: &str,
+    params: impl IntoIterator<Item = (K, V)>,
+    tool_form_id: Option<&str>,
+    post_message_token: &str,
+    launch_type_attr: &str,
+    analytics_id: &str,
+    resource_path: &str,
+    message_type: &str,
+    label: &str,
+    selection_width: &str,
+    selection_height: &str,
+    include_insecure_notice: bool,
+) -> String {
     let mut html = String::with_capacity(4096);
-    if resource_url.starts_with("http://") {
+    if include_insecure_notice && resource_url.starts_with("http://") {
         html.push_str(
             r#"<div class="alert alert-error" id="insecure_content_msg">
     <p>You are trying to launch insecure content from within a secure site (canvas).  Some web browsers may prevent this content from loading.</p>
@@ -3518,12 +3860,8 @@ async fn sessionless_launch_page(
     };
 
     if let Some(ref tool) = found_tool {
-        if tool.tool_id.as_deref() == Some("quizzes-2") {
+        if tool.tool_id.as_deref() == Some("Quizzes 2") {
             return Err(Fallback("sessionless quizzes_next"));
-        }
-        let settings = parse_settings(tool.settings.as_deref())?;
-        if settings.get("environments").is_some_and(|v| !v.is_null()) {
-            return Err(Fallback("sessionless environment overrides"));
         }
     }
 
@@ -3619,4 +3957,359 @@ fn tool_not_found(req: &page::Req, headers: &HeaderMap, course_id: i64) -> Resul
     let csrf = HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).map_err(|_| Fallback("csrf cookie"))?;
     res.headers_mut().append(header::SET_COOKIE, csrf);
     Ok(res)
+}
+
+#[derive(Copy, Clone)]
+enum PolicyTarget {
+    Course(i64),
+    Account(i64),
+}
+
+async fn account_flag_enabled(ctx: &crate::ctx::Ctx, account_id: i64, flag: &str) -> Result<bool, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let target = canvas_flags::Target::account(&fenv, account_id).await?;
+    Ok(fenv.feature_enabled(&target, flag).await?)
+}
+
+/// `ContextExternalTool#visible_with_permission_check?(placement, user, context)`.
+async fn visible_with_permission_check(
+    req: &page::Req,
+    shell: &Shell,
+    target: PolicyTarget,
+    tool: &ExternalToolRow,
+    settings: &Map<String, Value>,
+    placement: Option<&str>,
+    required_permissions: &str,
+) -> Result<bool, Fallback> {
+    use canvas_policy::Policy;
+    use canvas_policy::ids::{AccountId, CourseId, UserId};
+    use canvas_policy::load::{Scope, load};
+    use crate::policy_flags::PolicyFlags;
+
+    let pool = req.ctx.app.db.default_pool();
+    let uid = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let scope = match target {
+        PolicyTarget::Course(cid) => Scope {
+            users: uid.into_iter().collect(),
+            accounts: vec![AccountId(shell.site_admin)],
+            courses: vec![CourseId(cid)],
+        },
+        PolicyTarget::Account(aid) => Scope {
+            users: uid.into_iter().collect(),
+            accounts: vec![AccountId(aid), AccountId(shell.site_admin)],
+            courses: vec![],
+        },
+    };
+    let facts = load(pool, &scope).await?;
+    let flag_env = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let now = req.ctx.clock.now_naive();
+    let vis_val = match placement {
+        Some(p) => extension_setting_prop(tool, settings, p, "visibility"),
+        None => settings.get("visibility").cloned().unwrap_or(Value::Null),
+    };
+    let visibility = vis_val.as_str().unwrap_or_default().to_string();
+    let rights: Vec<&str> = required_permissions.split(',').collect();
+    let check = |p: &Policy<'_>| -> bool {
+        let grants = |right: &str| match target {
+            PolicyTarget::Course(cid) => facts.courses.get(&CourseId(cid)).is_some_and(|c| p.grants(c, uid, right)),
+            PolicyTarget::Account(aid) => facts.accounts.get(&AccountId(aid)).is_some_and(|a| p.grants(a, uid, right)),
+        };
+        let visible = match visibility.as_str() {
+            "admins" => grants("read_as_admin"),
+            "members" => grants("participate_as_student") || grants("read_as_admin"),
+            _ => true,
+        };
+        if !visible {
+            return false;
+        }
+        rights.iter().all(|r| grants(r))
+    };
+    Ok(PolicyFlags::new(&req.ctx.app.flags)
+        .settle(&flag_env, |flags| {
+            let p = Policy::new(&facts, flags, now);
+            check(&p)
+        })
+        .await?)
+}
+
+/// `Lti::QuizzesNextHelper`: returns the alert HTML when a borderless `"Quizzes 2"`
+/// launch is blocked for an anonymous user or concluded student.
+async fn quizzes_next_unavailable_alert(
+    req: &page::Req,
+    shell: &Shell,
+    course: &db::CourseRow,
+) -> Result<Option<String>, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let Some(ref login) = req.ctx.login else {
+        return Ok(Some(
+            "<div class=\"alert alert-danger lock_explanation\" role=\"alert\">\n    The quiz is unavailable if you are not logged in\n  </div>".into(),
+        ));
+    };
+    if db::has_account_admin_role(pool, login.user.id, course.root_account_id).await? {
+        return Ok(None);
+    }
+    let allow_completed = page_flag_enabled(
+        req,
+        shell,
+        canvas_db::feature_flags::ContextRef::Account(course.root_account_id),
+        "new_quizzes_enable_quiz_visibility_after_course_conclusion",
+    )
+    .await?;
+    if !db::quizzes_next_has_allowed_enrollment(pool, course.id, login.user.id, allow_completed).await? {
+        return Ok(Some(
+            "<div class=\"alert alert-danger lock_explanation\" role=\"alert\">\n    This quiz is no longer available as your enrollment has been concluded.\n  </div>".into(),
+        ));
+    }
+    Ok(None)
+}
+
+/// `User#avatar_url` (no args: size=50, avatar_setting="enabled", use_fallback=true).
+pub(crate) fn lti_user_avatar_url(
+    user_id: i64,
+    avatar_image_url: Option<&str>,
+    avatar_image_source: Option<&str>,
+    email: Option<&str>,
+    host: &str,
+    file_association_access: bool,
+) -> String {
+    let fallback = format!("http://{host}/images/messages/avatar-50.png");
+    if let Some(url) = avatar_image_url.filter(|u| !u.is_empty()) {
+        if file_association_access
+            && matches!(avatar_image_source, Some("attachment" | "external"))
+        {
+            if let Some(rewritten) = avatar_location_url(url, user_id) {
+                return rewritten;
+            }
+        }
+        return url.to_string();
+    }
+    if avatar_image_source == Some("no_pic") {
+        return fallback;
+    }
+    if avatar_image_source == Some("gravatar") {
+        if let Some(em) = email {
+            let digest = super::crypto::md5_digest(em.as_bytes());
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            let esc_fb = cgi_escape(&fallback);
+            return format!("https://secure.gravatar.com/avatar/{hex}?s=50&d={esc_fb}");
+        }
+    }
+    fallback
+}
+
+fn avatar_location_url(url: &str, user_id: i64) -> Option<String> {
+    let (without_frag, frag) = match url.split_once('#') {
+        Some((a, b)) => (a, Some(b)),
+        None => (url, None),
+    };
+    let (base, query) = match without_frag.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (without_frag, None),
+    };
+    let path = if let Some((_, rest)) = base.split_once("://") {
+        match rest.find('/') {
+            Some(i) => &rest[i..],
+            None => "",
+        }
+    } else {
+        base
+    };
+    let is_id = |s: &str| {
+        !s.is_empty()
+            && match s.split_once('~') {
+                Some((a, b)) => {
+                    !a.is_empty()
+                        && !b.is_empty()
+                        && a.bytes().all(|c| c.is_ascii_digit())
+                        && b.bytes().all(|c| c.is_ascii_digit())
+                }
+                None => s.bytes().all(|c| c.is_ascii_digit()),
+            }
+    };
+    let matched = path
+        .rsplit_once("/images/thumbnails/")
+        .is_some_and(|(_, tail)| is_id(tail))
+        || path
+            .strip_suffix("/download")
+            .and_then(|p| p.rsplit_once("/files/"))
+            .is_some_and(|(_, tail)| is_id(tail));
+    if !matched {
+        return None;
+    }
+    let mut out = base.to_string();
+    out.push('?');
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        out.push_str(q);
+        out.push('&');
+    }
+    out.push_str(&format!("location=avatar_{user_id}"));
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Some(out)
+}
+
+/// `Schemas::Lti::PublicJwk.simple_validation_errors(jwk)`.
+pub(crate) fn public_jwk_validation_errors(jwk: &Map<String, Value>) -> Vec<String> {
+    let mut errs = Vec::new();
+    let missing: Vec<&str> = ["kty", "e", "n", "kid", "alg", "use"]
+        .into_iter()
+        .filter(|k| !jwk.contains_key(*k))
+        .collect();
+    if !missing.is_empty() {
+        errs.push(format!(
+            "The following fields are required: object at root is missing required properties: {}",
+            missing.join(", ")
+        ));
+    }
+    let fmt_val = |v: &Value| -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        }
+    };
+    for (k, expected) in [("kty", Some("RSA")), ("alg", Some("RS256")), ("e", None), ("n", None), ("kid", None), ("use", None)] {
+        let Some(v) = jwk.get(k) else { continue };
+        let schema_str = match expected {
+            Some(c) => format!(r#"{{"type" => "string", "const" => "{c}"}}"#),
+            None => r#"{"type" => "string"}"#.to_string(),
+        };
+        let ok = match (v.as_str(), expected) {
+            (Some(s), Some(c)) => s == c,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if !ok {
+            errs.push(format!("{} /{k}. Schema: {schema_str}", fmt_val(v)));
+        }
+    }
+    errs
+}
+
+/// AR `OID::Uuid` canonicalization: accepts canonical 8-4-4-4-12, unhyphenated 32-hex,
+/// or `{...}` braced forms, returning lowercase canonical `8-4-4-4-12`.
+pub(crate) fn canonical_uuid(raw: &str) -> Option<String> {
+    let s = raw
+        .strip_prefix('{')
+        .and_then(|x| x.strip_suffix('}'))
+        .unwrap_or(raw);
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if s.contains('-') && !(s.len() == 36
+        && s.as_bytes()[8] == b'-'
+        && s.as_bytes()[13] == b'-'
+        && s.as_bytes()[18] == b'-'
+        && s.as_bytes()[23] == b'-')
+    {
+        return None;
+    }
+    let h = hex.to_ascii_lowercase();
+    Some(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
+}
+
+/// Parse `Version#yaml` list (ordered newest-first) using `canvas_core::yaml`
+/// matching `Submission#submission_history`: dedup by `submitted_at.to_i`, skip nil `submitted_at`.
+pub(crate) fn submission_history_body_for_attempt(yamls: &[String], target_attempt: i32) -> Option<String> {
+    use canvas_core::yaml::{self, Value as Yaml};
+    use chrono::{Duration, NaiveDate};
+    fn field<'a>(pairs: &'a [(Yaml, Yaml)], k: &str) -> Option<&'a Yaml> {
+        pairs.iter().find_map(|(key, v)| match key {
+            Yaml::Str(s) | Yaml::Symbol(s) if s == k => Some(v),
+            _ => None,
+        })
+    }
+    let time_secs = |y: &Yaml| -> Option<i64> {
+        let t = match y {
+            Yaml::Time(t) | Yaml::DateTime(t) => Some(*t),
+            Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => {
+                match field(ivars, "utc") {
+                    Some(Yaml::Time(t) | Yaml::DateTime(t)) => Some(*t),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }?;
+        let dt = NaiveDate::from_ymd_opt(t.year, u32::from(t.month), u32::from(t.day))?
+            .and_hms_opt(u32::from(t.hour), u32::from(t.min), u32::from(t.sec))?;
+        let utc = if t.utc || t.utc_offset == 0 {
+            dt
+        } else {
+            dt - Duration::seconds(i64::from(t.utc_offset))
+        };
+        Some(utc.and_utc().timestamp())
+    };
+    let mut seen = std::collections::HashSet::new();
+    for raw in yamls {
+        let Ok(doc) = yaml::decode(raw) else { continue };
+        let pairs = match &doc {
+            Yaml::Hash(p) | Yaml::HashWithIndifferentAccess(p) => p.as_slice(),
+            _ => continue,
+        };
+        let Some(secs) = field(pairs, "submitted_at").and_then(time_secs) else { continue };
+        if !seen.insert(secs) {
+            continue;
+        }
+        let attempt = match field(pairs, "attempt") {
+            Some(Yaml::Int(n)) => *n as i32,
+            _ => continue,
+        };
+        if attempt == target_attempt {
+            return match field(pairs, "body") {
+                Some(Yaml::Str(s)) => Some(s.clone()),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// `Lti::Asset#attempt_number` for attachment assets: find version whose `attachment_ids` includes `attachment_id`.
+pub(crate) fn submission_history_attempt_for_attachment(
+    yamls: &[String],
+    attachment_id: i64,
+    fallback: Option<i32>,
+) -> Option<i32> {
+    use canvas_core::yaml::{self, Value as Yaml};
+    fn field<'a>(pairs: &'a [(Yaml, Yaml)], k: &str) -> Option<&'a Yaml> {
+        pairs.iter().find_map(|(key, v)| match key {
+            Yaml::Str(s) | Yaml::Symbol(s) if s == k => Some(v),
+            _ => None,
+        })
+    }
+    let needle = attachment_id.to_string();
+    for raw in yamls {
+        let Ok(doc) = yaml::decode(raw) else { continue };
+        let pairs = match &doc {
+            Yaml::Hash(p) | Yaml::HashWithIndifferentAccess(p) => p.as_slice(),
+            _ => continue,
+        };
+        let has = match field(pairs, "attachment_ids") {
+            Some(Yaml::Str(s)) => s.split(',').any(|id| id.trim() == needle),
+            _ => false,
+        };
+        if has {
+            if let Some(Yaml::Int(n)) = field(pairs, "attempt") {
+                return Some(*n as i32);
+            }
+        }
+    }
+    fallback
 }

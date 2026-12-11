@@ -171,7 +171,8 @@ pub(super) async fn resource_selection_login(
     let custom = custom_claim(settings, placement, me)?;
     let height = launch_size(tool, settings, placement, "selection_height")?;
     let width = launch_size(tool, settings, placement, "selection_width")?;
-    let privacy = super::resource_link::privacy_claims(pool, tool, me, course, &shell.default_host).await?;
+    let file_assoc = page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(course.root_account_id), "file_association_access").await?;
+    let privacy = super::resource_link::privacy_claims(pool, tool, me, course, &shell.default_host, file_assoc).await?;
     // `adapter.target_link_uri`: the placement's, defaulting to the tool's url
     let target_link_uri = extension_setting_prop(tool, settings, placement, "target_link_uri")
         .as_str()

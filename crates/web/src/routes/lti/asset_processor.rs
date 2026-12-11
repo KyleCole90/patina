@@ -10,7 +10,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use canvas_db::lti_ags::{self as rows, AssetProcessor, NewAssetReport};
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
 use super::advantage::{self, all_of, not_found, render_error};
@@ -43,10 +43,8 @@ async fn check(call: &ServiceCall, raw_id: &str, scope: &str) -> Result<Result<A
         Err(res) => return Ok(Err(res)),
     };
     // `Lti::AssetProcessor.active.find(params[:asset_processor_id].to_i)`
-    if !raw_id.bytes().all(|b| b.is_ascii_digit()) || raw_id.is_empty() || raw_id.len() > 18 {
-        return Err(Fallback("asset processor id form"));
-    }
-    let Some(p) = rows::active_asset_processor(pool, raw_id.parse().unwrap_or(0)).await? else {
+    let ap_id = crate::api::paginate::ruby_to_i(raw_id) as i64;
+    let Some(p) = rows::active_asset_processor(pool, ap_id).await? else {
         return Ok(Err(not_found()));
     };
     let course = canvas_db::lti_rows::find_course(pool, p.course_id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -60,7 +58,10 @@ async fn check(call: &ServiceCall, raw_id: &str, scope: &str) -> Result<Result<A
         return Ok(Err(res));
     }
     if !advantage::root_flag(call, course.root_account_id, "lti_asset_processor").await? {
-        return Err(Fallback("asset processor service with lti_asset_processor off (RoutingError)"));
+        return Ok(Err(call.json(
+            StatusCode::NOT_FOUND,
+            json!({ "errors": [{ "message": "An error occurred.", "error_code": "not_found" }] }),
+        )));
     }
     let tool = canvas_db::lti_rows::find_external_tool(pool, p.context_external_tool_id).await?;
     if tool.and_then(|t| t.developer_key_id) != Some(key.key.id) {
@@ -92,20 +93,29 @@ async fn create_action(call: &ServiceCall, raw_id: &str) -> Result<Response, Fal
         Ok(_) => return Ok(bad("type must be a non-empty string")),
         Err(e) => return Ok(e.render(call.enc)),
     };
-    // `verify_valid_report_timestamp`: `Time.zone.iso8601`, modeled for RFC 3339 times
+    // `verify_valid_report_timestamp`: `Time.zone.iso8601`
     let ts = match call.params.value("timestamp") {
-        Some(Param::Str(s)) if !s.is_empty() => DateTime::parse_from_rfc3339(s).map_err(|_| Fallback("asset report timestamp outside RFC 3339"))?,
-        _ => return Err(Fallback("asset report timestamp missing or not a string")),
+        None | Some(Param::Null) => {
+            return Ok(call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": "timestamp is missing" }] })));
+        }
+        Some(Param::Str(s)) if s.is_empty() => {
+            return Ok(call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": "timestamp is missing" }] })));
+        }
+        Some(Param::Str(s)) => DateTime::parse_from_rfc3339(s).map_err(|_| Fallback("asset report timestamp outside RFC 3339"))?,
+        Some(_) => return Err(Fallback("asset report timestamp not a string")),
     };
     let ts = ts.with_timezone(&Utc);
-    if ts.nanosecond() != 0 {
-        return Err(Fallback("asset report fractional timestamp"));
-    }
     let ts_naive = ts.naive_utc();
     // `verify_report_compatible_with_asset`
     let asset_uuid = match call.params.value("assetId") {
-        Some(Param::Str(s)) if !s.is_empty() => s.clone(),
-        _ => return Err(Fallback("asset report assetId missing or not a string")),
+        None | Some(Param::Null) => {
+            return Ok(call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": "assetId is missing" }] })));
+        }
+        Some(Param::Str(s)) if s.is_empty() => {
+            return Ok(call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": "assetId is missing" }] })));
+        }
+        Some(Param::Str(s)) => s.clone(),
+        Some(_) => return Err(Fallback("asset report assetId not a string")),
     };
     let asset = rows::asset_by_uuid(&call.pool, &asset_uuid).await?;
     let Some(asset) = asset.filter(|a| a.assignment_id == Some(p.assignment_id)) else {
@@ -115,34 +125,69 @@ async fn create_action(call: &ServiceCall, raw_id: &str) -> Result<Response, Fal
     if rows::newer_asset_report(&call.pool, p.id, asset.id, &report_type, ts_naive).await? {
         return Ok(render_error(StatusCode::CONFLICT, "conflict", "An existing report has a newer timestamp"));
     }
-    // the model's attributes and validations; anything invalid stays on Rails (RecordInvalid)
+    // `Lti::AssetReport` model validations (`RecordInvalid` -> 422 in Rails attribute order)
     let title = opt_str(call, "title")?;
     let comment = opt_str(call, "comment")?;
     let indication_color = opt_str(call, "indicationColor")?;
     let indication_alt = opt_str(call, "indicationAlt")?;
     let error_code = opt_str(call, "errorCode")?;
     let result = opt_str(call, "result")?;
-    let Some(progress) = opt_str(call, "processingProgress")?.filter(|s| !s.trim().is_empty()) else {
-        return Err(Fallback("asset report processingProgress missing (RecordInvalid)"));
-    };
-    let priority = match call.params.value("priority") {
+    let progress = opt_str(call, "processingProgress")?;
+    let priority_opt = match call.params.value("priority") {
         Some(Param::Num(n)) => n.parse::<i32>().ok().filter(|n| (0..=5).contains(n)),
+        Some(Param::Str(s)) => s.trim().parse::<i32>().ok().filter(|n| (0..=5).contains(n)),
         _ => None,
-    }
-    .ok_or(Fallback("asset report priority (RecordInvalid)"))?;
-    let visible_to_owner = match call.params.value("visibleToOwner") {
-        None => false,
-        Some(Param::Bool(b)) => *b,
-        Some(_) => return Err(Fallback("asset report visibleToOwner type")),
     };
-    let len_ok = |v: Option<&str>, max: usize| v.is_none_or(|s| !s.is_empty() && s.chars().count() <= max);
-    let color_ok = indication_color.is_none_or(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()));
-    if !(len_ok(title, 1024) && len_ok(comment, 65536) && len_ok(indication_alt, 1024) && len_ok(error_code, 1024) && color_ok
-        && result.is_none_or(|r| r.chars().count() <= 255)
-        && report_type.chars().count() <= 1024)
-    {
-        return Err(Fallback("asset report attribute validation (RecordInvalid)"));
+    let visible_opt = match call.params.value("visibleToOwner") {
+        None => Some(false),
+        Some(Param::Null) => None,
+        Some(Param::Bool(b)) => Some(*b),
+        Some(p) => p.ar_bool(),
+    };
+    let mut errs: Vec<(Option<&str>, String, String)> = Vec::new();
+    let check_len = |errs: &mut Vec<(Option<&str>, String, String)>, field: &'static str, v: Option<&str>, min: usize, max: usize, max_label: &str| {
+        if let Some(s) = v {
+            let n = s.chars().count();
+            if n < min {
+                let unit = if min == 1 { "character" } else { "characters" };
+                errs.push((Some(field), format!("is too short (minimum is {min} {unit})"), "too_short".into()));
+            } else if n > max {
+                errs.push((Some(field), format!("is too long (maximum is {max_label} characters)"), "too_long".into()));
+            }
+        }
+    };
+    check_len(&mut errs, "report_type", Some(&report_type), 0, 1024, "1,024");
+    check_len(&mut errs, "title", title, 1, 1024, "1,024");
+    check_len(&mut errs, "result", result, 0, 255, "255");
+    check_len(&mut errs, "comment", comment, 1, 65536, "65,536");
+    if let Some(c) = indication_color {
+        let color_ok = c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit());
+        if !color_ok {
+            errs.push((
+                Some("indication_color"),
+                "Indication color must be a valid hex code".into(),
+                "invalid".into(),
+            ));
+        }
     }
+    check_len(&mut errs, "indication_alt", indication_alt, 1, 1024, "1,024");
+    check_len(&mut errs, "error_code", error_code, 1, 1024, "1,024");
+    if priority_opt.is_none() {
+        errs.push((Some("priority"), "is not included in the list".into(), "inclusion".into()));
+    }
+    let progress_valid = progress.filter(|s| !s.trim().is_empty());
+    if progress_valid.is_none() {
+        errs.push((Some("processing_progress"), "can't be blank".into(), "blank".into()));
+    }
+    if visible_opt.is_none() {
+        errs.push((Some("visible_to_owner"), "is not included in the list".into(), "inclusion".into()));
+    }
+    if !errs.is_empty() {
+        return Ok(super::ags_writes::record_invalid_owned(&errs));
+    }
+    let progress = progress_valid.expect("checked above");
+    let priority = priority_opt.expect("checked above");
+    let visible_to_owner = visible_opt.expect("checked above");
     // `request_parameters.except(*RECOGNIZED)`, then the model keeps http(s) keys
     let body: Map<String, Value> = serde_json::from_slice(&call.raw_body).map_err(|_| Fallback("asset report body"))?;
     let mut extensions = Map::new();
@@ -150,9 +195,6 @@ async fn create_action(call: &ServiceCall, raw_id: &str) -> Result<Response, Fal
         if !RECOGNIZED.contains(&k.as_str()) && (k.starts_with("http://") || k.starts_with("https://")) {
             extensions.insert(k.clone(), v.clone());
         }
-    }
-    if extensions.len() > 1 {
-        return Err(Fallback("asset report several extensions (key order)"));
     }
     let ext_text = Value::Object(extensions.clone()).to_string();
     let now = call.now_naive();
@@ -217,16 +259,25 @@ async fn show_action(call: &ServiceCall, raw_id: &str, asset_uuid: &str) -> Resu
         return Ok(cache_headers(render_error(StatusCode::BAD_REQUEST, "bad_request", "Invalid asset")));
     }
     // `asset_type`: a submission attempt is RCE text, then an attachment, then a discussion entry
-    let data = if asset.submission_attempt.is_some() {
-        // `body_for_attempt`: the current attempt's body; older ones are in versions
+    let data = if let Some(target_attempt) = asset.submission_attempt {
         if asset.submission_attempt != asset.attempt {
-            return Err(Fallback("asset show older attempt body"));
+            let Some(sub_id) = asset.submission_id else {
+                return Err(Fallback("asset show older attempt without submission_id"));
+            };
+            let yamls = rows::submission_version_yamls(&call.pool, sub_id).await?;
+            super::launches::submission_history_body_for_attempt(&yamls, target_attempt).unwrap_or_default()
+        } else {
+            asset.body.unwrap_or_default()
         }
-        asset.body.unwrap_or_default()
     } else if asset.attachment_id.is_some() {
         return Err(Fallback("asset show attachment (stored file)"));
+    } else if let Some(dev_id) = asset.discussion_entry_version_id {
+        if !advantage::root_flag(call, p.root_account_id, "lti_asset_processor_discussions").await? {
+            return Ok(cache_headers(render_error(StatusCode::NOT_FOUND, "not_found", "not found")));
+        }
+        rows::discussion_entry_version_message(&call.pool, dev_id).await?.unwrap_or_default()
     } else {
-        return Err(Fallback("asset show discussion entry or unknown type"));
+        return Err(Fallback("asset show unknown type"));
     };
     // `send_data(..., disposition: "attachment", type: "text/html")`
     let mut res = (StatusCode::OK, data).into_response();
@@ -235,4 +286,153 @@ async fn show_action(call: &ServiceCall, raw_id: &str, asset_uuid: &str) -> Resu
     h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
     h.insert("content-transfer-encoding", HeaderValue::from_static("binary"));
     Ok(cache_headers(res))
+}
+
+/// `POST /api/lti/asset_processors/:asset_processor_id/notices/:student_id/attempts/:attempt`
+/// (`Lti::AssetProcessorController#resubmit_notice`).
+pub async fn resubmit_notice(
+    State(app): State<AppState>,
+    Path((asset_processor_id, student_id, attempt)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    crate::api::serve(app, req, move |call| {
+        resubmit_notice_action(call, asset_processor_id, student_id, attempt)
+    })
+    .await
+}
+
+/// `POST /api/lti/asset_processors/discussion_notices/:assignment_id/:student_id/resubmit_all`
+/// (`Lti::AssetProcessorController#resubmit_discussion_notices_all`).
+pub async fn resubmit_discussion_notices_all(
+    State(app): State<AppState>,
+    Path((assignment_id, student_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    crate::api::serve(app, req, move |call| {
+        resubmit_discussion_notices_all_action(call, assignment_id, student_id)
+    })
+    .await
+}
+
+fn plain_forbidden() -> Response {
+    let mut res = Response::new(axum::body::Body::from("invalid_request"));
+    *res.status_mut() = StatusCode::FORBIDDEN;
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    res
+}
+
+async fn resolve_ap_student(
+    pool: &canvas_db::PgPool,
+    assignment_id: i64,
+    raw_student: &str,
+) -> Result<Option<i64>, Fallback> {
+    if let Some(anon) = raw_student.strip_prefix("anonymous:") {
+        return Ok(rows::find_ap_student_by_anonymous_id(pool, assignment_id, anon).await?);
+    }
+    let Some(uid) = crate::api::find::find_id(raw_student)? else {
+        return Ok(None);
+    };
+    if rows::user_exists(pool, uid).await? {
+        Ok(Some(uid))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn resubmit_notice_action(
+    call: crate::api::Call,
+    raw_ap: String,
+    raw_student: String,
+    raw_attempt: String,
+) -> Result<Response, Fallback> {
+    if call.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
+    let env = super::Env::new(&call).await?;
+    let Some(ap_id) = crate::api::find::find_id(&raw_ap)? else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let Some((_asg_id, asg_opt)) = rows::find_ap_assignment_by_processor(env.pool, ap_id).await? else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let Some(asg) = asg_opt else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    if !env.account_flag(asg.root_account_id, "lti_asset_processor").await? {
+        return Err(Fallback::NOT_FOUND);
+    }
+    if asg.context_type != "Course" {
+        return Ok(plain_forbidden());
+    }
+    let allowed = env.grants_course(asg.context_id, "manage_grades").await?
+        || env.grants_course(asg.context_id, "view_all_grades").await?;
+    if !allowed {
+        return Ok(plain_forbidden());
+    }
+    let Some(student_uid) = resolve_ap_student(env.pool, asg.id, &raw_student).await? else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let Some(sub) = rows::find_ap_active_submission(env.pool, asg.id, student_uid).await? else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let attempt = crate::api::paginate::ruby_to_i(&raw_attempt) as i32;
+    if attempt > 0 && sub.attempt != Some(attempt) {
+        return Err(Fallback("lti asset_processor resubmit_notice historical attempt"));
+    }
+    if sub.group_id.is_some() && sub.real_submitter_id != Some(student_uid) {
+        return Err(Fallback("lti asset_processor resubmit_notice group submission"));
+    }
+    let is_disc = asg.submission_types.as_deref().is_some_and(|st| st.split(',').any(|s| s == "discussion_topic"));
+    let compatible = matches!(sub.submission_type.as_deref(), Some("online_upload" | "online_text_entry"));
+    if is_disc || !compatible {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    Err(Fallback("lti asset_processor resubmit_notice notify_tools"))
+}
+
+async fn resubmit_discussion_notices_all_action(
+    call: crate::api::Call,
+    raw_asg: String,
+    raw_student: String,
+) -> Result<Response, Fallback> {
+    if call.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
+    let env = super::Env::new(&call).await?;
+    let Some(asg_id) = crate::api::find::find_id(&raw_asg)? else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let Some(asg) = rows::find_ap_assignment(env.pool, asg_id).await? else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    if !env.account_flag(asg.root_account_id, "lti_asset_processor").await? {
+        return Err(Fallback::NOT_FOUND);
+    }
+    if asg.context_type != "Course" {
+        return Ok(plain_forbidden());
+    }
+    let allowed = env.grants_course(asg.context_id, "manage_grades").await?
+        || env.grants_course(asg.context_id, "view_all_grades").await?;
+    if !allowed {
+        return Ok(plain_forbidden());
+    }
+    let Some(student_uid) = resolve_ap_student(env.pool, asg.id, &raw_student).await? else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    if rows::find_ap_active_submission(env.pool, asg.id, student_uid).await?.is_none() {
+        return Err(Fallback::NOT_FOUND);
+    }
+    let Some(topic_id) = rows::find_discussion_topic_for_assignment(env.pool, asg.id).await? else {
+        return Ok(call.enc.render(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({ "error": "Not a discussion assignment" }),
+        ));
+    };
+    if !env.grants_course(asg.context_id, "manage_grades").await? {
+        return Ok(plain_forbidden());
+    }
+    if !rows::discussion_student_has_entry_versions(env.pool, topic_id, student_uid).await? {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    Err(Fallback("lti asset_processor resubmit_discussion_notices_all with entries"))
 }

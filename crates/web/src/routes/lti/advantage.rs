@@ -225,10 +225,8 @@ pub(crate) async fn usable_in(call: &ServiceCall, key: &canvas_db::dev_keys_stor
         local: call.app.test_mode,
     };
     let root_target = Target::account(&flags, root_account_id).await?;
-    if canvas_db::settings::get(pool, "dev_key_test_cluster_checks_enabled").await?.is_some_and(|v| !v.trim().is_empty())
-        && key.test_cluster_only
-    {
-        return Err(Fallback("advantage test cluster key"));
+    if super::authorize::dev_key_test_cluster_blocked(pool, key.test_cluster_only).await? {
+        return Ok(false);
     }
     Ok(if key.is_lti_key && flags.feature_enabled(&root_target, "lti_deactivate_registrations").await? {
         match key.lti_registration_id {

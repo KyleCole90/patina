@@ -123,11 +123,12 @@ async fn success_page(
     if !r.html_format {
         return Err(Fallback("external_content#success non-HTML format"));
     }
-    for k in ["lti_message_type", "parent_frame_context", "data"] {
+    for k in ["lti_message_type", "data"] {
         if r.params.has(k) {
-            return Err(Fallback("external_content#success LTI message, parent frame or data"));
+            return Err(Fallback("external_content#success LTI message or data"));
         }
     }
+    let parent_origin = super::authorize::resolve_parent_frame_origin(&r.ctx, r.params.get("parent_frame_context")).await?;
     // a structured value in a param the action reads as a string
     for k in ["return_type", "embed_type", "url", "text", "title", "endpoint", "oembed_token", "lti_msg", "lti_log", "lti_errormsg", "lti_errorlog"] {
         if r.params.value(k).is_some_and(|v| v.text().is_none()) {
@@ -212,6 +213,9 @@ async fn success_page(
     }
 
     let mut messages = Map::new();
+    if let Some(ref o) = parent_origin {
+        env.insert("DEEP_LINKING_POST_MESSAGE_ORIGIN".into(), json!(o));
+    }
     for k in ["lti_msg", "lti_log", "lti_errormsg", "lti_errorlog"] {
         // a structured value returned above, so this is a string or false
         let v = param_if_set(&r, k);
@@ -242,7 +246,12 @@ async fn success_page(
     let content = format!(
         "{message}<a href=\"{base}/external_content/retrieve/oembed?{q}\"\n  id=\"oembed_retrieve_url\"\n  style=\"display: none;\">\n    &nbsp;\n</a>\n"
     );
-    let p = Page { js_bundles: vec!["external_content_success"], env, no_headers: true, content, ..Page::default() };
+    let mut p = Page { js_bundles: vec!["external_content_success"], env, no_headers: true, content, ..Page::default() };
+    if let Some(ref o) = parent_origin {
+        if super::authorize::valid_csp_frame_ancestor(o) {
+            p.extra_frame_ancestors.push(o.clone());
+        }
+    }
     let p = match layout {
         Some(l) => l.wrap(p),
         None => p,
@@ -356,13 +365,30 @@ async fn context_layout(r: &Req, shell: &Shell, ctx: Ctx, cid: Option<&str>) -> 
 /// `params.permit(url text title return_type content_type height width)`.
 fn resource_selection_item(params: &Map<String, Value>, ctx: Ctx, layout: Option<&ContextLayout>) -> Result<Value, Fallback> {
     let s = |k: &str| params.get(k).and_then(Value::as_str);
-    if s("height").is_some() || s("width").is_some() || s("content_type").is_some() {
-        return Err(Fallback("external_content#success placement size or content type"));
-    }
     let rt = s("return_type");
-    let (target, media, ty) = match rt {
-        Some("lti_launch_url") => ("frame", "application/vnd.ims.lti.v1.ltilink", "LtiLinkItem"),
-        Some("url" | "iframe") | None => (if rt == Some("iframe") { "iframe" } else { "window" }, "text/html", "ContentItem"),
+    let image_mime = |url: Option<&str>| -> &'static str {
+        let ext = url
+            .and_then(|u| u.split(['?', '#']).next())
+            .and_then(|p| p.rsplit_once('.'))
+            .map(|(_, e)| e.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("gif") => "image/gif",
+            Some("webp") => "image/webp",
+            Some("svg") => "image/svg+xml",
+            Some("bmp") => "image/bmp",
+            Some("ico") => "image/vnd.microsoft.icon",
+            Some("tif" | "tiff") => "image/tiff",
+            _ => "image",
+        }
+    };
+    let (target, media, ty): (&str, Option<&str>, &str) = match rt {
+        Some("lti_launch_url") => ("frame", Some("application/vnd.ims.lti.v1.ltilink"), "LtiLinkItem"),
+        Some("image_url") => ("embed", Some(s("content_type").unwrap_or_else(|| image_mime(s("url")))), "ContentItem"),
+        Some("file") => ("download", s("content_type"), "FileItem"),
+        Some("rich_content") => ("embed", Some("text/html"), "ContentItem"),
+        Some("url" | "iframe") | None => (if rt == Some("iframe") { "iframe" } else { "window" }, Some("text/html"), "ContentItem"),
         _ => return Err(Fallback("external_content#success return type")),
     };
     let mut item = Map::new();
@@ -371,8 +397,18 @@ fn resource_selection_item(params: &Map<String, Value>, ctx: Ctx, layout: Option
             item.insert(k.into(), json!(v));
         }
     }
-    item.insert("placementAdvice".into(), json!({ "presentationDocumentTarget": target }));
-    item.insert("mediaType".into(), json!(media));
+    let mut placement_advice = Map::new();
+    if let Some(h) = s("height").filter(|v| !v.is_empty()) {
+        placement_advice.insert("displayHeight".into(), json!(h));
+    }
+    if let Some(w) = s("width").filter(|v| !v.is_empty()) {
+        placement_advice.insert("displayWidth".into(), json!(w));
+    }
+    placement_advice.insert("presentationDocumentTarget".into(), json!(target));
+    item.insert("placementAdvice".into(), Value::Object(placement_advice));
+    if let Some(m) = media {
+        item.insert("mediaType".into(), json!(m));
+    }
     item.insert("@type".into(), json!(ty));
     if let Some(u) = s("url") {
         item.insert("@id".into(), json!(u));

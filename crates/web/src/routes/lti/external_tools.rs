@@ -325,10 +325,6 @@ enum IndexContext {
 }
 
 async fn index_action(e: &Env<'_>, ctx: IndexContext) -> Outcome {
-    if e.call.params.has("include_personal") {
-        return Err(Fallback("external_tools include_personal"));
-    }
-
     // Authorization + context chain resolution
     let (course_ids, account_chain, group_ids, root_account_id, base_url, fav_chain_acc_id) = match &ctx {
         IndexContext::Course(c) => {
@@ -440,9 +436,6 @@ async fn show_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome {
     let Some(tool) = db::find_active_tool_in_context(e.pool, ctx.db_type(), ctx.id(), tool_id).await? else {
         return e.render(ApiError::NotFound);
     };
-    if db::has_estimated_duration(e.pool, tool.id).await? {
-        return Err(Fallback("external_tool estimated_duration"));
-    }
 
     let placement_rows = db::placements_for_tools(e.pool, &[tool.id]).await?;
     let mut tool_placements: HashMap<i64, Vec<String>> = HashMap::new();
@@ -1236,15 +1229,18 @@ pub async fn add_top_nav_favorite(
         }
         let chain = db::account_chain(e.pool, acc.id).await?;
         let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+        let root_id = acc.root_account_id.filter(|r| *r != 0).unwrap_or(acc.id);
+        let lti_reg_next = e.account_flag(root_id, "lti_registrations_next").await?;
         // `Lti::ToolFinder.from_id(params[:id], @context)`
-        let tools = db::list_active_tools_for_contexts(e.pool, &[], &account_ids, &[]).await?;
+        let mut tools = db::list_active_tools_for_contexts(e.pool, &[], &account_ids, &[]).await?;
+        if lti_reg_next && tools.iter().any(|t| t.lti_version != "1.1") {
+            let paths = super::lti_apps::context_control_paths(&account_ids, None);
+            let available = db::context_control_available_deployment_ids(e.pool, &paths).await?;
+            tools.retain(|t| t.lti_version == "1.1" || available.contains(&t.id));
+        }
         let Some(tool) = tools.iter().find(|t| t.id == tid) else {
             return e.render(ApiError::NotFound);
         };
-        if tool.lti_version != "1.1" {
-            // `filter_by_unavailable_context_controls`
-            return Err(Fallback("top_nav_favorite 1.3 tool context controls"));
-        }
         let placements: Vec<String> = db::placements_for_tools(e.pool, &[tool.id]).await?.into_iter().map(|(_, p)| p).collect();
         if !has_placement(tool, &placements, "top_navigation") {
             return e.render(ApiError::Json(
@@ -1258,8 +1254,23 @@ pub async fn add_top_nav_favorite(
             ids.push(gid);
         }
         if ids.len() > 2 {
-            // the stale-id cleanup reads every top_navigation tool in the chain
-            return Err(Fallback("top_nav_favorite more than 2 ids"));
+            let all_ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
+            let mut pmap: HashMap<i64, Vec<String>> = HashMap::new();
+            for (t_id, p) in db::placements_for_tools(e.pool, &all_ids).await? {
+                pmap.entry(t_id).or_default().push(p);
+            }
+            let valid_gids: Vec<i64> = tools
+                .iter()
+                .filter(|t| has_placement(t, pmap.get(&t.id).map(Vec::as_slice).unwrap_or(&[]), "top_navigation"))
+                .map(|t| e.shard * IDS_PER_SHARD + t.id)
+                .collect();
+            ids.retain(|id| valid_gids.contains(id));
+            if ids.len() > 2 {
+                return e.render(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "message": "Cannot have more than 2 favorited tools" }),
+                ));
+            }
         }
         save_account_favorites(&e, &acc, "top_nav_favorite_tool_ids", &ids).await?;
         let rel: Vec<i64> = ids.iter().map(|&g| g % IDS_PER_SHARD).collect();

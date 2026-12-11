@@ -128,36 +128,59 @@ pub(super) async fn privacy_claims(
     user_id: i64,
     course: &db::CourseRow,
     host: &str,
+    file_association_access: bool,
 ) -> Result<Vec<(String, Value)>, Fallback> {
     let user = rows::user(pool, user_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let public = tool.workflow_state == "public";
     let include_name = public || tool.workflow_state == "name_only";
     let include_email = public || tool.workflow_state == "email_only";
-    // `avatar_url` with no arguments: the fallback image unless one is set
-    if public && (user.avatar_image_url.is_some() || user.avatar_image_source.as_deref() == Some("gravatar")) {
-        return Err(Fallback("lti 1.3 launch user avatar"));
-    }
-    if public && rows::observes_in_course(pool, user_id, course.id).await? {
-        return Err(Fallback("lti 1.3 launch mentorship claims"));
-    }
-    if include_name && (rows::has_sis_pseudonym(pool, user_id).await? || rows::course_sis_source_id(pool, course.id).await?.is_some()) {
-        return Err(Fallback("lti 1.3 launch SIS sourcedids"));
-    }
+    let user_email = if public || include_email {
+        rows::email(pool, user_id).await?
+    } else {
+        None
+    };
     let mut out = Vec::new();
     if public {
-        out.push(("picture".to_string(), json!(format!("http://{host}/images/messages/avatar-50.png"))));
+        let pic = super::lti_user_avatar_url(
+            user_id,
+            user.avatar_image_url.as_deref(),
+            user.avatar_image_source.as_deref(),
+            user_email.as_deref(),
+            host,
+            file_association_access,
+        );
+        out.push(("picture".to_string(), json!(pic)));
+        let obs = rows::current_observee_ids(pool, user_id, course.id).await?;
+        let mut mentor_ids: Vec<String> = Vec::new();
+        for (_, lti_id, _) in obs {
+            if let Some(id) = lti_id.filter(|s| !s.is_empty()) {
+                if !mentor_ids.contains(&id) {
+                    mentor_ids.push(id);
+                }
+            }
+        }
+        if !mentor_ids.is_empty() {
+            out.push((format!("{CLAIM}role_scope_mentor"), json!(mentor_ids)));
+        }
     }
     if include_email {
-        if let Some(e) = rows::email(pool, user_id).await? {
+        if let Some(e) = user_email {
             out.push(("email".to_string(), json!(e)));
         }
     }
     if include_name {
         let (given, family) = given_family(user.sortable_name.as_deref().unwrap_or_default());
+        let person_sis = rows::sis_pseudonym(pool, user_id, Some(course.id), course.root_account_id)
+            .await?
+            .and_then(|sp| sp.sis_user_id);
+        let course_sis = rows::course_sis_source_id(pool, course.id).await?;
         out.push(("name".to_string(), json!(user.name)));
         out.push(("given_name".to_string(), json!(given)));
         out.push(("family_name".to_string(), json!(family)));
-        out.push((format!("{CLAIM}lis"), json!({ "person_sourcedid": null, "course_offering_sourcedid": null })));
+        out.push((
+            format!("{CLAIM}lis"),
+            json!({ "person_sourcedid": person_sis, "course_offering_sourcedid": course_sis }),
+        ));
     }
     Ok(out)
 }
@@ -185,15 +208,26 @@ pub(super) async fn assignment_login(
     if settings.get("oidc_initiation_urls").is_some_and(|v| !v.is_object()) {
         return Err(Fallback("lti 1.3 launch non-hash oidc_initiation_urls"));
     }
-    if settings.get("custom_fields").is_some_and(|v| !v.as_object().is_some_and(|m| m.is_empty())) {
-        return Err(Fallback("lti 1.3 launch custom fields"));
-    }
-    if ["selection_width", "selection_height"].iter().any(|k| settings.get(*k).is_some_and(|v| !v.is_null())) {
-        return Err(Fallback("lti 1.3 launch selection size"));
-    }
-    if rows::tag_link_settings(pool, tag.tag_id).await?.is_some_and(|s| !matches!(s.as_str(), "{}" | "null")) {
-        return Err(Fallback("lti 1.3 launch tag link_settings"));
-    }
+    let mut custom = Map::new();
+    super::eula::tool_custom_fields(settings, &mut custom, user_id)?;
+    let parse_dim = |v: Option<&Value>| -> Option<i64> {
+        match v {
+            Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+            Some(Value::String(s)) => {
+                let t = s.trim().strip_suffix("px").unwrap_or(s.trim()).trim();
+                t.parse::<i64>().ok()
+            }
+            _ => None,
+        }
+    };
+    let tag_ls: Map<String, Value> = match rows::tag_link_settings(pool, tag.tag_id).await? {
+        Some(raw) if !matches!(raw.as_str(), "{}" | "null") => {
+            serde_json::from_str::<Map<String, Value>>(&raw).map_err(|_| Fallback("lti 1.3 launch tag link_settings"))?
+        }
+        _ => Map::new(),
+    };
+    let pres_height = parse_dim(tag_ls.get("selection_height")).or_else(|| parse_dim(settings.get("selection_height")));
+    let pres_width = parse_dim(tag_ls.get("selection_width")).or_else(|| parse_dim(settings.get("selection_width")));
     let mut link = rows::assignment_resource_link(pool, assignment.assignment_id).await?;
     // `@assignment.migrate_to_1_3_if_needed!(@tool)`: `update_line_items`
     // with the tag's opaque id as the primary link's `lti_1_1_id`
@@ -205,13 +239,17 @@ pub(super) async fn assignment_login(
         (None, _) if any_links => return Err(Fallback("lti 1.3 launch without a primary resource link")),
         (None, _) => None,
     };
-    if link.as_ref().is_some_and(|l| l.custom.as_deref().is_some_and(|c| !matches!(c, "{}" | "null"))) {
-        return Err(Fallback("lti 1.3 launch resource link custom params"));
+    if let Some(raw) = link.as_ref().and_then(|l| l.custom.as_deref()).filter(|c| !matches!(*c, "{}" | "null")) {
+        let map: Map<String, Value> = serde_json::from_str(raw).map_err(|_| Fallback("lti 1.3 launch resource link custom params"))?;
+        for (k, v) in map {
+            custom.insert(k, super::eula::expand_custom_value(&v, user_id)?);
+        }
     }
     // `line_item_for_assignment`: `assignment_line_item?` is the first by created_at
     let line_item = canvas_db::lti_ags::first_line_item_id(pool, assignment.assignment_id).await?;
     let description = rows::assignment_description(pool, assignment.assignment_id).await?;
-    let privacy = privacy_claims(pool, tool, user_id, course, &shell.default_host).await?;
+    let file_assoc = page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(course.root_account_id), "file_association_access").await?;
+    let privacy = privacy_claims(pool, tool, user_id, course, &shell.default_host, file_assoc).await?;
     let iss = lti_iss().ok_or(Fallback("lti 1.3 launch no lti_iss"))?;
     let jwt_key = crate::security_yml::jwt_encryption_key()?.to_string();
     let enc_key = req.ctx.app.encryption_keys.current().clone();
@@ -323,17 +361,24 @@ pub(super) async fn assignment_login(
         format!("{CLAIM}tool_platform"),
         json!({ "guid": root.lti_guid, "name": root.name, "version": "cloud", "product_family_code": "canvas" }),
     );
-    p.insert(
-        format!("{CLAIM}launch_presentation"),
-        json!({ "document_target": "iframe", "return_url": return_url, "locale": "en" }),
-    );
+    let mut lp = Map::new();
+    lp.insert("document_target".into(), json!("iframe"));
+    if let Some(h) = pres_height {
+        lp.insert("height".into(), json!(h));
+    }
+    if let Some(w) = pres_width {
+        lp.insert("width".into(), json!(w));
+    }
+    lp.insert("return_url".into(), json!(return_url));
+    lp.insert("locale".into(), json!("en"));
+    p.insert(format!("{CLAIM}launch_presentation"), Value::Object(lp));
     if services.pns {
         let (k, v) = notice_service_claim(&shell.default_host, tool.id);
         p.insert(k, v);
     }
     p.insert("locale".into(), json!("en"));
     p.insert(format!("{CLAIM}roles"), json!(roles));
-    p.insert(format!("{CLAIM}custom"), json!({}));
+    p.insert(format!("{CLAIM}custom"), Value::Object(custom));
     services.service_claims(&mut p, host, course.id);
     p.insert(format!("{CLAIM}lti11_legacy_user_id"), json!(user_opaque));
     // `include_lti1p1_claims?`: the legacy claim above saved `lti_context_id`,

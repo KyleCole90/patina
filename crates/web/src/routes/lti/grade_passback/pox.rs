@@ -15,9 +15,16 @@ use crate::api::Fallback;
 pub struct Pox<'a> {
     /// `None`: an empty body (a document with no root).
     doc: Option<Document<'a>>,
+    /// The declaration's `version` (defaults to `"1.0"`).
+    version: String,
     /// The declaration's `encoding`, which libxml2 writes back (and with
     /// which it writes non-ASCII text raw rather than as `&#x..;`).
     encoding: Option<String>,
+    /// The declaration's `standalone` (`"yes"` or `"no"`).
+    standalone: Option<String>,
+    /// An encoding libxml2 accepts on parse but Ruby's `Encoding.find`
+    /// rejects inside `Nokogiri::XML::Document#to_s` (`ArgumentError`).
+    ruby_encoding_err: Option<String>,
     /// The body has a `<![CDATA[`, which roxmltree merges into text.
     cdata: bool,
     text: &'a str,
@@ -25,46 +32,116 @@ pub struct Pox<'a> {
 
 pub fn parse(body: &[u8]) -> Result<Pox<'_>, Fallback> {
     if body.is_empty() {
-        return Ok(Pox { doc: None, encoding: None, cdata: false, text: "" });
+        return Ok(Pox {
+            doc: None,
+            version: "1.0".into(),
+            encoding: None,
+            standalone: None,
+            ruby_encoding_err: None,
+            cdata: false,
+            text: "",
+        });
     }
     let text = std::str::from_utf8(body).map_err(|_| Fallback("grade_passback non-UTF-8 body"))?;
     if text.starts_with('\u{feff}') {
         return Err(Fallback("grade_passback body with a BOM"));
     }
-    let encoding = declaration_encoding(text)?;
+    let (decl, rest) = parse_declaration(text)?;
     let opts = ParsingOptions { allow_dtd: false, ..ParsingOptions::default() };
-    let doc = Document::parse_with_options(text, opts).map_err(|_| Fallback("grade_passback XML Nokogiri recovers from"))?;
-    Ok(Pox { doc: Some(doc), encoding, cdata: text.contains("<![CDATA["), text })
+    let doc = if rest.trim().is_empty() {
+        None
+    } else {
+        Some(Document::parse_with_options(rest, opts).map_err(|_| Fallback("grade_passback XML Nokogiri recovers from"))?)
+    };
+    Ok(Pox {
+        doc,
+        version: decl.version,
+        encoding: decl.encoding,
+        standalone: decl.standalone,
+        ruby_encoding_err: decl.ruby_encoding_err,
+        cdata: rest.contains("<![CDATA["),
+        text: rest,
+    })
 }
 
-/// `<?xml version="1.0" encoding="UTF-8"?>`'s encoding; another encoding,
-/// version or a `standalone` falls back.
-fn declaration_encoding(text: &str) -> Result<Option<String>, Fallback> {
-    let Some(rest) = text.strip_prefix("<?xml") else { return Ok(None) };
-    if !rest.starts_with([' ', '\t', '\r', '\n']) {
-        return Ok(None);
+struct XmlDecl {
+    version: String,
+    encoding: Option<String>,
+    standalone: Option<String>,
+    ruby_encoding_err: Option<String>,
+}
+
+/// Parse an optional leading `<?xml ...?>` declaration as libxml2 + Nokogiri
+/// interpret it, returning the parsed declaration and the body after `?>` so
+/// `roxmltree` can parse UTF-8 documents with any valid XML declaration.
+fn parse_declaration(text: &str) -> Result<(XmlDecl, &str), Fallback> {
+    let default = XmlDecl {
+        version: "1.0".into(),
+        encoding: None,
+        standalone: None,
+        ruby_encoding_err: None,
+    };
+    let Some(after_tag) = text.strip_prefix("<?xml") else {
+        return Ok((default, text));
+    };
+    if !after_tag.starts_with([' ', '\t', '\r', '\n']) {
+        return Ok((default, text));
     }
-    let decl = &rest[..rest.find("?>").ok_or(Fallback("grade_passback XML declaration"))?];
+    let Some(end_idx) = after_tag.find("?>") else {
+        return Err(Fallback("grade_passback XML Nokogiri recovers from"));
+    };
+    let decl_str = &after_tag[..end_idx];
+    let rest = &after_tag[end_idx + 2..];
     let mut attrs = Vec::new();
-    let mut s = decl.trim_start();
+    let mut s = decl_str.trim_start();
     while !s.is_empty() {
-        let eq = s.find('=').ok_or(Fallback("grade_passback XML declaration"))?;
+        let Some(eq) = s.find('=') else {
+            return Err(Fallback("grade_passback XML Nokogiri recovers from"));
+        };
         let name = s[..eq].trim().to_string();
         let v = s[eq + 1..].trim_start();
-        let q = v.chars().next().filter(|c| *c == '"' || *c == '\'').ok_or(Fallback("grade_passback XML declaration"))?;
-        let end = v[1..].find(q).ok_or(Fallback("grade_passback XML declaration"))?;
+        let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            return Err(Fallback("grade_passback XML Nokogiri recovers from"));
+        };
+        let Some(end) = v[1..].find(q) else {
+            return Err(Fallback("grade_passback XML Nokogiri recovers from"));
+        };
         attrs.push((name, v[1..1 + end].to_string()));
         s = v[end + 2..].trim_start();
     }
+    let mut version = "1.0".to_string();
     let mut encoding = None;
+    let mut standalone = None;
+    let mut ruby_encoding_err = None;
     for (k, v) in attrs {
         match k.as_str() {
-            "version" if v == "1.0" => {}
-            "encoding" if v.eq_ignore_ascii_case("utf-8") => encoding = Some(v),
+            "version" if matches!(v.as_str(), "1.0" | "1.1") => version = v,
+            "standalone" if matches!(v.as_str(), "yes" | "no") => standalone = Some(v),
+            "encoding" => {
+                if v.eq_ignore_ascii_case("utf-8") {
+                    encoding = Some(v);
+                } else if v.eq_ignore_ascii_case("utf8") || v.eq_ignore_ascii_case("latin1") {
+                    // libxml2 accepts the alias and stores it on `doc.encoding`,
+                    // then Ruby's `Encoding.find` raises `ArgumentError` on `to_s`.
+                    ruby_encoding_err = Some(format!("unknown encoding name - {v}"));
+                    encoding = Some(v);
+                } else if (v.eq_ignore_ascii_case("us-ascii")
+                    || v.eq_ignore_ascii_case("ascii")
+                    || v.eq_ignore_ascii_case("iso-8859-1"))
+                    && rest.is_ascii()
+                {
+                    encoding = Some(v);
+                } else if v.eq_ignore_ascii_case("utf_8") {
+                    // libxml2 rejects the unknown encoding name and leaves `doc.encoding = nil`.
+                    encoding = None;
+                } else {
+                    return Err(Fallback("grade_passback XML declaration Nokogiri handles"));
+                }
+            }
             _ => return Err(Fallback("grade_passback XML declaration Nokogiri handles")),
         }
     }
-    Ok(encoding)
+    Ok((XmlDecl { version, encoding, standalone, ruby_encoding_err }, rest))
 }
 
 impl<'a> Pox<'a> {
@@ -129,12 +206,20 @@ impl<'a> Pox<'a> {
     }
 
     /// `@xml.to_s`: libxml2's `xmlDocDumpFormatMemory` with formatting on.
-    pub fn to_s(&self) -> Result<String, Fallback> {
-        let mut out = match &self.encoding {
-            Some(e) => format!("<?xml version=\"1.0\" encoding=\"{e}\"?>\n"),
-            None => "<?xml version=\"1.0\"?>\n".to_string(),
-        };
-        let Some(doc) = &self.doc else { return Ok(out) };
+    /// Returns `Ok(Err(msg))` when Nokogiri raises on `to_s` (e.g. `Encoding.find`).
+    pub fn to_s(&self) -> Result<Result<String, String>, Fallback> {
+        if let Some(err) = &self.ruby_encoding_err {
+            return Ok(Err(err.clone()));
+        }
+        let mut out = format!("<?xml version=\"{}\"", self.version);
+        if let Some(e) = &self.encoding {
+            out.push_str(&format!(" encoding=\"{e}\""));
+        }
+        if let Some(st) = &self.standalone {
+            out.push_str(&format!(" standalone=\"{st}\""));
+        }
+        out.push_str("?>\n");
+        let Some(doc) = &self.doc else { return Ok(Ok(out)) };
         if self.cdata {
             return Err(Fallback("grade_passback error report of a CDATA body"));
         }
@@ -156,7 +241,7 @@ impl<'a> Pox<'a> {
             }
             out.push('\n');
         }
-        Ok(out)
+        Ok(Ok(out))
     }
 }
 
@@ -345,26 +430,36 @@ mod tests {
     fn serializes_like_libxml2() {
         let decl = "<?xml version = \"1.0\" encoding = \"UTF-8\"?>\n<imsx_POXEnvelopeRequest xmlns = \"http://x\">\n  <a b='1' c=\"&quot;&lt;\">t&amp;&gt;&#233;é&#13;</a>\n  <e></e><f/><!-- c -->\n</imsx_POXEnvelopeRequest>\n";
         assert_eq!(
-            parse(decl.as_bytes()).unwrap().to_s().unwrap(),
+            parse(decl.as_bytes()).unwrap().to_s().unwrap().unwrap(),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<imsx_POXEnvelopeRequest xmlns=\"http://x\">\n  <a b=\"1\" c=\"&quot;&lt;\">t&amp;&gt;éé&#13;</a>\n  <e/><f/><!-- c -->\n</imsx_POXEnvelopeRequest>\n"
         );
         let nodecl = "<imsx_POXEnvelopeRequest xmlns = \"http://x\"><a>é\r\n</a></imsx_POXEnvelopeRequest>";
         assert_eq!(
-            parse(nodecl.as_bytes()).unwrap().to_s().unwrap(),
+            parse(nodecl.as_bytes()).unwrap().to_s().unwrap().unwrap(),
             "<?xml version=\"1.0\"?>\n<imsx_POXEnvelopeRequest xmlns=\"http://x\">\n  <a>&#xE9;\n</a>\n</imsx_POXEnvelopeRequest>\n"
         );
         let pi = "<?xml version=\"1.0\"?>\n<!-- top --><r xmlns:p=\"u\" p:q=\"1\"><p:s>x</p:s>\t</r>\n<!-- after -->";
         assert_eq!(
-            parse(pi.as_bytes()).unwrap().to_s().unwrap(),
+            parse(pi.as_bytes()).unwrap().to_s().unwrap().unwrap(),
             "<?xml version=\"1.0\"?>\n<!-- top -->\n<r xmlns:p=\"u\" p:q=\"1\"><p:s>x</p:s>\t</r>\n<!-- after -->\n"
         );
         let attrs = "<r a=\"x\ny\tz&#10;\" b='\"'>></r>";
-        assert_eq!(parse(attrs.as_bytes()).unwrap().to_s().unwrap(), "<?xml version=\"1.0\"?>\n<r a=\"x y z&#10;\" b=\"&quot;\">&gt;</r>\n");
-        assert_eq!(parse(b"").unwrap().to_s().unwrap(), "<?xml version=\"1.0\"?>\n");
+        assert_eq!(parse(attrs.as_bytes()).unwrap().to_s().unwrap().unwrap(), "<?xml version=\"1.0\"?>\n<r a=\"x y z&#10;\" b=\"&quot;\">&gt;</r>\n");
+        assert_eq!(parse(b"").unwrap().to_s().unwrap().unwrap(), "<?xml version=\"1.0\"?>\n");
         let unknown = "<imsx_POXEnvelopeRequest xmlns = \"http://www.imsglobal.org/services/ltiv1p1/xsd/imsoms_v1p0\"></imsx_POXEnvelopeRequest>";
         assert_eq!(
-            parse(unknown.as_bytes()).unwrap().to_s().unwrap(),
+            parse(unknown.as_bytes()).unwrap().to_s().unwrap().unwrap(),
             "<?xml version=\"1.0\"?>\n<imsx_POXEnvelopeRequest xmlns=\"http://www.imsglobal.org/services/ltiv1p1/xsd/imsoms_v1p0\"/>\n"
+        );
+        let bad_enc = "<?xml version=\"1.0\" encoding=\"utf8\"?><r/>";
+        assert_eq!(
+            parse(bad_enc.as_bytes()).unwrap().to_s().unwrap(),
+            Err("unknown encoding name - utf8".to_string())
+        );
+        let standalone = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><r/>";
+        assert_eq!(
+            parse(standalone.as_bytes()).unwrap().to_s().unwrap().unwrap(),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<r/>\n"
         );
     }
 

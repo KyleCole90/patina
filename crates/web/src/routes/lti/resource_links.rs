@@ -130,29 +130,26 @@ impl<'a, 'e> Scope<'a, 'e> {
     /// `#resource_link`: `lookup_uuid:`/`resource_link_uuid:` prefixes, else `find(id)`.
     async fn find(&self, raw: &str) -> Result<Option<ResourceLinkRow>, Fallback> {
         let raw = raw.strip_suffix(".json").unwrap_or(raw);
-        // `include?` then `sub`: the first occurrence goes, wherever it is
-        let key = if raw.contains("lookup_uuid:") && !raw.contains("resource_link_uuid:") {
+        // `include?` then `sub`: `lookup_uuid:` is checked first (matching Rails `if/elsif`)
+        let key = if raw.contains("lookup_uuid:") {
             let u = raw.replacen("lookup_uuid:", "", 1);
-            return Ok(match uuid_text(&u)? {
+            return Ok(match super::launches::canonical_uuid(&u) {
                 Some(u) => rows::course_link(self.e.pool, self.course.id, self.include_deleted, &LinkKey::LookupUuid(&u)).await?,
                 None => None,
             });
         } else if raw.contains("resource_link_uuid:") {
-            if raw.contains("lookup_uuid:") && !raw.starts_with("resource_link_uuid:") {
-                return Err(Fallback("resource link id with both uuid prefixes"));
-            }
             let u = raw.replacen("resource_link_uuid:", "", 1);
-            return Ok(match uuid_text(&u)? {
+            return Ok(match super::launches::canonical_uuid(&u) {
                 Some(u) => rows::course_link(self.e.pool, self.course.id, self.include_deleted, &LinkKey::ResourceLinkUuid(&u)).await?,
                 None => None,
             });
         } else {
-            // `find(id)` casts the param as AR does: a non-integer finds nothing
-            match raw.parse::<i64>() {
-                Ok(id) if id > 0 && !raw.starts_with('+') => LinkKey::Id(id),
-                _ if raw.chars().all(|c| c.is_ascii_digit()) && !raw.is_empty() => return Ok(None),
-                _ => return Err(Fallback("resource link id that isn't an integer")),
+            // `find(id)` casts the param as AR does: non-integer casts to 0 -> 404
+            let id = crate::api::paginate::ruby_to_i(raw) as i64;
+            if id <= 0 {
+                return Ok(None);
             }
+            LinkKey::Id(id)
         };
         Ok(rows::course_link(self.e.pool, self.course.id, self.include_deleted, &key).await?)
     }
@@ -191,21 +188,6 @@ impl<'a, 'e> Scope<'a, 'e> {
         }
         link_json(self.e, link, kind, item, None)
     }
-}
-
-/// A uuid column compared as text: Postgres would raise on a malformed
-/// one, which Rails turns into a 404 too; lowercase as Postgres prints it.
-fn uuid_text(s: &str) -> Result<Option<String>, Fallback> {
-    let ok = s.len() == 36
-        && s.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() });
-    if ok {
-        return Ok(Some(s.to_ascii_lowercase()));
-    }
-    // AR's `OID::Uuid` also casts braced or unhyphenated forms
-    if s.chars().filter(|c| c.is_ascii_hexdigit()).count() == 32 {
-        return Err(Fallback("resource link uuid in a non-canonical form"));
-    }
-    Ok(None)
 }
 
 /// `lti_resource_link_json(link, ..., type, content_tag_id)`: every column
@@ -301,12 +283,12 @@ fn valid_custom(v: Option<&Param>) -> bool {
     }
 }
 
-/// `valid_url?`: `nil`, or what `URI.parse` takes. `None` when unsure.
+/// `valid_url?`: `nil`, or a string that `URI.parse` takes. Non-strings are invalid.
 fn valid_url(v: Option<&Param>) -> Result<bool, Fallback> {
     match v {
         None | Some(Param::Null) => Ok(true),
         Some(Param::Str(s)) => ruby_uri_parses(s).ok_or(Fallback("resource link url URI.parse edge")),
-        Some(_) => Err(Fallback("resource link url that isn't a string")),
+        Some(_) => Ok(false),
     }
 }
 
@@ -333,13 +315,13 @@ fn ruby_uri_parses(s: &str) -> Option<bool> {
     (scheme_ok && host_ok).then_some(true)
 }
 
-/// A permitted scalar string param (`params.permit(:url, :title)`): a
-/// hash or list is dropped, `nil` stays.
-fn scalar<'p>(v: Option<&'p Param>) -> Result<Option<&'p str>, Fallback> {
+/// A permitted scalar param (`params.permit(:url, :title)`): a hash or list
+/// is dropped (`None`), `nil` stays `None`, scalars coerce to string.
+fn scalar(v: Option<&Param>) -> Option<String> {
     match v {
-        None | Some(Param::Null) => Ok(None),
-        Some(Param::Str(s)) => Ok(Some(s)),
-        Some(_) => Err(Fallback("resource link param that isn't a string")),
+        None | Some(Param::Null) | Some(Param::Hash(_)) | Some(Param::List(_)) => None,
+        Some(Param::Str(s)) | Some(Param::Num(s)) => Some(s.clone()),
+        Some(Param::Bool(b)) => Some(if *b { "true".into() } else { "false".into() }),
     }
 }
 
@@ -380,14 +362,14 @@ async fn create_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
     if !valid_url(p.value("url"))? {
         return Ok(render_error(e, "invalid_url", "'url' param must be a valid URL"));
     }
-    let url = scalar(p.value("url"))?;
-    let title = scalar(p.value("title"))?;
-    let Some(tool) = tool_from_url(e, course, url).await? else {
+    let url = scalar(p.value("url"));
+    let title = scalar(p.value("title"));
+    let Some(tool) = tool_from_url(e, course, url.as_deref()).await? else {
         return Ok(render_error(e, "invalid_url", "No tool found for the provided URL"));
     };
     let custom = custom_text(p.value("custom"));
     let now = e.call.ctx.clock.now_naive();
-    let link = NewLink { tool_id: tool.id, root_account_id: tool.root_account_id, url, title, custom: custom.as_deref() };
+    let link = NewLink { tool_id: tool.id, root_account_id: tool.root_account_id, url: url.as_deref(), title: title.as_deref(), custom: custom.as_deref() };
     let ids = rows::insert_course_links(e.pool, course.id, &[link], now).await?;
     let made = rows::links_by_ids(e.pool, &ids).await.map_err(Fallback::after_write)?;
     let link = made.first().ok_or(Fallback::AFTER_WRITE)?;
@@ -414,8 +396,7 @@ async fn bulk_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
         let url = h.get("url");
         let tool = match url {
             Some(Param::Str(u)) => tool_from_url(e, course, Some(u)).await?,
-            None | Some(Param::Null) => None,
-            Some(_) => return Err(Fallback("resource links bulk url that isn't a string")),
+            _ => None,
         };
         possible.push((url, h.get("title"), h.get("custom"), tool));
     }
@@ -436,20 +417,15 @@ async fn bulk_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
     }
     let mut owned = Vec::with_capacity(possible.len());
     for (url, title, custom, tool) in &possible {
-        let title = match title {
-            None | Some(Param::Null) => None,
-            Some(Param::Str(s)) => Some(s.as_str()),
-            Some(_) => return Err(Fallback("resource links bulk title that isn't a string")),
-        };
-        owned.push((scalar(*url)?, title, custom_text(*custom), tool.as_ref().expect("checked").id));
+        owned.push((scalar(*url), scalar(*title), custom_text(*custom), tool.as_ref().expect("checked").id));
     }
     let links: Vec<NewLink<'_>> = owned
         .iter()
         .map(|(url, title, custom, tool_id)| NewLink {
             tool_id: *tool_id,
             root_account_id: course.root_account_id,
-            url: *url,
-            title: *title,
+            url: url.as_deref(),
+            title: title.as_deref(),
             custom: custom.as_deref(),
         })
         .collect();
@@ -482,20 +458,17 @@ async fn update_action(e: &Env<'_>, course: &CourseRow, raw_id: &str) -> Outcome
             link.as_ref().expect("loaded")
         }};
     }
-    // `validate_tool`
+    // `validate_tool`: `context_external_tool_id` null skips `validate_tool` and hits `RecordInvalid` on save
     let tool_param = p.value("context_external_tool_id");
+    let tool_is_null = matches!(tool_param, Some(Param::Null));
     let new_tool = match tool_param {
-        None => None,
-        Some(Param::Null) => return Err(Fallback("resource link update with a null tool id")),
-        // `find_by(id:)` casts the param: only plain integers are modeled
-        Some(v) => match v.text() {
-            Some(t) if !t.is_empty() && t.len() < 19 && t.bytes().all(|c| c.is_ascii_digit()) => {
-                canvas_db::lti_rows::find_external_tool(e.pool, t.parse().expect("digits")).await?
-            }
-            _ => return Err(Fallback("resource link tool id that isn't an integer")),
+        None | Some(Param::Null) => None,
+        Some(v) => match v.text().map(crate::api::paginate::ruby_to_i) {
+            Some(id) if id > 0 => canvas_db::lti_rows::find_external_tool(e.pool, id as i64).await?,
+            _ => None,
         },
     };
-    if tool_param.is_some() {
+    if tool_param.is_some() && !tool_is_null {
         let ok = match &new_tool {
             Some(t) => t.root_account_id == link!().root_account_id,
             None => false,
@@ -533,13 +506,16 @@ async fn update_action(e: &Env<'_>, course: &CourseRow, raw_id: &str) -> Outcome
         }
     }
     let current = link!().clone();
+    if tool_is_null {
+        return Ok(super::ags_writes::record_invalid(&[("context_external_tool_id", ("can't be blank", "blank"))]));
+    }
     // `update!(params.permit(:url, :context_external_tool_id, custom: ANYTHING))`
-    let new_url: Option<Option<&str>> = match p.value("url") {
+    let new_url_owned: Option<Option<String>> = match p.value("url") {
         None => None,
         Some(Param::Null) => Some(None),
-        Some(v) => Some(Some(v.text().ok_or(Fallback("resource link url that isn't a string"))?)),
+        Some(v) => Some(scalar(Some(v))),
     };
-    let new_url = new_url.filter(|u| *u != current.url.as_deref());
+    let new_url = new_url_owned.as_ref().map(|u| u.as_deref()).filter(|u| *u != current.url.as_deref());
     let tool_id = new_tool.as_ref().map(|t| t.id).filter(|id| *id != current.context_external_tool_id);
     let new_custom = match p.value("custom") {
         Some(c @ Param::Hash(_)) => {

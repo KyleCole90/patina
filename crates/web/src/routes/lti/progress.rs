@@ -20,40 +20,63 @@ pub async fn show(State(app): State<AppState>, Path((course_id, id)): Path<(Stri
 }
 
 async fn action(call: &ServiceCall, raw_course_id: &str, raw_id: &str) -> Result<Response, Fallback> {
-    let adv = match advantage::authorize(call, raw_course_id, all_of(&[SHOW_PROGRESS])).await? {
-        Ok(a) => a,
+    let pool = &call.pool;
+    // `authenticate_request` -> `verify_context` (`Course.not_completed.find`) -> `usable_in` -> `find_tool`
+    let key = match advantage::authenticate(call, all_of(&[SHOW_PROGRESS])).await? {
+        Ok(k) => k,
         Err(res) => return Ok(res),
     };
-    // `Course.not_completed.find`: a 404 at `verify_context`, ahead of the key checks
-    if !rows::course_not_completed(&call.pool, adv.course.id, call.now_naive()).await? {
-        return Err(Fallback("LTI progress on a completed course"));
+    let shard = call.default_shard().await?;
+    let cid = call.local_id(raw_course_id, shard)?;
+    let Some(course) = lti_rows::find_course(pool, cid).await? else {
+        return Ok(not_found());
+    };
+    if !rows::course_not_completed(pool, course.id, call.now_naive()).await? {
+        return Ok(not_found());
     }
+    if !advantage::usable_in(call, &key.key, course.account_id, course.root_account_id).await? {
+        return Ok(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key"));
+    }
+    let tool = match advantage::find_tool(call, key.key.id, Some(course.id), course.account_id, course.root_account_id).await? {
+        Ok(t) => t,
+        Err(res) => return Ok(res),
+    };
     // `Progress.find(params[:id])`
     let Some(id) = crate::api::find::find_id(raw_id)? else {
         return Ok(not_found());
     };
-    let Some(mut p) = gradebook_rows::find_progress(&call.pool, id).await? else {
+    let Some(mut p) = gradebook_rows::find_progress(pool, id).await? else {
         return Ok(not_found());
     };
     // a non-assignment context renders 403, then raises on `external_tool_tag`
     if p.context_type != "Assignment" {
         return Err(Fallback("LTI progress outside an assignment"));
     }
-    // `tool != Lti::ToolFinder.from_content_tag(external_tool_tag, assignment)`:
-    // the tag's own tool is the one when it is this tool (active, 1.3 and
-    // available here, as the Advantage checks found it)
-    match lti_rows::find_assignment_external_tool_tag(&call.pool, p.context_id).await? {
-        Some(tag) if tag.content_type.as_deref() == Some("ContextExternalTool") && tag.content_id == Some(adv.tool.id) => {}
+    // `tool != Lti::ToolFinder.from_content_tag(external_tool_tag, assignment)`
+    let linked_ok = match lti_rows::find_assignment_external_tool_tag(pool, p.context_id).await? {
+        Some(tag) if tag.content_type.as_deref() == Some("ContextExternalTool") && tag.content_id == Some(tool.id) => true,
         Some(tag) if tag.content_type.as_deref() == Some("ContextExternalTool") => {
-            return Err(Fallback("LTI progress tool lookup by URL"));
+            if let Some(url) = tag.url.as_deref().filter(|u| !u.is_empty()) {
+                let contexts = super::tool_finder::course_contexts(pool, course.id, course.account_id).await?;
+                let mut ranked = super::tool_finder::potential_matching_tools(pool, &contexts, false, None, None).await?;
+                ranked.retain(|r| !matches!(r.tool.workflow_state.as_str(), "deleted" | "disabled"));
+                match super::tool_finder::find_matching_tool(url, &ranked) {
+                    super::tool_finder::Match::Tool(found) => found.id == tool.id,
+                    super::tool_finder::Match::None => false,
+                    super::tool_finder::Match::Ambiguous => return Err(Fallback("LTI progress tool lookup ambiguous")),
+                }
+            } else {
+                false
+            }
         }
-        _ => {
-            return Ok(render_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "unprocessable_entity",
-                "Progress associated with Assignment that isn't linked to this Tool",
-            ));
-        }
+        _ => false,
+    };
+    if !linked_ok {
+        return Ok(render_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unprocessable_entity",
+            "Progress associated with Assignment that isn't linked to this Tool",
+        ));
     }
     if matches!(p.workflow_state.as_str(), "queued" | "running") {
         p.results = None;

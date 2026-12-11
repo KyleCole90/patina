@@ -179,14 +179,23 @@ async fn action(call: ServiceCall, parts: Parts, raw_tool_id: String, kind: Kind
     // `check_outcome`
     let failed = matches!(res.code_major, "unsupported" | "failure");
     if failed {
-        let xml = match &req.pox {
-            Some(p) => Some(p.to_s().map_err(|f| if submission_after { Fallback::after_write(f) } else { f })?),
-            None => None,
-        };
+        let mut xml = None;
+        let mut xml_err = None;
+        if let Some(p) = &req.pox {
+            match p.to_s().map_err(|f| if submission_after { Fallback::after_write(f) } else { f })? {
+                Ok(s) => xml = Some(s),
+                Err(e) => xml_err = Some(e),
+            }
+        }
+        // `error_info[:extra][:description]` keeps the original description
+        // before `\nInvalid XML: ...` is appended to `outcome.description`.
         let id = capture(&call, &parts, &req, &res, xml, rc.as_ref())
             .await
             .map_err(|f| if submission_after { Fallback::after_write(f) } else { f })?;
-        let d = res.description.take().unwrap_or_default();
+        let mut d = res.description.take().unwrap_or_default();
+        if let Some(e) = xml_err {
+            d.push_str(&format!("\nInvalid XML: {e}"));
+        }
         res.description = Some(format!("{d}\n[EID_{id}]"));
     }
 
@@ -617,10 +626,11 @@ async fn replace_result(
         return Ok(());
     }
     if !res.failure() {
-        // `create_homework_submission`
-        if body.as_deref().is_some_and(|b| b.chars().any(|c| matches!(c, '<' | '>' | '&') || !(c.is_ascii_graphic() || c == ' ' || c == '\n' || c == '\t'))) {
-            return Err(Fallback("grade_passback text the sanitizer could rewrite"));
-        }
+        // `create_homework_submission` (`Submission` runs `sanitize_field :body, CanvasSanitize::SANITIZE`)
+        let body = match body {
+            Some(b) => Some(crate::user_content::sanitize(&b)?),
+            None => None,
+        };
         // every read the grade needs, before the first write
         let grading = match &grade {
             Some(g) => Some(grade_opts(call, root, tool, asg, Some(g), submission_type, sub_url.as_deref(), body.as_deref()).await?),

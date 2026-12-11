@@ -148,11 +148,23 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
         Err(res) => return Ok(res),
     };
     let notice_type = match call.params.value("notice_type") {
-        Some(Param::Str(s)) if !s.is_empty() => s.clone(),
-        _ => return Err(Fallback("PNS notice_type missing or not a string")),
+        None | Some(Param::Null) => {
+            return Ok(call.json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": [{ "message": "notice_type is missing" }] }),
+            ));
+        }
+        Some(Param::Str(s)) if s.is_empty() => {
+            return Ok(call.json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": [{ "message": "notice_type is missing" }] }),
+            ));
+        }
+        Some(Param::Str(s)) => s.clone(),
+        Some(_) => return Err(Fallback("PNS notice_type not a string")),
     };
     let handler = match call.params.value("handler") {
-        None => None,
+        None | Some(Param::Null) => None,
         Some(Param::Str(s)) => Some(s.clone()),
         Some(_) => return Err(Fallback("PNS non-string handler")),
     };
@@ -161,7 +173,7 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
         return Ok(bad_request("handler must be a valid URL or an empty string"));
     };
     if handler.trim().is_empty() && !handler.is_empty() {
-        return Err(Fallback("PNS blank handler"));
+        return Ok(bad_request("handler must be a valid URL or an empty string"));
     }
     if !ALL.contains(&notice_type.as_str()) {
         return Ok(bad_request(&format!("Validation failed: Notice type unknown, must be one of [{}]", ALL.join(", "))));
@@ -173,25 +185,72 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
     }
     // write-safety-reset: the delete branch above returns
     if notice_type == HELLO_WORLD {
-        return Err(Fallback("PNS hello world subscription (sends a notice)"));
+        let ds = crate::dynamic_settings::find(Some("notification_service")).tree("private");
+        let has_q = ds
+            .get_failsafe(Some(&call.pool), call.app.test_mode, "notification_service_queue_name")
+            .await
+            .is_some_and(|v| !v.is_empty())
+            || ds
+                .get_failsafe(Some(&call.pool), call.app.test_mode, "notification_service_priority_queue_name")
+                .await
+                .is_some_and(|v| !v.is_empty());
+        if has_q {
+            return Err(Fallback("PNS hello world subscription (sends a notice)"));
+        }
     }
-    let max_batch_size = match call.params.value("max_batch_size") {
-        None => None,
-        Some(Param::Str(s) | Param::Num(s)) if !s.is_empty() && s.len() < 9 && s.bytes().all(|b| b.is_ascii_digit()) => Some(s.parse::<i32>().unwrap_or(0)),
-        Some(_) => return Err(Fallback("PNS max_batch_size type")),
+    let mut errs: Vec<&'static str> = Vec::new();
+    let max_batch_size: Option<i32> = match call.params.value("max_batch_size") {
+        None | Some(Param::Null) => None,
+        Some(Param::Str(s)) if s.trim().is_empty() => None,
+        Some(Param::Str(s) | Param::Num(s)) => {
+            let t = s.trim();
+            if let Ok(n) = t.parse::<i64>() {
+                if n < 10 {
+                    errs.push("Max batch size must be greater than or equal to 10");
+                    None
+                } else if n <= i64::from(i32::MAX) {
+                    Some(n as i32)
+                } else {
+                    return Err(Fallback("PNS max_batch_size overflow"));
+                }
+            } else if t.parse::<f64>().is_ok_and(|f| f.is_finite()) {
+                errs.push("Max batch size must be an integer");
+                None
+            } else {
+                errs.push("Max batch size is not a number");
+                None
+            }
+        }
+        Some(_) => {
+            errs.push("Max batch size is not a number");
+            None
+        }
     };
-    if max_batch_size.is_some_and(|n| n < 10) {
-        return Err(Fallback("PNS max_batch_size validation"));
-    }
     // `validate_tool_url`: the tool's domain or a redirect URI's site
-    let Some(handler_site) = site(&handler) else {
-        return Err(Fallback("PNS handler URL validation"));
-    };
-    let host = site_parts(&handler).map(|(_, h, _)| h);
-    let domain_ok = c.tool.domain.as_deref().is_some_and(|d| Some(d.to_ascii_lowercase()) == host);
-    let redirect_ok = c.key.key.redirect_uris.iter().any(|r| *r == handler || site(r).as_deref() == Some(handler_site.as_str()));
-    if !domain_ok && !redirect_ok {
-        return Err(Fallback("PNS handler URL outside the tool's domain and redirect URIs"));
+    match site(&handler) {
+        None => {
+            errs.push("Url is not a valid URL");
+        }
+        Some(handler_site) => {
+            let host = site_parts(&handler).map(|(_, h, _)| h);
+            let matches_host = |target: &str| {
+                let t = target.to_ascii_lowercase();
+                host.as_deref().is_some_and(|h| h == t || h.ends_with(&format!(".{t}")))
+            };
+            let domain_ok = c.tool.domain.as_deref().is_some_and(matches_host)
+                || c.tool
+                    .url
+                    .as_deref()
+                    .and_then(site_parts)
+                    .is_some_and(|(_, h, _)| matches_host(&h));
+            let redirect_ok = c.key.key.redirect_uris.iter().any(|r| *r == handler || site(r).as_deref() == Some(handler_site.as_str()));
+            if !domain_ok && !redirect_ok {
+                errs.push("Url should match tool's domain or redirect uri");
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Ok(bad_request(&format!("Validation failed: {}", errs.join(", "))));
     }
     rows::delete_notice_handlers(&call.pool, c.tool.id, &notice_type, now).await?;
     rows::insert_notice_handler(&call.pool, c.tool.id, c.account_id, c.root_account_id, &notice_type, &handler, max_batch_size, now).await?;

@@ -64,18 +64,19 @@ fn text_param(call: &ServiceCall, key: &str) -> Result<Given<String>, Fallback> 
     }
 }
 
-fn time_param(call: &ServiceCall, key: &str) -> Result<Given<NaiveDateTime>, Fallback> {
+fn time_param(call: &ServiceCall, key: &str, zone: &crate::routes::calendar::tz::CalTz) -> Result<Given<NaiveDateTime>, Fallback> {
     match text_param(call, key)? {
         None => Ok(None),
         Some(None) => Ok(Some(None)),
         Some(Some(s)) if s.trim().is_empty() => Ok(Some(None)),
-        Some(Some(s)) => DateTime::parse_from_rfc3339(s.trim())
-            .map(|t| Some(Some(t.naive_utc())))
-            .map_err(|_| Fallback("AGS line item non-ISO 8601 time")),
+        Some(Some(s)) => match DateTime::parse_from_rfc3339(s.trim()) {
+            Ok(t) => Ok(Some(Some(t.naive_utc()))),
+            Err(_) => Ok(Some(crate::time_parse::ar_cast(zone, s.trim(), call.clock.now().naive_utc()))),
+        },
     }
 }
 
-fn line_item_params(call: &ServiceCall) -> Result<LiParams, Fallback> {
+fn line_item_params(call: &ServiceCall, zone: &crate::routes::calendar::tz::CalTz) -> Result<LiParams, Fallback> {
     if call.params.value(EXT_SUBMISSION_TYPE).is_some() {
         return Err(Fallback("AGS line item submission_type extension"));
     }
@@ -105,8 +106,8 @@ fn line_item_params(call: &ServiceCall) -> Result<LiParams, Fallback> {
         label: text_param(call, "label")?,
         tag: text_param(call, "tag")?,
         resource_id: text_param(call, "resourceId")?,
-        start_date_time: time_param(call, "startDateTime")?,
-        end_date_time: time_param(call, "endDateTime")?,
+        start_date_time: time_param(call, "startDateTime", zone)?,
+        end_date_time: time_param(call, "endDateTime", zone)?,
     })
 }
 
@@ -149,13 +150,13 @@ impl LiParams {
 }
 
 /// One `RecordInvalid` error: the attribute, and its message and type.
-type FieldError = (&'static str, (&'static str, &'static str));
+pub(super) type FieldError = (&'static str, (&'static str, &'static str));
 const BLANK: (&str, &str) = ("can't be blank", "blank");
 const NOT_A_NUMBER: (&str, &str) = ("is not a number", "not_a_number");
 
 /// `RecordInvalid` in the API: 422 with `Api::Errors::Reporter.to_hash`
 /// (no ErrorReport; the transaction rolled back every write).
-fn record_invalid(errors: &[FieldError]) -> Response {
+pub(super) fn record_invalid(errors: &[FieldError]) -> Response {
     let list: Vec<serde_json::Value> = errors
         .iter()
         .map(|(f, (m, c))| serde_json::json!({ "field": f, "message": m, "error_code": c }))
@@ -163,6 +164,94 @@ fn record_invalid(errors: &[FieldError]) -> Response {
     let mut res = (StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({ "errors": list }).to_string()).into_response();
     res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json; charset=utf-8"));
     res
+}
+
+pub(super) fn record_invalid_owned(errors: &[(Option<&str>, String, String)]) -> Response {
+    let list: Vec<serde_json::Value> = errors
+        .iter()
+        .map(|(f, m, c)| serde_json::json!({ "field": f, "message": m, "error_code": c }))
+        .collect();
+    let mut res = (StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({ "errors": list }).to_string()).into_response();
+    res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json; charset=utf-8"));
+    res
+}
+
+/// Link header for AGS `limit=0` (`Folio::Ordinal::Page` with `per_page=0`).
+pub(super) fn zero_limit_link_header(base: &str, current: i128, params: &crate::api::Params) -> String {
+    let extra = params.to_query(&["page", "per_page", "access_token", "api_key"]);
+    let url = |page: i128| {
+        if extra.is_empty() {
+            format!("{base}?page={page}&per_page=0")
+        } else {
+            format!("{base}?{extra}&page={page}&per_page=0")
+        }
+    };
+    let mut links = vec![
+        format!("<{}>; rel=\"current\"", url(current)),
+        format!("<{}>; rel=\"next\"", url(current + 1)),
+    ];
+    if current > 1 {
+        links.push(format!("<{}>; rel=\"prev\"", url(current - 1)));
+    }
+    links.push(format!("<{}>; rel=\"first\"", url(1)));
+    links.join(",")
+}
+
+/// Ruby `Param#to_s` matching Ruby `String` / `Array` / `Hash` / `Integer` / `Bool` / `nil` `.to_s`.
+pub(crate) fn ruby_param_to_s(p: &Param) -> String {
+    match p {
+        Param::Null => String::new(),
+        Param::Str(s) | Param::Num(s) => s.clone(),
+        Param::Bool(b) => if *b { "true".into() } else { "false".into() },
+        Param::List(items) => {
+            let parts: Vec<String> = items.iter().map(ruby_inspect).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Param::Hash(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{} => {}", ruby_quote(k), ruby_inspect(v)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
+}
+
+fn ruby_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn ruby_inspect(p: &Param) -> String {
+    match p {
+        Param::Null => "nil".into(),
+        Param::Str(s) => ruby_quote(s),
+        Param::Num(s) => s.clone(),
+        Param::Bool(b) => if *b { "true".into() } else { "false".into() },
+        Param::List(items) => {
+            let parts: Vec<String> = items.iter().map(ruby_inspect).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Param::Hash(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{} => {}", ruby_quote(k), ruby_inspect(v)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
 }
 
 fn attrs_of(li: &LineItem) -> LineItemAttrs {
@@ -224,8 +313,8 @@ async fn update_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, ho
         Ok(li) => li,
         Err(res) => return Ok(res),
     };
-    let p = line_item_params(call)?;
     let zone = service_zone(call, adv.course.root_account_id).await?;
+    let p = line_item_params(call, &zone)?;
     let before = attrs_of(&li);
     let score = p.score_maximum.unwrap_or(Some(Score::Num(before.score_maximum)));
     let after = match p.validated(p.apply(before.clone()), score)? {
@@ -279,26 +368,24 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> R
         return Err(Fallback("AGS line item create on a resource link"));
     }
     let zone = service_zone(call, adv.course.root_account_id).await?;
-    let p = line_item_params(call)?;
+    let p = line_item_params(call, &zone)?;
     let empty = LineItemAttrs { score_maximum: 0.0, label: None, tag: None, resource_id: None, start_date_time: None, end_date_time: None };
     let applied = p.apply(empty);
-    // `Assignment.create!` validates first: a blank (changed) name fails `title`
-    if p.label.as_ref().is_some_and(|l| l.as_deref().is_some_and(|l| l.trim().is_empty())) {
-        if matches!(p.score_maximum, Some(Some(Score::Num(s))) if !(0.0..=1_000_000_000.0).contains(&s)) {
-            return Err(Fallback("AGS line item create points_possible validation"));
-        }
-        assignment_checks(call, &adv, &applied, 0.0).await?;
-        return Ok(record_invalid(&[("title", BLANK)]));
+    // `Assignment.create!` validates first (`DueDate` -> `PointsPossible` -> `TitleLength` -> `TitlePresence`)
+    let asg_score = match p.score_maximum.flatten() {
+        Some(Score::Num(s)) => s,
+        _ => 0.0,
+    };
+    let title_blank_change = p.label.as_ref().is_some_and(|l| l.as_deref().is_some_and(|l| l.trim().is_empty()));
+    let asg_errs = assignment_validation_errors(&applied, asg_score, title_blank_change);
+    if !asg_errs.is_empty() {
+        assignment_checks(call, &adv).await?;
+        return Ok(record_invalid(&asg_errs));
     }
     let attrs = match p.validated(applied.clone(), p.score_maximum.flatten())? {
         Ok(a) => a,
         Err(errors) => {
-            // the assignment saved (then rolled back): its other validations passed
-            let score = match p.score_maximum.flatten() {
-                Some(Score::Num(s)) => s,
-                _ => 0.0,
-            };
-            assignment_checks(call, &adv, &applied, score).await?;
+            assignment_checks(call, &adv).await?;
             return Ok(record_invalid(&errors));
         }
     };
@@ -310,22 +397,46 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> R
     Ok(json_with(StatusCode::CREATED, &body, MIME_TYPE))
 }
 
-/// The assignment validations the port doesn't run: each falls back, before
-/// any write. `score` is the `points_possible` the assignment would get.
-async fn assignment_checks(call: &ServiceCall, adv: &Advantage, a: &LineItemAttrs, score: f64) -> Result<store::CourseWriteMeta, Fallback> {
-    let pool = &call.pool;
-    let course = &adv.course;
-    if a.label.as_deref().unwrap_or_default().chars().count() > 255 {
-        return Err(Fallback("AGS line item create name length validation"));
-    }
-    if !(0.0..=1_000_000_000.0).contains(&score) {
-        return Err(Fallback("AGS line item create points_possible validation"));
-    }
+fn assignment_validation_errors(a: &LineItemAttrs, score: f64, title_blank_change: bool) -> Vec<FieldError> {
+    let mut errs = Vec::new();
     if let (Some(u), Some(d)) = (a.start_date_time, a.end_date_time)
         && u > d
     {
-        return Err(Fallback("AGS line item create date ordering validation"));
+        errs.push(("due_at", ("must be between availability dates", "must be between availability dates")));
     }
+    if score.trunc() < 0.0 {
+        errs.push((
+            "points_possible",
+            (
+                "The value of possible points for this assignment must be zero or greater.",
+                "The value of possible points for this assignment must be zero or greater.",
+            ),
+        ));
+    } else if score.trunc() >= 1_000_000_000.0 {
+        errs.push((
+            "points_possible",
+            (
+                "The value of possible points for this assignment cannot exceed 999999999.",
+                "The value of possible points for this assignment cannot exceed 999999999.",
+            ),
+        ));
+    }
+    if a.label.as_deref().unwrap_or_default().chars().count() > 255 {
+        errs.push((
+            "title",
+            ("The title cannot be longer than 255 characters", "The title cannot be longer than 255 characters"),
+        ));
+    }
+    if title_blank_change {
+        errs.push(("title", BLANK));
+    }
+    errs
+}
+
+/// The assignment validations the port doesn't run: each falls back, before any write.
+async fn assignment_checks(call: &ServiceCall, adv: &Advantage) -> Result<store::CourseWriteMeta, Fallback> {
+    let pool = &call.pool;
+    let course = &adv.course;
     let cmeta = store::course_write_meta(pool, course.id).await?;
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         return Err(Fallback("AGS line item create grading periods"));
@@ -358,7 +469,7 @@ async fn create_assignment(
     }
     // `infer_all_day` reads `Time.zone` (`time_zone_edited` stays nil)
     let title = a.label.as_deref().unwrap_or_default();
-    let cmeta = assignment_checks(call, adv, a, a.score_maximum).await?;
+    let cmeta = assignment_checks(call, adv).await?;
     let created_broadcast = if store::assignment_created_may_dispatch(pool, &cmeta, true).await? {
         crate::notifications::plan_assignment(
             pool,

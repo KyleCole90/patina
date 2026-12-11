@@ -43,16 +43,16 @@ async fn action(call: &ServiceCall, kind: &str, raw_id: &str, feature: &str) -> 
         rows::context_by_lti_context_id(pool, if kind == "Course" { "courses" } else { "accounts" }, raw_id).await?
     };
     let Some(id) = id else {
-        return Err(Fallback("LTI feature flags context not found"));
+        return Ok(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key"));
     };
     let (course_id, account_id, root_account_id, deleted) = if kind == "Course" {
         let Some(c) = db::find_course(pool, id).await? else {
-            return Err(Fallback("LTI feature flags context not found"));
+            return Ok(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key"));
         };
         (Some(c.id), c.account_id, c.root_account_id, c.workflow_state == "deleted")
     } else {
         let Some(a) = db::find_account(pool, id).await? else {
-            return Err(Fallback("LTI feature flags context not found"));
+            return Ok(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key"));
         };
         let root = if a.is_root() { a.id } else { a.root_account_id.unwrap_or(a.id) };
         (None, a.id, root, a.workflow_state == "deleted")

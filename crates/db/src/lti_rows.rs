@@ -277,7 +277,7 @@ pub async fn list_active_tools_only_for(
         "SELECT {TOOL_COLUMNS} FROM public.context_external_tools
          WHERE context_type = $1 AND context_id = $2
            AND workflow_state NOT IN ('deleted', 'disabled')
-         ORDER BY id ASC"
+         ORDER BY name, id"
     ))
     .bind(context_type)
     .bind(context_id)
@@ -1978,7 +1978,7 @@ pub async fn user_lti_role_facts(
             INNER JOIN public.accounts a ON a.id = au.account_id
             WHERE au.user_id = $1 AND au.workflow_state = 'active'
               AND a.name = 'Site Admin' AND a.workflow_state = 'active'
-              AND a.parent_account_id IS NULL AND a.root_account_id IS NULL
+              AND a.parent_account_id IS NULL AND (a.root_account_id IS NULL OR a.root_account_id = 0)
         )",
     )
     .bind(user_id)
@@ -2015,7 +2015,7 @@ pub async fn user_lti_role_facts(
         has_context_account_admin,
         is_site_admin,
         root_active_enrollment_types,
-        has_root_account_admin,
+        has_root_account_admin: has_root_account_admin || is_site_admin,
     })
 }
 
@@ -2334,4 +2334,179 @@ pub async fn account_sis_source_id(pool: &PgPool, account_id: i64) -> Result<Opt
         .fetch_optional(pool)
         .await
         .map(Option::flatten)
+}
+
+/// `Lti::Registration#lock_deploying?`.
+pub async fn registration_locks_deploying(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar("SELECT lock_deploying FROM public.lti_registrations WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(false))
+}
+
+/// `ContextExternalTool.active.where(root_account: root).find_by(consumer_key: key)&.shared_secret`.
+pub async fn find_active_tool_secret_by_consumer_key(
+    pool: &PgPool,
+    root_account_id: i64,
+    consumer_key: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT shared_secret FROM public.context_external_tools
+         WHERE workflow_state <> 'deleted' AND root_account_id = $1 AND consumer_key = $2
+         LIMIT 1",
+    )
+    .bind(root_account_id)
+    .bind(consumer_key)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Account#uuid` for `SiteAdminClientCredentialsProvider`.
+pub async fn account_uuid(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<String>>(
+        "SELECT uuid FROM public.accounts WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten())
+}
+
+/// `DeveloperKey#internal_service` for `Lti::Concerns::ParentFrame`.
+pub async fn developer_key_is_internal_service(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT internal_service FROM public.developer_keys WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(false))
+}
+
+/// `Lti::MessageHandler.find(id).tool_proxy` -> `Option<Option<guid>>`.
+pub async fn tool_proxy_guid_by_message_handler(
+    pool: &PgPool,
+    handler_id: i64,
+) -> Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT tp.guid FROM public.lti_message_handlers mh
+         LEFT JOIN public.lti_tool_proxies tp ON tp.id = mh.tool_proxy_id
+         WHERE mh.id = $1",
+    )
+    .bind(handler_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Lti::ToolProxy.find(id).guid`.
+pub async fn tool_proxy_guid_by_id(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT guid FROM public.lti_tool_proxies WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `Lti::ResourceLink.create_with(context, tool, custom, url, title)` returning `lookup_uuid::text`.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_context_link(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    tool_id: i64,
+    root_account_id: i64,
+    url: Option<&str>,
+    title: Option<&str>,
+    custom: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.lti_resource_links
+           (created_at, updated_at, context_external_tool_id, workflow_state, root_account_id,
+            context_id, context_type, custom, lookup_uuid, resource_link_uuid, url, title)
+         VALUES ($1, $1, $2, 'active', $3, $4, $5, $6::jsonb, gen_random_uuid(), gen_random_uuid(), $7, $8)
+         RETURNING lookup_uuid::text",
+    )
+    .bind(now)
+    .bind(tool_id)
+    .bind(root_account_id)
+    .bind(context_id)
+    .bind(context_type)
+    .bind(custom)
+    .bind(url)
+    .bind(title)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Lti::QuizzesNextHelper.unavailable_for_students?` enrollment check (returns true if launch IS allowed).
+pub async fn quizzes_next_has_allowed_enrollment(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+    allow_completed: bool,
+) -> Result<bool, sqlx::Error> {
+    if allow_completed {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM public.enrollments e
+                WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted'
+                  AND (
+                    e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
+                    OR (
+                      e.type IN ('StudentEnrollment', 'StudentViewEnrollment', 'ObserverEnrollment')
+                      AND e.workflow_state IN ('active', 'completed')
+                    )
+                  )
+            )",
+        )
+        .bind(course_id)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM public.enrollments e
+                LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+                WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted'
+                  AND (
+                    e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
+                    OR (
+                      e.type IN ('StudentEnrollment', 'StudentViewEnrollment', 'ObserverEnrollment')
+                      AND es.state = 'active'
+                    )
+                  )
+            )",
+        )
+        .bind(course_id)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+    }
+}
+
+/// `User#roles(root_account).include?("admin")` (`AccountUser` on root, subaccount, or site_admin).
+pub async fn has_account_admin_role(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM public.account_users au
+            INNER JOIN public.accounts a ON a.id = au.account_id
+            WHERE au.user_id = $1 AND au.workflow_state = 'active'
+              AND (
+                a.id = $2 OR a.root_account_id = $2
+                OR (a.name = 'Site Admin' AND a.workflow_state = 'active'
+                    AND a.parent_account_id IS NULL AND a.root_account_id IS NULL)
+              )
+        )",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await
 }

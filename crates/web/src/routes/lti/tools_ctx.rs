@@ -31,11 +31,10 @@ fn refuse(call: &Call, json: bool, at: ErrorAt) -> Outcome {
 }
 
 /// `require_context` for a group: `api_find(Group.active, ...)`.
-async fn group(e: &Env<'_>, raw: &str, json: bool) -> Result<Result<canvas_db::lti_rows::GroupRow, Outcome>, Fallback> {
+async fn group(e: &Env<'_>, raw: &str) -> Result<Result<canvas_db::lti_rows::GroupRow, Outcome>, Fallback> {
     let gid = e.local_id(path_id(raw)?)?;
     match canvas_db::lti_rows::find_group(e.pool, gid).await?.filter(|g| g.workflow_state != "deleted") {
         Some(g) => Ok(Ok(g)),
-        None if json => Ok(Err(Err(Fallback("external_tools group 404 as JSON")))),
         None => Ok(Err(Err(Fallback::not_found_at(ErrorAt::default())))),
     }
 }
@@ -49,7 +48,7 @@ pub async fn group_launch(State(app): State<AppState>, Path(p): Path<Vec<(String
     let post = req.method() == axum::http::Method::POST;
     let run = move |call: Call| async move {
         let e = Env::new(&call).await?;
-        let g = match group(&e, &raw, json).await? {
+        let g = match group(&e, &raw).await? {
             Ok(g) => g,
             Err(o) => return o,
         };
@@ -79,7 +78,7 @@ pub async fn group_write(State(app): State<AppState>, Path((raw, raw_tool)): Pat
             return Ok(res);
         }
         let e = Env::new(&call).await?;
-        let g = match group(&e, &raw, json).await? {
+        let g = match group(&e, &raw).await? {
             Ok(g) => g,
             Err(o) => return o,
         };
@@ -88,7 +87,7 @@ pub async fn group_write(State(app): State<AppState>, Path((raw, raw_tool)): Pat
         }
         let tid = e.local_id(path_id(&raw_tool)?)?;
         if canvas_db::lti_rows::find_active_tool_in_context(e.pool, "Group", g.id, tid).await?.is_none() {
-            return Err(Fallback("external_tools group tool 404 as JSON"));
+            return e.render(ApiError::NotFound);
         }
         Err(Fallback("external_tools update or destroy in a group"))
     })
@@ -108,7 +107,7 @@ pub async fn group_create(State(app): State<AppState>, Path(raw): Path<String>, 
             return Err(Fallback::unauthorized_at(ErrorAt { no_context: true, ..ErrorAt::default() }));
         }
         let e = Env::new(&call).await?;
-        let g = match group(&e, &raw, json).await? {
+        let g = match group(&e, &raw).await? {
             Ok(g) => g,
             Err(o) => return o,
         };
@@ -128,6 +127,7 @@ pub async fn account_launch(State(app): State<AppState>, Path(p): Path<Vec<(Stri
     let post = req.method() == axum::http::Method::POST;
     // `show`: an HTML launch
     if let Some(tool_id) = tool_id.filter(|_| !json && !post && !req.uri().path().ends_with("/resource_selection")) {
+        let headers = req.headers().clone();
         return crate::page::serve(app, req, move |req| async move {
             let pool = req.ctx.app.db.default_pool();
             let shard = canvas_db::default_shard_id(pool).await?;
@@ -141,16 +141,13 @@ pub async fn account_launch(State(app): State<AppState>, Path(p): Path<Vec<(Stri
             if req.ctx.login.is_none() {
                 return Err(Fallback::unauthorized_at(ErrorAt::new("Account", id.local(), None)));
             }
-            super::launches::account_show_html(req, id.local(), tool_id).await
+            super::launches::account_show_html_with_headers(req, id.local(), tool_id, &headers).await
         })
         .await;
     }
     let run = move |call: Call| async move {
         let e = Env::new(&call).await?;
         let Some(acc) = e.find_account(path_id(&raw)?).await? else {
-            if json {
-                return Err(Fallback("external_tools account 404 as JSON"));
-            }
             return Err(Fallback::not_found_at(ErrorAt::default()));
         };
         if call.ctx.login.is_none() {
@@ -168,19 +165,18 @@ pub async fn account_launch(State(app): State<AppState>, Path(p): Path<Vec<(Stri
     api::serve(app, req, run).await
 }
 
-/// `GET /api/lti/accounts/:account_id/jwt_token`: the account, then
-/// `require_user` (`require_access_to_context`); the launch is Rails'.
+/// `GET /api/lti/accounts/:account_id/jwt_token`.
 pub async fn account_jwt_token(State(app): State<AppState>, Path(raw): Path<String>, req: Request) -> Response {
     api::serve(app, req, move |call| async move {
         let e = Env::new(&call).await?;
-        if e.find_account(path_id(&raw)?).await?.is_none() {
+        let Some(acc) = e.find_account(path_id(&raw)?).await? else {
             return e.render(ApiError::NotFound);
-        }
+        };
         // `require_access_to_context`: a bare 401, without `no-store`
         if call.ctx.login.is_none() {
             return Ok(call.error(ApiError::Unauthenticated));
         }
-        Err(Fallback("external_tools#jwt_token in an account"))
+        super::launches::jwt_token::jwt_token(&e, super::ContextKind::Account(acc)).await
     })
     .await
 }

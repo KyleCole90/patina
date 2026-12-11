@@ -18,6 +18,11 @@ use crate::AppState;
 use crate::api::{Fallback, Param};
 
 const EULA_USER: &str = "https://purl.imsglobal.org/spec/lti/scope/eula/user";
+const EULA_DEPLOYMENT: &str = "https://purl.imsglobal.org/spec/lti/scope/eula/deployment";
+
+pub async fn update_tool_eula(State(app): State<AppState>, Path(tool_id): Path<String>, req: Request) -> Response {
+    cache_headers(serve_lti_service(app, req, move |call| async move { update_deployment_action(&call, &tool_id).await }).await)
+}
 
 pub async fn create_acceptance(State(app): State<AppState>, Path(tool_id): Path<String>, req: Request) -> Response {
     cache_headers(serve_lti_service(app, req, move |call| async move { create_action(&call, &tool_id).await }).await)
@@ -27,15 +32,18 @@ pub async fn delete_acceptances(State(app): State<AppState>, Path(tool_id): Path
     cache_headers(serve_lti_service(app, req, move |call| async move { delete_action(&call, &tool_id).await }).await)
 }
 
-/// The before_actions shared by the user actions, in order.
-async fn check(call: &ServiceCall, raw_tool_id: &str) -> Result<Result<(AuthedKey, ToolContext), Response>, Fallback> {
+/// The before_actions shared by the EULA actions, in order.
+async fn check(call: &ServiceCall, raw_tool_id: &str, scope: &'static str) -> Result<Result<(AuthedKey, ToolContext), Response>, Fallback> {
     let Some(t) = advantage::tool_context(call, raw_tool_id).await? else {
         return Ok(Err(render_error(StatusCode::NOT_FOUND, "not_found", "not found")));
     };
     if !advantage::root_flag(call, t.root_account_id, "lti_asset_processor").await? {
-        return Err(Fallback("EULA service with lti_asset_processor off (not_found)"));
+        return Ok(Err(call.json(
+            StatusCode::NOT_FOUND,
+            json!({ "errors": [{ "message": "An error occurred.", "error_code": "not_found" }] }),
+        )));
     }
-    let key = match advantage::authenticate(call, all_of(&[EULA_USER])).await? {
+    let key = match advantage::authenticate(call, all_of(&[scope])).await? {
         Ok(k) => k,
         Err(res) => return Ok(Err(res)),
     };
@@ -48,35 +56,87 @@ async fn check(call: &ServiceCall, raw_tool_id: &str) -> Result<Result<(AuthedKe
     Ok(Ok((key, t)))
 }
 
-fn str_param<'a>(call: &'a ServiceCall, k: &str) -> Result<&'a str, Fallback> {
+async fn update_deployment_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response, Fallback> {
+    let (_, t) = match check(call, raw_tool_id, EULA_DEPLOYMENT).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let required = match call.params.value("eulaRequired") {
+        None | Some(Param::Null) => {
+            return Ok(call.json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": [{ "message": "eulaRequired is missing" }] }),
+            ));
+        }
+        Some(Param::Str(s)) if s.is_empty() => {
+            return Ok(call.json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": [{ "message": "eulaRequired is missing" }] }),
+            ));
+        }
+        Some(p) => p.ar_bool().unwrap_or(true),
+    };
+    let blank = |s: &Option<String>| s.as_deref().is_some_and(|s| s.trim().is_empty());
+    if blank(&t.tool.url) || blank(&t.tool.domain) {
+        return Err(Fallback("EULA tool update infer_defaults"));
+    }
+    let now = call.now_naive();
+    if rows::update_tool_eula_required(&call.pool, t.tool.id, required, now).await? {
+        if let (Some(ct), Some(cid)) = (t.tool.context_type.as_deref(), t.tool.context_id) {
+            canvas_db::lti_rows::touch_context(&call.pool, ct, cid, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+    }
+    Ok(call.json(StatusCode::OK, json!({ "eulaRequired": required })))
+}
+
+fn param_missing_resp(call: &ServiceCall, k: &str) -> Response {
+    call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": format!("{k} is missing") }] }))
+}
+
+fn require_str_param<'a>(call: &'a ServiceCall, k: &str) -> Result<Result<&'a str, Response>, Fallback> {
     match call.params.value(k) {
-        Some(Param::Str(s)) if !s.is_empty() => Ok(s),
-        _ => Err(Fallback("EULA param missing or not a string")),
+        None | Some(Param::Null) => Ok(Err(param_missing_resp(call, k))),
+        Some(Param::Str(s)) if s.is_empty() => Ok(Err(param_missing_resp(call, k))),
+        Some(Param::Str(s)) => Ok(Ok(s)),
+        Some(_) => Err(Fallback("EULA param not a string")),
     }
 }
 
 async fn create_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response, Fallback> {
-    let (_, t) = match check(call, raw_tool_id).await? {
+    let (_, t) = match check(call, raw_tool_id, EULA_USER).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
     // `validate_user`: an active user with this LTI id in the tool context's root account
-    let lti_id = str_param(call, "userId")?;
+    let lti_id = match require_str_param(call, "userId")? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
     let user = rows::active_user_by_lti_id(&call.pool, lti_id).await?;
     let shard = call.default_shard().await?;
     let global_root = shard * canvas_core::id::IDS_PER_SHARD + t.root_account_id;
     let Some((user_id, _)) = user.filter(|(_, roots)| roots.iter().any(|r| *r == t.root_account_id || *r == global_root)) else {
         return Ok(render_error(StatusCode::NOT_FOUND, "not_found", "not found"));
     };
-    // `validate_timestamp`: `Time.zone.iso8601`; only full RFC 3339 times are modeled
-    let raw_ts = str_param(call, "timestamp")?;
+    // `validate_timestamp`: `Time.zone.iso8601`
+    let raw_ts = match require_str_param(call, "timestamp")? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
     let Ok(ts) = DateTime::parse_from_rfc3339(raw_ts) else {
-        return Err(Fallback("EULA timestamp outside RFC 3339"));
+        return Ok(render_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "A valid ISO8601 timestamp must be provided",
+        ));
     };
     let ts = ts.with_timezone(&Utc).naive_utc();
     let accepted = match call.params.value("accepted") {
-        Some(Param::Bool(b)) => *b,
-        _ => return Err(Fallback("EULA accepted not a boolean")),
+        None | Some(Param::Null) => return Ok(param_missing_resp(call, "accepted")),
+        Some(Param::Str(s)) if s.is_empty() => return Ok(param_missing_resp(call, "accepted")),
+        Some(p) => p.ar_bool().unwrap_or(true),
     };
     if rows::eula_acceptance_since(&call.pool, user_id, t.tool.id, ts).await? {
         return Ok(call.json(StatusCode::CONFLICT, json!({ "error": "timestamp older than latest" })));
@@ -93,7 +153,7 @@ async fn create_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
 }
 
 async fn delete_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response, Fallback> {
-    let (_, t) = match check(call, raw_tool_id).await? {
+    let (_, t) = match check(call, raw_tool_id, EULA_USER).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };

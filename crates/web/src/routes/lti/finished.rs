@@ -31,10 +31,7 @@ pub async fn group_finished(State(app): State<AppState>, Path((id, _tool)): Path
 /// `external_tools/finished.html.erb`
 fn content(req: &page::Req, locale: &str) -> Result<String, Fallback> {
     let param = |k: &str| -> Result<Option<String>, Fallback> {
-        match req.params.value(k) {
-            None => Ok(None),
-            Some(v) => v.text().map(|s| Some(s.to_string())).ok_or(Fallback("finished non-string message param")),
-        }
+        Ok(req.params.value(k).map(super::ags_writes::ruby_param_to_s))
     };
     let body = match param("lti_errormsg")? {
         Some(err) => {
