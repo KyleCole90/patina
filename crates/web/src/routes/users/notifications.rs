@@ -16,7 +16,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::UserId;
 use serde_json::{Map, Value, json};
 
-use super::{Outcome, Perm, parse_local_id, parse_user_param, require_user, unauthorized};
+use super::{Outcome, Perm, require_user, unauthorized};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
 
@@ -282,14 +282,14 @@ async fn load_cc(
     user_id_raw: &str,
     lookup: &CcLookup,
 ) -> Result<Result<(i64, db::CommChannelRow), Response>, Fallback> {
-    let target_id = parse_user_param(user_id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(Err(call.error(ApiError::NotFound)));
     }
     let cc = match lookup {
         CcLookup::ById(raw) => {
-            let cc_id = parse_local_id(raw)?;
+            let cc_id = super::find_id(raw)?;
             db::find_unretired_cc_by_id(pool, target_id, cc_id).await?
         }
         CcLookup::ByAddress(cc_type, address) => {

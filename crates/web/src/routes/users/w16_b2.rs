@@ -18,10 +18,7 @@ use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, UserId};
 use serde_json::{Map, Value, json};
 
-use super::{
-    Perm, decode_prefs_hash, parse_local_id, parse_user_param, pref_hash_get, pref_hash_set,
-    require_user, unauthorized,
-};
+use super::{Perm, decode_prefs_hash, pref_hash_get, pref_hash_set, require_user, unauthorized};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::page::error_pages::ErrorAt;
@@ -270,7 +267,7 @@ pub async fn communication_update(State(app): State<AppState>, req: Request) -> 
                     super::profile_api::sync_fresh_session(&call, &mut res).await?;
                     return Ok(res);
                 }
-                return Err(Fallback("profile#communication_update non-xhr RecordInvalid"));
+                return Err(Fallback::RECORD_INVALID);
             }
             let now = call.ctx.clock.now_naive();
             for notif in &matching {
@@ -299,7 +296,7 @@ pub async fn admin_split(
 
 async fn admin_split_page(req: Req, user_id_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let target_id = parse_local_id(&user_id_raw)?;
+    let target_id = super::find_id(&user_id_raw)?;
     let pool = req.ctx.app.db.default_pool();
     let Some(target) = db::find_user(pool, target_id).await? else {
         return Err(Fallback::NOT_FOUND);
@@ -401,7 +398,7 @@ async fn user_graded_submissions_action(call: Call, id_raw: String) -> Result<Re
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));

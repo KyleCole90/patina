@@ -46,24 +46,9 @@ fn truthy(v: Option<&str>) -> bool {
     matches!(v.map(str::trim), Some("1" | "true" | "yes" | "on" | "t" | "y"))
 }
 
-/// `EmailAddressValidator.valid?` for plain addresses; anything unusual
-/// stays in Rails.
+/// `EmailAddressValidator.valid?`; the shapes Mail decides stay in Rails.
 fn email_valid(s: &str) -> Result<bool, Fallback> {
-    let Some((local, domain)) = s.split_once('@') else {
-        return Ok(false);
-    };
-    let local_ok = !local.is_empty() && local.chars().all(|c| c.is_ascii_alphanumeric() || "._%+-".contains(c));
-    let domain_ok = domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && domain.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c));
-    if local_ok && domain_ok {
-        Ok(true)
-    } else if s.chars().any(char::is_whitespace) || s.matches('@').count() > 1 || local.is_empty() || domain.is_empty() {
-        Ok(false)
-    } else {
-        Err(Fallback("users#create unusual email address"))
-    }
+    super::email_address_valid(s).ok_or(Fallback("users#create unusual email address"))
 }
 
 pub(super) fn yaml_time(t: NaiveDateTime) -> YamlTime {
@@ -95,7 +80,7 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         None => call.ctx.domain_root_account.id,
         Some(raw) => {
             let raw = raw.trim_end_matches(".json");
-            let aid = if raw == "self" { call.ctx.domain_root_account.id } else { super::parse_local_id(raw)? };
+            let aid = if raw == "self" { call.ctx.domain_root_account.id } else { super::api_find_account(&call.ctx, raw).await? };
             match canvas_db::users_rows::account_root_and_settings(pool, aid).await? {
                 Some((r, _)) => r,
                 None => return Ok(call.error(ApiError::NotFound)),

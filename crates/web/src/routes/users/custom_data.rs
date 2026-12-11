@@ -14,10 +14,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
 use serde_json::{Map, Value, json};
 
-use super::{
-    Outcome, Perm, fmt_time, opt_time, parse_local_id, parse_user_param, require_user,
-    unauthorized,
-};
+use super::{Outcome, Perm, fmt_time, opt_time, require_user, unauthorized};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 
@@ -202,7 +199,7 @@ async fn get_data_action(call: Call, user_id_raw: String, scope: Option<String>)
         Ok(ns) => ns,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&user_id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -247,7 +244,7 @@ async fn set_data_action(call: Call, user_id_raw: String, scope: Option<String>)
         Ok(ns) => ns,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&user_id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -308,7 +305,7 @@ async fn delete_data_action(call: Call, user_id_raw: String, scope: Option<Strin
         Ok(ns) => ns,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&user_id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -371,7 +368,7 @@ async fn comm_messages_index_action(call: Call) -> Outcome {
     let Some(raw_uid) = call.params.get("user_id").filter(|s| !s.is_empty()) else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let target_id = parse_user_param(raw_uid, me)?;
+    let target_id = super::api_find_user(&call.ctx, raw_uid).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -717,8 +714,8 @@ pub async fn html_message(
 
 async fn html_message_action(call: Call, user_id_raw: String, message_id_raw: String) -> Outcome {
     let me = super::require_session_user(&call).await?;
-    let target_id = parse_user_param(&user_id_raw, me)?;
-    let msg_id = parse_local_id(&message_id_raw)?;
+    let target_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
+    let msg_id = super::find_id(&message_id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -804,7 +801,7 @@ async fn create_message_action(call: Call, user_id_raw: String, xhr: bool) -> Ou
             false,
         );
     }
-    let target_id = parse_user_param(&user_id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     if db::find_user(pool, target_id).await?.is_none() {
         return Err(Fallback::NOT_FOUND);
     }

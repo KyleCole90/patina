@@ -17,7 +17,6 @@ use canvas_policy::Policy;
 use chrono::{NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
-use super::parse_local_id;
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::{self, AccountShell, Crumb, Page, Req, Shell, assets, nav};
@@ -144,7 +143,7 @@ async fn content_shares_page(mut req: Req, headers: axum::http::HeaderMap) -> Re
 async fn admin_merge_page(mut req: Req, user_id_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let target_id = parse_local_id(&user_id_raw)?;
+    let target_id = super::find_id(&user_id_raw)?;
     let pool = req.ctx.app.db.default_pool();
     if db::find_user(pool, target_id).await?.is_none() {
         return Err(Fallback::NOT_FOUND);
@@ -851,7 +850,7 @@ async fn user_messages_page(req: Req, user_id_raw: String, headers: axum::http::
 async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<String>, _headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let target_id = parse_local_id(&user_id_raw)?;
+    let target_id = super::api_find_user(&req.ctx, &user_id_raw).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
@@ -897,7 +896,7 @@ async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<
     };
     let messages = if let Some(raw) = show.as_deref() {
         // `@context.messages.find(params[:id])`
-        let id = parse_local_id(raw)?;
+        let id = super::find_id(raw)?;
         let Some(m) = db::user_message(pool, target_id, id).await? else {
             return Err(Fallback::NOT_FOUND);
         };
@@ -1309,8 +1308,8 @@ async fn teacher_activity_page(
 ) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let teacher_id = parse_local_id(&raw_user)?;
-    let course_id = parse_local_id(&raw_course)?;
+    let teacher_id = super::find_id(&raw_user)?;
+    let course_id = super::find_id(&raw_course)?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
@@ -1613,8 +1612,8 @@ async fn teacher_activity_student_page(
 ) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let teacher_id = parse_local_id(&raw_user)?;
-    let student_id = parse_local_id(&raw_student)?;
+    let teacher_id = super::find_id(&raw_user)?;
+    let student_id = super::find_id(&raw_student)?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();

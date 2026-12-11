@@ -18,11 +18,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::UserId;
 use serde_json::{Map, Value, json};
 
-use super::{
-    Outcome, Perm, check_limited_access_for_students, decode_prefs_hash, get_user_pref,
-    param_to_bool, parse_local_id, parse_user_param, pref_hash_get, pref_hash_set, require_user,
-    ruby_array, set_user_pref, unauthorized, yaml_hash_to_json, yaml_truthy,
-};
+use super::{Outcome, Perm, check_limited_access_for_students, decode_prefs_hash, get_user_pref, param_to_bool, pref_hash_get, pref_hash_set, require_user, ruby_array, set_user_pref, unauthorized, yaml_hash_to_json, yaml_truthy};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 
@@ -240,7 +236,7 @@ async fn get_custom_colors_action(call: Call, id_raw: String) -> Outcome {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -266,7 +262,7 @@ async fn get_custom_color_action(call: Call, id_raw: String, asset_string: Strin
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -314,7 +310,7 @@ async fn set_custom_color_action(call: Call, id_raw: String, asset_string: Strin
     if let Some(res) = check_limited_access_for_students(&call, me).await? {
         return Ok(res);
     }
-    let target_id = parse_user_param(&id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -340,10 +336,8 @@ async fn set_custom_color_action(call: Call, id_raw: String, asset_string: Strin
         return Ok(call.error(ApiError::NotFound));
     };
     let ctx_id = match prefix {
-        "course" | "group" | "user" | "account" => match parse_local_id(raw_ctx_id) {
-            Ok(id) => id,
-            Err(_) => return Ok(call.error(ApiError::NotFound)),
-        },
+        // `where(id:)`
+        "course" | "group" | "user" | "account" => super::where_id(raw_ctx_id),
         _ => return Ok(call.error(ApiError::NotFound)),
     };
     if !db::context_exists_by_asset_string(pool, prefix, ctx_id).await? {
@@ -398,7 +392,7 @@ async fn get_settings_action(call: Call, id_raw: String) -> Outcome {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -445,7 +439,7 @@ async fn put_settings_action(call: Call, id_raw: String) -> Outcome {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -492,7 +486,7 @@ async fn set_text_editor_preference_action(call: Call, id_raw: String) -> Outcom
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -542,7 +536,7 @@ async fn set_files_ui_version_preference_action(call: Call, id_raw: String) -> O
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -591,7 +585,7 @@ async fn get_tutorial_statuses_action(call: Call, id_raw: String) -> Outcome {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -615,7 +609,7 @@ async fn set_tutorial_status_action(call: Call, id_raw: String, page_name: Strin
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));

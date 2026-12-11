@@ -76,7 +76,7 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
     // `require_registered_user`
     if user.workflow_state != "registered" {
         if !json_format {
-            return Err(Fallback("profile#update registration_incomplete HTML"));
+            return Err(Fallback::REGISTRATION_INCOMPLETE);
         }
         return Ok(call.error(api::ApiError::Json(
             StatusCode::UNAUTHORIZED,
@@ -91,7 +91,9 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
     }
     if call.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
         let locale = super::profile_api::effective_locale(&call).await?;
-        return super::password_session_redirect_call(&call, &headers, "/profile", &locale);
+        // `store_location` on a PUT reads the `Referer`
+        let referer = headers.get(axum::http::header::REFERER).and_then(|v| v.to_str().ok());
+        return super::password_session_redirect_call(&call, &headers, referer, &locale);
     }
     let now = call.ctx.clock.now_naive();
 
@@ -234,13 +236,7 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
         }
     }
     if sortable.is_none() {
-        // `last_name_first(name, sortable_name_was)`: a multi-word prior
-        // surname steers `name_parts`, which this port doesn't model
-        let prior = user.sortable_name.as_deref().and_then(|sn| canvas_serializers::user::name_parts(Some(sn), true).1);
-        if prior.is_some_and(|p| p.split_whitespace().count() > 1) {
-            return Err(Fallback("profile#update name with multi-word prior surname"));
-        }
-        sortable = Some(super::profile_api::sortable_name_of(name.as_deref()));
+        sortable = Some(canvas_serializers::user::last_name_first(name.as_deref(), user.sortable_name.as_deref(), true));
     }
     let now_vals: [(&str, bool); 7] = [
         ("name", name != user.name),

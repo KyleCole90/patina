@@ -21,7 +21,6 @@ use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::{Map, Value, json};
 
-use super::parse_local_id;
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::error_pages::ErrorAt;
@@ -250,7 +249,7 @@ async fn show_page(
     let include_deleted = req.params.value("include_deleted_users").is_some_and(super::param_to_bool);
     // the page reads the viewer's course nicknames itself (`long_name`)
     let shell = Shell::load_k5_nicknames(&req).await?;
-    let target_id = parse_local_id(&raw_id)?;
+    let target_id = super::api_find_user(&req.ctx, &raw_id).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let root_id = shell.root.id;

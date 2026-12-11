@@ -45,7 +45,7 @@ async fn profile_observees_page(mut req: Req, headers: axum::http::HeaderMap) ->
     let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
     if db::find_user(pool, shell.user.id).await?.is_none_or(|u| u.workflow_state != "registered") {
-        return Err(Fallback("profile#observees unregistered user"));
+        return Err(Fallback::REGISTRATION_INCOMPLETE);
     }
     if shell.fake_student() {
         return super::reject_student_view_page(&req, &shell, &headers).await;

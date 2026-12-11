@@ -26,6 +26,7 @@ pub(crate) use profile_settings::{other_profile_form, own_profile_main};
 pub(crate) use extra_actions::{become_user_redirect, become_user_redirect_at};
 mod profile_update;
 mod show_page;
+pub(crate) mod user_list;
 pub(crate) mod user_list_v1;
 pub(crate) use profile_api::user_list_v1_preferred as profile_api_user_list_preferred;
 mod w16_routes;
@@ -36,7 +37,6 @@ mod fuc_tail3;
 use axum::Router;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::users_rows as db;
 use canvas_flags::{Env, Target};
@@ -392,10 +392,8 @@ pub(crate) async fn require_session_user(call: &Call) -> Result<i64, Fallback> {
     let Some(login) = &call.ctx.login else {
         return Err(Fallback::LOGIN_REQUIRED);
     };
-    // a web route's login is the session's ([`crate::ctx::Ctx::user_id`])
-    if call.ctx.api && !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("API token on a session-user action"));
-    }
+    // a web route's login is the session's ([`crate::ctx::Ctx::user_id`]);
+    // under /api/ `load_pseudonym_from_access_token` took the token's
     if login.pseudonym.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);
     }
@@ -427,23 +425,39 @@ pub(crate) fn unauthorized(call: &Call) -> Response {
     })
 }
 
-/// Parse a local integer ID (falling back on cross-shard or SIS/non-numeric IDs).
-pub(crate) fn parse_local_id(raw: &str) -> Result<i64, Fallback> {
-    if raw.starts_with("sis_") || raw.starts_with("hex:") {
-        return Err(Fallback("sis or special id lookup"));
-    }
-    let id = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw));
-    id.ok_or(Fallback("non-numeric id"))
+/// `api_find(User, raw)`'s id ([`NO_ROW`] for `RecordNotFound`, so the
+/// caller's lookup misses): SIS and `uuid:` ids are looked up, `self` is the
+/// current user.
+pub(crate) async fn api_find_user(ctx: &crate::ctx::Ctx, raw: &str) -> Result<i64, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let me = ctx.login.as_ref().map(|l| l.user.id);
+    Ok(crate::api::find::user_id(pool, ctx.domain_root_account.id, me, raw).await?.unwrap_or(NO_ROW))
 }
 
-/// Parse a `user_id` param: `"self"` -> `me`, numeric -> local id.
-pub(crate) fn parse_user_param(raw: &str, me: i64) -> Result<i64, Fallback> {
-    if raw == "self" {
-        Ok(me)
-    } else {
-        parse_local_id(raw)
-    }
+/// `Model.find(raw)`'s id ([`crate::api::find::find_id`]), [`NO_ROW`] for
+/// `RecordNotFound`.
+pub(crate) fn find_id(raw: &str) -> Result<i64, Fallback> {
+    Ok(crate::api::find::find_id(raw)?.unwrap_or(NO_ROW))
 }
+
+/// `where(id: raw)`'s id ([`crate::api::find::where_id`]), [`NO_ROW`] when no
+/// row can match.
+pub(crate) fn where_id(raw: &str) -> i64 {
+    crate::api::find::where_id(raw).unwrap_or(NO_ROW)
+}
+
+/// `api_find(Course, raw)`'s id, [`NO_ROW`] for `RecordNotFound`.
+pub(crate) async fn api_find_course(ctx: &crate::ctx::Ctx, raw: &str) -> Result<i64, Fallback> {
+    Ok(crate::api::find::course_id_in(ctx, raw).await?.unwrap_or(NO_ROW))
+}
+
+/// `api_find(Account, raw)`'s id (`self`, `site_admin`, `default` too),
+/// [`NO_ROW`] for `RecordNotFound`.
+pub(crate) async fn api_find_account(ctx: &crate::ctx::Ctx, raw: &str) -> Result<i64, Fallback> {
+    Ok(crate::api::find::account_id(ctx, raw).await?.unwrap_or(NO_ROW))
+}
+
+use crate::api::find::NO_ROW;
 
 /// `Array(params[name])`: `name[]` list, else scalar as one item.
 pub(crate) fn ruby_array(params: &Params, name: &str) -> Vec<String> {
@@ -714,13 +728,8 @@ pub(crate) async fn reject_student_view_page(
         "You cannot access this functionality in student view.",
         &[],
     );
-    let mut res = crate::routes::groups_collab::pages::render_unauthorized_message(req, shell, headers, &msg).await?;
-    // the before_action renders before `cache_buster` runs; `set_no_cache_headers`
-    // leaves `no-cache` and no Pragma
-    let h = res.headers_mut();
-    h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
-    h.remove(axum::http::header::PRAGMA);
-    Ok(res)
+    let res = crate::routes::groups_collab::pages::render_unauthorized_message(req, shell, headers, &msg).await?;
+    Ok(crate::routes::auth::login_redirect::halted_before_cache_buster(res))
 }
 
 /// `require_password_session` refusing a session that logged in with a
@@ -730,59 +739,70 @@ pub(crate) fn password_session_redirect(
     headers: &axum::http::HeaderMap,
     locale: &str,
 ) -> Result<Response, Fallback> {
-    use crate::routes::auth::session_cookie::{SessionHash, clean_return_to};
+    use crate::routes::auth::session_cookie::SessionHash;
     let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after);
     let origin = req.base_url();
-    let return_to = clean_return_to(&req.fullpath, &origin).ok_or(Fallback("login redirect return_to"))?;
+    // `store_location`: a GET stores its own fullpath
+    let return_to = crate::routes::auth::session_cookie::clean_return_to(&req.fullpath, &origin);
     let msg = crate::i18n::t(
         locale,
         "application.warnings.please_log_in",
         "For security purposes, please enter your password to continue",
         &[],
     );
-    sess.set_str("return_to", &return_to);
+    set_return_to(&mut sess, return_to);
     sess.flash_keep_set("warning", &msg);
     let mut res = crate::redirect::found(&format!("{origin}/login"));
     res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
     res.extensions_mut().insert(crate::page::FlashSwept);
-    // `cache_buster` ran before the action
-    Ok(crate::routes::auth::login_redirect::no_cache(res))
+    Ok(crate::routes::auth::login_redirect::halted_before_cache_buster(res))
+}
+
+/// `session[:return_to] = clean_return_to(uri)`: nil when it cleans to nothing.
+fn set_return_to(sess: &mut crate::routes::auth::session_cookie::SessionHash, url: Option<String>) {
+    use crate::routes::auth::session_cookie::SessionVal;
+    match url {
+        Some(u) => sess.set_str("return_to", &u),
+        None => sess.set("return_to", SessionVal::Nil),
+    }
 }
 
 /// Same `require_password_session` redirect for `Call`-based handlers.
+/// `uri` is what `store_location` reads: the fullpath of a GET, else the
+/// `Referer`.
 pub(crate) fn password_session_redirect_call(
     call: &Call,
     headers: &axum::http::HeaderMap,
-    fullpath: &str,
+    uri: Option<&str>,
     locale: &str,
 ) -> Result<Response, Fallback> {
-    use crate::routes::auth::session_cookie::{SessionHash, clean_return_to};
+    use crate::routes::auth::session_cookie::SessionHash;
     let key = &call.ctx.app.cookie_key;
     let now = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, call.ctx.session_expire_after);
     let origin = &call.origin;
-    let return_to = clean_return_to(fullpath, origin).ok_or(Fallback("login redirect return_to"))?;
+    let return_to = uri.and_then(|u| crate::routes::auth::session_cookie::clean_return_to(u, origin));
     let msg = crate::i18n::t(
         locale,
         "application.warnings.please_log_in",
         "For security purposes, please enter your password to continue",
         &[],
     );
-    sess.set_str("return_to", &return_to);
+    set_return_to(&mut sess, return_to);
     sess.flash_keep_set("warning", &msg);
     let mut res = crate::redirect::found(&format!("{origin}/login"));
     res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
     res.extensions_mut().insert(crate::page::FlashSwept);
-    Ok(crate::routes::auth::login_redirect::no_cache(res))
+    Ok(crate::routes::auth::login_redirect::halted_before_cache_buster(res))
 }
 
 /// `require_registered_user` refusing an unregistered user on a web route:
 /// the JSON 401 (the HTML `shared/registration_incomplete` page isn't ported).
 pub(crate) fn registration_incomplete(call: &Call, json_format: bool, xhr: bool) -> Result<Response, Fallback> {
     if !json_format {
-        return Err(Fallback("registration_incomplete HTML"));
+        return Err(Fallback::REGISTRATION_INCOMPLETE);
     }
     let res = call.error(ApiError::Json(
         axum::http::StatusCode::UNAUTHORIZED,
@@ -807,4 +827,44 @@ async fn action_not_found(state: axum::extract::State<crate::AppState>, req: axu
         }
     }
     res
+}
+
+/// `EmailAddressValidator.valid?` (`Mail::Address.new(v).address == v` with
+/// a domain), for the shapes checked against Mail 2.9 on a 40k-string
+/// corpus: ASCII without quotes, comments, domain literals or escapes.
+/// `None` for the rest, which Mail decides.
+pub(crate) fn email_address_valid(v: &str) -> Option<bool> {
+    const ATEXT: &[u8] = b"!#$%&'*+-/=?^_`{|}~";
+    let atext = |b: u8| b.is_ascii_alphanumeric() || ATEXT.contains(&b);
+    if !v.is_ascii() || v.bytes().any(|b| matches!(b, b'"' | b'(' | b'[' | b'\\')) {
+        return None;
+    }
+    if v.bytes().any(|b| !atext(b) && b != b'.' && b != b'@') {
+        return Some(false);
+    }
+    // `local@domain`: local is dots and atext with one atext at least
+    // (`local_dot_atom_text`); the domain is too, without a trailing dot
+    let mut parts = v.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Some(false);
+    };
+    Some(local.bytes().any(atext) && domain.bytes().any(atext) && !domain.ends_with('.'))
+}
+
+#[cfg(test)]
+mod email_tests {
+    use super::email_address_valid as v;
+
+    #[test]
+    fn matches_mail_address_on_plain_shapes() {
+        for ok in ["a@b", "a..@b", ".a@.b", "a@b..c", "x+y/z@ex-ample.com", "{a}@b.c"] {
+            assert_eq!(v(ok), Some(true), "{ok}");
+        }
+        for bad in ["a", "", "@b.c", "a@", "a@b.", "a@b@c", "a b@c.d", " a@b.c", "<a@b.c>", "a@b.c,", "...@a"] {
+            assert_eq!(v(bad), Some(false), "{bad}");
+        }
+        for unknown in ["\"a b\"@c", "a(x)@b", "a@[1.2.3.4]", "é@b.c"] {
+            assert_eq!(v(unknown), None, "{unknown}");
+        }
+    }
 }

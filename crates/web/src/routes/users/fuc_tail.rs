@@ -9,7 +9,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
 use serde_json::json;
 
-use super::{Outcome, Perm, parse_user_param, require_user, unauthorized};
+use super::{Outcome, Perm, require_user, unauthorized};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 
@@ -28,7 +28,7 @@ async fn find_and_authorize(call: &Call, raw: &str) -> Result<Result<i64, Respon
         Ok(u) => u,
         Err(res) => return Ok(Err(res)),
     };
-    let target = parse_user_param(raw, me)?;
+    let target = super::api_find_user(&call.ctx, raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if canvas_db::users_rows::find_user(pool, target).await?.is_none() {
         return Ok(Err(call.error(ApiError::NotFound)));

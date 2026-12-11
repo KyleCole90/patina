@@ -19,10 +19,7 @@ use canvas_serializers::{Need, Rows, View};
 use chrono::Duration;
 use serde_json::{Map, Value, json};
 
-use super::{
-    Outcome, Perm, fmt_time, parse_local_id, parse_user_param, require_user, ruby_array,
-    unauthorized,
-};
+use super::{Outcome, Perm, fmt_time, require_user, ruby_array, unauthorized};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 
@@ -212,7 +209,7 @@ async fn resolve_new_link_root_account(call: &Call) -> Result<Result<Option<i64>
         Some("all") => Ok(Ok(None)),
         None => Ok(Ok(Some(call.ctx.domain_root_account.id))),
         Some(raw) => {
-            let aid = parse_local_id(raw)?;
+            let aid = super::api_find_account(&call.ctx, raw).await?;
             let pool = call.ctx.app.db.default_pool();
             if canvas_db::accounts::find(pool, aid).await?.is_none() {
                 return Ok(Err(call.error(ApiError::NotFound)));
@@ -245,6 +242,22 @@ async fn render_observed_users_json(
     for_observers_action: bool,
     primary_user_id: i64,
     admin_ra_filter: Option<&[i64]>,
+) -> Result<Vec<Value>, Fallback> {
+    render_observed_users_json_in(call, me, users_ids, includes, for_observers_action, primary_user_id, admin_ra_filter, false).await
+}
+
+/// `users_json(users, @current_user, session, includes, @domain_root_account)`
+/// when `in_root_account` (the index actions), else `user_json` with no context.
+#[allow(clippy::too_many_arguments)]
+async fn render_observed_users_json_in(
+    call: &Call,
+    me: i64,
+    users_ids: &[i64],
+    includes: &[String],
+    for_observers_action: bool,
+    primary_user_id: i64,
+    admin_ra_filter: Option<&[i64]>,
+    in_root_account: bool,
 ) -> Result<Vec<Value>, Fallback> {
     if users_ids.is_empty() {
         return Ok(vec![]);
@@ -301,16 +314,24 @@ async fn render_observed_users_json(
                 origin,
             };
             let mut out = Vec::with_capacity(users_ids.len());
+            // in the root account an admin sees login and SIS fields
+            let admin = in_root_account && view.user_json_is_admin_account(root_id);
+            if admin && !filtered_includes.is_empty() {
+                return Err(canvas_serializers::Unported("observer users_json admin includes"));
+            }
             for &uid in users_ids {
-                // `user_json(user, @current_user, session)` with no `@context`:
-                // `user_json_is_admin?` is false, so no login or SIS fields
-                let mut obj = view.user_json(&UserArgs {
-                    user: uid,
-                    includes: &filtered_includes,
-                    course: None,
-                    enrollments: None,
-                    excludes: &[],
-                })?;
+                // otherwise `user_json_is_admin?` is false: no login or SIS fields
+                let mut obj = if admin {
+                    view.user_json_in_account(uid, root_id, &[], &[])?
+                } else {
+                    view.user_json(&UserArgs {
+                        user: uid,
+                        includes: &filtered_includes,
+                        course: None,
+                        enrollments: None,
+                        excludes: &[],
+                    })?
+                };
                 if want_lti_id {
                     let v = lti_ids.get(&uid).and_then(|s| s.clone()).map(Value::String).unwrap_or(Value::Null);
                     obj.insert("lti_id".into(), v);
@@ -335,7 +356,7 @@ async fn observees_index_action(call: Call, user_id_raw: String) -> Outcome {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let observer_id = parse_user_param(&user_id_raw, me)?;
+    let observer_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_active_user(pool, observer_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -366,7 +387,7 @@ async fn observees_index_action(call: Call, user_id_raw: String) -> Outcome {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
     let slice = page.slice(&ids);
-    let data = render_observed_users_json(
+    let data = render_observed_users_json_in(
         &call,
         me,
         slice,
@@ -374,6 +395,7 @@ async fn observees_index_action(call: Call, user_id_raw: String) -> Outcome {
         false,
         observer_id,
         admin_ras.as_deref(),
+        true,
     )
     .await?;
     let base = format!("{}/api/v1/users/{user_id_raw}/observees", call.origin);
@@ -386,7 +408,7 @@ async fn observers_index_action(call: Call, user_id_raw: String) -> Outcome {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let student_id = parse_user_param(&user_id_raw, me)?;
+    let student_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_active_user(pool, student_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -410,7 +432,7 @@ async fn observers_index_action(call: Call, user_id_raw: String) -> Outcome {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
     let slice = page.slice(&ids);
-    let data = render_observed_users_json(
+    let data = render_observed_users_json_in(
         &call,
         me,
         slice,
@@ -418,6 +440,7 @@ async fn observers_index_action(call: Call, user_id_raw: String) -> Outcome {
         true,
         student_id,
         admin_ras.as_deref(),
+        true,
     )
     .await?;
     let base = format!("{}/api/v1/users/{user_id_raw}/observers", call.origin);
@@ -430,7 +453,7 @@ async fn observees_show_action(call: Call, user_id_raw: String, observee_id_raw:
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let observer_id = parse_user_param(&user_id_raw, me)?;
+    let observer_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_active_user(pool, observer_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -439,7 +462,7 @@ async fn observees_show_action(call: Call, user_id_raw: String, observee_id_raw:
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    let student_id = parse_user_param(&observee_id_raw, me)?;
+    let student_id = super::api_find_user(&call.ctx, &observee_id_raw).await?;
     if db::find_active_user(pool, student_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }
@@ -464,7 +487,7 @@ async fn observers_show_action(call: Call, user_id_raw: String, observer_id_raw:
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let student_id = parse_user_param(&user_id_raw, me)?;
+    let student_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_active_user(pool, student_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -473,7 +496,7 @@ async fn observers_show_action(call: Call, user_id_raw: String, observer_id_raw:
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    let observer_id = parse_user_param(&observer_id_raw, me)?;
+    let observer_id = super::api_find_user(&call.ctx, &observer_id_raw).await?;
     if db::find_active_user(pool, observer_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }
@@ -498,7 +521,7 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let observer_id = parse_user_param(&user_id_raw, me)?;
+    let observer_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_active_user(pool, observer_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -831,8 +854,8 @@ async fn observees_update_action(call: Call, user_id_raw: String, observee_id_ra
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let observer_id = parse_user_param(&user_id_raw, me)?;
-    let student_id = parse_user_param(&observee_id_raw, me)?;
+    let observer_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
+    let student_id = super::api_find_user(&call.ctx, &observee_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_active_user(pool, observer_id).await?.is_none()
         || db::find_active_user(pool, student_id).await?.is_none()
@@ -887,7 +910,7 @@ async fn observees_destroy_action(call: Call, user_id_raw: String, observee_id_r
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let observer_id = parse_user_param(&user_id_raw, me)?;
+    let observer_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_active_user(pool, observer_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -896,7 +919,7 @@ async fn observees_destroy_action(call: Call, user_id_raw: String, observee_id_r
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    let student_id = parse_user_param(&observee_id_raw, me)?;
+    let student_id = super::api_find_user(&call.ctx, &observee_id_raw).await?;
     if db::find_active_user(pool, student_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }
@@ -962,7 +985,7 @@ async fn require_observer_alert_user(
     me: i64,
     user_id_raw: &str,
 ) -> Result<Result<i64, Response>, Fallback> {
-    let observer_id = parse_user_param(user_id_raw, me)?;
+    let observer_id = super::api_find_user(&call.ctx, user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_user(pool, observer_id).await?.is_none() {
         return Ok(Err(call.error(ApiError::NotFound)));
@@ -1150,7 +1173,7 @@ async fn alerts_by_student_action(call: Call, user_id_raw: String, student_id_ra
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let student_id = parse_local_id(&student_id_raw)?;
+    let student_id = super::find_id(&student_id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let all = db::list_active_observer_alerts_by_student(pool, observer_id, student_id).await?;
     let filtered = if all.is_empty() || !db::users_are_still_linked(pool, observer_id, student_id).await? {
@@ -1217,7 +1240,7 @@ async fn alerts_count_action(call: Call, user_id_raw: String) -> Outcome {
         Err(res) => return Ok(res),
     };
     let student_id = match call.params.get("student_id") {
-        Some(raw) if !raw.is_empty() => Some(parse_local_id(raw)?),
+        Some(raw) if !raw.is_empty() => Some(super::where_id(raw)),
         _ => None,
     };
     let pool = call.ctx.app.db.default_pool();
@@ -1254,7 +1277,7 @@ async fn alerts_update_action(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let alert_id = parse_local_id(&alert_id_raw)?;
+    let alert_id = super::find_id(&alert_id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(mut alert) = db::find_observer_alert(pool, alert_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -1303,7 +1326,7 @@ async fn thresholds_index_action(call: Call, _user_id_raw: String) -> Outcome {
         Err(res) => return Ok(res),
     };
     let student_id = match call.params.get("student_id") {
-        Some(raw) if !raw.is_empty() => Some(parse_local_id(raw)?),
+        Some(raw) if !raw.is_empty() => Some(super::where_id(raw)),
         _ => None,
     };
     let pool = call.ctx.app.db.default_pool();
@@ -1331,7 +1354,7 @@ async fn thresholds_show_action(call: Call, _user_id_raw: String, threshold_id_r
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let tid = parse_local_id(&threshold_id_raw)?;
+    let tid = super::find_id(&threshold_id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(t) = db::find_active_threshold(pool, tid).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -1454,7 +1477,7 @@ async fn thresholds_create_action(call: Call, _user_id_raw: String) -> Outcome {
     let uid_raw = attrs.get("user_id").and_then(Param::text);
     let pool = call.ctx.app.db.default_pool();
     let student_id = match uid_raw {
-        Some(raw) => match parse_user_param(raw, me) {
+        Some(raw) => match super::api_find_user(&call.ctx, raw).await {
             Ok(id) => match db::find_user(pool, id).await? {
                 Some(_) => id,
                 None => {
@@ -1510,7 +1533,7 @@ async fn thresholds_update_action(
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let tid = parse_local_id(&threshold_id_raw)?;
+    let tid = super::find_id(&threshold_id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(t) = db::find_active_threshold(pool, tid).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -1542,7 +1565,7 @@ async fn thresholds_destroy_action(
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let tid = parse_local_id(&threshold_id_raw)?;
+    let tid = super::find_id(&threshold_id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(t) = db::find_active_threshold(pool, tid).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -1577,7 +1600,7 @@ async fn pairing_codes_create_action(call: Call, user_id_raw: String) -> Outcome
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&user_id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));

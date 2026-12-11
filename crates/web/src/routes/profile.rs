@@ -27,15 +27,15 @@ calendar,conversation_message,course_content,discussion_mention,reported_reply,d
 invitation,student_appointment_signups,submission_comment,discussion,discussion_entry";
 
 async fn communication_page(mut req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    // `require_password_session`
-    if req.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
-        return Err(Fallback("require_password_session"));
-    }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     // reject_student_view_student
     if shell.fake_student() {
         return crate::routes::users::reject_student_view_page(&req, &shell, &headers).await;
+    }
+    // `require_password_session`
+    if req.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
+        return crate::routes::users::password_session_redirect(&req, &headers, &shell.locale);
     }
     // `@current_user.time_zone || ActiveSupport::TimeZone["America/Denver"]`
     let notify = match shell.user.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
@@ -130,9 +130,6 @@ async fn past_global_announcements_page(mut req: Req) -> Result<Response, Fallba
         .ok_or(Fallback::NOT_FOUND)?;
     let list =
         crate::routes::accounts::notifications_for_user_and_account(&req.ctx, shell.user.id, &root_row, true).await?;
-    if !list.is_empty() && l != "en" {
-        return Err(Fallback("past_global_announcements non-empty in locale"));
-    }
     let now = req.ctx.clock.now_naive();
     let (current, past): (Vec<_>, Vec<_>) = list.into_iter().partition(|n| n.end_at >= now);
     let mut pages = serde_json::Map::new();
@@ -140,7 +137,7 @@ async fn past_global_announcements_page(mut req: Req) -> Result<Response, Fallba
         let mut out = Vec::new();
         for chunk in rows.chunks(5) {
             out.push(Value::String(
-                crate::routes::dashboard::page_views::render_account_notifications(pool, &req.host, shell.user.id, chunk, true)
+                crate::routes::dashboard::page_views::render_account_notifications_in(pool, l, &req.host, shell.user.id, chunk, true)
                     .await?,
             ));
         }
@@ -165,14 +162,44 @@ async fn past_global_announcements_page(mut req: Req) -> Result<Response, Fallba
     page::render(&req, &shell, page).await
 }
 
-/// A preference or setting the page prints as is: nil, a boolean, or a string.
+/// A preference or setting the page prints as is, through `to_json`.
 fn yaml_scalar(s: &canvas_policy::facts::Settings, key: &str) -> Result<Value, Fallback> {
+    match s.get(key) {
+        None => Ok(Value::Null),
+        Some(v) => yaml_json(v).ok_or(Fallback("preference value")),
+    }
+}
+
+/// `as_json` of a loaded YAML value (symbol keys lose their `:`); `None`
+/// for a float whose `Float#to_s` serde wouldn't print the same.
+fn yaml_json(v: &yaml_rust2::Yaml) -> Option<Value> {
     use yaml_rust2::Yaml;
-    Ok(match s.get(key) {
-        None => Value::Null,
-        Some(Yaml::Boolean(b)) => json!(b),
-        Some(Yaml::String(v)) => json!(v),
-        Some(_) => return Err(Fallback("preference value")),
+    Some(match v {
+        Yaml::Null => Value::Null,
+        Yaml::Boolean(b) => json!(b),
+        Yaml::String(v) => json!(v),
+        Yaml::Integer(i) => json!(i),
+        Yaml::Real(r) => {
+            let f = r.parse::<f64>().ok()?;
+            if f != 0.0 && !(1e-4..1e16).contains(&f.abs()) {
+                return None;
+            }
+            json!(f)
+        }
+        Yaml::Array(a) => Value::Array(a.iter().map(yaml_json).collect::<Option<_>>()?),
+        Yaml::Hash(h) => {
+            let mut m = serde_json::Map::new();
+            for (k, v) in h {
+                let k = match k {
+                    Yaml::String(k) => k.strip_prefix(':').unwrap_or(k).to_string(),
+                    Yaml::Integer(i) => i.to_string(),
+                    _ => return None,
+                };
+                m.insert(k, yaml_json(v)?);
+            }
+            Value::Object(m)
+        }
+        _ => return None,
     })
 }
 

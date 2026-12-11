@@ -22,7 +22,7 @@ use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::json;
 
-use super::{Outcome, Perm, parse_local_id, parse_user_param, require_user, unauthorized};
+use super::{Outcome, Perm, require_user, unauthorized};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::routes::auth::session_cookie::{SessionHash, SessionVal, clean_return_to};
@@ -89,8 +89,9 @@ pub async fn masquerade_get(
     if !prefers_json(&headers) {
         return crate::page::serve(app, req, move |r| masquerade_page(r, user_id, headers)).await;
     }
+    let fullpath = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
     api::serve(app, req, move |call| async move {
-        match masquerade_action(&call, user_id, false, &headers).await? {
+        match masquerade_action(&call, user_id, false, &fullpath, &headers).await? {
             MasqueradeOutcome::Response(res) => Ok(res),
             MasqueradeOutcome::RenderPage(_) => {
                 let mut res = Response::new(axum::body::Body::from(ACT_AS_MODAL_HTML));
@@ -130,7 +131,7 @@ async fn render_masquerade_not_found(req: &crate::page::Req, shell: &crate::page
 async fn masquerade_page(r: crate::page::Req, user_id: String, headers: HeaderMap) -> Outcome {
     let crate::page::Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = r;
     let call = Call { ctx, params, enc: api::Encoding::from_headers(&headers), origin: format!("{scheme}://{host}") };
-    let outcome = masquerade_action(&call, user_id, false, &headers).await?;
+    let outcome = masquerade_action(&call, user_id, false, &fullpath, &headers).await?;
     let Call { mut ctx, params, .. } = call;
     ctx.localized = true;
     let req = crate::page::Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
@@ -212,7 +213,7 @@ pub async fn masquerade_post(
     let test_host = h("x-canvas-test-host").filter(|_| app.test_mode);
     let cdn_host = h("x-canvas-test-cdn-host").filter(|_| app.test_mode);
     api::serve_json(app, req, move |call| async move {
-        let outcome = masquerade_action(&call, user_id, true, &headers).await?;
+        let outcome = masquerade_action(&call, user_id, true, "", &headers).await?;
         let Call { ctx, params, .. } = call;
         let page_req = crate::page::Req {
             ctx,
@@ -282,7 +283,8 @@ pub async fn invite_users(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| invite_users_action(call, course_id)).await
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| invite_users_action(call, course_id, xhr)).await
 }
 
 /// `MediaSourceFetcher.new(CanvasKaltura::ClientV3.new)` runs first: with no
@@ -353,6 +355,7 @@ async fn masquerade_action(
     call: &Call,
     user_id_raw: String,
     is_post: bool,
+    get_fullpath: &str,
     headers: &HeaderMap,
 ) -> Result<MasqueradeOutcome, Fallback> {
     let Some(login) = &call.ctx.login else {
@@ -392,12 +395,17 @@ async fn masquerade_action(
         )
     {
         let locale = super::profile_api::effective_locale(call).await?;
-        let fullpath = format!("/users/{user_id_raw}/masquerade");
-        let res = super::password_session_redirect_call(call, headers, &fullpath, &locale)?;
+        // `store_location`: a GET's fullpath, else the `Referer`
+        let uri = if is_post {
+            headers.get(header::REFERER).and_then(|v| v.to_str().ok())
+        } else {
+            Some(get_fullpath)
+        };
+        let res = super::password_session_redirect_call(call, headers, uri, &locale)?;
         return Ok(MasqueradeOutcome::Response(res));
     }
 
-    let target_id = parse_user_param(&user_id_raw, me)?;
+    let target_id = super::api_find_user(&call.ctx, &user_id_raw).await?;
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(if accept_json {
             MasqueradeOutcome::Response(call.error(ApiError::NotFound))
@@ -489,7 +497,7 @@ async fn merge_into_action(
     let dest_account = match dest_account_raw.as_deref() {
         None => domain_root,
         Some(raw) => {
-            let id = parse_local_id(raw).map_err(|_| Fallback("users#merge_into destination_account by domain"))?;
+            let id = crate::api::find::find_id(raw)?.ok_or(Fallback("users#merge_into destination_account by domain"))?;
             match canvas_db::accounts_rows::find_account(pool, id).await? {
                 Some(a) => a.id,
                 None => return Ok(call.error(ApiError::NotFound)),
@@ -534,7 +542,7 @@ async fn split_user_action(call: Call, raw_id: String) -> Outcome {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let uid = parse_user_param(&raw_id, me)?;
+    let uid = super::api_find_user(&call.ctx, &raw_id).await?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_user(pool, uid).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -569,12 +577,12 @@ async fn split_user_action(call: Call, raw_id: String) -> Outcome {
 // POST /courses/:course_id/invite_users (`users#invite_users`)
 // ============================================================================
 
-async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
+async fn invite_users_action(call: Call, raw_course: String, xhr: bool) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let cid = parse_local_id(&raw_course)?;
+    let cid = super::api_find_course(&call.ctx, &raw_course).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some((acct_id, root_id)) = db::course_root_account_id(pool, cid).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -623,13 +631,6 @@ async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
         use sha2::{Digest, Sha256};
         format!("{id}_{:x}", Sha256::digest(uuid.as_bytes()))
     }
-    let simple_email = |e: &str| {
-        let Some((local, domain)) = e.split_once('@') else { return false };
-        !local.is_empty()
-            && local.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
-            && domain.contains('.')
-            && domain.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-    };
     let users: Vec<crate::api::Param> = match call.params.value("users") {
         None | Some(crate::api::Param::Null) => Vec::new(),
         Some(crate::api::Param::List(l)) => l.clone(),
@@ -672,7 +673,8 @@ async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
             plans.push(Plan::Missing);
             continue;
         };
-        if !simple_email(email) {
+        // an invalid address fails the new channel's validation
+        if super::email_address_valid(email) != Some(true) {
             return Err(Fallback("users#invite_users email validation"));
         }
         let lower = email.to_ascii_lowercase();
@@ -694,12 +696,7 @@ async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
         if !name.is_ascii() || name.trim().is_empty() {
             return Err(Fallback("users#invite_users new user name parts"));
         }
-        let (given, surname, suffix) = canvas_serializers::user::name_parts(Some(&name), false);
-        let given = [given, suffix].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        let sortable = match surname {
-            Some(s) => format!("{s}, {given}").trim().to_string(),
-            None => given,
-        };
+        let sortable = canvas_serializers::user::last_name_first(Some(&name), None, false);
         plans.push(Plan::Create(email.to_string(), name, sortable));
     }
     let mut invited = Vec::new();
@@ -754,7 +751,8 @@ async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
             }
         }
     }
-    Ok(call.json(json!({ "invited_users": invited, "errored_users": errored })))
+    let res = call.json(json!({ "invited_users": invited, "errored_users": errored }));
+    Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
 }
 
 /// `load_user`'s `become_user_id`: a user who may act as the target goes to

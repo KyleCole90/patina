@@ -2736,7 +2736,8 @@ pub async fn user_list_v2_by_unique_id(
          INNER JOIN public.accounts a ON a.id = p.account_id
          WHERE p.workflow_state = 'active'
            AND p.account_id = ANY($1)
-           AND LOWER(p.unique_id) = ANY($2)",
+           AND p.unique_id_normalized = ANY($2)
+         ORDER BY p.id",
     )
     .bind(account_ids)
     .bind(unique_ids_lower)
@@ -2777,42 +2778,6 @@ pub async fn user_list_v2_by_sis_user_id(
     .await
 }
 
-pub async fn user_list_v2_by_cc_path(
-    pool: &PgPool,
-    account_ids: &[i64],
-    email_paths_lower: &[String],
-    include_unconfirmed: bool,
-) -> Result<Vec<UserListMatchRow>, sqlx::Error> {
-    if account_ids.is_empty() || email_paths_lower.is_empty() {
-        return Ok(vec![]);
-    }
-    let cc_filter = if include_unconfirmed {
-        "cc.workflow_state <> 'retired'"
-    } else {
-        "cc.workflow_state = 'active'"
-    };
-    sqlx::query_as(&format!(
-        "SELECT DISTINCT ON (cc.id)
-                cc.path AS address, cc.user_id, u.uuid AS user_uuid,
-                p.account_id, u.name AS user_name, a.name AS account_name
-         FROM public.communication_channels cc
-         INNER JOIN public.users u ON u.id = cc.user_id
-         INNER JOIN public.pseudonyms p
-           ON p.user_id = u.id AND p.account_id = ANY($1) AND p.workflow_state <> 'deleted'
-         INNER JOIN public.accounts a ON a.id = p.account_id
-         WHERE cc.path_type = 'email'
-           AND {cc_filter}
-           AND LOWER(cc.path) = ANY($2)
-         ORDER BY cc.id,
-                  CASE WHEN p.workflow_state = 'active' THEN 0 ELSE 1 END,
-                  CASE WHEN p.sis_user_id IS NOT NULL THEN 0 ELSE 1 END,
-                  p.position ASC, p.id ASC"
-    ))
-    .bind(account_ids)
-    .bind(email_paths_lower)
-    .fetch_all(pool)
-    .await
-}
 
 pub async fn account_trusted_ids(
     pool: &PgPool,
@@ -3936,57 +3901,167 @@ pub async fn has_active_sis_login_in(pool: &PgPool, user_id: i64, account_id: i6
 // UserList v1 (`lib/user_list.rb` `resolve`)
 // ============================================================================
 
+/// A login `UserList#resolve` matched: `unique_id AS address`, the user's
+/// name, `user_id`, `account_id`, `sis_user_id`.
 #[derive(Clone, Debug, FromRow)]
 pub struct UserListV1Row {
     pub address: String,
     pub name: Option<String>,
     pub user_id: i64,
+    pub account_id: i64,
     pub sis_user_id: Option<String>,
 }
 
-/// Active logins in the root account whose `unique_id` (case-insensitive)
-/// or SIS id is one of the addresses.
+/// `Pseudonym.active.where(account_id:).merge(by_unique_id(addresses).or(
+/// where(sis_user_id: addresses)))`, in Postgres' order for the table.
 pub async fn user_list_v1_logins(
     pool: &PgPool,
-    root_id: i64,
-    lower: &[String],
+    account_ids: &[i64],
+    normalized: &[String],
     raw: &[String],
 ) -> Result<Vec<UserListV1Row>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT p.unique_id AS address, u.name, p.user_id, p.sis_user_id
-         FROM public.pseudonyms p JOIN public.users u ON u.id = p.user_id
-         WHERE p.workflow_state = 'active' AND p.account_id = $1
-           AND (LOWER(p.unique_id) = ANY($2) OR p.sis_user_id = ANY($3))
+        "SELECT p.unique_id AS address, (SELECT name FROM public.users WHERE users.id = p.user_id) AS name,
+                p.user_id, p.account_id, p.sis_user_id
+         FROM public.pseudonyms p
+         WHERE p.workflow_state = 'active' AND p.account_id = ANY($1)
+           AND (p.unique_id_normalized = ANY($2) OR p.sis_user_id = ANY($3))
          ORDER BY p.id",
     )
-    .bind(root_id)
-    .bind(lower)
+    .bind(account_ids)
+    .bind(normalized)
     .bind(raw)
     .fetch_all(pool)
     .await
 }
 
+/// An email channel of an active login's user: `path AS address`,
+/// `users.name`, the channel's `user_id` and `workflow_state`.
 #[derive(Clone, Debug, FromRow)]
 pub struct UserListV1EmailRow {
     pub address: String,
     pub name: Option<String>,
     pub user_id: i64,
+    pub workflow_state: String,
 }
 
-/// Active channels, of users with an active login in the root account, whose
-/// path (case-insensitive) is one of the emails.
-pub async fn user_list_v1_emails(pool: &PgPool, root_id: i64, lower: &[String]) -> Result<Vec<UserListV1EmailRow>, sqlx::Error> {
+/// `Pseudonym.active.joins(user: :communication_channels)` where
+/// `LOWER(path) IN (?)` in the accounts, channels active (or unretired).
+pub async fn user_list_v1_emails(
+    pool: &PgPool,
+    account_ids: &[i64],
+    lower: &[String],
+    unretired: bool,
+) -> Result<Vec<UserListV1EmailRow>, sqlx::Error> {
+    let state = if unretired { "cc.workflow_state <> 'retired'" } else { "cc.workflow_state = 'active'" };
+    sqlx::query_as(&format!(
+        "SELECT cc.path AS address, u.name, cc.user_id, cc.workflow_state
+         FROM public.pseudonyms p
+         JOIN public.users u ON u.id = p.user_id
+         JOIN public.communication_channels cc ON cc.user_id = u.id
+         WHERE p.workflow_state = 'active' AND p.account_id = ANY($1)
+           AND {state} AND LOWER(cc.path) = ANY($2)
+         ORDER BY p.id, cc.id"
+    ))
+    .bind(account_ids)
+    .bind(lower)
+    .fetch_all(pool)
+    .await
+}
+
+/// An SMS match: `path AS address`, `users.name`, the channel's `user_id`.
+#[derive(Clone, Debug, FromRow)]
+pub struct UserListV1SmsRow {
+    pub address: String,
+    pub name: Option<String>,
+    pub user_id: i64,
+}
+
+/// `Pseudonym(.where(account_id:)).active.joins(user: :communication_channels)`
+/// with an active channel whose path starts with one of the digit runs.
+pub async fn user_list_v1_sms(
+    pool: &PgPool,
+    account_ids: Option<&[i64]>,
+    digits: &[String],
+) -> Result<Vec<UserListV1SmsRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT cc.path AS address, u.name, cc.user_id
          FROM public.pseudonyms p
          JOIN public.users u ON u.id = p.user_id
          JOIN public.communication_channels cc ON cc.user_id = u.id
-         WHERE p.workflow_state = 'active' AND p.account_id = $1
-           AND cc.workflow_state = 'active' AND LOWER(cc.path) = ANY($2)
+         WHERE ($1::bigint[] IS NULL OR p.account_id = ANY($1)) AND p.workflow_state = 'active'
+           AND cc.workflow_state = 'active'
+           AND EXISTS (SELECT 1 FROM unnest($2::text[]) d WHERE starts_with(cc.path, d))
          ORDER BY p.id, cc.id",
     )
-    .bind(root_id)
-    .bind(lower)
+    .bind(account_ids)
+    .bind(digits)
+    .fetch_all(pool)
+    .await
+}
+
+/// A channel `UserListV2#resolve_by_cc_path` found.
+#[derive(Clone, Debug, FromRow)]
+pub struct UserListV2CcRow {
+    pub address: String,
+    pub path_type: String,
+    pub user_id: i64,
+    pub user_uuid: String,
+    pub user_name: Option<String>,
+}
+
+/// `scope.sms.where("path LIKE ? OR ...")`, then `scope.email.where("LOWER(path)
+/// IN (?)")`, `scope` being active (or unretired) channels.
+pub async fn user_list_v2_ccs(
+    pool: &PgPool,
+    sms_like: &[String],
+    emails_lower: &[String],
+    unretired: bool,
+) -> Result<Vec<UserListV2CcRow>, sqlx::Error> {
+    let state = if unretired { "cc.workflow_state <> 'retired'" } else { "cc.workflow_state = 'active'" };
+    let mut out = Vec::new();
+    if !sms_like.is_empty() {
+        out = sqlx::query_as(&format!(
+            "SELECT cc.path AS address, cc.path_type, cc.user_id, u.uuid AS user_uuid, u.name AS user_name
+             FROM public.communication_channels cc JOIN public.users u ON u.id = cc.user_id
+             WHERE {state} AND cc.path_type = 'sms' AND cc.path LIKE ANY($1)
+             ORDER BY cc.id"
+        ))
+        .bind(sms_like)
+        .fetch_all(pool)
+        .await?;
+    }
+    let emails: Vec<UserListV2CcRow> = sqlx::query_as(&format!(
+        "SELECT cc.path AS address, cc.path_type, cc.user_id, u.uuid AS user_uuid, u.name AS user_name
+         FROM public.communication_channels cc JOIN public.users u ON u.id = cc.user_id
+         WHERE {state} AND cc.path_type = 'email' AND LOWER(cc.path) = ANY($1)
+         ORDER BY cc.id"
+    ))
+    .bind(emails_lower)
+    .fetch_all(pool)
+    .await?;
+    out.extend(emails);
+    Ok(out)
+}
+
+/// One of a user's logins (`user.pseudonyms`), for `SisPseudonym`.
+#[derive(Clone, Debug, FromRow)]
+pub struct UserListPseudonym {
+    pub account_id: i64,
+    pub account_name: Option<String>,
+    pub unique_id: String,
+    pub sis_user_id: Option<String>,
+    pub workflow_state: String,
+    pub position: Option<i32>,
+}
+
+pub async fn user_list_pseudonyms(pool: &PgPool, user_id: i64) -> Result<Vec<UserListPseudonym>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.account_id, a.name AS account_name, p.unique_id, p.sis_user_id, p.workflow_state, p.position
+         FROM public.pseudonyms p JOIN public.accounts a ON a.id = p.account_id
+         WHERE p.user_id = $1 ORDER BY p.position, p.id",
+    )
+    .bind(user_id)
     .fetch_all(pool)
     .await
 }
