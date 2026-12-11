@@ -737,6 +737,57 @@ pub async fn insert_mentions(
     .map(drop)
 }
 
+/// `DiscussionEntry#parse_and_create_mentions` (`mentions.find_or_create_by!(user:, root_account_id:)`).
+pub async fn ensure_mentions(
+    pool: &PgPool,
+    entry_id: i64,
+    user_ids: &[i64],
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO public.mentions \
+         (discussion_entry_id, user_id, root_account_id, workflow_state, created_at, updated_at) \
+         SELECT $1, u.uid, $2, 'active', $3, $3 \
+         FROM UNNEST($4::bigint[]) AS u(uid) \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM public.mentions m \
+             WHERE m.discussion_entry_id = $1 \
+               AND m.user_id = u.uid \
+               AND m.root_account_id = $2 \
+         )",
+    )
+    .bind(entry_id)
+    .bind(root_account_id)
+    .bind(now)
+    .bind(user_ids)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `DiscussionTopic::MaterializedView.for(topic)`: inserts the blank row when absent.
+pub async fn ensure_materialized_view(
+    pool: &PgPool,
+    topic_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.discussion_topic_materialized_views \
+         (discussion_topic_id, created_at, updated_at) \
+         VALUES ($1, $2, $2) \
+         ON CONFLICT (discussion_topic_id) DO NOTHING",
+    )
+    .bind(topic_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
 pub async fn stream_entry_by_id(
     pool: &PgPool,
     entry_id: i64,
@@ -1062,4 +1113,119 @@ pub async fn sync_discussion_submission_attachments(
         .await?;
     }
     Ok(())
+}
+
+/// `DiscussionTopic#has_threaded_replies?`
+pub async fn topic_has_threaded_replies(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.discussion_entries \
+           WHERE parent_id IS NOT NULL AND workflow_state <> 'deleted' \
+             AND (discussion_topic_id = $1 \
+                  OR discussion_topic_id IN ( \
+                    SELECT id FROM public.discussion_topics WHERE root_topic_id = $1 \
+                  )) \
+         )",
+    )
+    .bind(topic_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `DiscussionEntry.active.where("discussion_topic_id=? AND created_at > ?", topic_id, since).distinct.pluck(:user_id)`
+pub async fn recent_entry_author_ids(
+    pool: &PgPool,
+    topic_id: i64,
+    since: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.discussion_entries \
+         WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted' \
+           AND created_at > $2 AND user_id IS NOT NULL",
+    )
+    .bind(topic_id)
+    .bind(since)
+    .fetch_all(pool)
+    .await
+}
+
+/// Users matched by active `assignment_overrides` on `discussion_topic_id = topic_id`
+/// (`ADHOC` override students + `CourseSection` participating students).
+pub async fn topic_override_visible_user_ids(
+    pool: &PgPool,
+    topic_id: i64,
+    course_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let mut ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT aos.user_id \
+         FROM public.assignment_overrides ao \
+         JOIN public.assignment_override_students aos \
+           ON aos.assignment_override_id = ao.id AND aos.workflow_state = 'active' \
+         WHERE ao.discussion_topic_id = $1 AND ao.workflow_state = 'active' \
+           AND ao.set_type = 'ADHOC'",
+    )
+    .bind(topic_id)
+    .fetch_all(pool)
+    .await?;
+    let sec_users: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id \
+         FROM public.assignment_overrides ao \
+         JOIN public.enrollments e \
+           ON e.course_id = $2 AND e.course_section_id = ao.set_id \
+           AND e.workflow_state = 'active' \
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+         WHERE ao.discussion_topic_id = $1 AND ao.workflow_state = 'active' \
+           AND ao.set_type = 'CourseSection'",
+    )
+    .bind(topic_id)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    ids.extend(sec_users);
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// `DiscussionTopic#child_topic_for(user)`: the active group child topic whose
+/// group the user is an accepted member of.
+pub async fn child_topic_for_user(
+    pool: &PgPool,
+    root_topic_id: i64,
+    user_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT dt.id FROM public.discussion_topics dt \
+         JOIN public.groups g ON g.id = dt.context_id AND dt.context_type = 'Group' \
+           AND g.workflow_state <> 'deleted' \
+         JOIN public.group_memberships gm ON gm.group_id = g.id \
+           AND gm.user_id = $2 AND gm.workflow_state = 'accepted' \
+         WHERE dt.root_topic_id = $1 AND dt.workflow_state <> 'deleted' \
+         ORDER BY dt.id ASC LIMIT 1",
+    )
+    .bind(root_topic_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Submission#cached_due_date` on an active submission row (written by SLM for
+/// differentiated assignments).
+pub async fn submission_cached_due_date(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<Option<NaiveDateTime>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT cached_due_date FROM public.submissions \
+         WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
 }

@@ -6,7 +6,6 @@ use std::sync::OnceLock;
 
 use canvas_core::yaml::{self, Value as YVal};
 use canvas_db::dashboard_rows as ddb;
-use canvas_db::discussions_store as dstore;
 use canvas_db::graphql_discussions as gdisc;
 use canvas_db::graphql_wave7 as gw7;
 use canvas_db::graphql_wave10 as gw10;
@@ -26,10 +25,10 @@ use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, encode_relay_id, root_field_error, opt_iso8601, var_id};
+use super::helpers::{data_response, encode_relay_id, root_field_error, var_id};
 use super::variables::required_variable;
 use super::ops_discussions::{resolve_topic_context, view_entries};
-use super::ops_wave7::{build_topic_stream_item_yaml_ext, parse_id_var, safe_entry_html};
+use super::ops_wave7::{build_topic_stream_item_yaml_ext, parse_id_var};
 use super::{GqlRequest, Outcome, flag_env};
 
 const DOC_UPDATE_TOPIC_APOLLO: &str = r#"
@@ -782,22 +781,9 @@ fn opt_dt_map(
     }
 }
 
-fn is_utc_tz(tz: Option<&str>) -> bool {
-    match tz {
-        None => true,
-        Some(s) => {
-            let t = s.trim();
-            t.is_empty()
-                || t.eq_ignore_ascii_case("utc")
-                || t.eq_ignore_ascii_case("etc/utc")
-                || t == "GMT"
-        }
-    }
-}
-
-fn create_topic_validation_error(req: &GqlRequest, apollo: bool, msg: &str) -> Outcome {
+fn create_topic_field_error(req: &GqlRequest, apollo: bool, attr: &str, msg: &str) -> Outcome {
     let mut err = Map::new();
-    err.insert("attribute".into(), Value::String("message".into()));
+    err.insert("attribute".into(), Value::String(attr.into()));
     err.insert("message".into(), Value::String(msg.into()));
     typename(&mut err, apollo, "ValidationError");
     let mut payload = Map::new();
@@ -806,6 +792,24 @@ fn create_topic_validation_error(req: &GqlRequest, apollo: bool, msg: &str) -> O
     typename(&mut payload, apollo, "CreateDiscussionTopicPayload");
     let mut data = Map::new();
     data.insert("createDiscussionTopic".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
+}
+
+fn create_topic_validation_error(req: &GqlRequest, apollo: bool, msg: &str) -> Outcome {
+    create_topic_field_error(req, apollo, "message", msg)
+}
+
+fn update_topic_field_error(req: &GqlRequest, attr: &str, msg: &str) -> Outcome {
+    let mut err = Map::new();
+    err.insert("attribute".into(), Value::String(attr.into()));
+    err.insert("message".into(), Value::String(msg.into()));
+    err.insert("__typename".into(), Value::String("ValidationError".into()));
+    let mut payload = Map::new();
+    payload.insert("discussionTopic".into(), Value::Null);
+    payload.insert("errors".into(), Value::Array(vec![Value::Object(err)]));
+    payload.insert("__typename".into(), Value::String("UpdateDiscussionTopicPayload".into()));
+    let mut data = Map::new();
+    data.insert("updateDiscussionTopic".into(), Value::Object(payload));
     Ok(req.call.json(data_response(data)))
 }
 
@@ -821,13 +825,10 @@ async fn update_user_ann_lock_pref(
         .ok_or(Fallback::NOT_FOUND)?;
     let mut pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(row.preferences.as_deref())?;
     let key = "create_announcements_unlocked";
-    if pairs.iter().any(|(k, _)| matches!(k, YVal::Str(s) if s == key)) {
-        return Err(Fallback("graphql: CreateDiscussionTopic string pref key"));
-    }
     let new_val = YVal::Bool(unlocked);
     match pairs
         .iter()
-        .position(|(k, _)| matches!(k, YVal::Symbol(s) if s == key))
+        .position(|(k, _)| matches!(k, YVal::Symbol(s) | YVal::Str(s) if s == key))
     {
         Some(i) => pairs[i].1 = new_val,
         None => pairs.push((YVal::Symbol(key.into()), new_val)),
@@ -885,18 +886,26 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
 
     // Unsupported complex features fall back cleanly before any write.
     // A graded topic runs `CreateAssignment` with the topic as its submittable.
+    // In Ruby `{}.present?` is false, so an empty `{}` assignment is a no-op.
     let graded_input = match vars.get("assignment") {
-        None | Some(Value::Null) => None,
         Some(Value::Object(m)) if !m.is_empty() => Some(m),
-        // `{}`: an `AssignmentCreate` with no fields
-        Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic empty assignment")),
+        _ => None,
     };
-    // checkpoints: two "everyone"-dated checkpoints on a new graded topic
+    // checkpoints: two dated checkpoints on a new graded topic
     let checkpoints = super::helpers::list_items(vars.get("checkpoints"));
     let create_checkpoints = if checkpoints.is_empty() {
         None
+    } else if graded_input.is_none() {
+        None
     } else {
-        if graded_input.is_none_or(|g| g.get("forCheckpoints") != Some(&Value::Bool(true))) {
+        if graded_input.is_some_and(|g| g.get("forCheckpoints") != Some(&Value::Bool(true))) {
+            if checkpoints.len() == 2 {
+                return create_topic_validation_error(
+                    req,
+                    apollo,
+                    "If checkpoints are defined, forCheckpoints: true must be provided to the discussion topic assignment.",
+                );
+            }
             return Err(Fallback("graphql: CreateDiscussionTopic checkpoints"));
         }
         Some(super::ops_w12_writes::parse_checkpoints(&Value::Array(checkpoints.to_vec()))?)
@@ -915,13 +924,11 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         }
         _ => None,
     };
+    // `update_ungraded_discussion` returns early when `assignment.present?`.
     let overrides = super::helpers::list_items(vars.get("ungradedDiscussionOverrides"));
-    let create_overrides: Option<Vec<Value>> = if overrides.is_empty() {
+    let create_overrides: Option<Vec<Value>> = if overrides.is_empty() || graded_input.is_some() {
         None
     } else {
-        if graded_input.is_some() {
-            return Err(Fallback("graphql: CreateDiscussionTopic overrides"));
-        }
         Some(overrides.to_vec())
     };
 
@@ -979,9 +986,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         "graphql: CreateDiscussionTopic invalid fileId",
     )?;
     let raw_title = opt_str_map(vars, "title")?;
-    if raw_title.is_some_and(|t| t.chars().count() > 255) {
-        return Err(Fallback("graphql: CreateDiscussionTopic title too long"));
-    }
+    let title_too_long = raw_title.is_some_and(|t| t.chars().count() > 255);
     let stored_title = match raw_title {
         Some(t) if !t.trim().is_empty() => t,
         _ => "No Title",
@@ -1020,7 +1025,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     // `Time.zone` formats the lock explanation; `lock_at=` applies
     // `fancy_midnight` in `context.time_zone`
     let zone = crate::time_parse::request_zone(&req.call.ctx).await?;
-    if let Some(lock) = lock_at {
+    let lock_at = if let Some(lock) = lock_at {
         let context_zone = match &course_meta {
             Some(c) => match c.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
                 Some(z) => z,
@@ -1028,13 +1033,19 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                     gdisc::root_account_default_time_zone(pool, root_account_id).await.map_err(db_err)?.as_deref(),
                 ),
             },
-            None => return Err(Fallback("graphql: CreateDiscussionTopic account group lock_at")),
+            None => crate::time_parse::account_zone(
+                gdisc::root_account_default_time_zone(pool, root_account_id).await.map_err(db_err)?.as_deref(),
+            ),
         };
         let local = context_zone.utc_to_local(lock);
         if local.hour() == 0 && local.minute() == 0 && local.second() == 0 {
-            return Err(Fallback("graphql: CreateDiscussionTopic fancy_midnight lock_at"));
+            Some(context_zone.local_to_utc(local.date().and_hms_micro_opt(23, 59, 59, 999_999).unwrap()))
+        } else {
+            Some(lock)
         }
-    }
+    } else {
+        None
+    };
     if create_checkpoints.is_some() && !zone.is_utc() {
         return Err(Fallback("graphql: CreateDiscussionTopic checkpoints in a non-UTC Time.zone"));
     }
@@ -1192,7 +1203,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             "You are not able to create an anonymous discussion",
         );
     }
-    if anonymous_state.is_some() && context_type == "Group" {
+    if anonymous_state.is_some() && (context_type == "Group" || group_category_id.is_some()) {
         return create_topic_validation_error(
             req,
             apollo,
@@ -1206,6 +1217,13 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             "You do not have permission to add this topic to the student to-do list.",
         );
     }
+    if graded_input.is_some() && anonymous_state.is_some() {
+        return create_topic_validation_error(
+            req,
+            apollo,
+            "You are not able to create a graded anonymous discussion",
+        );
+    }
 
     // 2. Authorization check (`verify_authorized_action!(discussion_topic, :create)`).
     if !can_create {
@@ -1216,11 +1234,6 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     // 3. Announcement specific_sections handling.
     let (is_section_specific, section_ids): (bool, Vec<i64>) = if is_announcement {
         if let Some(spec) = specific_sections.filter(|s| !s.is_empty() && *s != "all") {
-            if context_type != "Course" {
-                return Err(Fallback(
-                    "graphql: CreateDiscussionTopic group specific_sections",
-                ));
-            }
             let mut sids = Vec::new();
             for part in spec.split(',') {
                 let p = part.trim();
@@ -1228,63 +1241,64 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                     continue;
                 }
                 let Ok(id) = p.parse::<i64>() else {
-                    return Err(Fallback("graphql: CreateDiscussionTopic bad section id"));
+                    return root_field_error(req, "createDiscussionTopic", "Not found");
                 };
                 sids.push(id);
             }
             sids.sort_unstable();
             sids.dedup();
-            if sids.is_empty() {
-                return Err(Fallback("graphql: CreateDiscussionTopic empty sections"));
+            if !sids.is_empty() {
+                let found = gw10::existing_course_section_ids(pool, &sids)
+                    .await
+                    .map_err(db_err)?;
+                if found.len() != sids.len() {
+                    return root_field_error(req, "createDiscussionTopic", "Not found");
+                }
             }
-            let found = gw10::existing_course_section_ids(pool, &sids)
-                .await
-                .map_err(db_err)?;
-            if found.len() != sids.len() {
-                return Err(Fallback("graphql: CreateDiscussionTopic section not found"));
-            }
-            // verify_specific_section_visibilities
-            let active_sids = gw10::active_course_section_ids_in(pool, context_id, &sids)
-                .await
-                .map_err(db_err)?;
-            let user_enrs = gw10::user_course_enrollment_sections(pool, context_id, req.user_id)
-                .await
-                .map_err(db_err)?;
-            if user_enrs.iter().any(|(_, _, _, is_temp)| *is_temp) {
-                return Err(Fallback("graphql: CreateDiscussionTopic temp enrollment"));
-            }
-            let limited_to_sec = !user_enrs.is_empty()
-                && user_enrs.iter().all(|(_, lim, _, _)| *lim);
-            let all_student_obs = !user_enrs.is_empty()
-                && user_enrs.iter().all(|(_, _, ty, _)| {
-                    matches!(
-                        ty.as_str(),
-                        "StudentEnrollment" | "StudentViewEnrollment" | "ObserverEnrollment"
-                    )
-                });
-            let restricted = !(has_read_roster || has_roster_admin);
-            let invalid: Vec<i64> = if restricted || limited_to_sec || all_student_obs {
-                let vis: Vec<i64> = user_enrs.iter().map(|(sid, _, _, _)| *sid).collect();
-                active_sids
-                    .into_iter()
-                    .filter(|sid| !vis.contains(sid))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if !invalid.is_empty() {
-                let joined = invalid
-                    .iter()
-                    .map(i64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return create_topic_validation_error(
-                    req,
-                    apollo,
-                    &format!(
-                        "You do not have permissions to modify discussion for section(s) {joined}"
-                    ),
-                );
+            if context_type == "Course" && !sids.is_empty() {
+                // verify_specific_section_visibilities
+                let active_sids = gw10::active_course_section_ids_in(pool, context_id, &sids)
+                    .await
+                    .map_err(db_err)?;
+                let user_enrs = gw10::user_course_enrollment_sections(pool, context_id, req.user_id)
+                    .await
+                    .map_err(db_err)?;
+                if user_enrs.iter().any(|(_, _, _, is_temp)| *is_temp) {
+                    return Err(Fallback("graphql: CreateDiscussionTopic temp enrollment"));
+                }
+                let limited_to_sec = !user_enrs.is_empty()
+                    && user_enrs.iter().all(|(_, lim, _, _)| *lim);
+                let all_student_obs = !user_enrs.is_empty()
+                    && user_enrs.iter().all(|(_, _, ty, _)| {
+                        matches!(
+                            ty.as_str(),
+                            "StudentEnrollment" | "StudentViewEnrollment" | "ObserverEnrollment"
+                        )
+                    });
+                let restricted = !(has_read_roster || has_roster_admin);
+                let invalid: Vec<i64> = if restricted || limited_to_sec || all_student_obs {
+                    let vis: Vec<i64> = user_enrs.iter().map(|(sid, _, _, _)| *sid).collect();
+                    active_sids
+                        .into_iter()
+                        .filter(|sid| !vis.contains(sid))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !invalid.is_empty() {
+                    let joined = invalid
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return create_topic_validation_error(
+                        req,
+                        apollo,
+                        &format!(
+                            "You do not have permissions to modify discussion for section(s) {joined}"
+                        ),
+                    );
+                }
             }
             (true, sids)
         } else {
@@ -1302,31 +1316,57 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             "Cannot set default thread state locked, when threads are collapsed",
         );
     }
-    if expanded_locked && !expanded {
-        return Err(Fallback("graphql: CreateDiscussionTopic collapsed locked"));
-    }
 
-    // 5. Message presence + safe HTML check.
-    let req_host = req
-        .call
-        .origin
-        .split("://")
-        .nth(1)
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
-    let stored_message: Option<&str> = match raw_message {
+    // 5. Message presence + sanitization (`Api::Html::Content.process_incoming` + `CanvasSanitize`).
+    let uc_req = crate::user_content::Req::from(&req.call);
+    let stored_message_owned: Option<String> = match raw_message {
         Some(m) if !m.trim().is_empty() => {
-            if !safe_entry_html(m, req_host) {
-                return Err(Fallback("graphql: CreateDiscussionTopic html sanitize"));
-            }
-            Some(m)
+            let incoming = crate::user_content::process_incoming(&uc_req, m).await?;
+            Some(crate::user_content::sanitize(&incoming)?)
         }
         _ => None,
     };
-    if is_announcement && stored_message.is_none() {
-        return Err(Fallback("graphql: CreateDiscussionTopic blank announcement"));
+    let stored_message: Option<&str> = stored_message_owned.as_deref();
+    let topic_associations = crate::user_content::plan_associations(
+        &uc_req,
+        stored_message,
+        &crate::user_content::Owner {
+            class: "DiscussionTopic",
+            id: None,
+            context: Some((context_type, context_id)),
+            root_account_id: Some(root_account_id),
+            concern: None,
+        },
+        Some(req.user_id),
+    )
+    .await?;
+
+    // ActiveRecord validations on `discussion_topic.save!` (rescued as `errors_for`).
+    // `save_lock_preferences` (`create_discussion_topic.rb:131`) runs before `save!`.
+    if title_too_long
+        || (expanded_locked && !expanded)
+        || (is_announcement && stored_message.is_none_or(|m| m.trim().is_empty()))
+    {
+        if is_announcement {
+            update_user_ann_lock_pref(req, !input_locked.unwrap_or(false), now).await?;
+        }
+        if title_too_long {
+            return create_topic_field_error(
+                req,
+                apollo,
+                "title",
+                "is too long (maximum is 255 characters)",
+            );
+        }
+        if expanded_locked && !expanded {
+            return create_topic_field_error(
+                req,
+                apollo,
+                "expandedLocked",
+                "Cannot lock a collapsed discussion",
+            );
+        }
+        return create_topic_field_error(req, apollo, "message", "can't be blank");
     }
 
     // 6. Attachment ownership + attach permission check.
@@ -1450,19 +1490,15 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     if should_send_to_stream {
         if context_type == "Course" {
             let c = course_meta.as_ref().unwrap();
-            if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
-                return Err(Fallback("graphql: CreateDiscussionTopic inactive course stream"));
-            }
-            // `not_available_anymore?`: only admins get the stream item
-            let base = if should_lock_yet {
-                if is_announcement {
-                    return Err(Fallback("graphql: CreateDiscussionTopic locked announcement stream"));
-                }
+            let course_unavail = c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now);
+            let admins_only = course_unavail || should_lock_yet;
+            // `visible_to_admins_only?`: only admins get the stream item
+            let base = if admins_only {
                 gw12::active_course_admin_ids(pool, c.id, now).await.map_err(db_err)?
             } else {
                 gw7::active_course_participant_ids(pool, c.id, now).await.map_err(db_err)?
             };
-            let visible = if is_section_specific {
+            let visible = if is_section_specific && !admins_only {
                 gw10::filter_users_with_section_visibility(pool, c.id, &section_ids, &base)
                     .await
                     .map_err(db_err)?
@@ -1473,16 +1509,11 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                 ann_part_ids = visible.clone();
             }
             stream_recips = visible;
+            if !admins_only && !stream_recips.contains(&req.user_id) {
+                stream_recips.push(req.user_id);
+            }
         } else {
             let g = group_ctx.as_ref().unwrap();
-            if g.workflow_state != "available" || should_lock_yet {
-                return Err(Fallback("graphql: CreateDiscussionTopic inactive group stream"));
-            }
-            if let Some(c) = &course_meta {
-                if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
-                    return Err(Fallback("graphql: CreateDiscussionTopic inactive course stream"));
-                }
-            }
             stream_recips = gw7::active_group_participant_ids(
                 pool,
                 g.id,
@@ -1491,10 +1522,9 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             )
             .await
             .map_err(db_err)?;
-        }
-        // `participants` adds the author; `participating_admins` (locked) doesn't
-        if !should_lock_yet && !stream_recips.contains(&req.user_id) {
-            stream_recips.push(req.user_id);
+            if !stream_recips.contains(&req.user_id) {
+                stream_recips.push(req.user_id);
+            }
         }
         stream_recips.sort_unstable();
         stream_recips.dedup();
@@ -1529,19 +1559,21 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         }
         None => None,
     };
-    // `update_ungraded_discussion` after the save: checked now (before the
-    // graded create writes), applied below
-    if let Some(list) = &create_overrides {
-        if context_type != "Course" || is_announcement {
-            return Err(Fallback("graphql: CreateDiscussionTopic overrides context"));
+    // `update_ungraded_discussion` after the save: no-op on Group/Announcement
+    // (`discussion_base.rb:207`); checked now for Course topics.
+    let create_overrides = if context_type == "Course" && !is_announcement {
+        if let Some(list) = &create_overrides {
+            super::ops_w12_writes::check_create_ungraded_overrides(
+                req,
+                context_id,
+                list,
+            )
+            .await?;
         }
-        super::ops_w12_writes::check_create_ungraded_overrides(
-            req,
-            context_id,
-            list,
-        )
-        .await?;
-    }
+        create_overrides
+    } else {
+        None
+    };
 
     // Graded: `CreateAssignment` before the topic's writes; the topic takes the
     // assignment's `lock_at` / `unlock_at`.
@@ -1559,9 +1591,14 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                 }
             }
             if for_checkpoints {
-                if input.get("postToSis") == Some(&Value::Bool(true))
-                    || gw12::course_restricts_quantitative_data(pool, context_id).await.map_err(db_err)?
-                {
+                if gw12::course_restricts_quantitative_data(pool, context_id).await.map_err(db_err)? {
+                    return create_topic_validation_error(
+                        req,
+                        apollo,
+                        "If Restrict Quantitative Data is enabled, checkpoints cannot be created",
+                    );
+                }
+                if input.get("postToSis") == Some(&Value::Bool(true)) {
                     return Err(Fallback("graphql: CreateDiscussionTopic checkpoints validation"));
                 }
                 crate::routes::assignments::checkpoints::check_checkpoints_supported(pool, context_id).await?;
@@ -1651,6 +1688,10 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     )
     .await
     .map_err(db_err)?;
+    topic_associations
+        .apply(&uc_req, topic_id)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
 
     if let Some(run_at) = delayed_post_at {
         enqueue_delayed_post_job(pool, is_announcement, topic_id, run_at, now).await?;
@@ -1879,21 +1920,39 @@ async fn get_educator_courses(req: &GqlRequest, apollo: bool) -> Outcome {
     }
 
     if courses.len() > 1 {
-        let any_non_ascii = courses.iter().any(|c| {
-            let label = nicknames.get(&c.id).map(String::as_str).unwrap_or(&c.name);
-            !label.is_ascii()
-        });
+        let labels: Vec<String> = courses
+            .iter()
+            .map(|c| nicknames.get(&c.id).cloned().unwrap_or_else(|| c.name.clone()))
+            .collect();
+        let any_non_ascii = labels.iter().any(|l| !l.is_ascii());
         if any_non_ascii {
-            return Err(Fallback("graphql: GetEducatorCourses non-ascii collation"));
+            let ordered = canvas_db::users_rows::icu_order(pool, &labels)
+                .await
+                .map_err(db_err)?;
+            let rank: std::collections::HashMap<&str, usize> = ordered
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.as_str(), i))
+                .collect();
+            courses.sort_by(|a, b| {
+                let la = nicknames.get(&a.id).map(String::as_str).unwrap_or(&a.name);
+                let lb = nicknames.get(&b.id).map(String::as_str).unwrap_or(&b.name);
+                rank.get(la)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+                    .cmp(&rank.get(lb).copied().unwrap_or(usize::MAX))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        } else {
+            courses.sort_by(|a, b| {
+                let la = nicknames.get(&a.id).map(String::as_str).unwrap_or(&a.name);
+                let lb = nicknames.get(&b.id).map(String::as_str).unwrap_or(&b.name);
+                la.to_ascii_lowercase()
+                    .cmp(&lb.to_ascii_lowercase())
+                    .then_with(|| la.cmp(lb))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
         }
-        courses.sort_by(|a, b| {
-            let la = nicknames.get(&a.id).map(String::as_str).unwrap_or(&a.name);
-            let lb = nicknames.get(&b.id).map(String::as_str).unwrap_or(&b.name);
-            la.to_ascii_lowercase()
-                .cmp(&lb.to_ascii_lowercase())
-                .then_with(|| la.cmp(lb))
-                .then_with(|| a.id.cmp(&b.id))
-        });
     }
 
     let cids_with_sis: Vec<CourseId> = courses
@@ -1996,63 +2055,105 @@ async fn enqueue_mv_update(
     topic_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let default_shard_id = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
-    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-        canvas_jobs::ruby::PerformableMethod::on_record(
-            "DiscussionTopic::MaterializedView",
-            topic_id,
-            "update_materialized_view",
-        )
-        .kwargs(vec![(
-            "xlog_location".into(),
-            canvas_jobs::ruby::RubyValue::Nil,
-        )]),
-    );
-    let opts = canvas_jobs::ruby::RubyOptions {
-        singleton: Some(format!("materialized_discussion:{topic_id}")),
-        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
-        ..canvas_jobs::ruby::RubyOptions::default()
-    };
-    let mut conn = pool.acquire().await.map_err(db_err)?;
-    // write-safety: singleton job; Rails' rerun updates the same row
-    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+    crate::routes::discussions::entry_create::enqueue_create_materialized_view(pool, topic_id, now)
         .await
-        .map(|_| ())
         .map_err(Fallback::after_write)
 }
 
-fn clean_entry_message_for_update(raw: &str) -> Result<String, Fallback> {
-    if raw.contains("data-mention")
-        || raw.contains("/files/")
-        || raw.contains("data-api-endpoint")
-        || raw.contains("instructure_file_link")
-        || raw.contains("media_comment")
-        || raw.contains(" id=")
-        || raw.contains("\tid=")
-    {
-        return Err(Fallback("graphql: UpdateDiscussionEntry complex html"));
+async fn lti_asset_processor_discussion_active(
+    pool: &canvas_db::PgPool,
+    env: &canvas_flags::Env<'_>,
+    root_account_id: i64,
+    assignment_id: i64,
+) -> Result<bool, Fallback> {
+    let ra_target = Target::account(env, root_account_id)
+        .await
+        .map_err(super::raised::db_err)?;
+    let f1 = env
+        .feature_enabled(&ra_target, "lti_asset_processor_discussions")
+        .await
+        .unwrap_or(false);
+    let f2 = env
+        .feature_enabled(&ra_target, "lti_asset_processor")
+        .await
+        .unwrap_or(false);
+    if !(f1 && f2) {
+        return Ok(false);
     }
-    crate::user_content::sanitize(raw)
+    gdisc::assignment_has_lti_asset_processors(pool, assignment_id)
+        .await
+        .map_err(db_err)
+}
+
+async fn sync_graded_entry_attachments(
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    assignment_id: i64,
+    author_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let subs = gw10::checkpoint_sub_assignments(pool, assignment_id)
+        .await
+        .map_err(db_err)?;
+    let target_aids: Vec<i64> = if subs.len() == 2 {
+        subs.into_iter().map(|(id, _)| id).collect()
+    } else {
+        vec![assignment_id]
+    };
+    for aid in target_aids {
+        if let Some((sub_id, _, cur_atts)) = gw10::find_submission_basic(pool, aid, author_id)
+            .await
+            .map_err(db_err)?
+        {
+            gw7::sync_discussion_submission_attachments(
+                pool,
+                topic_id,
+                author_id,
+                sub_id,
+                cur_atts.as_deref(),
+                now,
+            )
+            .await
+            .map_err(db_err)?;
+        }
+    }
+    Ok(())
+}
+
+async fn clean_entry_message_for_update(req: &GqlRequest, raw: &str) -> Result<String, Fallback> {
+    let uc_req = crate::user_content::Req::from(&req.call);
+    let incoming = crate::user_content::process_incoming(&uc_req, raw).await?;
+    crate::user_content::sanitize_entry(&incoming)
 }
 
 async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
-    let Some(entry_id) = parse_id_var(
-        req.variables.get("discussionEntryId"),
-        "DiscussionEntry",
-        "graphql: UpdateDiscussionEntry invalid id",
-    )?
-    else {
+    let Some(raw_eid) = var_id(&req.variables, "discussionEntryId") else {
         return required_variable(req, "discussionEntryId");
+    };
+    let entry_id = match super::helpers::prepared_find_id(
+        req,
+        &raw_eid,
+        "DiscussionEntry",
+        "updateDiscussionEntry",
+    ) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
         return root_field_error(req, "updateDiscussionEntry", "not found");
     };
     let Some(topic_id) = entry.discussion_topic_id else {
-        return Err(Fallback("graphql: UpdateDiscussionEntry topic not found"));
+        return Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method 'grants_right?' for nil".into(),
+        ));
     };
     let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: UpdateDiscussionEntry topic not found"));
+        return Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method 'grants_right?' for nil".into(),
+        ));
     };
     let ctx = resolve_topic_context(pool, &topic).await?;
 
@@ -2176,25 +2277,48 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
         }
     }
 
-    let file_id = parse_id_var(
-        req.variables.get("fileId"),
-        "Attachment",
-        "graphql: UpdateDiscussionEntry invalid fileId",
-    )?;
-    if file_id.is_some() && !can_attach {
-        return entry_mut_validation_error(
-            req,
-            apollo,
-            "updateDiscussionEntry",
-            "UpdateDiscussionEntryPayload",
-            "message",
-            "Insufficient attach permissions",
-        );
+    let mut file_id: Option<i64> = None;
+    let mut file_id_missing = false;
+    if let Some(raw_fid) = var_id(&req.variables, "fileId") {
+        match super::helpers::prepare_relay_or_legacy_id(&raw_fid, "Attachment") {
+            super::helpers::Prepared::InvalidInput => {
+                return super::helpers::path_invalid_input(req, &["updateDiscussionEntry"], &raw_fid);
+            }
+            super::helpers::Prepared::WrongType => {
+                if !can_attach {
+                    return entry_mut_validation_error(
+                        req,
+                        apollo,
+                        "updateDiscussionEntry",
+                        "UpdateDiscussionEntryPayload",
+                        "message",
+                        "Insufficient attach permissions",
+                    );
+                }
+                file_id_missing = true;
+            }
+            super::helpers::Prepared::Id(t) => {
+                if !t.trim().is_empty() && !can_attach {
+                    return entry_mut_validation_error(
+                        req,
+                        apollo,
+                        "updateDiscussionEntry",
+                        "UpdateDiscussionEntryPayload",
+                        "message",
+                        "Insufficient attach permissions",
+                    );
+                }
+                match crate::api::find::where_id(&t) {
+                    Some(id) => file_id = Some(id),
+                    None => file_id_missing = true,
+                }
+            }
+        }
     }
 
     let (new_message, message_changed) = match req.variables.get("message") {
         Some(Value::String(raw)) => {
-            let cleaned = clean_entry_message_for_update(raw)?;
+            let cleaned = clean_entry_message_for_update(req, raw).await?;
             let changed = entry.message.as_deref() != Some(cleaned.as_str());
             (Some(cleaned), changed)
         }
@@ -2208,25 +2332,22 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     } else {
         entry.attachment_id
     };
+    if file_id_missing {
+        return root_field_error(req, "updateDiscussionEntry", "not found");
+    }
     if let Some(fid) = file_id {
         if new_attachment_id != Some(fid) {
-            let Some(owner_id) = gw7::find_attachment_owner(pool, fid).await.map_err(db_err)?
-            else {
-                return Err(Fallback("graphql: UpdateDiscussionEntry attachment not found"));
-            };
-            if owner_id != Some(req.user_id) {
-                return Err(Fallback("graphql: UpdateDiscussionEntry attachment wrong owner"));
+            let owner_id = gw7::find_attachment_owner(pool, fid).await.map_err(db_err)?;
+            if owner_id.flatten() != Some(req.user_id) {
+                return root_field_error(req, "updateDiscussionEntry", "not found");
             }
             new_attachment_id = Some(fid);
         }
     }
 
     let new_quoted_entry_id = if entry.parent_id.is_some() {
-        parse_id_var(
-            req.variables.get("quotedEntryId"),
-            "DiscussionEntry",
-            "graphql: UpdateDiscussionEntry invalid quotedEntryId",
-        )?
+        var_id(&req.variables, "quotedEntryId")
+            .and_then(|raw| super::ops_wave7::ruby_integer_cast(&raw))
     } else {
         entry.quoted_entry_id
     };
@@ -2234,32 +2355,40 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     let att_changed = new_attachment_id != entry.attachment_id;
     let editor_changed = entry.editor_id != Some(req.user_id);
     if let Some(aid) = topic.assignment_id {
-        if att_changed || gdisc::assignment_has_lti_asset_processors(pool, aid).await.map_err(db_err)? {
-            return Err(Fallback("graphql: UpdateDiscussionEntry graded topic side effect"));
+        if (message_changed || att_changed)
+            && lti_asset_processor_discussion_active(pool, &env, topic.root_account_id, aid).await?
+        {
+            return Err(Fallback("graphql: UpdateDiscussionEntry lti asset processor"));
         }
     }
-    if message_changed
-        && entry.message.as_deref().is_some_and(|m| m.contains("data-mention"))
-    {
-        return Err(Fallback("graphql: UpdateDiscussionEntry existing mentions"));
-    }
 
-    // Precheck timezone / view_entries BEFORE writing.
-    if view_entries(req, &topic, &[&entry], "read", false, true, apollo)
-        .await?
-        .is_none()
-    {
-        return Err(Fallback("graphql: UpdateDiscussionEntry precheck"));
-    }
+    let uc_req = crate::user_content::Req::from(&req.call);
+    let assoc_owner = crate::user_content::Owner {
+        class: "DiscussionEntry",
+        id: Some(entry.id),
+        context: Some((&topic.context_type, topic.context_id)),
+        root_account_id: Some(topic.root_account_id),
+        concern: None,
+    };
+    let assoc_plan = crate::user_content::plan_associations(
+        &uc_req,
+        new_message.as_deref(),
+        &assoc_owner,
+        Some(req.user_id),
+    )
+    .await?;
+
+    let mention_ids = match new_message.as_deref() {
+        Some(m) if m.contains("data-mention") => super::ops_wave7::extract_data_mention_ids(m)?,
+        _ => Vec::new(),
+    };
+    let valid_mentions = gw7::existing_user_ids(pool, &mention_ids)
+        .await
+        .map_err(db_err)?;
+
+    // Precheck view_entries BEFORE writing so any read-side fallback happens pre-write.
+    let _ = view_entries(req, &topic, &[&entry], "read", false, true, apollo).await?;
     let touch_topic = message_changed || att_changed || editor_changed;
-    if touch_topic
-        && dstore::find_materialized_view(pool, topic.id)
-            .await
-            .map_err(db_err)?
-            .is_none()
-    {
-        return Err(Fallback("graphql: UpdateDiscussionEntry missing mv"));
-    }
 
     gw10::update_discussion_entry(
         pool,
@@ -2284,7 +2413,28 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     .await
     .map_err(db_err)?;
 
+    if !assoc_plan.is_empty() {
+        assoc_plan
+            .apply(&uc_req, entry.id)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    if !valid_mentions.is_empty() {
+        gw7::ensure_mentions(pool, entry.id, &valid_mentions, topic.root_account_id, now)
+            .await
+            .map_err(db_err)?;
+    }
+    if att_changed {
+        if let (Some(aid), Some(author_id)) = (topic.assignment_id, entry.user_id) {
+            sync_graded_entry_attachments(pool, topic.id, aid, author_id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+    }
     if touch_topic {
+        gw7::ensure_materialized_view(pool, topic.id, now)
+            .await
+            .map_err(db_err)?;
         enqueue_mv_update(pool, topic.id, now).await?;
     }
 
@@ -2307,28 +2457,44 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
 }
 
 async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
-    let Some(entry_id) = parse_id_var(
-        req.variables.get("id"),
-        "DiscussionEntry",
-        "graphql: DeleteDiscussionEntry invalid id",
-    )?
-    else {
+    let Some(raw_id) = var_id(&req.variables, "id") else {
         return required_variable(req, "id");
+    };
+    let entry_id = match super::helpers::prepared_find_id(
+        req,
+        &raw_id,
+        "DiscussionEntry",
+        "deleteDiscussionEntry",
+    ) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
         return root_field_error(req, "deleteDiscussionEntry", "not found");
     };
     let Some(topic_id) = entry.discussion_topic_id else {
-        return Err(Fallback("graphql: DeleteDiscussionEntry topic not found"));
+        return Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method 'grants_right?' for nil".into(),
+        ));
     };
     let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: DeleteDiscussionEntry topic not found"));
+        return Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method 'grants_right?' for nil".into(),
+        ));
     };
     let ctx = resolve_topic_context(pool, &topic).await?;
 
+    let mut scope_users = vec![UserId(req.user_id)];
+    if let Some(aid) = entry.user_id {
+        if aid != req.user_id {
+            scope_users.push(UserId(aid));
+        }
+    }
     let mut scope = GroupScope {
-        users: vec![UserId(req.user_id)],
+        users: scope_users,
         ..Default::default()
     };
     if let Some(c) = &ctx.course {
@@ -2355,7 +2521,7 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_read, can_delete) = flags
+    let (can_read, can_delete, author_read_as_admin) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let uid = UserId(req.user_id);
@@ -2368,9 +2534,17 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
                     .clone()
                     .unwrap_or_else(|| "active".to_string()),
             };
+            let author_admin = entry.user_id.is_some_and(|au| {
+                facts
+                    .coursework
+                    .discussion_topics
+                    .get(&topic.id)
+                    .is_some_and(|t| p.grants(t, Some(UserId(au)), "read_as_admin"))
+            });
             (
                 p.grants(&pe, Some(uid), "read"),
                 p.grants(&pe, Some(uid), "delete"),
+                author_admin,
             )
         })
         .await
@@ -2385,32 +2559,17 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
             apollo,
             "deleteDiscussionEntry",
             "DeleteDiscussionEntryPayload",
-            "base",
+            "message",
             "Insufficient permissions",
         );
     }
 
-    if topic.assignment_id.is_some()
-        || topic.require_initial_post
-        || gw7::has_context_module_tags_for_topics(pool, &[topic.id])
-            .await
-            .map_err(db_err)?
-    {
-        return Err(Fallback("graphql: DeleteDiscussionEntry complex side effect"));
+    if let Some(aid) = topic.assignment_id {
+        if lti_asset_processor_discussion_active(pool, &env, topic.root_account_id, aid).await? {
+            return Err(Fallback("graphql: DeleteDiscussionEntry lti asset processor"));
+        }
     }
-    if dstore::find_materialized_view(pool, topic.id)
-        .await
-        .map_err(db_err)?
-        .is_none()
-    {
-        return Err(Fallback("graphql: DeleteDiscussionEntry missing mv"));
-    }
-    if view_entries(req, &topic, &[&entry], "read", false, true, apollo)
-        .await?
-        .is_none()
-    {
-        return Err(Fallback("graphql: DeleteDiscussionEntry precheck"));
-    }
+    let _ = view_entries(req, &topic, &[&entry], "read", false, true, apollo).await?;
 
     gw10::soft_delete_discussion_entry(
         pool,
@@ -2422,7 +2581,146 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     )
     .await
     .map_err(db_err)?;
+    // `SendToStream#clear_stream_items_on_destroy` -> `StreamItem#regenerate!` on the topic's stream item
+    if gw10::topic_has_stream_item(pool, topic.id).await.map_err(db_err)? {
+        if let (Some(fresh_topic), Some(extra)) = (
+            gdisc::find_topic(pool, topic.id).await.map_err(db_err)?,
+            gw7::stream_topic_extra(pool, topic.id).await.map_err(db_err)?,
+        ) {
+            let (total_root, latest) = gw7::latest_root_entries_for_stream(pool, topic.id, 3)
+                .await
+                .map_err(db_err)?;
+            let short_name = match &ctx.course {
+                Some(c) if topic.context_type == "Course" => {
+                    gw12::course_short_name(pool, c.id).await.map_err(db_err)?
+                }
+                _ => ctx.group.as_ref().and_then(|g| g.name.clone()),
+            };
+            let user_ids_can_see = if fresh_topic.require_initial_post {
+                let cid = (fresh_topic.context_type == "Course").then_some(fresh_topic.context_id);
+                Some(
+                    gw7::topic_user_ids_who_have_posted_and_admins(pool, topic.id, cid)
+                        .await
+                        .map_err(db_err)?,
+                )
+            } else {
+                None
+            };
+            let att_pair = match fresh_topic.attachment_id {
+                Some(aid) => gdisc::attachments_by_ids(pool, &[aid])
+                    .await
+                    .map_err(db_err)?
+                    .remove(&aid)
+                    .map(|a| (a.id, a.display_name)),
+                None => None,
+            };
+            let yaml = build_topic_stream_item_yaml_ext(
+                &fresh_topic,
+                &extra,
+                total_root,
+                &latest,
+                short_name.as_deref().unwrap_or(""),
+                user_ids_can_see.as_deref(),
+                att_pair.as_ref().map(|(id, name)| (*id, name.as_deref())),
+                crate::routes::graphql::StreamTimes::Loaded,
+            );
+            gw10::update_topic_stream_item_data(pool, topic.id, &yaml, now)
+                .await
+                .map_err(db_err)?;
+        }
+    }
+    gw7::ensure_materialized_view(pool, topic.id, now)
+        .await
+        .map_err(db_err)?;
     enqueue_mv_update(pool, topic.id, now).await?;
+
+    // `DiscussionEntry#update_topic_submission` & `ensure_submission(only_update: true)`
+    if let (Some(aid), Some(author_id)) = (topic.assignment_id, entry.user_id) {
+        let sub_asgs = gw10::checkpoint_sub_assignments(pool, aid)
+            .await
+            .map_err(db_err)?;
+        let rem = gw10::active_user_entries_summary(pool, topic.id, author_id)
+            .await
+            .map_err(db_err)?;
+        if sub_asgs.len() == 2 {
+            let want_tag = if entry.parent_id.is_some() {
+                "reply_to_entry"
+            } else {
+                "reply_to_topic"
+            };
+            if let Some((cp_aid, _)) = sub_asgs.iter().find(|(_, tag)| tag == want_tag) {
+                if let Some((sub_id, _, _)) = gw10::find_submission_basic(pool, *cp_aid, author_id)
+                    .await
+                    .map_err(db_err)?
+                {
+                    let count = rem
+                        .iter()
+                        .filter(|(_, is_reply)| *is_reply == entry.parent_id.is_some())
+                        .count();
+                    let should_unsubmit = if entry.parent_id.is_some() {
+                        count == 0 || (count as i32) < topic.reply_to_entry_required_count
+                    } else {
+                        count == 0
+                    };
+                    if should_unsubmit {
+                        gw10::mark_submission_unsubmitted(pool, sub_id, now)
+                            .await
+                            .map_err(db_err)?;
+                    }
+                }
+            }
+        } else if let Some((sub_id, _, _)) = gw10::find_submission_basic(pool, aid, author_id)
+            .await
+            .map_err(db_err)?
+        {
+            if let Some((first_created, _)) = rem.first() {
+                if *first_created > entry.created_at {
+                    gw10::update_submission_submitted_at(pool, sub_id, *first_created, now)
+                        .await
+                        .map_err(db_err)?;
+                }
+            } else {
+                gw10::mark_submission_unsubmitted(pool, sub_id, now)
+                    .await
+                    .map_err(db_err)?;
+            }
+        }
+        sync_graded_entry_attachments(pool, topic.id, aid, author_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+
+    // `DiscussionEntry#update_topic_subscription`
+    if topic.require_initial_post && !author_read_as_admin {
+        if let Some(author_id) = entry.user_id {
+            let is_course_admin = if let Some(c) = &ctx.course {
+                gdisc::course_admin_enrollment_user_ids(pool, c.id, &[author_id])
+                    .await
+                    .map_err(db_err)?
+            } else {
+                false
+            };
+            if !is_course_admin {
+                let still_posted = gdisc::user_has_active_entry_in_topic(pool, topic.id, &[author_id])
+                    .await
+                    .map_err(db_err)?;
+                if !still_posted {
+                    let target_tid = if topic.is_root_topic() {
+                        gdisc::child_topic_for_user(pool, topic.id, author_id)
+                            .await
+                            .map_err(db_err)?
+                    } else {
+                        Some(topic.id)
+                    };
+                    if let Some(tid) = target_tid {
+                        gw10::unsubscribe_topic_participant(pool, tid, author_id, now)
+                            .await
+                            .map_err(db_err)?;
+                    }
+                }
+            }
+        }
+    }
 
     let Some(fresh) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
         return Err(crate::api::Fallback::AFTER_WRITE);
@@ -2443,13 +2741,18 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
 }
 
 async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
-    let Some(entry_id) = parse_id_var(
-        req.variables.get("discussionEntryId"),
-        "DiscussionEntry",
-        "graphql: RestoreDeletedDiscussionEntry invalid id",
-    )?
-    else {
+    let Some(raw_id) = var_id(&req.variables, "discussionEntryId") else {
         return required_variable(req, "discussionEntryId");
+    };
+    let entry_id = match super::helpers::prepare_relay_or_legacy_id(&raw_id, "DiscussionEntry") {
+        super::helpers::Prepared::InvalidInput => {
+            return super::helpers::path_invalid_input(req, &["restoreDeletedDiscussionEntry"], &raw_id);
+        }
+        super::helpers::Prepared::WrongType => return Err(Fallback::NOT_FOUND),
+        super::helpers::Prepared::Id(t) => match crate::api::find::where_id(&t) {
+            Some(id) => id,
+            None => return Err(Fallback::NOT_FOUND),
+        },
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
@@ -2457,10 +2760,16 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
         return Err(Fallback::NOT_FOUND);
     };
     let Some(topic_id) = entry.discussion_topic_id else {
-        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry topic not found"));
+        return Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method 'grants_right?' for nil".into(),
+        ));
     };
     let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry topic not found"));
+        return Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method 'grants_right?' for nil".into(),
+        ));
     };
     let ctx = resolve_topic_context(pool, &topic).await?;
 
@@ -2572,38 +2881,45 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
         );
     }
     if let Some(aid) = topic.assignment_id {
-        if gdisc::assignment_has_lti_asset_processors(pool, aid)
-            .await
-            .map_err(db_err)?
-        {
+        if lti_asset_processor_discussion_active(pool, &env, topic.root_account_id, aid).await? {
             return Err(Fallback("graphql: RestoreDeletedDiscussionEntry lti asset processor"));
         }
     }
-    if dstore::find_materialized_view(pool, topic.id)
+    let mention_ids = match entry.message.as_deref() {
+        Some(m) if m.contains("data-mention") => super::ops_wave7::extract_data_mention_ids(m)?,
+        _ => Vec::new(),
+    };
+    let valid_mentions = gw7::existing_user_ids(pool, &mention_ids)
         .await
-        .map_err(db_err)?
-        .is_none()
-    {
-        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry missing mv"));
-    }
-    if view_entries(req, &topic, &[&entry], "read", false, true, apollo)
-        .await?
-        .is_none()
-    {
-        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry precheck"));
-    }
+        .map_err(db_err)?;
+    let _ = view_entries(req, &topic, &[&entry], "read", false, true, apollo).await?;
 
     gw10::restore_deleted_discussion_entry(pool, entry.id, topic.id, topic.root_topic_id, now)
+        .await
+        .map_err(db_err)?;
+    if !valid_mentions.is_empty() {
+        gw7::ensure_mentions(pool, entry.id, &valid_mentions, topic.root_account_id, now)
+            .await
+            .map_err(db_err)?;
+    }
+    if let (Some(aid), Some(author_id)) = (topic.assignment_id, entry.user_id) {
+        sync_graded_entry_attachments(pool, topic.id, aid, author_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    gw7::ensure_materialized_view(pool, topic.id, now)
         .await
         .map_err(db_err)?;
     enqueue_mv_update(pool, topic.id, now).await?;
 
     let Some(fresh) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
-        return Err(Fallback::after_write(Fallback("graphql: RestoreDeletedDiscussionEntry vanished")));
+        return Err(Fallback::AFTER_WRITE);
     };
-    let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo).await.map_err(Fallback::after_write)?
+    let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo)
+        .await
+        .map_err(Fallback::after_write)?
     else {
-        return Err(Fallback::after_write(Fallback("graphql: RestoreDeletedDiscussionEntry lost read")));
+        return Err(Fallback::AFTER_WRITE);
     };
     let mut payload = Map::new();
     payload.insert("discussionEntry".into(), nodes.remove(0));
@@ -2634,18 +2950,13 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     };
     // `setCheckpoints: false` runs `DiscussionCheckpointDeleterService`; true does nothing
     // (`input.key?(:set_checkpoints) && !input[:set_checkpoints]`: null deletes too)
-    let delete_checkpoints = match vars.get("setCheckpoints") {
-        None | Some(Value::Bool(true)) => false,
-        Some(Value::Bool(false)) | Some(Value::Null) => true,
-        Some(_) => return fb("graphql: UpdateDiscussionTopic setCheckpoints"),
-    };
+    let delete_checkpoints = matches!(vars.get("setCheckpoints"), Some(Value::Bool(false)) | Some(Value::Null));
 
     // A graded topic's `assignment` input runs `UpdateAssignment` (ported for
     // an existing assignment, after the early `save!` a `groupCategoryId` key makes).
     let graded_input = match vars.get("assignment") {
-        None | Some(Value::Null) => None,
         Some(Value::Object(m)) if !m.is_empty() => Some(m),
-        Some(_) => return fb("graphql: UpdateDiscussionTopic assignment"),
+        _ => None,
     };
     if graded_input.is_some() && !vars.contains_key("groupCategoryId") {
         return fb("graphql: UpdateDiscussionTopic assignment without early save");
@@ -2655,10 +2966,21 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     }
     // checkpoints of an already checkpointed topic (`DiscussionCheckpointUpdaterService`)
     let update_checkpoints = if nonempty("checkpoints") {
-        if graded_input.is_none_or(|g| g.get("forCheckpoints") != Some(&Value::Bool(true))) {
+        if graded_input.is_none() {
+            None
+        } else if graded_input.is_some_and(|g| g.get("forCheckpoints") != Some(&Value::Bool(true))) {
+            let list = super::helpers::list_items(vars.get("checkpoints"));
+            if list.len() == 2 {
+                return update_topic_field_error(
+                    req,
+                    "message",
+                    "If checkpoints are defined, forCheckpoints: true must be provided to the discussion topic assignment.",
+                );
+            }
             return fb("graphql: UpdateDiscussionTopic checkpoints");
+        } else {
+            Some(super::ops_w12_writes::parse_checkpoints(vars.get("checkpoints").unwrap_or(&Value::Null))?)
         }
-        Some(super::ops_w12_writes::parse_checkpoints(vars.get("checkpoints").unwrap_or(&Value::Null))?)
     } else {
         None
     };
@@ -2679,24 +3001,31 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     if !matches!(vars.get("anonymousState"), None | Some(Value::Null)) {
         return fb("graphql: UpdateDiscussionTopic anonymousState");
     }
-    // `fileId`: a file of the user's own, attached to a topic without one
+    // `fileId`: prepared via `relay_or_legacy_id_prepare_func("Attachment")`
     let file_id = match var_id(vars, "fileId") {
         None => None,
         Some(s) if s.trim().is_empty() => None,
-        Some(s) => Some(s.trim().parse::<i64>().map_err(|_| Fallback("graphql: UpdateDiscussionTopic fileId"))?),
+        Some(s) => match super::helpers::prepared_find_id(req, &s, "Attachment", "updateDiscussionTopic") {
+            Ok(id) => Some(id),
+            Err(out) => return out,
+        },
     };
     if !matches!(vars.get("specificSections"), None | Some(Value::Null))
         && vars.get("specificSections").and_then(Value::as_str) != Some("all")
     {
         return fb("graphql: UpdateDiscussionTopic sections");
     }
-    let Some(topic_id) = parse_id_var(
-        vars.get("discussionTopicId"),
-        "DiscussionTopic",
-        "graphql: UpdateDiscussionTopic bad id",
-    )?
-    else {
+    let Some(raw_topic_id) = var_id(vars, "discussionTopicId") else {
         return required_variable(req, "discussionTopicId");
+    };
+    let topic_id = match super::helpers::prepared_find_id(
+        req,
+        &raw_topic_id,
+        "DiscussionTopic",
+        "updateDiscussionTopic",
+    ) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
         return root_field_error(req, "updateDiscussionTopic", "not found");
@@ -2747,7 +3076,11 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     // `refresh_subtopics`: the groups whose child topics the save keeps in sync
     let sub_groups = if grouped {
         if graded_input.is_some_and(|g| g.get("groupCategoryId").is_some_and(|v| !v.is_null())) {
-            return fb("graphql: UpdateDiscussionTopic assignment groupCategoryId");
+            return root_field_error(
+                req,
+                "updateDiscussionTopic",
+                "Assignment group category id and discussion topic group category id do not match",
+            );
         }
         if final_group_category != topic.group_category_id && gw12::topic_has_entries(pool, topic.id).await.map_err(db_err)? {
             return fb("graphql: UpdateDiscussionTopic group category with replies");
@@ -2764,12 +3097,8 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     } else {
         None
     };
-    if !is_utc_tz(course.time_zone.as_deref()) {
-        return fb("graphql: UpdateDiscussionTopic non-utc timezone");
-    }
-    if course.workflow_state != "available" || course.conclude_at.is_some_and(|d| d < now) {
-        return fb("graphql: UpdateDiscussionTopic inactive course");
-    }
+    let zone = crate::time_parse::request_zone(&req.call.ctx).await?;
+    let course_unavail = course.workflow_state != "available" || course.conclude_at.is_some_and(|d| d < now);
 
     // `discussion_topic.grants_right?(current_user, :update)`
     let scope = GroupScope {
@@ -2824,28 +3153,26 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     }
     let new_file = match file_id {
         Some(fid) if Some(fid) != topic.attachment_id => {
-            if !can_attach {
-                return fb("graphql: UpdateDiscussionTopic attach permission");
-            }
-            let att = gdisc::attachments_by_ids(pool, &[fid])
+            let Some(att) = gdisc::attachments_by_ids(pool, &[fid])
                 .await
                 .map_err(db_err)?
                 .remove(&fid)
-                .ok_or(Fallback("graphql: UpdateDiscussionTopic fileId"))?;
+            else {
+                return root_field_error(req, "updateDiscussionTopic", "not found");
+            };
             // `raise ActiveRecord::RecordNotFound unless attachment.user == current_user`
             if gw7::find_attachment_owner(pool, fid).await.map_err(db_err)?.flatten() != Some(req.user_id) {
-                return fb("graphql: UpdateDiscussionTopic fileId owner");
+                return root_field_error(req, "updateDiscussionTopic", "not found");
+            }
+            if !can_attach {
+                return update_topic_field_error(req, "message", "Insufficient attach permissions");
             }
             Some(att)
         }
         _ => None,
     };
     // `remove_attachment` runs after `file_id`, so it wins
-    let remove_attachment = match vars.get("removeAttachment") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) => true,
-        Some(_) => return fb("graphql: UpdateDiscussionTopic removeAttachment"),
-    };
+    let remove_attachment = matches!(vars.get("removeAttachment"), Some(Value::Bool(true)));
     let new_file = if remove_attachment { None } else { new_file };
     let kept_file = match topic.attachment_id {
         Some(old) if !remove_attachment && new_file.is_none() => {
@@ -2863,20 +3190,14 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         }
         _ => None,
     };
-    // `Announcement`'s own policy is planned once the new dates are known
+    // `Announcement`'s own policy is planned once the new dates are known.
+    // Non-announcement updates that don't transition `unpublished -> active`
+    // and don't set `notify_users` never trigger `new_discussion_topic`.
     if topic.is_announcement() {
         // `respect_context_lock_rules` would lock it on save
         if canvas_db::notify_store::course_locks_announcements(pool, course.id).await.map_err(db_err)? {
             return fb("graphql: UpdateDiscussionTopic announcement lock rules");
         }
-    } else if gw7::has_any_notification(
-        pool,
-        &["New Discussion Topic", "New Announcement", "Announcement Created By You"],
-    )
-    .await
-    .map_err(db_err)?
-    {
-        return fb("graphql: UpdateDiscussionTopic broadcast notification");
     }
 
     // published: "still published" (`last_reply_at = Time.zone.now`), or
@@ -2903,66 +3224,81 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
 
     // discussion type
     let discussion_type = match vars.get("discussionType") {
-        None | Some(Value::Null) => topic.discussion_type.clone().unwrap_or_else(|| "threaded".into()),
-        Some(Value::String(s)) if s == "threaded" || s == "not_threaded" || s == "side_comment" || s == "flat" => {
+        None | Some(Value::Null) => topic.discussion_type.clone().unwrap_or_else(|| "not_threaded".into()),
+        Some(Value::String(s)) => {
             if s == "not_threaded" && guards.has_threaded_entries {
-                return fb("graphql: UpdateDiscussionTopic threaded replies");
+                return update_topic_field_error(
+                    req,
+                    "message",
+                    "Cannot disable threaded replies when there are threaded messages under this discussion",
+                );
             }
             s.clone()
         }
-        Some(_) => return fb("graphql: UpdateDiscussionTopic discussionType"),
+        Some(_) => topic.discussion_type.clone().unwrap_or_else(|| "not_threaded".into()),
     };
-    if topic.discussion_type.is_none() && vars.get("discussionType").is_none_or(Value::is_null) {
-        return fb("graphql: UpdateDiscussionTopic default discussion type");
-    }
 
-    let bool_in = |k: &str, cur: bool| -> Result<bool, Fallback> {
+    let bool_in = |k: &str, cur: bool| -> bool {
         match vars.get(k) {
-            None => Ok(cur),
-            Some(Value::Bool(b)) => Ok(*b),
-            // a `Boolean` already, so an explicit null
-            Some(_) => Err(Fallback("graphql: UpdateDiscussionTopic null boolean")),
+            None => cur,
+            Some(Value::Bool(b)) => *b,
+            // Explicit null sets column nil, which `default_values` coerces to false.
+            Some(_) => false,
         }
     };
-    let expanded = bool_in("expanded", topic.expanded)?;
-    let expanded_locked = bool_in("expandedLocked", topic.expanded_locked)?;
+    let expanded = bool_in("expanded", topic.expanded);
+    let expanded_locked = bool_in("expandedLocked", topic.expanded_locked);
     if expanded_locked && !expanded {
-        return fb("graphql: UpdateDiscussionTopic collapsed locked");
+        if vars.contains_key("expanded") && vars.contains_key("expandedLocked") {
+            return update_topic_field_error(
+                req,
+                "message",
+                "Cannot set default thread state locked, when threads are collapsed",
+            );
+        }
+        return Ok(crate::api::error::record_invalid(
+            &req.call,
+            &[("expanded_locked", "Cannot lock a collapsed discussion", "Cannot lock a collapsed discussion")],
+        ));
     }
-    let require_initial_post = bool_in("requireInitialPost", topic.require_initial_post)?;
-    if require_initial_post {
-        return fb("graphql: UpdateDiscussionTopic require initial post");
-    }
-    let allow_rating = bool_in("allowRating", topic.allow_rating)?;
-    let only_graders_can_rate = bool_in("onlyGradersCanRate", topic.only_graders_can_rate)?;
-    if bool_in("onlyVisibleToOverrides", topic.only_visible_to_overrides)? != topic.only_visible_to_overrides {
+    let require_initial_post = bool_in("requireInitialPost", topic.require_initial_post);
+    let allow_rating = bool_in("allowRating", topic.allow_rating);
+    let only_graders_can_rate = bool_in("onlyGradersCanRate", topic.only_graders_can_rate);
+    if bool_in("onlyVisibleToOverrides", topic.only_visible_to_overrides) != topic.only_visible_to_overrides {
         return fb("graphql: UpdateDiscussionTopic onlyVisibleToOverrides");
     }
-    let podcast_enabled = bool_in("podcastEnabled", topic.podcast_enabled)?;
-    let podcast_has_student_posts = bool_in("podcastHasStudentPosts", topic.podcast_has_student_posts)?;
-    let sort_order_locked = bool_in("sortOrderLocked", topic.sort_order_locked)?;
-    if bool_in("locked", false)? {
-        return fb("graphql: UpdateDiscussionTopic lock");
-    }
+    let podcast_enabled = bool_in("podcastEnabled", topic.podcast_enabled);
+    let podcast_has_student_posts = bool_in("podcastHasStudentPosts", topic.podcast_has_student_posts);
+    let sort_order_locked = bool_in("sortOrderLocked", topic.sort_order_locked);
+    let locked = match vars.get("locked") {
+        None | Some(Value::Null) => topic.locked,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => topic.locked,
+    };
     let sort_order = match vars.get("sortOrder") {
         None => topic.sort_order.clone(),
         Some(Value::String(s)) if s == "asc" || s == "desc" => s.clone(),
         Some(_) => "desc".to_string(),
     };
 
-    // title / message
-    let title = match vars.get("title") {
+    // title / message (`DiscussionTopic#default_values`: blank/nil title -> "No Title")
+    let raw_title = match vars.get("title") {
         None => topic.title.clone().unwrap_or_default(),
         Some(Value::String(s)) => s.clone(),
-        Some(_) => return fb("graphql: UpdateDiscussionTopic title"),
+        Some(_) => String::new(),
     };
-    if title.trim().is_empty() {
-        return fb("graphql: UpdateDiscussionTopic blank title");
+    if raw_title.chars().count() > 255 {
+        return Ok(crate::api::error::record_invalid(
+            &req.call,
+            &[("title", "is too long (maximum is 255 characters)", "too_long")],
+        ));
     }
-    if title.chars().count() > 255 {
-        return fb("graphql: UpdateDiscussionTopic title too long");
-    }
-    let req_host = req.call.origin.split("://").nth(1).unwrap_or("").split(':').next().unwrap_or("");
+    let title = if raw_title.trim().is_empty() {
+        "No Title".to_string()
+    } else {
+        raw_title
+    };
+    let uc_req = crate::user_content::Req::from(&req.call);
     let message: Option<String> = match vars.get("message") {
         None => topic.message.clone(),
         Some(Value::Null) => {
@@ -2973,33 +3309,62 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             }
         }
         Some(Value::String(m)) => {
-            if !m.is_empty() && !safe_entry_html(m, req_host) {
-                return fb("graphql: UpdateDiscussionTopic html sanitize");
-            }
-            if m.trim().is_empty() && topic.message.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            let incoming = crate::user_content::process_incoming(&uc_req, m).await?;
+            let sanitized = crate::user_content::sanitize(&incoming)?;
+            if sanitized.trim().is_empty() && topic.message.as_deref().is_none_or(|t| t.trim().is_empty()) {
                 topic.message.clone()
             } else {
-                Some(m.clone())
+                Some(sanitized)
             }
         }
-        Some(_) => return fb("graphql: UpdateDiscussionTopic message"),
+        Some(_) => topic.message.clone(),
     };
+    let topic_associations = crate::user_content::plan_associations(
+        &uc_req,
+        message.as_deref(),
+        &crate::user_content::Owner {
+            class: "DiscussionTopic",
+            id: Some(topic.id),
+            context: Some((topic.context_type.as_str(), topic.context_id)),
+            root_account_id: Some(topic.root_account_id),
+            concern: None,
+        },
+        Some(req.user_id),
+    )
+    .await?;
 
     // dates
     let dt_in = |k: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
         if vars.contains_key(k) { opt_dt_map(vars, k) } else { Ok(cur) }
     };
-    let todo_date = dt_in("todoDate", topic.todo_date)?;
-    if todo_date.is_some() {
-        return fb("graphql: UpdateDiscussionTopic todo date");
-    }
+    let todo_date = if topic.is_announcement() {
+        topic.todo_date
+    } else {
+        dt_in("todoDate", topic.todo_date)?
+    };
     // `delayed_post_at=` writes `unlock_at` too; the reader prefers `unlock_at`.
     let cur_delayed = topic.unlock_at.or(topic.delayed_post_at);
     let delayed_post_at = dt_in("delayedPostAt", cur_delayed)?;
     let unlock_at = if vars.contains_key("delayedPostAt") { delayed_post_at } else { topic.unlock_at };
-    let lock_at = dt_in("lockAt", topic.lock_at)?;
-    // `not_available_anymore?`: only admins get the stream item
-    let admins_only = lock_at.is_some_and(|d| d < now);
+    let raw_lock_at = dt_in("lockAt", topic.lock_at)?;
+    let lock_at = if let Some(lock) = raw_lock_at {
+        let context_zone = match course.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
+            Some(z) => z,
+            None => crate::time_parse::account_zone(
+                gdisc::root_account_default_time_zone(pool, topic.root_account_id).await.map_err(db_err)?.as_deref(),
+            ),
+        };
+        let local = context_zone.utc_to_local(lock);
+        if local.hour() == 0 && local.minute() == 0 && local.second() == 0 {
+            Some(context_zone.local_to_utc(local.date().and_hms_micro_opt(23, 59, 59, 999_999).unwrap()))
+        } else {
+            Some(lock)
+        }
+    } else {
+        None
+    };
+    // `visible_to_admins_only?`: inactive course or past lock_at -> only admins get the stream item
+    let admins_only = course_unavail || lock_at.is_some_and(|d| d < now);
     // `process_future_date_inputs`: a published topic posting later is post_delayed
     // only an active topic moves to post_delayed
     let post_delayed = stays_delayed || (!unpublished && delayed_post_at.is_some_and(|d| d > now));
@@ -3022,7 +3387,10 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     // an announcement update broadcasts only with `notify_users` (its state stays
     // active); `validates :message, presence: true`
     if topic.is_announcement() && message.as_deref().is_none_or(|m| m.trim().is_empty()) {
-        return fb("graphql: UpdateDiscussionTopic announcement message");
+        return Ok(crate::api::error::record_invalid(
+            &req.call,
+            &[("message", "can't be blank", "blank")],
+        ));
     }
     let ann_broadcast = if topic.is_announcement() && notify_users {
         if post_delayed || admins_only {
@@ -3100,7 +3468,11 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             if delete_checkpoints {
                 // "Checkpoints cannot be disabled after replies have been made."
                 if gw12::topic_has_entries(pool, topic.id).await.map_err(db_err)? {
-                    return fb("graphql: UpdateDiscussionTopic checkpoints with replies");
+                    return update_topic_field_error(
+                        req,
+                        "message",
+                        "Checkpoints cannot be disabled after replies have been made.",
+                    );
                 }
                 crate::routes::assignments::checkpoints::check_checkpoints_supported(pool, course.id).await?;
             }
@@ -3115,7 +3487,11 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 if plan.converting {
                     // "Checkpoints cannot be enabled after replies have been made."
                     if gw12::topic_has_entries(pool, topic.id).await.map_err(db_err)? {
-                        return fb("graphql: UpdateDiscussionTopic checkpoints with replies");
+                        return update_topic_field_error(
+                            req,
+                            "message",
+                            "Checkpoints cannot be enabled after replies have been made.",
+                        );
                     }
                     crate::routes::assignments::checkpoints::check_checkpoints_supported(pool, course.id).await?;
                     crate::routes::assignments::checkpoints::check_checkpoint_overrides(pool, course.id, list).await?;
@@ -3152,13 +3528,22 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 return fb("graphql: UpdateDiscussionTopic create assignment state");
             }
             if let Some(list) = &update_checkpoints {
-                if input.get("postToSis") == Some(&Value::Bool(true))
-                    || gw12::course_restricts_quantitative_data(pool, course.id).await.map_err(db_err)?
-                {
+                if gw12::course_restricts_quantitative_data(pool, course.id).await.map_err(db_err)? {
+                    return update_topic_field_error(
+                        req,
+                        "message",
+                        "If Restrict Quantitative Data is enabled, checkpoints cannot be created",
+                    );
+                }
+                if input.get("postToSis") == Some(&Value::Bool(true)) {
                     return fb("graphql: UpdateDiscussionTopic checkpoints validation");
                 }
                 if gw12::topic_has_entries(pool, topic.id).await.map_err(db_err)? {
-                    return fb("graphql: UpdateDiscussionTopic checkpoints with replies");
+                    return update_topic_field_error(
+                        req,
+                        "message",
+                        "Checkpoints cannot be enabled after replies have been made.",
+                    );
                 }
                 let parent_only_visible = input.get("onlyVisibleToOverrides") == Some(&Value::Bool(true));
                 if list.iter().any(|c| c.only_visible != parent_only_visible) {
@@ -3214,7 +3599,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             delayed_post_at: if vars.contains_key("delayedPostAt") { delayed_post_at } else { topic.delayed_post_at },
             unlock_at,
             lock_at,
-            locked: false,
+            locked,
             workflow_state: if unpublished {
                 "unpublished"
             } else if post_delayed {
@@ -3231,6 +3616,10 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     )
     .await
     .map_err(db_err)?;
+    topic_associations
+        .apply(&uc_req, topic.id)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     if let Some((asg_id, _, _)) = &graded_create {
         gw12::link_topic_assignment(pool, topic.id, *asg_id).await.map_err(db_err)?;
     }
@@ -3286,15 +3675,20 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                     streamed.editor_id = topic.editor_id;
                 }
                 let short_name = gw12::course_short_name(pool, course.id).await.map_err(db_err)?;
+                let can_see = if fresh.require_initial_post {
+                    Some(gw7::topic_user_ids_who_have_posted_and_admins(pool, topic.id, Some(course.id)).await.map_err(db_err)?)
+                } else {
+                    None
+                };
                 let yaml = build_topic_stream_item_yaml_ext(
                     &streamed,
                     &extra,
                     total_root,
                     &latest,
                     short_name.as_deref().unwrap_or(""),
-                    None,
+                    can_see.as_deref(),
                     new_file.as_ref().or(kept_file.as_ref()).map(|a| (a.id, a.display_name.as_deref())),
-                    crate::routes::graphql::StreamTimes::Plain,
+                    crate::routes::graphql::StreamTimes::Loaded,
                 );
                 let read_states = gw7::topic_participant_read_states(pool, topic.id, &recips)
                     .await
@@ -3321,14 +3715,17 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     dt.insert("published".into(), Value::Bool(fresh.workflow_state != "unpublished"));
     dt.insert("requireInitialPost".into(), Value::Bool(fresh.require_initial_post));
     dt.insert("anonymousState".into(), json!(fresh.anonymous_state));
-    dt.insert("delayedPostAt".into(), opt_iso8601(fresh.unlock_at.or(fresh.delayed_post_at)));
-    dt.insert("lockAt".into(), opt_iso8601(fresh.lock_at));
+    let in_zone = |t: Option<NaiveDateTime>| {
+        t.map_or(Value::Null, |t| Value::String(crate::page::env_helpers::iso8601_in(&zone, t)))
+    };
+    dt.insert("delayedPostAt".into(), in_zone(fresh.unlock_at.or(fresh.delayed_post_at)));
+    dt.insert("lockAt".into(), in_zone(fresh.lock_at));
     dt.insert("discussionType".into(), json!(fresh.discussion_type));
     dt.insert("isAnonymousAuthor".into(), Value::Bool(fresh.is_anonymous_author));
     dt.insert("allowRating".into(), Value::Bool(fresh.allow_rating));
     dt.insert("onlyGradersCanRate".into(), Value::Bool(fresh.only_graders_can_rate));
     dt.insert("onlyVisibleToOverrides".into(), Value::Bool(fresh.only_visible_to_overrides));
-    dt.insert("todoDate".into(), opt_iso8601(fresh.todo_date));
+    dt.insert("todoDate".into(), in_zone(fresh.todo_date));
     dt.insert("podcastEnabled".into(), Value::Bool(fresh.podcast_enabled));
     dt.insert("podcastHasStudentPosts".into(), Value::Bool(fresh.podcast_has_student_posts));
     dt.insert("isAnnouncement".into(), Value::Bool(fresh.is_announcement()));
@@ -3625,7 +4022,7 @@ async fn refresh_subtopics(
 ) -> Result<(), Fallback> {
     let mut kept = Vec::new();
     if let Some(gc) = group_category_id {
-        let root = gdisc::find_topic(pool, topic_id).await.map_err(db_err)?.ok_or(Fallback("graphql: refresh_subtopics root"))?;
+        let root = gdisc::find_topic(pool, topic_id).await.map_err(db_err)?.ok_or(Fallback::AFTER_WRITE)?;
         let title = root.title.clone().unwrap_or_default();
         let discussion_type = root.discussion_type.clone().unwrap_or_else(|| "threaded".into());
         // a topic without an author (made from its assignment) saves with its editor's

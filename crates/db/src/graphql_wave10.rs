@@ -620,3 +620,144 @@ pub async fn restore_deleted_discussion_entry(
     tx.commit().await?;
     Ok(())
 }
+
+/// Active checkpoint sub-assignments `(id, sub_assignment_tag)` for a parent assignment.
+pub async fn checkpoint_sub_assignments(
+    pool: &PgPool,
+    parent_assignment_id: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, sub_assignment_tag FROM public.assignments \
+         WHERE parent_assignment_id = $1 \
+           AND workflow_state <> 'deleted' \
+           AND sub_assignment_tag IS NOT NULL \
+         ORDER BY id",
+    )
+    .bind(parent_assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active submission `(id, workflow_state, attachment_ids)` for `(assignment_id, user_id)`.
+pub async fn find_submission_basic(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<(i64, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state, attachment_ids FROM public.submissions \
+         WHERE assignment_id = $1 AND user_id = $2 \
+           AND workflow_state <> 'deleted' \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Remaining active entries `(created_at, has_parent)` for `(topic_id, user_id)` ordered by `created_at ASC`.
+pub async fn active_user_entries_summary(
+    pool: &PgPool,
+    topic_id: i64,
+    user_id: i64,
+) -> Result<Vec<(NaiveDateTime, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT created_at, (parent_id IS NOT NULL) FROM public.discussion_entries \
+         WHERE discussion_topic_id = $1 AND user_id = $2 AND workflow_state = 'active' \
+         ORDER BY created_at ASC",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `DiscussionEntry#update_topic_submission`: marks a submission unsubmitted.
+pub async fn mark_submission_unsubmitted(
+    pool: &PgPool,
+    sub_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.submissions \
+         SET workflow_state = 'unsubmitted', submission_type = NULL, submitted_at = NULL, updated_at = $2 \
+         WHERE id = $1",
+    )
+    .bind(sub_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `DiscussionEntry#update_topic_submission`: advances `submitted_at` to the next active entry.
+pub async fn update_submission_submitted_at(
+    pool: &PgPool,
+    sub_id: i64,
+    submitted_at: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.submissions SET submitted_at = $2, updated_at = $3 WHERE id = $1",
+    )
+    .bind(sub_id)
+    .bind(submitted_at)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `DiscussionTopic#unsubscribe(user)`: sets `subscribed = false` if currently subscribed.
+pub async fn unsubscribe_topic_participant(
+    pool: &PgPool,
+    topic_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.discussion_topic_participants \
+         SET subscribed = false, updated_at = $3 \
+         WHERE discussion_topic_id = $1 AND user_id = $2 AND subscribed = true",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// Returns true if a `DiscussionTopic` stream item exists for `topic_id`.
+pub async fn topic_has_stream_item(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.stream_items \
+         WHERE asset_type = 'DiscussionTopic' AND asset_id = $1)",
+    )
+    .bind(topic_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `StreamItem#regenerate!` on a `DiscussionTopic` stream item.
+pub async fn update_topic_stream_item_data(
+    pool: &PgPool,
+    topic_id: i64,
+    data: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.stream_items SET data = $2, updated_at = $3 \
+         WHERE asset_type = 'DiscussionTopic' AND asset_id = $1",
+    )
+    .bind(topic_id)
+    .bind(data)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
