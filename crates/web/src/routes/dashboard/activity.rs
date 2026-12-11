@@ -28,7 +28,7 @@ use crate::routes::calendar::assignments_cal::{
 };
 use crate::routes::calendar::events_api::load_render_data;
 use crate::routes::calendar::json::{EventJsonOpts, calendar_event_json};
-use crate::routes::calendar::{collation_key, user_section_context_codes};
+use crate::routes::calendar::user_section_context_codes;
 
 // ============================================================================
 // Activity stream summary: courses#activity_stream_summary & users#activity_stream_summary
@@ -1781,15 +1781,13 @@ async fn upcoming_events_action(call: Call) -> Outcome {
     }
 
     enum UpcomingEntry {
-        Cal(usize, Option<NaiveDateTime>, Vec<u8>),
-        Asg(i64, Option<NaiveDateTime>, Vec<u8>),
+        Cal(usize, Option<NaiveDateTime>, String),
+        Asg(i64, Option<NaiveDateTime>, String),
     }
 
     let mut entries: Vec<UpcomingEntry> = Vec::new();
     for (idx, ev) in cal_events.iter().enumerate() {
-        let key = collation_key(ev.title.as_deref().unwrap_or(""))
-            .ok_or(Fallback("upcoming_events ICU sort key"))?;
-        entries.push(UpcomingEntry::Cal(idx, ev.start_at, key));
+        entries.push(UpcomingEntry::Cal(idx, ev.start_at, ev.title.clone().unwrap_or_default()));
     }
 
     let mut asg_rows_opt: Option<AssignmentRows> = None;
@@ -1811,7 +1809,7 @@ async fn upcoming_events_action(call: Call) -> Outcome {
         let jwt_key = jwt_encryption_key()?;
 
         let course_set: HashSet<i64> = course_ids.iter().copied().collect();
-        let selected_asgs: Vec<(i64, Option<NaiveDateTime>, Vec<u8>)> = perm
+        let selected_asgs: Vec<(i64, Option<NaiveDateTime>, String)> = perm
             .ask(|p| {
                 let v = View {
                     p,
@@ -1851,9 +1849,7 @@ async fn upcoming_events_action(call: Call) -> Outcome {
                     if due < now || due > end_at {
                         continue;
                     }
-                    let key = collation_key(a.title.as_deref().unwrap_or(""))
-                        .ok_or(Fallback("upcoming_events ICU sort key"))?;
-                    picked.push((aid, Some(due), key));
+                    picked.push((aid, Some(due), a.title.clone().unwrap_or_default()));
                 }
                 Ok::<_, Fallback>(picked)
             })
@@ -1890,15 +1886,22 @@ async fn upcoming_events_action(call: Call) -> Outcome {
         asg_rows_opt = Some(rows);
     }
 
-    entries.sort_by(|a, b| {
-        let (an, ad, at) = match a {
-            UpcomingEntry::Cal(_, dt, t) | UpcomingEntry::Asg(_, dt, t) => (dt.is_none(), *dt, t.as_slice()),
-        };
-        let (bn, bd, bt) = match b {
-            UpcomingEntry::Cal(_, dt, t) | UpcomingEntry::Asg(_, dt, t) => (dt.is_none(), *dt, t.as_slice()),
-        };
-        (an, ad, at).cmp(&(bn, bd, bt))
-    });
+    // `Canvas::ICU.collation_key(title)` as dense ranks (Postgres's ICU
+    // collation for a title the in-memory table can't key)
+    let titles: Vec<String> = entries
+        .iter()
+        .map(|e| match e {
+            UpcomingEntry::Cal(_, _, t) | UpcomingEntry::Asg(_, _, t) => t.clone(),
+        })
+        .collect();
+    let ranks = crate::routes::calendar::icu_ranks(pool, &titles).await?;
+    let sort_key = |i: usize| match &entries[i] {
+        UpcomingEntry::Cal(_, dt, _) | UpcomingEntry::Asg(_, dt, _) => (dt.is_none(), *dt, ranks[i]),
+    };
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&i| sort_key(i));
+    let mut slots: Vec<Option<UpcomingEntry>> = entries.into_iter().map(Some).collect();
+    let mut entries: Vec<UpcomingEntry> = order.into_iter().filter_map(|i| slots[i].take()).collect();
     entries.truncate(20);
 
     // Pre-render calendar events if any remain in top 20

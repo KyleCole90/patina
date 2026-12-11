@@ -10,22 +10,25 @@ use canvas_flags::{Env, Target};
 use chrono::NaiveDateTime;
 
 use crate::api::{Call, Fallback};
+use crate::routes::calendar::tz::{CalTz, tzinfo_name};
 
 /// `StreamItem::LATEST_ENTRY_LIMIT`.
 const LATEST_ENTRY_LIMIT: i64 = 3;
 
-/// What Rust can't reproduce, checked before any write so a fallback never
-/// follows a partial write: a request time zone other than UTC (it is
-/// serialized into the item).
-pub(super) async fn check_supported(
-    _pool: &PgPool,
-    _context_tags: &[String],
-    utc_request: bool,
-) -> Result<(), Fallback> {
-    if !utc_request {
-        return Err(Fallback("conversation stream item non-UTC time zone"));
-    }
-    Ok(())
+/// `Time.zone` of a request by `user_id` (`set_time_zone`: the user's zone,
+/// else the root account's, else `config.time_zone`), which the item's
+/// `TimeWithZone`s serialize. Resolved before any write.
+pub(crate) struct Zone {
+    /// `tzinfo.name`, what `TimeZone#encode_with` writes
+    name: String,
+    tz: CalTz,
+}
+
+pub(crate) async fn request_zone(pool: &PgPool, user_id: i64, root_account_id: i64) -> Result<Zone, Fallback> {
+    Ok(match store::request_zone_name(pool, user_id, root_account_id).await? {
+        None => Zone { name: "Etc/UTC".into(), tz: CalTz::utc() },
+        Some(raw) => Zone { name: tzinfo_name(&raw).to_string(), tz: CalTz::resolve(Some(&raw))? },
+    })
 }
 
 /// `generate_all` for a message just added to `conversation_id` by `author_id`.
@@ -35,6 +38,7 @@ pub(super) async fn generate(
     conversation_id: i64,
     message_id: i64,
     author_id: i64,
+    zone: &Zone,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     // `recipients`: subscribed participants other than the author who got the message
@@ -99,29 +103,15 @@ pub(super) async fn generate(
         (None, _) | (_, None) => None,
         _ => return Err(Fallback("conversation stream item context type")),
     };
-    let data = data_yaml(pool, &conv, context, now).await?;
+    let data = data_yaml(pool, &conv, context, zone, now).await?;
     store::upsert_conversation_stream_item(pool, conv.id, context, &data, &recipients, now).await?;
     Ok(())
 }
 
-/// [`check_supported`] for [`regenerate`] of `conversation_id` in a request by `user_id`.
-pub(crate) async fn check_regenerate_supported(
-    pool: &PgPool,
-    conversation_id: i64,
-    user_id: i64,
-    root_account_id: i64,
-) -> Result<(), Fallback> {
-    let conv = store::conversation_by_id(pool, conversation_id)
-        .await?
-        .ok_or(Fallback::NOT_FOUND)?;
-    let tags = super::serialize::parse_context_tags(conv.tags.as_deref());
-    let utc = store::request_zone_is_utc(pool, user_id, root_account_id).await?;
-    check_supported(pool, &tags, utc).await
-}
 
 /// `StreamItem.generate_or_update(conversation)` (`remove_or_delete_messages`):
 /// rewrites the item's data, or adds an item, without touching its instances.
-pub(crate) async fn regenerate(pool: &PgPool, conversation_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
+pub(crate) async fn regenerate(pool: &PgPool, conversation_id: i64, zone: &Zone, now: NaiveDateTime) -> Result<(), Fallback> {
     let conv = store::conversation_by_id(pool, conversation_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
@@ -130,7 +120,7 @@ pub(crate) async fn regenerate(pool: &PgPool, conversation_id: i64, now: NaiveDa
         (None, _) | (_, None) => None,
         _ => return Err(Fallback("conversation stream item context type")),
     };
-    let data = data_yaml(pool, &conv, context, now).await?;
+    let data = data_yaml(pool, &conv, context, zone, now).await?;
     // `save` writes nothing when the data is unchanged
     if store::conversation_stream_item_data(pool, conv.id).await?.as_deref() == Some(data.as_str()) {
         return Ok(());
@@ -139,18 +129,18 @@ pub(crate) async fn regenerate(pool: &PgPool, conversation_id: i64, now: NaiveDa
     Ok(())
 }
 
-fn time_with_zone(t: NaiveDateTime, first: bool) -> R {
-    let yt = canvas_jobs::ruby::naive_utc_to_yaml_time(t);
-    let zone = R::Object {
+/// `TimeWithZone#encode_with`: `time` is `utc + utc_offset`, still a UTC `Time`.
+fn time_with_zone(t: NaiveDateTime, zone: &Zone, first: bool) -> R {
+    let tz = R::Object {
         class: "ActiveSupport::TimeZone".into(),
-        ivars: vec![(R::Str("name".into()), R::Str("Etc/UTC".into()))],
+        ivars: vec![(R::Str("name".into()), R::Str(zone.name.clone()))],
     };
     R::Object {
         class: "ActiveSupport::TimeWithZone".into(),
         ivars: vec![
-            (R::Str("utc".into()), R::Time(yt.clone())),
-            (R::Str("zone".into()), if first { R::Anchor(1, Box::new(zone)) } else { R::Alias(1) }),
-            (R::Str("time".into()), R::Time(yt)),
+            (R::Str("utc".into()), R::Time(canvas_jobs::ruby::naive_utc_to_yaml_time(t))),
+            (R::Str("zone".into()), if first { R::Anchor(1, Box::new(tz)) } else { R::Alias(1) }),
+            (R::Str("time".into()), R::Time(canvas_jobs::ruby::naive_utc_to_yaml_time(zone.tz.utc_to_local(t)))),
         ],
     }
 }
@@ -168,13 +158,14 @@ async fn data_yaml(
     pool: &PgPool,
     conv: &store::ConversationRow,
     context: Option<(&str, i64)>,
+    zone: &Zone,
     now: NaiveDateTime,
 ) -> Result<String, Fallback> {
     let users = store::preload_participants(pool, &[conv.id]).await?;
     let mut h: Vec<(R, R)> = vec![
         (s("id"), R::Int(conv.id)),
         (s("has_attachments"), R::Bool(conv.has_attachments)),
-        (s("updated_at"), time_with_zone(conv.updated_at.unwrap_or(now), true)),
+        (s("updated_at"), time_with_zone(conv.updated_at.unwrap_or(now), zone, true)),
         (s("title"), opt_str(conv.subject.clone())),
         (s("private"), R::Bool(conv.private_hash.is_some())),
         (s("participant_count"), R::Int(users.len() as i64)),
@@ -200,7 +191,7 @@ async fn data_yaml(
         let body = m.body.unwrap_or_default();
         latest.push(R::Hash(vec![
             (s("id"), R::Int(m.id)),
-            (s("created_at"), m.created_at.map_or(R::Nil, |t| time_with_zone(t, false))),
+            (s("created_at"), m.created_at.map_or(R::Nil, |t| time_with_zone(t, zone, false))),
             (s("author_id"), m.author_id.map_or(R::Nil, R::Int)),
             (s("message"), R::Str(truncate_4k(&body).to_string())),
             (s("participating_user_ids"), R::Array(ids.into_iter().map(R::Int).collect())),

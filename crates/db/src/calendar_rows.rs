@@ -979,8 +979,8 @@ pub async fn insert_appointment_group_context(
 pub async fn insert_appointment_group_sub_context(
     pool: &PgPool,
     ag_id: i64,
-    sub_context_type: &str,
-    sub_context_id: i64,
+    sub_context_type: Option<&str>,
+    sub_context_id: Option<i64>,
     sub_context_code: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
@@ -1240,6 +1240,70 @@ pub async fn user_all_account_calendars(
     sqlx::query_as(&sql).bind(&ids).fetch_all(pool).await
 }
 
+/// `"accounts"."id" = 1`, `IN (1, 2)` or `1=0`: how Arel renders `where(id: list)`.
+fn arel_id_in(list: &[i64]) -> String {
+    match list {
+        [] => "1=0".to_string(),
+        [one] => format!("\"accounts\".\"id\" = {one}"),
+        many => format!(
+            "\"accounts\".\"id\" IN ({})",
+            many.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+/// `User#enabled_account_calendars`: `all_account_calendars` (associated
+/// accounts plus the sub-accounts of calendar-visible accounts the user
+/// administers) narrowed to `pref_ids` or auto-subscribed ones. The SQL is
+/// the one Rails sends, with no ORDER BY, so rows come back in the same order.
+pub async fn enabled_account_calendars(
+    pool: &PgPool,
+    user_id: i64,
+    pref_ids: &[i64],
+) -> Result<Vec<AccountCalRow>, sqlx::Error> {
+    let admin_accounts: Vec<i64> = sqlx::query_scalar(
+        "SELECT \"accounts\".\"id\" FROM \"public\".\"accounts\" WHERE (accounts.workflow_state<>'deleted') \
+         AND \"accounts\".\"id\" IN (SELECT \"account_users\".\"account_id\" FROM \"public\".\"account_users\" \
+         WHERE \"account_users\".\"user_id\" = $1 AND \"account_users\".\"workflow_state\" = 'active') \
+         AND \"accounts\".\"account_calendar_visible\" = TRUE",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let mut ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT \"accounts\".\"id\" FROM \"public\".\"accounts\" INNER JOIN \"public\".\"user_account_associations\" \
+         ON \"accounts\".\"id\" = \"user_account_associations\".\"account_id\" \
+         WHERE \"user_account_associations\".\"user_id\" = $1",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    for aid in admin_accounts {
+        // `Account.sub_account_ids_recursive`: active descendants, not the account itself
+        let desc: Vec<i64> = sqlx::query_scalar(
+            "WITH RECURSIVE t AS ( \
+               SELECT id, parent_account_id FROM public.accounts \
+               WHERE workflow_state <> 'deleted' AND parent_account_id = $1 \
+               UNION \
+               SELECT a.id, a.parent_account_id FROM public.accounts a \
+               INNER JOIN t ON a.parent_account_id = t.id WHERE a.workflow_state <> 'deleted' \
+             ) SELECT id FROM t",
+        )
+        .bind(aid)
+        .fetch_all(pool)
+        .await?;
+        ids.extend(desc);
+    }
+    let sql = format!(
+        "SELECT {ACCT_COLS} FROM \"public\".\"accounts\" WHERE (accounts.workflow_state<>'deleted') AND {} \
+         AND \"accounts\".\"account_calendar_visible\" = TRUE \
+         AND ({} OR \"accounts\".\"account_calendar_subscription_type\" = 'auto')",
+        arel_id_in(&ids),
+        arel_id_in(pref_ids),
+    );
+    sqlx::query_as(&sql).fetch_all(pool).await
+}
+
 /// Checks `user.associated_accounts.active.where(id: account_id, account_calendar_visible: true).exists?`.
 pub async fn user_has_visible_associated_account(
     pool: &PgPool,
@@ -1403,6 +1467,18 @@ pub async fn active_sections_for_courses(
     .bind(course_ids)
     .fetch_all(pool)
     .await
+}
+
+/// `course.course_sections` ids, in the order of Rails' unordered
+/// association query, which runs verbatim.
+pub async fn course_section_ids_unordered(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query("SELECT \"course_sections\".* FROM \"public\".\"course_sections\" WHERE \"course_sections\".\"course_id\" = $1")
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|r| sqlx::Row::try_get::<i64, _>(r, "id"))
+        .collect()
 }
 
 pub async fn all_sections_for_courses(

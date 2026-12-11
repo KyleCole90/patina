@@ -2717,10 +2717,10 @@ pub async fn upsert_conversation_stream_item(
 
 /// Whether `set_time_zone` leaves `Time.zone` at UTC: neither the user's
 /// `time_zone` nor the root account's `default_time_zone` is set.
-pub async fn request_zone_is_utc(pool: &PgPool, user_id: i64, root_account_id: i64) -> Result<bool, Error> {
+pub async fn request_zone_name(pool: &PgPool, user_id: i64, root_account_id: i64) -> Result<Option<String>, Error> {
     sqlx::query_scalar(
         "SELECT COALESCE((SELECT NULLIF(time_zone, '') FROM public.users WHERE id = $1), \
-                         (SELECT NULLIF(default_time_zone, '') FROM public.accounts WHERE id = $2)) IS NULL",
+                         (SELECT NULLIF(default_time_zone, '') FROM public.accounts WHERE id = $2))",
     )
     .bind(user_id)
     .bind(root_account_id)

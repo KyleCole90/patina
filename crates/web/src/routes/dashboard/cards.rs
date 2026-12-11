@@ -317,11 +317,7 @@ pub(crate) async fn map_courses_for_menu_parts(
 
         let observee = if c.primary_enrollment_type == "ObserverEnrollment" {
             let names = db::observed_student_names(pool, c.id, user_id).await?;
-            if names.is_empty() {
-                None
-            } else {
-                Some(names.join(", "))
-            }
+            Some(names.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join(", "))
         } else {
             None
         };

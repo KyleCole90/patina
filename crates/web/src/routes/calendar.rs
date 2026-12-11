@@ -279,6 +279,47 @@ pub(crate) fn parse_id(raw: &str) -> Result<i64, Fallback> {
     Ok(gid)
 }
 
+/// `Course.require_assignment_groups(@contexts)` for `(course id, root
+/// account id)` pairs: a default "Assignments" group for each course without
+/// any group, whose `group_weight` change runs `update_student_grades`
+/// (`recompute_student_scores`, inline outside production).
+pub(crate) async fn require_assignment_groups(
+    pool: &canvas_db::PgPool,
+    courses: &[(i64, i64)],
+    locale: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let ids: Vec<i64> = courses.iter().map(|c| c.0).collect();
+    let has_any: std::collections::HashSet<i64> =
+        cdb::course_ids_with_any_assignment_group(pool, &ids).await?.into_iter().collect();
+    let group_name = crate::i18n::t(locale, "assignment_group.default_name", "Assignments", &[]);
+    let default_asg_name = if locale == "en" { "Assignment".to_string() } else { group_name.clone() };
+    let mut wrote = false;
+    for &(cid, root_id) in courses.iter().filter(|c| !has_any.contains(&c.0)) {
+        let after = |e: Fallback| if wrote { Fallback::after_write(e) } else { e };
+        // write-safety: Rails' rerun finds the group
+        canvas_db::assignments_store::ensure_default_assignment_group_named(
+            pool,
+            cid,
+            Some(root_id),
+            now,
+            &group_name,
+            &default_asg_name,
+        )
+        .await
+        .map_err(|e| after(e.into()))?;
+        wrote = true;
+        let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, cid)
+            .await
+            .map_err(Fallback::after_write)?;
+        // write-safety: the new group's callback; Rails' rerun finds the group
+        canvas_db::grade_calculator::recompute_final_score(pool, &students, cid, now, Default::default())
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    Ok(())
+}
+
 /// Checks if multiple shards exist in DB; falls back if so.
 pub(crate) async fn ensure_single_shard(call: &Call) -> Result<(), Fallback> {
     if cdb::multiple_shards(call.ctx.app.db.default_pool()).await? {

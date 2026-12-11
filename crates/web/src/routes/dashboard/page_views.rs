@@ -216,19 +216,14 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
     let facts = db::dashboard_html_facts(pool, me, pseud_id).await?;
     // users#user_dashboard sets no @current_conferences, so its
     // dashboard_messages partial never lists conferences
-    // @pending_invitations: an invitation the session holds joins the list,
-    // and the list has no ORDER BY
+    // @pending_invitations: an invitation the session holds joins the list
     if req.ctx.session.as_ref().is_some_and(|s| s.enrollment_uuid) {
         return Err(Fallback("dashboard session enrollment_uuid"));
     }
-    let invitations = db::dashboard_invitations(pool, me).await?;
-    if invitations.len() > 1 {
-        return Err(Fallback("dashboard invitations without ORDER BY"));
+    let mut invitations_html = String::new();
+    for inv in db::dashboard_invitations(pool, me).await? {
+        invitations_html.push_str(&render_dashboard_invitation(&inv, &req.ctx.csrf)?);
     }
-    let invitations_html = match invitations.first() {
-        Some(inv) => render_dashboard_invitation(inv, &req.ctx.csrf)?,
-        None => String::new(),
-    };
     let roles = shell.roles();
     let is_observer = roles.contains(&"observer");
 
@@ -454,37 +449,54 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
                 .is_some_and(|&(_, h)| h);
             hide_grades &= hidden;
         }
+        // `calendar_contexts.is_a?(Array) ? calendar_contexts : []`, whatever it holds
         let contexts = match read_pref_yaml(pool, me, &prefs_vec, "selected_calendar_contexts").await? {
-            None => json!([]),
-            Some(Yaml::Array(a)) => {
-                let mut out = vec![];
-                for v in a {
-                    match v {
-                        Yaml::Str(s) => out.push(json!(s)),
-                        _ => return Err(Fallback("k5 selected_calendar_contexts")),
-                    }
-                }
-                Value::Array(out)
-            }
-            Some(_) => json!([]),
+            Some(a @ Yaml::Array(_)) => crate::api::raised::yaml_json_utc(&a)?,
+            _ => json!([]),
         };
-        let limit = match shell.root_settings.get("calendar_contexts_limit") {
-            Some(v) if !v.is_null() => json!(v.as_i64().ok_or(Fallback("calendar_contexts_limit"))?),
-            _ => json!(10),
+        // `settings[:calendar_contexts_limit] || 10`: any truthy value as stored
+        let root_settings = match canvas_db::accounts::layout(pool, root_id).await?.and_then(|r| r.settings) {
+            Some(text) => crate::api::raised::yaml(&text)?,
+            None => Yaml::Nil,
         };
-        // `enabled_account_calendars` has no ORDER BY: only none is deterministic
+        let stored = root_settings.as_hash().and_then(|h| {
+            h.iter().find_map(|(k, v)| matches!(k, Yaml::Symbol(k) if k == "calendar_contexts_limit").then_some(v))
+        });
+        let limit = match stored {
+            None | Some(Yaml::Nil | Yaml::Bool(false)) => json!(10),
+            Some(v) => crate::api::raised::yaml_json_utc(v)?,
+        };
+        // `enabled_account_calendars.select(&:enable_as_k5_account?)`, in the
+        // order Rails' unordered query returns them
+        let pref_id = |v: &Yaml| match v {
+            Yaml::Int(n) => Some(*n),
+            Yaml::Str(s) => crate::api::find::where_id(s),
+            _ => None,
+        };
         let enabled_pref: Vec<i64> = match read_pref_yaml(pool, me, &prefs_vec, "enabled_account_calendars").await? {
-            Some(Yaml::Array(a)) => a.iter().filter_map(|v| v.as_i64()).collect(),
-            Some(Yaml::Int(n)) => vec![n],
-            _ => vec![],
+            Some(Yaml::Array(a)) => a.iter().filter_map(pref_id).collect(),
+            Some(v) => pref_id(&v).into_iter().collect(),
+            None => vec![],
         };
-        let cals = canvas_db::calendar_rows::user_all_account_calendars(pool, me).await?;
-        if cals
-            .iter()
-            .any(|c| c.account_calendar_subscription_type == "auto" || enabled_pref.contains(&c.id))
-        {
-            return Err(Fallback("k5 account calendars"));
-        }
+        let cals = canvas_db::calendar_rows::enabled_account_calendars(pool, me, &enabled_pref).await?;
+        let account_calendar_contexts: Vec<Value> = if cals.is_empty() {
+            vec![]
+        } else {
+            let cal_scope = GroupScope {
+                accounts: cals.iter().map(|c| AccountId(c.id)).collect(),
+                ..GroupScope::default()
+            };
+            let cal_facts = load_groups(pool, &cal_scope).await?;
+            PolicyFlags::new(&req.ctx.app.flags)
+                .settle(&flag_env, |features| {
+                    let p = Policy::new(&cal_facts, features, req.ctx.clock.now_naive());
+                    cals.iter()
+                        .filter(|c| p.inherited_setting(AccountId(c.id), "enable_as_k5_account", false).0)
+                        .map(|c| json!({ "asset_string": format!("account_{}", c.id), "name": c.name }))
+                        .collect()
+                })
+                .await?
+        };
         env.insert("HIDE_K5_DASHBOARD_GRADES_TAB".into(), json!(hide_grades));
         env.insert("SELECTED_CONTEXT_CODES".into(), contexts);
         env.insert("SELECTED_CONTEXTS_LIMIT".into(), limit);
@@ -498,7 +510,7 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
             )
             .await?;
         env.insert("OPEN_TEACHER_TODOS_IN_NEW_TAB".into(), json!(todos_new_tab));
-        env.insert("ACCOUNT_CALENDAR_CONTEXTS".into(), json!([]));
+        env.insert("ACCOUNT_CALENDAR_CONTEXTS".into(), Value::Array(account_calendar_contexts));
     }
 
     // CSS and JS bundles (in Rails order!)
@@ -557,8 +569,8 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
             let iso = |dt: chrono::NaiveDateTime| {
                 dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string().replace(':', "%3A")
             };
-            let last_year = iso(today.checked_sub_months(chrono::Months::new(12)).ok_or(Fallback("date"))?);
-            let next_year = iso(today.checked_add_months(chrono::Months::new(12)).ok_or(Fallback("date"))?);
+            let last_year = iso(today - chrono::Months::new(12));
+            let next_year = iso(today + chrono::Months::new(12));
             let bow = local_today - chrono::Duration::days(i64::from(local_today.weekday().num_days_from_sunday()));
             let eow = bow + chrono::Duration::days(6);
             Ok((last_year, next_year, iso(zone.beginning_of_day_utc(bow)), iso(zone.end_of_day_utc(eow))))
@@ -640,7 +652,7 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
     }
 
     content.push_str("<div id=\"dashboard\" class=\"ic-dashboard-app\">\n");
-    if l != "en" && (!invitations.is_empty() || !announcements.is_empty()) {
+    if l != "en" && (!invitations_html.is_empty() || !announcements.is_empty()) {
         return Err(Fallback("dashboard invitations/announcements in a locale"));
     }
     content.push_str(&format!(
@@ -846,12 +858,11 @@ async fn load_observed_users(
     let (has_own, mut obs_rows) = db::observer_k5_users(pool, me).await?;
 
     if obs_rows.len() > 1 {
-        let mut keyed = Vec::with_capacity(obs_rows.len());
-        for (uid, sname) in obs_rows.drain(..) {
-            let k = crate::routes::calendar::collation_key(sname.as_deref().unwrap_or(""))
-                .ok_or(Fallback("observed user sort key"))?;
-            keyed.push((k, uid, sname));
-        }
+        // `Canvas::ICU.collation_key(sortable_name)`, then id, as dense ranks
+        let names: Vec<String> = obs_rows.iter().map(|(_, n)| n.clone().unwrap_or_default()).collect();
+        let ranks = crate::routes::calendar::icu_ranks(pool, &names).await?;
+        let mut keyed: Vec<(usize, i64, Option<String>)> =
+            obs_rows.drain(..).zip(ranks).map(|((uid, sname), r)| (r, uid, sname)).collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         obs_rows = keyed.into_iter().map(|(_, uid, sname)| (uid, sname)).collect();
     }
@@ -2940,19 +2951,20 @@ pub(crate) async fn teacher_todo_and_coming_up(
         domain_root_account_id: Some(root_id),
         local: call.ctx.app.test_mode,
     };
-    // Verify UTC user TZ (so `datetime_string_event` matches Rails `Time.zone`)
+    // `set_time_zone`: dates print in the user's zone, else the root account's
     let me_row = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
     let root_layout_tz = canvas_db::accounts::layout(pool, root_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    let tz_name = me_row
-        .time_zone
-        .as_deref()
-        .or(root_layout_tz.default_time_zone.as_deref())
-        .unwrap_or("UTC");
-    if !matches!(tz_name, "UTC" | "Etc/UTC" | "GMT" | "") {
-        return Err(Fallback("dashboard_sidebar non-UTC tz"));
-    }
+    let zone = crate::routes::calendar::tz::CalTz::for_request(
+        me_row.time_zone.as_deref(),
+        root_layout_tz.default_time_zone.as_deref(),
+    )?;
+    let event_string = |dt: chrono::NaiveDateTime| {
+        canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
+            canvas_serializers::locked_for::datetime_string_event(dt, now)
+        })
+    };
     let me_prefs = decode_prefs_hash(me_row.preferences.as_deref())?;
     let nicks = read_all_nicknames(pool, me, &me_prefs).await?;
 
@@ -3304,7 +3316,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
                             a.due_at
                         };
                         let lbl = match due {
-                            Some(dt) => canvas_serializers::locked_for::datetime_string_event(dt, now),
+                            Some(dt) => event_string(dt),
                             None => "No Due Date".to_string(),
                         };
                         dlbl.insert(aid, lbl);
@@ -3652,7 +3664,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
         let due_label = asg_due_label
             .get(&aid)
             .cloned()
-            .unwrap_or_else(|| canvas_serializers::locked_for::datetime_string_event(due, now));
+            .unwrap_or_else(|| event_string(due));
         let grade = match (my_grades.get(&aid), arows_opt.as_ref().and_then(|ar| ar.assignments.get(&aid))) {
             (Some((g, ws)), Some(a)) if !a.muted => {
                 format_readable_grade(g.as_deref(), ws, a.grading_type.as_deref(), pp)
@@ -3705,10 +3717,10 @@ pub(crate) async fn teacher_todo_and_coming_up(
                     let href = format!(
                         "{}/calendar?month={}&amp;year={}",
                         call.origin,
-                        start_at.month(),
-                        start_at.year()
+                        zone.utc_to_local(*start_at).month(),
+                        zone.utc_to_local(*start_at).year()
                     );
-                    let dt_str = canvas_serializers::locked_for::datetime_string_event(*start_at, now);
+                    let dt_str = event_string(*start_at);
                     out.push_str(&format!(
                         "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"Event\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {}\n      </p>\n    </div>\n  </a>\n</li>\n",
                         html_escape_attr(title),

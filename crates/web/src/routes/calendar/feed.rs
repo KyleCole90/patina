@@ -38,8 +38,9 @@ pub async fn public_feed(
         .and_then(|v| v.to_str().ok())
         .filter(|_| app.test_mode)
         .map(str::to_string);
+    let headers = req.headers().clone();
     crate::page::feed_problem::serve(app, req, None, move |call| {
-        feed_action(call, feed_code, lang, test_host)
+        feed_action(call, feed_code, headers, lang, test_host)
     })
     .await
 }
@@ -58,15 +59,16 @@ enum Feed {
 async fn feed_action(
     call: Call,
     feed_code: String,
+    headers: axum::http::HeaderMap,
     lang: Option<String>,
     test_host: Option<String>,
 ) -> Result<Result<Response, crate::page::feed_problem::Refused>, Fallback> {
     use crate::page::feed_problem::{Problem, Refused};
-    let (code, atom) = match feed_code.split_once('.') {
-        Some((code, "ics")) => (code, false),
-        Some((code, "atom")) => (code, true),
-        _ => return Err(Fallback("public calendar iCal/Atom feed")),
-    };
+    // `calendars/:feed_code(.:format)`; `respond_to` picks ics or atom after
+    // all the work below, else raises `UnknownFormat` (406)
+    let (code, path_format) = crate::api::format::split(&feed_code)?;
+    let format = crate::api::format::negotiate(&headers, path_format, &["ics", "atom"]);
+    let atom = format == Some("atom");
     let pool = call.ctx.app.db.default_pool();
     let feed = if code.starts_with("group_membership") {
         let mut parts = code.splitn(3, '_');
@@ -106,6 +108,12 @@ async fn feed_action(
         }
     };
     english(&call, lang.as_deref()).await?;
+    if format.is_none() {
+        // `respond_to` raises `UnknownFormat` after `get_options`' writes, and
+        // the 406 page renders as the feed's user (`get_feed_context` sets
+        // `@current_user`); nothing is written yet
+        return Err(Fallback("calendar feed in an unknown format"));
+    }
 
     // `set_time_zone` ran before `get_feed_context`, so it saw the session's user.
     let login_tz = match call.ctx.login.as_ref() {
@@ -275,6 +283,17 @@ async fn user_feed_items(
     };
     let mut seen = HashSet::new();
     contexts.retain(|c| seen.insert(*c));
+    // `get_options` -> `get_all_pertinent_contexts`
+    let course_ids: Vec<i64> =
+        contexts.iter().filter_map(|c| if let ContextRef::Course(id) = c { Some(*id) } else { None }).collect();
+    let courses: Vec<(i64, i64)> = cdb::courses_by_ids(pool, &course_ids)
+        .await?
+        .into_iter()
+        .map(|c| (c.id, c.root_account_id))
+        .collect();
+    let courses: Vec<(i64, i64)> =
+        course_ids.iter().filter_map(|id| courses.iter().find(|c| c.0 == *id).copied()).collect();
+    super::require_assignment_groups(pool, &courses, "en", now).await?;
     log_feed_access(call, uid, &contexts).await?;
     let context_codes: Vec<String> = contexts.iter().map(|c| c.asset_string()).collect();
 
@@ -418,11 +437,14 @@ async fn log_feed_access(call: &Call, uid: i64, contexts: &[ContextRef]) -> Resu
 /// by their sub-assignments) and its active calendar events, undated ones included.
 async fn course_feed_items(call: &Call, course_id: i64) -> Result<Vec<Item>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let asgs = fdb::course_active_assignment_ids(pool, course_id).await?;
     let course = cdb::courses_by_ids(pool, &[course_id])
         .await?
         .pop()
         .ok_or(Fallback::NOT_FOUND)?;
+    // `get_all_pertinent_contexts`: `@contexts = [@context]`
+    super::require_assignment_groups(pool, &[(course.id, course.root_account_id)], "en", call.ctx.clock.now_naive())
+        .await?;
+    let asgs = fdb::course_active_assignment_ids(pool, course_id).await?;
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let env = Env {
         pool,

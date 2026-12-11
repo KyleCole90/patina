@@ -127,6 +127,281 @@ const MIME_SAME: &[&str] = &[
     "woff", "xls", "xlsx", "xml", "yaml", "zip",
 ];
 
+/// `Mime::SET` in registration order (Rails' types, then Canvas's
+/// `config/initializers/mime_types.rb`), dumped from the test server:
+/// (symbol, string, synonyms). `fbml` is an alias `Mime::Type.lookup` skips.
+const MIME_SET: &[(&str, &str, &[&str])] = &[
+    ("html", "text/html", &["application/xhtml+xml"]),
+    ("text", "text/plain", &[]),
+    ("js", "text/javascript", &["application/javascript", "application/x-javascript"]),
+    ("css", "text/css", &[]),
+    ("ics", "text/calendar", &[]),
+    ("csv", "text/csv", &[]),
+    ("vcf", "text/vcard", &[]),
+    ("vtt", "text/vtt", &["vtt"]),
+    ("png", "image/png", &[]),
+    ("jpeg", "image/jpeg", &[]),
+    ("gif", "image/gif", &[]),
+    ("bmp", "image/bmp", &[]),
+    ("tiff", "image/tiff", &[]),
+    ("svg", "image/svg+xml", &[]),
+    ("webp", "image/webp", &[]),
+    ("mpeg", "video/mpeg", &[]),
+    ("mp3", "audio/mpeg", &[]),
+    ("ogg", "audio/ogg", &[]),
+    ("m4a", "audio/aac", &["audio/mp4"]),
+    ("webm", "video/webm", &[]),
+    ("mp4", "video/mp4", &[]),
+    ("otf", "font/otf", &[]),
+    ("ttf", "font/ttf", &[]),
+    ("woff", "font/woff", &[]),
+    ("woff2", "font/woff2", &[]),
+    ("xml", "application/xml", &["text/xml", "application/x-xml"]),
+    ("rss", "application/rss+xml", &[]),
+    ("atom", "application/atom+xml", &[]),
+    ("yaml", "application/x-yaml", &["text/yaml"]),
+    ("multipart_form", "multipart/form-data", &[]),
+    ("url_encoded_form", "application/x-www-form-urlencoded", &[]),
+    ("json", "application/json", &["text/x-json", "application/jsonrequest", "application/problem+json"]),
+    ("pdf", "application/pdf", &[]),
+    ("zip", "application/zip", &[]),
+    ("gzip", "application/gzip", &["application/x-gzip"]),
+    ("doc", "application/msword", &[]),
+    ("ppt", "application/vnd.ms-powerpoint", &[]),
+    ("xls", "application/vnd.ms-excel", &[]),
+    ("ps", "application/postscript", &[]),
+    ("rtf", "application/rtf", &[]),
+    ("log", "text/plaintext", &[]),
+    ("jsonapi", "application/vnd.api+json", &[]),
+    ("accountlookup", "application/vnd.canvas.accountlookup+json", &[]),
+    ("contextexternaltools", "application/vnd.canvas.contextexternaltools+json", &[]),
+    ("lineitem", "application/vnd.ims.lis.v2.lineitem+json", &[]),
+    ("lineitemcontainer", "application/vnd.ims.lis.v2.lineitemcontainer+json", &[]),
+    ("publicjwks", "application/vnd.ims.lis.v2.publicjwk+json", &[]),
+    ("resultcontainer", "application/vnd.ims.lis.v2.resultcontainer+json", &[]),
+    ("score", "application/vnd.ims.lis.v1.score+json", &[]),
+    ("membershipcontainer", "application/vnd.ims.lti-nrps.v2.membershipcontainer+json", &[]),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", &[]),
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation", &[]),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", &[]),
+    ("fbml", "text/html", &[]),
+];
+
+/// `Mime::ALL`'s string.
+const ALL: &str = "*/*";
+
+/// `Mime::Type.lookup(string)`'s symbol: `LOOKUP` by the exact string, else
+/// by the string before its first `;`; `None` for an unregistered type
+/// (`Type.new(string)`, which `formats` drops). `*/*` reads as itself.
+fn mime_lookup(string: &str) -> Option<&'static str> {
+    let find = |s: &str| {
+        MIME_SET
+            .iter()
+            .filter(|(sym, ..)| *sym != "fbml")
+            .find(|(_, st, syn)| *st == s || syn.contains(&s))
+            .map(|(sym, ..)| *sym)
+    };
+    if string == ALL {
+        return Some(ALL);
+    }
+    find(string).or_else(|| find(string.split(';').next().unwrap_or("").trim_end()))
+}
+
+/// `parse_trailing_star`: `text/*` or `application/*` (only the start of the
+/// header matters) is every type in `Mime::SET` whose string or a synonym
+/// contains `text` or `application` (`Type#match?`), in `SET` order.
+fn trailing_star(header: &str) -> Option<Vec<&'static str>> {
+    let kind = ["text", "application"].into_iter().find(|k| {
+        header.strip_prefix(k).is_some_and(|rest| rest.starts_with("/*"))
+    })?;
+    Some(
+        MIME_SET
+            .iter()
+            .filter(|(_, st, syn)| st.contains(kind) || syn.iter().any(|s| s.contains(kind)))
+            .map(|(_, st, _)| *st)
+            .collect(),
+    )
+}
+
+/// `PARAMETER_SEPARATOR_REGEXP = /;\s*q="?/`: where the q-parameter starts,
+/// and the end of the separator.
+fn q_separator(s: &str) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    (0..b.len()).filter(|&i| b[i] == b';').find_map(|i| {
+        let mut j = i + 1;
+        while j < b.len() && (b[j] as char).is_ascii_whitespace() {
+            j += 1;
+        }
+        (b.get(j) == Some(&b'q') && b.get(j + 1) == Some(&b'=')).then(|| {
+            let end = if b.get(j + 2) == Some(&b'"') { j + 3 } else { j + 2 };
+            (i, end)
+        })
+    })
+}
+
+/// `String#to_f`: the leading decimal number, 0.0 for none.
+fn ruby_to_f(s: &str) -> f64 {
+    let s = s.trim_start();
+    let mut end = 0;
+    let b = s.as_bytes();
+    if matches!(b.first(), Some(b'+' | b'-')) {
+        end = 1;
+    }
+    let digits = |from: usize| (from..b.len()).take_while(|&i| b[i].is_ascii_digit()).count();
+    let int = digits(end);
+    end += int;
+    if b.get(end) == Some(&b'.') && b.get(end + 1).is_some_and(u8::is_ascii_digit) {
+        end += 1 + digits(end + 1);
+    }
+    if int == 0 && !s[..end].contains(|c: char| c.is_ascii_digit()) {
+        return 0.0;
+    }
+    s[..end].parse().unwrap_or(0.0)
+}
+
+/// `Mime::Type.parse(accept)` as type strings (registered or not, before
+/// `formats` drops the unregistered ones), with `AcceptList.sort!`'s q
+/// ordering and its `text/xml` and `+xml` reshuffles.
+fn mime_parse(accept: &str) -> Vec<String> {
+    if !accept.contains(',') {
+        let head = match q_separator(accept) {
+            Some((i, _)) => accept[..i].trim(),
+            None => accept,
+        };
+        if head.trim().is_empty() {
+            return vec![];
+        }
+        return match trailing_star(head) {
+            Some(list) => list.into_iter().map(str::to_string).collect(),
+            None => vec![head.to_string()],
+        };
+    }
+    // (index, name, q * 100)
+    let mut list: Vec<(usize, String, i64)> = Vec::new();
+    // `ACCEPT_HEADER_REGEXP = /[^,\s"](?:[^,"]|"[^"]*")*/`
+    let b = accept.as_bytes();
+    let mut i = 0;
+    let mut pieces: Vec<&str> = Vec::new();
+    while i < b.len() {
+        if b[i] == b',' || b[i] == b'"' || (b[i] as char).is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < b.len() && b[i] != b',' {
+            if b[i] == b'"' {
+                match accept[i + 1..].find('"') {
+                    Some(close) => i += close + 2,
+                    None => break,
+                }
+            } else {
+                i += 1;
+            }
+        }
+        pieces.push(&accept[start..i]);
+    }
+    for header in pieces {
+        let (params, q) = match q_separator(header) {
+            Some((at, end)) => (&header[..at], Some(&header[end..])),
+            None => (header, None),
+        };
+        let params = params.trim();
+        if params.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = match trailing_star(params) {
+            Some(list) => list.into_iter().map(str::to_string).collect(),
+            None => vec![params.to_string()],
+        };
+        for name in names {
+            // `q ||= 0.0 if name == "*/*"`; `((q || 1.0).to_f * 100).to_i`
+            let qv = match q {
+                Some(q) => ruby_to_f(q.split(';').next().unwrap_or(q)),
+                None if name == ALL => 0.0,
+                None => 1.0,
+            };
+            let index = list.len();
+            list.push((index, name, (qv * 100.0) as i64));
+        }
+    }
+    list.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    let pos = |list: &[(usize, String, i64)], n: &str| list.iter().position(|x| x.1 == n);
+    let (text_xml, mut app_xml) = (pos(&list, "text/xml"), pos(&list, "application/xml"));
+    match (text_xml, app_xml) {
+        (Some(mut t), Some(mut a)) => {
+            list[a].2 = list[t].2.max(list[a].2);
+            if a > t {
+                list.swap(a, t);
+                std::mem::swap(&mut a, &mut t);
+            }
+            list.remove(t);
+            app_xml = Some(a);
+        }
+        (Some(t), None) => list[t].1 = "application/xml".to_string(),
+        _ => {}
+    }
+    if let Some(mut a) = app_xml {
+        let q = list[a].2;
+        let mut idx = a;
+        while idx < list.len() {
+            if list[idx].2 < q {
+                break;
+            }
+            if list[idx].1.ends_with("+xml") {
+                list.swap(a, idx);
+                a = idx;
+            }
+            idx += 1;
+        }
+    }
+    list.into_iter().map(|x| x.1).collect()
+}
+
+/// `respond_to` choosing among `order` (Mime symbols, in the order the
+/// action declares them): `request.formats` (the path's `format`, else a
+/// valid `Accept`, else `js` for an XHR, else `html`) and `negotiate_mime`.
+/// `None` is `ActionController::UnknownFormat`.
+pub fn negotiate(headers: &HeaderMap, path: Format<'_>, order: &[&'static str]) -> Option<&'static str> {
+    let formats: Vec<&'static str> = match path {
+        Format::Html => vec!["html"],
+        Format::Other(ext) => match mime_symbol(ext) {
+            "" => vec![],
+            sym => vec![sym],
+        },
+        Format::None => {
+            let xhr = headers
+                .get("x-requested-with")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+            match negotiated_accept(headers).filter(|a| !a.trim().is_empty()) {
+                Some(accept) => {
+                    let mut seen: Vec<&'static str> = Vec::new();
+                    for name in mime_parse(accept) {
+                        if let Some(sym) = mime_lookup(&name) {
+                            if !seen.contains(&sym) {
+                                seen.push(sym);
+                            }
+                        }
+                    }
+                    seen
+                }
+                None if xhr => vec!["js"],
+                None => vec!["html"],
+            }
+        }
+    };
+    for priority in formats {
+        if priority == ALL {
+            return order.first().copied();
+        }
+        if let Some(hit) = order.iter().find(|o| **o == priority) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +427,44 @@ mod tests {
         assert_eq!(mime_symbol("xml"), "xml");
         assert_eq!(mime_symbol("txt"), "text");
         assert_eq!(mime_symbol("foo"), "");
+    }
+
+    #[test]
+    fn negotiates_like_respond_to() {
+        let h = |accept: Option<&str>, xhr: bool| {
+            let mut m = HeaderMap::new();
+            if let Some(a) = accept {
+                m.insert(axum::http::header::ACCEPT, a.parse().unwrap());
+            }
+            if xhr {
+                m.insert("x-requested-with", "XMLHttpRequest".parse().unwrap());
+            }
+            m
+        };
+        let o = &["ics", "atom"];
+        let n = |accept, xhr| negotiate(&h(accept, xhr), Format::None, o);
+        assert_eq!(n(Some("*/*"), false), Some("ics"));
+        assert_eq!(n(None, false), None);
+        assert_eq!(n(None, true), None);
+        assert_eq!(n(Some("text/html,application/xhtml+xml,*/*;q=0.8"), false), None);
+        assert_eq!(n(Some("application/atom+xml"), false), Some("atom"));
+        assert_eq!(n(Some("text/calendar; charset=utf-8"), false), Some("ics"));
+        assert_eq!(n(Some("application/json"), false), None);
+        assert_eq!(n(Some("text/html, application/atom+xml"), false), Some("atom"));
+        assert_eq!(n(Some("text/calendar;q=0.5, application/atom+xml"), false), Some("atom"));
+        assert_eq!(n(Some("application/xml, text/calendar, application/atom+xml"), false), Some("atom"));
+        assert_eq!(n(Some("text/*"), false), Some("ics"));
+        assert_eq!(n(Some("application/*"), false), Some("atom"));
+        assert_eq!(n(Some("application/*, text/calendar"), false), Some("atom"));
+        assert_eq!(n(Some("application/json, */*"), false), None);
+        assert_eq!(n(Some("application/json, text/plain"), false), None);
+        assert_eq!(n(Some("text/xml, text/calendar"), false), Some("ics"));
+        assert_eq!(n(Some("image/*, */*;q=0.1"), false), None);
+        assert_eq!(n(Some("*/*;q=0.5, application/atom+xml;q=0.4"), false), Some("ics"));
+        assert_eq!(negotiate(&h(None, false), Format::Other("ics"), o), Some("ics"));
+        assert_eq!(negotiate(&h(None, false), Format::Other("ICS"), o), None);
+        assert_eq!(negotiate(&h(Some("*/*"), false), Format::Other("json"), o), None);
+        assert_eq!(negotiate(&h(Some("*/*"), false), Format::Html, o), None);
     }
 
     #[test]

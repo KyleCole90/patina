@@ -450,39 +450,12 @@ async fn calendars_show_page(
     // ensure every pertinent course has at least one assignment group (creating default
     // "Assignments" if none exist yet), so the calendar assignment form has a group ID.
     let context_course_ids: Vec<i64> = course_ids.iter().copied().filter(|id| !unreadable.contains(id)).collect();
-    let has_any_ag: HashSet<i64> = cdb::course_ids_with_any_assignment_group(pool, &context_course_ids)
-        .await?
-        .into_iter()
+    let pertinent: Vec<(i64, i64)> = courses
+        .iter()
+        .filter(|c| context_course_ids.contains(&c.id))
+        .map(|c| (c.id, c.root_account_id))
         .collect();
-    let group_name = crate::i18n::t(shell.locale.as_str(), "assignment_group.default_name", "Assignments", &[]);
-    let default_asg_name = if shell.locale == "en" {
-        "Assignment".to_string()
-    } else {
-        group_name.clone()
-    };
-    for c in courses.iter().filter(|c| !unreadable.contains(&c.id)) {
-        if !has_any_ag.contains(&c.id) {
-            // write-safety: Rails' rerun finds the group
-            canvas_db::assignments_store::ensure_default_assignment_group_named(
-                pool,
-                c.id,
-                Some(c.root_account_id),
-                now,
-                &group_name,
-                &default_asg_name,
-            )
-            .await?;
-            // the new group's `group_weight` change runs `update_student_grades`:
-            // `recompute_student_scores`, inline outside production
-            let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, c.id)
-                .await
-                .map_err(Fallback::after_write)?;
-            // write-safety: the new group's callback; Rails' rerun finds the group
-            canvas_db::grade_calculator::recompute_final_score(pool, &students, c.id, now, Default::default())
-                .await
-                .map_err(Fallback::after_write)?;
-        }
-    }
+    super::require_assignment_groups(pool, &pertinent, shell.locale.as_str(), now).await?;
     let mut ags_by_course: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
     for (cid, id, name) in cdb::active_assignment_groups_for_courses(pool, &course_ids).await? {
         ags_by_course.entry(cid).or_default().push((id, name));
@@ -2210,6 +2183,28 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
             return Err(Fallback::NOT_FOUND);
         }
     };
+    if ev.workflow_state == "deleted" {
+        // `flash[:notice] = ...; redirect_to calendar_url_for(@context)`, before
+        // any rights check; `require_context` already found the context
+        let asset = if let Some(cid) = course_id {
+            Some(format!("course_{cid}"))
+        } else if let Some(raw_group) = path.get("group_id") {
+            let gid = parse_id(raw_group)?;
+            page::GroupShell::load(&req, &shell, gid, &[]).await?;
+            Some(format!("group_{gid}"))
+        } else if let Some(raw_account) = path.get("account_id") {
+            let aid = page::account_id_param(&req, raw_account).await?;
+            page::AccountShell::load(&req, &shell, aid, &[]).await?;
+            Some(format!("account_{aid}"))
+        } else {
+            None
+        };
+        if let Some(asset) = asset {
+            let msg = crate::i18n::t(&shell.locale, "calendar_events.notices.deleted", "This event has been deleted", &[]);
+            let location = format!("{}/calendar?include_contexts={asset}", shell.base_url);
+            return crate::routes::groups_collab::before::flash_redirect(&req, &headers, &location, "notice", &msg);
+        }
+    }
     if ev.workflow_state != "active"
         || ev.parent_calendar_event_id.is_some()
         || ev.web_conference_id.is_some()

@@ -569,6 +569,12 @@ fn parse_tzif_block(buf: &[u8], is_64: bool) -> Option<TzData> {
 }
 
 /// Exact copy of Rails `ActiveSupport::TimeZone::MAPPING`.
+/// `ActiveSupport::TimeZone[name].tzinfo.name`: the identifier a Rails
+/// friendly name maps to, else the name itself.
+pub(crate) fn tzinfo_name(name: &str) -> &str {
+    rails_to_iana(name).unwrap_or(name)
+}
+
 fn rails_to_iana(name: &str) -> Option<&'static str> {
     Some(match name {
         "International Date Line West" => "Etc/GMT+12",

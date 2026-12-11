@@ -3,7 +3,7 @@
 //! `CollaborationsController`, and `ConferencesController`.
 
 mod bbb;
-mod before;
+pub(crate) mod before;
 mod categories;
 pub(crate) mod collab_conf;
 pub(crate) mod collab_conf_html;

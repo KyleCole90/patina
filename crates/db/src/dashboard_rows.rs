@@ -448,26 +448,39 @@ pub async fn observed_student_names(
     pool: &PgPool,
     course_id: i64,
     observer_id: i64,
-) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT u.name
-         FROM public.enrollments oe
-         JOIN public.enrollments se
-           ON se.course_id = oe.course_id
-          AND se.user_id = oe.associated_user_id
-          AND se.type IN ('StudentEnrollment', 'StudentViewEnrollment')
-          AND se.workflow_state IN ('active', 'invited', 'completed')
-         JOIN public.users u ON u.id = se.user_id
-         WHERE oe.course_id = $1
-           AND oe.user_id = $2
-           AND oe.type = 'ObserverEnrollment'
-           AND oe.workflow_state = 'active'
-           AND u.name IS NOT NULL",
+) -> Result<Vec<Option<String>>, sqlx::Error> {
+    // `ObserverEnrollment.observed_students(course, user).keys.map(&:name)`:
+    // users in the order of Rails' unordered query, which runs verbatim
+    let user_ids: Vec<i64> = sqlx::query(
+        "SELECT \"enrollments\".* FROM \"public\".\"enrollments\" WHERE \"enrollments\".\"course_id\" = $1 \
+         AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+         AND enrollments.type IN ('StudentEnrollment', 'StudentViewEnrollment')) \
+         AND \"enrollments\".\"user_id\" IN (SELECT \"enrollments\".\"associated_user_id\" FROM \"public\".\"enrollments\" \
+         WHERE \"enrollments\".\"type\" = 'ObserverEnrollment' AND \"enrollments\".\"course_id\" = $1 \
+         AND (enrollments.workflow_state NOT IN ('rejected', 'deleted')) AND \"enrollments\".\"user_id\" = $2 \
+         AND \"enrollments\".\"associated_user_id\" IS NOT NULL)",
     )
     .bind(course_id)
     .bind(observer_id)
     .fetch_all(pool)
-    .await
+    .await?
+    .iter()
+    .map(|r| sqlx::Row::try_get::<i64, _>(r, "user_id"))
+    .collect::<Result<_, _>>()?;
+    let mut seen = Vec::new();
+    for id in user_ids {
+        if !seen.contains(&id) {
+            seen.push(id);
+        }
+    }
+    let names: HashMap<i64, Option<String>> =
+        sqlx::query_as::<_, (i64, Option<String>)>("SELECT id, name FROM public.users WHERE id = ANY($1)")
+        .bind(&seen)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+    Ok(seen.iter().map(|id| names.get(id).cloned().flatten()).collect())
 }
 
 // ============================================================================
@@ -2184,7 +2197,8 @@ pub async fn dashboard_html_facts(
            EXISTS (
              SELECT 1 FROM public.enrollments e
              JOIN public.enrollment_states es ON es.enrollment_id = e.id
-             WHERE e.user_id = $1 AND es.state IN ('active', 'pending_active') AND es.restricted_access IS NOT TRUE
+             WHERE e.user_id = $1 AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
+               AND es.restricted_access IS NOT TRUE
            ) AS has_future_enrollment,
            EXISTS (
              SELECT 1 FROM public.enrollments e
@@ -5286,6 +5300,7 @@ pub async fn stream_conversation_last_message(
 /// courses that aren't deleted) with what `shared/_dashboard_invitation` shows.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct DashboardInvitationRow {
+    pub id: i64,
     pub uuid: Option<String>,
     pub course_id: i64,
     pub course_name: Option<String>,
@@ -5297,9 +5312,24 @@ pub struct DashboardInvitationRow {
     pub role_account_settings: Option<String>,
 }
 
+/// `User#cached_invitations` (before the session's and temporary ones), in
+/// the order of Rails' unordered `invited_by_date` query, which runs verbatim.
 pub async fn dashboard_invitations(pool: &PgPool, user_id: i64) -> Result<Vec<DashboardInvitationRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT e.uuid, e.course_id, c.name AS course_name, c.settings AS course_settings,
+    let order: Vec<i64> = sqlx::query(
+        "SELECT \"enrollments\".* FROM \"public\".\"enrollments\" \
+         INNER JOIN \"public\".\"enrollment_states\" ON \"enrollment_states\".\"enrollment_id\" = \"enrollments\".\"id\" \
+         INNER JOIN \"public\".\"courses\" ON \"courses\".\"id\" = \"enrollments\".\"course_id\" \
+         WHERE \"enrollments\".\"user_id\" = $1 AND \"enrollment_states\".\"restricted_access\" = FALSE \
+         AND (enrollment_states.state IN ('invited', 'pending_invited')) AND \"courses\".\"workflow_state\" != 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?
+    .iter()
+    .map(|r| sqlx::Row::try_get::<i64, _>(r, "id"))
+    .collect::<Result<_, _>>()?;
+    let mut rows: Vec<DashboardInvitationRow> = sqlx::query_as(
+        "SELECT e.id, e.uuid, e.course_id, c.name AS course_name, c.settings AS course_settings,
                 cs.name AS section_name, r.name AS role_name, r.workflow_state AS role_workflow_state,
                 r.base_role_type AS role_base_type, ra.settings AS role_account_settings
          FROM public.enrollments e
@@ -5308,13 +5338,13 @@ pub async fn dashboard_invitations(pool: &PgPool, user_id: i64) -> Result<Vec<Da
          LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
          JOIN public.roles r ON r.id = e.role_id
          LEFT JOIN public.accounts ra ON ra.id = r.account_id
-         WHERE e.user_id = $1 AND es.restricted_access = FALSE
-           AND es.state IN ('invited', 'pending_invited') AND c.workflow_state <> 'deleted'
-         ORDER BY e.id",
+         WHERE e.id = ANY($1)",
     )
-    .bind(user_id)
+    .bind(&order)
     .fetch_all(pool)
-    .await
+    .await?;
+    rows.sort_by_key(|r| order.iter().position(|o| *o == r.id));
+    Ok(rows)
 }
 
 /// `(submission id, assignment id, course id, parent assignment id)` for

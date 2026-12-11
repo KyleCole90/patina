@@ -1680,7 +1680,8 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             (Some(s.root_account_id), LimitedAccessCtx::Account(acct_id))
         }
         ContextRef::AppointmentGroup(_) => {
-            return Err(Fallback("appointment_group slot create"));
+            // `Context.find_by_asset_string` only knows `Context::CONTEXT_TYPES`
+            return Ok(call.error(ApiError::NotFound));
         }
     };
 
@@ -1898,12 +1899,12 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     if let Some(ref rr_str) = rrule_param {
         // `create_event_series`: expand RRULE in `edited_tz` (which matches
         // `params_for_create[:time_zone_edited] || @current_user.time_zone || "UTC"`).
-        let Some(first_start) = base_start else {
-            return Err(Fallback("rrule create without start_at"));
-        };
-        let duration = match base_end {
-            Some(e) => e - first_start,
-            None => Duration::zero(),
+        // `RRule::Rule.new(dtstart: nil)` floors `nil.to_i`: the epoch; and
+        // `duration` needs both ends (`first_end_at - first_start_at if first_start_at && first_end_at`)
+        let first_start = base_start.unwrap_or_default();
+        let duration = match (base_start, base_end) {
+            (Some(s), Some(e)) => e - s,
+            _ => Duration::zero(),
         };
         let dtstarts = match validate_and_expand_rrule(rr_str, first_start, &edited_tz, RECURRING_EVENT_LIMIT) {
             Ok(list) => list,

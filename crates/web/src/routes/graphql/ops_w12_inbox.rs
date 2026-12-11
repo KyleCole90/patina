@@ -1490,9 +1490,9 @@ async fn delete_conversations(req: &GqlRequest) -> Outcome {
             add_error(t, "Insufficient permissions");
             continue;
         };
-        rest::check_regenerate_supported(pool, conv.id, req.user_id, req.call.ctx.domain_root_account.id).await?;
         cps.push(cp);
     }
+    let zone = rest::request_zone(pool, req.user_id, req.call.ctx.domain_root_account.id).await?;
     let ids: Vec<i64> = cps.iter().map(|cp| cp.conversation_id).collect();
     let mut seen_ids: Vec<i64> = Vec::new();
     for cp in cps {
@@ -1504,7 +1504,7 @@ async fn delete_conversations(req: &GqlRequest) -> Outcome {
         }
         seen_ids.push(conv_id);
         rest::remove_all_messages(pool, cp, now).await?;
-        rest::regenerate_stream_item(pool, conv_id, now).await?;
+        rest::regenerate_stream_item(pool, conv_id, &zone, now).await?;
     }
     let body = json!({
         "conversationIds": if ids.is_empty() { Value::Null } else { json!(ids.iter().map(i64::to_string).collect::<Vec<_>>()) },

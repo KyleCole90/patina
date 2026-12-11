@@ -1061,10 +1061,9 @@ pub async fn update(call: Call, raw_id: String, lang: Option<String>) -> Outcome
 
     // 2. workflow_state
     if let Some(ws) = call.params.get("conversation[workflow_state]") {
-        if !matches!(ws, "read" | "unread" | "archived") {
-            return Err(Fallback("invalid workflow_state on update"));
-        }
-        cp.workflow_state = ws.to_string();
+        // Workflow's `before_validation :write_initial_state` turns a state
+        // outside the workflow (`""`, `"foo"`) into the initial `unread`
+        cp.workflow_state = if matches!(ws, "read" | "unread" | "archived") { ws } else { "unread" }.to_string();
     }
 
     // 3. starred
@@ -1092,7 +1091,7 @@ pub async fn update(call: Call, raw_id: String, lang: Option<String>) -> Outcome
 // 5. DELETE /api/v1/conversations/:id (`conversations#destroy`)
 // ---------------------------------------------------------------------------
 
-pub(crate) use super::stream_items::{check_regenerate_supported, regenerate as regenerate_stream_item};
+pub(crate) use super::stream_items::{regenerate as regenerate_stream_item, request_zone};
 
 /// `ConversationParticipant#remove_messages(:all)`.
 pub(crate) async fn remove_all_messages(
@@ -1140,10 +1139,10 @@ pub async fn destroy(call: Call, raw_id: String, lang: Option<String>) -> Outcom
     };
 
     // `remove_or_delete_messages` ends with `StreamItem.generate_or_update(conversation)`
-    check_regenerate_supported(pool, conv_id, me, call.ctx.domain_root_account.id).await?;
+    let zone = request_zone(pool, me, call.ctx.domain_root_account.id).await?;
     let now = call.ctx.clock.now_naive();
     let cp = remove_all_messages(pool, cp, now).await?;
-    regenerate_stream_item(pool, conv_id, now).await?;
+    regenerate_stream_item(pool, conv_id, &zone, now).await?;
 
     let spec = ScopeSpec {
         scope: ConversationScope::Inbox,
@@ -1687,7 +1686,7 @@ pub async fn remove_messages(call: Call, raw_id: String, lang: Option<String>) -
         .filter_map(|s| s.parse::<i64>().ok())
         .collect();
     let old_ws = cp.workflow_state.clone();
-    check_regenerate_supported(pool, conv_id, me, call.ctx.domain_root_account.id).await?;
+    let zone = request_zone(pool, me, call.ctx.domain_root_account.id).await?;
     let now = call.ctx.clock.now_naive();
 
     inbox_store::soft_delete_message_participants(pool, conv_id, me, Some(&remove_ids), now)
@@ -1709,7 +1708,7 @@ pub async fn remove_messages(call: Call, raw_id: String, lang: Option<String>) -
         inbox_store::bump_unread_count(pool, me, -1, now).await?;
     }
     // `remove_or_delete_messages` ends with `StreamItem.generate_or_update(conversation)`
-    regenerate_stream_item(pool, conv_id, now).await?;
+    regenerate_stream_item(pool, conv_id, &zone, now).await?;
 
     render_single_cp(&call, pool, &cp, &conv, &spec, None, None)
         .await
@@ -2847,8 +2846,7 @@ async fn add_message_to_conversation(
         .collect::<Vec<_>>()
         .join(",");
 
-    let utc = inbox_store::request_zone_is_utc(pool, author_id, root_account_id).await?;
-    super::stream_items::check_supported(pool, &conv_tags, utc).await?;
+    let zone = request_zone(pool, author_id, root_account_id).await?;
 
     let conv_has_att = conv.has_attachments || extras.has_attachments;
     let conv_has_media = conv.has_media_objects || extras.has_media_objects;
@@ -2994,7 +2992,7 @@ async fn add_message_to_conversation(
         inbox_store::reset_unread_counts_for_users(pool, &all_uids).await?;
     }
     // `after_participants_created_broadcast` -> `queue_create_stream_items`
-    super::stream_items::generate(call, pool, conv.id, msg.id, author_id, now)
+    super::stream_items::generate(call, pool, conv.id, msg.id, author_id, &zone, now)
         .await
         .map_err(Fallback::after_write)?;
 

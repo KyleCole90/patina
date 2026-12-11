@@ -339,7 +339,27 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
 /// `appointment_group_published` for a group created published, planned before
 /// The group's `appointment_group_published` / `_updated` / `_deleted`
 /// broadcast, planned before its writes.
-pub(super) struct AgPublished {
+/// The group's own broadcast: a plan, or `to { possible_users }` calling
+/// `participating_students_by_date` on a nil sub_context (a missing section
+/// or group category saved with the group), raised once the group saved.
+pub(super) enum AgPublished {
+    Plan(AgPlan),
+    NilSubContext,
+}
+
+impl AgPublished {
+    pub(super) async fn send(&self, call: &Call, ag: &AppointmentGroupRow, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+        match self {
+            AgPublished::Plan(p) => p.send(call, ag, now).await,
+            AgPublished::NilSubContext => Err(Fallback::after_write(crate::after_write::RubyError {
+                class: "NoMethodError",
+                message: "undefined method 'participating_students_by_date' for nil".into(),
+            })),
+        }
+    }
+}
+
+pub(super) struct AgPlan {
     n: canvas_db::notify_store::Notification,
     plan: canvas_db::notify_store::Plan,
     zones: crate::notifications::Zones,
@@ -360,8 +380,8 @@ enum AgNotice {
     Deleted(Option<String>),
 }
 
-impl AgPublished {
-    pub(super) async fn send(&self, call: &Call, ag: &AppointmentGroupRow, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+impl AgPlan {
+    async fn send(&self, call: &Call, ag: &AppointmentGroupRow, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
         use canvas_db::notify_store as ns;
         let pool = call.ctx.app.db.default_pool();
         let available_slots = match ag.participants_per_appointment {
@@ -414,17 +434,13 @@ pub(super) async fn plan_ag_deleted_by_id(
 ) -> Result<Option<AgPublished>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let facts = canvas_db::notify_store::appointment_facts(pool, ag_id).await?;
-    plan_ag_notice(call, &facts.all_course_ids, &facts.section_ids, facts.group_category, AgNotice::Deleted(cancel_reason)).await
+    let subs = AgSubParts { section_ids: facts.section_ids, group_category: facts.group_category, nil_sub_context: false };
+    plan_ag_notice(call, &facts.all_course_ids, subs, AgNotice::Deleted(cancel_reason)).await
 }
 
 /// The group's `kind` broadcast to `possible_users`.
-async fn plan_ag_notice(
-    call: &Call,
-    course_ids: &[i64],
-    section_ids: &[i64],
-    group_category: Option<(i64, String)>,
-    kind: AgNotice,
-) -> Result<Option<AgPublished>, Fallback> {
+async fn plan_ag_notice(call: &Call, course_ids: &[i64], subs: AgSubParts, kind: AgNotice) -> Result<Option<AgPublished>, Fallback> {
+    let AgSubParts { section_ids, group_category, nil_sub_context } = subs;
     use canvas_db::notify_store as ns;
     let pool = call.ctx.app.db.default_pool();
     let name = match kind {
@@ -442,7 +458,10 @@ async fn plan_ag_notice(
     if !ns::course_any_available(pool, course_ids).await? {
         return Ok(None);
     }
-    let users = ns::ag_possible_users(pool, course_ids, section_ids, group_category.as_ref().map(|(id, _)| *id)).await?;
+    if nil_sub_context {
+        return Ok(Some(AgPublished::NilSubContext));
+    }
+    let users = ns::ag_possible_users(pool, course_ids, &section_ids, group_category.as_ref().map(|(id, _)| *id)).await?;
     let root_account_id = ns::course_root_account_id(pool, first_course_id).await?;
     let Some((n, plan)) = crate::notifications::plan(pool, name, &users, root_account_id).await? else {
         return Ok(None);
@@ -457,7 +476,7 @@ async fn plan_ag_notice(
         }
     }
     let group_category_name = group_category.map(|(_, n)| n);
-    Ok(Some(AgPublished {
+    Ok(Some(AgPublished::Plan(AgPlan {
         n,
         plan,
         zones,
@@ -466,19 +485,26 @@ async fn plan_ag_notice(
         group_category_name,
         user_courses,
         kind,
-    }))
+    })))
 }
 
-async fn ag_sub_parts(
-    pool: &canvas_db::PgPool,
-    subs: &[cdb::AppointmentGroupSubContextRow],
-) -> Result<(Vec<i64>, Option<(i64, String)>), Fallback> {
+/// What `possible_users` reads from the group's sub_contexts.
+struct AgSubParts {
+    section_ids: Vec<i64>,
+    group_category: Option<(i64, String)>,
+    /// a row whose sub_context is gone (`sub_contexts` holds a nil)
+    nil_sub_context: bool,
+}
+
+async fn ag_sub_parts(pool: &canvas_db::PgPool, subs: &[cdb::AppointmentGroupSubContextRow]) -> Result<AgSubParts, Fallback> {
     let mut section_ids = Vec::new();
     let mut gc_id = None;
+    let mut nil_sub_context = false;
     for s in subs {
         match (s.sub_context_type.as_deref(), s.sub_context_id) {
             (Some("CourseSection"), Some(id)) => section_ids.push(id),
             (Some("GroupCategory"), Some(id)) if gc_id.is_none() => gc_id = Some(id),
+            (None, _) | (_, None) => nil_sub_context = true,
             _ => {}
         }
     }
@@ -489,7 +515,7 @@ async fn ag_sub_parts(
         }
         None => None,
     };
-    Ok((section_ids, gc))
+    Ok(AgSubParts { section_ids, group_category: gc, nil_sub_context })
 }
 
 async fn create_action(call: Call, lang: Option<String>) -> Outcome {
@@ -580,14 +606,17 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
 
     // Parse sub_context_codes
     let mut sub_codes = param_strings(&call.params, "appointment_group[sub_context_codes]");
-    let mut ag_sub_rows: Vec<(String, i64, String)> = Vec::new();
+    // `(sub_context_type, sub_context_id, code)`: a missing GroupCategory or
+    // CourseSection (`.where(id:).first` is nil) still saves a row with a nil
+    // sub_context; the validation only checks present sub_contexts
+    let mut ag_sub_rows: Vec<(Option<&'static str>, Option<i64>, String)> = Vec::new();
     if !sub_codes.is_empty() {
         if courses.len() == 1 && sub_codes.len() == 1 && sub_codes[0].starts_with("group_category_")
         {
             let gc_id = parse_id(sub_codes[0].strip_prefix("group_category_").unwrap())?;
-            let Some(gc) = cdb::group_categories_by_ids(pool, &[gc_id]).await?.pop() else {
-                return Err(Fallback("invalid group_category sub_context"));
-            };
+            match cdb::group_categories_by_ids(pool, &[gc_id]).await?.pop() {
+                None => ag_sub_rows.push((None, None, sub_codes[0].clone())),
+                Some(gc) => {
             if gc.context_type.as_deref() != Some("Course") || gc.context_id != Some(courses[0].id) {
                 return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
@@ -598,15 +627,17 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                     }] } }),
                 )));
             }
-            ag_sub_rows.push(("GroupCategory".into(), gc.id, sub_codes[0].clone()));
+            ag_sub_rows.push((Some("GroupCategory"), Some(gc.id), sub_codes[0].clone()));
+                }
+            }
         } else {
             // If a course has no selected subcontexts, add all its sections
-            let all_course_secs = cdb::all_sections_for_courses(pool, &course_ids).await?;
-            for c in &courses {
-                let c_sec_codes: Vec<String> = all_course_secs
-                    .iter()
-                    .filter(|s| s.course_id == c.id)
-                    .map(|s| format!("course_section_{}", s.id))
+            // (`@new_contexts.each`, in `context_codes` order)
+            for &cid in &course_ids {
+                let c_sec_codes: Vec<String> = cdb::course_section_ids_unordered(pool, cid)
+                    .await?
+                    .into_iter()
+                    .map(|id| format!("course_section_{id}"))
                     .collect();
                 if !sub_codes.iter().any(|sc| c_sec_codes.contains(sc)) {
                     sub_codes.extend(c_sec_codes);
@@ -616,7 +647,8 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 if let Some(rest) = sc.strip_prefix("course_section_") {
                     let sid = parse_id(rest)?;
                     let Some(sec) = cdb::sections_by_ids(pool, &[sid]).await?.pop() else {
-                        return Err(Fallback("invalid course_section sub_context"));
+                        ag_sub_rows.push((None, None, sc.clone()));
+                        continue;
                     };
                     if !course_ids.contains(&sec.course_id) {
                         return Ok(call.error(ApiError::Json(
@@ -628,7 +660,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                             }] } }),
                         )));
                     }
-                    ag_sub_rows.push(("CourseSection".into(), sec.id, sc.clone()));
+                    ag_sub_rows.push((Some("CourseSection"), Some(sec.id), sc.clone()));
                 }
             }
         }
@@ -695,8 +727,8 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         .map(|(st, sid, sc)| cdb::AppointmentGroupSubContextRow {
             id: 0,
             appointment_group_id: Some(0),
-            sub_context_id: Some(*sid),
-            sub_context_type: Some(st.clone()),
+            sub_context_id: *sid,
+            sub_context_type: st.map(str::to_string),
             sub_context_code: Some(sc.clone()),
         })
         .collect();
@@ -721,8 +753,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
 
     let published = if publish {
         let cids: Vec<i64> = courses.iter().map(|c| c.id).collect();
-        let (sec_ids, gc) = ag_sub_parts(pool, &tmp_subs).await?;
-        plan_ag_notice(&call, &cids, &sec_ids, gc, AgNotice::Published).await?
+        plan_ag_notice(&call, &cids, ag_sub_parts(pool, &tmp_subs).await?, AgNotice::Published).await?
     } else {
         None
     };
@@ -739,7 +770,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         .await?;
     }
     for (st, sid, sc) in &ag_sub_rows {
-        cdb::insert_appointment_group_sub_context(pool, inserted.id, st, *sid, sc, now).await?;
+        cdb::insert_appointment_group_sub_context(pool, inserted.id, *st, *sid, sc, now).await?;
     }
 
     let ecc = courses
@@ -886,7 +917,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         .copied()
         .collect();
     let sub_codes = param_strings(&call.params, "appointment_group[sub_context_codes]");
-    let mut new_sub_rows: Vec<(String, i64, String)> = Vec::new();
+    let mut new_sub_rows: Vec<(Option<&'static str>, Option<i64>, String)> = Vec::new();
     if !sub_codes.is_empty() {
         let old_sections: HashSet<String> = cdb::all_sections_for_courses(pool, &old_course_ids)
             .await?
@@ -904,7 +935,10 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
             if let Some(rest) = sc.strip_prefix("course_section_") {
                 let sid = parse_id(rest)?;
                 let Some(sec) = cdb::sections_by_ids(pool, &[sid]).await?.pop() else {
-                    return Err(Fallback("invalid course_section sub_context"));
+                    if !new_sub_rows.iter().any(|(_, _, code)| code == sc) {
+                        new_sub_rows.push((None, None, sc.clone()));
+                    }
+                    continue;
                 };
                 if !all_course_ids.contains(&sec.course_id) {
                     return Ok(call.error(ApiError::Json(
@@ -917,7 +951,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
                     )));
                 }
                 if !new_sub_rows.iter().any(|(_, _, code)| code == sc) {
-                    new_sub_rows.push(("CourseSection".into(), sec.id, sc.clone()));
+                    new_sub_rows.push((Some("CourseSection"), Some(sec.id), sc.clone()));
                 }
             }
         }
@@ -999,16 +1033,27 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
             let mut ids: Vec<i64> = old_ctxs.iter().filter(|c| c.context_type.as_deref() == Some("Course")).filter_map(|c| c.context_id).collect();
             ids.extend(new_course_ids.iter().copied());
             let subs = data.ag_sub_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
-            let (mut sec_ids, gc) = ag_sub_parts(pool, subs).await?;
+            let mut parts = ag_sub_parts(pool, subs).await?;
             for (st, sid, _) in &new_sub_rows {
-                if st == "CourseSection" && !sec_ids.contains(sid) {
-                    sec_ids.push(*sid);
+                match (*st, *sid) {
+                    (Some("CourseSection"), Some(sid)) if !parts.section_ids.contains(&sid) => parts.section_ids.push(sid),
+                    (None, _) => parts.nil_sub_context = true,
+                    _ => {}
                 }
             }
-            plan_ag_notice(&call, &ids, &sec_ids, gc, kind).await?
+            plan_ag_notice(&call, &ids, parts, kind).await?
         }
         None => None,
     };
+    // Both raise after the update saved, and the report names `@context`
+    // (`get_appointment_group`'s first of `contexts_for_user`); nothing is
+    // written yet
+    if publish && !was_pending {
+        return Err(Fallback("appointment_group publish! outside pending"));
+    }
+    if matches!(notice, Some(AgPublished::NilSubContext)) {
+        return Err(Fallback("appointment_group broadcast to a missing sub_context"));
+    }
 
     let now = call.ctx.clock.now_naive();
     let ag_ctxs = old_ctxs;
@@ -1016,7 +1061,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         cdb::insert_appointment_group_context(pool, ag.id, "Course", *cid, &format!("course_{cid}"), now).await?;
     }
     for (st, sid, sc) in &new_sub_rows {
-        cdb::insert_appointment_group_sub_context(pool, ag.id, st, *sid, sc, now).await?;
+        cdb::insert_appointment_group_sub_context(pool, ag.id, *st, *sid, sc, now).await?;
     }
     let ecc = old_codes
         .iter()
@@ -1165,11 +1210,14 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
             .filter_map(|c| c.context_id)
             .collect();
         let subs = data.ag_sub_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
-        let (sec_ids, gc) = ag_sub_parts(pool, subs).await?;
-        plan_ag_notice(&call, &ids, &sec_ids, gc, AgNotice::Deleted(cancel_reason)).await?
+        plan_ag_notice(&call, &ids, ag_sub_parts(pool, subs).await?, AgNotice::Deleted(cancel_reason)).await?
     } else {
         None
     };
+    if matches!(notice, Some(AgPublished::NilSubContext)) {
+        // raised after the delete saved, reported with `@context`; nothing is written yet
+        return Err(Fallback("appointment_group broadcast to a missing sub_context"));
+    }
     let mut reservations = Vec::new();
     for a in data.ag_appointments.get(&ag.id).into_iter().flatten() {
         for c in data.child_events.get(&a.id).into_iter().flatten() {

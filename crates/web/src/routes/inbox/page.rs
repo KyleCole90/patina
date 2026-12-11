@@ -237,12 +237,12 @@ pub async fn all_courses(axum::extract::State(app): axum::extract::State<AppStat
         let (parts, body) = req.into_parts();
         let outcome = match crate::ctx::Ctx::build(&app, &parts).await {
             Ok(ctx) => all_courses_xhr(ctx, &parts).await,
-            Err(crate::ctx::CtxError::Unsupported(what)) => Err(Fallback(what)),
+            Err(e @ crate::ctx::CtxError::Unsupported(_)) => Err(Fallback::from(e)),
             Err(e) => return e.into_response(),
         };
         return match outcome {
             Ok(res) => res,
-            Err(Fallback(why)) => crate::proxy::forward_parts(&app, parts, body, why).await,
+            Err(f) => crate::proxy::forward_parts(&app, parts, body, f.0).await,
         };
     }
     page::serve(app, req, all_courses_page).await
