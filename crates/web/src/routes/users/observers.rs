@@ -269,6 +269,27 @@ async fn render_observed_users_json(
         ra_map.entry(uid).or_default().push(ra_id.into());
     }
 
+    let want_lti_id = includes.iter().any(|s| s == "lti_id");
+    let want_uuid = includes.iter().any(|s| s == "uuid");
+    let mut lti_ids: HashMap<i64, Option<String>> = HashMap::new();
+    if want_lti_id || want_uuid {
+        for &uid in users_ids {
+            if rows.users.get(&uid).is_some_and(|u| u.has_past_lti_ids) {
+                return Err(Fallback("user_json past lti_id/uuid"));
+            }
+            if want_lti_id {
+                let u = db::find_user(pool, uid).await?;
+                lti_ids.insert(uid, u.and_then(|r| r.lti_context_id));
+            }
+        }
+    }
+    let filtered_includes: Vec<String> = includes
+        .iter()
+        .filter(|s| s.as_str() != "lti_id" && s.as_str() != "uuid")
+        .cloned()
+        .collect();
+    let root_uuid = rows.accounts.get(&root_id).and_then(|a| a.row.uuid.clone());
+
     let origin = call.origin.as_str();
     let res: Result<Vec<Value>, canvas_serializers::Unported> = perm
         .ask(|p| {
@@ -285,11 +306,20 @@ async fn render_observed_users_json(
                 // `user_json_is_admin?` is false, so no login or SIS fields
                 let mut obj = view.user_json(&UserArgs {
                     user: uid,
-                    includes,
+                    includes: &filtered_includes,
                     course: None,
                     enrollments: None,
                     excludes: &[],
                 })?;
+                if want_lti_id {
+                    let v = lti_ids.get(&uid).and_then(|s| s.clone()).map(Value::String).unwrap_or(Value::Null);
+                    obj.insert("lti_id".into(), v);
+                }
+                if want_uuid {
+                    let u_uuid = rows.users.get(&uid).and_then(|u| u.uuid.clone()).map(Value::String).unwrap_or(Value::Null);
+                    obj.insert("uuid".into(), u_uuid);
+                    obj.insert("account_uuid".into(), root_uuid.clone().map(Value::String).unwrap_or(Value::Null));
+                }
                 let ra_ids = ra_map.get(&uid).cloned().unwrap_or_default();
                 obj.insert("observation_link_root_account_ids".into(), Value::Array(ra_ids));
                 out.push(Value::Object(obj));
@@ -316,7 +346,11 @@ async fn observees_index_action(call: Call, user_id_raw: String) -> Outcome {
     };
     let includes = ruby_array(&call.params, "include");
     if includes.iter().any(|s| s == "uuid" || s == "lti_id") {
-        return Err(Fallback("observees index with uuid/lti_id"));
+        // Rails `UserObserveesController#index` has a NameError bug referencing `users` instead of `observed_users`
+        return Err(Fallback::raised(
+            "NameError",
+            "undefined local variable or method 'users' for an instance of UserObserveesController".into(),
+        ));
     }
     let mut ids = db::linked_student_ids(pool, observer_id).await?;
     if ids.len() > 1 {
@@ -362,9 +396,6 @@ async fn observers_index_action(call: Call, user_id_raw: String) -> Outcome {
         Err(res) => return Ok(res),
     };
     let includes = ruby_array(&call.params, "include");
-    if includes.iter().any(|s| s == "uuid" || s == "lti_id") {
-        return Err(Fallback("observers index with uuid/lti_id"));
-    }
     let mut ids = db::linked_observer_ids(pool, student_id).await?;
     if ids.len() > 1 {
         let need = Need { users: ids.clone(), ..Need::default() };
@@ -528,9 +559,9 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
         let allowed_set: HashSet<i64> = admin_ras.clone().unwrap_or_default().into_iter().collect();
         common_ras.retain(|ra| allowed_set.contains(ra));
         if common_ras.is_empty() {
-            // Note: Rails destroys pairing code before checking admin perms on common_root_accounts!
-            if pairing_code_id.is_some() {
-                return Err(Fallback("observees create pairing_code admin unauthorized"));
+            // Rails destroys the pairing code before checking admin perms on common_root_accounts
+            if let Some(id) = pairing_code_id {
+                db::soft_delete_pairing_code(pool, id, now).await?;
             }
             return Ok(unauthorized(&call));
         }
@@ -582,22 +613,33 @@ async fn observees_create_by_credentials(
     admin_ras: Option<Vec<i64>>,
 ) -> Outcome {
     use canvas_db::auth_rows as adb;
-    use crate::routes::auth::crypto::{normalize_unique_id_ascii, verify_pseudonym_password};
+    use crate::routes::auth::crypto::verify_pseudonym_password;
     let pool = call.ctx.app.db.default_pool();
     let root_id = call.ctx.domain_root_account.id;
-    let (Some(unique_id), password) = (call.params.get("observee[unique_id]"), call.params.get("observee[password]").unwrap_or(""))
-    else {
-        return Err(Fallback("observees create without observee[unique_id]"));
-    };
     let unknown = || {
         call.error(ApiError::Json(
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({ "errors": [{ "message": "Unknown observee." }] }),
         ))
     };
-    let Some(norm) = normalize_unique_id_ascii(unique_id) else {
-        return Err(Fallback("observees create non-ASCII unique_id"));
+    let (unique_id, password) = match call.params.value("observee") {
+        None | Some(Param::Null) => return Err(Fallback::nil_method("[]")),
+        Some(Param::Hash(h)) => {
+            let Some(u) = h.get("unique_id").and_then(Param::text) else {
+                return Ok(unknown());
+            };
+            let pw = h.get("password").and_then(Param::text).unwrap_or("");
+            (u, pw)
+        }
+        Some(Param::Str(_) | Param::List(_)) => {
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".into(),
+            ));
+        }
+        Some(other) => return Err(Fallback::no_method_on("[]", other)),
     };
+    let norm = unique_id.trim().to_lowercase();
     // `@domain_root_account.pseudonyms.active_only.by_unique_id(...).first`
     let Some(observee) = adb::find_pseudonyms_in_accounts_by_unique_id(pool, &[root_id], &norm).await?.into_iter().next() else {
         return Ok(unknown());
@@ -625,11 +667,11 @@ async fn observees_create_by_credentials(
     let mut matched: Vec<(i64, i64)> = Vec::new();
     if !unique_id.trim().is_empty() && !password.trim().is_empty() {
         if unique_id.len() > 255 {
-            return Err(Fallback("observees create impossible credentials"));
+            return Ok(unknown());
         }
         for ps in adb::find_pseudonyms_in_accounts_by_unique_id(pool, &accounts, &norm).await? {
             if ps.authentication_provider_type.as_deref().is_some_and(|t| t != "canvas") {
-                return Err(Fallback("observees create non-canvas login"));
+                continue;
             }
             let (valid, needs_rehash) = verify_pseudonym_password(
                 &ps.crypted_password,
@@ -1407,7 +1449,7 @@ async fn thresholds_create_action(call: Call, _user_id_raw: String) -> Outcome {
         None | Some(Param::Null | Param::Hash(_)) => return Ok(parameter_missing(&call, "observer_alert_threshold")),
         Some(Param::Str(t)) if t.trim().is_empty() => return Ok(parameter_missing(&call, "observer_alert_threshold")),
         Some(Param::List(l)) if l.is_empty() => return Ok(parameter_missing(&call, "observer_alert_threshold")),
-        Some(_) => return Err(Fallback("observer_alert_threshold non-hash param")),
+        Some(other) => return Err(Fallback::no_method_on("permit", other)),
     };
     let uid_raw = attrs.get("user_id").and_then(Param::text);
     let pool = call.ctx.app.db.default_pool();

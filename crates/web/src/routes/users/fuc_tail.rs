@@ -133,3 +133,96 @@ pub async fn oauth(State(app): State<AppState>, req: Request) -> Response {
     .await
 }
 
+/// `GET /oauth_success` (`users#oauth_success`, skips `require_user`).
+pub async fn oauth_success(State(app): State<AppState>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let host_hdr = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        == Some("https");
+    let raw_query = req.uri().query().map(str::to_string);
+    api::serve(app, req, move |call| async move {
+        let pool = call.ctx.app.db.default_pool();
+        let me = call.ctx.user_id();
+        let default_port = if https { ":443" } else { ":80" };
+        let req_host = host_hdr.strip_suffix(default_port).unwrap_or(&host_hdr);
+        let fallback_url = match me {
+            Some(uid) => format!("{}/about/{uid}", call.origin),
+            None => format!("{}/", call.origin),
+        };
+        let oauth_request = if let Some(tok) = call.params.get("oauth_token") {
+            canvas_db::users_rows::find_oauth_request(pool, tok, call.params.get("service")).await?
+        } else if call.params.get("code").is_some()
+            && call.params.get("state").is_some()
+            && call.params.get("service") == Some("google_drive")
+        {
+            return Err(Fallback("users#oauth_success google_drive callback"));
+        } else {
+            None
+        };
+
+        let locale = super::profile_api::effective_locale(&call).await?;
+        let res = match oauth_request {
+            Some(ref r)
+                if r.original_host_with_port.as_deref() == Some(req_host) && r.user_id == me =>
+            {
+                let target = r
+                    .return_url
+                    .as_deref()
+                    .and_then(|u| crate::routes::auth::session_cookie::clean_return_to(u, &call.origin))
+                    .unwrap_or(fallback_url);
+                let mut res = crate::redirect::found(&target);
+                // logged-in fresh session (e.g. X-Canvas-Test-Pseudonym) writes user_id
+                if call.ctx.session_cookie.is_none()
+                    && let Some(l) = &call.ctx.login
+                    && matches!(l.source, crate::auth::Source::Session)
+                {
+                    let base = crate::session_sync::global_base(pool).await?;
+                    let gid = base + l.real.as_ref().map_or(l.user.id, |r| r.user.id);
+                    let mut sess = crate::routes::auth::session_cookie::SessionHash::from_ctx(&call.ctx);
+                    sess.set_i64("user_id", gid);
+                    res.headers_mut().append(
+                        axum::http::header::SET_COOKIE,
+                        sess.to_set_cookie(&call.ctx.app.cookie_key, call.ctx.clock.now().timestamp()),
+                    );
+                }
+                res
+            }
+            Some(ref r) if r.original_host_with_port.as_deref() != Some(req_host) => {
+                let target_host = r.original_host_with_port.as_deref().unwrap_or(req_host);
+                let scheme = if https { "https" } else { "http" };
+                let loc = match raw_query.as_deref().filter(|q| !q.is_empty()) {
+                    Some(q) => format!("{scheme}://{target_host}/oauth_success?{q}"),
+                    None => format!("{scheme}://{target_host}/oauth_success"),
+                };
+                let res = crate::redirect::found(&loc);
+                if call.ctx.session_cookie.is_none() && call.ctx.login.is_none() {
+                    if let Some(rc) = &call.ctx.request_context {
+                        rc.forget_session_id();
+                    }
+                }
+                res
+            }
+            _ => {
+                let msg = crate::i18n::t(
+                    &locale,
+                    "users.oauth_fail",
+                    "OAuth Request failed. Couldn't find valid request",
+                    &[],
+                );
+                let res = crate::redirect::found(&fallback_url);
+                crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "error", &msg)
+            }
+        };
+        Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+    })
+    .await
+}
+

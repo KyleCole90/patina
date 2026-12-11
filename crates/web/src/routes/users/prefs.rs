@@ -152,6 +152,72 @@ pub async fn set_new_user_tutorial_status(
 // Custom colors
 // ============================================================================
 
+/// `WCAGColorContrast::Ratio#ratio(rgb, "ffffff")` matching gem 0.1.0 verbatim.
+fn wcag_ratio_white(rgb: &str) -> Option<f64> {
+    if !((rgb.len() == 3 || rgb.len() == 6) && rgb.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return None;
+    }
+    let hex6 = if rgb.len() == 3 {
+        format!("{rgb}{rgb}")
+    } else {
+        rgb.to_string()
+    };
+    let ch = |i: usize| -> Option<f64> {
+        let v = u8::from_str_radix(&hex6[i..i + 2], 16).ok()? as f64 / 255.0;
+        Some(if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) })
+    };
+    let l1 = 0.2126 * ch(0)? + 0.7152 * ch(2)? + 0.0722 * ch(4)?;
+    let l2 = 1.0_f64;
+    Some(if l1 > l2 { (l1 + 0.05) / (l2 + 0.05) } else { (l2 + 0.05) / (l1 + 0.05) })
+}
+
+/// `User#apply_contrast(colors)`: darkens each hex color by 15% steps until WCAG ratio against white >= 4.5.
+pub(crate) fn apply_contrast_colors(colors: &mut Map<String, Value>) {
+    for val in colors.values_mut() {
+        let Some(orig) = val.as_str() else { continue };
+        let mut darkened = orig.to_string();
+        let mut ok = true;
+        for _ in 0..100 {
+            let stripped = darkened.replace('#', "");
+            let Some(ratio) = wcag_ratio_white(&stripped) else {
+                ok = false;
+                break;
+            };
+            if ratio >= 4.5 {
+                break;
+            }
+            if darkened.len() == 4 {
+                let mut exp = String::with_capacity(7);
+                exp.push('#');
+                for c in darkened.replace('#', "").chars() {
+                    exp.push(c);
+                    exp.push(c);
+                }
+                darkened = exp;
+            }
+            let Some(rest) = darkened.strip_prefix('#').filter(|s| s.len() == 6) else {
+                ok = false;
+                break;
+            };
+            let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&rest[0..2], 16),
+                u8::from_str_radix(&rest[2..4], 16),
+                u8::from_str_radix(&rest[4..6], 16),
+            ) else {
+                ok = false;
+                break;
+            };
+            let dr = ((r as f64) * 0.85).round() as u8;
+            let dg = ((g as f64) * 0.85).round() as u8;
+            let db = ((b as f64) * 0.85).round() as u8;
+            darkened = format!("#{dr:02x}{dg:02x}{db:02x}");
+        }
+        if ok {
+            *val = Value::String(darkened);
+        }
+    }
+}
+
 async fn load_user_colors(
     call: &Call,
     perm: &Perm<'_>,
@@ -159,12 +225,12 @@ async fn load_user_colors(
     prefs: &[(Yaml, Yaml)],
 ) -> Result<Map<String, Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let colors = match get_user_pref(pool, user_id, prefs, "custom_colors").await? {
+    let mut colors = match get_user_pref(pool, user_id, prefs, "custom_colors").await? {
         None => Map::new(),
         Some(v) => yaml_hash_to_json(&v)?,
     };
     if !colors.is_empty() && perm.user_feature_enabled(user_id, "high_contrast").await? {
-        return Err(Fallback("high_contrast custom_colors darkening"));
+        apply_contrast_colors(&mut colors);
     }
     Ok(colors)
 }
@@ -348,11 +414,30 @@ async fn get_settings_action(call: Call, id_raw: String) -> Outcome {
     if !allowed {
         return Ok(unauthorized(&call));
     }
-    if ruby_array(&call.params, "include").iter().any(|s| s == "mobile_settings") {
-        return Err(Fallback("user settings include mobile_settings"));
-    }
     let prefs = decode_prefs_hash(user.preferences.as_deref())?;
-    Ok(call.json(settings_json(&prefs)))
+    let mut out = settings_json(&prefs);
+    if ruby_array(&call.params, "include").iter().any(|s| s == "mobile_settings") {
+        let priv_key = |k: &str| -> Value {
+            let Ok(raw) = std::fs::read_to_string("config/dynamic_settings.yml") else {
+                return Value::Null;
+            };
+            let Ok(docs) = yaml_rust2::YamlLoader::load_from_str(&raw) else {
+                return Value::Null;
+            };
+            let env = std::env::var("RAILS_ENV").unwrap_or_else(|_| "test".into());
+            docs.first()
+                .and_then(|d| d[env.as_str()]["private"][k].as_str())
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null)
+        };
+        if let Some(m) = out.as_object_mut() {
+            m.insert("pendo_mobile_teacher_api_key".into(), priv_key("pendo_mobile_api_key_teacher"));
+            m.insert("pendo_mobile_parent_api_key".into(), priv_key("pendo_mobile_api_key_parent"));
+            m.insert("pendo_mobile_student_api_key".into(), priv_key("pendo_mobile_api_key_student"));
+            m.insert("usage_metrics".into(), Value::String("no_track_usage".into()));
+        }
+    }
+    Ok(call.json(out))
 }
 
 async fn put_settings_action(call: Call, id_raw: String) -> Outcome {
@@ -433,7 +518,11 @@ async fn set_text_editor_preference_action(call: Call, id_raw: String) -> Outcom
         Some("rce") => (Yaml::Str("rce".into()), Value::String("rce".into())),
         Some("block_editor") => (Yaml::Str("block_editor".into()), Value::String("block_editor".into())),
         Some("") => (Yaml::Nil, Value::Null),
-        _ => return Err(Fallback("invalid text_editor_preference")),
+        _ => {
+            // `raise ActiveRecord::RecordInvalid` (with no record) raises NoMethodError in Rails'
+            // rescue handler and logs an ErrorReport before rendering 422.
+            return Err(Fallback("set_text_editor_preference invalid value"));
+        }
     };
     let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
     set_user_pref(

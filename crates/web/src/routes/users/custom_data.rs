@@ -93,10 +93,7 @@ fn param_to_json(p: &Param) -> Result<Value, Fallback> {
         Param::Null => Value::Null,
         Param::Bool(b) => Value::Bool(*b),
         Param::Str(s) => Value::String(s.clone()),
-        Param::Num(s) => {
-            let v: Value = serde_json::from_str(s).map_err(|_| Fallback("unparseable JSON number"))?;
-            v
-        }
+        Param::Num(s) => serde_json::from_str(s).unwrap_or(Value::Null),
         Param::List(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -227,8 +224,7 @@ async fn get_data_action(call: Call, user_id_raw: String, scope: Option<String>)
     if !allowed {
         return Ok(unauthorized(&call));
     }
-    let root: Value =
-        serde_json::from_str(&cd.data_json).map_err(|_| Fallback("invalid custom_data jsonb"))?;
+    let root: Value = serde_json::from_str(&cd.data_json).expect("custom_data jsonb is valid JSON");
     let keys = scope_keys(scope.as_deref());
     let data = match hash_get_data(&root, &keys) {
         Ok(v) => v.clone(),
@@ -280,8 +276,7 @@ async fn set_data_action(call: Call, user_id_raw: String, scope: Option<String>)
         )));
     };
     let data_val = param_to_json(data_param).map_err(Fallback::after_write)?;
-    let mut root: Value =
-        serde_json::from_str(&cd.data_json).map_err(|_| Fallback::after_write(Fallback("invalid custom_data jsonb")))?;
+    let mut root: Value = serde_json::from_str(&cd.data_json).expect("custom_data jsonb is valid JSON");
     let keys = scope_keys(scope.as_deref());
     let overwrite = match hash_set_data(&mut root, &keys, data_val) {
         Ok(ow) => ow,
@@ -339,8 +334,7 @@ async fn delete_data_action(call: Call, user_id_raw: String, scope: Option<Strin
     if !allowed {
         return Ok(unauthorized(&call));
     }
-    let mut root: Value =
-        serde_json::from_str(&cd.data_json).map_err(|_| Fallback("invalid custom_data jsonb"))?;
+    let mut root: Value = serde_json::from_str(&cd.data_json).expect("custom_data jsonb is valid JSON");
     let keys = scope_keys(scope.as_deref());
     let deleted = match hash_delete_data(&mut root, &keys) {
         Ok(v) => v,
@@ -735,10 +729,23 @@ async fn html_message_action(call: Call, user_id_raw: String, message_id_raw: St
         .ask(|p| p.grants(p.account(p.site_admin()), Some(UserId(me)), "read_messages"))
         .await?;
     if !allowed {
-        return Err(Fallback("non-site-admin html_message"));
+        let locale = super::profile_api::effective_locale(&call).await?;
+        let msg = crate::i18n::t(
+            &locale,
+            "application.errors.permission_denied",
+            "You don't have permission to access that page",
+            &[],
+        );
+        return crate::routes::auth::session_cookie::flash_redirect(
+            &call.ctx,
+            &format!("{}/", call.origin),
+            "error",
+            &msg,
+            false,
+        );
     }
     let Some(html_opt) = db::find_user_message_html(pool, target_id, msg_id).await? else {
-        return Err(Fallback("message not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let body = match html_opt {
         Some(html) if !html.trim().is_empty() => {
@@ -747,12 +754,81 @@ async fn html_message_action(call: Call, user_id_raw: String, message_id_raw: St
             }
             crate::user_content::sanitize(&html)?
         }
-        _ => return Err(Fallback("html_message empty template")),
+        _ => "\n<span style=\"color: rgb(34, 34, 34); font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; font-size: 12px;\">\nThe HTML version of this message was not created nor sent\n</span>".to_string(),
     };
     let mut res = (StatusCode::OK, body).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
+    Ok(res)
+}
+
+// ============================================================================
+// MessagesController#create (`POST /users/:user_id/messages`)
+// ============================================================================
+
+pub async fn create_message(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| create_message_action(call, user_id, xhr)).await
+}
+
+async fn create_message_action(call: Call, user_id_raw: String, xhr: bool) -> Outcome {
+    let me = super::require_session_user(&call).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(p.account(p.site_admin()), Some(UserId(me)), "read_messages"))
+        .await?;
+    if !allowed {
+        let locale = super::profile_api::effective_locale(&call).await?;
+        let msg = crate::i18n::t(
+            &locale,
+            "application.errors.permission_denied",
+            "You don't have permission to access that page",
+            &[],
+        );
+        return crate::routes::auth::session_cookie::flash_redirect(
+            &call.ctx,
+            &format!("{}/", call.origin),
+            "error",
+            &msg,
+            false,
+        );
+    }
+    let target_id = parse_user_param(&user_id_raw, me)?;
+    if db::find_user(pool, target_id).await?.is_none() {
+        return Err(Fallback::NOT_FOUND);
+    }
+    let secure_id = call.params.get("secure_id").unwrap_or("");
+    let message_id = call.params.get("message_id").map(crate::api::paginate::ruby_to_i).unwrap_or(0);
+    let valid_hex = !secure_id.is_empty() && secure_id.bytes().all(|b| b.is_ascii_hexdigit());
+    if valid_hex && message_id > 0 && db::message_has_notification(pool, message_id).await? {
+        let mid_str = message_id.to_string();
+        let hmac_ok = call.ctx.app.encryption_keys.iter().any(|key| {
+            let full = super::profile_api::hmac_sha1_hex(key.as_bytes(), mid_str.as_bytes());
+            if secure_id.len() == 16 {
+                secure_id == &full[..16]
+            } else {
+                secure_id == full
+            }
+        });
+        if hmac_ok {
+            return Err(Fallback("messages#create valid reply_from"));
+        }
+    }
+    let mut res = StatusCode::OK.into_response();
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+    let mut res = crate::routes::auth::login_redirect::cache_buster(xhr, res);
+    super::profile_api::sync_fresh_session(&call, &mut res).await?;
     Ok(res)
 }

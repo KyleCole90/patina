@@ -15,13 +15,19 @@ fn yaml_str(s: &str) -> String {
     yaml::encode(&Yaml::Str(s.to_string()))
 }
 
+fn yaml_opt(s: Option<&str>) -> String {
+    match s {
+        Some(v) => yaml::encode(&Yaml::Str(v.to_string())),
+        None => yaml::encode(&Yaml::Nil),
+    }
+}
+
 fn prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
     match raw.filter(|r| !r.trim().is_empty()) {
         None => Ok(vec![]),
         Some(r) => match crate::api::raised::yaml(r)? {
-            Yaml::Hash(h) => Ok(h),
-            Yaml::Nil => Ok(vec![]),
-            _ => Err(Fallback("user merge non-hash preferences")),
+            Yaml::Hash(h) | Yaml::HashWithIndifferentAccess(h) => Ok(h),
+            _ => Ok(vec![]),
         },
     }
 }
@@ -57,16 +63,19 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     if from_id == target_id {
-        return render(call, me, target_id, dest_account).await?.ok_or(Fallback("user merge user"));
+        return render(call, me, target_id, dest_account).await?.ok_or(Fallback::NOT_FOUND);
     }
-    let from = db::merge_user(pool, from_id).await?.ok_or(Fallback("user merge from user"))?;
-    let target = db::merge_user(pool, target_id).await?.ok_or(Fallback("user merge target user"))?;
+    let from = db::merge_user(pool, from_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let target = db::merge_user(pool, target_id).await?.ok_or(Fallback::NOT_FOUND)?;
     if db::any_switchman_shard(pool).await? {
         return Err(Fallback("user merge across shards"));
     }
     for u in [&from, &target] {
-        if prefs_hash(u.preferences.as_deref())?.iter().any(|(k, _)| matches!(k, Yaml::Symbol(s) if s == "fake_student")) {
-            return Err(Fallback("user merge test student"));
+        if prefs_hash(u.preferences.as_deref())?.iter().any(|(k, v)| {
+            matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "fake_student")
+                && !matches!(v, Yaml::Nil | Yaml::Bool(false))
+        }) {
+            return Err(Fallback("user merge fake student"));
         }
     }
     if from.workflow_state == "deleted" {
@@ -91,8 +100,8 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
 
     // items, in order
     let mut items: Vec<(i64, &str, String)> = vec![(target_id, "logs", yaml_str(&format!("{{merger_id: {me}, source: nil}}")))];
-    items.push((from_id, "user_name", yaml_str(from.name.as_deref().ok_or(Fallback("user merge unnamed user"))?)));
-    items.push((target_id, "user_name", yaml_str(target.name.as_deref().ok_or(Fallback("user merge unnamed user"))?)));
+    items.push((from_id, "user_name", yaml_opt(from.name.as_deref())));
+    items.push((target_id, "user_name", yaml_opt(target.name.as_deref())));
     let prefs_item = |raw: &Option<String>| match raw.as_deref().filter(|r| !r.trim().is_empty()) {
         Some(r) => r.to_string(),
         None => yaml::encode(&Yaml::Hash(vec![])),
@@ -100,8 +109,8 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
     items.push((from_id, "user_preferences", prefs_item(&from.preferences)));
     items.push((target_id, "user_preferences", prefs_item(&target.preferences)));
     if move_lti {
-        items.push((target_id, "lti_id", yaml_str(target.lti_id.as_deref().ok_or(Fallback("user merge without lti_id"))?)));
-        items.push((target_id, "uuid", yaml_str(target.uuid.as_deref().ok_or(Fallback("user merge without uuid"))?)));
+        items.push((target_id, "lti_id", yaml_opt(target.lti_id.as_deref())));
+        items.push((target_id, "uuid", yaml_opt(target.uuid.as_deref())));
     }
 
     // `target_user.preferences.merge(from_user.preferences)`
@@ -245,7 +254,7 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
         }
     };
     let source = db::merge_user(pool, uid).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let restored_row = db::merge_user(pool, restored).await?.ok_or(Fallback("users#split restored user"))?;
+    let restored_row = db::merge_user(pool, restored).await?.ok_or(Fallback::NOT_FOUND)?;
 
     // `restore_source_user`: its name and its own `accepted_terms`
     let source_name = decode_str(item(true, "user_name"))?;

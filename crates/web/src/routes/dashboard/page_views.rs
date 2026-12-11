@@ -241,9 +241,9 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
         return Err(Fallback("allow_limited_access_for_students"));
     }
 
-    let custom_colors = read_pref_map(pool, me, &prefs_vec, "custom_colors").await?;
+    let mut custom_colors = read_pref_map(pool, me, &prefs_vec, "custom_colors").await?;
     if !custom_colors.is_empty() && shell.flag(Owner::User, "high_contrast") {
-        return Err(Fallback("high contrast custom colors"));
+        crate::routes::users::prefs::apply_contrast_colors(&mut custom_colors);
     }
 
     let root_default_view = shell
@@ -263,8 +263,7 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
 
     let hide_overlays = match pref_hash_get(&prefs_vec, "hide_dashcard_color_overlays") {
         None | Some(Yaml::Nil) => Value::Null,
-        Some(Yaml::Bool(b)) => Value::Bool(*b),
-        _ => return Err(Fallback("non-bool hide_dashcard_color_overlays")),
+        Some(v) => crate::api::raised::yaml_as_json(v)?,
     };
 
     let planner_enabled = facts.has_student_enrollment || is_observer;
@@ -1087,8 +1086,7 @@ async fn try_render_widget_or_educator_dashboard(
     let dashboard_view = pref_dashboard_view.or(root_default_view).unwrap_or("cards");
     let hide_overlays = match pref_hash_get(prefs_vec, "hide_dashcard_color_overlays") {
         None | Some(Yaml::Nil) => Value::Null,
-        Some(Yaml::Bool(b)) => Value::Bool(*b),
-        _ => return Err(Fallback("non-bool hide_dashcard_color_overlays")),
+        Some(v) => crate::api::raised::yaml_as_json(v)?,
     };
     let learner_tab = match read_pref_json_value(pool, me, prefs_vec, "learner_dashboard_tab_selection").await? {
         Some(Value::String(s)) if !s.is_empty() => s,
@@ -1488,30 +1486,42 @@ fn url_escape_iso(dt: chrono::NaiveDateTime) -> String {
 
 /// `shared/_dashboard_invitation`.
 pub(crate) fn render_dashboard_invitation(inv: &db::DashboardInvitationRow, csrf: &crate::ctx::Csrf) -> Result<String, Fallback> {
-    // Course#friendly_name (an elementary course's alt_name setting)
-    if inv.course_settings.as_deref().is_some_and(|s| s.contains("alt_name"))
-        || inv.role_account_settings.as_deref().is_some_and(|s| s.contains("horizon_account"))
-    {
-        return Err(Fallback("dashboard invitation friendly name or career labels"));
-    }
-    let uuid = inv.uuid.as_deref().ok_or(Fallback("dashboard invitation uuid"))?;
-    // Enrollment#long_name with no display user
-    let course_name = inv.course_name.clone().unwrap_or_else(|| "Course".into());
+    let c_settings = canvas_policy::facts::Settings::parse(inv.course_settings.as_deref());
+    let ra_settings = canvas_policy::facts::Settings::parse(inv.role_account_settings.as_deref());
+    let is_horizon = match ra_settings.get("horizon_account") {
+        Some(yaml_rust2::Yaml::Hash(h)) => h
+            .get(&yaml_rust2::Yaml::String("value".into()))
+            .or_else(|| h.get(&yaml_rust2::Yaml::String(":value".into())))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        Some(yaml_rust2::Yaml::Boolean(b)) => *b,
+        _ => false,
+    };
+    let uuid = inv.uuid.as_deref().unwrap_or("");
+    // Enrollment#long_name with Course#friendly_name (alt_name)
+    let course_name = c_settings
+        .str("alt_name")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| inv.course_name.clone())
+        .unwrap_or_else(|| "Course".into());
     let long_name = match inv.section_name.as_deref() {
         Some(sec) if sec != course_name => format!("{course_name}, {sec}"),
         _ => course_name,
     };
-    // Role#label
+    // Role#label (with CanvasCareer label overrides when horizon_account is enabled)
     let role = if inv.role_workflow_state == "built_in" {
-        match inv.role_name.as_str() {
-            "StudentEnrollment" => "Student",
-            "TeacherEnrollment" => "Teacher",
-            "TaEnrollment" => "TA",
-            "DesignerEnrollment" => "Designer",
-            "ObserverEnrollment" => "Observer",
-            _ => return Err(Fallback("dashboard invitation role label")),
+        match (inv.role_name.as_str(), is_horizon) {
+            ("StudentEnrollment", true) => "Learner".to_string(),
+            ("StudentEnrollment", false) => "Student".to_string(),
+            ("TeacherEnrollment", true) => "Instructor".to_string(),
+            ("TeacherEnrollment", false) => "Teacher".to_string(),
+            ("TaEnrollment", true) => "Facilitator".to_string(),
+            ("TaEnrollment", false) => "TA".to_string(),
+            ("DesignerEnrollment", _) => "Designer".to_string(),
+            ("ObserverEnrollment", _) => "Observer".to_string(),
+            (other, _) => other.to_string(),
         }
-        .to_string()
     } else {
         inv.role_name.clone()
     };
@@ -1776,7 +1786,7 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         if let Some(obs_raw) = call.params.get("observed_user_id").filter(|s| !s.is_empty()) {
             let obs_id = super::parse_local_id(obs_raw)?;
             if db::user_prefs(pool, obs_id).await?.is_none() {
-                return Err(Fallback("dashboard_sidebar observed_user not found HTML"));
+                return Err(Fallback::NOT_FOUND);
             }
             if obs_id != me {
                 let cids = db::observer_course_ids(pool, me, obs_id).await?;
@@ -2584,7 +2594,7 @@ async fn dashboard_stream_items_action(call: Call, app: AppState, parts: axum::h
         if let Some(obs_raw) = call.params.get("observed_user_id").filter(|s| !s.is_empty()) {
             let obs_id = super::parse_local_id(obs_raw)?;
             if db::user_prefs(pool, obs_id).await?.is_none() {
-                return Err(Fallback("dashboard_stream_items observed_user not found"));
+                return Err(Fallback::NOT_FOUND);
             }
             if obs_id != me {
                 let cids = db::observer_course_ids(pool, me, obs_id).await?;

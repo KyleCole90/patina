@@ -193,12 +193,18 @@ async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
     if !allowed {
         return Ok(unauthorized(&call));
     }
-    let Some(state) = call.params.get("avatar[state]") else {
-        return Err(Fallback("update_avatar_image without avatar[state]"));
+    let state = match call.params.value("avatar") {
+        None | Some(Param::Null) => return Err(Fallback::nil_method("[]")),
+        Some(Param::Hash(h)) => h.get("state").and_then(Param::text).unwrap_or(""),
+        Some(Param::Str(_) | Param::List(_)) => {
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".into(),
+            ));
+        }
+        Some(other) => return Err(Fallback::no_method_on("[]", other)),
     };
-    let Some(name) = saved_name(pool, target_id).await? else {
-        return Err(Fallback("update_avatar_image save infers name"));
-    };
+    let name = saved_name(pool, target_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let now = chrono::Utc::now().naive_utc();
     if ["none", "submitted", "approved", "locked", "reported", "re_reported"].contains(&state) {
         db::save_user_avatar_state(pool, target_id, state, now).await?;
@@ -234,13 +240,19 @@ pub(super) async fn effective_locale(call: &Call) -> Result<String, Fallback> {
 /// then the email address, then "User" again.
 async fn saved_name(pool: &canvas_db::PgPool, user_id: i64) -> Result<Option<String>, Fallback> {
     let Some(row) = db::find_user(pool, user_id).await? else { return Ok(None) };
-    Ok(match row.name {
-        Some(n) if n != "User" => Some(n),
-        Some(n) if row.short_name.as_deref() == Some("User") => Some(n),
-        // `name ||= short_name || email || default_name || "User"`
-        Some(n) if row.short_name.is_none() && !db::has_unretired_email_channel(pool, user_id).await? => Some(n),
-        _ => None,
-    })
+    let name = match row.name.as_deref() {
+        Some(n) if !n.is_empty() && n != "User" => n.to_string(),
+        _ => {
+            if let Some(sn) = row.short_name.as_deref().filter(|s| !s.is_empty()) {
+                sn.to_string()
+            } else if let Some(email) = canvas_db::users::email(pool, user_id).await?.filter(|s| !s.is_empty()) {
+                email
+            } else {
+                "User".to_string()
+            }
+        }
+    };
+    Ok(Some(name))
 }
 
 pub async fn report_avatar_image(
@@ -267,9 +279,7 @@ async fn report_avatar_image_action(call: Call, user_id: String, headers: axum::
     let key = format!("reported_{target_id}");
     let mut res = call.json(json!({ "ok": true }));
     if matches!(sess.get(&key), None | Some(SessionVal::Nil | SessionVal::Bool(false))) {
-        let Some(name) = saved_name(pool, target_id).await? else {
-            return Err(Fallback("report_avatar_image save infers name"));
-        };
+        let name = saved_name(pool, target_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let state = match user.avatar_state.as_deref() {
             Some("approved" | "locked") => "re_reported",
             _ => "reported",
@@ -531,8 +541,9 @@ fn resolve_avatar_url(
                 (Some("attachment" | "external"), None) => {
                     return Err(Unported("avatar_url attachment/external check"));
                 }
-                (Some("attachment" | "external"), Some(true)) => avatar_location(u.id, image)
-                    .ok_or(Unported("avatar_location unparsable URL"))?,
+                (Some("attachment" | "external"), Some(true)) => {
+                    avatar_location(u.id, image).unwrap_or_else(|| image.clone())
+                }
                 _ => image.clone(),
             });
         }
@@ -879,9 +890,9 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         .await?;
 
     let user_hash = match call.params.value("user") {
-        None => indexmap::IndexMap::new(),
+        None | Some(Param::Null) => indexmap::IndexMap::new(),
         Some(Param::Hash(h)) => h.clone(),
-        Some(_) => return Err(Fallback("non-hash user param")),
+        Some(other) => return Err(Fallback::no_method_on("permit", other)),
     };
 
     // `update_email = manage_user_details && user_params[:email]`
@@ -1037,30 +1048,34 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         }
     }
 
-    if let Some(p) = user_hash.get("name") {
-        let Some(s) = p.text() else {
-            return Err(Fallback("non-text user[name]"));
-        };
-        if s.trim().is_empty() || s.len() > 255 {
-            return Err(Fallback("user[name] validation"));
+    let mut field_errors = Map::new();
+    let too_long = |attr: &str| {
+        json!([{
+            "attribute": attr,
+            "message": "is too long (maximum is 255 characters)",
+            "type": "too_long",
+        }])
+    };
+    if let Some(s) = user_hash.get("name").and_then(Param::text) {
+        if s.chars().count() > 255 {
+            field_errors.insert("name".into(), too_long("name"));
+            if !user_hash.contains_key("short_name")
+                && (user.short_name.as_deref().is_none_or(str::is_empty) || user.short_name == user.name)
+            {
+                field_errors.insert("short_name".into(), too_long("short_name"));
+            }
         }
         new_name = Some(s.to_string());
     }
-    if let Some(p) = user_hash.get("short_name") {
-        let Some(s) = p.text() else {
-            return Err(Fallback("non-text user[short_name]"));
-        };
-        if s.len() > 255 {
-            return Err(Fallback("user[short_name] validation"));
+    if let Some(s) = user_hash.get("short_name").and_then(Param::text) {
+        if s.chars().count() > 255 {
+            field_errors.insert("short_name".into(), too_long("short_name"));
         }
         new_short_name = if s.is_empty() { None } else { Some(s.to_string()) };
     }
-    if let Some(p) = user_hash.get("sortable_name") {
-        let Some(s) = p.text() else {
-            return Err(Fallback("non-text user[sortable_name]"));
-        };
-        if s.len() > 255 {
-            return Err(Fallback("user[sortable_name] validation"));
+    if let Some(s) = user_hash.get("sortable_name").and_then(Param::text) {
+        if s.chars().count() > 255 {
+            field_errors.insert("sortable_name".into(), too_long("sortable_name"));
         }
         new_sortable_name = if s.is_empty() { None } else { Some(s.to_string()) };
     }
@@ -1076,11 +1091,9 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         let s = p.text().unwrap_or("");
         if s.is_empty() {
             new_locale = None;
-        } else if crate::api::locale::available(s) {
-            // `validates_locale`; the answer uses the locale inferred before the save
-            new_locale = Some(s.to_string());
         } else {
-            return Err(Fallback("users#update unavailable locale"));
+            // `validates_locale` stores raw string; `User#locale` getter returns nil if unavailable
+            new_locale = Some(s.to_string());
         }
     }
 
@@ -1117,10 +1130,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         None
     };
     let admin_avatar_update = avatar_param.is_some() && can_manage_details;
-    let event = match user_hash.get("event") {
-        None => None,
-        Some(p) => Some(p.text().ok_or(Fallback("non-text user[event]"))?.to_string()),
-    };
+    let event = user_hash.get("event").and_then(Param::text).map(str::to_string);
 
     let mut includes: Vec<String> = ["locale", "avatar_url", "email", "time_zone"]
         .into_iter()
@@ -1175,7 +1185,16 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     // `preferences[:accepted_terms]`.
     let session_terms = call.ctx.session.as_ref().is_some_and(|s| s.require_terms);
     if session_terms && !accept_terms {
-        return Err(Fallback("users#update terms_of_use acceptance validation"));
+        field_errors.insert(
+            "terms_of_use".into(),
+            json!([{ "attribute": "terms_of_use", "message": "must be accepted", "type": "accepted" }]),
+        );
+    }
+    if !field_errors.is_empty() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": Value::Object(field_errors) }),
+        )));
     }
     let record_terms = accept_terms
         && (session_terms || {
@@ -1214,16 +1233,40 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         set.into_iter().collect::<Vec<_>>().join(",")
     };
     let now = call.ctx.clock.now_naive();
-    if new_email.is_some() {
+    if let Some(ref email_str) = new_email {
         // the new channel's validations: `banned_email_domains`, `under_user_cc_limit`
+        let domain = email_str.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase());
         for root in db::user_associated_root_account_ids(pool, target_id).await? {
             let layout = canvas_db::accounts::layout(pool, root).await?;
-            if layout.and_then(|l| l.settings).is_some_and(|s| s.contains("banned_email_domains")) {
-                return Err(Fallback("users#update email banned_email_domains"));
+            let root_s = Settings::parse(layout.and_then(|l| l.settings).as_deref());
+            if let Some(yaml_rust2::Yaml::Array(banned)) = root_s.get("banned_email_domains") {
+                let is_banned = domain.as_deref().is_some_and(|dom| {
+                    banned.iter().filter_map(|v| v.as_str()).any(|b| {
+                        let b = b.trim().to_ascii_lowercase();
+                        !b.is_empty() && dom == b
+                    })
+                });
+                if is_banned {
+                    let msg = format!(
+                        "Translation missing. Options considered were:\n\
+                         - {pre_save_locale}.activerecord.errors.models.communication_channel.attributes.email.forbidden\n\
+                         - {pre_save_locale}.activerecord.errors.models.communication_channel.forbidden\n\
+                         - {pre_save_locale}.activerecord.errors.messages.forbidden\n\
+                         - {pre_save_locale}.errors.attributes.email.forbidden\n\
+                         - {pre_save_locale}.errors.messages.forbidden"
+                    );
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "errors": { "email": [{ "attribute": "email", "message": msg, "type": "forbidden" }] } }),
+                    )));
+                }
             }
         }
         if db::user_channel_count(pool, target_id).await? >= 100 {
-            return Err(Fallback("users#update email channel limit"));
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": { "user_id": [{ "attribute": "user_id", "message": "user communication_channels limit exceeded", "type": "user communication_channels limit exceeded" }] } }),
+            )));
         }
     }
     // settle what `avatar_url` will need before writing, so a fallback can't
@@ -1247,14 +1290,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         None => (user.avatar_image_source.clone(), user.avatar_image_url.clone()),
     };
     let file_assoc = match (&final_url, final_source.as_deref()) {
-        (Some(url), Some("attachment" | "external")) => {
-            let any = file_association_access_any(&call, target_id).await?;
-            // the rendered `avatar_url` must not fail after the writes
-            if any && avatar_location(target_id, url).is_none() {
-                return Err(Fallback("avatar_location unparsable URL"));
-            }
-            Some(any)
-        }
+        (Some(_), Some("attachment" | "external")) => Some(file_association_access_any(&call, target_id).await?),
         _ => None,
     };
     if let Some(ev) = event.as_deref().filter(|e| matches!(*e, "suspend" | "unsuspend")) {
@@ -1415,8 +1451,16 @@ async fn account_users_index_action(
     // `UserSearch.order_scope`: a sort it doesn't name is the default order
     let sort = match call.params.get("sort").unwrap_or("") {
         s @ ("" | "username" | "name" | "email" | "last_login" | "id" | "sis_id" | "integration_id") => s,
-        "login_id" | "total_activity_time" | "last_activity_at"
-        | "section_name" | "role" => return Err(Fallback("account users unsupported sort")),
+        "login_id" => return Err(Fallback("account users unsupported sort")),
+        field @ ("total_activity_time" | "last_activity_at" | "section_name" | "role") => {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "status": "bad_request",
+                    "message": format!("Sorting by {field} is only available within a course context"),
+                }),
+            )));
+        }
         _ => "",
     };
     let in_app = call
@@ -2252,7 +2296,7 @@ async fn avatar_image_action(call: Call, key_raw: String) -> Outcome {
                         let located = if matches!(source, Some("attachment" | "external"))
                             && file_association_access_any(&call, uid).await?
                         {
-                            avatar_location(uid, image_url).ok_or(Fallback("avatar_location unparsable URL"))?
+                            avatar_location(uid, image_url).unwrap_or_else(|| image_url.to_string())
                         } else {
                             image_url.to_string()
                         };
@@ -2728,9 +2772,6 @@ async fn grades_for_student_action(call: Call) -> Outcome {
     } else {
         csettings.truthy("restrict_quantitative_data")
     };
-    if restrict_quant {
-        return Err(Fallback("grades_for_student restrict_quantitative_data"));
-    }
 
     let score = db::find_score_for_enrollment(pool, enr.id, gpid).await?;
     let mut out = Map::new();
@@ -2754,23 +2795,22 @@ async fn grades_for_student_action(call: Call) -> Outcome {
         let eff = score.as_ref().and_then(|s| s.override_score.or(s.current_score));
         out.insert("grade".into(), eff.map_or(Value::Null, |v| json!(v)));
     }
-    out.insert("restrict_quantitative_data".into(), Value::Bool(false));
+    out.insert("restrict_quantitative_data".into(), Value::Bool(restrict_quant));
 
-    // Grading standard: if course has a custom one, parse its YAML; otherwise default standard
-    let (scheme, points_based, scaling_factor) = if let Some(gs_id) = enr.course_grading_standard_id {
+    // Grading standard: course's own, else nearest account chain default, else Canvas default scheme
+    let effective_gs_id = if let Some(gs_id) = enr.course_grading_standard_id {
+        Some(gs_id)
+    } else {
+        let chain = canvas_db::sis_jobs_rows::account_chain_ids(pool, enr.course_account_id).await?;
+        canvas_db::assignments_store::account_chain_default_grading_standard_id(pool, &chain).await?
+    };
+    let (scheme, points_based, scaling_factor) = if let Some(gs_id) = effective_gs_id {
         let Some(gs) = db::find_grading_standard(pool, gs_id).await? else {
             return Err(Fallback::NOT_FOUND);
         };
         let parsed = parse_grading_scheme_yaml(gs.data.as_deref())?;
         (parsed, gs.points_based, gs.scaling_factor)
     } else {
-        // Check if account chain defines a default grading standard; if not, Canvas default scheme
-        let acc_settings = db::account_tz_and_settings(pool, enr.course_root_account_id)
-            .await?
-            .and_then(|(_, s)| s);
-        if acc_settings.as_deref().is_some_and(|s| s.contains("grading_standard")) {
-            return Err(Fallback("account grading standard"));
-        }
         (default_grading_scheme(), false, 1.0)
     };
     out.insert("grading_scheme".into(), scheme);
@@ -3545,16 +3585,18 @@ async fn avatar_image_param(
 ) -> Result<Option<AvatarParam>, Fallback> {
     let Some(avatar) = avatar else { return Ok(None) };
     let Param::Hash(h) = avatar else {
-        return Err(Fallback("users#update non-hash avatar"));
+        return match avatar {
+            Param::Null => Ok(None),
+            Param::Str(_) | Param::List(_) => Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".into(),
+            )),
+            other => Err(Fallback::no_method_on("[]", other)),
+        };
     };
-    let text = |k: &str| -> Result<Option<String>, Fallback> {
-        match h.get(k) {
-            None => Ok(None),
-            Some(p) => Ok(Some(p.text().ok_or(Fallback("users#update non-text avatar field"))?.to_string())),
-        }
-    };
+    let text = |k: &str| -> Option<String> { h.get(k).and_then(Param::text).map(str::to_string) };
     let mut out = None;
-    if let Some(token) = text("token")? {
+    if let Some(token) = text("token") {
         // `avatar_for_token`: the `avatars_json_for_user` entry whose HMAC matches
         if db::user_has_profile_pic_attachments(pool, target_id).await? {
             return Err(Fallback("users#update avatar token with attachments"));
@@ -3569,10 +3611,10 @@ async fn avatar_image_param(
                 out = Some(AvatarParam { kind: Some(kind.into()), url: Some(url), state: None });
             }
         }
-    } else if let Some(url) = text("url")? {
+    } else if let Some(url) = text("url") {
         out = Some(AvatarParam { kind: None, url: Some(url), state: None });
     }
-    if let Some(state) = text("state")? {
+    if let Some(state) = text("state") {
         out = Some(AvatarParam { kind: None, url: None, state: Some(state) });
     }
     Ok(out)

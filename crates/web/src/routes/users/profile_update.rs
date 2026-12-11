@@ -90,7 +90,8 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
         return Ok(res);
     }
     if call.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
-        return Err(Fallback("profile#update remember-me session"));
+        let locale = super::profile_api::effective_locale(&call).await?;
+        return super::password_session_redirect_call(&call, &headers, "/profile", &locale);
     }
     let now = call.ctx.clock.now_naive();
 
@@ -103,11 +104,15 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
         return Ok(StatusCode::ALREADY_REPORTED.into_response());
     }
     // write-safety-reset: the privacy branch above returns
-    // user_params
+    // user_params: Rails `permit(*PERMITTED)` drops non-scalar values; non-hash raises NoMethodError on `permit`
     let mut up: IndexMap<String, Param> = match call.params.value("user") {
-        None => IndexMap::new(),
-        Some(Param::Hash(h)) => h.iter().filter(|(k, _)| PERMITTED.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
-        Some(_) => return Err(Fallback("profile#update non-hash user")),
+        None | Some(Param::Null) => IndexMap::new(),
+        Some(Param::Hash(h)) => h
+            .iter()
+            .filter(|(k, v)| PERMITTED.contains(&k.as_str()) && v.text().is_some())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        Some(other) => return Err(Fallback::no_method_on("permit", other)),
     };
     if !user_can_edit_name(pool, me).await? {
         for k in ["name", "short_name", "sortable_name"] {
@@ -118,8 +123,7 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
         canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.settings).as_deref(),
     );
     let req_locale = super::profile_api::effective_locale(&call).await?;
-    if let Some(p) = up.get("pronouns") {
-        let s = p.text().ok_or(Fallback("profile#update non-text pronouns"))?;
+    if let Some(s) = up.get("pronouns").and_then(Param::text) {
         let allowed = if root_settings.not_false("can_change_pronouns") {
             true
         } else if root_settings.truthy("can_add_pronouns") {
@@ -139,11 +143,6 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
     if let Some(k) = up.keys().find(|k| !PORTED.contains(&k.as_str())) {
         let _ = k;
         return Err(Fallback("profile#update unported user field"));
-    }
-    for p in up.values() {
-        if p.text().is_none() {
-            return Err(Fallback("profile#update non-text user field"));
-        }
     }
 
     // `@user.update(user_params)`, attribute by attribute
@@ -601,13 +600,10 @@ async fn password_change(call: &Call, me: i64) -> Result<Result<Option<PwChange>
             if ps.password_auto_generated == Some(true) && ps.sis_ssha.as_deref().is_some_and(|s| !s.is_empty()) {
                 return Err(Fallback("profile#update SIS ssha password"));
             }
-            let (Some(hash), Some(salt)) = (ps.crypted_password.as_deref(), ps.password_salt.as_deref()) else {
-                return Err(Fallback("profile#update missing password hash"));
+            let ok = match (ps.crypted_password.as_deref(), ps.password_salt.as_deref()) {
+                (Some(hash), Some(salt)) if hash.split('$').count() == 5 => scrypt_matches(hash, old_password, salt),
+                _ => false,
             };
-            if hash.split('$').count() != 5 {
-                return Err(Fallback("profile#update non-scrypt password hash"));
-            }
-            let ok = scrypt_matches(hash, old_password, salt);
             if ok && ps.authentication_provider_id.is_none() {
                 inferred_provider = canvas_ids.first().copied();
             }
@@ -620,21 +616,24 @@ async fn password_change(call: &Call, me: i64) -> Result<Result<Option<PwChange>
         PwOutcome::Unchanged
     } else {
         // `update(password:, password_confirmation:)` with require_password
-        let pw = text(h, "password");
+        let pw = text(h, "password").unwrap_or("");
         let conf = text(h, "password_confirmation");
-        let Some(pw) = pw else { return Err(Fallback("profile#update missing password")) };
         let mut errors = Map::new();
+        let mut conf_errs = Vec::new();
         if conf.is_some_and(|c| c != pw) {
-            errors.insert("password_confirmation".into(), json!([err("password_confirmation", "confirmation", "doesn't match Password")]));
+            conf_errs.push(err("password_confirmation", "confirmation", "doesn't match Password"));
+        }
+        if conf.is_none_or(str::is_empty) {
+            conf_errs.push(err("password_confirmation", "blank", "can't be blank"));
+        }
+        if !conf_errs.is_empty() {
+            errors.insert("password_confirmation".into(), Value::Array(conf_errs));
         }
         let account = canvas_db::auth_rows::find_account(pool, ps.account_id)
             .await?
             .ok_or(Fallback::NOT_FOUND)?;
         if let Some(codes) = crate::routes::auth::validate_password_policy(&call.ctx, &account, pw).await? {
             errors.insert("password".into(), Value::Array(codes.iter().map(|c| err("password", c, c)).collect()));
-        }
-        if conf.is_none_or(str::is_empty) {
-            return Err(Fallback("profile#update blank password confirmation"));
         }
         if errors.is_empty() { PwOutcome::Change(pw.to_string()) } else { PwOutcome::Invalid(errors) }
     };

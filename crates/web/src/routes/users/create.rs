@@ -159,12 +159,11 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         return Err(Fallback("users#create session state"));
     }
 
-    // `create_user`
-    let unique_id: Option<String> = match ps_p.and_then(|m| m.get("unique_id")) {
-        None | Some(Param::Null) => None,
-        Some(Param::Str(s)) => Some(s.trim().to_string()),
-        Some(_) => return Err(Fallback("users#create non-string unique_id")),
-    };
+    // `create_user`: strong params drops non-scalar unique_id
+    let unique_id: Option<String> = ps_p
+        .and_then(|m| m.get("unique_id"))
+        .and_then(Param::text)
+        .map(|s| s.trim().to_string());
     let (sis_user_id, integration_id) = if manage_sis {
         (
             text(ps_p, "sis_user_id").filter(|s| !s.trim().is_empty()).map(str::to_string),
@@ -248,9 +247,6 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         if m.keys().any(|k| PERMITTED.contains(&k.as_str()) && !PORTED.contains(&k.as_str())) {
             return Err(Fallback("users#create user attributes"));
         }
-        if m.values().any(|v| !matches!(v, Param::Str(_) | Param::Num(_) | Param::Bool(_) | Param::Null)) {
-            return Err(Fallback("users#create non-text user param"));
-        }
     }
     // a known zone, stored as given; only English locales
     let time_zone = match text(user_p, "time_zone").filter(|z| !z.is_empty()) {
@@ -260,13 +256,7 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
             Some(z.to_string())
         }
     };
-    let locale = match text(user_p, "locale").filter(|l| !l.is_empty()) {
-        None => None,
-        // `validates_locale`: an available locale; the answer uses the
-        // locale inferred before the save
-        Some(l) if crate::api::locale::available(l) => Some(l.to_string()),
-        Some(_) => return Err(Fallback("users#create unavailable locale")),
-    };
+    let locale = text(user_p, "locale").filter(|l| !l.is_empty()).map(str::to_string);
     let mut name = text(user_p, "name").map(str::to_string);
     let short_name = text(user_p, "short_name").filter(|s| !s.is_empty()).map(str::to_string);
     let sortable_param = text(user_p, "sortable_name").filter(|s| !s.is_empty()).map(str::to_string);
@@ -344,14 +334,9 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         }
     }
 
-    // pseudonym
+    // pseudonym: strong params drops non-scalar password
     let password: Option<String> = if allow_password {
-        match ps_p.and_then(|m| m.get("password")) {
-            None => None,
-            Some(Param::Str(s)) => Some(s.clone()),
-            Some(Param::Null) => return Err(Fallback("users#create null password")),
-            Some(_) => return Err(Fallback("users#create non-string password")),
-        }
+        ps_p.and_then(|m| m.get("password")).and_then(Param::text).map(str::to_string)
     } else {
         None
     };
@@ -399,9 +384,6 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
     if !aborted {
         let uid = unique_id.as_deref().unwrap_or("");
         let printable = !uid.is_empty() && uid.chars().all(|c| !c.is_control());
-        if !uid.is_ascii() {
-            return Err(Fallback("users#create non-ASCII unique_id"));
-        }
         let mut uid_errs = Vec::new();
         if !printable {
             uid_errs.push(err("unique_id", "invalid", "is invalid"));
@@ -409,20 +391,25 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         if uid.is_empty() {
             uid_errs.push(err("unique_id", "too_short", "is too short (minimum is 1 character)"));
         } else if uid.chars().count() > 100 {
-            return Err(Fallback("users#create long unique_id"));
+            uid_errs.push(err("unique_id", "too_long", "is too long (maximum is 100 characters)"));
         }
         if !uid_errs.is_empty() {
             ps_errors.insert("unique_id".into(), Value::Array(uid_errs));
         }
         if let Some(pw) = password.as_deref() {
-            if confirmation.as_deref() != Some(pw) {
-                if confirmation.is_none() {
-                    return Err(Fallback("users#create missing password confirmation"));
+            let mut pc_errs = Vec::new();
+            if let Some(conf) = confirmation.as_deref() {
+                if conf != pw {
+                    pc_errs.push(err("password_confirmation", "confirmation", "doesn't match Password"));
                 }
-                ps_errors.insert(
-                    "password_confirmation".into(),
-                    json!([err("password_confirmation", "confirmation", "doesn't match Password")]),
-                );
+                if conf.trim().is_empty() {
+                    pc_errs.push(err("password_confirmation", "blank", "can't be blank"));
+                }
+            } else {
+                pc_errs.push(err("password_confirmation", "blank", "can't be blank"));
+            }
+            if !pc_errs.is_empty() {
+                ps_errors.insert("password_confirmation".into(), Value::Array(pc_errs));
             }
             let account = canvas_db::auth_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
             if let Some(codes) = crate::routes::auth::validate_password_policy(&call.ctx, &account, pw).await? {
@@ -603,7 +590,7 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
     // response
     let mut body = if let (true, Some(uid)) = (target.is_api, me) {
         let inc: Vec<String> = includes.iter().map(|s| s.to_string()).collect();
-        let mut v = super::profile_api::user_json_value_by_id(&call, uid, created.user_id, root_id, &inc)
+        let v = super::profile_api::user_json_value_by_id(&call, uid, created.user_id, root_id, &inc)
             .await?
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         v

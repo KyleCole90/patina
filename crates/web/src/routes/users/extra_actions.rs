@@ -247,14 +247,6 @@ pub async fn masquerade_post(
     .await
 }
 
-pub async fn profile_show_about(
-    State(app): State<AppState>,
-    Path(id): Path<String>,
-    req: Request,
-) -> Response {
-    api::serve(app, req, move |call| profile_show_action(call, Some(id))).await
-}
-
 pub async fn merge_into(
     State(app): State<AppState>,
     Path((id, dest_user_id)): Path<(String, String)>,
@@ -399,7 +391,10 @@ async fn masquerade_action(
             Some(v) if !matches!(v, SessionVal::Nil | SessionVal::Bool(false))
         )
     {
-        return Err(Fallback("require_password_session"));
+        let locale = super::profile_api::effective_locale(call).await?;
+        let fullpath = format!("/users/{user_id_raw}/masquerade");
+        let res = super::password_session_redirect_call(call, headers, &fullpath, &locale)?;
+        return Ok(MasqueradeOutcome::Response(res));
     }
 
     let target_id = parse_user_param(&user_id_raw, me)?;
@@ -455,20 +450,6 @@ async fn masquerade_action(
     } else {
         Ok(MasqueradeOutcome::RenderPage(target_id))
     }
-}
-
-// ============================================================================
-// GET /profile & GET /about/:id (`profile#show`)
-// ============================================================================
-
-async fn profile_show_action(call: Call, raw_id: Option<String>) -> Outcome {
-    if let Some(ref s) = raw_id {
-        let _ = parse_local_id(s)?;
-    }
-    if call.ctx.login.is_none() {
-        return Err(Fallback("profile#show unauthenticated"));
-    }
-    Err(Fallback("profile#show HTML page"))
 }
 
 // ============================================================================
@@ -539,16 +520,9 @@ async fn merge_into_action(
     Ok(call.json(super::merge::merge(&call, me, src_id, dst_id, dest_account).await?))
 }
 
-/// `api_find(User, id, account:)` for an id, `self`, or `sis_user_id:<value>`.
+/// `api_find(User, id, account:)` for an id, `self`, `sis_user_id:`, `sis_login_id:`, `uuid:`, `hex:`.
 async fn merge_user_param(pool: &canvas_db::PgPool, raw: &str, me: i64, root_id: i64) -> Result<Option<i64>, Fallback> {
-    match raw.strip_prefix("sis_user_id:") {
-        None => parse_user_param(raw, me).map(Some),
-        Some(sis) => match db::users_by_sis_id(pool, root_id, sis).await?.as_slice() {
-            [] => Ok(None),
-            [one] => Ok(Some(*one)),
-            _ => Err(Fallback("users#merge_into ambiguous sis_user_id")),
-        },
-    }
+    Ok(crate::api::find::user_id(pool, root_id, Some(me), raw).await?)
 }
 
 // ============================================================================
@@ -659,7 +633,14 @@ async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
     let users: Vec<crate::api::Param> = match call.params.value("users") {
         None | Some(crate::api::Param::Null) => Vec::new(),
         Some(crate::api::Param::List(l)) => l.clone(),
-        Some(_) => return Err(Fallback("users#invite_users non-list users")),
+        Some(crate::api::Param::Hash(h)) if h.is_empty() => Vec::new(),
+        Some(crate::api::Param::Hash(_) | crate::api::Param::Str(_)) => {
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".into(),
+            ));
+        }
+        Some(other) => return Err(Fallback::no_method_on("[]", other)),
     };
     // every fallback runs before the first user is saved
     enum Plan {
@@ -669,11 +650,23 @@ async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
     }
     let mut plans = Vec::new();
     for u in &users {
-        let crate::api::Param::Hash(h) = u else { return Err(Fallback("users#invite_users non-hash user")) };
+        let crate::api::Param::Hash(h) = u else {
+            return match u {
+                crate::api::Param::Null => Err(Fallback::nil_method("[]")),
+                crate::api::Param::Str(_) | crate::api::Param::List(_) => Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion of Symbol into Integer".into(),
+                )),
+                other => Err(Fallback::no_method_on("[]", other)),
+            };
+        };
         let email = match h.get("email") {
             None | Some(crate::api::Param::Null) => None,
             Some(crate::api::Param::Str(s)) => Some(s.as_str()),
-            Some(_) => return Err(Fallback("users#invite_users non-string email")),
+            Some(crate::api::Param::List(l)) if l.is_empty() => None,
+            Some(crate::api::Param::Hash(hm)) if hm.is_empty() => None,
+            Some(crate::api::Param::Bool(false)) => None,
+            Some(other) => return Err(Fallback::no_method_on("downcase", other)),
         };
         let Some(email) = email.filter(|e| !e.trim().is_empty()) else {
             plans.push(Plan::Missing);

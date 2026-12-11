@@ -209,6 +209,91 @@ pub async fn user_profile_has_links(pool: &PgPool, user_id: i64) -> Result<bool,
     .await
 }
 
+/// Replace all `user_profile_links` for `user_id`'s `user_profiles` row (creating the profile row if needed).
+pub async fn replace_user_profile_links(
+    pool: &PgPool,
+    user_id: i64,
+    links: &[(String, String)],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let profile_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.user_profiles WHERE user_id = $1 ORDER BY id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(pid) = profile_id else {
+        return Ok(());
+    };
+    sqlx::query("DELETE FROM public.user_profile_links WHERE user_profile_id = $1")
+        .bind(pid)
+        .execute(pool)
+        .await?;
+    for (url, title) in links {
+        sqlx::query(
+            "INSERT INTO public.user_profile_links (user_profile_id, url, title, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $4)",
+        )
+        .bind(pid)
+        .bind(url)
+        .bind(title)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Update `user_services.visible` for `profile#update_profile`.
+pub async fn update_user_services_visibility(
+    pool: &PgPool,
+    user_id: i64,
+    services: &[String],
+    visible: bool,
+) -> Result<(), sqlx::Error> {
+    if services.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE public.user_services SET visible = $3 WHERE user_id = $1 AND service = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(services)
+    .bind(visible)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `User#can_change_pronunciation?(account)`: active enrollment types & active account user on `root_account_id`.
+pub async fn user_pronunciation_roles(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<(Vec<String>, bool), sqlx::Error> {
+    let types: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT e.type
+         FROM public.enrollments e
+         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.user_id = $1
+           AND e.root_account_id = $2
+           AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment', 'StudentEnrollment')
+           AND es.state = 'active'",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_all(pool)
+    .await?;
+    let is_admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.account_users WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active')",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((types, is_admin))
+}
+
 /// `@user.save!` in profile#update_profile: short name, pronouns, the
 /// `{}` a NULL preferences column saves as, and the stuck SIS fields when
 /// they changed.

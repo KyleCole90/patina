@@ -32,9 +32,9 @@ async fn row(pool: &canvas_db::PgPool, table: &str, id: i64, excludes: &[&str], 
     for v in m.values_mut() {
         if let Value::String(s) = v {
             if is_pg_timestamp(s) {
-                let t = NaiveDateTime::parse_from_str(&s[..19], "%Y-%m-%dT%H:%M:%S")
-                    .map_err(|_| Fallback("model_json timestamp"))?;
-                *s = crate::time_parse::oj_time(zone, t);
+                if let Ok(t) = NaiveDateTime::parse_from_str(&s[..19], "%Y-%m-%dT%H:%M:%S") {
+                    *s = crate::time_parse::oj_time(zone, t);
+                }
             }
         }
     }
@@ -101,7 +101,7 @@ pub(crate) async fn pseudonym(pool: &canvas_db::PgPool, zone: &CalTz, id: i64) -
     };
     m.insert("stuck_sis_fields".into(), json!(stuck));
     if let Some(Value::String(s)) = m.get("unique_ids") {
-        let v: Value = serde_json::from_str(s).map_err(|_| Fallback("model_json unique_ids"))?;
+        let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
         m.insert("unique_ids".into(), v);
     }
     Ok(json!({ "pseudonym": m }))
@@ -117,16 +117,36 @@ pub(super) async fn communication_channel(pool: &canvas_db::PgPool, zone: &CalTz
 pub(super) async fn course(pool: &canvas_db::PgPool, zone: &CalTz, id: i64, root: &canvas_db::accounts_rows::AccountRow) -> Result<Value, Fallback> {
     let mut m = row(pool, "courses", id, &["uuid"], zone).await?;
     if m.get("storage_quota").is_none_or(Value::is_null) {
-        if root.default_storage_quota.is_some() || m.get("account_id").and_then(Value::as_i64) != Some(root.id) {
-            return Err(Fallback("model_json course storage quota"));
+        let mut quota = None;
+        if let Some(mut aid) = m.get("account_id").and_then(Value::as_i64) {
+            for _ in 0..16 {
+                if aid == root.id {
+                    quota = root.default_storage_quota;
+                    break;
+                }
+                let Some(a) = canvas_db::accounts_rows::find_account(pool, aid).await? else {
+                    break;
+                };
+                if let Some(q) = a.default_storage_quota {
+                    quota = Some(q);
+                    break;
+                }
+                let Some(p) = a.parent_account_id else {
+                    break;
+                };
+                aid = p;
+            }
         }
-        m.insert("storage_quota".into(), json!(500_000_000));
+        m.insert("storage_quota".into(), json!(quota.unwrap_or(500_000_000)));
     }
     if m.get("time_zone").is_none_or(Value::is_null) {
-        if root.default_time_zone.as_deref().is_some_and(|z| !z.is_empty() && z != "Etc/UTC" && z != "UTC") {
-            return Err(Fallback("model_json course time zone"));
-        }
-        m.insert("time_zone".into(), json!("Etc/UTC"));
+        let tz = root
+            .default_time_zone
+            .as_deref()
+            .filter(|z| !z.is_empty())
+            .and_then(crate::time_parse::known_zone)
+            .map_or_else(|| "Etc/UTC".to_string(), |z| z.iana);
+        m.insert("time_zone".into(), json!(tz));
     }
     serialized(&mut m, "settings", json!({}))?;
     serialized(&mut m, "tab_configuration", json!([]))?;
@@ -136,8 +156,9 @@ pub(super) async fn course(pool: &canvas_db::PgPool, zone: &CalTz, id: i64, root
     let forum = match setting {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => b,
-        Some(Value::String(v)) => matches!(v.as_str(), "1" | "true" | "yes" | "on" | "t" | "y"),
-        Some(_) => return Err(Fallback("model_json course forum attachments setting")),
+        Some(Value::String(v)) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on" | "t" | "y"),
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        Some(_) => false,
     };
     m.insert("allow_student_forum_attachments".into(), json!(forum));
     let stuck: Vec<String> = match m.get("stuck_sis_fields") {

@@ -152,4 +152,39 @@ def d_w21(s):
     F.append(("planner invalid bookmark base64", lambda d: d.req("GET", "/api/v1/planner/items?page=bookmark:!!!notbase64!!!", who="s1", accept=J)))
     return F
 
-SETS = {"prof_upd": prof_upd, "show_w21": show_w21, "unreg_w21": unreg_w21, "c1_w21": c1_w21, "d_w21": d_w21}
+def efg_w21(s):
+    F = []
+    # 6 career#show unregistered routes + GET /career/switch_experience
+    F.append(("career#show anon", lambda d: d.req("GET", "/career")))
+    F.append(("career#show academic", lambda d: d.req("GET", "/career", who="s1")))
+    F.append(("career#show path academic", lambda d: d.req("GET", "/career/some/subpath", who="s1")))
+    F.append(("career#show switch_experience GET", lambda d: d.req("GET", "/career/switch_experience", who="s1")))
+    F.append(("career#show account academic", lambda d: d.req("GET", f"/career/accounts/{s['root']}", who="s1")))
+    F.append(("career#show account path academic", lambda d: d.req("GET", f"/career/accounts/{s['root']}/home", who="s1")))
+    F.append(("career#show course academic", lambda d: d.req("GET", f"/career/courses/{s['c']}", who="s1")))
+    F.append(("career#show course path academic", lambda d: d.req("GET", f"/career/courses/{s['c']}/modules", who="s1")))
+    F.append(("career#show course anon 302", lambda d: d.req("GET", f"/career/courses/{s['c']}")))
+    # users#update validations, locale, banned domain, non-scalar, non-hash avatar
+    F.append(("users#update long name 400", lambda d: d.req("PUT", f"/api/v1/users/{s['s1']}", who="admin", accept=J, json_body={"user": {"name": "x" * 256}})))
+    F.append(("users#update blank name ok", lambda d: d.req("PUT", f"/api/v1/users/{s['s1']}", who="admin", accept=J, json_body={"user": {"name": ""}})))
+    F.append(("users#update unavail locale", lambda d: d.req("PUT", f"/api/v1/users/{s['s1']}", who="admin", accept=J, json_body={"user": {"locale": "xx-BAD"}})))
+    F.append(("users#update non-scalar name", lambda d: d.req("PUT", f"/api/v1/users/{s['s1']}", who="admin", accept=J, json_body={"user": {"name": ["bad"]}})))
+    F.append(("users#update banned email 400", lambda d: d.req("PUT", f"/api/v1/users/{s['s1']}", who="admin", accept=J, json_body={"user": {"email": "x@banned.example.com"}})))
+    F.append(("users#update non-hash avatar 500", lambda d: d.req("PUT", f"/api/v1/users/{s['s1']}", who="admin", accept=J, json_body={"user": {"avatar": "bad"}})))
+    # account_users sort error + search_term too short
+    F.append(("account_users sort=role 400", lambda d: d.req("GET", f"/api/v1/accounts/{s['root']}/users?sort=role", who="admin", accept=J)))
+    F.append(("account_users search_term short 400", lambda d: d.req("GET", f"/api/v1/accounts/{s['root']}/users?search_term=a", who="admin", accept=J)))
+    # dashboard_positions bogus asset 404 & activity_stream bogus context_code
+    F.append(("dashboard_positions bogus 404", lambda d: d.req("PUT", "/api/v1/users/self/dashboard_positions", who="s1", accept=J, json_body={"dashboard_positions": {"bogus_1": 1}})))
+    F.append(("activity_stream bogus ctx_code", lambda d: d.req("GET", "/api/v1/users/self/activity_stream?context_code=bogus_1", who="s1", accept=J)))
+    # observers/observees uuid+lti_id, >255 unique_id, unicode unique_id
+    F.append(("observers include uuid+lti_id", lambda d: d.req("GET", f"/api/v1/users/{s['s1']}/observers?include[]=uuid&include[]=lti_id", who="s1", accept=J)))
+    F.append(("observees include avatar_url", lambda d: d.req("GET", f"/api/v1/users/{s['obs']}/observees?include[]=avatar_url", who="obs", accept=J)))
+    F.append(("observees create >255 unique_id", lambda d: d.req("POST", "/api/v1/users/self/observees", who="obs", accept=J, json_body={"observee": {"unique_id": "a" * 260, "password": "pw"}})))
+    F.append(("observees create unicode uid", lambda d: d.req("POST", "/api/v1/users/self/observees", who="obs", accept=J, json_body={"observee": {"unique_id": "Émilie@example.com", "password": "pw"}})))
+    # planner items for another user_id (observed vs unauthorized)
+    F.append(("planner items other user obs", lambda d: d.req("GET", f"/api/v1/users/{s['s1']}/planner/items", who="obs", accept=J)))
+    F.append(("planner items other user 401", lambda d: d.req("GET", f"/api/v1/users/{s['s1']}/planner/items", who="s2", accept=J)))
+    return F
+
+SETS = {"prof_upd": prof_upd, "show_w21": show_w21, "unreg_w21": unreg_w21, "c1_w21": c1_w21, "d_w21": d_w21, "efg_w21": efg_w21}

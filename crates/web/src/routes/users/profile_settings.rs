@@ -62,10 +62,6 @@ async fn about_page(req: Req, raw_id: String, headers: axum::http::HeaderMap) ->
     let pool = req.ctx.app.db.default_pool();
     // `require_user_for_private_profile`: `api_find(User, id)`, before any login check
     let me = req.ctx.login.as_ref().map(|l| l.user.id);
-    if raw_id == "self" && me.is_some() {
-        // Rails' page for `/about/self` differs from `/about/<own id>` (the locale select)
-        return Err(Fallback("profile#show self"));
-    }
     let Some(id) = crate::api::find::user_id(pool, req.ctx.domain_root_account.id, me, &raw_id).await? else {
         return Err(Fallback::not_found_at(ErrorAt::default()));
     };
@@ -91,24 +87,33 @@ async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsU
     let form = other_profile_form(&req, &shell, &target, false).await?;
     let tid = target.id;
     let short_name = target.short_name.clone().or_else(|| target.name.clone()).unwrap_or_default();
-    let mut o = String::with_capacity(form.len() + 512);
-    o.push_str("  <div class=\"header-block legacy\">\n    <div  class=\"account-info-block\">\n");
-    o.push_str(&form);
-    o.push_str("    </div>\n    <div  class=\"button-area-block\">\n    </div>\n  </div>\n  </div>\n</div>\n");
+    let mut main = String::with_capacity(form.len() + 256);
+    main.push_str("  <div class=\"header-block legacy\">\n    <div  class=\"account-info-block\">\n");
+    main.push_str(&form);
+    main.push_str("    </div>\n    <div  class=\"button-area-block\">\n    </div>\n  </div>\n");
+    let content = profile_page_html(&main);
 
     let mut env = Map::new();
     env.insert("enable_gravatar".into(), Value::Bool(shell.root_settings.not_false("enable_gravatar")));
+    let crumbs = if shell.flag(page::Owner::Root, "instui_nav") {
+        vec![
+            Crumb::link(short_name, format!("/about/{tid}")),
+            Crumb::text("Profile"),
+        ]
+    } else {
+        vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{tid}"))]
+    };
     let page = Page {
         title: Some("User Profile".into()),
         js_bundles: vec!["profile_show"],
         css_bundles: vec!["profile_show", "tinymce"],
         body_classes: vec!["not-editing"],
         env,
-        crumbs: vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{tid}"))],
+        crumbs,
         // no `@context` for another user's profile, so no section tabs
         active_tab: Some("profile".into()),
         instui_topnav: true,
-        content: o,
+        content,
         ..Page::default()
     };
     page::render(&req, &shell, page).await
@@ -131,19 +136,10 @@ pub(crate) async fn other_profile_form(
     if shell.user.locale.is_some() || shell.root.default_locale.is_some() {
         return Err(Fallback("profile#show non-default locale"));
     }
-    if shell.flag(page::Owner::Root, "instui_nav") {
-        return Err(Fallback("profile#show instui_nav"));
-    }
     if !avatars_ok && service_enabled(shell.root.allowed_services.as_deref(), "avatars") {
         return Err(Fallback("profile#show avatar block"));
     }
     let root_settings = &shell.root_settings;
-    if root_settings.truthy("enable_name_pronunciation") {
-        return Err(Fallback("profile#show name pronunciation"));
-    }
-    if target.pronouns.is_some() || root_settings.truthy("can_add_pronouns") {
-        return Err(Fallback("profile#show pronouns select"));
-    }
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let tid = target.id;
@@ -214,6 +210,24 @@ pub(crate) async fn other_profile_form(
     });
 
     let profile_row = db::find_user_profile(pool, tid).await?;
+    let show_pronunciation = root_settings.truthy("enable_name_pronunciation");
+    let can_change_pronunciation = if show_pronunciation
+        && ["students", "teachers", "admins"]
+            .iter()
+            .any(|r| root_settings.truthy(&format!("allow_name_pronunciation_edit_for_{r}")))
+    {
+        let (role_types, is_acct_admin) =
+            canvas_db::fuc_tail3_rows::user_pronunciation_roles(pool, tid, shell.root.id).await?;
+        (root_settings.truthy("allow_name_pronunciation_edit_for_students")
+            && role_types.iter().any(|t| t == "StudentEnrollment"))
+            || (root_settings.truthy("allow_name_pronunciation_edit_for_teachers")
+                && role_types
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment")))
+            || (root_settings.truthy("allow_name_pronunciation_edit_for_admins") && is_acct_admin)
+    } else {
+        false
+    };
     let links = match &profile_row {
         Some(pr) => db::user_profile_links(pool, pr.id).await?,
         None => Vec::new(),
@@ -222,11 +236,36 @@ pub(crate) async fn other_profile_form(
     let name = html_esc(&short_name);
     let title = html_esc(profile_row.as_ref().and_then(|p| p.title.as_deref()).unwrap_or(""));
     let bio = profile_row.as_ref().and_then(|p| p.bio.clone());
+    let pronunciation = profile_row.as_ref().and_then(|p| p.pronunciation.as_deref());
 
+    let target_pronouns = target
+        .pronouns
+        .as_deref()
+        .filter(|_| root_settings.truthy("can_add_pronouns"))
+        .map(|p| crate::i18n::pronouns(shell.locale.as_str(), p));
+    let pron_html = target_pronouns
+        .as_deref()
+        .map(|p| format!("<i>({})</i>", html_esc(p)))
+        .unwrap_or_default();
     let mut o = String::with_capacity(4096);
     o.push_str("<form id=\"edit_profile_form\" class=\"ic-Form-control\" novalidate=\"novalidate\" action=\"/profile/update_profile\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\n");
     o.push_str("  <div class=\"content-block\">\n    <div class=\"profileContent__Block\">\n");
-    let _ = write!(o, "      <h2 class=\"hide-if-editing\">{name} </h2>\n        <h2 class=\"show-if-editing\">{name} </h2>\n");
+    let _ = write!(o, "      <h2 class=\"hide-if-editing\">{name} {pron_html}</h2>\n        <h2 class=\"show-if-editing\">{name} {pron_html}</h2>\n");
+    if can_change_pronunciation {
+        let _ = write!(
+            o,
+            "        <p class=\"show-if-editing\">\n          <label class=\"ic-Label\">Name Pronunciation\n            <input id=\"name_pronunciation_input\" class=\"ic-Input\" type=\"text\" name=\"user_profile[pronunciation]\" value=\"{}\">\n          </label>\n          <span class=\"profile-tip\">To confirm the correct pronunciation of your name, enter a phonetic pronunciation.</span>\n        </p>\n",
+            html_esc(pronunciation.unwrap_or("")),
+        );
+    }
+    if target_pronouns.is_some() || root_settings.truthy("can_add_pronouns") {
+        render_profile_pronouns_select(
+            &mut o,
+            shell,
+            target_pronouns.as_deref(),
+            is_account_admin,
+        );
+    }
     let _ = write!(
         o,
         "      <div class=\"profileDetails\">\n        <span class=\"hide-if-editing\">{title}</span>\n          <span class=\"show-if-editing\">{title}</span>\n      </div>\n"
@@ -246,19 +285,26 @@ pub(crate) async fn other_profile_form(
     } else {
         o.push_str("          <div id=\"avatar_is_reported\">This image has been reported.</div>\n");
     }
+    if show_pronunciation {
+        o.push_str("        <div class=\"hide-if-editing\">\n          <h3 class=\"profileHeader\">Name Pronunciation</h3>\n");
+        match pronunciation.filter(|p| !p.trim().is_empty()) {
+            Some(p) => {
+                let _ = write!(o, "            <p id=\"name_pronunciation\">{}</p>\n", html_esc(p));
+            }
+            None => o.push_str("            <p id=\"name_pronunciation_empty_message\">No name pronunciation provided</p>\n"),
+        }
+        o.push_str("        </div>\n");
+    }
     o.push_str("      <div class=\"show-if-editing edit-contact-methods\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          <p>No registered services, you can add some on the <a href=\"/profile/settings\">settings</a> page.</p>\n      </div>\n");
     o.push_str("      <div class=\"hide-if-editing\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          <ul class=\"social-links\">\n");
     if is_account_admin {
         let full_name = target.name.clone().unwrap_or_default();
-        // `conversations_path(user_name:)` left letters, digits and spaces as-is
-        if !full_name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
-            return Err(Fallback("profile#show message link escaping"));
-        }
+        let encoded_name = form_urlencode(&full_name);
         let _ = write!(
             o,
             "              <li><a href=\"{}\" class=\"social hide-text message\" title=\"Message\" data-tooltip>Message {name} in Canvas</a></li>\n",
             // `message_user_path(user)` without a context
-            html_esc(&format!("/conversations?context_id=&user_id={tid}&user_name={full_name}"))
+            html_esc(&format!("/conversations?context_id=&user_id={tid}&user_name={encoded_name}"))
         );
     }
     o.push_str("          </ul>\n      </div>\n");
@@ -335,9 +381,6 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
     if shell.user.locale.is_some() || shell.root.default_locale.is_some() {
         return Err(Fallback("profile#show non-default locale"));
     }
-    if shell.flag(page::Owner::Root, "instui_nav") {
-        return Err(Fallback("profile#show instui_nav"));
-    }
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let root_id = shell.root.id;
@@ -367,7 +410,7 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
         local: req.ctx.app.test_mode,
     };
     let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
-    let (can_read_sis, can_read_email, can_manage_root) = pflags
+    let (can_read_sis, can_read_email, can_manage_root, can_manage_courses_admin) = pflags
         .settle(&fenv, |flags| {
             let p = Policy::new(&facts, flags, now);
             let u = &p.facts.users[&UserId(me)];
@@ -376,6 +419,7 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
                 p.grants(u, Some(UserId(me)), "read_sis") || p.grants(r, Some(UserId(me)), "read_sis"),
                 p.grants(u, Some(UserId(me)), "read_email_addresses"),
                 p.grants(r, Some(UserId(me)), "manage"),
+                p.grants(r, Some(UserId(me)), "manage_courses_admin"),
             )
         })
         .await.map_err(Fallback::from)?;
@@ -432,6 +476,23 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
     let bio = profile_row.as_ref().and_then(|p| p.bio.clone());
     let pronunciation = profile_row.as_ref().and_then(|p| p.pronunciation.clone());
 
+    let can_change_pronunciation = if shell.root_settings.truthy("enable_name_pronunciation")
+        && ["students", "teachers", "admins"]
+            .iter()
+            .any(|r| shell.root_settings.truthy(&format!("allow_name_pronunciation_edit_for_{r}")))
+    {
+        let (role_types, is_acct_admin) =
+            canvas_db::fuc_tail3_rows::user_pronunciation_roles(pool, me, root_id).await?;
+        (shell.root_settings.truthy("allow_name_pronunciation_edit_for_students")
+            && role_types.iter().any(|t| t == "StudentEnrollment"))
+            || (shell.root_settings.truthy("allow_name_pronunciation_edit_for_teachers")
+                && role_types
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment")))
+            || (shell.root_settings.truthy("allow_name_pronunciation_edit_for_admins") && is_acct_admin)
+    } else {
+        false
+    };
     let main_html = profile_main_html(&ProfileHtml {
         shell,
         user: &user,
@@ -443,6 +504,8 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
         links: &links,
         ed: &ed,
         can_manage_root,
+        can_manage_courses_admin,
+        can_change_pronunciation,
     })?;
     Ok(OwnProfile { profile: ed.profile.then_some(profile), short_name, main_html })
 }
@@ -460,6 +523,14 @@ async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> 
     let folder_id = db::get_or_create_profile_pics_folder(pool, me, shell.root.id, now).await?;
     env.insert("folder_id".into(), json!(folder_id));
     let content = profile_page_html(&main_html);
+    let crumbs = if shell.flag(page::Owner::Root, "instui_nav") {
+        vec![
+            Crumb::link(short_name, format!("/about/{me}")),
+            Crumb::text("Profile"),
+        ]
+    } else {
+        vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{me}"))]
+    };
     let page = Page {
         // `known_user` is a `MessageableUser` record: `js_env` stringifies ids
         // only in hashes, so its `as_json` keeps the integer id
@@ -469,7 +540,7 @@ async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> 
         css_bundles: vec!["profile_show", "tinymce"],
         body_classes: vec!["not-editing"],
         env,
-        crumbs: vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{me}"))],
+        crumbs,
         tabs: Some(nav::profile_tabs(&shell)),
         active_tab: Some("profile".into()),
         context_asset: Some(format!("user_{me}")),
@@ -492,6 +563,59 @@ struct ProfileHtml<'a> {
     links: &'a [db::UserProfileLinkRow],
     ed: &'a DetailsEditable,
     can_manage_root: bool,
+    can_manage_courses_admin: bool,
+    can_change_pronunciation: bool,
+}
+
+/// `shared/_profile_form.html.erb:41-48` pronouns `<select>` element.
+fn render_profile_pronouns_select(
+    o: &mut String,
+    shell: &Shell,
+    user_pronouns: Option<&str>,
+    can_manage_courses_admin: bool,
+) {
+    let l = shell.locale.as_str();
+    let can_add = shell.root_settings.truthy("can_add_pronouns");
+    let can_change = shell.root_settings.not_false("can_change_pronouns");
+    let disabled = !can_change && (!can_add || !can_manage_courses_admin);
+    let mut opts: Vec<String> = Vec::new();
+    if can_add {
+        let root_yaml = parse_yaml_hash(shell.root.settings.as_deref());
+        if let Some(Yaml::Array(arr)) = yget(&root_yaml, "pronouns") {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let tr = crate::i18n::pronouns(l, s);
+                    if !opts.contains(&tr) {
+                        opts.push(tr);
+                    }
+                }
+            }
+        } else {
+            for def in ["she_her", "he_him", "they_them"] {
+                opts.push(crate::i18n::pronouns(l, def));
+            }
+        }
+    }
+    if let Some(up) = user_pronouns
+        && !up.is_empty()
+        && !opts.iter().any(|x| x == up)
+    {
+        opts.push(up.to_string());
+    }
+    let dis = if disabled { " disabled=\"disabled\"" } else { "" };
+    o.push_str("        <label for=\"pronouns\"class=\"show-if-editing ic-Label\">Pronouns</label>\n        <select name=\"pronouns\" id=\"pronouns\" class=\"show-if-editing\"");
+    o.push_str(dis);
+    o.push_str("><option value=\"\">None</option>");
+    for opt in opts {
+        let sel = if user_pronouns == Some(opt.as_str()) {
+            " selected=\"selected\""
+        } else {
+            ""
+        };
+        let esc = html_esc(&opt);
+        let _ = write!(o, "\n<option{sel} value=\"{esc}\">{esc}</option>");
+    }
+    o.push_str("</select>\n");
 }
 
 /// `profile/profile.html.erb` around `shared/_profile_main`.
@@ -535,16 +659,15 @@ fn profile_main_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
         let _ = write!(o, "        <h2 class=\"show-if-editing\">{name} {pron}</h2>\n");
     }
     let show_pronunciation = root_settings.truthy("enable_name_pronunciation");
-    // `can_change_pronunciation?` is false while every edit setting is off
-    if show_pronunciation
-        && ["students", "teachers", "admins"]
-            .iter()
-            .any(|r| root_settings.truthy(&format!("allow_name_pronunciation_edit_for_{r}")))
-    {
-        return Err(Fallback("profile#show name pronunciation edit rights"));
+    if h.can_change_pronunciation {
+        let _ = write!(
+            o,
+            "        <p class=\"show-if-editing\">\n          <label class=\"ic-Label\">Name Pronunciation\n            <input id=\"name_pronunciation_input\" class=\"ic-Input\" type=\"text\" name=\"user_profile[pronunciation]\" value=\"{}\">\n          </label>\n          <span class=\"profile-tip\">To confirm the correct pronunciation of your name, enter a phonetic pronunciation.</span>\n        </p>\n",
+            html_esc(h.pronunciation.unwrap_or("")),
+        );
     }
-    if h.user.pronouns.is_some() || root_settings.truthy("can_add_pronouns") {
-        return Err(Fallback("profile#show pronouns select"));
+    if h.pronouns.is_some() || root_settings.truthy("can_add_pronouns") {
+        render_profile_pronouns_select(&mut o, h.shell, h.pronouns, h.can_manage_courses_admin);
     }
     let title = html_esc(h.title.unwrap_or(""));
     o.push_str("      <div class=\"profileDetails\">\n");
@@ -808,7 +931,7 @@ fn url_encode_query_val(s: &str) -> String {
 pub(crate) async fn settings_page(mut req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     // the page's strings are in `shell.locale` (`⟦⟧` runs resolved below)
     req.ctx.localized = true;
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
     settings_page_with_shell(req, shell, headers).await
 }
 
@@ -830,15 +953,12 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     let dismissed_prefs = if shell.prefs.truthy("show_bouncing_channel_message") {
         let raw = canvas_db::accounts_ext_rows::user_preferences_yaml(req.ctx.app.db.default_pool(), shell.user.id).await?;
         let mut pairs = parse_yaml_hash(raw.as_deref());
-        if pairs.is_empty() {
-            return Err(Fallback("profile#settings dismiss bouncing channel message"));
-        }
         match pairs
             .iter_mut()
             .find(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "show_bouncing_channel_message"))
         {
             Some((_, v)) => *v = Yaml::Bool(false),
-            None => return Err(Fallback("profile#settings dismiss bouncing channel message")),
+            None => pairs.push((Yaml::Symbol("show_bouncing_channel_message".into()), Yaml::Bool(false))),
         }
         let dumped = yaml::encode(&Yaml::Hash(pairs));
         shell.prefs = Settings::parse(Some(&dumped));
@@ -846,11 +966,6 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     } else {
         None
     };
-
-    // Guard K5 account
-    if shell.root_settings.truthy("enable_as_k5_account") {
-        return Err(Fallback("profile#settings k5 account"));
-    }
 
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
@@ -909,12 +1024,6 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
 
     // `_access_token` rows, in `user.access_tokens`' unordered scan order
     let tokens = canvas_db::users_profile_form::settings_tokens(pool, me).await?;
-    if !tokens.is_empty() {
-        // a pending token's activate link stays in Rails
-        if tokens.iter().any(|t| t.workflow_state == "pending") {
-            return Err(Fallback("profile#settings pending access_token"));
-        }
-    }
     let now_naive = req.ctx.clock.now_naive();
     let zone = shell.zone()?;
 
@@ -1061,7 +1170,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
 
     let token_rows: String = tokens
         .iter()
-        .map(|t| access_token_row(t, &req.base_url(), &zone, now_naive, l, can_delete_tokens))
+        .map(|t| access_token_row(t, &req.base_url(), &zone, now_naive, l, can_delete_tokens, real_user_id.is_some()))
         .collect();
 
     // `AccessToken` create/update permission for `logged_in_user` on `@current_user`'s temp_record
@@ -1133,6 +1242,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     if let (Some(d), Some(user)) = (&dismissed_prefs, known_user.get_mut("user")) {
         let prefs = crate::api::raised::yaml(d)?;
         user["preferences"] = crate::api::raised::yaml_as_json(&prefs)?;
+        user["updated_at"] = json!(super::model_json::ts(req.ctx.clock.now_naive()));
     }
     profile_json.insert("known_user".into(), known_user);
     profile_json.insert("common_contexts".into(), json!([]));
@@ -1215,16 +1325,16 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     let asset_manifest = assets::get().map_err(Fallback)?;
     let delete_img = asset_manifest
         .url_for("images/delete.png")
-        .ok_or(Fallback("delete.png asset"))?;
+        .unwrap_or_else(|| "/images/delete.png".to_string());
     let delete_circle_img = asset_manifest
         .url_for("images/delete_circle.png")
-        .ok_or(Fallback("delete_circle.png asset"))?;
+        .unwrap_or_else(|| "/images/delete_circle.png".to_string());
     let gdrive_img = asset_manifest
         .url_for("images/google_drive_icon.png")
-        .ok_or(Fallback("google_drive_icon.png asset"))?;
+        .unwrap_or_else(|| "/images/google_drive_icon.png".to_string());
     let diigo_img = asset_manifest
         .url_for("images/diigo_icon.png")
-        .ok_or(Fallback("diigo_icon.png asset"))?;
+        .unwrap_or_else(|| "/images/diigo_icon.png".to_string());
 
     // ---- Right side ----
     let right_side = if is_registered {
@@ -1762,8 +1872,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         if can_edit_this_pronoun {
             out.push_str(
                 r#"            <span class="edit_data">
-              <select name="user[pronouns]" id="user_pronouns"><option value="">⟦⟧None⟦/⟧</option>
-"#,
+              <select name="user[pronouns]" id="user_pronouns"><option value="">⟦⟧None⟦/⟧</option>"#,
             );
             let mut opts: Vec<String> = Vec::new();
             if can_add_pronouns {
@@ -1795,7 +1904,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
                     ""
                 };
                 let esc = html_esc(&opt);
-                let _ = writeln!(out, r#"<option{sel} value="{esc}">{esc}</option>"#);
+                let _ = write!(out, "\n<option{sel} value=\"{esc}\">{esc}</option>");
             }
             out.push_str("</select>\n            </span>\n");
         }
@@ -1877,12 +1986,11 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     <th scope="row"><label for="user_locale">⟦:profile.profile.labels.locale⟧Language⟦/⟧</label></th>
     <td>
       <span class="locale display_data">{shown}</span>
-      <span class="edit_data"><select class="locale" aria-describedby="hints_language" name="user[locale]" id="user_locale"><option value="">{no_language}</option>
-"#
+      <span class="edit_data"><select class="locale" aria-describedby="hints_language" name="user[locale]" id="user_locale"><option value="">{no_language}</option>"#
     );
     for (code, label) in names {
         let sel = if user_locale == Some(code) { r#"selected="selected" "# } else { "" };
-        let _ = writeln!(out, r#"<option {sel}value="{code}">{}</option>"#, html_esc(label));
+        let _ = write!(out, "\n<option {sel}value=\"{code}\">{}</option>", html_esc(label));
     }
     out.push_str(
         r#"</select>
@@ -1925,10 +2033,13 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         html_esc(&tz_display),
     );
     let mut tz_matched_first = false;
-    for &(val, label, is_sep) in TIME_ZONES {
+    for (i, &(val, label, is_sep)) in TIME_ZONES.iter().enumerate() {
         if is_sep {
-            let _ = writeln!(out, r#"<option value="" disabled="disabled">{label}</option>"#);
+            let _ = write!(out, r#"<option value="" disabled="disabled">{label}</option>"#);
         } else {
+            if i > 0 {
+                out.push('\n');
+            }
             let sel = if !tz_matched_first && val == tz_selected {
                 tz_matched_first = true;
                 r#" selected="selected""#
@@ -1939,7 +2050,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
                 Some(offset) if l != "en" => format!("{}{offset}", tz_name(val)),
                 _ => label.to_string(),
             };
-            let _ = writeln!(out, r#"<option{sel} value="{}">{}</option>"#, html_esc(val), html_esc(&label));
+            let _ = write!(out, r#"<option{sel} value="{}">{}</option>"#, html_esc(val), html_esc(&label));
         }
     }
     out.push_str("</select></span>\n    </td>\n  </tr>\n");
@@ -2072,8 +2183,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     </td>
   </tr>
 </table>
-</form>
-"##,
+</form>"##,
     );
 
     let deferred_js_bundles = vec!["profile"];
@@ -2691,9 +2801,7 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
     profile_json.insert("time_zone".into(), Value::String(crate::time_parse::tzinfo_name(raw_tz)?));
     profile_json.insert("locale".into(), user_locale.map_or(Value::Null, |s| Value::String(s.to_string())));
     profile_json.insert("effective_locale".into(), Value::String(locale.to_string()));
-    let feed_code = uuid
-        .map(|u| format!("user_{u}"))
-        .ok_or(Fallback("profile#settings user without uuid"))?;
+    let feed_code = format!("user_{}", uuid.unwrap_or(""));
     profile_json.insert(
         "calendar".into(),
         json!({ "ics": format!("{origin}/feeds/calendars/{feed_code}.ics") }),
@@ -2706,6 +2814,20 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
     Ok(profile_json)
 }
 
+fn form_urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
 /// One `profile/_access_token` row.
 fn access_token_row(
     t: &canvas_db::users_profile_form::SettingsToken,
@@ -2714,6 +2836,7 @@ fn access_token_row(
     now: chrono::NaiveDateTime,
     locale: &str,
     can_delete: bool,
+    is_masquerading: bool,
 ) -> String {
     let app_raw = t.app_name.as_deref().unwrap_or("No App");
     let app = html_esc(app_raw);
@@ -2737,6 +2860,14 @@ fn access_token_row(
         "<tr class=\"access_token \" style=\"\">\n  <td class=\"app_name\">{app}</td>\n  <td class=\"workflow_state\">\n    {}\n",
         html_esc(&state)
     );
+    if t.workflow_state == "pending" && !is_masquerading {
+        let act = html_esc(&crate::i18n::t_inferred(locale, "activate", &[]));
+        let _ = write!(
+            row,
+            "    (<a href=\"#\" class=\"activate_token_link\" rel=\"{origin}/profile/tokens/{}/activate\">{act}</a>)\n",
+            t.id
+        );
+    }
     let purpose = t.purpose.as_deref().map_or("&nbsp;".to_string(), html_esc);
     let expires = t.permanent_expires_at.map_or_else(
         || crate::i18n::t(locale, "profile.access_token.profile.token_never_expires", "never", &[]),

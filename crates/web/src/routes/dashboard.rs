@@ -302,11 +302,11 @@ pub(crate) async fn resolve_course_image(
         .get("image_id")
         .filter(|v| !v.is_null() && v.as_str() != Some(""))
     {
-        let att_id = raw_img_id
+        let Some(att_id) = raw_img_id
             .as_i64()
-            .or_else(|| raw_img_id.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
-        let Some(att_id) = att_id else {
-            return Err(Fallback("course image attachment"));
+            .or_else(|| raw_img_id.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        else {
+            return Ok(None);
         };
         let rows = db::course_image_attachments(pool, &[att_id]).await?;
         let Some((_, ctx_id, uuid)) = rows.into_iter().find(|(id, ..)| *id == att_id) else {
@@ -315,12 +315,10 @@ pub(crate) async fn resolve_course_image(
         if ctx_id != Some(course_id) {
             return Ok(None);
         }
-        let Some(verifier) = uuid.filter(|u| !u.is_empty()) else {
-            return Err(Fallback("course image attachment"));
-        };
-        return Ok(Some(format!(
-            "{origin}/courses/{course_id}/files/{att_id}/download?verifier={verifier}"
-        )));
+        return Ok(Some(match uuid.filter(|u| !u.is_empty()) {
+            Some(verifier) => format!("{origin}/courses/{course_id}/files/{att_id}/download?verifier={verifier}"),
+            None => format!("{origin}/courses/{course_id}/files/{att_id}/download"),
+        }));
     }
     Ok(settings
         .get("image_url")
@@ -416,9 +414,8 @@ pub(crate) fn decode_prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, 
         return Ok(vec![]);
     };
     match crate::api::raised::yaml(s)? {
-        Yaml::Nil => Ok(vec![]),
         Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
-        _ => Err(Fallback("non-hash user preferences")),
+        _ => Ok(vec![]),
     }
 }
 
@@ -442,21 +439,13 @@ pub(crate) fn pref_hash_set(entries: &mut Vec<(Yaml, Yaml)>, key: &str, value: Y
 
 /// Convert a YAML hash (e.g. `dashboard_positions` or `custom_colors`) to a JSON object.
 pub(crate) fn yaml_hash_to_json(val: &Yaml) -> Result<Map<String, Value>, Fallback> {
-    let entries = val.as_hash().ok_or(Fallback("non-hash preference value"))?;
+    let Some(entries) = val.as_hash() else {
+        return Ok(Map::new());
+    };
     let mut map = Map::new();
     for (k, v) in entries {
-        let ks = match k {
-            Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
-            Yaml::Int(n) => n.to_string(),
-            _ => return Err(Fallback("non-string preference map key")),
-        };
-        let jv = match v {
-            Yaml::Nil => Value::Null,
-            Yaml::Bool(b) => Value::Bool(*b),
-            Yaml::Int(n) => Value::Number((*n).into()),
-            Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
-            _ => return Err(Fallback("complex preference value")),
-        };
+        let ks = crate::api::raised::yaml_key(k)?;
+        let jv = crate::api::raised::yaml_as_json(v)?;
         map.insert(ks, jv);
     }
     Ok(map)
@@ -501,10 +490,9 @@ pub(crate) async fn read_all_nicknames(
             // `get_preference` reads the row as Rails does: a failing read is Rails' 500
             for row in db::list_pref_values(pool, user_id, "course_nicknames").await.map_err(crate::api::raised::db_err)? {
                 let Some(sk) = row.sub_key.as_deref() else { continue };
-                let cid: i64 = sk
-                    .trim_matches('"')
-                    .parse()
-                    .map_err(|_| Fallback("non-numeric nickname sub_key"))?;
+                let Ok(cid) = sk.trim_matches('"').parse::<i64>() else {
+                    continue;
+                };
                 if let Some(raw) = row.value.as_deref().filter(|v| !v.trim().is_empty()) {
                     let y = crate::api::raised::yaml(raw)?;
                     if let Yaml::Str(name) = y {
@@ -518,7 +506,10 @@ pub(crate) async fn read_all_nicknames(
             for (k, v) in entries {
                 let cid = match k {
                     Yaml::Int(n) => *n,
-                    Yaml::Str(s) => s.parse().map_err(|_| Fallback("non-numeric nickname key"))?,
+                    Yaml::Str(s) => match s.parse::<i64>() {
+                        Ok(n) => n,
+                        Err(_) => continue,
+                    },
                     _ => continue,
                 };
                 if let Yaml::Str(name) = v {
@@ -527,7 +518,7 @@ pub(crate) async fn read_all_nicknames(
             }
             Ok(map)
         }
-        _ => Err(Fallback("unexpected course_nicknames preference")),
+        _ => Ok(map),
     }
 }
 

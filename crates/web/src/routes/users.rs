@@ -19,7 +19,7 @@ mod notifications;
 mod observers;
 mod pages;
 mod pg_error;
-mod prefs;
+pub(crate) mod prefs;
 pub(crate) mod profile_api;
 mod profile_settings;
 pub(crate) use profile_settings::{other_profile_form, own_profile_main};
@@ -263,7 +263,10 @@ pub fn routes() -> Router<AppState> {
         .route("/confirmations/{user_id}/re_send/{id}", ported(post(confirmations::re_send_id)))
         .route("/grades", ported(get(pages::grades)))
         .route("/users/{user_id}/grades", ported(get(pages::user_grades)))
-        .route("/users/{user_id}/messages", ported(get(pages::user_messages)))
+        .route(
+            "/users/{user_id}/messages",
+            ported(get(pages::user_messages).post(custom_data::create_message)),
+        )
         .route("/users/{user_id}/messages/{message_id}", ported(get(pages::user_message)))
         .route("/register", ported(get(pages::register_from_website)))
         .route("/register_from_website", ported(get(pages::register_from_website)))
@@ -304,6 +307,7 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/users/new", ported(get(w16_routes::account_users_new)))
         .route("/api/v1/users/{id}/clear_cache", ported(post(fuc_tail::clear_cache)))
         .route("/oauth", ported(get(fuc_tail::oauth)))
+        .route("/oauth_success", ported(get(fuc_tail::oauth_success)))
         .route("/api/v1/users/{id}/graded_submissions", ported(get(w16_b2::user_graded_submissions)))
         .route("/dashboard/account_notifications/{id}", ported(delete(w16_b2::close_notification)))
         .route("/profile/user_services", ported(post(w16_b2::create_user_service)))
@@ -386,7 +390,7 @@ pub(crate) async fn require_user(call: &Call) -> Result<Result<i64, Response>, F
 /// unauthenticated or Bearer-only requests fall back to Rails for exact redirect/401 formatting.
 pub(crate) async fn require_session_user(call: &Call) -> Result<i64, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return Err(Fallback("non-api route unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     };
     // a web route's login is the session's ([`crate::ctx::Ctx::user_id`])
     if call.ctx.api && !matches!(login.source, crate::Source::Session) {
@@ -563,9 +567,8 @@ pub(crate) fn decode_prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, 
         return Ok(vec![]);
     };
     match crate::api::raised::yaml(s)? {
-        Yaml::Nil => Ok(vec![]),
         Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
-        _ => Err(Fallback("non-hash user preferences")),
+        _ => Ok(vec![]),
     }
 }
 
@@ -651,23 +654,15 @@ pub(crate) async fn set_user_pref(
     Ok(())
 }
 
-/// Convert a YAML hash into a JSON object (string keys, scalar values).
+/// Convert a YAML hash into a JSON object.
 pub(crate) fn yaml_hash_to_json(val: &Yaml) -> Result<Map<String, Value>, Fallback> {
-    let entries = val.as_hash().ok_or(Fallback("non-hash preference value"))?;
+    let Some(entries) = val.as_hash() else {
+        return Ok(Map::new());
+    };
     let mut map = Map::new();
     for (k, v) in entries {
-        let ks = match k {
-            Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
-            Yaml::Int(n) => n.to_string(),
-            _ => return Err(Fallback("non-string preference map key")),
-        };
-        let jv = match v {
-            Yaml::Nil => Value::Null,
-            Yaml::Bool(b) => Value::Bool(*b),
-            Yaml::Int(n) => Value::Number((*n).into()),
-            Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
-            _ => return Err(Fallback("complex preference value")),
-        };
+        let ks = crate::api::raised::yaml_key(k)?;
+        let jv = crate::api::raised::yaml_as_json(v)?;
         map.insert(ks, jv);
     }
     Ok(map)
@@ -753,6 +748,33 @@ pub(crate) fn password_session_redirect(
     res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
     res.extensions_mut().insert(crate::page::FlashSwept);
     // `cache_buster` ran before the action
+    Ok(crate::routes::auth::login_redirect::no_cache(res))
+}
+
+/// Same `require_password_session` redirect for `Call`-based handlers.
+pub(crate) fn password_session_redirect_call(
+    call: &Call,
+    headers: &axum::http::HeaderMap,
+    fullpath: &str,
+    locale: &str,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::{SessionHash, clean_return_to};
+    let key = &call.ctx.app.cookie_key;
+    let now = call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, call.ctx.session_expire_after);
+    let origin = &call.origin;
+    let return_to = clean_return_to(fullpath, origin).ok_or(Fallback("login redirect return_to"))?;
+    let msg = crate::i18n::t(
+        locale,
+        "application.warnings.please_log_in",
+        "For security purposes, please enter your password to continue",
+        &[],
+    );
+    sess.set_str("return_to", &return_to);
+    sess.flash_keep_set("warning", &msg);
+    let mut res = crate::redirect::found(&format!("{origin}/login"));
+    res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
+    res.extensions_mut().insert(crate::page::FlashSwept);
     Ok(crate::routes::auth::login_redirect::no_cache(res))
 }
 

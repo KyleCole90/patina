@@ -215,23 +215,22 @@ pub(crate) async fn render_activity_stream(
         return Err(Fallback("activity_stream submission_user_id filter"));
     }
 
-    // Parse context_code if user-level endpoint received one
+    // Parse context_code if user-level endpoint received one; unknown/invalid codes resolve to nil in Rails
     let parsed_ctx_owner: Option<(String, i64)>;
     let eff_context: Option<(&str, i64)> = if context.is_some() {
         context
     } else if let Some(cc) = call.params.get("context_code") {
-        let Some((prefix, raw_id)) = cc.split_once('_') else {
-            return Err(Fallback("activity_stream context_code parse"));
-        };
-        let ct = match prefix {
-            "course" => "Course",
-            "group" => "Group",
-            "account" => "Account",
-            "user" => "User",
-            _ => return Err(Fallback("activity_stream unknown context_code")),
-        };
-        let cid = parse_local_id(raw_id)?;
-        parsed_ctx_owner = Some((ct.to_string(), cid));
+        let parsed = cc.split_once('_').and_then(|(prefix, raw_id)| {
+            let ct = match prefix {
+                "course" => "Course",
+                "group" => "Group",
+                "account" => "Account",
+                "user" => "User",
+                _ => return None,
+            };
+            raw_id.parse::<i64>().ok().filter(|&id| id > 0).map(|id| (ct.to_string(), id))
+        });
+        parsed_ctx_owner = parsed;
         parsed_ctx_owner.as_ref().map(|(s, id)| (s.as_str(), *id))
     } else {
         None
@@ -2083,7 +2082,7 @@ async fn ignore_item_action(call: Call, asset_string: String, purpose: String) -
     } else if let Some(id) = asset_string.strip_prefix("peer_review_sub_assignment_") {
         ("PeerReviewSubAssignment", id)
     } else {
-        return Err(Fallback("unknown ignore asset_string"));
+        return Err(Fallback::nil_method("ignores"));
     };
     let aid = parse_local_id(raw_id)?;
     let pool = call.ctx.app.db.default_pool();

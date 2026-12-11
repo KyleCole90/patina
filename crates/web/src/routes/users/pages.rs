@@ -33,7 +33,8 @@ pub async fn admin_merge(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| admin_merge_page(r, user_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| admin_merge_page(r, user_id, headers)).await
 }
 
 pub async fn grades(State(app): State<AppState>, req: Request) -> Response {
@@ -71,7 +72,8 @@ pub async fn user_messages(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| user_messages_page(r, user_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| user_messages_page(r, user_id, headers)).await
 }
 
 /// `GET /users/:user_id/messages/:id` (`messages#show`): the index page
@@ -81,7 +83,8 @@ pub async fn user_message(
     Path((user_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| user_messages_page_for(r, user_id, Some(id))).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| user_messages_page_for(r, user_id, Some(id), headers)).await
 }
 
 pub async fn register_from_website(State(app): State<AppState>, req: Request) -> Response {
@@ -110,7 +113,7 @@ async fn content_shares_page(mut req: Req, headers: axum::http::HeaderMap) -> Re
         .iter()
         .any(|au| au.active && au.user == uid);
     if !has_non_student && !has_account_membership {
-        return Err(Fallback("content_shares 404 for student-only user"));
+        return Err(Fallback::NOT_FOUND);
     }
 
     let mut env = Map::new();
@@ -138,7 +141,7 @@ async fn content_shares_page(mut req: Req, headers: axum::http::HeaderMap) -> Re
     page::render(&req, &shell, page).await
 }
 
-async fn admin_merge_page(mut req: Req, user_id_raw: String) -> Result<Response, Fallback> {
+async fn admin_merge_page(mut req: Req, user_id_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let target_id = parse_local_id(&user_id_raw)?;
@@ -192,7 +195,7 @@ async fn admin_merge_page(mut req: Req, user_id_raw: String) -> Result<Response,
         })
         .await?;
     if !can_merge {
-        return Err(Fallback("admin_merge unauthorized"));
+        return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
     }
 
     let mut options: Vec<(i64, String)> = Vec::new();
@@ -638,7 +641,7 @@ async fn grades_page(
     let email_img = assets::get()
         .map_err(Fallback)?
         .url_for("images/email.png")
-        .ok_or(Fallback("email.png asset"))?;
+        .unwrap_or_else(|| "/images/email.png".to_string());
 
     let l = shell.locale.as_str();
     let h1 = html_escape(&crate::i18n::t(l, "users.grades.page_title", "Grades", &[]));
@@ -736,15 +739,16 @@ async fn grades_page(
             };
             // `User#pronouns` is nil unless the domain root `can_add_pronouns?`
             let (who, pronouns) = db::context_user_name(pool, e.user_id).await?.unwrap_or_default();
-            if pronouns.is_some() && shell.root_settings.truthy("can_add_pronouns") {
-                return Err(Fallback("grades observed student pronouns"));
-            }
+            let who_display = match pronouns.filter(|_| shell.root_settings.truthy("can_add_pronouns")) {
+                Some(p) => format!("{who} ({})", crate::i18n::pronouns(l, &p)),
+                None => who,
+            };
             let dropdown_html = gp_opt.map(|gp| gp_dropdown(l, gp, shell.shard * 10_000_000_000_000 + e.id)).unwrap_or_default();
             content.push_str(&format!(
                 "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{}, {}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"{send_msg_title}\" class=\"no-hover\"><img alt=\"{send_msg_alt}\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">{dropdown_html}    </td>\n  </tr>\n",
                 e.course_id,
                 e.user_id,
-                html_escape(&who),
+                html_escape(&who_display),
                 html_escape(e.course_name.as_deref().unwrap_or(""))
             ));
         }
@@ -840,11 +844,11 @@ async fn grades_page(
 }
 
 /// `GET /users/:user_id/messages` (`messages#index`, 11 check-suite reqs).
-async fn user_messages_page(req: Req, user_id_raw: String) -> Result<Response, Fallback> {
-    user_messages_page_for(req, user_id_raw, None).await
+async fn user_messages_page(req: Req, user_id_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+    user_messages_page_for(req, user_id_raw, None, headers).await
 }
 
-async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<String>) -> Result<Response, Fallback> {
+async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<String>, _headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let target_id = parse_local_id(&user_id_raw)?;
@@ -873,17 +877,29 @@ async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<
         })
         .await?;
     if !can_read_messages {
-        return Err(Fallback("messages#index unauthorized"));
+        let msg = crate::i18n::t(
+            &shell.locale,
+            "application.errors.permission_denied",
+            "You don't have permission to access that page",
+            &[],
+        );
+        return crate::routes::auth::session_cookie::flash_redirect(
+            &req.ctx,
+            &format!("{}/", req.base_url()),
+            "error",
+            &msg,
+            false,
+        );
     }
 
     let Some(target) = db::find_user(pool, target_id).await? else {
-        return Err(Fallback("messages#index user not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let messages = if let Some(raw) = show.as_deref() {
         // `@context.messages.find(params[:id])`
         let id = parse_local_id(raw)?;
         let Some(m) = db::user_message(pool, target_id, id).await? else {
-            return Err(Fallback("messages#show message not found"));
+            return Err(Fallback::NOT_FOUND);
         };
         vec![m]
     } else {
@@ -985,9 +1001,6 @@ async fn register_from_website_page(req: Req) -> Result<Response, Fallback> {
         let msg = crate::i18n::t(&locale, "users.no_self_registration", "Self registration has not been enabled for this account", &[]);
         return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &format!("{}/", req.base_url()), "error", &msg, false);
     }
-    if !matches!(&self_reg, Some((true, Some(t))) if t == "all") {
-        return Err(Fallback("users#new self registration type"));
-    }
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let fenv = canvas_flags::Env {
         pool,
@@ -1007,24 +1020,37 @@ async fn register_from_website_page(req: Req) -> Result<Response, Fallback> {
 async fn registration_form(mut req: Req, root_id: i64) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load_anonymous(&req).await?;
+    if req.ctx.login.is_none() && req.ctx.session_cookie.is_none() {
+        if let Some(rc) = &req.ctx.request_context {
+            rc.forget_session_id();
+        }
+    }
     let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
     let root = canvas_db::accounts_rows::find_account(pool, root_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
     let settings = Settings::parse(root.settings.as_deref());
-    // `recaptcha_enabled?`, `password_policy`, `fft_registration_url`
+    // `recaptcha_enabled?`
     if settings.truthy("self_registration_captcha") {
         return Err(Fallback("users#new recaptcha"));
     }
-    if settings.get("password_policy").is_some() || settings.get("fft_registration_url").is_some() {
-        return Err(Fallback("users#new password policy or teacher signup url"));
-    }
-    if canvas_db::settings::get(pool, "registration_video").await?.is_some_and(|v| !v.is_empty()) {
-        return Err(Fallback("users#new registration video"));
-    }
+    let reg_video = canvas_db::settings::get(pool, "registration_video")
+        .await?
+        .filter(|v| !v.is_empty());
+    let reg_video_play = if reg_video.is_some() {
+        canvas_db::settings::get(pool, "registration_video_url_with_play_params")
+            .await?
+            .filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    let fft_url = settings
+        .str("fft_registration_url")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let login_handle = match settings.str("login_handle_name").filter(|s| !s.is_empty()) {
-        Some(_) => return Err(Fallback("users#new custom login handle")),
+        Some(s) => s.to_string(),
         None => {
             match canvas_db::accounts_ext_rows::first_active_auth_provider_type(pool, root_id).await?.as_deref() {
                 Some(t) if t != "canvas" => crate::i18n::t_inferred(l, "Login", &[]),
@@ -1071,13 +1097,35 @@ async fn registration_form(mut req: Req, root_id: i64) -> Result<Response, Fallb
             "recaptcha_key": null,
         }),
     );
-    env.insert("PASSWORD_POLICY".into(), json!({ "minimum_character_length": "8", "maximum_login_attempts": "10" }));
+    let mut pp_map = Map::new();
+    pp_map.insert("minimum_character_length".into(), json!("8"));
+    pp_map.insert("maximum_login_attempts".into(), json!("10"));
+    if let Some(raw) = root.settings.as_deref()
+        && let Ok(canvas_core::yaml::Value::Hash(entries) | canvas_core::yaml::Value::HashWithIndifferentAccess(entries)) = canvas_core::yaml::decode(raw)
+        && let Some((_, pp)) = entries.iter().find(|(k, _)| matches!(k, canvas_core::yaml::Value::Symbol(s) | canvas_core::yaml::Value::Str(s) if s == "password_policy"))
+        && let Ok(Value::Object(m)) = crate::api::raised::yaml_as_json(pp)
+    {
+        for (k, v) in m {
+            pp_map.insert(k, v);
+        }
+    }
+    env.insert("PASSWORD_POLICY".into(), Value::Object(pp_map));
+    let video_html = if let Some(ref url) = reg_video {
+        env.insert("REGISTRATION_VIDEO_URL".into(), json!(reg_video_play));
+        format!("      <h2 id=\"registration_video\"><a href={} title=\"Play the Canvas introduction video\">Watch a Video</a></h2>\n", html_escape(url))
+    } else {
+        String::new()
+    };
+    let teacher_html = match fft_url.as_deref() {
+        Some(url) => format!("          <a id=\"signup_teacher\" href={} title=\"Teacher Signup\">I'm a Teacher</a>", html_escape(url)),
+        None => "          <a href=\"#\" id=\"signup_teacher\" class=\"signup_link\" data-template=\"teacherDialog\" title=\"Teacher Signup\">I'm a Teacher</a>".to_string(),
+    };
     let year = req.ctx.clock.now().format("%Y");
     let parent_title = html_escape(&crate::i18n::t_inferred(l, "Parent Signup", &[]));
     let parent_link = html_escape(&crate::i18n::t_inferred(l, "Parents sign up here", &[]));
     let privacy_lbl = html_escape(&crate::i18n::t(l, "users.new.privacy_policy", "Privacy Policy", &[]));
     let content = format!(
-        "\n\n<div id=\"main\">\n  <div id=\"registration_header\">\n    <div class=\"registration-content\">\n      <h1><a href=\"http://www.instructure.com\">Instructure</a></h1>\n      <a id=\"registration_login\" href=\"/login\">Login</a>\n    </div>\n  </div>\n\n  <div id=\"registration_content\">\n    <div class=\"registration-content\">\n      <div id=\"registration_options\">\n        <h2>Sign up now, it's free!</h2>\n          <a href=\"#\" id=\"signup_teacher\" class=\"signup_link\" data-template=\"teacherDialog\" title=\"Teacher Signup\">I'm a Teacher</a>\n        <a href=\"#\" id=\"signup_student\" class=\"signup_link\" data-template=\"studentDialog\" title=\"Student Signup\">I'm a Student</a>\n        <a id=\"signup_parent\" class=\"signup_link\" data-template=\"newParentDialog\" data-path=\"/users\" title=\"{parent_title}\" href=\"#\">{parent_link}</a>\n      </div>\n    </div>\n  </div>\n\n  <div id=\"registration_footer\">\n    <div class=\"registration-content\">\n      <div class=\"left\">&copy; {year} <a href=\"http://www.instructure.com\">Instructure</a></div>\n      <div class=\"right\">\n        <span href=\"#\" class=\"terms_of_service_link\" id=\"terms_of_service_link\"></span>\n        <a href=\"{}\">{privacy_lbl}</a>\n      </div>\n    </div>\n  </div>\n</div>\n",
+        "\n\n<div id=\"main\">\n  <div id=\"registration_header\">\n    <div class=\"registration-content\">\n      <h1><a href=\"http://www.instructure.com\">Instructure</a></h1>\n      <a id=\"registration_login\" href=\"/login\">Login</a>\n    </div>\n  </div>\n\n  <div id=\"registration_content\">\n    <div class=\"registration-content\">\n{video_html}      <div id=\"registration_options\">\n        <h2>Sign up now, it's free!</h2>\n{teacher_html}\n        <a href=\"#\" id=\"signup_student\" class=\"signup_link\" data-template=\"studentDialog\" title=\"Student Signup\">I'm a Student</a>\n        <a id=\"signup_parent\" class=\"signup_link\" data-template=\"newParentDialog\" data-path=\"/users\" title=\"{parent_title}\" href=\"#\">{parent_link}</a>\n      </div>\n    </div>\n  </div>\n\n  <div id=\"registration_footer\">\n    <div class=\"registration-content\">\n      <div class=\"left\">&copy; {year} <a href=\"http://www.instructure.com\">Instructure</a></div>\n      <div class=\"right\">\n        <span href=\"#\" class=\"terms_of_service_link\" id=\"terms_of_service_link\"></span>\n        <a href=\"{}\">{privacy_lbl}</a>\n      </div>\n    </div>\n  </div>\n</div>\n",
         html_escape(&privacy)
     );
     let common = assets::get().map_err(Fallback)?.css_url("common", &shell.css_variant(false)).map_err(Fallback)?;
@@ -1267,10 +1315,10 @@ async fn teacher_activity_page(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
     let Some(teacher) = db::find_user(pool, teacher_id).await? else {
-        return Err(Fallback("teacher_activity missing teacher"));
+        return Err(Fallback::NOT_FOUND);
     };
     let Some(course_name) = db::active_course_name(pool, course_id).await? else {
-        return Err(Fallback("teacher_activity missing course"));
+        return Err(Fallback::NOT_FOUND);
     };
     let scope = GroupScope {
         users: vec![UserId(me), UserId(teacher_id)],
@@ -1571,7 +1619,7 @@ async fn teacher_activity_student_page(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
     let Some(teacher) = db::find_user(pool, teacher_id).await? else {
-        return Err(Fallback("teacher_activity missing teacher"));
+        return Err(Fallback::NOT_FOUND);
     };
     let teacher_ok = teacher_id == me || {
         let scope = GroupScope { users: vec![UserId(me), UserId(teacher_id)], ..GroupScope::default() };
@@ -1595,7 +1643,7 @@ async fn teacher_activity_student_page(
         return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
     }
     if db::find_user(pool, student_id).await?.is_none() {
-        return Err(Fallback("teacher_activity missing student"));
+        return Err(Fallback::NOT_FOUND);
     }
     let enrollments = db::active_student_enrollment_courses(pool, student_id).await?;
     let course_ids: Vec<i64> = enrollments.iter().map(|e| e.1).collect();

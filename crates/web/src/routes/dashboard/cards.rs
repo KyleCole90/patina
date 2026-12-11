@@ -654,11 +654,16 @@ async fn set_dashboard_positions_action(call: Call, raw_id: String) -> Outcome {
     let incoming = extract_positions_param(&call)?;
     let mut course_ids = Vec::new();
     for key in incoming.keys() {
-        let Some(rest) = key.strip_prefix("course_") else {
+        if let Some(rest) = key.strip_prefix("course_") {
+            let Some(cid) = crate::api::find::find_id(rest)? else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            course_ids.push((key.clone(), cid));
+        } else if key.starts_with("group_") || key.starts_with("account_") || key.starts_with("user_") {
             return Err(Fallback("non-course dashboard_positions asset"));
-        };
-        let cid = parse_local_id(rest)?;
-        course_ids.push((key.clone(), cid));
+        } else {
+            return Ok(call.error(ApiError::NotFound));
+        }
     }
 
     // Validate all courses exist, user can read them, and positions are valid integers in [-1000, 1000].
@@ -770,7 +775,7 @@ fn extract_positions_param(call: &Call) -> Result<Map<String, Value>, Fallback> 
     let h = match call.params.value("dashboard_positions") {
         Some(Param::Hash(h)) => h,
         None | Some(Param::Null) => return Err(Fallback::nil_method("each")),
-        Some(_) => return Err(Fallback("non-hash dashboard_positions param")),
+        Some(other) => return Err(Fallback::no_method_on("each", other)),
     };
 
     let mut out = Map::new();
@@ -838,15 +843,13 @@ async fn nicknames_index_action(call: Call) -> Outcome {
     let mut cids = Vec::with_capacity(slice.len());
     for row in slice {
         let Some(sk) = row.sub_key.as_deref() else { continue };
-        let cid: i64 = sk
-            .trim_matches('"')
-            .parse()
-            .map_err(|_| Fallback("non-numeric nickname sub_key"))?;
+        let Ok(cid) = sk.trim_matches('"').parse::<i64>() else {
+            continue;
+        };
         let val = match row.value.as_deref().filter(|v| !v.trim().is_empty()) {
             Some(raw) => match crate::api::raised::yaml(raw)? {
-                Yaml::Str(s) => Some(s),
                 Yaml::Nil => None,
-                _ => return Err(Fallback("non-string nickname value")),
+                other => Some(crate::api::raised::yaml_as_json(&other)?),
             },
             None => None,
         };
@@ -1390,7 +1393,10 @@ async fn list_favorite_groups_action(call: Call) -> Outcome {
             let aname = a_names.get(&g.context_id).cloned().flatten();
             m.insert("context_name".into(), json!(aname));
         } else {
-            return Err(Fallback("group context_type"));
+            if g.context_type == "User" {
+                m.insert("user_id".into(), json!(g.context_id));
+            }
+            m.insert("context_name".into(), Value::Null);
         }
         m.insert("avatar_url".into(), Value::Null);
         let role = g

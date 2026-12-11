@@ -5,13 +5,14 @@
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_db::confirmations_store::{self as db, ConfirmChannel, ConfirmMessage, ConfirmUser};
+use canvas_policy::facts::Settings;
 use canvas_policy::ids::UserId;
 use serde_json::json;
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::redirect::html_escape;
-use crate::routes::auth::{Outcome, eval_policy, parse_local_id};
+use crate::routes::auth::{Outcome, eval_policy};
 
 pub async fn re_send(State(app): State<AppState>, Path(user_id): Path<String>, req: Request) -> Response {
     let json = wants_json(&req);
@@ -29,13 +30,12 @@ pub async fn re_send_id(
 
 fn wants_json(req: &Request) -> bool {
     let h = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
-    let accept = h("accept");
-    accept.contains("application/json") || (h("x-requested-with") == "xmlhttprequest" && !accept.contains("text/html"))
+    req.uri().path().ends_with(".json") || (h("x-requested-with") == "xmlhttprequest" && !h("accept").contains("text/html"))
 }
 
 async fn action(call: Call, raw_user: String, raw_id: Option<String>, json: bool) -> Outcome {
-    // refusals render JSON only for a JSON request; HTML ones are pages Rails draws
-    let refuse = |e: ApiError| if json { Ok(call.error(e)) } else { Err(Fallback("re_send refusal as HTML")) };
+    // refusals render JSON for a JSON request; HTML uses Rails' standard error pages
+    let refuse = |e: ApiError, html_fb: Fallback| if json { Ok(call.error(e)) } else { Err(html_fb) };
     // `ActiveRecord::RecordNotFound` outside the API: the rescue's JSON
     let not_found = || {
         ApiError::Json(
@@ -43,29 +43,37 @@ async fn action(call: Call, raw_user: String, raw_id: Option<String>, json: bool
             json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "404 Not Found" }),
         )
     };
+    let unauth_at = || {
+        Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+            no_context: true,
+            ..Default::default()
+        })
+    };
     let pool = call.ctx.app.db.default_pool();
     // `reject_student_view_student`
     if let Some(login) = &call.ctx.login
         && canvas_db::auth_rows::user_is_fake_student(pool, login.user.id).await?
     {
-        return refuse(ApiError::Unauthorized);
+        return refuse(ApiError::Unauthorized, unauth_at());
     }
-    // a format suffix or a non-numeric id: Rails' router and `find` decide
-    let Some(user_id) = parse_local_id(&raw_user)? else {
-        return Err(Fallback("re_send odd id"));
+    let Some(user_id) = crate::api::find::find_id(&raw_user)? else {
+        return refuse(not_found(), Fallback::NOT_FOUND);
     };
     let Some(user) = db::user(pool, user_id).await? else {
-        return refuse(not_found());
+        return refuse(not_found(), Fallback::NOT_FOUND);
     };
     if call.params.get("enrollment_id").is_some() {
         return Err(Fallback("re_send enrollment invitation"));
     }
     // `render_unauthorized_action` outside the API: no WWW-Authenticate
     let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
-        return refuse(ApiError::Json(
-            axum::http::StatusCode::UNAUTHORIZED,
-            json!({ "status": "unauthenticated", "errors": [{ "message": "user authorization required" }] }),
-        ));
+        return refuse(
+            ApiError::Json(
+                axum::http::StatusCode::UNAUTHORIZED,
+                json!({ "status": "unauthenticated", "errors": [{ "message": "user authorization required" }] }),
+            ),
+            Fallback::LOGIN_REQUIRED,
+        );
     };
     let allowed = eval_policy(&call.ctx, &[me, user_id], &[], |p| {
         p.facts.users.get(&UserId(user_id)).is_some_and(|u| {
@@ -74,24 +82,26 @@ async fn action(call: Call, raw_user: String, raw_id: Option<String>, json: bool
     })
     .await?;
     if !allowed {
-        return refuse(ApiError::Unauthorized);
+        return refuse(ApiError::Unauthorized, unauth_at());
     }
     let cc = match raw_id.filter(|s| !s.is_empty()) {
         Some(raw) => {
-            let Some(id) = parse_local_id(&raw)? else {
-                return Err(Fallback("re_send odd id"));
+            let Some(id) = crate::api::find::find_id(&raw)? else {
+                return refuse(not_found(), Fallback::NOT_FOUND);
             };
             let Some(cc) = db::channel(pool, user_id, id).await? else {
-                return refuse(not_found());
+                return refuse(not_found(), Fallback::NOT_FOUND);
             };
             cc
         }
         // `nil.send_confirmation!` raises
-        None => db::default_channel(pool, user_id).await?.ok_or(Fallback("re_send without a channel"))?,
+        None => db::default_channel(pool, user_id).await?.ok_or_else(|| Fallback::nil_method("send_confirmation!"))?,
     };
     // `confirmation_limit_reached || bouncing?`: no save
     if cc.confirmation_sent_count > 2 || cc.bounce_count >= 1 {
-        return Ok(call.json(json!({ "re_sent": true })));
+        let mut res = crate::routes::modules::web_json(&call, json!({ "re_sent": true }));
+        super::profile_api::sync_fresh_session(&call, &mut res).await?;
+        return Ok(res);
     }
     if cc.workflow_state == "retired" {
         return Err(Fallback("re_send retired channel"));
@@ -104,7 +114,11 @@ async fn action(call: Call, raw_user: String, raw_id: Option<String>, json: bool
     }
     let msg = message(&call, &user, &cc).await?;
     db::send(pool, &user, &cc, msg.as_ref(), call.ctx.clock.now_naive()).await?;
-    Ok(call.json(json!({ "re_sent": true })))
+    let mut res = crate::routes::modules::web_json(&call, json!({ "re_sent": true }));
+    super::profile_api::sync_fresh_session(&call, &mut res)
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(res)
 }
 
 /// The broadcast policy's dispatch for this channel, rendered; `None` when no
@@ -134,9 +148,11 @@ async fn message(call: &Call, user: &ConfirmUser, cc: &ConfirmChannel) -> Result
     }
     let root = call.ctx.domain_root_account.id;
     let settings = canvas_db::notify_store::account_settings(pool, root).await?;
-    if settings.as_deref().is_some_and(|s| s.contains("outgoing_email_default_name")) {
-        return Err(Fallback("re_send custom from name"));
-    }
+    let from_name = Settings::parse(settings.as_deref())
+        .str("outgoing_email_default_name")
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Instructure Canvas")
+        .to_string();
     let code = cc.confirmation_code.as_deref().ok_or(Fallback("re_send without a confirmation code"))?;
     let base = crate::notifications::base_url(&call.ctx);
     let website = base.trim_start_matches("http://").to_string();
@@ -149,7 +165,7 @@ async fn message(call: &Call, user: &ConfirmUser, cc: &ConfirmChannel) -> Result
         body,
         html_body,
         url,
-        from_name: "Instructure Canvas".into(),
+        from_name: from_name.clone(),
         root_account_id: root,
     };
     Ok(Some(if path_type == "email" {

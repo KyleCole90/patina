@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Outcome, Perm, check_limited_access_for_students, decode_prefs_hash, fmt_time, opt_time,
-    parse_local_id, parse_planner_date_in_tz, parse_user_param, read_all_nicknames, require_user,
+    parse_local_id, parse_planner_date_in_tz, read_all_nicknames, require_user,
     resolve_course_image, ruby_array, unauthorized, value_to_bool,
 };
 use crate::AppState;
@@ -231,13 +231,8 @@ pub(super) fn decode_planner_bookmark(
         return Ok(Ok(None));
     }
     if let Some(tok) = page_param.strip_prefix("bookmark:") {
-        let trimmed = tok.trim_end_matches('=');
-        // Ruby's `Base64.decode64` skips characters a strict decoder refuses
-        let bytes = URL_SAFE_NO_PAD
-            .decode(trimmed)
-            .map_err(|_| Fallback("planner invalid bookmark base64"))?;
-        // `JSONToken.decode` raising is rescued into no bookmark
-        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        // `JSONToken.decode` uses Ruby's lenient `Base64.decode64`; invalid base64/JSON yields no bookmark
+        let Some(val) = crate::api::paginate::json_token_decode(tok) else {
             return Ok(Ok(None));
         };
         // `validate`: `[label, leaf]` with a leaf
@@ -324,7 +319,7 @@ async fn planner_items_action(
         match &call.ctx.login {
             None => None,
             Some(l) if l.pseudonym.is_none() => {
-                return Err(Fallback("require_user without a pseudonym"));
+                return Err(Fallback::LOGIN_REQUIRED);
             }
             Some(l) => Some(l.user.id),
         }
@@ -369,10 +364,25 @@ async fn planner_items_action(
     // set_user (app/controllers/planner_controller.rb:180-203)
     // Runs before both the public_access (filter=all_ungraded_todo_items) and normal paths.
     let target_user_opt: Option<i64> = if let Some(ref uid_str) = path_user_id {
-        let me = me_opt.ok_or(Fallback("planner user_id without login"))?;
-        let uid = parse_user_param(uid_str, me)?;
+        let me = me_opt.ok_or(Fallback::LOGIN_REQUIRED)?;
+        let Some(uid) = crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(me), uid_str).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        if db::user_prefs(pool, uid).await?.is_none() {
+            return Ok(call.error(ApiError::NotFound));
+        }
         if uid != me {
-            return Err(Fallback("planner items for another user_id"));
+            let scope = GroupScope {
+                users: vec![UserId(me), UserId(uid)],
+                ..GroupScope::default()
+            };
+            let mut perm = Perm::load(&call, &scope).await?;
+            let ok = perm
+                .ask(|p| p.grants(&p.facts.users[&UserId(uid)], Some(UserId(me)), "read_as_parent"))
+                .await?;
+            if !ok {
+                return Ok(unauthorized(&call));
+            }
         }
         Some(uid)
     } else if let Some(obs_str) = call.params.get("observed_user_id") {
@@ -384,7 +394,7 @@ async fn planner_items_action(
             return Ok(call.error(ApiError::NotFound));
         }
         if !include_all_courses {
-            let me = me_opt.ok_or(Fallback("planner observed_user_id without login"))?;
+            let me = me_opt.ok_or(Fallback::LOGIN_REQUIRED)?;
             let valid_course_ids: HashSet<i64> = db::observer_course_ids(pool, me, obs_id)
                 .await?
                 .into_iter()
@@ -1334,6 +1344,51 @@ async fn planner_items_action(
             None => format!("{image_origin}/images/messages/avatar-50.png"),
         }
     };
+    let feedback_avatar_urls: HashMap<i64, String> = if feedback_authors.is_empty() {
+        HashMap::new()
+    } else {
+        let gravatar_ids: Vec<i64> = feedback_authors
+            .values()
+            .filter(|u| {
+                u.avatar_image_url.as_deref().is_none_or(str::is_empty)
+                    && u.avatar_image_source.as_deref() == Some("gravatar")
+            })
+            .map(|u| u.id)
+            .collect();
+        let email_map: HashMap<i64, String> = if gravatar_ids.is_empty() {
+            HashMap::new()
+        } else {
+            canvas_db::serializer_rows::emails(pool, &gravatar_ids)
+                .await?
+                .into_iter()
+                .collect()
+        };
+        let mut out = HashMap::with_capacity(feedback_authors.len());
+        for (&uid, u) in &feedback_authors {
+            let url = if let Some(raw) = u.avatar_image_url.as_deref().filter(|s| !s.is_empty()) {
+                if matches!(u.avatar_image_source.as_deref(), Some("attachment" | "external"))
+                    && crate::routes::users::profile_api::file_association_access_any_ctx(&call.ctx, uid).await?
+                {
+                    let located = canvas_serializers::avatar::avatar_location(uid, raw)
+                        .unwrap_or_else(|| raw.to_string());
+                    canvas_serializers::avatar::avatar_fallback_url(Some(&located), &image_origin)
+                } else {
+                    raw.to_string()
+                }
+            } else if u.avatar_image_source.as_deref() == Some("gravatar") {
+                canvas_serializers::avatar::gravatar_url(
+                    email_map.get(&uid).map(String::as_str),
+                    50,
+                    None,
+                    &image_origin,
+                )
+            } else {
+                avatar_fallback_url.clone()
+            };
+            out.insert(uid, url);
+        }
+        out
+    };
 
     let sub_quizzes: HashMap<i64, PlannerQuizRow> = db::planner_submittable_quizzes(pool, &sub_quiz_ids)
         .await?
@@ -1638,11 +1693,10 @@ async fn planner_items_action(
                     sub_opt,
                     &unread_sub_ids,
                     &teacher_comments,
-                    &feedback_authors,
+                    &feedback_avatar_urls,
                     use_html_comment,
-                    &avatar_fallback_url,
                     now,
-                )?;
+                );
                 let quiz_opt = if a.submission_types.as_deref() == Some("online_quiz") {
                     a.quiz_id.and_then(|qid| sub_quizzes.get(&qid))
                 } else {
@@ -1694,9 +1748,6 @@ async fn planner_items_action(
                 item.insert("course_id".into(), json!(a.context_id));
 
                 if let Some(q) = quiz_opt {
-                    if contains_meeting_url(q.description.as_deref()) {
-                        return Err(Fallback("planner quiz online_meeting_url"));
-                    }
                     item.insert("plannable_id".into(), json!(q.id));
                     item.insert("planner_override".into(), ov_val);
                     item.insert("plannable_type".into(), json!("quiz"));
@@ -1783,9 +1834,6 @@ async fn planner_items_action(
                     };
                     item.insert("html_url".into(), json!(html_url));
                 } else {
-                    if contains_meeting_url(a.description.as_deref()) {
-                        return Err(Fallback("planner assignment online_meeting_url"));
-                    }
                     item.insert("plannable_id".into(), json!(a.id));
                     item.insert("planner_override".into(), ov_val);
                     item.insert("plannable_type".into(), json!("assignment"));
@@ -1828,9 +1876,6 @@ async fn planner_items_action(
                 Value::Object(item)
             }
             Entry::Quiz(q) => {
-                if contains_meeting_url(q.description.as_deref()) {
-                    return Err(Fallback("planner quiz online_meeting_url"));
-                }
                 let mut item = Map::new();
                 item.insert("context_type".into(), json!("Course"));
                 item.insert("course_id".into(), json!(q.context_id));
@@ -1869,9 +1914,6 @@ async fn planner_items_action(
                 Value::Object(item)
             }
             Entry::SubAsg(sa) => {
-                if contains_meeting_url(sa.description.as_deref()) {
-                    return Err(Fallback("planner sub_assignment online_meeting_url"));
-                }
                 let sub_opt = sub_statuses.get(&sa.id);
                 let parent_sub_opt = if !sa.is_peer_review {
                     sa.parent_assignment_id.and_then(|pid| sub_statuses.get(&pid))
@@ -1885,11 +1927,10 @@ async fn planner_items_action(
                         parent_sub_opt,
                         &unread_sub_ids,
                         &teacher_comments,
-                        &feedback_authors,
+                        &feedback_avatar_urls,
                         use_html_comment,
-                        &avatar_fallback_url,
                         now,
-                    )?;
+                    );
                 let mut item = Map::new();
                 item.insert("context_type".into(), json!("Course"));
                 item.insert("course_id".into(), json!(sa.context_id));
@@ -2006,12 +2047,6 @@ async fn planner_items_action(
                 Value::Object(item)
             }
             Entry::Cal(c) => {
-                // If description/location contains an online meeting URL, fallback to Rails regex
-                if contains_meeting_url(c.description.as_deref())
-                    || contains_meeting_url(c.location_name.as_deref())
-                {
-                    return Err(Fallback("planner calendar_event online_meeting_url"));
-                }
                 let mut item = Map::new();
                 let (ct_camel, ct_id_key, ct_id_val) = if let Some(ecc) = c.effective_context_code.as_deref() {
                     if let Some((prefix, id_s)) = ecc.rsplit_once('_') {
@@ -2050,6 +2085,9 @@ async fn planner_items_action(
                 plannable.insert("description".into(), json!(c.description));
                 plannable.insert("start_at".into(), opt_time(c.start_at));
                 plannable.insert("end_at".into(), opt_time(c.end_at));
+                if let Some(url) = extract_online_meeting_url(c.description.as_deref(), c.location_name.as_deref()) {
+                    plannable.insert("online_meeting_url".into(), json!(url));
+                }
                 item.insert("plannable".into(), Value::Object(plannable));
 
                 let eff_ctx = c
@@ -2491,13 +2529,9 @@ fn build_discussion_planner_item(
 
 fn build_feedback_json(
     c: &PlannerFeedbackCommentRow,
-    feedback_authors: &HashMap<i64, canvas_db::serializer_rows::User>,
+    feedback_avatar_urls: &HashMap<i64, String>,
     use_html_comment: bool,
-    avatar_fallback_url: &str,
-) -> Result<Value, Fallback> {
-    if c.anonymous.unwrap_or(false) || c.anonymous_peer_reviews.unwrap_or(false) {
-        return Err(Fallback("planner anonymous feedback_data"));
-    }
+) -> Value {
     let comment_val = if use_html_comment {
         c.comment.clone().map(Value::String).unwrap_or(Value::Null)
     } else {
@@ -2506,31 +2540,21 @@ fn build_feedback_json(
         ))
     };
     let is_media = c.media_comment_id.as_deref().is_some_and(|s| !s.is_empty());
-    let author_name = c.author_name.clone().map(Value::String).unwrap_or(Value::Null);
-    let author_avatar_url = match c.author_id.and_then(|aid| feedback_authors.get(&aid)) {
-        None => Value::Null,
-        Some(u) => {
-            if u.avatar_image_source.as_deref() == Some("gravatar") {
-                return Err(Fallback("planner feedback gravatar"));
-            } else if let Some(url) = u.avatar_image_url.as_deref().filter(|s| !s.is_empty()) {
-                if matches!(
-                    u.avatar_image_source.as_deref(),
-                    Some("attachment" | "external")
-                ) {
-                    return Err(Fallback("planner feedback custom avatar"));
-                }
-                Value::String(url.to_string())
-            } else {
-                Value::String(avatar_fallback_url.to_string())
-            }
-        }
-    };
     let mut m = Map::new();
     m.insert("comment".into(), comment_val);
     m.insert("is_media".into(), Value::Bool(is_media));
-    m.insert("author_name".into(), author_name);
-    m.insert("author_avatar_url".into(), author_avatar_url);
-    Ok(Value::Object(m))
+    if !c.anonymous.unwrap_or(false) && !c.anonymous_peer_reviews.unwrap_or(false) {
+        let author_name = c.author_name.clone().map(Value::String).unwrap_or(Value::Null);
+        let author_avatar_url = c
+            .author_id
+            .and_then(|aid| feedback_avatar_urls.get(&aid))
+            .cloned()
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+        m.insert("author_name".into(), author_name);
+        m.insert("author_avatar_url".into(), author_avatar_url);
+    }
+    Value::Object(m)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2539,11 +2563,10 @@ fn build_planner_sub_status(
     sub_opt: Option<&PlannerSubStatusRow>,
     unread_sub_ids: &HashSet<i64>,
     teacher_comments: &HashMap<i64, PlannerFeedbackCommentRow>,
-    feedback_authors: &HashMap<i64, canvas_db::serializer_rows::User>,
+    feedback_avatar_urls: &HashMap<i64, String>,
     use_html_comment: bool,
-    avatar_fallback_url: &str,
     now: NaiveDateTime,
-) -> Result<(Value, bool, bool), Fallback> {
+) -> (Value, bool, bool) {
     build_planner_sub_status_raw(
         a.muted,
         a.submission_types.as_deref(),
@@ -2551,9 +2574,8 @@ fn build_planner_sub_status(
         sub_opt,
         unread_sub_ids,
         teacher_comments,
-        feedback_authors,
+        feedback_avatar_urls,
         use_html_comment,
-        avatar_fallback_url,
         now,
     )
 }
@@ -2565,11 +2587,10 @@ fn build_planner_sub_status_for_sub_asg(
     parent_sub_opt: Option<&PlannerSubStatusRow>,
     unread_sub_ids: &HashSet<i64>,
     teacher_comments: &HashMap<i64, PlannerFeedbackCommentRow>,
-    feedback_authors: &HashMap<i64, canvas_db::serializer_rows::User>,
+    feedback_avatar_urls: &HashMap<i64, String>,
     use_html_comment: bool,
-    avatar_fallback_url: &str,
     now: NaiveDateTime,
-) -> Result<(Value, bool, bool), Fallback> {
+) -> (Value, bool, bool) {
     build_planner_sub_status_raw(
         sa.muted,
         sa.submission_types.as_deref(),
@@ -2577,9 +2598,8 @@ fn build_planner_sub_status_for_sub_asg(
         parent_sub_opt,
         unread_sub_ids,
         teacher_comments,
-        feedback_authors,
+        feedback_avatar_urls,
         use_html_comment,
-        avatar_fallback_url,
         now,
     )
 }
@@ -2592,22 +2612,15 @@ fn build_planner_sub_status_raw(
     feedback_sub_opt: Option<&PlannerSubStatusRow>,
     unread_sub_ids: &HashSet<i64>,
     teacher_comments: &HashMap<i64, PlannerFeedbackCommentRow>,
-    feedback_authors: &HashMap<i64, canvas_db::serializer_rows::User>,
+    feedback_avatar_urls: &HashMap<i64, String>,
     use_html_comment: bool,
-    avatar_fallback_url: &str,
     now: NaiveDateTime,
-) -> Result<(Value, bool, bool), Fallback> {
+) -> (Value, bool, bool) {
     let feedback_comment = feedback_sub_opt.and_then(|fs| teacher_comments.get(&fs.id));
     let has_feedback = feedback_comment.is_some();
-    let feedback_val = match feedback_comment {
-        Some(c) => Some(build_feedback_json(
-            c,
-            feedback_authors,
-            use_html_comment,
-            avatar_fallback_url,
-        )?),
-        None => None,
-    };
+    let feedback_val = feedback_comment.map(|c| {
+        build_feedback_json(c, feedback_avatar_urls, use_html_comment)
+    });
     let Some(s) = sub_opt else {
         let mut m = Map::new();
         m.insert("submitted".into(), Value::Null);
@@ -2623,7 +2636,7 @@ fn build_planner_sub_status_raw(
             m.insert("feedback".into(), fv);
         }
         let new_activity = feedback_sub_opt.is_some_and(|fs| unread_sub_ids.contains(&fs.id));
-        return Ok((Value::Object(m), new_activity, has_feedback));
+        return (Value::Object(m), new_activity, has_feedback);
     };
     let submitted = s.submission_type.is_some();
     let excused = s.excused.unwrap_or(false);
@@ -2665,7 +2678,7 @@ fn build_planner_sub_status_raw(
     if let Some(fv) = feedback_val {
         m.insert("feedback".into(), fv);
     }
-    Ok((Value::Object(m), new_activity, has_feedback_url))
+    (Value::Object(m), new_activity, has_feedback_url)
 }
 
 fn compute_submission_missing(
@@ -2711,14 +2724,21 @@ fn compute_submission_missing(
     now >= due + grace
 }
 
-fn contains_meeting_url(s: Option<&str>) -> bool {
-    let Some(text) = s else { return false };
-    text.contains("zoom.us/")
-        || text.contains("teams.microsoft.com/")
-        || text.contains("teams.live.com/")
-        || text.contains("webex.com/")
-        || text.contains("meet.google.com/")
-        || text.contains("/conferences/")
+/// `Api::V1::PlannerItem#online_meeting_url`.
+fn extract_online_meeting_url(desc: Option<&str>, loc: Option<&str>) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(https://[\w-]+\.zoom\.us/\d+(\?[\w/\-=%]*)?|https://[\w-]+\.zoom\.us/my/[\w.]+(\?[\w/\-=%]*)?|https://[\w-]+\.zoom\.us/j/\d+(\?[\w/\-=%]*)?|https://teams\.microsoft\.com/l/meetup-join/[\w./\-=%]+(\?[\w/\-=%]*)?|https://teams\.live\.com/meet/\d+(\?[\w/\-=%]*)?|https://[\w-]+\.webex\.com/meet/[\w./\-=%]+(\?[\w/\-=%]*)?|https://[\w-]+\.webex\.com/\w+/j\.php(\?[\w/\-=%]*)?|https://meet\.google\.com/[\w/\-=%]+(\?[\w/\-=%]*)?|https?://.*/conferences/\d+/join)",
+        )
+        .expect("online_meeting_url regex")
+    });
+    for text in [desc, loc].into_iter().flatten() {
+        if let Some(m) = re.find(text) {
+            return Some(m.as_str().to_string());
+        }
+    }
+    None
 }
 
 fn to_camel(s: &str) -> String {
@@ -2852,10 +2872,10 @@ fn planner_note_blank_errors(
 ) -> Option<Response> {
     let mut errors = Map::new();
     if title.trim().is_empty() {
-        errors.insert("title".into(), json!([{ "attribute": "title", "type": "blank", "message": "can't be blank" }]));
+        errors.insert("title".into(), json!([{ "attribute": "title", "message": "can't be blank", "type": "blank" }]));
     }
     if todo_date.is_none() {
-        errors.insert("todo_date".into(), json!([{ "attribute": "todo_date", "type": "blank", "message": "can't be blank" }]));
+        errors.insert("todo_date".into(), json!([{ "attribute": "todo_date", "message": "can't be blank", "type": "blank" }]));
     }
     (!errors.is_empty()).then(|| {
         call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": Value::Object(errors) })))
@@ -2910,9 +2930,13 @@ async fn notes_create_action(call: Call) -> Outcome {
     let title = param_opt_str(&call, "title").unwrap_or_default();
     let details = param_opt_str(&call, "details");
     let todo_raw = param_opt_str(&call, "todo_date");
-    // An unparseable todo_date casts differently in ActiveRecord; leave it to Rails.
-    let todo_date = parse_planner_date_in_tz("todo_date", todo_raw.as_deref(), None, false, &tz)
-        .map_err(|_| Fallback("planner_note todo_date cast"))?;
+    // ActiveRecord casts via ISO/planner formats first, then `Time.zone.parse`; unparseable casts to nil.
+    let todo_date = match parse_planner_date_in_tz("todo_date", todo_raw.as_deref(), None, false, &tz) {
+        Ok(d) => d,
+        Err(_) => todo_raw
+            .as_deref()
+            .and_then(|s| crate::time_parse::zone_parse(&tz, s, call.ctx.clock.now_naive()).ok().flatten()),
+    };
     if let Some(res) = planner_note_blank_errors(&call, &title, todo_date) {
         return Ok(res);
     }
@@ -3004,10 +3028,14 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
     };
     let todo_date = if has_param(&call, "todo_date") {
         let raw = param_opt_str(&call, "todo_date");
-        parse_planner_date_in_tz("todo_date", raw.as_deref(), None, false, &tz)
-            .map_err(|_| Fallback("planner_note todo_date cast"))?
+        match parse_planner_date_in_tz("todo_date", raw.as_deref(), None, false, &tz) {
+            Ok(d) => d,
+            Err(_) => raw
+                .as_deref()
+                .and_then(|s| crate::time_parse::zone_parse(&tz, s, call.ctx.clock.now_naive()).ok().flatten()),
+        }
     } else {
-        Some(note.todo_date.ok_or(Fallback("planner_note missing todo_date"))?)
+        note.todo_date
     };
     if let Some(res) = planner_note_blank_errors(&call, &title, todo_date) {
         return Ok(res);
@@ -3136,9 +3164,12 @@ async fn overrides_create_action(call: Call) -> Outcome {
         return Err(Fallback::nil_method("constantize"));
     };
     let pid_str = match call.params.value("plannable_id") {
-        // `.find(nil)`
+        // `.find(nil)` / non-scalar id
         None | Some(crate::api::Param::Null) => return Err(Fallback::NOT_FOUND),
-        Some(p) => p.text().ok_or(Fallback("non-scalar plannable_id"))?.to_string(),
+        Some(p) => match p.text() {
+            Some(s) => s.to_string(),
+            None => return Err(Fallback::NOT_FOUND),
+        },
     };
     let pid = parse_local_id(&pid_str)?;
     let pool = call.ctx.app.db.default_pool();
@@ -3166,8 +3197,11 @@ async fn overrides_create_action(call: Call) -> Outcome {
             StatusCode::CREATED,
             planner_override_json(&ov, meta.json_type_override.as_deref(), meta.associated_assignment_id),
         )),
-        // write-safety: the failed insert wrote nothing
-        Err(canvas_db::Error::Database(e)) if e.is_unique_violation() => Err(Fallback("planner_override duplicate")),
+        // write-safety: the failed insert wrote nothing; matches Rails uniqueness validation 400
+        Err(canvas_db::Error::Database(e)) if e.is_unique_violation() => Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "plannable_id": ["has already been taken"] }),
+        ))),
         Err(e) => Err(e.into()),
     }
 }

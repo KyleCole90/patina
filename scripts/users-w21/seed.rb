@@ -229,6 +229,16 @@ Timecop.freeze(now) do
     fake = c.student_view_student
     EnrollmentState.find_each(&:ensure_current_state)
     extra = { c: c.id, obs: obs.id, obs_p: obs_p.id, unconf_cc: unconf_cc.id, fake: fake.id }
+  elsif ENV["CASESET"] == "efg_w21"
+    c = root.courses.create!(name: "EFG Course", workflow_state: "available")
+    enr = c.enroll_student(s1, enrollment_state: "active")
+    obs, obs_p = mkuser.call("Observer")
+    UserObservationLink.create!(student: s1, observer: obs, root_account: root, workflow_state: "active")
+    c.enroll_user(obs, "ObserverEnrollment", enrollment_state: "active", associated_user_id: s1.id)
+    root.settings[:banned_email_domains] = ["banned.example.com"]
+    root.save!
+    EnrollmentState.find_each(&:ensure_current_state)
+    extra = { c: c.id, enr: enr.id, obs: obs.id, obs_p: obs_p.id }
   end
 
   puts JSON.generate({ **extra, root: root.id, sa: sa.id, s1: s1.id, s1_p: s1_p.id, s2: s2.id, s2_p: s2_p.id, admin: admin.id, admin_p: admin_p.id })

@@ -124,20 +124,58 @@ pub async fn profile_toggle_disable_inbox(State(app): State<AppState>, req: Requ
             // `reject_student_view_student`
             return crate::routes::modules::web_unauthorized(&call, wants_json);
         }
-        let Some(crate::api::Param::Hash(user_hash)) = call.params.value("user") else {
-            return Err(Fallback("profile#toggle_disable_inbox missing user param"));
+        let disable_inbox = match call.params.value("user") {
+            Some(crate::api::Param::Hash(user_hash)) => {
+                user_hash.get("disable_inbox").is_some_and(param_to_bool)
+            }
+            None | Some(crate::api::Param::Null) => return Err(Fallback::nil_method("[]")),
+            Some(crate::api::Param::Str(_) | crate::api::Param::List(_)) => {
+                return Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion of Symbol into Integer".into(),
+                ));
+            }
+            Some(other) => return Err(Fallback::no_method_on("[]", other)),
         };
-        let disable_inbox = user_hash.get("disable_inbox").is_some_and(param_to_bool);
-        if disable_inbox && db::user_active_email_channel_id(pool, me).await?.is_some() {
-            // Rails calls `NotificationPolicy.setup_for` for 2 categories when enabling with an email channel.
-            return Err(Fallback("profile#toggle_disable_inbox email notification policy setup"));
-        }
+        let email_cc_id = if disable_inbox {
+            db::user_active_email_channel_id(pool, me).await?
+        } else {
+            None
+        };
+        let notif_ids: Vec<i64> = if email_cc_id.is_some() {
+            db::list_all_notifications(pool)
+                .await?
+                .into_iter()
+                .filter(|n| {
+                    n.category.as_deref().is_some_and(|c| {
+                        matches!(
+                            c.to_ascii_lowercase().replace(' ', "_").as_str(),
+                            "added_to_conversation" | "conversation_message"
+                        )
+                    })
+                })
+                .map(|n| n.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let now = call.ctx.clock.now_naive();
         let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
         pref_hash_set(&mut prefs, "disable_inbox", Yaml::Bool(disable_inbox));
         let encoded = canvas_core::yaml::encode(&Yaml::Hash(prefs));
-        db::update_user_preferences(pool, me, &encoded, call.ctx.clock.now_naive()).await?;
+        db::update_user_preferences(pool, me, &encoded, now).await?;
+        if let Some(cc_id) = email_cc_id {
+            for nid in notif_ids {
+                db::upsert_notification_policy(pool, cc_id, nid, "immediately", now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
+        }
         let mut res = call.json(json!({}));
         apply_cache_buster(&mut res, xhr);
+        super::profile_api::sync_fresh_session(&call, &mut res)
+            .await
+            .map_err(Fallback::after_write)?;
         Ok(res)
     })
     .await
@@ -165,6 +203,9 @@ pub async fn toggle_hide_dashcard_color_overlays(
         db::update_user_preferences(pool, me, &encoded, call.ctx.clock.now_naive()).await?;
         let mut res = call.json(json!({}));
         apply_cache_buster(&mut res, xhr);
+        super::profile_api::sync_fresh_session(&call, &mut res)
+            .await
+            .map_err(Fallback::after_write)?;
         Ok(res)
     })
     .await

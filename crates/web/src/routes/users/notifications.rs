@@ -434,16 +434,26 @@ async fn show_action(
     Ok(call.json(json!({ "notification_preferences": [policy_json(&row.frequency, &notif)] })))
 }
 
-fn extract_single_frequency(call: &Call) -> Result<String, Fallback> {
+/// Extract `notification_preferences[frequency]` (`None` when key absent/null;
+/// raises Ruby `NoMethodError`/`TypeError` when `notification_preferences` itself is missing/invalid).
+fn extract_single_frequency(call: &Call) -> Result<Option<String>, Fallback> {
     let pref = match call.params.value("notification_preferences") {
         Some(Param::List(list)) => list.first(),
         Some(other) => Some(other),
         None => None,
     };
-    let Some(freq) = pref.and_then(|p| p.get("frequency")).and_then(Param::text) else {
-        return Err(Fallback("missing notification_preferences[frequency]"));
-    };
-    Ok(freq.to_string())
+    match pref {
+        None | Some(Param::Null) => Err(Fallback::nil_method("[]")),
+        Some(Param::Hash(h)) => match h.get("frequency") {
+            None | Some(Param::Null) => Ok(None),
+            Some(p) => Ok(Some(p.text().unwrap_or("").to_string())),
+        },
+        Some(Param::Str(_) | Param::List(_)) => Err(Fallback::raised(
+            "TypeError",
+            "no implicit conversion of Symbol into Integer".into(),
+        )),
+        Some(other) => Err(Fallback::no_method_on("[]", other)),
+    }
 }
 
 /// `np.save!` with a frequency outside `VALID_FREQS`: the API's
@@ -474,11 +484,26 @@ async fn update_action(call: Call, lookup: CcLookup, notification_raw: String) -
     let Some(notif) = find_notification_by_param(pool, &notification_raw).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if let Some(res) = invalid_frequency(&call, &freq) {
-        return Ok(res);
-    }
-    let row = db::upsert_notification_policy(pool, cc.id, notif.id, &freq, call.ctx.clock.now_naive())
-        .await?;
+    let row = match freq {
+        Some(freq) => {
+            if let Some(res) = invalid_frequency(&call, &freq) {
+                return Ok(res);
+            }
+            db::upsert_notification_policy(pool, cc.id, notif.id, &freq, call.ctx.clock.now_naive())
+                .await?
+        }
+        None => {
+            let def = default_frequency_for_category(notif.category.as_deref());
+            db::insert_notification_policy_if_missing(
+                pool,
+                cc.id,
+                notif.id,
+                def,
+                call.ctx.clock.now_naive(),
+            )
+            .await?
+        }
+    };
     Ok(call.json(json!({ "notification_preferences": [policy_json(&row.frequency, &notif)] })))
 }
 
@@ -491,7 +516,7 @@ async fn update_category_action(call: Call, lookup: CcLookup, category_raw: Stri
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    let freq = extract_single_frequency(&call)?;
+    let freq = extract_single_frequency(&call)?.unwrap_or_default();
     let category = parse_category(&category_raw);
     let pool = call.ctx.app.db.default_pool();
     let matching: Vec<db::NotificationRow> = db::list_all_notifications(pool)
@@ -524,31 +549,51 @@ async fn update_all_action(call: Call, lookup: CcLookup) -> Outcome {
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    let pairs: Vec<(String, String)> = match call.params.value("notification_preferences") {
+    let pairs: Vec<(Option<String>, Option<String>)> = match call.params.value("notification_preferences") {
         Some(Param::Hash(h)) => {
             let mut v = Vec::new();
             for (k, val) in h {
-                let Some(f) = val.get("frequency").and_then(Param::text) else {
-                    return Err(Fallback("update_all missing frequency"));
+                let Param::Hash(vh) = val else {
+                    return Err(Fallback::raised(
+                        "TypeError",
+                        format!("no implicit conversion of {} into Hash", crate::api::raised::receiver(val)),
+                    ));
                 };
-                v.push((k.clone(), f.to_string()));
+                let f = match vh.get("frequency") {
+                    None | Some(Param::Null) => None,
+                    Some(p) => Some(p.text().unwrap_or("").to_string()),
+                };
+                v.push((Some(k.clone()), f));
             }
             v
         }
         Some(Param::List(list)) => {
             let mut v = Vec::new();
             for item in list {
-                let Some(name) = item.get("notification").and_then(Param::text) else {
-                    return Err(Fallback("update_all list missing notification"));
+                let Param::Hash(ih) = item else {
+                    return match item {
+                        Param::Null => Err(Fallback::nil_method("[]")),
+                        Param::Str(_) | Param::List(_) => Err(Fallback::raised(
+                            "TypeError",
+                            "no implicit conversion of Symbol into Integer".into(),
+                        )),
+                        other => Err(Fallback::no_method_on("[]", other)),
+                    };
                 };
-                let Some(f) = item.get("frequency").and_then(Param::text) else {
-                    return Err(Fallback("update_all list missing frequency"));
+                let name = match ih.get("notification") {
+                    None | Some(Param::Null) => None,
+                    Some(p) => Some(p.text().unwrap_or("").to_string()),
                 };
-                v.push((name.to_string(), f.to_string()));
+                let f = match ih.get("frequency") {
+                    None | Some(Param::Null) => None,
+                    Some(p) => Some(p.text().unwrap_or("").to_string()),
+                };
+                v.push((name, f));
             }
             v
         }
-        _ => return Err(Fallback("missing notification_preferences")),
+        None | Some(Param::Null) => return Err(Fallback::nil_method("to_unsafe_h")),
+        Some(other) => return Err(Fallback::no_method_on("to_unsafe_h", other)),
     };
     let pool = call.ctx.app.db.default_pool();
     let all_notifs = db::list_all_notifications(pool).await?;
@@ -556,7 +601,17 @@ async fn update_all_action(call: Call, lookup: CcLookup) -> Outcome {
     // `preferences.map { find_or_update_for }`: each one saves before the
     // next is looked at, so a later 404 or 422 keeps the earlier saves
     let mut out = Vec::with_capacity(pairs.len());
-    for (name, freq) in pairs {
+    for (name_opt, freq_opt) in pairs {
+        let Some(name) = name_opt else {
+            return Err(if out.is_empty() {
+                Fallback::nil_method("titleize")
+            } else {
+                Fallback::after_write(crate::after_write::RubyError {
+                    class: "NoMethodError",
+                    message: "undefined method 'titleize' for nil".into(),
+                })
+            });
+        };
         let target = if name == "Confirm SMS Communication Channel" {
             name.clone()
         } else {
@@ -565,10 +620,18 @@ async fn update_all_action(call: Call, lookup: CcLookup) -> Outcome {
         let Some(notif) = all_notifs.iter().find(|n| n.name == target) else {
             return Ok(call.error(ApiError::NotFound));
         };
-        if let Some(res) = invalid_frequency(&call, &freq) {
-            return Ok(res);
-        }
-        let row = db::upsert_notification_policy(pool, cc.id, notif.id, &freq, now).await?;
+        let row = match freq_opt {
+            Some(freq) => {
+                if let Some(res) = invalid_frequency(&call, &freq) {
+                    return Ok(res);
+                }
+                db::upsert_notification_policy(pool, cc.id, notif.id, &freq, now).await?
+            }
+            None => {
+                let def = default_frequency_for_category(notif.category.as_deref());
+                db::insert_notification_policy_if_missing(pool, cc.id, notif.id, def, now).await?
+            }
+        };
         out.push(policy_json(&row.frequency, notif));
     }
     Ok(call.json(json!({ "notification_preferences": out })))

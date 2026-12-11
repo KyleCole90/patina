@@ -237,32 +237,41 @@ pub async fn communication_update(State(app): State<AppState>, req: Request) -> 
             db::update_user_preferences(pool, me, &encoded, call.ctx.clock.now_naive()).await?;
         // write-safety-reset: the preferences write is in the other branch
         } else {
-            let Some(channel_raw) = call.params.get("channel_id") else {
-                return Err(Fallback("profile#communication_update missing channel_id"));
-            };
             // `user.communication_channels.find(params[:channel_id])`
-            let channel_id = crate::api::find::find_id(channel_raw)?.unwrap_or(0);
-            let Some(category) = call.params.get("category") else {
-                return Err(Fallback("profile#communication_update missing category"));
+            let channel_id = match call.params.get("channel_id") {
+                Some(raw) => crate::api::find::find_id(raw)?.unwrap_or(0),
+                None => return Err(Fallback::not_found_at(ErrorAt::default())),
             };
-            let Some(frequency) = call.params.get("frequency") else {
-                return Err(Fallback("profile#communication_update missing frequency"));
-            };
-            if !matches!(frequency, "immediately" | "daily" | "weekly" | "never") {
-                return Err(Fallback("profile#communication_update invalid frequency"));
-            }
             let Some(cc) = db::find_communication_channel_by_id(pool, me, channel_id).await? else {
                 return Err(Fallback::not_found_at(ErrorAt::default()));
             };
+            let category = call.params.get("category");
+            let frequency = call.params.get("frequency").unwrap_or("");
             let matching: Vec<db::NotificationRow> = db::list_all_notifications(pool)
                 .await?
                 .into_iter()
                 .filter(|n| {
-                    n.category.as_deref().is_some_and(|c| {
-                        c.to_ascii_lowercase().replace(' ', "_") == category
-                    })
+                    n.category
+                        .as_deref()
+                        .map(|c| c.to_ascii_lowercase().replace(' ', "_"))
+                        .as_deref()
+                        == category
                 })
                 .collect();
+            if !matching.is_empty() && !matches!(frequency, "immediately" | "daily" | "weekly" | "never") {
+                if xhr {
+                    let mut res = call.error(ApiError::Json(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        json!({
+                            "errors": { "base": "Unexpected error, ID: unknown" },
+                            "status": "422 Unprocessable Content",
+                        }),
+                    ));
+                    super::profile_api::sync_fresh_session(&call, &mut res).await?;
+                    return Ok(res);
+                }
+                return Err(Fallback("profile#communication_update non-xhr RecordInvalid"));
+            }
             let now = call.ctx.clock.now_naive();
             for notif in &matching {
                 db::upsert_notification_policy(pool, cc.id, notif.id, frequency, now).await?;
@@ -270,6 +279,9 @@ pub async fn communication_update(State(app): State<AppState>, req: Request) -> 
         }
         let mut res = call.json(json!({}));
         apply_cache_buster(&mut res, xhr);
+        super::profile_api::sync_fresh_session(&call, &mut res)
+            .await
+            .map_err(Fallback::after_write)?;
         Ok(res)
     })
     .await
@@ -321,40 +333,50 @@ async fn admin_split_page(req: Req, user_id_raw: String, headers: axum::http::He
         return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
     }
     let from_ids = db::list_splitable_merge_from_user_ids(pool, target_id).await?;
-    if !from_ids.is_empty() {
-        return Err(Fallback("admin_split non-empty merge_data"));
-    }
-    if target.avatar_image_url.is_some() {
-        return Err(Fallback("admin_split custom avatar"));
-    }
     let base = shell.base_url.trim_end_matches('/');
-    let display_name = target.short_name.as_deref().or(target.name.as_deref()).unwrap_or("");
-    let anon_id = {
-        const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-        let mut n = target.id as u64;
-        if n == 0 {
-            "0".to_string()
-        } else {
-            let mut buf = Vec::new();
-            while n > 0 {
-                buf.push(DIGITS[(n % 36) as usize] as char);
-                n /= 36;
-            }
-            buf.into_iter().rev().collect()
-        }
-    };
-    let user_obj = json!({
-        "id": target.id.to_string(),
-        "anonymous_id": anon_id,
-        "display_name": display_name,
-        "avatar_image_url": format!("{base}/images/messages/avatar-50.png"),
-        "html_url": format!("{base}/users/{}", target.id),
-        "pronouns": target.pronouns,
-    });
+    let mut need_users = vec![target_id];
+    need_users.extend(&from_ids);
+    let rows = canvas_serializers::Rows::load(
+        pool,
+        &canvas_serializers::Need { users: need_users, ..Default::default() },
+        root_id,
+    )
+    .await?;
+    let mut sscope = rows.policy_scope(Some(me), root_id);
+    sscope.accounts.push(AccountId(shell.site_admin));
+    let sfacts = load_groups(pool, &sscope).await?;
+    let mut sflags = PolicyFlags::new(&req.ctx.app.flags);
+    let display_objs: Result<(Value, Vec<Value>), Fallback> = sflags
+        .settle(&fenv, |f| {
+            let p = Policy::new(&sfacts, f, now);
+            let view = canvas_serializers::View {
+                p: &p,
+                rows: &rows,
+                viewer: Some(me),
+                domain_root: root_id,
+                origin: base,
+            };
+            let render_one = |uid: i64| -> Result<Value, Fallback> {
+                let mut m = view.user_display_json(uid, None, &[])?;
+                // `js_env` stringifies integer `id`
+                m.insert("id".into(), Value::String(uid.to_string()));
+                Ok(Value::Object(m))
+            };
+            let target_obj = render_one(target_id)?;
+            let from_objs: Vec<Value> = from_ids
+                .iter()
+                .filter(|id| rows.users.contains_key(id))
+                .map(|&id| render_one(id))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((target_obj, from_objs))
+        })
+        .await
+        .map_err(crate::api::raised::db_err)?;
+    let (user_obj, from_objs) = display_objs?;
     let mut env = Map::new();
     env.insert("ADMIN_SPLIT_USER".into(), user_obj);
     env.insert("ADMIN_SPLIT_URL".into(), json!(format!("{base}/api/v1/users/{}/split", target.id)));
-    env.insert("ADMIN_SPLIT_USERS".into(), json!([]));
+    env.insert("ADMIN_SPLIT_USERS".into(), Value::Array(from_objs));
     let page = Page {
         title: Some("Split Merged Users".into()),
         js_bundles: vec!["admin_split"],
@@ -486,9 +508,6 @@ async fn graded_page(
     if b.len() != 2 || b[1].is_null() {
         return Ok(Ok((None, None)));
     }
-    if !plain_json(&b[0]) || !plain_json(&b[1]) {
-        return Err(Fallback("graded_submissions bookmark with floats or objects"));
-    }
     let current = format!("bookmark:{}", api::paginate::json_token_encode(&Value::Array(b.clone())));
     let leaf = match &b[1] {
         Value::Array(l) if l.len() == 2 => l,
@@ -508,15 +527,4 @@ async fn graded_page(
         _ => return Ok(Ok((Some(current), None))),
     };
     Ok(Ok((Some(current), Some((at, id)))))
-}
-
-/// JSON that `to_json` writes the way serde does: no floats, no objects,
-/// integers within `i64`.
-fn plain_json(v: &Value) -> bool {
-    match v {
-        Value::Number(n) => n.is_i64(),
-        Value::Object(_) => false,
-        Value::Array(a) => a.iter().all(plain_json),
-        _ => true,
-    }
 }

@@ -250,9 +250,6 @@ async fn show_page(
     let include_deleted = req.params.value("include_deleted_users").is_some_and(super::param_to_bool);
     // the page reads the viewer's course nicknames itself (`long_name`)
     let shell = Shell::load_k5_nicknames(&req).await?;
-    if shell.k5_user {
-        return Err(Fallback("k5 user"));
-    }
     let target_id = parse_local_id(&raw_id)?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
@@ -340,14 +337,6 @@ async fn show_page(
     };
     let user_session_termination = fenv.feature_enabled(&root_target, "user_session_termination").await?;
     let course_admin_masq_check = fenv.feature_enabled(&root_target, "course_admin_role_masquerade_permission_check").await?;
-    if course_admin_masq_check
-        && target_id != me
-        && enrollments
-            .iter()
-            .any(|e| matches!(e.kind.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"))
-    {
-        return Err(Fallback("users#show course_admin_role_masquerade_permission_check"));
-    }
 
     // Load login account info & auth provider types
     let login_acct_ids: Vec<i64> = {
@@ -400,7 +389,9 @@ async fn show_page(
             let root_subset = p.has_subset_of_account_permissions(UserId(target_id), me_id, AccountId(root_id));
             let root_can_add_login = root_logins && root_subset && u_read;
             let root_manage_sis = p.grants(root_acct_p, me_id, "manage_sis") && root_can_add_login;
-            let root_masq_subset = p.has_subset_of_account_permissions_for_masquerade(UserId(target_id), me_id, AccountId(root_id));
+            let root_masq_subset = p.has_subset_of_account_permissions_for_masquerade(UserId(target_id), me_id, AccountId(root_id))
+                && (!course_admin_masq_check
+                    || p.includes_subset_of_course_admin_permissions(UserId(target_id), me_id, AccountId(root_id)));
 
             let mut enr_map = HashMap::with_capacity(enrollments.len());
             for e in &enrollments {
