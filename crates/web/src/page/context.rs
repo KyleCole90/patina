@@ -250,7 +250,7 @@ impl CourseShell {
 
     /// The badge a `defer_badge` load skipped.
     pub async fn set_badge(&mut self, req: &Req, shell: &Shell) -> Result<(), Fallback> {
-        let (badge, badge_write) = badge_for(req, shell, self.course.id, self.env.is_student).await?;
+        let (badge, badge_write) = badge_for(req, shell, self.course.id, self.course.root_account_id, self.env.is_student).await?;
         if let Some(c) = self.env.course.as_mut() {
             c.badge = badge;
             c.badge_write = badge_write;
@@ -444,7 +444,7 @@ impl CourseShell {
             && user_course_enrollments.iter().all(|e| e.kind == EnrollmentType::Observer);
         // `@set_badge_counts` comes from get_context; courses#show sets it
         // only once authorized (`defer_badge`, then `set_badge`)
-        let (badge, badge_write) = if defer_badge { (None, None) } else { badge_for(req, shell, id, is_student).await? };
+        let (badge, badge_write) = if defer_badge { (None, None) } else { badge_for(req, shell, id, course.root_account_id, is_student).await? };
         let account_chain = chain(&facts, course.account_id);
         let is_admin = facts.account_users.iter().any(|au| {
             au.active && au.user == UserId(me) && (account_chain.contains(&au.account.0) || au.account.0 == shell.site_admin)
@@ -1920,12 +1920,14 @@ fn bedrock_client_present() -> Result<bool, Fallback> {
 
 /// `set_badge_counts_for`, for a user: Rails creates the row on a first visit
 /// and refreshes it after the 30-minute TTL. `@set_badge_counts`
-/// is set only for an HTML request. Reads only: the row is written by
+/// is set only for an HTML request. The row's root account is the
+/// course's (`set_root_account_id`). Reads only: the row is written by
 /// [`BadgeWrite::apply`] once the layout renders, as Rails does.
 async fn badge_for(
     req: &Req,
     shell: &Shell,
     id: i64,
+    course_root: i64,
     is_student: bool,
 ) -> Result<(Option<i32>, Option<BadgeWrite>), Fallback> {
     if shell.anonymous || !req.html_format {
@@ -1934,7 +1936,7 @@ async fn badge_for(
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
-    let write = |count, insert| BadgeWrite { course: id, user: me, count, root_account: shell.root.id, now, insert };
+    let write = |count, insert| BadgeWrite { course: id, user: me, count, root_account: course_root, now, insert };
     Ok(match db::badge_count(pool, id, me).await? {
         Some(b) if (now - b.updated_at).num_seconds() < 1800 => (Some(b.unread_count), None),
         Some(b) => {

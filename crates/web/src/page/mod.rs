@@ -22,6 +22,7 @@ pub mod rce;
 pub mod services_jwt;
 mod shell;
 pub mod wiki_env;
+pub mod will_paginate;
 
 use std::future::Future;
 
