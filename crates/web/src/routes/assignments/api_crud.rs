@@ -4560,13 +4560,66 @@ pub(super) async fn destroy_cascade(
 pub(crate) async fn destroy_assignment_saves(
     call: &Call,
     course_id: i64,
-    root_account_id: i64,
+    _root_account_id: i64,
     asg_id: i64,
     group_id: Option<i64>,
     version_lead: &[&str],
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
+    destroy_row_saves(pool, call.ctx.app.test_mode, course_id, asg_id, group_id, version_lead, now).await
+}
+
+/// `AbstractAssignment#destroy` outside a web request (an LTI service's
+/// `assignment.destroy!`) for an assignment with nothing linked: anything
+/// `destroy_cascade` would cascade through falls back before the first write.
+pub(crate) async fn destroy_unlinked(
+    pool: &canvas_db::PgPool,
+    test_mode: bool,
+    course_id: i64,
+    asg_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let Some(existing) = store::find_active_assignment_meta(pool, course_id, asg_id).await? else {
+        return Err(Fallback("assignment destroy of a deleted assignment"));
+    };
+    if existing.has_sub_assignments
+        || store::assignment_sole_graded_topic(pool, asg_id).await?.is_some()
+        || store::assignment_has_submittables_or_tags(pool, asg_id).await?
+    {
+        return Err(Fallback("assignment destroy cascading submissions or linked items"));
+    }
+    if store::assignment_has_active_rubric_association(pool, asg_id).await? {
+        return Err(Fallback("assignment destroy rubric association"));
+    }
+    let mid = canvas_db::master_courses::content_migration_id(pool, "Assignment", asg_id).await?;
+    if canvas_db::master_courses::is_child_content(mid.as_deref()) {
+        return Err(Fallback("assignment destroy of blueprint child content"));
+    }
+    store::destroy_assignment_conditional_release(pool, asg_id, now).await?;
+    store::destroy_assignment_extra_cascades(pool, asg_id, now).await?;
+    // the version's leading keys: what the save touched first
+    let lead = [
+        "workflow_state",
+        "id",
+        "final_grader_id",
+        "grader_count",
+        "grader_names_visible_to_final_grader",
+        "grader_comments_visible_to_graders",
+        "graders_anonymous_to_graders",
+    ];
+    destroy_row_saves(pool, test_mode, course_id, asg_id, existing.assignment_group_id, &lead, now).await
+}
+
+async fn destroy_row_saves(
+    pool: &canvas_db::PgPool,
+    test_mode: bool,
+    course_id: i64,
+    asg_id: i64,
+    group_id: Option<i64>,
+    version_lead: &[&str],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
     let has_students = store::course_has_student_enrollments(pool, course_id).await?;
     // fail before writing if the row can't be versioned
     av::load_attrs(pool, asg_id).await?;
@@ -4609,9 +4662,8 @@ pub(crate) async fn destroy_assignment_saves(
     // submissions stay: the lifecycle job removes them later; the scores are
     // recomputed
     if has_students {
-        super::recompute_student_scores(call.ctx.app.test_mode, pool, course_id, super::RecomputeFrom::AfterSave, now).await?;
+        super::recompute_student_scores(test_mode, pool, course_id, super::RecomputeFrom::AfterSave, now).await?;
     }
-    let _ = root_account_id;
     Ok(())
 }
 
