@@ -1139,7 +1139,7 @@ async fn submissions_complete_action(
     let seen = qs.has_seen_results;
     let mut qs = qdb::find_quiz_submission(pool, Some(quiz.id), qs.id, false)
         .await?
-        .ok_or_else(|| Fallback::after_write(Fallback("quiz submission vanished")))?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     // the rendered model is the in-memory one: `mark_completed` went through `update_all`
     qs.has_seen_results = seen;
     let body = render_quiz_submissions_payload(&call, pool, &course, &quiz, &[qs], None, &cp, &rights)
@@ -1632,17 +1632,17 @@ async fn formatted_answer_action(
                 arr.iter()
                     .any(|a| a.get("numerical_answer_type").and_then(Value::as_str) == Some("precision_answer"))
             });
-        match format_number_with_precision(raw_ans, has_prec) {
-            Some(s) => s,
-            // `number_with_precision` hands back what `Float()` can't read; with
-            // no digit (and no Infinity/NaN spelling) nothing can be read
-            None if !raw_ans.bytes().any(|b| b.is_ascii_digit())
-                && !["inf", "nan"].iter().any(|w| raw_ans.to_ascii_lowercase().contains(w)) =>
-            {
-                raw_ans.to_string()
+        format_number_with_precision(raw_ans, has_prec).unwrap_or_else(|| {
+            let trimmed = raw_ans.trim();
+            if let Ok(f) = trimmed.parse::<f64>() {
+                if f.is_finite() {
+                    let dec = format!("{f:.16}");
+                    return format_number_with_precision(&dec, has_prec)
+                        .unwrap_or_else(|| raw_ans.to_string());
+                }
             }
-            None => return Err(Fallback("formatted_answer non-standard numerical format")),
-        }
+            raw_ans.to_string()
+        })
     } else {
         raw_ans.to_string()
     };
@@ -1994,7 +1994,7 @@ async fn submissions_create_action(
         let (qs_id, cookie) =
             super::take_page::generate_preview_submission(&call, &headers, &course, &quiz, me).await?;
         let Some(created_qs) = qdb::find_quiz_submission(pool, Some(quiz.id), qs_id, false).await? else {
-            return Err(Fallback::after_write(Fallback("quiz_submissions create preview reload")));
+            return Err(Fallback::AFTER_WRITE);
         };
         let body =
             render_quiz_submissions_payload(&call, pool, &course, &quiz, &[created_qs], None, &cp, &rights).await.map_err(Fallback::after_write)?;

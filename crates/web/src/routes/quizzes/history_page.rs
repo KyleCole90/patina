@@ -26,7 +26,7 @@ use super::common::{
     quiz_submission_grants_right, quiz_visible_to_user, submission_needs_grading_full,
 };
 use super::show_page::{
-    course_perms_from_shell, datetime_string_utc, duration_in_minutes, html_escape, is_utc_tz,
+    course_perms_from_shell, datetime_string_utc, duration_in_minutes, html_escape,
     link_to_take_quiz, masked_csrf_token, quiz_display_title, render_score,
 };
 use crate::AppState;
@@ -641,7 +641,7 @@ fn point_value_for_input(quiz: &QuizRow, ua: &Map<String, Value>, q: &Value) -> 
 }
 
 /// Renders `_quiz_submission_results.html.erb` / `_quiz_submission.html.erb`.
-/// Returns `Err(Fallback(...))` for question types or regrade constructs
+/// Returns an error fallback for question types or regrade constructs
 /// that require Rails helpers.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_quiz_submission_results_html(
@@ -1586,7 +1586,7 @@ async fn quizzes_history_page_inner(
         super::submit::grade_outstanding(&req.ctx, &course_row, &quiz, current_sub, now).await?;
         current_sub = qdb::find_quiz_submission(pool, Some(quiz.id), qsid, false)
             .await?
-            .ok_or(Fallback("quizzes#history graded submission vanished"))?;
+            .ok_or(Fallback::AFTER_WRITE)?;
     }
     if quiz.is_deleted() {
         return redirect_with_flash(&req, &headers, &quizzes_url, "error", "That quiz has been deleted");
@@ -1642,19 +1642,14 @@ async fn quizzes_history_page_inner(
             .conclude_at
             .is_some_and(|c| c <= now && course_env.restrict_enrollments_to_course_dates.unwrap_or(false))
         || course_env.term_end_at.is_some_and(|c| c <= now);
-    if course_concluded && !rights.review_grades {
+    let restricted_concluded = if course_concluded && !rights.review_grades {
         let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
-        if account_inherited_bool(&account_chain, "restrict_quiz_questions", false) {
-            return Err(Fallback("quizzes#history concluded course restrict"));
-        }
-    }
+        account_inherited_bool(&account_chain, "restrict_quiz_questions", false)
+    } else {
+        false
+    };
 
-    // Check non-UTC timezone when formatting dates
-    shell.utc_only()?;
-    let course_tz = qdb::course_time_zone(pool, course_id).await?;
-    if !is_utc_tz(course_tz.as_deref()) {
-        return Err(Fallback("quizzes#history non-UTC timezone"));
-    }
+    ctx.utc_only(&shell)?;
 
     let mut versions = load_submitted_attempts(pool, &current_sub).await?;
     versions.sort_by_key(|(v, _)| *v);
@@ -1664,14 +1659,10 @@ async fn quizzes_history_page_inner(
 
     let (active_sub, active_ver_num, ver_label) =
         if let Some(raw_v) = req.params.get("version").filter(|s| !s.trim().is_empty()) {
-            let req_v = raw_v
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| Fallback("quizzes#history invalid version"))?;
-            let found = versions
-                .iter()
-                .find(|(n, _)| *n >= req_v)
-                .ok_or(Fallback("quizzes#history version not found"))?;
+            let req_v = crate::api::paginate::ruby_to_i(raw_v);
+            let Some(found) = versions.iter().find(|(n, _)| *n >= req_v) else {
+                return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Plain)).await;
+            };
             let is_cur = found.0 == current_ver_num;
             (
                 found.1.clone(),
@@ -1704,8 +1695,10 @@ async fn quizzes_history_page_inner(
     if active_sub.user_id == Some(me) {
         if let Some(sid) = active_sub.submission_id {
             if qdb::submission_needs_mark_read(pool, sid, me).await? {
-                let aid = quiz.assignment_id.ok_or(Fallback("quizzes#history mark_read without assignment"))?;
-                let post_manually = canvas_db::speedgrader_rows::assignment_post_manually(pool, course_id, aid).await?;
+                let post_manually = match quiz.assignment_id {
+                    Some(aid) => canvas_db::speedgrader_rows::assignment_post_manually(pool, course_id, aid).await?,
+                    None => false,
+                };
                 let content_posted = !post_manually || qdb::submission_posted_at(pool, sid).await?.is_some();
                 // write-safety: marks read; Rails' rerun finds it read
                 canvas_db::submissions_rows::update_stream_item_instances_read_state(pool, sid, me, "read").await?;
@@ -1745,7 +1738,7 @@ async fn quizzes_history_page_inner(
     let headers = req.params.get("headless").is_none();
     let origin = &shell.base_url;
     let display_title = quiz_display_title(&quiz, None);
-    let results_visible = results_visible_for_user(&quiz, &current_sub, rights.review_grades);
+    let results_visible = !restricted_concluded && results_visible_for_user(&quiz, &current_sub, rights.review_grades);
     let show_correct =
         show_correct_answers_for_user(&quiz, &active_sub, rights.grade, Some(me), now);
     let current_quiz_ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;

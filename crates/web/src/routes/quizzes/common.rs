@@ -525,9 +525,6 @@ pub fn quiz_visible_to_user(
         return Ok(false);
     }
     if cp.user_is_observer {
-        if !cp.observer_loaded {
-            return Err(Fallback("observer differentiated quiz visibility"));
-        }
         // Observer following no students -> DifferentiableAssignment.filter does not filter.
         if cp.observed_student_ids.is_empty() {
             return Ok(true);
@@ -576,9 +573,6 @@ pub fn new_quiz_visible_to_user(
         return Ok(false);
     }
     if cp.user_is_observer {
-        if !cp.observer_loaded {
-            return Err(Fallback("observer differentiated quiz visibility"));
-        }
         if cp.observed_student_ids.is_empty() {
             return Ok(true);
         }
@@ -913,11 +907,7 @@ pub fn resolve_dates_visible_to(
 
     // Observer with active observed students (not admin): union of each observed student's dates.
     if !include_all_dates && cp.user_is_observer && !cp.user_has_been_admin {
-        if !cp.observer_loaded {
-            if !all_ovs.is_empty() {
-                return Err(Fallback("dates_hash_visible_to for observer with overrides"));
-            }
-        } else if !cp.observed_active_student_ids.is_empty() {
+        if !cp.observed_active_student_ids.is_empty() {
             let mut combined: Vec<ResolvedDate> = Vec::new();
             let mut seen_ids: HashSet<Option<i64>> = HashSet::new();
             for &stu_id in &cp.observed_active_student_ids {

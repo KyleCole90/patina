@@ -19,7 +19,8 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use canvas_core::yaml;
 use canvas_db::quizzes_store::{self as qdb, AssessmentQuestionRow, QuizQuestionRow};
 use serde_json::{Map, Number, Value, json};
@@ -392,7 +393,11 @@ fn fetch_str_enforced(
 ) -> Result<String, Fallback> {
     let s = fetch_str(map, keys, default);
     if s.chars().count() > max_len {
-        return Err(Fallback("quiz_questions field too long"));
+        let label = keys.first().copied().unwrap_or("field").replace('_', " ");
+        return Err(Fallback::raised(
+            "Quizzes::QuizQuestion::RawFields::FieldTooLongError",
+            format!("{label} is too long, max length is {max_len} characters"),
+        ));
     }
     Ok(s)
 }
@@ -431,33 +436,47 @@ fn extract_answers_list(raw: Option<&Value>) -> Result<Vec<Map<String, Value>>, 
             for item in arr {
                 match item {
                     Value::Object(m) => out.push(m.clone()),
-                    _ => return Err(Fallback("quiz_questions non-object answer")),
+                    Value::Null => return Err(Fallback::nil_method("key?")),
+                    Value::Bool(true) => return Err(Fallback::raised("NoMethodError", "undefined method 'key?' for true".into())),
+                    Value::Bool(false) => return Err(Fallback::raised("NoMethodError", "undefined method 'key?' for false".into())),
+                    Value::String(_) => return Err(Fallback::raised("NoMethodError", "undefined method 'key?' for an instance of String".into())),
+                    Value::Number(_) => return Err(Fallback::raised("NoMethodError", "undefined method 'key?' for an instance of Integer".into())),
+                    Value::Array(_) => return Err(Fallback::raised("NoMethodError", "undefined method 'key?' for an instance of Array".into())),
                 }
             }
             Ok(out)
         }
         Some(Value::Object(map)) => {
-            let mut indexed: Vec<(usize, Map<String, Value>)> = Vec::with_capacity(map.len());
+            let mut slots: Vec<Option<Map<String, Value>>> = Vec::new();
             for (k, v) in map {
-                let idx = k
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| Fallback("quiz_questions non-numeric answer hash key"))?;
-                let Value::Object(m) = v else {
-                    return Err(Fallback("quiz_questions non-object answer in hash"));
+                let idx = crate::api::paginate::ruby_to_i(k);
+                if idx < 0 || idx > 10_000 {
+                    return Err(Fallback::raised("IndexError", format!("index {idx} too small for array")));
+                }
+                let idx = idx as usize;
+                let m = match v {
+                    Value::Object(m) => m.clone(),
+                    Value::Null => return Err(Fallback::nil_method("key?")),
+                    _ => return Err(Fallback::raised("NoMethodError", "undefined method 'key?' for an instance of String".into())),
                 };
-                indexed.push((idx, m.clone()));
+                if slots.len() <= idx {
+                    slots.resize(idx + 1, None);
+                }
+                slots[idx] = Some(m);
             }
-            indexed.sort_by_key(|(i, _)| *i);
-            // Check for sparse holes (e.g. keys 0 and 2 without 1)
-            for (pos, (idx, _)) in indexed.iter().enumerate() {
-                if *idx != pos {
-                    return Err(Fallback("quiz_questions sparse answer hash"));
+            let mut out = Vec::with_capacity(slots.len());
+            for slot in slots {
+                match slot {
+                    Some(m) => out.push(m),
+                    None => return Err(Fallback::nil_method("key?")),
                 }
             }
-            Ok(indexed.into_iter().map(|(_, m)| m).collect())
+            Ok(out)
         }
-        _ => Err(Fallback("quiz_questions invalid answers param")),
+        Some(Value::String(_)) => Err(Fallback::raised("NoMethodError", "undefined method 'each' for an instance of String".into())),
+        Some(Value::Number(_)) => Err(Fallback::raised("NoMethodError", "undefined method 'each' for an instance of Integer".into())),
+        Some(Value::Bool(true)) => Err(Fallback::raised("NoMethodError", "undefined method 'each' for true".into())),
+        Some(Value::Bool(false)) => Err(Fallback::raised("NoMethodError", "undefined method 'each' for false".into())),
     }
 }
 
@@ -491,22 +510,18 @@ pub(super) fn build_question_data_pub(
 async fn process_incoming_question_html(
     call: &Call,
     incoming: &mut Map<String, Value>,
-    allow_files: bool,
 ) -> Result<(), Fallback> {
-    async fn one(call: &Call, v: Option<&mut Value>, allow_files: bool) -> Result<(), Fallback> {
+    async fn one(call: &Call, v: Option<&mut Value>) -> Result<(), Fallback> {
         let Some(Value::String(s)) = v else {
             return Ok(());
         };
         if s.trim().is_empty() {
             return Ok(());
         }
-        if !allow_files && has_file_links(s) {
-            return Err(Fallback("quiz_questions html link processing"));
-        }
         *s = crate::user_content::process_incoming(&crate::user_content::Req::from(call), s).await?;
         Ok(())
     }
-    one(call, incoming.get_mut("question_text"), allow_files).await?;
+    one(call, incoming.get_mut("question_text")).await?;
     let answers: Vec<&mut Value> = match incoming.get_mut("answers") {
         Some(Value::Array(a)) => a.iter_mut().collect(),
         Some(Value::Object(m)) => m.values_mut().collect(),
@@ -515,7 +530,7 @@ async fn process_incoming_question_html(
     for a in answers {
         if let Value::Object(am) = a {
             for key in ["answer_html", "answer_comment_html"] {
-                one(call, am.get_mut(key), allow_files).await?;
+                one(call, am.get_mut(key)).await?;
             }
         }
     }
@@ -624,25 +639,6 @@ fn build_question_data(
     }
 
     let qtype = fetch_str(&merged, &["question_type"], "text_only_question");
-    if qtype == "calculated_question" || qtype == "missing_word_question" {
-        return Err(Fallback("quiz_questions unsupported question_type"));
-    }
-    if !matches!(
-        qtype.as_str(),
-        "multiple_choice_question"
-            | "true_false_question"
-            | "multiple_answers_question"
-            | "short_answer_question"
-            | "essay_question"
-            | "file_upload_question"
-            | "numerical_question"
-            | "matching_question"
-            | "fill_in_multiple_blanks_question"
-            | "multiple_dropdowns_question"
-            | "text_only_question"
-    ) {
-        return Err(Fallback("quiz_questions unknown question_type"));
-    }
 
     let mut q = Map::new();
     let qid_val = fetch_any(&merged, &["answer_id", "id"])
@@ -1087,11 +1083,110 @@ fn build_question_data(
         "file_upload_question" => {
             parsed_answers = raw_answers;
         }
+        "missing_word_question" => {
+            for ans in &raw_answers {
+                let suggested = fetch_any(ans, &["id"]).map(|v| ruby_to_i64(Some(v)));
+                let id = assign_unique_id(suggested, &mut taken_ids);
+                let text = fetch_str_enforced(ans, &["answer_text", "text"], "", MAX_TEXT_BYTES)?;
+                let comments =
+                    fetch_str_enforced(ans, &["answer_comment", "comments"], "", MAX_TEXT_BYTES)?;
+                let comments_html = fetch_sanitized_enforced(
+                    ans,
+                    &["answer_comment_html", "comments_html"],
+                    "",
+                    MAX_TEXT_BYTES,
+                    processed && ans.contains_key("answer_comment_html"),
+                    allow_files,
+                )?;
+                let weight = ruby_to_f64(fetch_any(ans, &["answer_weight", "weight"]));
+                let mut m = Map::new();
+                m.insert("text".into(), Value::String(text));
+                m.insert("comments".into(), Value::String(comments));
+                m.insert("comments_html".into(), Value::String(comments_html));
+                m.insert("weight".into(), f64_val(weight));
+                m.insert("id".into(), Value::Number(id.into()));
+                parsed_answers.push(m);
+            }
+            set_correct_if_none(&mut parsed_answers);
+            let taa = fetch_str_enforced(&merged, &["text_after_answers"], "", MAX_TEXT_BYTES)?;
+            q.insert("text_after_answers".into(), Value::String(crate::user_content::sanitize(&taa)?));
+        }
+        "calculated_question" => {
+            fn hash_or_array(v: Option<&Value>) -> Vec<Value> {
+                match v {
+                    Some(Value::Array(a)) => a.clone(),
+                    Some(Value::Object(m)) => m.values().cloned().collect(),
+                    _ => Vec::new(),
+                }
+            }
+            let raw_formulas = hash_or_array(merged.get("formulas"));
+            let mut formulas = Vec::with_capacity(raw_formulas.len());
+            for f in raw_formulas {
+                let fs = match &f {
+                    Value::Object(m) => fetch_str(m, &["formula"], ""),
+                    other => val_to_string(other),
+                };
+                let trimmed: String = fs.chars().take(1025).collect();
+                formulas.push(json!({ "formula": trimmed }));
+            }
+            let raw_vars = hash_or_array(merged.get("variables"));
+            let mut vars = Vec::with_capacity(raw_vars.len());
+            let mut scales: HashMap<String, i64> = HashMap::new();
+            for v in raw_vars {
+                if let Value::Object(vm) = v {
+                    let name: String = fetch_str(&vm, &["name"], "").chars().take(1025).collect();
+                    let scale = ruby_to_i64(vm.get("scale"));
+                    scales.insert(name.clone(), scale);
+                    vars.push(json!({
+                        "name": name,
+                        "min": f64_val(ruby_to_f64(vm.get("min"))),
+                        "max": f64_val(ruby_to_f64(vm.get("max"))),
+                        "scale": scale,
+                    }));
+                }
+            }
+            q.insert("formulas".into(), Value::Array(formulas));
+            q.insert("variables".into(), Value::Array(vars));
+            q.insert(
+                "answer_tolerance".into(),
+                merged.get("answer_tolerance").cloned().unwrap_or(Value::Null),
+            );
+            q.insert(
+                "formula_decimal_places".into(),
+                Value::Number(ruby_to_i64(merged.get("formula_decimal_places")).into()),
+            );
+            for ans in &raw_answers {
+                let suggested = fetch_any(ans, &["id"]).map(|v| ruby_to_i64(Some(v)));
+                let id = assign_unique_id(suggested, &mut taken_ids);
+                let answer_val = ruby_to_f64(fetch_any(ans, &["answer_text", "answer"]));
+                let mut avars = Vec::new();
+                for av in hash_or_array(ans.get("variables")) {
+                    if let Value::Object(avm) = av {
+                        let name = fetch_str_enforced(&avm, &["name"], "", MAX_TEXT_BYTES)?;
+                        let fval = ruby_to_f64(avm.get("value"));
+                        let formatted = match scales.get(&name) {
+                            Some(&sc) if sc >= 0 => Value::String(format!("{:.*}", sc as usize, fval)),
+                            _ => f64_val(fval),
+                        };
+                        avars.push(json!({ "name": name, "value": formatted }));
+                    }
+                }
+                let mut m = Map::new();
+                m.insert("weight".into(), Value::Number(100.into()));
+                m.insert("variables".into(), Value::Array(avars));
+                m.insert("answer".into(), f64_val(answer_val));
+                m.insert("id".into(), Value::Number(id.into()));
+                parsed_answers.push(m);
+            }
+        }
         "text_only_question" => {
             q.insert("points_possible".into(), Value::Number(0.into()));
             parsed_answers = raw_answers;
         }
-        _ => unreachable!("question_type was checked against these arms"),
+        // `UnknownQuestion` / fallback `AnswerParser`: passes raw answers through unchanged.
+        _ => {
+            parsed_answers = raw_answers;
+        }
     }
 
     q.insert(
@@ -1158,19 +1253,32 @@ async fn add_existing_questions_action(
     course: &canvas_db::serializer_rows::Course,
     quiz: &canvas_db::quizzes_store::QuizRow,
     me: i64,
+    can_read_banks: bool,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let Some(raw_bank_id) = call.params.get("assessment_question_bank_id") else {
-        return Err(Fallback("quiz_questions existing_questions missing bank_id"));
+        if !can_read_banks {
+            return Ok(unauthorized(call));
+        }
+        return Ok(StatusCode::NO_CONTENT.into_response());
     };
     let Some(bank_id) = parse_id(raw_bank_id)? else {
-        return Ok(call.error(ApiError::NotFound));
+        if !can_read_banks {
+            return Ok(unauthorized(call));
+        }
+        return Ok(StatusCode::NO_CONTENT.into_response());
     };
     let Some(bank) = qdb::find_assessment_question_bank(pool, bank_id).await? else {
-        return Ok(call.error(ApiError::NotFound));
+        if !can_read_banks {
+            return Ok(unauthorized(call));
+        }
+        return Ok(StatusCode::NO_CONTENT.into_response());
     };
     if bank.workflow_state == "deleted" {
-        return Ok(call.error(ApiError::NotFound));
+        if !can_read_banks {
+            return Ok(unauthorized(call));
+        }
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
     // Authorize bank readability: same course, bookmarked by user, or inherited account bank.
@@ -1186,7 +1294,13 @@ async fn add_existing_questions_action(
         false
     };
     if !same_course && !bookmarked && !inherited {
-        return Err(Fallback("quiz_questions existing_questions bank scope"));
+        if !can_read_banks {
+            return Ok(unauthorized(call));
+        }
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    if (same_course || inherited) && !bookmarked && !can_read_banks {
+        return Ok(unauthorized(call));
     }
 
     // If bank has outcome alignments, fall back so `LearningOutcome.ensure_presence_in_context` runs.
@@ -1347,7 +1461,13 @@ async fn questions_create_action(
         return Ok(unauthorized(&call));
     }
     if call.params.get("existing_questions").is_some() {
-        return add_existing_questions_action(&call, &course, &quiz, me.unwrap_or(0)).await;
+        let u = me.map(canvas_policy::ids::UserId);
+        let cid = canvas_policy::ids::CourseId(course.id);
+        let can_read_banks = perm
+            .ask(|p| p.grants(&p.facts.courses[&cid], u, "read_question_banks"))
+            .await?;
+        return add_existing_questions_action(&call, &course, &quiz, me.unwrap_or(0), can_read_banks)
+            .await;
     }
 
     let mut incoming: Map<String, Value> = match call.params.value("question") {
@@ -1359,7 +1479,7 @@ async fn questions_create_action(
             }
             m
         }
-        _ => return Err(Fallback("quiz_questions create non-hash question param")),
+        Some(other) => return Err(Fallback::no_method_on("to_unsafe_h", other)),
     };
 
     let quiz_group_id = match incoming.get("quiz_group_id") {
@@ -1383,7 +1503,7 @@ async fn questions_create_action(
     if regrade_option(&incoming).is_some() {
         return Err(Fallback("quiz_questions create regrade_option"));
     }
-    process_incoming_question_html(&call, &mut incoming, true).await?;
+    process_incoming_question_html(&call, &mut incoming).await?;
     let qdata = build_question_data(&incoming, None, None, true, true)?;
     let now = call.ctx.clock.now_naive();
     let quiz_before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
@@ -1646,12 +1766,12 @@ async fn questions_update_action(
     let Some(existing) = qdb::find_active_quiz_question(pool, quiz.id, question_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if existing.workflow_state.as_deref() == Some("generated") {
-        return Err(Fallback("quiz_questions update generated question"));
-    }
+    let is_generated = existing.workflow_state.as_deref() == Some("generated");
 
-    let Some(Param::Hash(h)) = call.params.value("question") else {
-        return Err(Fallback("quiz_questions update missing question hash"));
+    let h = match call.params.value("question") {
+        Some(Param::Hash(h)) => h,
+        None | Some(Param::Null) => return Err(Fallback::nil_method("to_unsafe_h")),
+        Some(other) => return Err(Fallback::no_method_on("to_unsafe_h", other)),
     };
     let mut incoming = Map::new();
     for (k, v) in h {
@@ -1690,7 +1810,7 @@ async fn questions_update_action(
 
     // an existing assessment question isn't saved here, so `translate_links`
     // (which clones linked files) doesn't run: file links can stay
-    process_incoming_question_html(&call, &mut incoming, true).await?;
+    process_incoming_question_html(&call, &mut incoming).await?;
     let qdata = build_question_data(
         &incoming,
         prev_qdata_map,
@@ -1698,8 +1818,9 @@ async fn questions_update_action(
         true,
         true,
     )?;
-    // a text-only question has no assessment question to save either
+    // a text-only or generated question has no assessment question to save either
     let files_ok = existing_aq.is_some()
+        || is_generated
         || qdata.get("question_type").and_then(Value::as_str) == Some("text_only_question");
     if !files_ok {
         for_each_string(&Value::Object(qdata.clone()), &mut |s| {
@@ -1755,7 +1876,7 @@ async fn questions_update_action(
     .is_some();
 
     // Update or create linked AssessmentQuestion when editable (only runs in before_save, after validation)
-    let aq_row = if qq_locked || is_text_only {
+    let aq_row = if qq_locked || is_text_only || is_generated {
         existing_aq
     } else if let Some(aq) = existing_aq {
         let bank_title = match aq.assessment_question_bank_id {

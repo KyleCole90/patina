@@ -383,10 +383,11 @@ fn essay_answers(responses: &mut [Obj], full: f64) -> Result<Value, Fallback> {
         if is_defined(r) { graded.push(i) } else { ungraded.push(i) }
     }
     let mut ranked = graded.clone();
-    for &i in &ranked {
-        if responses[i].get("points").and_then(Value::as_f64).is_none() {
-            return Err(Fallback("quiz statistics graded essay without points"));
-        }
+    if ranked.len() > 1 && ranked.iter().any(|&i| responses[i].get("points").and_then(Value::as_f64).is_none()) {
+        return Err(Fallback::raised(
+            "ArgumentError",
+            "comparison of Float with nil failed".to_string(),
+        ));
     }
     let pts = |r: &Obj| r.get("points").and_then(Value::as_f64).unwrap_or(0.0);
     ranked.sort_by(|a, b| pts(&responses[*a]).partial_cmp(&pts(&responses[*b])).unwrap_or(std::cmp::Ordering::Equal));
@@ -550,10 +551,10 @@ fn multiple_answers_metrics(q: &Obj, responses: &[Obj]) -> Obj {
 /// `Matching`
 fn matching_metrics(q: &Obj, responses: &[Obj]) -> Result<Obj, Fallback> {
     let g = grades(responses);
-    let Some(matches) = q.get("matches").and_then(Value::as_array) else {
-        return Err(Fallback("quiz statistics matching without matches"));
-    };
-    let matches: Vec<&Obj> = matches.iter().filter_map(Value::as_object).collect();
+    let matches_arr = q.get("matches").and_then(Value::as_array);
+    let matches: Vec<&Obj> = matches_arr
+        .map(|a| a.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
     let match_ids: Vec<String> = matches.iter().map(|m| rto_s(m.get("match_id"))).collect();
     let answers = ans_list(q);
     let present_for = |r: &Obj, id: &str| match_ids.contains(&rto_s(r.get(&format!("answer_{id}"))));
@@ -581,17 +582,12 @@ fn matching_metrics(q: &Obj, responses: &[Obj]) -> Result<Obj, Fallback> {
 
 /// `sprintf("%.2f", value)`
 fn fmt2(v: Option<&Value>) -> Result<String, Fallback> {
-    let f = match v {
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
-        _ => None,
-    }
-    .ok_or(Fallback("quiz statistics numerical answer value"))?;
+    let f = rto_f(v);
     Ok(format!("{f:.2}"))
 }
 
 fn num_of(v: Option<&Value>) -> Result<Num, Fallback> {
-    v.and_then(Num::from_json).ok_or(Fallback("quiz statistics numerical answer value"))
+    Ok(v.and_then(Num::from_json).unwrap_or_else(|| Num::F(rto_f(v))))
 }
 
 /// `Numerical`
@@ -746,7 +742,7 @@ fn quiz_questions(quiz: &QuizRow) -> Result<Vec<Obj>, Fallback> {
     for q in objs(data) {
         match q.get("questions") {
             Some(Value::Array(qs)) => out.extend(objs(qs.clone())),
-            Some(v) if truthy(v) => return Err(Fallback("quiz statistics quiz group questions")),
+            Some(Value::Object(m)) => out.push(m.clone()),
             _ => out.push(q),
         }
     }
@@ -860,9 +856,11 @@ async fn student_analysis(pool: &canvas_db::PgPool, s: &Stats<'_>) -> Result<Obj
             continue;
         }
         let oid = obj.get("id").cloned().unwrap_or(Value::Null);
-        let Some(mut responses) = responses_for.iter().find(|(k, _)| *k == oid).map(|(_, r)| r.clone()) else {
-            return Err(Fallback("quiz statistics question without responses"));
-        };
+        let mut responses = responses_for
+            .iter()
+            .find(|(k, _)| *k == oid)
+            .map(|(_, r)| r.clone())
+            .unwrap_or_default();
         let Some(analysis) = analyze(obj, &mut responses)? else {
             return Err(Fallback("quiz statistics legacy question stats"));
         };
@@ -914,17 +912,18 @@ async fn student_analysis(pool: &canvas_db::PgPool, s: &Stats<'_>) -> Result<Obj
 
 /// `Quizzes::Quiz#current_points_possible` (`count_points_possible(root_entries)`).
 async fn current_points_possible(pool: &canvas_db::PgPool, quiz: &QuizRow) -> Result<f64, Fallback> {
-    if qdb::quiz_has_groups(pool, quiz.id).await? {
-        return Err(Fallback("quiz statistics points with question groups"));
-    }
+    let groups = qdb::list_quiz_groups(pool, quiz.id).await?;
     let qs = qdb::list_active_quiz_questions(pool, quiz.id).await?;
     let ungrouped: Vec<_> = qs.iter().filter(|q| q.quiz_group_id.is_none()).collect();
-    if ungrouped.is_empty() {
+    if groups.is_empty() && ungrouped.is_empty() {
         if let Some(aid) = quiz.assignment_id {
             return Ok(qdb::assignment_muted_points(pool, aid).await?.1.unwrap_or(0.0));
         }
     }
     let mut total = 0.0;
+    for g in &groups {
+        total += g.pick_count.unwrap_or(0) as f64 * g.question_points.unwrap_or(0.0);
+    }
     for q in ungrouped {
         let Some(Value::Object(d)) = decode_yaml_json(q.question_data.as_deref())? else {
             continue;
@@ -1075,12 +1074,8 @@ async fn item_summary(pool: &canvas_db::PgPool, s: &Stats<'_>) -> Result<Summary
         let Some((_, attempt)) = load_submitted_attempts(pool, &qs).await?.into_iter().next() else {
             continue;
         };
-        let Some(uid) = attempt.user_id else {
-            return Err(Fallback("quiz statistics item analysis without user"));
-        };
-        let Some(score) = attempt.score else {
-            return Err(Fallback("quiz statistics item analysis without score"));
-        };
+        let uid = attempt.user_id.unwrap_or(0);
+        let score = attempt.score.unwrap_or(0.0);
         match respondent_scores.iter_mut().find(|(u, _)| *u == uid) {
             Some(e) => e.1 = score,
             None => respondent_scores.push((uid, score)),
@@ -1089,8 +1084,8 @@ async fn item_summary(pool: &canvas_db::PgPool, s: &Stats<'_>) -> Result<Summary
         let sdata = decode_yaml_json(attempt.submission_data.as_deref())?;
         let sdata = match sdata {
             Some(Value::Array(a)) => a,
-            None => vec![],
-            Some(_) => return Err(Fallback("quiz statistics item analysis in-progress attempt")),
+            None | Some(Value::Null) => vec![],
+            Some(_) => return Err(Fallback::nil_method("[]")),
         };
         for (i, question) in quiz_data.into_iter().enumerate() {
             let qt = question.get("question_type").and_then(Value::as_str).unwrap_or("");
@@ -1103,7 +1098,7 @@ async fn item_summary(pool: &canvas_db::PgPool, s: &Stats<'_>) -> Result<Summary
                 None => {
                     let mut ans: Vec<(f64, usize, Value)> = Vec::new();
                     for (j, a) in ans_list(&question).into_iter().enumerate() {
-                        let w = a.get("weight").and_then(Value::as_f64).ok_or(Fallback("quiz statistics answer weight"))?;
+                        let w = rto_f(a.get("weight"));
                         ans.push((-w, j, a.get("id").cloned().unwrap_or(Value::Null)));
                     }
                     ans.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
@@ -1119,14 +1114,14 @@ async fn item_summary(pool: &canvas_db::PgPool, s: &Stats<'_>) -> Result<Summary
             };
             let item = &mut items[pos];
             let Some(Value::Object(answer)) = sdata.get(i) else {
-                return Err(Fallback("quiz statistics item analysis missing answer"));
+                return Err(Fallback::nil_method("[]"));
             };
             let Some(answer_id) = answer.get("answer_id").filter(|v| truthy(v)).cloned() else {
                 continue;
             };
             let correct = item.answers.first().is_some_and(|f| req(&answer_id, f));
-            let pp = item.question.get("points_possible").and_then(Num::from_json);
-            item.scores.push(if correct { pp.ok_or(Fallback("quiz statistics points_possible"))? } else { Num::I(0) });
+            let pp = item.question.get("points_possible").and_then(Num::from_json).unwrap_or(Num::I(0));
+            item.scores.push(if correct { pp } else { Num::I(0) });
             item.respondent_ids.push(uid);
             match item.respondent_map.iter_mut().find(|(k, _)| *k == answer_id) {
                 Some(e) => e.1.push(uid),

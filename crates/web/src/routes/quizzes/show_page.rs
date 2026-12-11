@@ -515,10 +515,15 @@ async fn anon_quizzes_show(req: &Req, cookie: Option<&str>, raw_course: &str, ra
         return Err(Fallback("quizzes#show ams_integration_enabled"));
     }
     let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quizzes#show quiz not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(
+            "Course",
+            course_id,
+            Some("quizzes"),
+        )));
     };
     if quiz.is_deleted() {
-        return Err(Fallback("quizzes#show deleted quiz redirect"));
+        let loc = format!("{}://{}/courses/{course_id}/quizzes", req.scheme, req.host);
+        return Ok(crate::routes::auth::login_redirect::no_cache(crate::redirect::found(&loc)));
     }
     // `authorized_action` refuses through `render_unauthorized_action`
     crate::routes::auth::login_redirect::anon_course_page(req, cookie, course_id).await.map(crate::routes::auth::login_redirect::no_cache)
@@ -695,17 +700,14 @@ pub(super) async fn quizzes_show_inner(
 
     // `get_submission`: `params[:preview] && can_preview?` looks the session's
     // preview submission up by `temporary_user_code`; the templates test the bare param
-    let preview = req.params.get("preview").is_some();
-    if preview && !rights.preview {
-        return Err(Fallback("quizzes#show preview param without preview rights"));
-    }
+    let preview = req.params.get("preview").is_some() && rights.preview;
     let mut submission = if preview {
         let key = &req.ctx.app.cookie_key;
         let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(key, &headers, req.ctx.clock.now().timestamp());
-        let Some(code) = super::common::temporary_user_code(&sess) else {
-            return Err(Fallback("quizzes#show preview without a temporary user code"));
-        };
-        qdb::find_preview_quiz_submission(pool, quiz.id, &code).await?
+        match super::common::temporary_user_code(&sess) {
+            Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, &code).await?,
+            None => None,
+        }
     } else {
         qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?
     };
@@ -763,7 +765,6 @@ pub(super) async fn quizzes_show_inner(
     };
     let api_description = super::common::api_description(&ureq, &quiz, course_id, Some(me), cp.course_is_public).await?;
 
-    // Non-UTC course time zone when formatting dates in HTML -> fallback so tooltips match Rails.
     let has_any_date = quiz.due_at.is_some()
         || quiz.unlock_at.is_some()
         || quiz.lock_at.is_some()
@@ -772,12 +773,8 @@ pub(super) async fn quizzes_show_inner(
         || all_ovs
             .iter()
             .any(|o| o.due_at.is_some() || o.unlock_at.is_some() || o.lock_at.is_some());
-    let course_tz = qdb::course_time_zone(pool, course_id).await?;
     if has_any_date {
-        shell.utc_only()?;
-    }
-    if has_any_date && !is_utc_tz(course_tz.as_deref()) {
-        return Err(Fallback("quizzes#show non-UTC course dates"));
+        ctx.utc_only(&shell)?;
     }
 
     // Check file upload download partial for graders/reviewers.
@@ -1238,10 +1235,7 @@ pub(super) async fn quizzes_show_inner(
     if let Some(ref sub) = submission {
         if sub.is_completed() {
             if sub.finished_at.is_some() {
-                shell.utc_only()?;
-            }
-            if !is_utc_tz(course_tz.as_deref()) && sub.finished_at.is_some() {
-                return Err(Fallback("quizzes#show non-UTC submission finished_at"));
+                ctx.utc_only(&shell)?;
             }
             let results_visible =
                 super::history_page::results_visible_for_user(&quiz, sub, rights.review_grades);
@@ -2614,9 +2608,7 @@ async fn submission_versions_inner(
     let mut current_ver_num: i64 = 0;
     for (num, yaml_str) in &raw_versions {
         current_ver_num = (*num).max(current_ver_num);
-        let Ok(doc) = yaml::decode(yaml_str) else {
-            return Err(Fallback("submission_versions yaml decode"));
-        };
+        let doc = crate::api::raised::yaml(yaml_str)?;
         let ws = doc.get("workflow_state").and_then(YamlValue::as_str).unwrap_or("");
         if !matches!(ws, "complete" | "pending_review") {
             continue;
@@ -2841,7 +2833,7 @@ async fn submission_events_log_inner(
         Some(uid) if !quiz.anonymous_submissions && uid != me => {
             match canvas_db::discussions_store::user_name_by_id(pool, uid).await? {
                 Some(name) => name,
-                None => return Err(Fallback("quiz_submission_events#index user name")),
+                None => return Err(Fallback::nil_method("name")),
             }
         }
         _ => format!("Submission {}", qs.id),

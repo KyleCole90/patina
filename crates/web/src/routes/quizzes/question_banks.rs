@@ -51,7 +51,7 @@ use super::edit_page::{
     render_form_answer_template, render_form_question_template, render_move_handle,
 };
 use super::questions_crud::{build_question_data_pub, param_to_json_pub};
-use super::show_page::{datetime_string_utc, html_escape, is_utc_tz, masked_csrf_token};
+use super::show_page::{datetime_string_utc, html_escape, masked_csrf_token};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page as ApiPage, Param};
 use crate::page::nav;
@@ -743,17 +743,25 @@ fn render_bank_item_html(
 async fn user_banks_index_html(req: Req, raw_id: &str) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
     let me = shell.user.id;
+    let pool = req.ctx.app.db.default_pool();
     if parse_id(raw_id)? != Some(me) {
-        return Err(Fallback("question_banks#index another user's html"));
+        let Some(uid) = crate::api::find::user_id(pool, shell.root.id, Some(me), raw_id).await? else {
+            return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+                legacy_math: true,
+                ..Default::default()
+            }));
+        };
+        if uid != me {
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+                legacy_math: true,
+                ..crate::page::error_pages::ErrorAt::new("User", uid, Some("question_banks"))
+            }));
+        }
     }
-    if req.params.get("include_bookmarked").is_some()
-        || req.params.get("inherited").is_some()
-        || req.params.get("managed").is_some()
-    {
+    if req.params.get("managed") == Some("1") {
         return Err(Fallback("question_banks#index filtered html"));
     }
     shell.utc_only()?;
-    let pool = req.ctx.app.db.default_pool();
     let mut banks = qdb::list_bookmarked_banks_for_user(pool, me).await?;
     let mut seen = HashSet::new();
     banks.retain(|b| seen.insert(b.id));
@@ -787,7 +795,7 @@ async fn user_banks_index_html(req: Req, raw_id: &str) -> Result<Response, Fallb
         let prefix = match (b.context_type.as_deref(), b.context_id) {
             (Some("Course"), Some(id)) => format!("/courses/{id}"),
             (Some("Account"), Some(id)) => format!("/accounts/{id}"),
-            _ => return Err(Fallback("question_banks#index bookmarked bank context")),
+            _ => continue,
         };
         let cnt = counts.get(&b.id).copied().unwrap_or(0);
         // (`context == @context` never holds: no edit or delete links)
@@ -847,10 +855,7 @@ async fn banks_index_html_inner(
             ..Default::default()
         })
     })?;
-    if req.params.get("include_bookmarked").is_some()
-        || req.params.get("inherited").is_some()
-        || req.params.get("managed").is_some()
-    {
+    if req.params.get("managed") == Some("1") {
         return Err(Fallback("question_banks#index filtered html"));
     }
 
@@ -898,18 +903,45 @@ async fn banks_index_html_inner(
         )
         .await;
     }
-    let ctx_tz = if kind == BankCtxKind::Course {
-        qdb::course_time_zone(pool, ctx_id).await?
+    if let Some(ref c) = course_ctx {
+        c.utc_only(&shell)?;
     } else {
-        None
-    };
-    shell.utc_only()?;
-    let eff_tz = shell.user.time_zone.as_deref().or(ctx_tz.as_deref());
-    if !is_utc_tz(eff_tz) {
-        return Err(Fallback("question_banks#index non-utc timezone"));
+        shell.utc_only()?;
     }
 
     let mut banks = qdb::list_active_banks_for_context(pool, kind.db_type(), ctx_id).await?;
+    if req.params.get("include_bookmarked") == Some("1") {
+        let bm = qdb::list_bookmarked_banks_for_user(pool, me).await?;
+        banks.extend(bm);
+    }
+    if req.params.get("inherited") == Some("1") {
+        let acct_ids = match kind {
+            BankCtxKind::Course => {
+                let c_row = canvas_db::serializer_rows::courses(pool, &[ctx_id]).await?;
+                match c_row.first() {
+                    Some(c) => qdb::account_chain_for_ip_filters(pool, c.account_id)
+                        .await?
+                        .into_iter()
+                        .map(|a| a.id)
+                        .collect(),
+                    None => Vec::new(),
+                }
+            }
+            BankCtxKind::Account => qdb::account_chain_for_ip_filters(pool, ctx_id)
+                .await?
+                .into_iter()
+                .filter(|a| a.id != ctx_id)
+                .map(|a| a.id)
+                .collect(),
+            BankCtxKind::User => Vec::new(),
+        };
+        if !acct_ids.is_empty() {
+            let inh = qdb::list_active_banks_for_accounts(pool, &acct_ids).await?;
+            banks.extend(inh);
+        }
+    }
+    let mut seen_ids = HashSet::new();
+    banks.retain(|b| seen_ids.insert(b.id));
     banks.sort_by(|a, b| {
         let ta = a.title.as_deref().unwrap_or("\u{ffff}").to_lowercase();
         let tb = b.title.as_deref().unwrap_or("\u{ffff}").to_lowercase();
@@ -983,10 +1015,16 @@ async fn banks_index_html_inner(
     for b in &banks {
         let cnt = counts.get(&b.id).copied().unwrap_or(0);
         let bm = bookmarked_ids.contains(&b.id);
+        let same = b.context_type.as_deref() == Some(kind.db_type()) && b.context_id == Some(ctx_id);
+        let b_prefix = match (b.context_type.as_deref(), b.context_id) {
+            (Some("Course"), Some(id)) => format!("/courses/{id}"),
+            (Some("Account"), Some(id)) => format!("/accounts/{id}"),
+            _ => prefix.clone(),
+        };
         body.push_str(&render_bank_item_html(
             Some(b),
-            &prefix,
-            true,
+            &b_prefix,
+            same,
             bm,
             can_manage_any,
             can_update,
@@ -1331,9 +1369,6 @@ async fn bank_show_html_inner(
         return Err(not_found());
     };
     let bank_id = bank.id;
-    if bank.workflow_state == "deleted" {
-        return Err(Fallback("question_banks#show deleted bank"));
-    }
 
     // the `js_env` calls (and `rce_js_env`) run before `authorized_action`
     let now = req.ctx.clock.now_naive();

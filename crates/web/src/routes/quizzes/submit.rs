@@ -291,9 +291,6 @@ async fn guard_completion(
     {
         return Err(Fallback("quiz submit outcome alignments"));
     }
-    if qs.end_at.is_some() {
-        return Err(Fallback("quiz submit timed submission"));
-    }
     Ok(tags)
 }
 
@@ -397,6 +394,11 @@ async fn complete(
 
     // `submission_data[:attempt] == attempt` (backups store it as an Integer)
     let same_attempt = stored.get("attempt").and_then(Value::as_i64) == Some(i64::from(attempt));
+    let overdue = matches!(mode, Completion::Web)
+        && qs.end_at.is_some_and(|e| {
+            let cutoff = now - chrono::TimeDelta::minutes(5);
+            e < cutoff && !quiz.disable_timer_autosubmission
+        });
     let (snap, params_hash, event) = match mode {
         Completion::Outstanding | Completion::OutstandingCompleted => (None, stored, None),
         Completion::Api => {
@@ -408,10 +410,11 @@ async fn complete(
         }
         Completion::Web => {
             let snap = yaml::encode(&params_yaml(&sanitized));
-            let mut params_hash = if same_attempt { stored } else { Map::new() };
-            deep_merge(&mut params_hash, sanitized);
-            let event = question_answered_event(&quiz_data_yaml, &params_hash)?;
-            (Some(snap), params_hash, event)
+            let mut merged = if same_attempt { stored.clone() } else { Map::new() };
+            deep_merge(&mut merged, sanitized);
+            let event = question_answered_event(&quiz_data_yaml, &merged)?;
+            let grade_params = if overdue { stored } else { merged };
+            (Some(snap), grade_params, event)
         }
     };
     let survey = matches!(quiz.quiz_type.as_deref(), Some("survey" | "graded_survey"));
@@ -509,14 +512,6 @@ async fn complete(
             instance: sg::QuizSubmissionInstance::Found,
         };
         let before_state = qdb::submission_workflow_state(pool, aid, user_id).await?;
-        // In Rails, `after_save :save_assignment_submission` runs `ScoreStatisticsGenerator`
-        // before `after_update :grade_submission!` transitions `workflow_state` to `graded`,
-        // running `ScoreStatisticsGenerator` a second time (which advances `score_statistics_id_seq`).
-        if before_state.as_deref() != Some("graded") && qs.workflow_state != grade.workflow_state {
-            canvas_db::score_statistics::update(pool, course.id, now)
-                .await
-                .map_err(Fallback::after_write)?;
-        }
         // `update_final_score`'s `multiple_module_actions`, inline outside production
         let sub = crate::routes::modules::module_action::with_module_actions(
             ctx,
@@ -580,7 +575,7 @@ pub(super) async fn kept_score(
     for (_, raw) in versions {
         let v = crate::api::raised::yaml(&raw)?;
         let Value::Object(m) = super::common::yaml_to_json(&v) else {
-            return Err(Fallback("quiz submission version YAML"));
+            continue;
         };
         let att = m.get("attempt").and_then(Value::as_i64).unwrap_or(0);
         if scores.iter().any(|(a, _)| *a == att) {

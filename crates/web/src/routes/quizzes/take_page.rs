@@ -312,7 +312,7 @@ fn decorate_submission_question(
     shuffle_answers: bool,
 ) -> Result<(), Fallback> {
     let Some(obj) = q.as_object_mut() else {
-        return Err(Fallback("generate_submission non-object question"));
+        return Err(Fallback::nil_method("[]"));
     };
     let qtype = obj
         .get("question_type")
@@ -536,9 +536,6 @@ async fn quizzes_take_post_action(
     }
     english(&call, lang.as_deref()).await?;
 
-    if call.params.get("force_user").is_some() {
-        return Err(Fallback("quizzes#take POST preview or special param"));
-    }
     let preview_param = call.params.get("preview").map(str::to_string);
 
     let course = match find_course(&call, &raw_course_id).await? {
@@ -566,7 +563,8 @@ async fn quizzes_take_post_action(
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
+    super::common::load_observer_context(pool, course.id, Some(me), &mut cp).await?;
 
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
@@ -1022,13 +1020,7 @@ async fn quizzes_take_get_inner(
         (Some(tl), Some(started), Some(end)) if end - started < TimeDelta::minutes(i64::from(tl))
     );
 
-    // Non-UTC timezone formatting fallback if we have dates to display
-    shell.utc_only()?;
-    let course_tz = qdb::course_time_zone(pool, course_id).await?;
-    let user_tz = shell.user.time_zone.as_deref().or(course_tz.as_deref());
-    if !is_utc_tz(user_tz) {
-        return Err(Fallback("quizzes#take non-utc timezone"));
-    }
+    ctx.utc_only(&shell)?;
 
     // `user_content(..., location: "quiz_submission_#{@submission.id}")`
     let ureq = crate::user_content::Req {

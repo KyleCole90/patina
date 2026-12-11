@@ -276,6 +276,8 @@ async fn student_sees_quiz(
     student_cp.manage_assignments_edit = false;
     student_cp.manage_assignments_add = false;
     student_cp.read_as_admin = false;
+    student_cp.user_is_observer = false;
+    student_cp.observer_loaded = true;
     Ok(quiz_visible_to_user(&l.quiz, &student_cp, Some(student), &q_ovs, &ov_students, &secs)?)
 }
 
@@ -412,8 +414,8 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
         return Err(Fallback::nil_method("model"));
     };
     let mut ver = match crate::api::raised::yaml(raw)? {
-        Yaml::Hash(e) => e,
-        _ => return Err(Fallback("quiz submission version YAML")),
+        Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e) => e,
+        _ => return Err(Fallback::nil_method("submission_data")),
     };
     let ver_attempt = yaml_i64(hash_get(&ver, "attempt"));
     if ver_attempt != qs.attempt.map(i64::from) || !qs.is_completed() {
