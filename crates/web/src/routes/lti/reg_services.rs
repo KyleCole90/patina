@@ -32,7 +32,7 @@ use super::settings::{
 };
 use crate::api::Fallback;
 use crate::routes::auth::redis_client::RedisClient;
-use crate::routes::dev_keys::{input::valid_url, lti_config, scopes};
+use crate::routes::dev_keys::{lti_config, scopes};
 
 /// `TokenScopes::ALL_LTI_SCOPES` (`LTI_SCOPES.keys + LTI_HIDDEN_SCOPES.keys`).
 pub(super) const ALL_LTI_SCOPES: &[&str] = &[
@@ -113,6 +113,33 @@ pub(super) fn invalidate_navigation_cache(
     let ts = updated_at.and_utc().timestamp();
     let k = format!("lti_navigation_cache/{acct_gid}/{ts}");
     let _ = r.cmd(&["DEL", &k]);
+}
+
+/// `ActiveRecord::RecordInvalid` from `create!` or `save!`: the record's
+/// errors in the order `errors.add` ran, as (attribute, message, type).
+/// `rescue_action_in_api` renders it 422 with no `ErrorReport`.
+#[derive(Debug)]
+pub(super) struct Invalid(pub Vec<(&'static str, String, String)>);
+
+impl Invalid {
+    /// `Api::Errors::Reporter.to_hash`.
+    pub(super) fn to_hash(&self) -> Value {
+        let list: Vec<Value> = self
+            .0
+            .iter()
+            .map(|(a, m, t)| json!({ "field": if *a == "base" { Value::Null } else { json!(a) }, "message": m, "error_code": t }))
+            .collect();
+        json!({ "errors": list })
+    }
+
+    pub(super) fn render(&self, call: &crate::api::Call) -> axum::response::Response {
+        call.error(crate::api::ApiError::Json(axum::http::StatusCode::UNPROCESSABLE_ENTITY, self.to_hash()))
+    }
+}
+
+/// `errors.add(attr, "message")`: a string message is its own type.
+fn added(attr: &'static str, message: &str) -> (&'static str, String, String) {
+    (attr, message.to_string(), message.to_string())
 }
 
 const PRIVACY_LEVELS: &[&str] = &["anonymous", "name_only", "email_only", "public"];
@@ -211,6 +238,117 @@ fn supported_message_type(placement: Option<&str>, message_type: Option<&str>) -
         "LtiResourceLinkRequest" => RLR_PLACEMENTS.contains(&pl),
         "LtiDeepLinkingRequest" => DL_PLACEMENTS.contains(&pl),
         _ => false,
+    }
+}
+
+/// `Lti::ResourcePlacement.supported_message_type?` on a placement hash's
+/// raw values.
+fn supported_message_type_value(placement: Option<&Value>, message_type: Option<&Value>) -> Result<bool, Fallback> {
+    if is_blank(message_type) {
+        return Ok(true);
+    }
+    if is_blank(placement) {
+        return Ok(false);
+    }
+    let Some(pl) = placement.and_then(Value::as_str) else {
+        // `placement.to_sym`
+        let recv = match placement {
+            Some(Value::Bool(true)) => "true".to_string(),
+            Some(Value::Number(n)) if n.is_f64() => "an instance of Float".into(),
+            Some(Value::Number(_)) => "an instance of Integer".into(),
+            Some(Value::Array(_)) => "an instance of Array".into(),
+            _ => "an instance of ActiveSupport::HashWithIndifferentAccess".into(),
+        };
+        return Err(Fallback::raised("NoMethodError", format!("undefined method 'to_sym' for {recv}")));
+    };
+    if !ALL_PLACEMENTS.contains(&pl) {
+        return Ok(false);
+    }
+    // `PLACEMENTS_BY_MESSAGE_TYPE[message_type.to_s]`: only the two strings name a list
+    let Some(mt) = message_type.and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    Ok(supported_message_type(Some(pl), Some(mt)))
+}
+
+/// Ruby's `to_s` of a JSON value, as string interpolation prints it.
+pub(super) fn ruby_to_s(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => super::schema::ruby_s(other),
+    }
+}
+
+/// The `scopes` column for `scopes`: NULL for none, else Psych's dump,
+/// for a scope `all_scopes` lacks too.
+pub(super) fn scopes_yaml(list: &[String]) -> Option<String> {
+    scopes::dump(list).unwrap_or_else(|| {
+        let seq = list.iter().cloned().map(canvas_core::yaml::Value::Str).collect();
+        Some(canvas_core::yaml::encode(&canvas_core::yaml::Value::Array(seq)))
+    })
+}
+
+/// `ActiveModel::Type::String#cast` of a JSON value assigned to a string
+/// attribute: `nil` stays `nil`, `true`/`false` become `"t"`/`"f"`, the rest
+/// `to_s`.
+pub(super) fn ar_string(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => None,
+        Value::Bool(true) => Some("t".into()),
+        Value::Bool(false) => Some("f".into()),
+        other => Some(ruby_to_s(other)),
+    }
+}
+
+/// `raise ArgumentError, "Invalid overlay parameters: #{errors.to_json}"`.
+fn invalid_overlay(errors: &[String]) -> Fallback {
+    Fallback::raised("ArgumentError", format!("Invalid overlay parameters: {}", crate::api::json::escape_html_entities(&json!(errors).to_string())))
+}
+
+/// `raise Lti::ContextExternalToolErrors, tool.errors` (unrescued):
+/// "Error creating ContextExternalTool: " and the errors' `full_messages`.
+fn context_external_tool_errors(errs: &Map<String, Value>) -> Fallback {
+    let mut full = Vec::new();
+    if let Some(Value::Object(by_attr)) = errs.get("errors") {
+        for (attr, list) in by_attr {
+            for err in list.as_array().into_iter().flatten() {
+                let message = err.get("message").and_then(Value::as_str).unwrap_or_default();
+                full.push(format!("{} {message}", humanize(attr)));
+            }
+        }
+    }
+    Fallback::raised("Lti::ContextExternalToolErrors", format!("Error creating ContextExternalTool: {}", full.join(", ")))
+}
+
+/// `String#humanize` of an attribute name: `consumer_key` is "Consumer key".
+fn humanize(attr: &str) -> String {
+    let words = attr.trim_end_matches("_id").replace('_', " ");
+    let mut c = words.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// A string-array attribute's cast of a JSON value: each element as a
+/// string column casts it, a lone value as a one-element list.
+fn string_list(v: &Value) -> Vec<String> {
+    match v {
+        Value::Array(a) => a.iter().map(|x| ar_string(x).unwrap_or_default()).collect(),
+        Value::Null => Vec::new(),
+        other => ar_string(other).into_iter().collect(),
+    }
+}
+
+/// `ActiveModel::Type::Boolean#cast`: nil for nil or "", false for Rails'
+/// false values, true for anything else.
+fn ar_boolean(v: &Value) -> Option<bool> {
+    match v {
+        Value::Null => None,
+        Value::Bool(b) => Some(*b),
+        Value::String(s) if s.is_empty() => None,
+        Value::String(s) => Some(!matches!(s.as_str(), "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF")),
+        // `FALSE_VALUES.include?` compares with `==`: 0.0 is 0
+        Value::Number(n) => Some(n.as_f64() != Some(0.0)),
+        _ => Some(true),
     }
 }
 
@@ -490,19 +628,20 @@ impl PreparedToolConfig {
     }
 
     fn apply_patch(&mut self, patch: &Map<String, Value>) -> Result<(), Fallback> {
-        fn opt_str(v: &Value, field: &'static str) -> Result<Option<String>, Fallback> {
-            match v {
-                Value::Null => Ok(None),
-                Value::String(s) => Ok(Some(s.clone())),
-                _ => Err(Fallback(field)),
-            }
+        // a string column casts any value (`ActiveModel::Type::String`)
+        fn opt_str(v: &Value, _field: &'static str) -> Result<Option<String>, Fallback> {
+            Ok(ar_string(v))
         }
+        // a string array column casts each scalar element the same way
         fn str_arr(v: &Value, field: &'static str) -> Result<Vec<String>, Fallback> {
             match v {
                 Value::Null => Ok(Vec::new()),
                 Value::Array(a) => a
                     .iter()
-                    .map(|x| x.as_str().map(str::to_string).ok_or(Fallback(field)))
+                    .map(|x| match x {
+                        Value::String(_) | Value::Number(_) | Value::Bool(_) => Ok(ar_string(x).unwrap_or_default()),
+                        _ => Err(Fallback(field)),
+                    })
                     .collect(),
                 _ => Err(Fallback(field)),
             }
@@ -573,13 +712,17 @@ impl PreparedToolConfig {
         Ok(())
     }
 
-    fn clean_and_validate(&mut self) -> Result<(), Fallback> {
-        // 1. before_validation :set_redirect_uris
+    /// `Lti::ToolConfiguration` `create!`/`save!`: its `before_validation`
+    /// cleaners, then its validations in Rails' order. `Ok(Err(..))` is the
+    /// `RecordInvalid` it raises.
+    fn clean_and_validate(&mut self) -> Result<Result<(), Invalid>, Fallback> {
+        // 1. before_validation :set_redirect_uris (`[nil]` without a target_link_uri,
+        // which the schema then refuses)
+        let mut nil_redirect = false;
         if self.redirect_uris.is_empty() {
-            if let Some(t) = &self.target_link_uri {
-                self.redirect_uris = vec![t.clone()];
-            } else {
-                return Err(Fallback("tool_config redirect_uris empty with nil target_link_uri"));
+            match &self.target_link_uri {
+                Some(t) => self.redirect_uris = vec![t.clone()],
+                None => nil_redirect = true,
             }
         }
         // 2. before_validation :remove_placements_from_launch_settings
@@ -631,56 +774,70 @@ impl PreparedToolConfig {
             }
         }
 
-        // 4. Validations (fail before any write -> fallback to Rails for RecordInvalid)
+        // 4. validate_configuration
+        let mut errors = Vec::new();
         let has_jwk = !is_blank(self.public_jwk.as_ref());
         let has_jwk_url = self.public_jwk_url.as_deref().is_some_and(|s| !blank_str(s));
         if !has_jwk && !has_jwk_url {
-            return Err(Fallback("tool_config missing public_jwk and public_jwk_url"));
+            errors.push(added("lti_key", "tool configuration must have public jwk or public jwk url"));
         }
-        if let Some(jwk) = &self.public_jwk {
-            if !Schema::PublicJwk.validation_errors(jwk, false).is_empty() {
-                return Err(Fallback("tool_config invalid public_jwk"));
+        if let Some(jwk) = self.public_jwk.as_ref().filter(|_| has_jwk) {
+            for err in Schema::PublicJwk.simple_validation_errors(jwk) {
+                errors.push(added("configuration", &err));
             }
         }
-        let internal = self.internal_lti_configuration();
-        let mut compacted = internal.clone();
+        let mut compacted = self.internal_lti_configuration();
+        if nil_redirect {
+            compacted.insert("redirect_uris".into(), json!([null]));
+        }
         compacted.retain(|_, v| !v.is_null());
-        if !Schema::InternalLtiConfiguration.validation_errors(&Value::Object(compacted), false).is_empty() {
-            return Err(Fallback("tool_config fails InternalLtiConfiguration schema"));
+        for err in Schema::InternalLtiConfiguration.simple_validation_errors(&Value::Object(compacted)) {
+            errors.push(added("configuration", &err));
         }
+        // validate_placements
         for pl in &self.placements {
-            let Some(m) = pl.as_object() else {
-                return Err(Fallback("tool_config non-object placement"));
+            let (name, mt) = match pl {
+                Value::Object(m) => (m.get("placement").cloned(), m.get("message_type").cloned()),
+                // `String#[]`: the key itself when the string contains it
+                Value::String(t) => {
+                    let sub = |k: &str| t.contains(k).then(|| Value::String(k.to_string()));
+                    (sub("placement"), sub("message_type"))
+                }
+                Value::Null => return Err(Fallback::nil_method("[]")),
+                Value::Bool(b) => {
+                    return Err(Fallback::raised("NoMethodError", format!("undefined method '[]' for {b}")));
+                }
+                Value::Number(n) if n.is_f64() => {
+                    return Err(Fallback::raised("NoMethodError", "undefined method '[]' for an instance of Float".into()));
+                }
+                Value::Number(_) | Value::Array(_) => {
+                    return Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()));
+                }
             };
-            let name = m.get("placement").and_then(Value::as_str);
-            let mt = m.get("message_type").and_then(Value::as_str);
-            if !supported_message_type(name, mt) {
-                return Err(Fallback("tool_config unsupported placement message_type"));
+            if !supported_message_type_value(name.as_ref(), mt.as_ref())? {
+                let s = |v: Option<&Value>| v.map_or(String::new(), ruby_to_s);
+                errors.push(added(
+                    "placements",
+                    &format!("Placement {} does not support message type {}", s(name.as_ref()), s(mt.as_ref())),
+                ));
             }
         }
+        // validate_oidc_initiation_urls: the first url `validate_url`
+        // raises on stops the loop
         if let Value::Object(urls) = &self.oidc_initiation_urls {
             for v in urls.values() {
-                let Some(u) = v.as_str() else {
-                    return Err(Fallback("tool_config non-string oidc_initiation_urls value"));
-                };
-                valid_url(u)?;
+                match v {
+                    Value::String(u) => {
+                        if url_any_scheme(u)?.is_none() {
+                            errors.push(added("configuration", "oidc_initiation_urls must be valid urls"));
+                            break;
+                        }
+                    }
+                    _ => errors.push(added("configuration", "oidc_initiation_urls must be strings")),
+                }
             }
         }
-        // Column length checks matching Postgres varchar limits
-        for (val, max) in [
-            (self.title.as_deref(), 255usize),
-            (self.description.as_deref(), 4000),
-            (self.target_link_uri.as_deref(), 4000),
-            (self.domain.as_deref(), 4000),
-            (self.tool_id.as_deref(), 255),
-            (self.public_jwk_url.as_deref(), 4000),
-            (self.oidc_initiation_url.as_deref(), 4000),
-        ] {
-            if val.is_some_and(|s| s.chars().count() > max) {
-                return Err(Fallback("tool_config column exceeds varchar limit"));
-            }
-        }
-        Ok(())
+        Ok(if errors.is_empty() { Ok(()) } else { Err(Invalid(errors)) })
     }
 
     fn internal_lti_configuration(&self) -> Map<String, Value> {
@@ -802,8 +959,8 @@ impl PreparedDevKey {
         public_jwk_url: Option<String>,
         redirect_uris: Vec<String>,
         scopes_in: Vec<String>,
-    ) -> Result<Self, Fallback> {
-        let mut p = validate_and_prepare_dk(
+    ) -> Result<Result<Self, Invalid>, Fallback> {
+        let mut p = match validate_and_prepare_dk(
             name,
             icon_url,
             oidc_initiation_url,
@@ -814,12 +971,15 @@ impl PreparedDevKey {
             false,
             None,
             true,
-        )?;
+        )? {
+            Ok(p) => p,
+            Err(invalid) => return Ok(Err(invalid)),
+        };
         p.email = email;
         p.notes = notes;
         p.test_cluster_only = test_cluster_only;
         p.client_credentials_audience = client_credentials_audience;
-        Ok(p)
+        Ok(Ok(p))
     }
 }
 
@@ -833,6 +993,20 @@ fn dedup_strings(list: Vec<String>) -> Vec<String> {
     seen
 }
 
+/// `CanvasHttp.validate_url(value, allowed_schemes: nil)`: the value
+/// `validates_as_url` writes back, or `None` where it adds an error.
+fn url_any_scheme(v: &str) -> Result<Option<String>, Fallback> {
+    match crate::ruby_uri::validate_url_any_scheme(v) {
+        crate::ruby_uri::Checked::Valid(v) => Ok(Some(v)),
+        crate::ruby_uri::Checked::Invalid => Ok(None),
+        crate::ruby_uri::Checked::Unported(why) => Err(Fallback(why)),
+    }
+}
+
+/// `DeveloperKey.create!`/`save!` for an LTI key: its `before_validation`
+/// normalizers and validations in Rails' order. `Ok(Err(..))` is the
+/// `RecordInvalid` it raises.
+#[allow(clippy::too_many_arguments)]
 fn validate_and_prepare_dk(
     name: Option<String>,
     icon_url: Option<String>,
@@ -844,67 +1018,70 @@ fn validate_and_prepare_dk(
     existing_require_scopes: bool,
     existing_scopes: Option<(&[String], Option<&str>)>,
     is_lti_key: bool,
-) -> Result<PreparedDevKey, Fallback> {
-    if name.as_deref() == Some("User-Generated") {
-        return Err(Fallback("developer key named User-Generated"));
-    }
+) -> Result<Result<PreparedDevKey, Invalid>, Fallback> {
+    let mut errors = Vec::new();
+    // before_validation: normalize_public_jwk_url, normalize_scopes,
+    // validate_scopes!, normalize_public_jwk
     let public_jwk_url = public_jwk_url.filter(|s| !blank_str(s));
-    let public_jwk = public_jwk.filter(|v| !is_blank(Some(v)));
-    let icon_url = icon_url.filter(|s| !blank_str(s));
     let scopes_vec = dedup_strings(scopes_in);
-    if scopes_vec.iter().any(|s| !scopes::known(s)) {
-        return Err(Fallback("lti developer key unknown scope"));
+    let unknown: Vec<&str> = scopes_vec.iter().map(String::as_str).filter(|s| !scopes::known(s)).collect();
+    if !unknown.is_empty() {
+        errors.push(added("scopes", &format!("cannot contain {}", unknown.join(", "))));
     }
-    if let Some(u) = &oidc_initiation_url {
-        if !blank_str(u) {
-            valid_url(u)?;
+    let public_jwk = public_jwk.filter(|v| !is_blank(Some(v)));
+    // validates_as_url :redirect_uri, :oidc_initiation_url, :public_jwk_url (allow_nil)
+    let oidc_initiation_url = match oidc_initiation_url {
+        None => None,
+        Some(u) => url_any_scheme(&u)?.or_else(|| {
+            errors.push(added("oidc_initiation_url", "is not a valid URL"));
+            Some(u)
+        }),
+    };
+    let public_jwk_url = match public_jwk_url {
+        None => None,
+        Some(u) => url_any_scheme(&u)?.or_else(|| {
+            errors.push(added("public_jwk_url", "is not a valid URL"));
+            Some(u)
+        }),
+    };
+    // validate_redirect_uris: the first value `validate_url` raises on
+    // stops the map
+    let mut checked = Vec::with_capacity(redirect_uris.len());
+    for u in &redirect_uris {
+        match url_any_scheme(u)? {
+            Some(v) => checked.push(v),
+            None => break,
         }
     }
-    if let Some(u) = &public_jwk_url {
-        valid_url(u)?;
-    }
-    let mut normalized_redirect_uris = Vec::with_capacity(redirect_uris.len());
-    for u in redirect_uris {
-        if u.chars().count() > 4096 {
-            return Err(Fallback("lti developer key redirect_uri too long"));
+    let redirect_uris = if checked.len() < redirect_uris.len() {
+        errors.push(added("redirect_uris", "is not a valid URI"));
+        redirect_uris
+    } else {
+        if checked.iter().any(|u| u.chars().count() > 4096) {
+            errors.push(added("redirect_uris", "a redirect_uri is too long"));
         }
-        let norm = if !blank_str(&u) {
-            let candidate = if !u.contains("://") && !u.chars().any(char::is_whitespace) {
-                format!("http://{u}")
-            } else {
-                u
-            };
-            valid_url(&candidate)?;
-            candidate
-        } else {
-            u
-        };
-        if norm.chars().count() > 4096 {
-            return Err(Fallback("lti developer key redirect_uri too long"));
-        }
-        normalized_redirect_uris.push(norm);
-    }
-    let redirect_uris = normalized_redirect_uris;
+        checked
+    };
     if let Some(jwk) = &public_jwk {
-        if !Schema::PublicJwk.validation_errors(jwk, false).is_empty() {
-            return Err(Fallback("lti developer key invalid public_jwk"));
+        for err in Schema::PublicJwk.simple_validation_errors(jwk) {
+            errors.push(added("public_jwk", &err));
         }
     }
     if is_lti_key && public_jwk.is_none() && public_jwk_url.is_none() {
-        return Err(Fallback("lti developer key missing public_jwk and public_jwk_url"));
+        errors.push(added("lti_key", "developer key must have public jwk or public jwk url"));
     }
-    for s in [&name, &icon_url].into_iter().flatten() {
-        if s.chars().count() > 255 {
-            return Err(Fallback("lti developer key field exceeds varchar(255)"));
-        }
+    if !errors.is_empty() {
+        return Ok(Err(Invalid(errors)));
     }
+    // before_save :nullify_empty_icon_url
+    let icon_url = icon_url.filter(|s| !blank_str(s));
     let require_scopes = existing_require_scopes || public_jwk.is_some() || public_jwk_url.is_some();
     let scopes_yaml = match existing_scopes {
         Some((old_vec, old_yaml)) if old_vec == scopes_vec.as_slice() => old_yaml.map(str::to_string),
-        _ => scopes::dump(&scopes_vec).ok_or(Fallback("lti developer key scope YAML"))?,
+        _ => scopes_yaml(&scopes_vec),
     };
     let public_jwk_str = public_jwk.map(|v| v.to_string());
-    Ok(PreparedDevKey {
+    Ok(Ok(PreparedDevKey {
         name,
         icon_url,
         email: None,
@@ -918,7 +1095,7 @@ fn validate_and_prepare_dk(
         scopes_vec,
         scopes_yaml,
         require_scopes,
-    })
+    }))
 }
 
 pub(super) fn dk_manage_job(
@@ -946,23 +1123,29 @@ pub(super) fn dk_manage_job(
 // Registration validation
 // ============================================================================
 
+/// `Lti::Registration` validations, in Rails' order: the length checks
+/// (`name`, `admin_nickname`, `vendor`, then `description` when present),
+/// then `name` presence. The account is always a root account here.
 fn validate_registration_fields(
-    name: &str,
+    name: Option<&str>,
     admin_nickname: Option<&str>,
     vendor: Option<&str>,
     description: Option<&str>,
-) -> Result<(), Fallback> {
-    if blank_str(name) {
-        return Err(Fallback("lti registration blank name"));
+) -> Result<(), Invalid> {
+    let mut errors = Vec::new();
+    let mut too_long = |attr: &'static str, v: Option<&str>, max: usize, shown: &str| {
+        if v.is_some_and(|s| s.chars().count() > max) {
+            errors.push((attr, format!("is too long (maximum is {shown} characters)"), "too_long".to_string()));
+        }
+    };
+    too_long("name", name, 255, "255");
+    too_long("admin_nickname", admin_nickname, 255, "255");
+    too_long("vendor", vendor, 255, "255");
+    too_long("description", description.filter(|s| !blank_str(s)), 2048, "2,048");
+    if name.is_none_or(blank_str) {
+        errors.push(("name", "can't be blank".to_string(), "blank".to_string()));
     }
-    if name.chars().count() > 255
-        || admin_nickname.is_some_and(|s| s.chars().count() > 255)
-        || vendor.is_some_and(|s| s.chars().count() > 255)
-        || description.is_some_and(|s| !blank_str(s) && s.chars().count() > 2048)
-    {
-        return Err(Fallback("lti registration field length validation"));
-    }
-    Ok(())
+    if errors.is_empty() { Ok(()) } else { Err(Invalid(errors)) }
 }
 
 // ============================================================================
@@ -1528,7 +1711,14 @@ pub(super) async fn create_deployment_for_reg(
     .await?
     {
         Ok(p) => p,
-        Err(_) => return Err(Fallback("deployment create ContextExternalToolErrors")),
+        // `rescue Lti::ContextExternalToolErrors` renders with `MIME_TYPE`,
+        // which `Lti::DeploymentsController` doesn't define
+        Err(_) => {
+            return Err(Fallback::raised(
+                "NameError",
+                "uninitialized constant Lti::DeploymentsController::MIME_TYPE".into(),
+            ));
+        }
     };
 
     let shard = canvas_db::default_shard_id(e.pool).await?;
@@ -1699,18 +1889,9 @@ fn build_snapshot(
     })
 }
 
-async fn write_history_diff_tx(
-    tx: &mut canvas_db::PgConnection,
-    old: &HistorySnapshot,
-    new: &HistorySnapshot,
-    reg_id: i64,
-    app_id: Option<i64>,
-    root_account_id: i64,
-    user_id: Option<i64>,
-    comment: Option<&str>,
-    update_type: &str,
-    now: NaiveDateTime,
-) -> Result<(), canvas_db::Error> {
+/// `track_changes`' diff: registration, internal config, developer key
+/// and overlay, each only when it changed.
+fn history_diff(old: &HistorySnapshot, new: &HistorySnapshot) -> Map<String, Value> {
     let arr_opts = hashdiff::Opts {
         array_path: true,
         preserve_key_order: true,
@@ -1735,6 +1916,30 @@ async fn write_history_diff_tx(
     if !ov_diff.is_empty() {
         diff.insert("overlay".into(), Value::Array(ov_diff));
     }
+    diff
+}
+
+/// `RegistrationHistoryEntry` validates a present comment at most 2000
+/// characters; the entry is only created when something changed.
+fn history_comment_invalid(old: &HistorySnapshot, new: &HistorySnapshot, comment: Option<&str>) -> Option<Invalid> {
+    let long = comment.is_some_and(|c| !blank_str(c) && c.chars().count() > 2000);
+    (long && !history_diff(old, new).is_empty())
+        .then(|| Invalid(vec![("comment", "is too long (maximum is 2,000 characters)".into(), "too_long".into())]))
+}
+
+async fn write_history_diff_tx(
+    tx: &mut canvas_db::PgConnection,
+    old: &HistorySnapshot,
+    new: &HistorySnapshot,
+    reg_id: i64,
+    app_id: Option<i64>,
+    root_account_id: i64,
+    user_id: Option<i64>,
+    comment: Option<&str>,
+    update_type: &str,
+    now: NaiveDateTime,
+) -> Result<(), canvas_db::Error> {
+    let diff = history_diff(old, new);
     if diff.is_empty() {
         return Ok(());
     }
@@ -1798,7 +2003,7 @@ pub(super) async fn create_registration(
     acc: &AccountRow,
     user_id: i64,
     input: CreateInput,
-) -> Result<(i64, Vec<Value>, Value), Fallback> {
+) -> Result<Result<(i64, Vec<Value>, Value), Invalid>, Fallback> {
     // Resolve workflow states
     let mut binding_ws = "on";
     let mut reg_ws = "active";
@@ -1812,15 +2017,14 @@ pub(super) async fn create_registration(
         binding_ws = "allow";
     }
 
-    // Validate registration fields
-    validate_registration_fields(
-        &input.name,
+    // `Lti::Registration.create!`
+    if let Err(invalid) = validate_registration_fields(
+        Some(&input.name),
         input.admin_nickname.as_deref(),
         input.vendor.as_deref(),
         input.description.as_deref(),
-    )?;
-    if input.unified_tool_id.as_deref().is_some_and(|s| s.chars().count() > 255) {
-        return Err(Fallback("lti create unified_tool_id too long"));
+    ) {
+        return Ok(Err(invalid));
     }
 
     // Merge overlay into configuration for manual registrations
@@ -1829,44 +2033,33 @@ pub(super) async fn create_registration(
     if let Some(ov) = input.overlay.as_ref().filter(|o| !o.is_empty()) {
         let allowed_ov = Schema::Overlay.property_names();
         let ov_sliced = slice_map(ov, &allowed_ov);
-        if !Schema::Overlay.validation_errors(&Value::Object(ov_sliced.clone()), true).is_empty() {
-            return Err(Fallback("lti create invalid overlay"));
+        let errors = Schema::Overlay.validation_errors(&Value::Object(ov_sliced.clone()), true);
+        if !errors.is_empty() {
+            return Err(invalid_overlay(&errors));
         }
         let merged = apply_overlay(Some(&ov_sliced), final_config)?;
         final_config = slice_map(&merged, &allowed_ic);
     }
 
-    // Prepare & validate ToolConfiguration
-    let mut tc = PreparedToolConfig::empty();
-    tc.apply_patch(&final_config)?;
-    tc.clean_and_validate()?;
-
-    // Prepare & validate DeveloperKey
+    // `DeveloperKey.create!`
     let dk_icon_url = final_config
         .get("launch_settings")
         .and_then(Value::as_object)
         .and_then(|ls| ls.get("icon_url"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let dk_name = Some(input.name.clone()).or_else(|| tc.title.clone());
+        .and_then(ar_string);
+    let dk_name = Some(input.name.clone());
     let dk_redirect_uris = match final_config.get("redirect_uris") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|v| v.as_str().map(str::to_string).ok_or(Fallback("dk redirect_uris non-string")))
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => vec![final_config.get("target_link_uri").and_then(Value::as_str).unwrap_or_default().to_string()],
+        Some(Value::Array(a)) => a.iter().map(|v| ar_string(v).unwrap_or_default()).collect(),
+        _ => vec![final_config.get("target_link_uri").and_then(ar_string).unwrap_or_default()],
     };
     let dk_scopes = match input.developer_key_params.get("scopes").or_else(|| final_config.get("scopes")) {
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|v| v.as_str().map(str::to_string).ok_or(Fallback("dk scopes non-string")))
-            .collect::<Result<Vec<_>, _>>()?,
+        Some(Value::Array(a)) => a.iter().filter_map(ar_string).collect(),
         _ => Vec::new(),
     };
     let dk_pub_jwk = final_config.get("public_jwk").cloned();
-    let dk_pub_jwk_url = final_config.get("public_jwk_url").and_then(Value::as_str).map(str::to_string);
-    let dk_oidc = final_config.get("oidc_initiation_url").and_then(Value::as_str).map(str::to_string);
-    let mut dk = validate_and_prepare_dk(
+    let dk_pub_jwk_url = final_config.get("public_jwk_url").and_then(ar_string);
+    let dk_oidc = final_config.get("oidc_initiation_url").and_then(ar_string);
+    let mut dk = match validate_and_prepare_dk(
         dk_name,
         dk_icon_url,
         dk_oidc,
@@ -1877,7 +2070,18 @@ pub(super) async fn create_registration(
         false,
         None,
         true,
-    )?;
+    )? {
+        Ok(dk) => dk,
+        Err(invalid) => return Ok(Err(invalid)),
+    };
+
+    // `Lti::ToolConfiguration.create!`
+    let mut tc = PreparedToolConfig::empty();
+    tc.apply_patch(&final_config)?;
+    if let Err(invalid) = tc.clean_and_validate()? {
+        return Ok(Err(invalid));
+    }
+
     dk.email = input.developer_key_params.get("email").and_then(Value::as_str).map(str::to_string);
     dk.notes = input.developer_key_params.get("notes").and_then(Value::as_str).map(str::to_string);
     dk.test_cluster_only = input
@@ -1914,7 +2118,7 @@ pub(super) async fn create_registration(
         .await?
         {
             Ok(p) => Some(p),
-            Err(_) => return Err(Fallback("lti create new_external_tool validation error")),
+            Err(errs) => return Err(context_external_tool_errors(&errs)),
         }
     } else {
         None
@@ -2055,7 +2259,7 @@ pub(super) async fn create_registration(
             .map_err(|_| Fallback::AFTER_WRITE)?;
     }
     clear_multi_cache_for_reg(e.call.ctx.app.test_mode, shard, reg_id, dk_id, None, acc.id == e.site_admin);
-    Ok((reg_id, tc.placements, tc.custom_fields))
+    Ok(Ok((reg_id, tc.placements, tc.custom_fields)))
 }
 
 // ============================================================================
@@ -2078,10 +2282,7 @@ pub(super) async fn update_registration(
     reg: &RegistrationFull,
     user_id: Option<i64>,
     input: UpdateInput,
-) -> Result<(), Fallback> {
-    if input.comment.as_deref().is_some_and(|c| !blank_str(c) && c.chars().count() > 2000) {
-        return Err(Fallback("lti update comment exceeds 2000 chars"));
-    }
+) -> Result<Result<(), Invalid>, Fallback> {
     let parts = grows::registration_parts(e.pool, reg.id).await?;
     if parts.developer_keys.len() > 1 || parts.ims.len() > 1 || parts.manual.len() > 1 {
         return Err(Fallback("lti update registration with duplicate has_one"));
@@ -2093,13 +2294,14 @@ pub(super) async fn update_registration(
                 .await?
                 .developer_keys
                 .first()
-                .ok_or(Fallback("lti update template missing developer_key"))?,
-            None => return Err(Fallback("lti update registration missing developer_key")),
+                .ok_or_else(|| Fallback::nil_method("current_tracked_attributes"))?,
+            // `track_changes` reads `developer_key.current_tracked_attributes` first
+            None => return Err(Fallback::nil_method("current_tracked_attributes")),
         },
     };
     let dk = reg_rows::developer_key_full(e.pool, dk_id)
         .await?
-        .ok_or(Fallback("lti update missing developer_key row"))?;
+        .ok_or_else(|| Fallback::nil_method("current_tracked_attributes"))?;
     let manual = reg_rows::tool_config_for_registration(e.pool, reg.id).await?;
     let ims_list = if !parts.ims.is_empty() {
         dev_keys_lti::ims_for_registration(e.pool, reg.id).await?
@@ -2140,6 +2342,14 @@ pub(super) async fn update_registration(
         input,
     )
     .await?;
+    let plan = match plan {
+        Ok(p) => p,
+        Err(invalid) => return Ok(Err(invalid)),
+    };
+    // `RegistrationHistoryEntry.create!` runs only with a diff
+    if let Some(invalid) = history_comment_invalid(&plan.old_snap, &plan.new_snap, plan.comment.as_deref()) {
+        return Ok(Err(invalid));
+    }
 
     let mut tx = e.pool.begin().await?;
     let jobs = execute_update_tx(
@@ -2172,7 +2382,7 @@ pub(super) async fn update_registration(
         dk.vendor_code.as_deref(),
         acc.id == e.site_admin || reg.account_id == e.site_admin,
     );
-    Ok(())
+    Ok(Ok(()))
 }
 
 struct UpdatePlan {
@@ -2231,7 +2441,7 @@ async fn plan_update(
     existing_sa_ov: Option<&reg_rows::OverlayState>,
     user_id: Option<i64>,
     input: UpdateInput,
-) -> Result<UpdatePlan, Fallback> {
+) -> Result<Result<UpdatePlan, Invalid>, Fallback> {
     // 1. Old snapshot for track_changes
     let old_base = base_config_from(manual, ims)?;
     let old_ctx_ov_map = match existing_ctx_ov {
@@ -2264,41 +2474,33 @@ async fn plan_update(
     let mut new_reg = reg.clone();
     let reg_changed = !reg_params.is_empty();
     if reg_changed {
-        let opt_s = |k: &str, cur: Option<String>| -> Result<Option<String>, Fallback> {
-            match reg_params.get(k) {
-                None => Ok(cur),
-                Some(Value::Null) => Ok(None),
-                Some(Value::String(s)) => Ok(Some(s.clone())),
-                Some(_) => Err(Fallback("lti update reg param non-string")),
-            }
+        // `registration.update!`: string columns cast the param (`5` is "5")
+        let opt_s = |k: &str, cur: Option<String>| match reg_params.get(k) {
+            None => cur,
+            Some(v) => ar_string(v),
         };
         if let Some(v) = reg_params.get("name") {
-            let Some(s) = v.as_str() else {
-                return Err(Fallback("lti update reg name non-string"));
-            };
-            new_reg.name = s.to_string();
+            new_reg.name = ar_string(v).unwrap_or_default();
         }
-        new_reg.admin_nickname = opt_s("admin_nickname", new_reg.admin_nickname)?;
-        new_reg.vendor = opt_s("vendor", new_reg.vendor)?;
-        new_reg.description = opt_s("description", new_reg.description)?;
+        new_reg.admin_nickname = opt_s("admin_nickname", new_reg.admin_nickname);
+        new_reg.vendor = opt_s("vendor", new_reg.vendor);
+        new_reg.description = opt_s("description", new_reg.description);
+        // `validate_workflow_state` let only the resolvable strings through
         if let Some(v) = reg_params.get("workflow_state") {
-            let Some(s) = v.as_str() else {
-                return Err(Fallback("lti update reg workflow_state non-string"));
-            };
-            new_reg.workflow_state = s.to_string();
+            new_reg.workflow_state = ar_string(v).unwrap_or_default();
         }
-        if let Some(v) = reg_params.get("lock_deploying") {
-            let Some(b) = value_to_boolean(v) else {
-                return Err(Fallback("lti update lock_deploying non-boolean"));
-            };
+        // the controller passes `lock_deploying` already cast to a boolean
+        if let Some(b) = reg_params.get("lock_deploying").and_then(ar_boolean) {
             new_reg.lock_deploying = b;
         }
-        validate_registration_fields(
-            &new_reg.name,
+        if let Err(invalid) = validate_registration_fields(
+            reg_params.get("name").map_or(Some(new_reg.name.as_str()), |v| (!v.is_null()).then_some(new_reg.name.as_str())),
             new_reg.admin_nickname.as_deref(),
             new_reg.vendor.as_deref(),
             new_reg.description.as_deref(),
-        )?;
+        ) {
+            return Ok(Err(invalid));
+        }
         new_reg.updated_by_id = user_id;
     }
 
@@ -2308,8 +2510,9 @@ async fn plan_update(
     let mut clear_overlay: Option<(i64, Map<String, Value>, Option<i64>)> = None;
 
     if manual.is_some() && reg.template_registration_id.is_none() && !overlay_params.is_empty() {
-        if !Schema::Overlay.validation_errors(&Value::Object(overlay_params.clone()), true).is_empty() {
-            return Err(Fallback("lti update invalid overlay"));
+        let errors = Schema::Overlay.validation_errors(&Value::Object(overlay_params.clone()), true);
+        if !errors.is_empty() {
+            return Err(invalid_overlay(&errors));
         }
         let mut base = old_base.clone();
         if !config_params.is_empty() {
@@ -2332,7 +2535,8 @@ async fn plan_update(
     let mut new_base = old_base.clone();
     if !config_params.is_empty() {
         let Some(m) = manual else {
-            return Err(Fallback("lti update config_params without manual_configuration"));
+            // `registration.manual_configuration.update!` on nil
+            return Err(Fallback::nil_method("update!"));
         };
         let mut tc = PreparedToolConfig::from_existing(m)?;
         let old_utid_fields = (
@@ -2342,7 +2546,9 @@ async fn plan_update(
             tc.target_link_uri.clone(),
         );
         tc.apply_patch(&config_params)?;
-        tc.clean_and_validate()?;
+        if let Err(invalid) = tc.clean_and_validate()? {
+            return Ok(Err(invalid));
+        }
         let utid_changed = (
             tc.title.as_deref(),
             tc.tool_id.as_deref(),
@@ -2367,8 +2573,11 @@ async fn plan_update(
     };
     if !overlay_params.is_empty() {
         let norm = normalize_overlay_data(&overlay_params)?;
-        if !Schema::Overlay.validation_errors(&Value::Object(norm.clone()), true).is_empty() {
-            return Err(Fallback("lti update overlay schema invalid"));
+        // `Lti::Overlay#validate_data`
+        let errors = Schema::Overlay.validation_errors(&Value::Object(norm.clone()), true);
+        if !errors.is_empty() {
+            let msg = crate::api::json::escape_html_entities(&json!(errors).to_string());
+            return Ok(Err(Invalid(vec![("data", msg.clone(), msg)])));
         }
         let (existing_id, diff) = match existing_ctx_ov {
             Some(ov) => {
@@ -2452,23 +2661,16 @@ async fn plan_update(
             Some(v) => Some(v.clone()),
             None => dk.public_jwk.as_deref().and_then(|s| serde_json::from_str(s).ok()),
         };
+        // the tool configuration's schema already passed these: arrays of strings
         let redirect_uris = match dk_patch.get("redirect_uris") {
-            Some(Value::Array(a)) => a
-                .iter()
-                .map(|v| v.as_str().map(str::to_string).ok_or(Fallback("dk redirect_uris non-string")))
-                .collect::<Result<Vec<_>, _>>()?,
             None => dk.redirect_uris.clone(),
-            _ => return Err(Fallback("dk redirect_uris non-array")),
+            Some(v) => string_list(v),
         };
         let new_scopes = match dk_patch.get("scopes") {
-            Some(Value::Array(a)) => a
-                .iter()
-                .map(|v| v.as_str().map(str::to_string).ok_or(Fallback("dk scopes non-string")))
-                .collect::<Result<Vec<_>, _>>()?,
             None => old_scopes.clone(),
-            _ => return Err(Fallback("dk scopes non-array")),
+            Some(v) => string_list(v),
         };
-        let mut prep = validate_and_prepare_dk(
+        let mut prep = match validate_and_prepare_dk(
             name,
             icon_url,
             oidc,
@@ -2479,7 +2681,10 @@ async fn plan_update(
             dk.require_scopes,
             Some((&old_scopes, dk.scopes.as_deref())),
             dk.is_lti_key,
-        )?;
+        )? {
+            Ok(p) => p,
+            Err(invalid) => return Ok(Err(invalid)),
+        };
         prep.email = match dk_patch.get("email") {
             Some(Value::String(s)) => Some(s.clone()),
             Some(Value::Null) => None,
@@ -2535,7 +2740,7 @@ async fn plan_update(
         &new_dk_full,
     )?;
 
-    Ok(UpdatePlan {
+    Ok(Ok(UpdatePlan {
         new_reg,
         reg_changed,
         binding_ws,
@@ -2547,7 +2752,7 @@ async fn plan_update(
         comment: input.comment,
         old_snap,
         new_snap,
-    })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2742,7 +2947,7 @@ pub(super) struct InstallResult {
 
 pub(super) enum InstallOutcome {
     Ok(InstallResult),
-    Invalid(&'static str),
+    Invalid(Invalid),
 }
 
 pub(super) async fn install_template_registration(
@@ -2750,21 +2955,10 @@ pub(super) async fn install_template_registration(
     acc: &AccountRow,
     template: &RegistrationFull,
     user_id: i64,
-    binding_state: &str,
+    binding_on: bool,
     create_tool: bool,
 ) -> Result<InstallOutcome, Fallback> {
-    // Validate template_registration_must_be_in_site_admin before any write
-    if acc.id == e.site_admin {
-        return Ok(InstallOutcome::Invalid("Site Admin registrations cannot inherit from a template"));
-    }
-    if template.account_id != e.site_admin {
-        return Ok(InstallOutcome::Invalid("must be inherited from Site Admin"));
-    }
-    let target_reg_ws = match binding_state {
-        "on" => "active",
-        "off" => "inactive",
-        _ => return Err(Fallback("lti install template invalid binding_state")),
-    };
+    let (binding_state, target_reg_ws) = if binding_on { ("on", "active") } else { ("off", "inactive") };
 
     let parts = grows::registration_parts(e.pool, template.id).await?;
     let dk_id = *parts
@@ -2779,12 +2973,26 @@ pub(super) async fn install_template_registration(
 
     // If creating a new local copy, prepare & validate ToolConfiguration and deployment BEFORE any write
     let new_copy_plan = if existing_copy.is_none() {
-        validate_registration_fields(
-            &template.name,
+        // `Lti::Registration.create!` of the local copy: the field checks,
+        // then `template_registration_must_be_in_site_admin`
+        let mut errors = match validate_registration_fields(
+            Some(&template.name),
             template.admin_nickname.as_deref(),
             template.vendor.as_deref(),
             template.description.as_deref(),
-        )?;
+        ) {
+            Ok(()) => Vec::new(),
+            Err(Invalid(errors)) => errors,
+        };
+        if acc.id == e.site_admin {
+            errors.push(added("template_registration", "Site Admin registrations cannot inherit from a template"));
+        }
+        if template.account_id != e.site_admin {
+            errors.push(added("template_registration", "must be inherited from Site Admin"));
+        }
+        if !errors.is_empty() {
+            return Ok(InstallOutcome::Invalid(Invalid(errors)));
+        }
         let tpl_tc = reg_rows::tool_config_for_registration(e.pool, template.id)
             .await?
             .ok_or(Fallback("lti template missing manual_configuration"))?;
@@ -2797,7 +3005,9 @@ pub(super) async fn install_template_registration(
         let overlaid = apply_overlay(tpl_ov.as_ref(), tpl_base)?;
         let mut local_tc = PreparedToolConfig::empty();
         local_tc.apply_patch(&overlaid)?;
-        local_tc.clean_and_validate()?;
+        if let Err(invalid) = local_tc.clean_and_validate()? {
+            return Ok(InstallOutcome::Invalid(invalid));
+        }
 
         let dep = if create_tool {
             let ic = local_tc.internal_lti_configuration();
@@ -2820,7 +3030,7 @@ pub(super) async fn install_template_registration(
             .await?
             {
                 Ok(p) => Some(p),
-                Err(_) => return Err(Fallback("lti install_template new_external_tool validation error")),
+                Err(errs) => return Err(context_external_tool_errors(&errs)),
             }
         } else {
             None
@@ -2973,38 +3183,50 @@ struct ExtractedImsFields {
     lti_tool_config_str: String,
 }
 
-fn extract_ims_fields(src: &Map<String, Value>) -> Result<ExtractedImsFields, Fallback> {
-    let req_str = |k: &str| -> Result<String, Fallback> {
-        src.get(k)
-            .and_then(Value::as_str)
-            .filter(|s| !blank_str(s))
-            .map(str::to_string)
-            .ok_or(Fallback("lti ims update missing required field"))
-    };
-    let opt_str = |k: &str| -> Option<String> {
-        src.get(k).and_then(Value::as_str).map(str::to_string)
-    };
-    let str_arr = |k: &str| -> Vec<String> {
-        src.get(k)
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default()
-    };
-    let lti_tool_config_str = match src.get("lti_tool_configuration") {
-        Some(v @ Value::Object(_)) => v.to_string(),
-        _ => return Err(Fallback("lti ims update missing lti_tool_configuration")),
-    };
+/// `ims_registration.update!(...)` with an update request's fields:
+/// `Err` the `RecordInvalid` its presence and format validations raise.
+fn extract_ims_fields(src: &Map<String, Value>) -> Result<ExtractedImsFields, Invalid> {
+    let text = |k: &str| src.get(k).and_then(ar_string);
+    let list = |k: &str| src.get(k).map(string_list).unwrap_or_default();
+    let mut attrs = Map::new();
+    for k in ["client_name", "jwks_uri", "initiate_login_uri", "logo_uri", "client_uri", "tos_uri", "policy_uri"] {
+        attrs.insert(k.into(), text(k).map_or(Value::Null, Value::String));
+    }
+    attrs.insert("redirect_uris".into(), json!(list("redirect_uris")));
+    attrs.insert("scopes".into(), json!(list("scopes")));
+    let tool_config = src.get("lti_tool_configuration").cloned().unwrap_or(Value::Null);
+    attrs.insert("lti_tool_configuration".into(), tool_config.clone());
+    // validates ..., presence: true
+    let mut errors: Vec<(&'static str, String, String)> = Vec::new();
+    for k in ["redirect_uris", "initiate_login_uri", "client_name", "jwks_uri", "lti_tool_configuration"] {
+        if is_blank(attrs.get(k)) {
+            errors.push((k, "can't be blank".into(), "blank".into()));
+        }
+    }
+    if matches!(tool_config, Value::Object(_)) {
+        for (attr, message, ty) in super::dynamic_registration::validate_ims_attrs(&attrs) {
+            let attr = ["initiate_login_uri", "jwks_uri", "logo_uri", "client_uri", "tos_uri", "policy_uri", "redirect_uris", "lti_tool_configuration", "scopes"]
+                .into_iter()
+                .find(|a| *a == attr)
+                .unwrap_or("base");
+            errors.push((attr, message, ty));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(Invalid(errors));
+    }
+    let req = |k: &str| text(k).unwrap_or_default();
     Ok(ExtractedImsFields {
-        client_name: req_str("client_name")?,
-        jwks_uri: req_str("jwks_uri")?,
-        initiate_login_uri: req_str("initiate_login_uri")?,
-        redirect_uris: str_arr("redirect_uris"),
-        scopes_arr: str_arr("scopes"),
-        logo_uri: opt_str("logo_uri"),
-        client_uri: opt_str("client_uri"),
-        tos_uri: opt_str("tos_uri"),
-        policy_uri: opt_str("policy_uri"),
-        lti_tool_config_str,
+        client_name: req("client_name"),
+        jwks_uri: req("jwks_uri"),
+        initiate_login_uri: req("initiate_login_uri"),
+        redirect_uris: list("redirect_uris"),
+        scopes_arr: list("scopes"),
+        logo_uri: text("logo_uri"),
+        client_uri: text("client_uri"),
+        tos_uri: text("tos_uri"),
+        policy_uri: text("policy_uri"),
+        lti_tool_config_str: tool_config.to_string(),
     })
 }
 
@@ -3016,29 +3238,45 @@ pub(super) async fn apply_update_request(
     user_id: i64,
     overlay_data: Option<Map<String, Value>>,
     comment: Option<String>,
-) -> Result<(), Fallback> {
-    if comment.as_deref().is_some_and(|c| !blank_str(c) && c.chars().count() > 2000) {
-        return Err(Fallback("lti apply update request comment exceeds 2000 chars"));
-    }
-    let Some(ims_json) = u.lti_ims_registration.as_deref() else {
-        return Err(Fallback("lti apply update request without lti_ims_registration"));
+) -> Result<Result<(), Invalid>, Fallback> {
+    let only_dr = || {
+        Fallback::raised(
+            "ArgumentError",
+            "Only Registration update requests for Dynamic Registrations are currently supported".into(),
+        )
     };
-    let new_ims_cfg: Map<String, Value> = match serde_json::from_str(ims_json) {
-        Ok(Value::Object(m)) => m,
-        _ => return Err(Fallback("lti apply update request lti_ims_registration non-object")),
-    };
+    // a jsonb column: always JSON
+    let stored: Value = u.lti_ims_registration.as_deref().map_or(Value::Null, |s| serde_json::from_str(s).unwrap_or(Value::Null));
     let ims_list = dev_keys_lti::ims_for_registration(e.pool, reg.id).await?;
-    let [old_ims] = ims_list.as_slice() else {
-        return Err(Fallback("lti apply update request without ims_registration"));
+    let (new_ims_cfg, old_ims) = match (stored, ims_list.first()) {
+        (Value::Null | Value::Bool(false), _) | (_, None) => return Err(only_dr()),
+        (Value::Object(m), Some(old)) => (m, old),
+        // `new_config["client_name"]` on what isn't a hash
+        (Value::Bool(true), _) => return Err(Fallback::raised("NoMethodError", "undefined method '[]' for true".into())),
+        (Value::String(t), Some(old)) => {
+            // `String#[]`: the key itself where the text contains it
+            let m = ["client_name", "jwks_uri", "initiate_login_uri", "redirect_uris", "lti_tool_configuration", "scopes", "logo_uri", "client_uri", "tos_uri", "policy_uri"]
+                .into_iter()
+                .filter(|k| t.contains(k))
+                .map(|k| (k.to_string(), Value::String(k.to_string())))
+                .collect();
+            (m, old)
+        }
+        (Value::Number(n), _) if n.is_f64() => {
+            return Err(Fallback::raised("NoMethodError", "undefined method '[]' for an instance of Float".into()));
+        }
+        (Value::Number(_) | Value::Array(_), _) => {
+            return Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()));
+        }
     };
     let parts = grows::registration_parts(e.pool, reg.id).await?;
     let dk_id = *parts
         .developer_keys
         .first()
-        .ok_or(Fallback("lti apply update request missing developer_key"))?;
+        .ok_or_else(|| Fallback::nil_method("current_tracked_attributes"))?;
     let dk = reg_rows::developer_key_full(e.pool, dk_id)
         .await?
-        .ok_or(Fallback("lti apply update request missing developer_key row"))?;
+        .ok_or_else(|| Fallback::nil_method("current_tracked_attributes"))?;
 
     let ExtractedImsFields {
         client_name,
@@ -3051,7 +3289,10 @@ pub(super) async fn apply_update_request(
         tos_uri,
         policy_uri,
         lti_tool_config_str,
-    } = extract_ims_fields(&new_ims_cfg)?;
+    } = match extract_ims_fields(&new_ims_cfg) {
+        Ok(f) => f,
+        Err(invalid) => return Ok(Err(invalid)),
+    };
 
     // Build post-IMS-update ImsRegistration struct for snapshot & inner UpdateRegistrationService
     let mut updated_ims = old_ims.clone();
@@ -3126,6 +3367,13 @@ pub(super) async fn apply_update_request(
         },
     )
     .await?;
+    let inner_plan = match inner_plan {
+        Ok(p) => p,
+        Err(invalid) => return Ok(Err(invalid)),
+    };
+    if let Some(invalid) = history_comment_invalid(&outer_old_snap, &inner_plan.new_snap, comment.as_deref()) {
+        return Ok(Err(invalid));
+    }
 
     let shard = canvas_db::default_shard_id(e.pool).await?;
     let now = e.call.ctx.clock.now_naive();
@@ -3206,7 +3454,7 @@ pub(super) async fn apply_update_request(
         dk.vendor_code.as_deref(),
         acc.id == e.site_admin || reg.account_id == e.site_admin,
     );
-    Ok(())
+    Ok(Ok(()))
 }
 
 // ============================================================================
@@ -3383,10 +3631,10 @@ pub(super) async fn apply_unsaved_dr_update(
     created_by_id: Option<i64>,
     reg_attrs: &Map<String, Value>,
     now: NaiveDateTime,
-) -> Result<(), Fallback> {
+) -> Result<Result<(), Invalid>, Fallback> {
     let dk = reg_rows::developer_key_full(pool, old_ims.developer_key_id)
         .await?
-        .ok_or(Fallback("dr auto-accept missing developer_key"))?;
+        .ok_or_else(|| Fallback::nil_method("current_tracked_attributes"))?;
 
     let ExtractedImsFields {
         client_name,
@@ -3399,7 +3647,10 @@ pub(super) async fn apply_unsaved_dr_update(
         tos_uri,
         policy_uri,
         lti_tool_config_str,
-    } = extract_ims_fields(reg_attrs)?;
+    } = match extract_ims_fields(reg_attrs) {
+        Ok(f) => f,
+        Err(invalid) => return Ok(Err(invalid)),
+    };
 
     let mut updated_ims = old_ims.clone();
     updated_ims.client_name = client_name.clone();
@@ -3470,6 +3721,10 @@ pub(super) async fn apply_unsaved_dr_update(
         },
     )
     .await?;
+    let inner_plan = match inner_plan {
+        Ok(p) => p,
+        Err(invalid) => return Ok(Err(invalid)),
+    };
 
     let root_id = root_account.resolved_root_id();
     let app_id = Some(reg.id);
@@ -3558,5 +3813,5 @@ pub(super) async fn apply_unsaved_dr_update(
         dk.vendor_code.as_deref(),
         root_account.id == site_admin || reg.account_id == site_admin,
     );
-    Ok(())
+    Ok(Ok(()))
 }

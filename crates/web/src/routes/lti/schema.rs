@@ -205,18 +205,26 @@ pub fn placements() -> Vec<&'static str> {
         .unwrap_or_default()
 }
 
-/// `Schemas::InternalLtiConfiguration.from_lti_configuration`. `None`
-/// where Ruby raises: `extensions` that isn't a list of hashes, or a
-/// canvas extension's `settings` that isn't a hash.
-pub fn from_lti_configuration(lti_config: &Map<String, Value>) -> Option<Map<String, Value>> {
+/// `Schemas::InternalLtiConfiguration.from_lti_configuration`. `Err` the
+/// `NoMethodError` Ruby raises on `extensions` that isn't a list of hashes,
+/// or a canvas extension's `settings` that isn't a hash.
+pub fn from_lti_configuration(lti_config: &Map<String, Value>) -> Result<Map<String, Value>, crate::after_write::RubyError> {
+    let no_method = |method: &str, v: &Value| crate::after_write::RubyError {
+        class: "NoMethodError",
+        message: format!("undefined method '{method}' for {}", receiver(v)),
+    };
     let mut config = lti_config.clone();
+    // `config.delete(:extensions)&.map(&:deep_symbolize_keys) || []`
     let extensions = match config.shift_remove("extensions") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(a)) => a
             .into_iter()
-            .map(|e| if let Value::Object(o) = e { Some(o) } else { None })
-            .collect::<Option<Vec<_>>>()?,
-        Some(_) => return None,
+            .map(|e| if let Value::Object(o) = e { Ok(o) } else { Err(no_method("deep_symbolize_keys", &e)) })
+            .collect::<Result<Vec<_>, _>>()?,
+        // `Hash#map` yields `[key, value]` pairs
+        Some(Value::Object(o)) if o.is_empty() => Vec::new(),
+        Some(Value::Object(_)) => return Err(no_method("deep_symbolize_keys", &Value::Array(Vec::new()))),
+        Some(other) => return Err(no_method("map", &other)),
     };
     let (canvas, vendor): (Vec<_>, Vec<_>) = extensions
         .into_iter()
@@ -237,7 +245,7 @@ pub fn from_lti_configuration(lti_config: &Map<String, Value>) -> Option<Map<Str
     let mut launch_settings = match canvas_ext.shift_remove("settings") {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(o)) => o,
-        Some(_) => return None,
+        Some(other) => return Err(no_method("deep_symbolize_keys", &other)),
     };
     // `launch_settings&.delete(:placements) || []`
     let pl = match launch_settings.shift_remove("placements") {
@@ -251,7 +259,21 @@ pub fn from_lti_configuration(lti_config: &Map<String, Value>) -> Option<Map<Str
     }
     config.insert("launch_settings".into(), Value::Object(launch_settings));
     config.insert("placements".into(), pl);
-    Some(config)
+    Ok(config)
+}
+
+/// How Ruby 3.4's `NoMethodError` names a JSON value's receiver.
+pub(super) fn receiver(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "nil",
+        Value::Bool(true) => "true",
+        Value::Bool(false) => "false",
+        Value::Number(n) if n.is_f64() => "an instance of Float",
+        Value::Number(_) => "an instance of Integer",
+        Value::String(_) => "an instance of String",
+        Value::Array(_) => "an instance of Array",
+        Value::Object(_) => "an instance of Hash",
+    }
 }
 
 /// `Utils::HashUtils.nested_compact`: a hash drops nil values, an array
@@ -394,7 +416,7 @@ fn join(loc: &[String], name: &str) -> Vec<String> {
 }
 
 /// `#{value}` for a keyword value: Ruby's `to_s` (an Array's `inspect`).
-fn ruby_s(v: &Value) -> String {
+pub(super) fn ruby_s(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         _ => ruby_inspect(v),

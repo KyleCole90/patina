@@ -41,15 +41,22 @@ pub fn unknown_email() -> String {
 /// Ruby 3.4 `String#inspect` for the plain strings request params hold.
 pub fn ruby_str(s: &str) -> String {
     let mut out = String::from("\"");
-    for c in s.chars() {
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
-            '#' => out.push('#'),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02X}", c as u32)),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            '\x1b' => out.push_str("\\e"),
+            // `"#{"`, `"#$"` and `"#@"` would interpolate
+            '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => out.push_str(&format!("\\u{:04X}", c as u32)),
             c => out.push(c),
         }
     }
@@ -71,9 +78,34 @@ pub fn inspect_form(body: &[u8]) -> String {
         Leaf(String),
         List(Vec<String>),
         Hash(Node),
+        Hashes(Vec<Node>),
+    }
+    fn has_path(node: &Node, keys: &[String]) -> bool {
+        match node.0.iter().find(|(k, _)| *k == keys[0]) {
+            None => false,
+            Some(_) if keys.len() == 1 => true,
+            Some((_, Entry::Hash(child))) => has_path(child, &keys[1..]),
+            Some(_) => false,
+        }
     }
     fn insert(node: &mut Node, keys: &[String], value: String) {
         let (first, rest) = (&keys[0], &keys[1..]);
+        // `name[][key]=v`: Rack fills the last hash until it has `key`,
+        // then starts a new one
+        if rest.len() > 1 && rest[0].is_empty() {
+            let path = &rest[1..];
+            if !node.0.iter().any(|(k, e)| k == first && matches!(e, Entry::Hashes(_))) {
+                node.0.retain(|(k, _)| k != first);
+                node.0.push((first.clone(), Entry::Hashes(Vec::new())));
+            }
+            if let Some((_, Entry::Hashes(list))) = node.0.iter_mut().find(|(k, _)| k == first) {
+                if list.last().is_none_or(|last| !path.iter().any(String::is_empty) && has_path(last, path)) {
+                    list.push(Node::default());
+                }
+                insert(list.last_mut().expect("pushed"), path, value);
+            }
+            return;
+        }
         // `name[]=v`: Rack appends to an array
         if rest.len() == 1 && rest[0].is_empty() {
             match node.0.iter_mut().find(|(k, _)| k == first) {
@@ -113,6 +145,7 @@ pub fn inspect_form(body: &[u8]) -> String {
                         Entry::Leaf(s) => ruby_str(s),
                         Entry::List(l) => format!("[{}]", l.iter().map(|s| ruby_str(s)).collect::<Vec<_>>().join(", ")),
                         Entry::Hash(h) => render(h),
+                        Entry::Hashes(l) => format!("[{}]", l.iter().map(render).collect::<Vec<_>>().join(", ")),
                     }
                 };
                 format!("{} => {v}", ruby_str(k))
@@ -135,7 +168,7 @@ pub fn inspect_form(body: &[u8]) -> String {
         }
         let list = keys.len() > 1 && keys.last().is_some_and(String::is_empty);
         let named = if list { &keys[..keys.len() - 1] } else { &keys[..] };
-        if named.iter().any(String::is_empty) {
+        if named[0].is_empty() || named.iter().skip(2).any(String::is_empty) || (named.len() > 1 && named[1].is_empty() && named.len() < 3) {
             continue;
         }
         insert(&mut root, &keys, v.into_owned());

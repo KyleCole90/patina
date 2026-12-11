@@ -25,7 +25,7 @@ pub async fn context_search(State(app): State<AppState>, Path(p): Path<Vec<(Stri
     let json = gates::api_json(&req);
     api::serve_json(app, req, move |call| async move {
         if unrouted {
-            return Err(Fallback("POST context_search without a GET method override"));
+            return Err(Fallback::NO_ROUTE);
         }
         let (e, acc) = gates::pass!(gates::account_checks(&call, json, &raw, Family::RegistrationsAnyAccount(Some("lti_registrations_next"))).await?);
         search(&e, acc.resolved_root_id(), &p).await
@@ -36,14 +36,6 @@ pub async fn context_search(State(app): State<AppState>, Path(p): Path<Vec<(Stri
 /// `X-HTTP-Method-Override: GET` (Rack upcases it).
 pub(crate) fn overridden_to_get(h: &HeaderMap) -> bool {
     h.get("x-http-method-override").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("get"))
-}
-
-/// A scalar param's `to_s`, `None` when absent.
-fn scalar<'p>(e: &'p Env<'_>, name: &str) -> Result<Option<&'p str>, Fallback> {
-    match e.call.params.value(name) {
-        None | Some(Param::Null) => Ok(None),
-        Some(v) => v.text().map(Some).ok_or(Fallback("lti context_search param that isn't a scalar")),
-    }
 }
 
 async fn search(e: &Env<'_>, account_id: i64, p: &[(String, String)]) -> Outcome {
@@ -68,10 +60,13 @@ async fn search(e: &Env<'_>, account_id: i64, p: &[(String, String)]) -> Outcome
         return Ok(empty());
     }
     let within = rows::sub_account_ids_recursive(e.pool, dep.context_id).await?;
-    let only_children_of = match scalar(e, "only_children_of")? {
-        // `present?` -> `to_i`
-        Some(s) if !s.trim().is_empty() => {
-            let id = api::paginate::ruby_to_i(s);
+    let only_children_of = match e.call.params.value("only_children_of") {
+        // `present?` -> `to_i`, which a list, hash or `true` lacks
+        Some(v) if !v.blank() && v != &Param::Bool(false) => {
+            let id = match v {
+                Param::Str(s) | Param::Num(s) => api::paginate::ruby_to_i(s),
+                other => return Err(Fallback::no_method_on("to_i", other)),
+            };
             if !within.contains(&id) && id != dep.context_id {
                 return Ok(e.call.enc.render(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -82,24 +77,20 @@ async fn search(e: &Env<'_>, account_id: i64, p: &[(String, String)]) -> Outcome
         }
         _ => None,
     };
-    // `params[:search_term].to_s.strip`
-    let raw = scalar(e, "search_term")?.unwrap_or("");
-    if raw.contains('\0') {
-        return Err(Fallback("lti context_search term with a NUL"));
+    // `params[:search_term].to_s.strip` (`strip` takes NULs too), then
+    // `present?`; a NUL left inside fails quoting
+    let raw = e.call.params.value("search_term").map(|v| super::reg_services::ruby_to_s(&v.to_json())).unwrap_or_default();
+    let term = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\0'));
+    let present = !term.chars().all(char::is_whitespace);
+    if present && term.contains('\0') {
+        return Err(Fallback::raised("ArgumentError", "string contains null byte".into()));
     }
-    let term = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'));
-    let pattern = (!term.is_empty()).then(|| format!("%{term}%"));
+    let pattern = present.then(|| format!("%{term}%"));
     let id = Some(api::paginate::ruby_to_i(term)).filter(|n| *n > 0);
     let s = ContextSearch { deployment_context: dep.context_id, within: &within, only_children_of, pattern, id };
-    // one row past the limit tells a tie at the cut from a clean one
-    let accounts = rows::context_search_accounts(e.pool, &s, LIMIT + 1).await?;
-    let courses = rows::context_search_courses(e.pool, &s, LIMIT + 1).await?;
-    let tied = |names: Vec<&Option<String>>| names.windows(2).any(|w| w[0] == w[1]);
-    if tied(accounts.iter().map(|a| &a.1).collect()) || tied(courses.iter().map(|c| &c.1).collect()) {
-        return Err(Fallback("lti context_search names that tie under ORDER BY name"));
-    }
-    let accounts = &accounts[..accounts.len().min(LIMIT as usize)];
-    let courses = &courses[..courses.len().min(LIMIT as usize)];
+    // Rails' `ORDER BY name LIMIT 20`: ties come back in the same order
+    let accounts = rows::context_search_accounts(e.pool, &s, LIMIT).await?;
+    let courses = rows::context_search_courses(e.pool, &s, LIMIT).await?;
     let mut ids: Vec<i64> = accounts.iter().map(|a| a.0).chain(courses.iter().map(|c| c.4)).collect();
     ids.dedup();
     if ids.is_empty() {

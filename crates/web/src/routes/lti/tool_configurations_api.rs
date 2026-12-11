@@ -88,7 +88,8 @@ async fn owner_account(e: &Env<'_>, dk: &Key) -> Result<AccountRow, Fallback> {
     let id = dk.account_id.unwrap_or(e.site_admin);
     db::find_account(e.pool, id)
         .await?
-        .ok_or(Fallback("tool_configuration developer_key owner_account missing"))
+        // `account_id` is a foreign key, and Site Admin always exists
+        .ok_or(canvas_db::Error::RowNotFound.into())
 }
 
 async fn check_manage_dev_keys(e: &Env<'_>, acc: &AccountRow) -> Result<Option<Response>, Fallback> {
@@ -238,9 +239,10 @@ async fn serialize_dk_for_tool_config(e: &Env<'_>, dk: &Key, owner: &AccountRow)
 
 /// `Lti::Registration#canvas_configuration(context:)` with overlay applied.
 async fn canvas_configuration_for(e: &Env<'_>, reg_id: i64, ctx_root_id: i64) -> Result<Value, Fallback> {
-    let reg = grows::active_registration_full(e.pool, reg_id)
+    // `lti_registration` (any state); `reg_id` is a foreign key
+    let reg = canvas_db::lti_reg_rows::registration_full_any_state(e.pool, reg_id)
         .await?
-        .ok_or(Fallback("tool_configuration registration missing"))?;
+        .ok_or(canvas_db::Error::RowNotFound)?;
     let ims = dev_keys_lti::ims_for_registration(e.pool, reg_id).await?;
     let mut internal = if let Some(i) = ims.first() {
         lti_config::internal_lti_configuration(i)?
@@ -262,9 +264,10 @@ async fn canvas_configuration_from_manual(
     ctx_root_id: i64,
     tc: &ToolConfigFull,
 ) -> Result<Value, Fallback> {
-    let reg = grows::active_registration_full(e.pool, reg_id)
+    // `lti_registration` (any state); `reg_id` is a foreign key
+    let reg = canvas_db::lti_reg_rows::registration_full_any_state(e.pool, reg_id)
         .await?
-        .ok_or(Fallback("tool_configuration registration missing"))?;
+        .ok_or(canvas_db::Error::RowNotFound)?;
     let m = dev_keys_lti::ManualConfiguration {
         title: tc.title.clone(),
         description: tc.description.clone(),
@@ -301,7 +304,7 @@ async fn serialize_tool_configuration(
     let at = |t: NaiveDateTime| json!(api::json::time(Utc.from_utc_datetime(&t)));
     let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
     let parse_opt = |s: &Option<String>| s.as_deref().map(parse).unwrap_or(Value::Null);
-    let reg_id = tc.lti_registration_id.or(dk.lti_registration_id).ok_or(Fallback("tool_config without lti_registration_id"))?;
+    let reg_id = tc.lti_registration_id.or(dk.lti_registration_id).ok_or(Fallback::nil_method("canvas_configuration"))?;
     let settings = canvas_configuration_from_manual(e, reg_id, owner.resolved_root_id(), tc).await?;
 
     let placements_val = parse(&tc.placements);
@@ -401,8 +404,7 @@ fn build_configuration_params(
     privacy_level: Option<String>,
     disabled_placements: &[String],
 ) -> Result<Map<String, Value>, Fallback> {
-    let converted = schema::from_lti_configuration(settings)
-        .ok_or(Fallback("tool_configuration from_lti_configuration failed"))?;
+    let converted = schema::from_lti_configuration(settings).map_err(crate::api::raised::before_write)?;
     let mut cfg = Map::new();
     let ruris = match redirect_uris {
         Some(v) if !v.is_empty() => Some(Value::Array(v.into_iter().map(Value::String).collect())),
@@ -497,7 +499,7 @@ async fn show_in_context(e: &Env<'_>, ctx: ContextKind, root_id: i64, raw_dk_id:
     };
     match tc {
         DevKeyToolConfig::Ims(ims, _) => {
-            let reg_id = ims.lti_registration_id.or(dk.lti_registration_id).ok_or(Fallback("ims without lti_registration_id"))?;
+            let reg_id = ims.lti_registration_id.or(dk.lti_registration_id).ok_or(Fallback::nil_method("canvas_configuration"))?;
             let settings = canvas_configuration_for(e, reg_id, root_id).await?;
             Ok(e.call.json(json!({ "tool_configuration": { "settings": settings } })))
         }
@@ -520,7 +522,8 @@ pub async fn create(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
         // `before_action :require_settings_or_url` runs BEFORE `require_manage_developer_keys`
         let tc_hash = match e.call.params.require("tool_configuration") {
             Ok(Param::Hash(h)) => h,
-            Ok(_) => return Err(Fallback("tool_configuration param non-hash")),
+            // `params.require(:tool_configuration).permit(...)`
+            Ok(other) => return Err(Fallback::no_method_on("permit", other)),
             Err(err) => return e.render(err),
         };
         let custom_fields = find_custom_fields_from_string(tc_hash.get("custom_fields").and_then(Param::text));
@@ -543,9 +546,11 @@ pub async fn create(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
                             .unwrap_or("Error");
                         return Ok(api::error::record_invalid(e.call, &[("configuration_url", msg, msg)]));
                     }
+                    // `JSON.parse(response.body).with_indifferent_access`
                     match serde_json::from_slice::<Value>(&resp.body) {
                         Ok(Value::Object(m)) => m,
-                        _ => return Err(Fallback("tool_configuration settings_url invalid JSON")),
+                        Ok(other) => return Err(Fallback::raised("NoMethodError", format!("undefined method 'with_indifferent_access' for {}", super::schema::receiver(&other)))),
+                        Err(_) => return Err(Fallback("tool_configuration settings_url invalid JSON")),
                     }
                 }
                 Err(HttpError::OpenTimeout | HttpError::ReadTimeout) => {
@@ -597,7 +602,10 @@ pub async fn create(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
             overlay: None,
             developer_key_params: dk_params,
         };
-        let (reg_id, placements, custom_fields_val) = reg_services::create_registration(&e, &acc, user_id, input).await?;
+        let (reg_id, placements, custom_fields_val) = match reg_services::create_registration(&e, &acc, user_id, input).await? {
+            Ok(c) => c,
+            Err(invalid) => return Ok(invalid.render(e.call)),
+        };
         let mut tc = reg_rows::tool_config_for_registration(e.pool, reg_id)
             .await
             .map_err(Fallback::after_write)?
@@ -636,7 +644,8 @@ pub async fn update(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
 
         let tc_hash = match e.call.params.require("tool_configuration") {
             Ok(Param::Hash(h)) => h,
-            Ok(_) => return Err(Fallback("tool_configuration param non-hash")),
+            // `params.require(:tool_configuration).permit(...)`
+            Ok(other) => return Err(Fallback::no_method_on("permit", other)),
             Err(err) => return e.render(err),
         };
         let custom_fields = find_custom_fields_from_string(tc_hash.get("custom_fields").and_then(Param::text));
@@ -645,7 +654,9 @@ pub async fn update(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
                 Value::Object(m) => m,
                 _ => unreachable!("param_json(Param::Hash) always returns Value::Object"),
             },
-            _ => return Err(Fallback("tool_configuration update without settings hash")),
+            // `[:settings]&.to_unsafe_h`, then `from_lti_configuration(nil)`
+            None | Some(Param::Null) => return Err(Fallback::nil_method("deep_symbolize_keys")),
+            Some(other) => return Err(Fallback::no_method_on("to_unsafe_h", other)),
         };
         let mut mcf = Map::new();
         mcf.insert("custom_fields".into(), Value::Object(custom_fields));
@@ -657,10 +668,14 @@ pub async fn update(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
         let disabled_placements = extract_disabled_placements(tc_hash);
         let configuration_params = build_configuration_params(&settings, redirect_uris, false, privacy_level, &disabled_placements)?;
 
-        let reg_id = dk.lti_registration_id.ok_or(Fallback("tool_configuration update without lti_registration_id"))?;
-        let reg = grows::active_registration_full(e.pool, reg_id)
-            .await?
-            .ok_or(Fallback("tool_configuration update registration missing"))?;
+        // `Lti::Registration.active.find(developer_key.lti_registration_id)`
+        let reg = match dk.lti_registration_id {
+            Some(id) => grows::active_registration_full(e.pool, id).await?,
+            None => None,
+        };
+        let Some(reg) = reg else {
+            return e.render(ApiError::NotFound);
+        };
         let mut reg_params = Map::new();
         let name = dk_params.get("name").and_then(Value::as_str).unwrap_or("Unnamed tool");
         reg_params.insert("name".into(), Value::String(name.to_string()));
@@ -674,7 +689,9 @@ pub async fn update(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
             dev_key_params: dk_params,
             comment,
         };
-        reg_services::update_registration(&e, &owner, &reg, Some(user_id), input).await?;
+        if let Err(invalid) = reg_services::update_registration(&e, &owner, &reg, Some(user_id), input).await? {
+            return Ok(invalid.render(e.call));
+        }
 
         let tc = reg_rows::tool_config_for_registration(e.pool, reg.id)
             .await

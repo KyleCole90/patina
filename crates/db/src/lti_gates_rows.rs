@@ -3,7 +3,7 @@
 //! `Lti::ContextControlsController` and `Lti::RegistrationsController`.
 
 use chrono::NaiveDateTime;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, Row};
 
 /// An `lti_resource_links` row, every column (`api_json` renders them all).
 #[derive(Clone, Debug, FromRow)]
@@ -491,7 +491,7 @@ pub async fn account_name(pool: &PgPool, id: i64) -> Result<Option<Option<String
 }
 
 /// `control.update!(available:)`.
-pub async fn set_control_available(pool: &PgPool, id: i64, available: bool, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+pub async fn set_control_available(pool: &PgPool, id: i64, available: Option<bool>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.lti_context_controls SET available = $2, updated_at = $3 WHERE id = $1")
         .bind(id)
         .bind(available)
@@ -777,19 +777,21 @@ pub async fn developer_key_registration(pool: &PgPool, id: i64) -> Result<Option
         .await
 }
 
-/// `Lti::ToolConfiguration.find_by(unified_tool_id:)&.lti_registration_id`
-/// then `Lti::IMS::Registration.find_by(unified_tool_id:)`: each lookup's
-/// first two matches.
-pub async fn utid_registrations(pool: &PgPool, utid: &str) -> Result<(Vec<Option<i64>>, Vec<Option<i64>>), sqlx::Error> {
-    let manual = sqlx::query_scalar("SELECT lti_registration_id FROM public.lti_tool_configurations WHERE unified_tool_id = $1 LIMIT 2")
-        .bind(utid)
-        .fetch_all(pool)
-        .await?;
-    let ims = sqlx::query_scalar("SELECT lti_registration_id FROM public.lti_ims_registrations WHERE unified_tool_id = $1 LIMIT 2")
-        .bind(utid)
-        .fetch_all(pool)
-        .await?;
-    Ok((manual, ims))
+/// `Lti::ToolConfiguration.find_by(unified_tool_id:)`, else
+/// `Lti::IMS::Registration.find_by(unified_tool_id:)`: the found row's
+/// `lti_registration_id`, `None` when neither matches. `SELECT *` and
+/// `LIMIT 1` as Rails, so duplicates resolve to the same row.
+pub async fn utid_registration(pool: &PgPool, utid: &str) -> Result<Option<Option<i64>>, sqlx::Error> {
+    for table in ["lti_tool_configurations", "lti_ims_registrations"] {
+        let row = sqlx::query(&format!("SELECT * FROM public.{table} WHERE unified_tool_id = $1 LIMIT 1"))
+            .bind(utid)
+            .fetch_optional(pool)
+            .await?;
+        if let Some(row) = row {
+            return Ok(Some(row.try_get("lti_registration_id")?));
+        }
+    }
+    Ok(None)
 }
 
 /// An account's active registrations (local copies included) in the

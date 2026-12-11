@@ -94,7 +94,8 @@ handler!(index, "account_id", |e, acc, p, path| {
     let mut tpl = Templates::new(&e);
     let mut out = Vec::with_capacity(groups.len());
     for (dep, list) in &groups {
-        let d = deployments.iter().find(|d| d.id == *dep).ok_or(Fallback("context control deployment missing"))?;
+        // `lti_context_controls.deployment_id` is a foreign key: the row exists
+        let d = deployments.iter().find(|d| d.id == *dep).ok_or(canvas_db::Error::RowNotFound)?;
         let calc = controls_json::preload_calculated_attrs(&e, list).await?;
         out.push(controls_json::deployment_json(&e, &mut tpl, d, Some((list, &calc))).await?);
     }
@@ -108,7 +109,8 @@ handler!(index, "account_id", |e, acc, p, path| {
 /// `ContextControlsBookmarker.deployment_sort`.
 async fn deployment_sort(e: &Env<'_>, c: &ControlRow) -> Result<i64, Fallback> {
     let d = rows::deployments_by_ids(e.pool, &[c.deployment_id]).await?;
-    let d = d.first().ok_or(Fallback("context control deployment missing"))?;
+    // `deployment_id` is a foreign key: the row exists
+    let d = d.first().ok_or(canvas_db::Error::RowNotFound)?;
     Ok(match d.context_type.as_str() {
         "Account" if d.context_id == c.root_account_id => 0,
         "Account" => 1,
@@ -153,17 +155,33 @@ pub(crate) async fn history_target(e: &Env<'_>, c: &ControlRow) -> Result<Histor
     if owner == e.site_admin && c.root_account_id != e.site_admin {
         return Err(Fallback("context control write for a Site Admin registration"));
     }
-    let comment = match e.call.params.value("comment") {
-        None | Some(api::Param::Null) => None,
-        Some(api::Param::Str(s)) if s.chars().count() <= 2000 => Some(s.clone()),
-        Some(_) => return Err(Fallback("context control comment shape or length")),
-    };
+    let comment = comment_param(e);
     Ok(HistoryTarget { registration_id: c.registration_id, comment })
 }
 
+/// `comment: params[:comment]`, cast to the entry's string column.
+pub(super) fn comment_param(e: &Env<'_>) -> Option<String> {
+    e.call.params.value("comment").and_then(|v| super::reg_services::ar_string(&v.to_json()))
+}
+
+/// The entry's `validates :comment, if: present?, length: { maximum: 2000 }`.
+pub(super) fn comment_too_long(comment: Option<&str>) -> bool {
+    comment.is_some_and(|c| !c.chars().all(char::is_whitespace) && c.chars().count() > 2000)
+}
+
+pub(super) fn comment_invalid() -> super::reg_services::Invalid {
+    super::reg_services::Invalid(vec![("comment", "is too long (maximum is 2,000 characters)".into(), "too_long".into())])
+}
+
 /// `track_control_changes`: one `control_edit` entry when the tracked
-/// attributes changed.
-pub(crate) async fn record_control_edit(e: &Env<'_>, t: &HistoryTarget, old: &ControlRow, new: &ControlRow) -> Result<(), Fallback> {
+/// attributes changed. Its `create!` runs after the control's write, so a
+/// comment over 2,000 characters is a `RecordInvalid` then.
+pub(super) async fn record_control_edit(
+    e: &Env<'_>,
+    t: &HistoryTarget,
+    old: &ControlRow,
+    new: &ControlRow,
+) -> Result<Option<super::reg_services::Invalid>, Fallback> {
     let (o, n) = (tracked(old), tracked(new));
     let diff: Vec<Value> = o
         .iter()
@@ -172,7 +190,10 @@ pub(crate) async fn record_control_edit(e: &Env<'_>, t: &HistoryTarget, old: &Co
         .map(|((k, a), (_, b))| json!(["~", [old.id, k], a, b]))
         .collect();
     if diff.is_empty() {
-        return Ok(());
+        return Ok(None);
+    }
+    if comment_too_long(t.comment.as_deref()) {
+        return Ok(Some(comment_invalid()));
     }
     let obj = |v: &[(&str, Value)]| json!({ old.id.to_string(): v.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<serde_json::Map<_, _>>() });
     let diff = json!({ "context_controls": diff }).to_string();
@@ -191,7 +212,7 @@ pub(crate) async fn record_control_edit(e: &Env<'_>, t: &HistoryTarget, old: &Co
         new_configuration: None,
     };
     rows::insert_history_entry(e.pool, &entry, e.call.ctx.clock.now_naive()).await.map_err(Fallback::after_write)?;
-    Ok(())
+    Ok(None)
 }
 
 /// `invalidate_navigation_cache_for_deployments`: deletes the `Rails.cache`
@@ -213,19 +234,21 @@ pub(crate) async fn nav_cache_ok(e: &Env<'_>, deployment_ids: &[i64]) -> Result<
 }
 
 /// `value_to_boolean(params.require(:available))`: returns `Err(Ok(400))` on
-/// missing/blank (`ActionController::ParameterMissing`).
-fn available_param(e: &Env<'_>) -> Result<Result<bool, Response>, Fallback> {
+/// missing/blank (`ActionController::ParameterMissing`). A list, hash or
+/// float is `nil`, which the `NOT NULL` column refuses on `update!`.
+fn available_param(e: &Env<'_>) -> Result<Result<Option<bool>, Response>, Fallback> {
     let v = match e.call.params.require("available") {
         Ok(v) => v,
         Err(err) => return Ok(Err(e.render(err)?)),
     };
     let b = match v {
-        api::Param::Bool(b) => *b,
+        api::Param::Bool(b) => Some(*b),
+        api::Param::Num(n) if n.contains(['.', 'e', 'E']) => None,
         v => match v.text().map(str::to_ascii_lowercase).as_deref() {
-            Some("true" | "1" | "t" | "yes" | "y" | "on") => true,
-            Some("false" | "0" | "f" | "no" | "n" | "off") => false,
-            Some(other) => api::paginate::ruby_to_i(other) != 0,
-            None => return Err(Fallback("context control available that isn't a boolean")),
+            Some("true" | "1" | "t" | "yes" | "y" | "on") => Some(true),
+            Some("false" | "0" | "f" | "no" | "n" | "off") => Some(false),
+            Some(other) => Some(api::paginate::ruby_to_i(other) != 0),
+            None => None,
         },
     };
     Ok(Ok(b))
@@ -242,12 +265,14 @@ handler!(update, "account_id", |e, acc, p, _path| {
     let target = history_target(&e, &c).await?;
     nav_cache_ok(&e, &[c.deployment_id]).await?;
     let mut tpl = Templates::new(&e);
-    if available == c.available {
+    if available == Some(c.available) {
         return Ok(e.call.json(controls_json::control_json(&e, &mut tpl, &c, None, true).await?));
     }
-    rows::set_control_available(e.pool, c.id, available, e.call.ctx.clock.now_naive()).await?;
+    rows::set_control_available(e.pool, c.id, available, e.call.ctx.clock.now_naive()).await.map_err(Fallback::after_write)?;
     let new = rows::controls_by_ids(e.pool, &[c.id]).await.map_err(Fallback::after_write)?.pop().ok_or(Fallback::AFTER_WRITE)?;
-    record_control_edit(&e, &target, &c, &new).await?;
+    if let Some(invalid) = record_control_edit(&e, &target, &c, &new).await? {
+        return Ok(invalid.render(e.call));
+    }
     let body = controls_json::control_json(&e, &mut tpl, &new, None, true).await.map_err(Fallback::after_write)?;
     Ok(e.call.json(body))
 });
@@ -260,11 +285,12 @@ handler!(delete, "account_id", |e, acc, p, _path| {
     let target = history_target(&e, &c).await?;
     // `prevent_primary_deletion`
     let dep = rows::deployments_by_ids(e.pool, &[c.deployment_id]).await?;
-    let dep = dep.first().ok_or(Fallback("context control deployment missing"))?;
-    let (ctx_id, ctx_type) = match (c.account_id, c.course_id) {
-        (Some(a), _) => (a, "Account"),
-        (None, Some(cid)) => (cid, "Course"),
-        _ => return Err(Fallback("context control without a context")),
+    // `deployment_id` is a foreign key: the row exists
+    let dep = dep.first().ok_or(canvas_db::Error::RowNotFound)?;
+    // `chk_require_context`: exactly one of the two is set
+    let (ctx_id, ctx_type) = match c.account_id {
+        Some(a) => (a, "Account"),
+        None => (c.course_id.unwrap_or_default(), "Course"),
     };
     if dep.context_id == ctx_id && dep.context_type == ctx_type {
         return Ok(e.call.enc.render(
@@ -277,6 +303,7 @@ handler!(delete, "account_id", |e, acc, p, _path| {
     let new = rows::controls_by_ids(e.pool, &[c.id]).await.map_err(Fallback::after_write)?.pop().ok_or(Fallback::AFTER_WRITE)?;
     let mut tpl = Templates::new(&e);
     let body = controls_json::control_json(&e, &mut tpl, &new, None, true).await.map_err(Fallback::after_write)?;
+    // the action rendered inside the block: an invalid entry leaves it
     record_control_edit(&e, &target, &c, &new).await?;
     Ok(e.call.json(body))
 });

@@ -115,6 +115,8 @@ def run(cases, rails, rust, setup):
         ok = res[0] == res[1] and not diffs
         same += ok
         print(("SAME" if ok else "DIFF"), res[0][0], res[1][0], f"[{served}]", name, res[0][5][:120], "| writes:", ",".join(sorted(writes[0])) or "-")
+        if os.environ.get("SHOW"):
+            print("  body", res[0][0], res[0][5][:900], "| writes:", json.dumps(writes[0], default=str)[:600] if os.environ.get("SHOW") == "2" else "")
         if res[0] != res[1]:
             print("  rails", res[0])
             print("  rust ", res[1])
@@ -552,6 +554,195 @@ w21b3 = [
     ("reg destroy ims", "DELETE", "/api/v1/accounts/{root}/lti_registrations/{ims_reg}", None, "admin_tok"),
 ]
 
-sets = {"w21b3": w21b3, "w21b2": w21b2, "w21b1": w21b1, "unb": unb, "lst": lst, "werr": werr, "val": val, "ur": ur, "dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
+L256 = "x" * 256
+JWK_BAD = {"kty": "RSA", "e": "AQAB"}
+JWK_OK = {"kty": "RSA", "e": "AQAB", "n": "sKBr", "kid": "k1", "alg": "RS256", "use": "sig"}
+def ic(**kw):
+    d = dict(CREATE_IC)
+    for k, v in kw.items():
+        if v is DROP:
+            d.pop(k, None)
+        else:
+            d[k] = v
+    return d
+DROP = object()
+# wave 22: create-time validation errors (RecordInvalid 422, raises 500)
+w22c = [
+    ("c22 name blank", "POST", REGS, {"name": "", "configuration": CREATE_IC}, "admin_tok"),
+    ("c22 name long", "POST", REGS, {"name": L256, "configuration": CREATE_IC}, "admin_tok"),
+    ("c22 nick vendor long", "POST", REGS, {"name": "n", "admin_nickname": L256, "vendor": L256, "configuration": CREATE_IC}, "admin_tok"),
+    ("c22 desc long", "POST", REGS, {"name": "n", "description": "d" * 2049, "configuration": CREATE_IC}, "admin_tok"),
+    ("c22 name blank + desc long", "POST", REGS, {"name": " ", "description": "d" * 2049, "configuration": CREATE_IC}, "admin_tok"),
+    ("c22 unified_tool_id long", "POST", REGS, {"name": "n", "unified_tool_id": L256, "configuration": CREATE_IC}, "admin_tok"),
+    ("c22 overlay invalid", "POST", REGS, {"name": "n", "configuration": CREATE_IC, "overlay": {"title": 5}}, "admin_tok"),
+    ("c22 unknown scope", "POST", REGS, {"name": "n", "configuration": ic(scopes=["nope", "nah"])}, "admin_tok"),
+    ("c22 bad jwk", "POST", REGS, {"name": "n", "configuration": ic(public_jwk=JWK_BAD, public_jwk_url=DROP)}, "admin_tok"),
+    ("c22 bad jwk + url", "POST", REGS, {"name": "n", "configuration": ic(public_jwk=JWK_BAD)}, "admin_tok"),
+    ("c22 no jwk", "POST", REGS, {"name": "n", "configuration": ic(public_jwk_url=DROP)}, "admin_tok"),
+    ("c22 good jwk", "POST", REGS, {"name": "n jwk", "configuration": ic(public_jwk=JWK_OK, public_jwk_url=DROP)}, "admin_tok"),
+    ("c22 oidc bad", "POST", REGS, {"name": "n", "configuration": ic(oidc_initiation_url="not a url")}, "admin_tok"),
+    ("c22 jwk url bad", "POST", REGS, {"name": "n", "configuration": ic(public_jwk_url="http://")}, "admin_tok"),
+    ("c22 redirect bad", "POST", REGS, {"name": "n", "configuration": ic(redirect_uris=["http://a b"])}, "admin_tok"),
+    ("c22 redirect long", "POST", REGS, {"name": "n", "configuration": ic(redirect_uris=["https://a.example.com/" + "x" * 4100])}, "admin_tok"),
+    ("c22 dk + tc errors", "POST", REGS, {"name": "n", "configuration": ic(scopes=["nope"], placements=[{"placement": "course_navigation", "message_type": "LtiDeepLinkingRequest"}])}, "admin_tok"),
+    ("c22 placement msg type", "POST", REGS, {"name": "n", "configuration": ic(placements=[{"placement": "course_navigation", "message_type": "LtiDeepLinkingRequest"}])}, "admin_tok"),
+    ("c22 placement non-object", "POST", REGS, {"name": "n", "configuration": ic(placements=["course_navigation"])}, "admin_tok"),
+    ("c22 oidc urls non-string", "POST", REGS, {"name": "n", "configuration": ic(oidc_initiation_urls={"us-east-1": 5})}, "admin_tok"),
+    ("c22 oidc urls bad", "POST", REGS, {"name": "n", "configuration": ic(oidc_initiation_urls={"us-east-1": "nope nope"})}, "admin_tok"),
+    ("c22 oidc urls array", "POST", REGS, {"name": "n", "configuration": ic(oidc_initiation_urls=["https://a.example.com"])}, "admin_tok"),
+    ("c22 title long", "POST", REGS, {"name": "n", "configuration": ic(title=L256)}, "admin_tok"),
+    ("c22 title int", "POST", REGS, {"name": "n", "configuration": ic(title=5)}, "admin_tok"),
+    ("c22 title missing", "POST", REGS, {"name": "n", "configuration": ic(title=DROP)}, "admin_tok"),
+    ("c22 tlu missing", "POST", REGS, {"name": "n", "configuration": ic(target_link_uri=DROP, redirect_uris=DROP)}, "admin_tok"),
+    ("c22 scopes string", "POST", REGS, {"name": "n", "configuration": ic(scopes="https://purl.imsglobal.org/spec/lti-ags/scope/lineitem")}, "admin_tok"),
+    ("c22 scopes ints", "POST", REGS, {"name": "n", "configuration": ic(scopes=[1])}, "admin_tok"),
+    ("c22 redirect ints", "POST", REGS, {"name": "n", "configuration": ic(redirect_uris=[1])}, "admin_tok"),
+    ("c22 launch_settings string", "POST", REGS, {"name": "n", "configuration": ic(launch_settings="x")}, "admin_tok"),
+    ("c22 placements hash", "POST", REGS, {"name": "n", "configuration": ic(placements={"a": 1})}, "admin_tok"),
+    ("c22 icon long", "POST", REGS, {"name": "n", "configuration": ic(launch_settings={"icon_url": "https://a.example.com/" + "x" * 300})}, "admin_tok"),
+    ("c22 desc tc long", "POST", REGS, {"name": "n", "configuration": ic(description="d" * 4001)}, "admin_tok"),
+    ("c22 dk name default", "POST", REGS, {"name": "User-Generated", "configuration": CREATE_IC}, "admin_tok"),
+    ("c22 privacy int", "POST", REGS, {"name": "n", "configuration": ic(privacy_level=5)}, "admin_tok"),
+    ("c22 domain array", "POST", REGS, {"name": "n", "configuration": ic(domain=["a"])}, "admin_tok"),
+]
+
+# wave 22: read params of odd shapes, and deployment create params
+CSR = DEP + "/{tool}/context_search"
+w22r = [
+    ("r22 list include hash", "GET", REGS + "?include[a]=b", None, "admin_tok"),
+    ("r22 list include nested", "GET", REGS + "?include[][a]=b", None, "admin_tok"),
+    ("r22 list page list", "GET", REGS + "?page[]=1", None, "admin_tok"),
+    ("r22 list page + dir bad", "GET", REGS + "?page=0&dir=up", None, "admin_tok"),
+    ("r22 list dir + sort bad", "GET", REGS + "?dir=up&sort=nope", None, "admin_tok"),
+    ("r22 list sort list", "GET", REGS + "?sort[]=a&sort[]=b", None, "admin_tok"),
+    ("r22 list sort hash", "GET", REGS + "?sort[a]=b", None, "admin_tok"),
+    ("r22 list query list", "GET", REGS + "?query[]=a", None, "admin_tok"),
+    ("r22 list query nbsp", "GET", REGS + "?query=lrw%C2%A0sa", None, "admin_tok"),
+    ("r22 list query vt", "GET", REGS + "?query=lrw%0Bsa", None, "admin_tok"),
+    ("r22 list query nul", "GET", REGS + "?query=lrw%00", None, "admin_tok"),
+    ("r22 ovh limit list", "GET", OVH + "?limit[]=1", None, "admin_tok"),
+    ("r22 ovh limit hash", "GET", OVH + "?limit[a]=1", None, "admin_tok"),
+    ("r22 cs", "GET", CSR, None, "admin_tok"),
+    ("r22 cs children list", "GET", CSR + "?only_children_of[]=1", None, "admin_tok"),
+    ("r22 cs term list", "GET", CSR + "?search_term[]=a", None, "admin_tok"),
+    ("r22 cs term hash", "GET", CSR + "?search_term[a]=b", None, "admin_tok"),
+    ("r22 cs term nul edges", "GET", CSR + "?search_term=%00lrw%00", None, "admin_tok"),
+    ("r22 cs term nul inside", "GET", CSR + "?search_term=a%00b", None, "admin_tok"),
+    ("r22 cs term nbsp", "GET", CSR + "?search_term=%C2%A0", None, "admin_tok"),
+    ("r22 cs post", "POST", CSR, None, "admin_tok"),
+    ("r22 dep sub list", "POST", DEP, {"for_subaccount_id": ["{sub}"]}, "admin_tok"),
+    ("r22 dep sub list missing", "POST", DEP, {"for_subaccount_id": ["{sub}", "999999999"]}, "admin_tok"),
+    ("r22 dep sub hash", "POST", DEP, {"for_subaccount_id": {"a": 1}}, "admin_tok"),
+    ("r22 dep sub true", "POST", DEP, {"for_subaccount_id": True}, "admin_tok"),
+    ("r22 dep course list", "POST", DEP, {"for_course_id": [1]}, "admin_tok"),
+    ("r22 dep available list", "POST", DEP, {"available": [0]}, "admin_tok"),
+    ("r22 dep available hash", "POST", DEP, {"available": {"a": 0}}, "admin_tok"),
+]
+
+# wave 22: control update/delete comments and `available` shapes, and
+# deployment create with id lists (ids looked up per side)
+def ctl_of(col, key):
+    def path(w):
+        sql = f"SELECT id FROM lti_context_controls WHERE deployment_id = {w['tool']} AND {col} = {w[key]} ORDER BY id DESC LIMIT 1;"
+        return CTL.format(**w) + "/" + d.psql(sql).strip()
+    return path
+C2001 = "c" * 2001
+w22k = [
+    ("k22 dep sub list", "POST", DEP, lambda w: {"for_subaccount_id": [str(w["sub"])]}, "admin_tok"),
+    ("k22 dep sub list int", "POST", DEP, lambda w: {"for_subaccount_id": [w["sub3"]]}, "admin_tok"),
+    ("k22 dep course list", "POST", DEP, lambda w: {"for_course_id": [w["course"]]}, "admin_tok"),
+    ("k22 ctl update comment list", "PUT", ctl_of("account_id", "root"), {"available": False, "comment": ["a", 1]}, "admin_tok"),
+    ("k22 ctl update long comment", "PUT", ctl_of("account_id", "root"), {"available": True, "comment": C2001}, "admin_tok"),
+    ("k22 ctl update long comment same", "PUT", ctl_of("account_id", "root"), {"available": True, "comment": C2001}, "admin_tok"),
+    ("k22 ctl update blank long comment", "PUT", ctl_of("account_id", "root"), {"available": False, "comment": " " * 2001}, "admin_tok"),
+    ("k22 ctl update available list", "PUT", ctl_of("account_id", "root"), {"available": [1]}, "admin_tok"),
+    ("k22 ctl update available float", "PUT", ctl_of("account_id", "root"), {"available": 1.0}, "admin_tok"),
+    ("k22 ctl update available 2", "PUT", ctl_of("account_id", "root"), {"available": "2"}, "admin_tok"),
+    ("k22 ctl update teacher", "PUT", ctl_of("account_id", "root"), {"available": False}, "teacher_tok"),
+    ("k22 ctl update logged out", "PUT", ctl_of("account_id", "root"), {"available": False}, None),
+    ("k22 ctl create sub4", "POST", CTL, lambda w: {"account_id": w["sub4"]}, "admin_tok"),
+    ("k22 ctl delete long comment", "DELETE", ctl_of("account_id", "sub4"), {"comment": C2001}, "admin_tok"),
+]
+
+# wave 22: comments on control create and bulk create
+w22m = [
+    ("m22 create comment list", "POST", CTL, lambda w: {"course_id": w["sub3_course"], "comment": ["a", 1]}, "admin_tok"),
+    ("m22 create long comment", "POST", CTL, lambda w: {"account_id": w["sub4"], "comment": C2001}, "admin_tok"),
+    ("m22 create blank long comment", "POST", CTL, lambda w: {"account_id": w["sub4"], "comment": " " * 2001}, "admin_tok"),
+    ("m22 bulk long comment", "POST", CTL + "/bulk?comment=" + C2001, lambda w: [{"account_id": w["subsub"]}], "admin_tok"),
+    ("m22 bulk comment list", "POST", CTL + "/bulk?comment[]=a&comment[]=b", lambda w: [{"account_id": w["subsub"]}], "admin_tok"),
+    ("m22 bulk long comment no change", "POST", CTL + "/bulk?comment=" + C2001, lambda w: [{"account_id": w["subsub"]}], "admin_tok"),
+    ("m22 bulk comment hash", "POST", CTL + "/bulk?comment[a]=b", lambda w: [{"account_id": w["sub2"]}], "admin_tok"),
+]
+
+# wave 22: update-time validation errors, tool_configurations_api shapes
+TCA = "/api/lti/accounts/{root}/developer_keys/tool_configuration"
+TCU = "/api/lti/developer_keys/{dk}/tool_configuration"
+LTI_SETTINGS = {
+    "title": "W22 TC", "description": "d", "target_link_uri": "https://w22.example.com/launch",
+    "oidc_initiation_url": "https://w22.example.com/oidc", "public_jwk_url": "https://w22.example.com/jwks",
+    "scopes": [], "extensions": [{"platform": "canvas.instructure.com", "privacy_level": "public",
+        "settings": {"placements": [{"placement": "course_navigation", "message_type": "LtiResourceLinkRequest"}]}}],
+}
+def lti(**kw):
+    d = json.loads(json.dumps(LTI_SETTINGS))
+    for k, v in kw.items():
+        if v is DROP:
+            d.pop(k, None)
+        else:
+            d[k] = v
+    return d
+w22u = [
+    ("u22 name blank", "PUT", REGS + "/{reg}", {"name": ""}, "admin_tok"),
+    ("u22 name long", "PUT", REGS + "/{reg}", {"name": L256}, "admin_tok"),
+    ("u22 nick int", "PUT", REGS + "/{reg}", {"admin_nickname": 5}, "admin_tok"),
+    ("u22 desc long", "PUT", REGS + "/{reg}", {"description": "d" * 2049}, "admin_tok"),
+    ("u22 placement msg type", "PUT", REGS + "/{reg}", {"configuration": ic(placements=[{"placement": "course_navigation", "message_type": "LtiDeepLinkingRequest"}])}, "admin_tok"),
+    ("u22 redirect bad", "PUT", REGS + "/{reg}", {"configuration": ic(redirect_uris=["http://a b"])}, "admin_tok"),
+    ("u22 no jwk", "PUT", REGS + "/{reg}", {"configuration": ic(public_jwk_url=DROP)}, "admin_tok"),
+    ("u22 long comment no diff", "PUT", REGS + "/{reg}", {"comment": "c" * 2001}, "admin_tok"),
+    ("u22 long comment diff", "PUT", REGS + "/{reg}", {"name": "W22 renamed", "comment": "c" * 2001}, "admin_tok"),
+    ("u22 comment list", "PUT", REGS + "/{reg}", {"name": "W22 renamed 2", "comment": ["a"]}, "admin_tok"),
+    ("u22 ok", "PUT", REGS + "/{reg}", {"name": "W22 renamed 3", "admin_nickname": True, "comment": "ok"}, "admin_tok"),
+    ("u22 tca tc string", "POST", TCA, {"tool_configuration": "x"}, "admin_tok"),
+    ("u22 tca placement msg type", "POST", TCA, {"tool_configuration": {"settings": lti(extensions=[{"platform": "canvas.instructure.com", "settings": {"placements": [{"placement": "course_navigation", "message_type": "LtiDeepLinkingRequest"}]}}])}}, "admin_tok"),
+    ("u22 tca oidc bad", "POST", TCA, {"tool_configuration": {"settings": lti(oidc_initiation_url="not a url")}}, "admin_tok"),
+    ("u22 tca no jwk", "POST", TCA, {"tool_configuration": {"settings": lti(public_jwk_url=DROP)}}, "admin_tok"),
+    ("u22 tca title int", "POST", TCA, {"tool_configuration": {"settings": lti(title=5)}}, "admin_tok"),
+    ("u22 tca ok", "POST", TCA, {"tool_configuration": {"settings": lti()}, "developer_key": {"name": "W22 key"}}, "admin_tok"),
+    ("u22 tca teacher", "POST", TCA, {"tool_configuration": {"settings": lti()}}, "teacher_tok"),
+    ("u22 tca logged out", "POST", TCA, {"tool_configuration": {"settings": lti()}}, None),
+    ("u22 tcu settings string", "PUT", TCU, {"tool_configuration": {"settings": "x"}}, "admin_tok"),
+    ("u22 tcu settings missing", "PUT", TCU, {"tool_configuration": {"privacy_level": "public"}}, "admin_tok"),
+    ("u22 tcu tc list", "PUT", TCU, {"tool_configuration": ["x"]}, "admin_tok"),
+    ("u22 tcu placement msg type", "PUT", TCU, {"tool_configuration": {"settings": lti(extensions=[{"platform": "canvas.instructure.com", "settings": {"placements": [{"placement": "course_navigation", "message_type": "LtiDeepLinkingRequest"}]}}])}}, "admin_tok"),
+    ("u22 tcu ok", "PUT", TCU, {"tool_configuration": {"settings": lti(title="W22 TC upd")}, "developer_key": {"name": "W22 key upd"}}, "admin_tok"),
+]
+
+# wave 22: bulk control params of odd shapes
+CB = CTL + "/bulk"
+w22b = [
+    ("b22 item int", "POST", CB, lambda w: [1], "admin_tok"),
+    ("b22 item string", "POST", CB, lambda w: ["a"], "admin_tok"),
+    ("b22 item null", "POST", CB, lambda w: [None], "admin_tok"),
+    ("b22 item list", "POST", CB, lambda w: [[w["sub"]]], "admin_tok"),
+    ("b22 item true", "POST", CB, lambda w: [True], "admin_tok"),
+    ("b22 account null", "POST", CB, lambda w: [{"account_id": None, "course_id": w["sub_course"]}], "admin_tok"),
+    ("b22 available null", "POST", CB, lambda w: [{"account_id": w["sub"], "available": None}], "admin_tok"),
+    ("b22 available blank", "POST", CB, lambda w: [{"account_id": w["sub"], "available": ""}], "admin_tok"),
+    ("b22 available list", "POST", CB, lambda w: [{"account_id": w["sub"], "available": [1]}], "admin_tok"),
+    ("b22 account list", "POST", CB, lambda w: [{"account_id": [w["sub"]]}], "admin_tok"),
+    ("b22 account hash", "POST", CB, lambda w: [{"account_id": {"a": 1}}], "admin_tok"),
+    ("b22 account abc", "POST", CB, lambda w: [{"account_id": "abc"}], "admin_tok"),
+    ("b22 account 5abc", "POST", CB, lambda w: [{"account_id": str(w["sub"]) + "abc"}], "admin_tok"),
+    ("b22 account float", "POST", CB, lambda w: [{"account_id": float(w["sub"])}], "admin_tok"),
+    ("b22 deployment list", "POST", CB, lambda w: [{"account_id": w["sub"], "deployment_id": [1]}], "admin_tok"),
+    ("b22 deployment abc", "POST", CB, lambda w: [{"account_id": w["sub"], "deployment_id": "abc"}], "admin_tok"),
+    ("b22 two errors", "POST", "/api/v1/accounts/{root}/lti_registrations/{reg2}/controls/bulk", lambda w: [{"account_id": w["sub"]}, {"account_id": w["sub"]}], "admin_tok"),
+]
+
+sets = {"w22b": w22b, "w22u": w22u, "w22m": w22m, "w22k": w22k, "w22r": w22r, "w22c": w22c, "w21b3": w21b3, "w21b2": w21b2, "w21b1": w21b1, "unb": unb, "lst": lst, "werr": werr, "val": val, "ur": ur, "dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
 cases = [c for name in SET.split(",") for c in sets[name]]
+if os.environ.get("ONLY"):
+    cases = [c for c in cases if re.search(os.environ["ONLY"], c[0])]
 sys.exit(0 if run(cases, RAILS, RUST, S) else 1)

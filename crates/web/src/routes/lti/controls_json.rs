@@ -146,7 +146,12 @@ async fn context_name(e: &Env<'_>, c: &ControlRow) -> Result<Option<String>, Fal
     }
     match c.course_id {
         Some(id) => Ok(rows::course_accounts_names(e.pool, &[id]).await?.first().and_then(|r| r.2.clone())),
-        None => Err(Fallback("context control without a context")),
+        // an account without a name: `course.name` on nil (rendered after
+        // the action's writes, so the after-write 500)
+        None => Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: "undefined method 'name' for nil".into(),
+        })),
     }
 }
 

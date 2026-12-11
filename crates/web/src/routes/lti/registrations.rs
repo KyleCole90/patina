@@ -47,12 +47,17 @@ fn t(d: NaiveDateTime) -> Value {
 fn includes(e: &Env<'_>) -> Result<Vec<String>, Fallback> {
     Ok(match e.call.params.value("include") {
         None | Some(Param::Null) => vec![],
-        Some(Param::List(l)) => l
-            .iter()
-            .map(|v| v.text().map(str::to_string).ok_or(Fallback("lti registrations include that isn't a string")))
-            .collect::<Result<_, _>>()?,
-        Some(v) => vec![v.text().ok_or(Fallback("lti registrations include that isn't a string"))?.to_string()],
+        Some(Param::List(l)) => l.iter().map(to_sym).collect::<Result<_, _>>()?,
+        Some(v) => vec![to_sym(v)?],
     })
+}
+
+/// `Symbol#to_sym` and `String#to_sym`; anything else raises.
+fn to_sym(v: &Param) -> Result<String, Fallback> {
+    match v {
+        Param::Str(s) => Ok(s.clone()),
+        other => Err(Fallback::no_method_on("to_sym", other)),
+    }
 }
 
 fn not_found_json(e: &Env<'_>, message: &str) -> Response {
@@ -87,16 +92,16 @@ pub(crate) async fn load(e: &Env<'_>, reg: RegistrationFull) -> Result<Loaded, F
 
 /// `internal_lti_configuration(include_overlay: false)`.
 async fn base_config(e: &Env<'_>, l: &Loaded) -> Result<Map<String, Value>, Fallback> {
+    // a row gone since `load` reads as Rails' later query would: absent
     if !l.parts.ims.is_empty() {
-        let ims = dev_keys_lti::ims_for_registration(e.pool, l.reg.id).await?;
-        let [ims] = ims.as_slice() else {
-            return Err(Fallback("lti registration ims registration changed"));
-        };
-        return lti_config::internal_lti_configuration(ims);
+        if let Some(ims) = dev_keys_lti::ims_for_registration(e.pool, l.reg.id).await?.first() {
+            return lti_config::internal_lti_configuration(ims);
+        }
     }
     if !l.parts.manual.is_empty() {
-        let c = dev_keys_lti::manual_configuration(e.pool, l.reg.id).await?.ok_or(Fallback("lti registration manual configuration changed"))?;
-        return Ok(lti_config::manual_internal_lti_configuration(&c));
+        if let Some(c) = dev_keys_lti::manual_configuration(e.pool, l.reg.id).await? {
+            return Ok(lti_config::manual_internal_lti_configuration(&c));
+        }
     }
     Ok(Map::new())
 }
@@ -219,7 +224,8 @@ async fn overlay_versions_json(e: &Env<'_>, vs: &[OverlayVersionRow], account_id
         m.insert("lti_overlay_id".into(), json!(v.lti_overlay_id));
         m.insert("created_at".into(), t(v.created_at));
         m.insert("updated_at".into(), t(v.updated_at));
-        let diff: Value = serde_json::from_str(&v.diff).map_err(|_| Fallback("lti overlay version diff that isn't JSON"))?;
+        // a jsonb column: Postgres hands back only JSON
+        let diff: Value = serde_json::from_str(&v.diff).unwrap_or(Value::Null);
         m.insert("diff".into(), diff);
         m.insert("caused_by_reset".into(), json!(v.caused_by_reset));
         if let Some(by) = by_user(e, v.created_by_id, account_id).await? {
@@ -331,13 +337,9 @@ async fn pending_update(e: &Env<'_>, acc: &AccountRow, reg_id: i64) -> Result<Op
     if !e.account_flag(acc.id, "lti_dr_registrations_update").await? {
         return Ok(None);
     }
-    let latest = rows::latest_update_requests(e.pool, reg_id).await?;
-    if let [a, b, ..] = latest.as_slice() {
-        if a.1 == b.1 {
-            return Err(Fallback("lti registration update requests created together"));
-        }
-    }
-    Ok(latest.first().filter(|u| u.2).map(|u| u.0))
+    // the same query as `most_recent?`, so a `created_at` tie resolves alike
+    let latest = canvas_db::lti_reg_rows::most_recent_update_request(e.pool, reg_id).await?;
+    Ok(latest.filter(|u| u.accepted_at.is_none() && u.rejected_at.is_none()).map(|u| u.id))
 }
 
 /// `require_in_account_or_site_admin`.
@@ -407,7 +409,10 @@ pub async fn overlay_history(State(app): State<AppState>, Path(p): Path<Vec<(Str
             None | Some(Param::Null) => api::paginate::PER_PAGE,
             Some(Param::Str(s)) if s.trim().is_empty() => api::paginate::PER_PAGE,
             Some(Param::Str(s) | Param::Num(s)) => api::paginate::ruby_to_i(s),
-            Some(_) => return Err(Fallback("lti overlay history limit that isn't a scalar")),
+            // `limit_param.blank?`, else `to_i`, which a list, hash or `true` lacks
+            Some(Param::Bool(false)) => api::paginate::PER_PAGE,
+            Some(v) if v.blank() => api::paginate::PER_PAGE,
+            Some(other) => return Err(Fallback::no_method_on("to_i", other)),
         };
         if limit <= 0 || limit > api::paginate::MAX_PER_PAGE {
             let msg = if limit <= 0 {
@@ -494,11 +499,9 @@ handler!(reset, Some("lti_registrations_next"), |e, acc, p| {
     Ok(e.call.json(body))
 });
 
+/// A jsonb column's text: Postgres hands back only JSON.
 fn jsonb(s: &Option<String>) -> Result<Value, Fallback> {
-    match s {
-        None => Ok(Value::Null),
-        Some(s) => serde_json::from_str(s).map_err(|_| Fallback("lti history jsonb that isn't JSON")),
-    }
+    Ok(s.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null))
 }
 
 /// `serialize_context_controls`: each deployment with a control in the
@@ -523,8 +526,21 @@ async fn history_controls(
         if let Some(Value::Array(list)) = dj.get_mut("context_controls") {
             for c in list.iter_mut() {
                 let id = c["id"].to_string();
-                let Some(Value::Object(attrs)) = hist.get(&id) else {
-                    return Err(Fallback("lti history control snapshot that isn't a hash"));
+                // `control.merge(historical_attrs[id])`
+                let attrs = match hist.get(&id) {
+                    Some(Value::Object(attrs)) => attrs,
+                    other => {
+                        let what = match other {
+                            None | Some(Value::Null) => "nil",
+                            Some(Value::Bool(true)) => "true",
+                            Some(Value::Bool(false)) => "false",
+                            Some(Value::Number(n)) if n.is_f64() => "Float",
+                            Some(Value::Number(_)) => "Integer",
+                            Some(Value::String(_)) => "String",
+                            Some(_) => "Array",
+                        };
+                        return Err(Fallback::raised("TypeError", format!("no implicit conversion of {what} into Hash")));
+                    }
                 };
                 let Value::Object(m) = c else { unreachable!() };
                 for (k, v) in attrs {
@@ -585,7 +601,8 @@ handler!(history, Some("lti_registrations_history"), |e, acc, p| {
                 Value::Null => {}
                 Value::Object(m) => {
                     for k in m.keys() {
-                        ids.push(k.parse().map_err(|_| Fallback("lti history control id that isn't an integer"))?);
+                        // `where(id:)` casts each key with `to_i`
+                        ids.push(api::paginate::ruby_to_i(k));
                     }
                 }
                 _ => return Err(Fallback("lti history controls that aren't a hash")),
@@ -607,7 +624,8 @@ handler!(history, Some("lti_registrations_history"), |e, acc, p| {
     let deps: HashMap<i64, DeploymentRow> = rows::deployments_by_ids(e.pool, &order).await?.into_iter().map(|d| (d.id, d)).collect();
     let mut groups = Vec::with_capacity(order.len());
     for d in &order {
-        let dep = deps.get(d).cloned().ok_or(Fallback("lti history control without its deployment"))?;
+        // `deployment_id` is a foreign key: the row exists
+        let dep = deps.get(d).cloned().ok_or(canvas_db::Error::RowNotFound)?;
         groups.push((dep, by_dep.remove(d).unwrap_or_default()));
     }
     let calc = controls_json::preload_calculated_attrs(&e, &controls).await?;
@@ -653,7 +671,7 @@ handler!(show_by_client_id, None, |e, acc, p| {
     if reg.workflow_state == "deleted" || (reg.account_id != acc.id && reg.account_id != e.site_admin) {
         return Ok(not_found_json(&e, "LTI registration not found"));
     }
-    let full = rows::active_registration_full(e.pool, reg.id).await?.ok_or(Fallback("lti registration changed"))?;
+    let full = rows::active_registration_full(e.pool, reg.id).await?.ok_or(Fallback::NOT_FOUND)?;
     let l = load(&e, full).await?;
     let inc: Vec<String> = ["account_binding", "configuration", "overlaid_configuration"].map(String::from).to_vec();
     let binding = binding_for(&e, l.reg.id, l.reg.account_id, acc.id).await?;
@@ -677,7 +695,7 @@ pub(super) async fn registration_reply_value(
     inc: &[&str],
     explicit_binding: Option<&BindingRow>,
 ) -> Result<Value, Fallback> {
-    let full = rows::active_registration_full(e.pool, reg_id).await?.ok_or(Fallback("lti registration changed"))?;
+    let full = rows::active_registration_full(e.pool, reg_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let l = load(e, full).await?;
     let inc: Vec<String> = inc.iter().map(|s| s.to_string()).collect();
     let loaded_binding = match explicit_binding {
@@ -705,7 +723,7 @@ async fn templates_or_404(e: &Env<'_>, acc: &AccountRow) -> Result<Option<Respon
 }
 
 async fn plain_json(e: &Env<'_>, acc: &AccountRow, reg_id: i64) -> Outcome {
-    let full = rows::active_registration_full(e.pool, reg_id).await?.ok_or(Fallback("lti registration changed"))?;
+    let full = rows::active_registration_full(e.pool, reg_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let l = load(e, full).await?;
     Ok(e.call.json(registration_json(e, &l, acc, &[], None, None, None).await?))
 }
@@ -715,14 +733,7 @@ handler!(show_by_utid, None, |e, acc, p| {
         return Ok(res);
     }
     let utid = param(&p, "utid");
-    let (manual, ims) = rows::utid_registrations(e.pool, utid).await?;
-    if manual.len() > 1 || (manual.is_empty() && ims.len() > 1) {
-        return Err(Fallback("lti unified_tool_id on two configurations"));
-    }
-    let reg_id = match manual.first() {
-        Some(r) => *r,
-        None => ims.first().copied().flatten(),
-    };
+    let reg_id = rows::utid_registration(e.pool, utid).await?.flatten();
     let reg = match reg_id {
         Some(id) => rows::find_registration(e.pool, id).await?,
         None => None,
@@ -765,20 +776,19 @@ handler!(install_status, None, |e, acc, p| {
     plain_json(&e, &acc, reg).await
 });
 
-/// `validate_list_params`: the first failing check renders (a second
-/// would raise `DoubleRenderError`).
-fn list_param_errors(e: &Env<'_>) -> Result<Option<Response>, Fallback> {
+/// `validate_list_params`'s errors, in order. `params[:page].to_i` raises
+/// on a list, hash or boolean.
+fn list_param_errors(e: &Env<'_>) -> Result<Vec<(&'static str, String)>, Fallback> {
     let p = &e.call.params;
-    let mut errors: Vec<(&str, String)> = Vec::new();
+    let mut errors: Vec<(&'static str, String)> = Vec::new();
     match p.value("page") {
         None | Some(Param::Null) => {}
-        Some(v) => {
-            // `params[:page].to_i`: an array or hash raises
-            let s = v.text().ok_or(Fallback("lti registrations page that isn't a scalar"))?;
+        Some(Param::Str(s) | Param::Num(s)) => {
             if api::paginate::ruby_to_i(s) <= 0 {
                 errors.push(("invalid_page", "page param should be an integer".into()));
             }
         }
+        Some(other) => return Err(Fallback::no_method_on("to_i", other)),
     }
     match p.value("dir") {
         None | Some(Param::Null) => {}
@@ -789,38 +799,36 @@ fn list_param_errors(e: &Env<'_>) -> Result<Option<Response>, Fallback> {
     match p.value("sort") {
         None | Some(Param::Null) => {}
         Some(Param::Str(s)) if SORTS.contains(&s.as_str()) => {}
-        Some(Param::Str(s)) => errors.push(("invalid_sort", format!("{s} is not a valid field for sorting"))),
-        Some(_) => return Err(Fallback("lti registrations sort that isn't a string")),
+        Some(v) => errors.push(("invalid_sort", format!("{} is not a valid field for sorting", super::reg_services::ruby_to_s(&v.to_json())))),
     }
-    if errors.is_empty() {
-        Ok(None)
-    } else {
-        let list: Vec<Value> = errors
-            .into_iter()
-            .map(|(code, message)| json!({ "code": code, "message": message }))
-            .collect();
-        Ok(Some(e.call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": list }))))
-    }
+    Ok(errors)
 }
 
-/// `params[:query]&.downcase&.split`.
+/// `params[:query]&.downcase&.split`: Ruby's `split` breaks on ASCII
+/// whitespace only.
 fn search_terms(e: &Env<'_>) -> Result<Option<Vec<String>>, Fallback> {
     match e.call.params.value("query") {
         None | Some(Param::Null) => Ok(None),
-        Some(Param::Str(q)) => {
-            if q.contains('\x0b') || q.contains('\0') {
-                return Err(Fallback("lti registrations query with NUL or VT"));
-            }
-            Ok(Some(q.to_lowercase().split_whitespace().map(str::to_string).collect()))
-        }
-        Some(_) => Err(Fallback("lti registrations query that isn't a string")),
+        Some(Param::Str(q)) => Ok(Some(
+            downcase(q)
+                .split([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )),
+        Some(other) => Err(Fallback::no_method_on("downcase", other)),
     }
+}
+
+/// `String#downcase`: each character on its own (no final sigma).
+fn downcase(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).collect()
 }
 
 fn lower(s: &Option<String>) -> String {
     match s {
         None => String::new(),
-        Some(s) => s.to_lowercase(),
+        Some(s) => downcase(s),
     }
 }
 
@@ -833,123 +841,156 @@ enum Key {
     T(NaiveDateTime),
 }
 
-handler!(list, None, |e, acc, _p| {
-    if let Some(res) = list_param_errors(&e)? {
-        return Ok(res);
-    }
-    let is_sa = acc.id == e.site_admin;
-    let mut inc = vec!["account_binding".to_string()];
-    inc.extend(includes(&e)?.into_iter().filter(|i| i != "overlay_versions"));
-    let terms = search_terms(&e)?;
-    let sort = e.call.params.get("sort").unwrap_or("installed").to_string();
-    let desc = e.call.params.get("dir").unwrap_or("desc") == "desc";
-    let templates = e.account_flag(acc.id, "lti_registrations_templates").await?;
-    let mut regs = rows::account_registrations_full(e.pool, acc.id, templates).await?;
-    if !templates && !is_sa {
-        // `forced_on_in_site_admin`, then `inherited_on_registrations`
-        // (consortia add none: a root account is its own settings root)
-        let forced = rows::site_admin_forced_on_registrations(e.pool, e.site_admin).await?;
-        let mut exclude: Vec<i64> = regs.iter().chain(&forced).map(|r| r.id).collect();
-        exclude.dedup();
-        let deactivate = e.account_flag(acc.id, "lti_deactivate_registrations").await?;
-        let inherited_ids = rows::inherited_binding_registration_ids(e.pool, acc.id, &exclude, deactivate).await?;
-        let inherited = rows::active_registrations_full(e.pool, &inherited_ids).await?;
-        regs.extend(forced);
-        regs.extend(inherited);
-    }
-    if let Some(terms) = &terms {
-        let mut kept = Vec::with_capacity(regs.len());
-        for r in regs {
-            let fields = [lower(&Some(r.name.clone())), lower(&r.admin_nickname), lower(&r.vendor)];
-            // `LIKE '%term%'` on `LOWER(col)` and `include?(term)` agree on
-            // ASCII; a nil column matches neither
-            let present = [true, r.admin_nickname.is_some(), r.vendor.is_some()];
-            if terms.iter().all(|t| fields.iter().zip(present).any(|(f, p)| p && f.contains(t.as_str()))) {
-                kept.push(r);
-            }
-        }
-        regs = kept;
-    }
-    let ids: Vec<i64> = regs.iter().map(|r| r.id).collect();
-    let mut overlays = rows::overlays_for_list(e.pool, acc.id, &ids).await?;
-    let mut bindings = rows::bindings_for_list(e.pool, acc.id, &ids).await?;
-    if !templates && !is_sa {
-        // `find_all_in_site_admin` for the Site Admin registrations
-        // (`MultiCache`: the null store in tests, the same rows otherwise),
-        // after the account's own: `group_by(...).first` keeps the own
-        let sa_ids: Vec<i64> = regs.iter().filter(|r| r.account_id == e.site_admin).map(|r| r.id).collect();
-        if !sa_ids.is_empty() {
-            let sa_overlays = rows::overlays_for_list(e.pool, e.site_admin, &sa_ids).await?;
-            let sa_bindings = rows::site_admin_bindings_for_list(e.pool, e.site_admin, &sa_ids).await?;
-            for o in sa_overlays {
-                if !overlays.iter().any(|x| x.registration_id == o.registration_id) {
-                    overlays.push(o);
+// `list`. `validate_list_params` is a `before_action`: an invalid param
+// renders 422 JSON, and a second invalid one raises `DoubleRenderError`,
+// whose ErrorReport Rails captures while keeping the first 422.
+pub async fn list(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
+    let raw = param(&p, "account_id").to_string();
+    let json = gates::api_json(&req);
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    let req = Request::from_parts(parts, body);
+    api::serve_json(app, req, move |call| async move {
+        let (e, acc) = gates::pass!(gates::account_checks(&call, json, &raw, Family::Registrations(None)).await?);
+        let mut errors = list_param_errors(&e)?.into_iter();
+        if let Some((code, message)) = errors.next() {
+            let body = json!({ "errors": [{ "code": code, "message": message }] });
+            if errors.next().is_some() {
+                let act = crate::rescue::Action {
+                    controller: "lti/registrations",
+                    action: "list",
+                    path_params: &[("account_id", raw.as_str())],
+                    format_json: true,
+                    context: Some(("Account", acc.id)),
+                };
+                let raised = crate::rescue::Raised { class: "AbstractController::DoubleRenderError", message: crate::rescue::DOUBLE_RENDER };
+                crate::rescue::log_only(&e.call.ctx, &facts, &act, &raised).await?;
+                if let Some(slot) = &activity {
+                    slot.clear();
                 }
             }
-            for b in sa_bindings {
-                if !bindings.iter().any(|x| x.registration_id == b.registration_id) {
-                    bindings.push(b);
+            return Ok(e.call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, body));
+        }
+            let is_sa = acc.id == e.site_admin;
+            let mut inc = vec!["account_binding".to_string()];
+            inc.extend(includes(&e)?.into_iter().filter(|i| i != "overlay_versions"));
+            let terms = search_terms(&e)?;
+            let sort = e.call.params.get("sort").unwrap_or("installed").to_string();
+            let desc = e.call.params.get("dir").unwrap_or("desc") == "desc";
+            let templates = e.account_flag(acc.id, "lti_registrations_templates").await?;
+            if templates && terms.iter().flatten().any(|t| t.contains('\0')) {
+                // `Lti::Registration.wildcard` quotes each term
+                return Err(Fallback::raised("ArgumentError", "string contains null byte".into()));
+            }
+            let mut regs = rows::account_registrations_full(e.pool, acc.id, templates).await?;
+            if !templates && !is_sa {
+                // `forced_on_in_site_admin`, then `inherited_on_registrations`
+                // (consortia add none: a root account is its own settings root)
+                let forced = rows::site_admin_forced_on_registrations(e.pool, e.site_admin).await?;
+                let mut exclude: Vec<i64> = regs.iter().chain(&forced).map(|r| r.id).collect();
+                exclude.dedup();
+                let deactivate = e.account_flag(acc.id, "lti_deactivate_registrations").await?;
+                let inherited_ids = rows::inherited_binding_registration_ids(e.pool, acc.id, &exclude, deactivate).await?;
+                let inherited = rows::active_registrations_full(e.pool, &inherited_ids).await?;
+                regs.extend(forced);
+                regs.extend(inherited);
+            }
+            if let Some(terms) = &terms {
+                let mut kept = Vec::with_capacity(regs.len());
+                for r in regs {
+                    let fields = [lower(&Some(r.name.clone())), lower(&r.admin_nickname), lower(&r.vendor)];
+                    // `LIKE '%term%'` on `LOWER(col)` and `include?(term)` agree on
+                    // ASCII; a nil column matches neither
+                    let present = [true, r.admin_nickname.is_some(), r.vendor.is_some()];
+                    if terms.iter().all(|t| fields.iter().zip(present).any(|(f, p)| p && f.contains(t.as_str()))) {
+                        kept.push(r);
+                    }
+                }
+                regs = kept;
+            }
+            let ids: Vec<i64> = regs.iter().map(|r| r.id).collect();
+            let mut overlays = rows::overlays_for_list(e.pool, acc.id, &ids).await?;
+            let mut bindings = rows::bindings_for_list(e.pool, acc.id, &ids).await?;
+            if !templates && !is_sa {
+                // `find_all_in_site_admin` for the Site Admin registrations
+                // (`MultiCache`: the null store in tests, the same rows otherwise),
+                // after the account's own: `group_by(...).first` keeps the own
+                let sa_ids: Vec<i64> = regs.iter().filter(|r| r.account_id == e.site_admin).map(|r| r.id).collect();
+                if !sa_ids.is_empty() {
+                    let sa_overlays = rows::overlays_for_list(e.pool, e.site_admin, &sa_ids).await?;
+                    let sa_bindings = rows::site_admin_bindings_for_list(e.pool, e.site_admin, &sa_ids).await?;
+                    for o in sa_overlays {
+                        if !overlays.iter().any(|x| x.registration_id == o.registration_id) {
+                            overlays.push(o);
+                        }
+                    }
+                    for b in sa_bindings {
+                        if !bindings.iter().any(|x| x.registration_id == b.registration_id) {
+                            bindings.push(b);
+                        }
+                    }
                 }
             }
-        }
-    }
-    let mut overlay_by: HashMap<i64, OverlayRow> = HashMap::new();
-    for o in overlays {
-        overlay_by.entry(o.registration_id).or_insert(o);
-    }
-    let mut binding_by: HashMap<i64, BindingRow> = HashMap::new();
-    for b in bindings {
-        binding_by.entry(b.registration_id).or_insert(b);
-    }
-    let regs: Vec<RegistrationFull> = if templates {
-        // `apply_database_sort`: run the exact SQL query (same joins, search WHERE, ORDER BY)
-        let dr_update = sort == "status" && e.account_flag(e.site_admin, "lti_dr_registrations_update").await?;
-        let order = rows::registration_ids_ordered(e.pool, acc.id, &sort, desc, dr_update, terms.as_deref()).await?;
-        let mut by_id: HashMap<i64, RegistrationFull> = regs.into_iter().map(|r| (r.id, r)).collect();
-        let mut ordered = Vec::with_capacity(order.len());
-        for id in order {
-            if let Some(r) = by_id.remove(&id) {
-                ordered.push(r);
+            let mut overlay_by: HashMap<i64, OverlayRow> = HashMap::new();
+            for o in overlays {
+                overlay_by.entry(o.registration_id).or_insert(o);
             }
-        }
-        ordered
-    } else {
-        // `sort_registrations`: Ruby 3.4 glibc `qsort_r` `sort_by` on String/Time keys is stable,
-        // followed by `.reverse` for `desc`.
-        let deactivate = e.account_flag(acc.id, "lti_deactivate_registrations").await?;
-        let mut keyed: Vec<(Key, RegistrationFull)> = Vec::with_capacity(regs.len());
-        for r in regs {
-            let k = match sort.as_str() {
-                "name" => Key::S(lower(&Some(r.name.clone()))),
-                "nickname" => Key::S(lower(&r.admin_nickname)),
-                "updated" => Key::T(r.updated_at),
-                "installed" => Key::T(r.created_at),
-                "installed_by" => Key::S(lower(&r.created_by_name)),
-                "updated_by" => Key::S(lower(&r.updated_by_name)),
-                "on" if deactivate => Key::S(r.workflow_state.clone()),
-                "on" => Key::S(binding_by.get(&r.id).map_or(String::new(), |b| b.workflow_state.clone())),
-                // `lti_version` is constant "1.3"; unknown / `status` return nil: all tie
-                _ => Key::Nil,
+            let mut binding_by: HashMap<i64, BindingRow> = HashMap::new();
+            for b in bindings {
+                binding_by.entry(b.registration_id).or_insert(b);
+            }
+            let regs: Vec<RegistrationFull> = if templates {
+                // `apply_database_sort`: run the exact SQL query (same joins, search WHERE, ORDER BY)
+                let dr_update = sort == "status" && e.account_flag(e.site_admin, "lti_dr_registrations_update").await?;
+                let order = rows::registration_ids_ordered(e.pool, acc.id, &sort, desc, dr_update, terms.as_deref()).await?;
+                let mut by_id: HashMap<i64, RegistrationFull> = regs.into_iter().map(|r| (r.id, r)).collect();
+                let mut ordered = Vec::with_capacity(order.len());
+                for id in order {
+                    if let Some(r) = by_id.remove(&id) {
+                        ordered.push(r);
+                    }
+                }
+                ordered
+            } else {
+                // `sort_registrations`: Ruby 3.4 glibc `qsort_r` `sort_by` on String/Time keys is stable,
+                // followed by `.reverse` for `desc`.
+                let deactivate = e.account_flag(acc.id, "lti_deactivate_registrations").await?;
+                let mut keyed: Vec<(Key, RegistrationFull)> = Vec::with_capacity(regs.len());
+                for r in regs {
+                    let k = match sort.as_str() {
+                        "name" => Key::S(lower(&Some(r.name.clone()))),
+                        "nickname" => Key::S(lower(&r.admin_nickname)),
+                        "updated" => Key::T(r.updated_at),
+                        "installed" => Key::T(r.created_at),
+                        "installed_by" => Key::S(lower(&r.created_by_name)),
+                        "updated_by" => Key::S(lower(&r.updated_by_name)),
+                        "on" if deactivate => Key::S(r.workflow_state.clone()),
+                        "on" => Key::S(binding_by.get(&r.id).map_or(String::new(), |b| b.workflow_state.clone())),
+                        // `lti_version` is constant "1.3"; unknown / `status` return nil: all tie
+                        _ => Key::Nil,
+                    };
+                    keyed.push((k, r));
+                }
+                keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("keys of one kind"));
+                if desc {
+                    keyed.reverse();
+                }
+                keyed.into_iter().map(|(_, r)| r).collect()
             };
-            keyed.push((k, r));
-        }
-        keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("keys of one kind"));
-        if desc {
-            keyed.reverse();
-        }
-        keyed.into_iter().map(|(_, r)| r).collect()
-    };
-    let total = regs.len();
-    let per_page = e.call.params.get("per_page").map_or(15, api::paginate::ruby_to_i).clamp(1, api::paginate::MAX_PER_PAGE);
-    let current = e.call.params.get("page").map_or(1, |p| i128::from(api::paginate::ruby_to_i(p)));
-    let page = api::paginate::Page { current, per_page, total: total as i64 };
-    let mut data = Vec::new();
-    for r in page.slice(&regs) {
-        let pending = pending_update(&e, &acc, r.id).await?;
-        let l = load(&e, r.clone()).await?;
-        data.push(registration_json(&e, &l, &acc, &inc, binding_by.get(&r.id), overlay_by.get(&r.id), pending).await?);
-    }
-    let base = format!("{}/api/v1/accounts/{}/lti_registrations", e.call.origin, param(&_p, "account_id"));
-    let link = page.link_header(&base, &e.call.params);
-    Ok(api::with_link(e.call.json(json!({ "total": total, "data": data })), &link))
-});
+            let total = regs.len();
+            let per_page = e.call.params.get("per_page").map_or(15, api::paginate::ruby_to_i).clamp(1, api::paginate::MAX_PER_PAGE);
+            let current = e.call.params.get("page").map_or(1, |p| i128::from(api::paginate::ruby_to_i(p)));
+            let page = api::paginate::Page { current, per_page, total: total as i64 };
+            let mut data = Vec::new();
+            for r in page.slice(&regs) {
+                let pending = pending_update(&e, &acc, r.id).await?;
+                let l = load(&e, r.clone()).await?;
+                data.push(registration_json(&e, &l, &acc, &inc, binding_by.get(&r.id), overlay_by.get(&r.id), pending).await?);
+            }
+            let base = format!("{}/api/v1/accounts/{}/lti_registrations", e.call.origin, raw);
+            let link = page.link_header(&base, &e.call.params);
+            Ok(api::with_link(e.call.json(json!({ "total": total, "data": data })), &link))
+    })
+    .await
+}

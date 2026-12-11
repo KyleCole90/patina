@@ -95,7 +95,8 @@ async fn dr_account_checks<'a>(
     } else {
         db::find_account(e.pool, e.site_admin)
             .await?
-            .ok_or(Fallback("dynamic registration site_admin missing"))?
+            // `Account.site_admin` always exists
+            .ok_or(canvas_db::Error::RowNotFound)?
     };
     if !e
         .grants_context(&ContextKind::Account(account_ctx.clone()), "manage_developer_keys")
@@ -617,7 +618,8 @@ pub async fn update_registration_overlay(
 
         let dk_for_job = dk_store::find(e.pool, ims.developer_key_id)
             .await?
-            .ok_or(Fallback("update_registration_overlay dk missing"))?;
+            // `developer_key_id` is a foreign key: the row exists
+            .ok_or(canvas_db::Error::RowNotFound)?;
         let disabled_scopes: Vec<String> = match ro_map.get("disabledScopes") {
             Some(Value::Array(a)) if !a.is_empty() => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
             _ => Vec::new(),
@@ -631,7 +633,7 @@ pub async fn update_registration_overlay(
                 .collect();
             let old_scopes = scopes::parse(dk_for_job.scopes.as_deref())?;
             let removed = old_scopes.iter().any(|s| !kept.contains(s));
-            let yaml = scopes::dump(&kept).ok_or(Fallback("dk scopes dump"))?;
+            let yaml = super::reg_services::scopes_yaml(&kept);
             Some((yaml, removed))
         } else {
             None
@@ -924,7 +926,7 @@ fn is_http_or_https_uri(s: &str) -> bool {
         && !s.chars().any(char::is_whitespace)
 }
 
-fn validate_ims_attrs(attrs: &Map<String, Value>) -> Vec<(String, String, String)> {
+pub(super) fn validate_ims_attrs(attrs: &Map<String, Value>) -> Vec<(String, String, String)> {
     let mut errs = Vec::new();
     for field in ["initiate_login_uri", "jwks_uri", "logo_uri", "client_uri", "tos_uri", "policy_uri"] {
         if let Some(Value::String(s)) = attrs.get(field) {
@@ -1059,13 +1061,18 @@ pub async fn create(State(app): State<AppState>, req: Request) -> Response {
                 .await?
                 .into_iter()
                 .next()
-                .ok_or(Fallback("dr create existing_registration without ims"))?;
+                // `registration_attrs_match?(nil, ...)` calls `nil.slice`
+                .ok_or_else(|| Fallback::nil_method("slice"))?;
             let auto_accept = registration_attrs_match(&existing_ims, &reg_attrs);
             if auto_accept {
                 if !reg_rows::newest_update_requests(&call.pool, reg.id).await?.is_empty() {
-                    return Err(Fallback("dr update request not most recent"));
+                    // the unsaved request isn't `most_recent?`
+                    return Err(Fallback::raised(
+                        "ArgumentError",
+                        "Cannot apply an outdated registration update request. A newer update request exists.".into(),
+                    ));
                 }
-                reg_services::apply_unsaved_dr_update(
+                if let Err(invalid) = reg_services::apply_unsaved_dr_update(
                     &call.pool,
                     call.app.test_mode,
                     shard,
@@ -1078,7 +1085,10 @@ pub async fn create(State(app): State<AppState>, req: Request) -> Response {
                     &reg_attrs,
                     now,
                 )
-                .await?;
+                .await?
+                {
+                    return Ok(json_status(StatusCode::UNPROCESSABLE_ENTITY, invalid.to_hash()));
+                }
             } else {
                 reg_rows::insert_update_request(
                     &call.pool,
@@ -1182,7 +1192,7 @@ pub async fn create(State(app): State<AppState>, req: Request) -> Response {
         } else {
             Some(root_account.id)
         };
-        let dk_prep = PreparedDevKey::prepare_new(
+        let dk_prep = match PreparedDevKey::prepare_new(
             Some(client_name.clone()),
             logo_uri.clone(),
             None,
@@ -1194,7 +1204,11 @@ pub async fn create(State(app): State<AppState>, req: Request) -> Response {
             Some(jwks_uri.clone()),
             redirect_uris.clone(),
             scopes_vec.clone(),
-        )?;
+        )? {
+            Ok(p) => p,
+            // `developer_key.save!`'s `RecordInvalid`, before any write
+            Err(invalid) => return Ok(json_status(StatusCode::UNPROCESSABLE_ENTITY, invalid.to_hash())),
+        };
         let api_key = reg_services::generate_api_key();
         let next_enabled = flags.feature_enabled(&root_target, "lti_registrations_next").await?;
         let guid = jwt.get("uuid").and_then(Value::as_str).map(str::to_string);
@@ -1415,13 +1429,18 @@ pub async fn update(
 
         let root_account = db::find_account(&call.pool, reg.root_account_id)
             .await?
-            .ok_or(Fallback("dr update root account missing"))?;
+            // `root_account_id` is a foreign key: the row exists
+            .ok_or(canvas_db::Error::RowNotFound)?;
         let now = call.clock.now_naive();
         if registration_attrs_match(&ims, &reg_attrs) {
             if !reg_rows::newest_update_requests(&call.pool, reg.id).await?.is_empty() {
-                return Err(Fallback("dr update request not most recent"));
+                // the unsaved request isn't `most_recent?`
+                    return Err(Fallback::raised(
+                        "ArgumentError",
+                        "Cannot apply an outdated registration update request. A newer update request exists.".into(),
+                    ));
             }
-            reg_services::apply_unsaved_dr_update(
+            if let Err(invalid) = reg_services::apply_unsaved_dr_update(
                 &call.pool,
                 call.app.test_mode,
                 shard,
@@ -1434,7 +1453,10 @@ pub async fn update(
                 &reg_attrs,
                 now,
             )
-            .await?;
+            .await?
+            {
+                return Ok(json_status(StatusCode::UNPROCESSABLE_ENTITY, invalid.to_hash()));
+            }
         } else {
             reg_rows::insert_update_request(
                 &call.pool,

@@ -28,14 +28,9 @@ fn errors(e: &Env<'_>, errors: Value) -> Response {
     e.call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": errors }))
 }
 
-/// `value.blank?` for a permitted scalar.
+/// `value.blank?`.
 fn blank(v: Option<&Param>) -> Result<bool, Fallback> {
-    Ok(match v {
-        None | Some(Param::Null) | Some(Param::Bool(false)) => true,
-        Some(Param::Str(s)) => s.chars().all(char::is_whitespace),
-        Some(Param::Num(_)) | Some(Param::Bool(true)) => false,
-        Some(_) => return Err(Fallback("context controls bulk value that isn't a scalar")),
-    })
+    Ok(v.is_none_or(|v| v.blank() || *v == Param::Bool(false)))
 }
 
 /// A context id AR casts the same way as `to_i`: a plain integer.
@@ -141,24 +136,78 @@ pub async fn create_many(State(app): State<AppState>, Path(p): Path<Vec<(String,
     let raw = param(&p, "account_id").to_string();
     let reg_raw = param(&p, "id").to_string();
     let json = gates::api_json(&req);
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    let req = Request::from_parts(parts, body);
     api::serve_json_any(app, req, move |call| async move {
         let (e, acc) = gates::pass!(gates::account_checks(&call, json, &raw, Family::Controls).await?);
-        bulk(&e, &acc, &reg_raw).await
+        let double_render = DoubleRender { facts: &facts, activity: activity.as_ref(), account_raw: &raw, registration_raw: &reg_raw };
+        bulk(&e, &acc, &reg_raw, &double_render).await
     })
     .await
 }
 
-async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
+/// What `validate_bulk_params` needs when two of its checks render: the
+/// second raises `DoubleRenderError`, whose ErrorReport Rails captures while
+/// keeping the first 422.
+struct DoubleRender<'a> {
+    facts: &'a crate::rescue::RequestFacts,
+    activity: Option<&'a crate::activity::ActivitySlot>,
+    account_raw: &'a str,
+    registration_raw: &'a str,
+}
+
+impl DoubleRender<'_> {
+    async fn report(&self, e: &Env<'_>, acc: &AccountRow) -> Result<(), Fallback> {
+        let act = crate::rescue::Action {
+            controller: "lti/context_controls",
+            action: "create_many",
+            path_params: &[("account_id", self.account_raw), ("registration_id", self.registration_raw)],
+            format_json: true,
+            context: Some(("Account", acc.id)),
+        };
+        let raised = crate::rescue::Raised { class: "AbstractController::DoubleRenderError", message: crate::rescue::DOUBLE_RENDER };
+        crate::rescue::log_only(&e.call.ctx, self.facts, &act, &raised).await?;
+        if let Some(slot) = self.activity {
+            slot.clear();
+        }
+        Ok(())
+    }
+}
+
+async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &DoubleRender<'_>) -> Outcome {
     let templates = e.account_flag(acc.id, "lti_registrations_templates").await?;
     // `validate_bulk_params`
-    let items: Vec<&indexmap::IndexMap<String, Param>> = match e.call.params.value("_json") {
-        Some(Param::List(l)) if !l.is_empty() => {
-            l.iter().map(|i| if let Param::Hash(h) = i { Ok(h) } else { Err(Fallback("context controls bulk item that isn't an object")) }).collect::<Result<_, _>>()?
-        }
-        _ => return Ok(errors(e, json!("Invalid parameters. Expected an array of context control parameters."))),
+    // `deep_munge` drops nil elements first
+    let list: Vec<&Param> = match e.call.params.value("_json") {
+        Some(Param::List(l)) => l.iter().filter(|i| **i != Param::Null).collect(),
+        _ => Vec::new(),
     };
-    if items.len() > MAX_BULK_CREATE {
+    if list.is_empty() {
+        return Ok(errors(e, json!("Invalid parameters. Expected an array of context control parameters.")));
+    }
+    if list.len() > MAX_BULK_CREATE {
         return Ok(errors(e, json!(format!("Cannot create more than {MAX_BULK_CREATE} context controls at once"))));
+    }
+    // `p[:account_id]` on an element that isn't a hash
+    let mut items: Vec<&indexmap::IndexMap<String, Param>> = Vec::with_capacity(list.len());
+    // the first `any?`: both ids blank renders, stopping before later elements
+    let rb_blank = |v: Option<&Param>| v.is_none_or(|v| v.blank() || *v == Param::Bool(false));
+    for i in list {
+        match i {
+            Param::Hash(h) => {
+                if rb_blank(h.get("account_id")) && rb_blank(h.get("course_id")) {
+                    return Ok(errors(e, json!("Either account_id or course_id must be present for each context control.")));
+                }
+                items.push(h)
+            }
+            Param::Str(_) | Param::List(_) => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
+            Param::Num(n) if !n.contains(['.', 'e', 'E']) => {
+                return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()));
+            }
+            other => return Err(Fallback::no_method_on("[]", other)),
+        }
     }
     let mut blanks = Vec::with_capacity(items.len());
     for h in &items {
@@ -199,7 +248,10 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     }
     let dup = seen.len() != items.len();
     match (no_dep, dup) {
-        (true, true) => return Err(Fallback("context controls bulk with two validation errors")),
+        (true, true) => {
+            double_render.report(e, acc).await?;
+            return Ok(errors(e, json!("No active deployment found for the root account. Please specify a deployment_id for each control.")));
+        }
         (true, false) => {
             return Ok(errors(e, json!("No active deployment found for the root account. Please specify a deployment_id for each control.")));
         }
@@ -404,11 +456,7 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
         return Err(Fallback("context controls bulk for a root account"));
     }
     super::context_controls::nav_cache_ok(e, &dep_ids).await?;
-    let comment = match e.call.params.value("comment") {
-        None | Some(Param::Null) => None,
-        Some(Param::Str(s)) if s.chars().count() <= 2000 => Some(s.clone()),
-        Some(_) => return Err(Fallback("context controls bulk comment shape or length")),
-    };
+    let comment = super::context_controls::comment_param(e);
     let account_pairs: Vec<(i64, i64)> = ctls.iter().filter_map(|c| c.account_id.map(|a| (a, c.deployment_id.expect("checked")))).collect();
     let course_pairs: Vec<(i64, i64)> = ctls.iter().filter_map(|c| c.course_id.map(|a| (a, c.deployment_id.expect("checked")))).collect();
     let upsert = |c: &Ctl| UpsertControl {
@@ -432,6 +480,11 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     ids.extend(rows::upsert_controls(&mut *tx, "account", &account_rows).await?);
     let new = rows::tracked_controls(&mut *tx, &account_pairs, &course_pairs).await?;
     let diff = controls_diff(&old, &new);
+    if !diff.is_empty() && super::context_controls::comment_too_long(comment.as_deref()) {
+        // the entry's `create!` raises inside the transaction: it rolls back
+        drop(tx);
+        return Ok(super::context_controls::comment_invalid().render(e.call));
+    }
     if !diff.is_empty() {
         let diff = json!({ "context_controls": diff }).to_string();
         rows::insert_control_history(&mut *tx, acc.id, reg.id, app_id, user, comment.as_deref(), &diff, &by_id(&old).to_string(), &by_id(&new).to_string(), now)
@@ -596,11 +649,7 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
         return Err(Fallback("context control anchor on another registration's deployment"));
     }
     super::context_controls::nav_cache_ok(e, &[deployment_id]).await?;
-    let comment = match p.value("comment") {
-        None | Some(Param::Null) => None,
-        Some(Param::Str(s)) if s.chars().count() <= 2000 => Some(s.clone()),
-        Some(_) => return Err(Fallback("context control comment shape or length")),
-    };
+    let comment = super::context_controls::comment_param(e);
     let path = match course_id {
         Some(c) => format!("{}c{c}.", account_path(&chain)),
         None => account_path(&chain),
@@ -656,6 +705,12 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     }
     let new = rows::tracked_controls(&mut *tx, &account_pairs, &course_pairs).await?;
     let diff = controls_diff(&old, &new);
+    if !diff.is_empty() && super::context_controls::comment_too_long(comment.as_deref()) {
+        // the entry's `create!` raises inside `create_or_update`'s
+        // transaction: it rolls back, and `control.errors` is empty
+        drop(tx);
+        return Ok(errors(e, json!([])));
+    }
     if !diff.is_empty() {
         let diff = json!({ "context_controls": diff }).to_string();
         rows::insert_control_history(&mut *tx, root_account_id, reg.id, reg.id, user, comment.as_deref(), &diff, &by_id(&old).to_string(), &by_id(&new).to_string(), now)

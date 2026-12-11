@@ -556,6 +556,18 @@ pub async fn newest_update_requests(pool: &PgPool, registration_id: i64) -> Resu
     .await
 }
 
+/// `RegistrationUpdateRequest#most_recent?`'s query:
+/// `where(lti_registration_id:).order(created_at: :desc).first`, the same
+/// SQL so Postgres breaks a `created_at` tie the same way.
+pub async fn most_recent_update_request(pool: &PgPool, registration_id: i64) -> Result<Option<UpdateRequestRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {UPDATE_REQUEST_COLS} FROM public.lti_registration_update_requests WHERE lti_registration_id = $1 ORDER BY created_at DESC LIMIT 1"
+    ))
+    .bind(registration_id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// `Lti::RegistrationAccountBinding.active.find_by(account:, registration:)` exists.
 pub async fn active_binding_exists(pool: &PgPool, registration_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(

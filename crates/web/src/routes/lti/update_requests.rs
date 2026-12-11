@@ -56,18 +56,16 @@ fn ims_hash_internal(source: &Map<String, Value>) -> Result<Map<String, Value>, 
     Ok(h)
 }
 
+/// A jsonb column's text: Postgres hands back only JSON.
 fn jsonb(s: &Option<String>) -> Result<Value, Fallback> {
-    match s {
-        None => Ok(Value::Null),
-        Some(s) => serde_json::from_str(s).map_err(|_| Fallback("lti update request jsonb that isn't JSON")),
-    }
+    Ok(s.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null))
 }
 
 /// `Lti::RegistrationUpdateRequest#as_json`'s `internal_lti_configuration`.
 pub(super) fn internal_configuration(u: &UpdateRequestRow) -> Result<Map<String, Value>, Fallback> {
     match jsonb(&u.lti_ims_registration)? {
         Value::Null | Value::Bool(false) => match jsonb(&u.canvas_lti_configuration)? {
-            Value::Object(c) => schema::from_lti_configuration(&c).ok_or(Fallback("lti update request configuration from_lti_configuration raises")),
+            Value::Object(c) => schema::from_lti_configuration(&c).map_err(crate::api::raised::before_write),
             _ => Err(Fallback("lti update request canvas_lti_configuration that isn't a hash")),
         },
         Value::Object(ims) => ims_hash_internal(&ims),
@@ -126,11 +124,7 @@ fn not_ours(e: &Env<'_>, reg: &RegistrationFull, acc: &AccountRow) -> Option<Res
 
 /// The newest request of a registration; `None` when it has none.
 pub(super) async fn newest(e: &Env<'_>, reg_id: i64) -> Result<Option<UpdateRequestRow>, Fallback> {
-    let rs = reg_rows::newest_update_requests(e.pool, reg_id).await?;
-    if rs.len() > 1 && rs[0].created_at == rs[1].created_at {
-        return Err(Fallback("lti registration update requests created together"));
-    }
-    Ok(rs.into_iter().next())
+    Ok(reg_rows::most_recent_update_request(e.pool, reg_id).await?)
 }
 
 macro_rules! action {

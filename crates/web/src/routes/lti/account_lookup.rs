@@ -40,20 +40,19 @@ async fn action(call: &ServiceCall, raw_id: &str) -> Result<Response, Fallback> 
     if a.workflow_state == "deleted" {
         return Ok(render_error(StatusCode::NOT_FOUND, "not_found", "Context is deleted or not found"));
     }
-    // `default_time_zone`: the account's, else its parent's, else the default zone
-    let mut zone = a.default_time_zone.clone();
-    let mut cur = a.parent_account_id;
-    while zone.is_none() {
-        let Some(pid) = cur else { break };
-        let p = rows::lookup_account(&call.pool, pid).await?.ok_or(Fallback("account lookup parent"))?;
-        zone = p.default_time_zone;
-        cur = p.parent_account_id;
-    }
-    let zone = zone.unwrap_or_else(|| "UTC".into());
-    let tz = match zone.as_str() {
-        "UTC" => "Etc/UTC".to_string(),
-        z if z.contains('/') => z.to_string(),
-        z => canvas_serializers::course::rails_zone_iana(z).ok_or(Fallback("account lookup time zone"))?.to_string(),
+    // `default_time_zone`: its own (even `""`), else a sub-account's root
+    // account's, else the attribute default; then `.tzinfo.name`
+    let stored = match (a.default_time_zone, is_root) {
+        (Some(z), _) => Some(z),
+        (None, true) => None,
+        (None, false) => rows::lookup_account(&call.pool, root).await?.ok_or(Fallback::nil_method("default_time_zone"))?.default_time_zone,
+    };
+    let default = if canvas_serializers::account::utc_default_time_zone() { "UTC" } else { "America/Denver" };
+    let name = stored.as_deref().unwrap_or(default);
+    let tz = match canvas_serializers::course::rails_zone_iana(name) {
+        Some(iana) => iana.to_string(),
+        None if crate::time_parse::rails_zone_exists(name) => name.to_string(),
+        None => return Err(Fallback::nil_method("tzinfo")),
     };
     let body = json!({
         "id": a.id,

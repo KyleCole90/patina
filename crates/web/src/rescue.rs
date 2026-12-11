@@ -341,6 +341,9 @@ pub(crate) async fn api_error(
     Ok(call.error(crate::api::ApiError::Json(StatusCode::INTERNAL_SERVER_ERROR, body)))
 }
 
+/// `AbstractController::DoubleRenderError::DEFAULT_MESSAGE`.
+pub(crate) const DOUBLE_RENDER: &str = "Render and/or redirect were called multiple times in this action. Please note that you may only call render OR redirect, and at most once per action. Also note that neither redirect nor render terminate execution of the action, so if you want to exit an action after redirecting, you need to do something like \"redirect_to(...); return\".";
+
 /// `Canvas::Errors.capture` alone, for an exception raised after the action
 /// already rendered (`AbstractController::DoubleRenderError`): the report is
 /// written and the first render stays the answer.

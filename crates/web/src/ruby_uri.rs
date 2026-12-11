@@ -19,6 +19,20 @@ pub enum Checked {
 
 /// `CanvasHttp.validate_url(value, allowed_schemes: %w[http https])`.
 pub fn validate_url(raw: &str) -> Checked {
+    check(raw, true)
+}
+
+/// `CanvasHttp.validate_url(value, allowed_schemes: nil)`: any scheme, but
+/// still a host (`validates_as_url ..., allowed_schemes: nil`).
+pub fn validate_url_any_scheme(raw: &str) -> Checked {
+    check(raw, false)
+}
+
+fn check(raw: &str, http_only: bool) -> Checked {
+    let allowed = |scheme: &str, host: Option<&str>| {
+        (!http_only || matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https"))
+            && host.is_some_and(|h| !ruby_strip(h).is_empty())
+    };
     let value = ruby_strip(raw);
     if value.is_empty() {
         return Checked::Invalid;
@@ -42,11 +56,6 @@ pub fn validate_url(raw: &str) -> Checked {
         (scheme, host) => allowed(scheme.unwrap_or("http"), host),
     };
     if ok { Checked::Valid(value) } else { Checked::Invalid }
-}
-
-/// `allowed_schemes.include?(uri.scheme.downcase)`, then a host that isn't blank.
-fn allowed(scheme: &str, host: Option<&str>) -> bool {
-    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") && host.is_some_and(|h| !ruby_strip(h).is_empty())
 }
 
 /// `String#strip`: leading ASCII whitespace, trailing whitespace and NUL.

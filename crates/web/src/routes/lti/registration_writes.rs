@@ -103,7 +103,8 @@ pub(super) fn workflow_state_param(e: &Env<'_>) -> Result<Option<String>, Fallba
     match e.call.params.value("workflow_state") {
         None | Some(Param::Null) => Ok(None),
         Some(Param::Str(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(Fallback("lti registration workflow_state that isn't a string (to_sym raises)")),
+        // `resolve_workflow_state`'s `workflow_state&.to_sym`
+        Some(other) => Err(Fallback::no_method_on("to_sym", other)),
     }
 }
 
@@ -224,9 +225,14 @@ fn registration_param_errors(e: &Env<'_>) -> Result<Option<Vec<String>>, Fallbac
     if present(over) && !matches!(over, Some(Param::Hash(_))) {
         return Ok(Some(vec!["overlay must be an object".into()]));
     }
-    // `configuration&.dig(:extensions)` raises on anything but nil or a hash
-    if !matches!(conf, None | Some(Param::Null) | Some(Param::Hash(_))) {
-        return Err(Fallback("lti configuration param dig raises"));
+    // `configuration&.dig(:extensions)` on a blank configuration that
+    // isn't a hash: `""`, `false` or `[]`
+    match conf {
+        None | Some(Param::Null | Param::Hash(_)) => {}
+        Some(Param::List(_)) => {
+            return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()));
+        }
+        Some(other) => return Err(Fallback::no_method_on("dig", other)),
     }
     let mut errors = Vec::new();
     if let Some(c) = hash_param(e, "configuration")? {
@@ -263,11 +269,11 @@ pub(super) fn configuration_params(e: &Env<'_>) -> Result<Option<Map<String, Val
     let Some(c) = hash_param(e, "configuration")? else {
         return match e.call.params.value("configuration") {
             None | Some(Param::Null) => Ok(None),
-            Some(_) => Err(Fallback("lti configuration param that isn't a hash (to_unsafe_h raises)")),
+            Some(other) => Err(Fallback::no_method_on("to_unsafe_h", other)),
         };
     };
     let c = if c.get("extensions").is_some_and(present_json) {
-        schema::from_lti_configuration(&c).ok_or(Fallback("lti configuration extensions from_lti_configuration can't convert"))?
+        schema::from_lti_configuration(&c).map_err(api::raised::before_write)?
     } else {
         c
     };
@@ -304,11 +310,16 @@ async fn validate_configuration(e: &Env<'_>) -> Outcome {
     let config: Value = if present(conf) {
         match conf {
             Some(p @ Param::Hash(_)) => param_json(p)?,
-            _ => return Err(Fallback("validate lti_configuration that isn't a hash (to_unsafe_h raises)")),
+            // `params.require(:lti_configuration).to_unsafe_h`
+            Some(other) => return Err(Fallback::no_method_on("to_unsafe_h", other)),
+            None => return Err(Fallback::nil_method("to_unsafe_h")),
         }
     } else {
-        let Some(Param::Str(url)) = url else {
-            return Err(Fallback("validate url that isn't a string"));
+        // `CanvasHttp.validate_url`'s `value&.strip`
+        let url = match url {
+            Some(Param::Str(url)) => url,
+            Some(other) => return Err(Fallback::no_method_on("strip", other)),
+            None => return Err(Fallback::nil_method("strip")),
         };
         if !canvas_http::plain_absolute_url(url) {
             return Err(Fallback("validate url URI.parse may read differently"));
@@ -327,7 +338,7 @@ async fn validate_configuration(e: &Env<'_>) -> Outcome {
         return Ok(configuration_errors(e, errors));
     }
     let Value::Object(config) = config else { unreachable!("the schema requires an object") };
-    let mut c = schema::from_lti_configuration(&config).ok_or(Fallback("validate configuration from_lti_configuration can't convert"))?;
+    let mut c = schema::from_lti_configuration(&config).map_err(api::raised::before_write)?;
     // `configuration[:redirect_uris] ||= [configuration[:target_link_uri]]`
     let target = c.get("target_link_uri").cloned().unwrap_or(Value::Null);
     let ru = c.entry("redirect_uris").or_insert(Value::Null);
@@ -343,16 +354,12 @@ async fn validate_configuration(e: &Env<'_>) -> Outcome {
     Ok(e.call.json(json!({ "configuration": c })))
 }
 
-/// Read a permitted scalar param (`params.permit(...)`): returns `Ok(None)`
-/// if absent or non-scalar (Rails `permit` drops arrays/hashes).
-fn permitted_str(e: &Env<'_>, name: &str) -> Result<Option<Option<String>>, Fallback> {
+/// A permitted scalar param (`params.permit(...)`) as Ruby holds it:
+/// `None` if absent or not a scalar (`permit` drops arrays and hashes).
+fn permitted_value(e: &Env<'_>, name: &str) -> Option<Value> {
     match e.call.params.value(name) {
-        None => Ok(None),
-        Some(Param::Null) => Ok(Some(None)),
-        Some(Param::Str(s)) => Ok(Some(Some(s.clone()))),
-        Some(Param::Num(n)) => Ok(Some(Some(n.clone()))),
-        Some(Param::Bool(b)) => Ok(Some(Some(b.to_string()))),
-        Some(Param::List(_) | Param::Hash(_)) => Ok(None),
+        None | Some(Param::List(_) | Param::Hash(_)) => None,
+        Some(p) => Some(p.to_json()),
     }
 }
 
@@ -371,23 +378,28 @@ action!(create, Action::Create, |e, ctx, _p| {
     let overlay = hash_param(&e, "overlay")?;
     let lock_flag = e.account_flag(ctx.acc.id, "lock_lti_registrations").await?;
 
-    let name = match permitted_str(&e, "name")? {
-        Some(Some(s)) => s,
-        Some(None) => String::new(),
-        None => config.get("title").and_then(Value::as_str).unwrap_or_default().to_string(),
+    // `{ name: configuration_params[:title] }.merge(params.permit(...))`,
+    // cast by the string columns
+    let cast = |k: &str| permitted_value(&e, k).as_ref().and_then(reg_services::ar_string);
+    let name = match permitted_value(&e, "name") {
+        Some(v) => reg_services::ar_string(&v).unwrap_or_default(),
+        None => config.get("title").and_then(reg_services::ar_string).unwrap_or_default(),
     };
-    let admin_nickname = permitted_str(&e, "admin_nickname")?.flatten();
-    let vendor = permitted_str(&e, "vendor")?.flatten();
-    let description = permitted_str(&e, "description")?.flatten();
-    let workflow_state = permitted_str(&e, "workflow_state")?.flatten();
+    let admin_nickname = cast("admin_nickname");
+    let vendor = cast("vendor");
+    let description = cast("description");
+    let workflow_state = permitted_value(&e, "workflow_state").and_then(|v| v.as_str().map(str::to_string));
     let lock_deploying = if lock_flag {
         permitted_bool_opt(&e, "lock_deploying").unwrap_or(true)
     } else {
         true
     };
     let unified_tool_id = e.call.params.value("unified_tool_id").and_then(Param::text).map(str::to_string);
+    // Rails renders the saved configuration's in-memory hashes, in the
+    // request's key order; jsonb reorders them
+    let input_hashes: Vec<(&str, Value)> = JSONB_HASHES.iter().filter_map(|&k| Some((k, config.get(k)?.clone()))).collect();
 
-    let (reg_id, placements, _custom_fields) = reg_services::create_registration(
+    let created = reg_services::create_registration(
         &e,
         &ctx.acc,
         user_id,
@@ -405,15 +417,27 @@ action!(create, Action::Create, |e, ctx, _p| {
         },
     )
     .await?;
+    let (reg_id, placements, _custom_fields) = match created {
+        Ok(c) => c,
+        Err(invalid) => return Ok(invalid.render(e.call)),
+    };
 
     let mut body = super::registrations::registration_reply_value(&e, &ctx.acc, reg_id, &["account_binding", "configuration", "overlay"], None)
         .await
         .map_err(Fallback::after_write)?;
     if let Some(cfg) = body.get_mut("configuration").and_then(Value::as_object_mut) {
         cfg.insert("placements".into(), Value::Array(placements));
+        for (k, input) in input_hashes {
+            if let Some(v) = cfg.get_mut(k).filter(|v| **v == input) {
+                *v = input;
+            }
+        }
     }
     Ok(e.call.enc.render(StatusCode::CREATED, body))
 });
+
+/// The tool configuration's jsonb hash columns.
+const JSONB_HASHES: [&str; 4] = ["public_jwk", "custom_fields", "launch_settings", "oidc_initiation_urls"];
 
 action!(update, Action::Update, |e, ctx, _p| {
     let user_id = e.user_id().expect("require_login");
@@ -422,8 +446,8 @@ action!(update, Action::Update, |e, ctx, _p| {
 
     let mut reg_params = Map::new();
     for k in ["admin_nickname", "vendor", "name", "description", "workflow_state"] {
-        if let Some(opt) = permitted_str(&e, k)? {
-            reg_params.insert(k.into(), opt.map(Value::String).unwrap_or(Value::Null));
+        if let Some(v) = permitted_value(&e, k) {
+            reg_params.insert(k.into(), v);
         }
     }
     if lock_flag {
@@ -433,9 +457,10 @@ action!(update, Action::Update, |e, ctx, _p| {
     }
     let config = configuration_params(&e)?;
     let overlay = hash_param(&e, "overlay")?;
-    let comment = e.call.params.value("comment").and_then(Param::text).map(str::to_string);
+    // `params[:comment]&.to_s`
+    let comment = e.call.params.value("comment").filter(|v| !matches!(v, Param::Null)).map(|v| reg_services::ruby_to_s(&v.to_json()));
 
-    reg_services::update_registration(
+    if let Err(invalid) = reg_services::update_registration(
         &e,
         &ctx.acc,
         &reg,
@@ -448,7 +473,10 @@ action!(update, Action::Update, |e, ctx, _p| {
             comment,
         },
     )
-    .await?;
+    .await?
+    {
+        return Ok(invalid.render(e.call));
+    }
 
     let res = super::registrations::registration_reply(
         &e,
@@ -522,11 +550,9 @@ action!(bind, Action::Bind, |e, ctx, _p| {
         return Ok(render_error(&e, "invalid_template", msg, StatusCode::UNPROCESSABLE_ENTITY));
     }
     let user_id = e.user_id().expect("require_login");
-    let res = match reg_services::install_template_registration(&e, &ctx.acc, &template, user_id, ws, true).await? {
+    let res = match reg_services::install_template_registration(&e, &ctx.acc, &template, user_id, ws == "on", true).await? {
         reg_services::InstallOutcome::Ok(r) => r,
-        reg_services::InstallOutcome::Invalid(msg) => {
-            return Ok(api::error::record_invalid(e.call, &[("template_registration", msg, msg)]));
-        }
+        reg_services::InstallOutcome::Invalid(invalid) => return Ok(invalid.render(e.call)),
     };
     let rab = rows::bindings_for(e.pool, template.id, ctx.acc.id, false)
         .await
@@ -549,11 +575,9 @@ action!(install_from_template, Action::InstallFromTemplate, |e, ctx, p| {
         return Ok(render_error(&e, "invalid_template", msg, StatusCode::UNPROCESSABLE_ENTITY));
     }
     let user_id = e.user_id().expect("require_login");
-    let res = match reg_services::install_template_registration(&e, &ctx.acc, &template, user_id, "on", true).await? {
+    let res = match reg_services::install_template_registration(&e, &ctx.acc, &template, user_id, true, true).await? {
         reg_services::InstallOutcome::Ok(r) => r,
-        reg_services::InstallOutcome::Invalid(msg) => {
-            return Ok(api::error::record_invalid(e.call, &[("template_registration", msg, msg)]));
-        }
+        reg_services::InstallOutcome::Invalid(invalid) => return Ok(invalid.render(e.call)),
     };
     let rab = rows::bindings_for(e.pool, template.id, ctx.acc.id, false)
         .await
@@ -698,8 +722,10 @@ action!(apply_update_request, Action::ApplyUpdateRequest, |e, ctx, p| {
     if !matches!(accepted, Param::Null | Param::Bool(false)) {
         let user_id = e.user_id().expect("require_login");
         let overlay = hash_param(&e, "overlay")?;
-        let comment = e.call.params.value("comment").and_then(Param::text).map(str::to_string);
-        reg_services::apply_update_request(&e, &ctx.acc, &reg, &u, user_id, overlay, comment).await?;
+        let comment = super::context_controls::comment_param(&e);
+        if let Err(invalid) = reg_services::apply_update_request(&e, &ctx.acc, &reg, &u, user_id, overlay, comment).await? {
+            return Ok(invalid.render(e.call));
+        }
         let reply = super::registrations::registration_reply(
             &e,
             &ctx.acc,

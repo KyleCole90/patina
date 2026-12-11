@@ -39,9 +39,34 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> Ou
         ));
     }
 
+    // `Account.find(list)` / `Course.find(list)` is an Array, which lacks
+    // `root_account_id`; `find` of a hash or `true` finds nothing
+    for (v, is_account) in [(sub_param, true), (crs_param, false)] {
+        let Some(v) = v else { continue };
+        let ids = match v {
+            Param::List(l) => l,
+            Param::Hash(_) | Param::Bool(_) => return e.render(ApiError::NotFound),
+            _ => continue,
+        };
+        for id in ids {
+            let found = match id.text() {
+                Some(raw) => match int_id(e, raw)? {
+                    Some(id) if is_account => db::find_account(e.pool, id).await?.is_some(),
+                    Some(id) => db::find_course(e.pool, id).await?.is_some(),
+                    None => false,
+                },
+                None => false,
+            };
+            if !found {
+                return e.render(ApiError::NotFound);
+            }
+        }
+        return Err(Fallback::no_method_on("root_account_id", v));
+    }
+
     let ctx = if let Some(v) = sub_param {
         let Some(raw) = v.text() else {
-            return Err(Fallback("deployment create for_subaccount_id non-scalar"));
+            return e.render(ApiError::NotFound);
         };
         let Some(id) = int_id(e, raw)? else {
             return e.render(ApiError::NotFound);
@@ -55,7 +80,7 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> Ou
         }
     } else if let Some(v) = crs_param {
         let Some(raw) = v.text() else {
-            return Err(Fallback("deployment create for_course_id non-scalar"));
+            return e.render(ApiError::NotFound);
         };
         let Some(id) = int_id(e, raw)? else {
             return e.render(ApiError::NotFound);
@@ -90,15 +115,8 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> Ou
         return e.render(ApiError::NotFound);
     };
 
-    let available = match e.call.params.value("available") {
-        None | Some(Param::Null) => None,
-        Some(Param::Bool(b)) => Some(*b),
-        Some(v) => match v.text() {
-            Some(s) if s.is_empty() => None,
-            Some(s) => Some(!matches!(s, "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF")),
-            None => return Err(Fallback("deployment create available non-scalar")),
-        },
-    };
+    // `available: params[:available]`, cast by the control's boolean column
+    let available = e.call.params.value("available").and_then(Param::ar_bool);
 
     let dep_id = reg_services::create_deployment_for_reg(e, &reg, ctx, e.user_id(), available).await?;
 
@@ -167,7 +185,7 @@ async fn destroy_one(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> O
     if grows::registration_deployment(e.pool, reg.id, templates, id, acc.id).await?.is_none() {
         return e.render(ApiError::NotFound);
     }
-    let tool = db::find_external_tool(e.pool, id).await?.ok_or(Fallback("deployment destroy race"))?;
+    let tool = db::find_external_tool(e.pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
     let plan = plan_tool_destroy(e, &tool).await?;
     let now = e.call.ctx.clock.now_naive();
     let mut tx = e.pool.begin().await?;
