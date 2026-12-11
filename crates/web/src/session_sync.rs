@@ -230,7 +230,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         h("x-requested-with").eq_ignore_ascii_case("XMLHttpRequest") || h("accept").starts_with("text/plain")
     };
     let mut res = next.run(req).await;
-    if res.extensions().get::<Proxied>().is_some() {
+    if res.extensions().get::<Proxied>().is_some() || res.extensions().get::<crate::proxy::RoutingError>().is_some() {
         return res;
     }
     // `load_user` ran before anything answered, so its `user_id` is stored

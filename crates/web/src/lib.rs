@@ -90,7 +90,7 @@ pub fn app(state: AppState) -> Router {
         canvas_serializers::account::use_utc_default_time_zone();
     }
     routes::table()
-        .fallback(proxy::forward)
+        .fallback(proxy::unmatched)
         .layer(axum::middleware::from_fn_with_state(state.clone(), page_view::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), activity::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), conditional::layer))

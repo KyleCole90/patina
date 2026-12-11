@@ -40,8 +40,49 @@ impl Upstream {
 #[derive(Clone, Copy, Debug)]
 pub struct Proxied;
 
+/// Marks the routing 404 [`unmatched`] renders: `ShowExceptions` sits
+/// outside Rails' cookie and session middleware, so no cookie reaches it.
+#[derive(Clone, Copy, Debug)]
+pub struct RoutingError;
+
 pub async fn forward(State(app): State<AppState>, req: Request) -> Response {
     send(&app.upstream, req).await
+}
+
+/// The router's fallback: a `GET` no Rails route matches is
+/// `ActionController::RoutingError`, which `ExceptionsApp` renders as the
+/// 404 page. Anything else goes to Rails: `ActionDispatch::Static` serves
+/// `public/`, and the Respondus middleware answers its own prefix. A
+/// `text/plain` Accept gets `render_xhr_exception`'s JSON there.
+pub async fn unmatched(State(app): State<AppState>, req: Request) -> Response {
+    let path = req.uri().path();
+    let text = req.headers().get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.starts_with("text/plain"));
+    if req.method() == axum::http::Method::GET
+        && !text
+        && !path.starts_with("/api/respondus/soap")
+        && !crate::route_actions::rails_routes_any(path)
+        && !public_file(path)
+    {
+        let mut res = crate::routes::chrome::routing_not_found_route(State(app), req).await;
+        res.headers_mut().remove(axum::http::header::SET_COOKIE);
+        res.extensions_mut().insert(RoutingError);
+        return res;
+    }
+    send(&app.upstream, req).await
+}
+
+/// `ActionDispatch::Static`'s candidates under `public/`: the path, then
+/// `.html`, then `/index.html`. An escaped or dotted path counts as one, so
+/// Rails decides it.
+fn public_file(path: &str) -> bool {
+    if path.contains('%') || path.contains("..") {
+        return true;
+    }
+    let root = std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into())).join("public");
+    let rel = path.trim_start_matches('/');
+    [rel.to_string(), format!("{rel}.html"), format!("{rel}/index.html")]
+        .iter()
+        .any(|c| root.join(c).is_file())
 }
 
 /// Forwards a request a ported handler gave back (`api::Fallback`).

@@ -90,6 +90,48 @@ fn find_in(
         .max_by_key(|(l, _)| *l)
 }
 
+/// Whether some Rails route, of any verb, could match `path` (`GET`'s
+/// routing 404 needs none to). Permissive: a dynamic segment takes any
+/// characters but `/`, a glob anything, `(...)` is optional, and a format
+/// extension may follow, so a route with a constraint still counts.
+pub(crate) fn rails_routes_any(path: &str) -> bool {
+    // one small regex per route: a `RegexSet` of all of them is over the
+    // regex crate's size limit
+    static ROUTES: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    let routes = ROUTES.get_or_init(|| {
+        let paths: std::collections::BTreeSet<&str> = [TSV, ALL]
+            .into_iter()
+            .flat_map(|t| t.lines().skip(1).filter_map(|l| l.split('\t').nth(1)))
+            // `config/routes.rb`'s one route with no controller:
+            // `redirect("/courses/%{course_id}/gradebook")`
+            .chain(["/courses/:course_id/gradebook2"])
+            .collect();
+        paths.into_iter().map(|p| regex::Regex::new(&path_pattern(p)).expect("route pattern")).collect()
+    });
+    // `Journey::Router::Utils.normalize_path`: squeezed slashes, no trailing one
+    let mut norm = String::from("/");
+    norm.push_str(&path.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/"));
+    routes.iter().any(|r| r.is_match(&norm))
+}
+
+fn path_pattern(path: &str) -> String {
+    let mut re = String::from("^");
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '(' => re.push_str("(?:"),
+            ')' => re.push_str(")?"),
+            ':' | '*' => {
+                while chars.next_if(|n| n.is_ascii_alphanumeric() || *n == '_').is_some() {}
+                re.push_str(if c == ':' { "[^/]+" } else { ".+" });
+            }
+            c => re.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+        }
+    }
+    re.push_str(r"(?:\.[^/]+)?/?$");
+    re
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -105,5 +147,26 @@ mod tests {
             super::find("DELETE", "/api/v1/users/self/communication_channels/push"),
             Some(("communication_channels", "delete_push_token"))
         );
+    }
+
+    #[test]
+    fn rails_routes_any() {
+        for routed in [
+            "/",
+            "/dashboard",
+            "/courses/1",
+            "/courses/1.json",
+            "/courses//1/",
+            "/courses/1/settings/a/b",
+            "/courses/1/gradebook2",
+            "/users/1/files/apagethatdoesnotexist",
+            "/feeds/calendars/abc.ics",
+            "/api/v1/courses/1/folders/by_path/a/b",
+        ] {
+            assert!(super::rails_routes_any(routed), "{routed}");
+        }
+        for unrouted in ["/dashbo", "/apagethatdoesnotexist", "/courses/1/nope/2", "/api/v1/nope"] {
+            assert!(!super::rails_routes_any(unrouted), "{unrouted}");
+        }
     }
 }

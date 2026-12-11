@@ -123,12 +123,16 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         return res;
     }
     let (id, meta, sid) = rc.with(|i| (i.id.clone(), std::mem::take(&mut i.meta), i.session_id.clone()));
+    // the routing 404 commits no cookie
+    let routing_error = res.extensions().get::<crate::proxy::RoutingError>().is_some();
     let hs = res.headers_mut();
     if let Some(sid) = &sid {
         if let Ok(v) = HeaderValue::from_str(sid) {
             hs.insert("x-session-id", v);
         }
-        if let Ok(v) = HeaderValue::from_str(&crate::session::log_session_id_cookie(sid)) {
+        if let Ok(v) = HeaderValue::from_str(&crate::session::log_session_id_cookie(sid))
+            && !routing_error
+        {
             hs.append(header::SET_COOKIE, v);
         }
     }
