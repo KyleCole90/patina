@@ -93,6 +93,17 @@ impl Fallback {
     /// [`Fallback::UNKNOWN_FORMAT`] (`render_xhr_exception` for an XHR).
     pub const PARAMETER_MISSING: Fallback = Fallback("ActionController::ParameterMissing");
 
+    /// `ActiveRecord::RecordInvalid` raised before any write outside the
+    /// API: no `ErrorReport`, and Rails' 422 page (the unreported
+    /// `500_message`), rendered like [`Fallback::UNKNOWN_FORMAT`]
+    /// (`render_xhr_exception` for an XHR).
+    pub const RECORD_INVALID: Fallback = Fallback("ActiveRecord::RecordInvalid");
+
+    /// `require_registered_user` refusing a user who isn't registered, on an
+    /// HTML request: `shared/registration_incomplete` with a 401, rendered
+    /// like [`Fallback::NOT_FOUND`].
+    pub const REGISTRATION_INCOMPLETE: Fallback = Fallback("render registration_incomplete");
+
     /// [`Fallback::PARAMETER_MISSING`] in `at`'s context.
     pub fn parameter_missing_at(at: crate::page::error_pages::ErrorAt) -> Fallback {
         crate::after_write::note_error_at(at);

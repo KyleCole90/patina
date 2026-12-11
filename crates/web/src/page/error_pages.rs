@@ -329,6 +329,10 @@ async fn raised_page(
         }
         let mut res = crate::page::render(&req, &shell, page).await?;
         *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        if json_request {
+            // the HTML template keeps the request's JSON content type
+            res.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json; charset=utf-8"));
+        }
         // the page is rendered (it never shows the id): write the report
         let path_parameters: Vec<(&str, &str)> = if path_parameters.is_empty() {
             routed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
@@ -931,6 +935,66 @@ async fn render_not_acceptable_at(
     render_not_acceptable(req, Some(&shell), headers, NotFound { layout, active_tab: at.tab, ..NotFound::default() }).await
 }
 
+/// The 422 page (`ActiveRecord::RecordInvalid`) in `at`'s context.
+async fn render_unprocessable_at(
+    req: &mut crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    at: ErrorAt,
+) -> Result<Response, Fallback> {
+    req.html_format = html_request(req, headers);
+    let shell = load_shell(req).await?;
+    let layout = context_layout(req, &shell, headers, at).await?;
+    let nf = NotFound { layout, active_tab: at.tab, ..NotFound::default() };
+    render_unreported(req, Some(&shell), headers, nf, StatusCode::UNPROCESSABLE_ENTITY).await
+}
+
+/// `require_registered_user`'s `shared/registration_incomplete` (401): the
+/// email to confirm, and a link to re-send the confirmation to the user's
+/// first unretired channel.
+async fn render_registration_incomplete(req: &crate::page::Req, headers: &axum::http::HeaderMap) -> Result<Response, Fallback> {
+    let _ = headers;
+    let shell = crate::page::Shell::load(req).await?;
+    let l = shell.locale.as_str();
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let email = canvas_db::users::email(pool, me).await?.unwrap_or_default();
+    let cc = canvas_db::confirmations_store::default_channel(pool, me).await?;
+    let link = match cc {
+        Some(cc) => format!("/confirmations/{me}/re_send/{}", cc.id),
+        None => format!("/confirmations/{me}/re_send"),
+    };
+    let title = crate::i18n::t(l, "shared.registration_incomplete.headings.confirm_email", "Confirm Your Email Address", &[]);
+    let wrappers = [
+        "<b>\\1</b>".to_string(),
+        format!("<a href=\"{link}\" class=\"re_send_confirmation_link\">\\1</a>"),
+    ];
+    let wrappers: Vec<&str> = wrappers.iter().map(String::as_str).collect();
+    let text = crate::i18n::t_wrapped(
+        l,
+        "shared.registration_incomplete.confirm_email_instructions",
+        "Before you can view this page, you need to *verify your email address* (%{email}). Click the link in your email to finish setting up your account. If you don't see the email, **click to re-send it**, and make sure to check your spam box.",
+        &[("email", &email)],
+        &wrappers,
+    );
+    let esc = crate::redirect::html_escape(&title);
+    let content = format!(
+        "\n<div id=\"unauthorized_holder\">\n  <div id=\"unauthorized_message\">\n    <h2 class=\"ui-state-error\">\n      {esc}\n    </h2>\n    <p style=\"font-weight: normal\">\n      {text}\n    </p>\n  </div>\n</div>\n"
+    );
+    let p = crate::page::Page {
+        // the `provide :page_title` block's capture
+        title: Some(format!("  {title}\n")),
+        // no `before_action` called `js_env`: no head cookie-consent script
+        js_env_from_view: true,
+        js_bundles: vec!["confirm_email"],
+        css_bundles: vec!["unauthorized_message"],
+        content,
+        ..Default::default()
+    };
+    let mut res = crate::page::render(req, &shell, p).await?;
+    *res.status_mut() = StatusCode::UNAUTHORIZED;
+    Ok(crate::routes::auth::login_redirect::halted_before_cache_buster(res))
+}
+
 /// The 400 page (`ActionController::ParameterMissing`) in `at`'s context.
 async fn render_bad_request_at(
     req: &mut crate::page::Req,
@@ -1027,6 +1091,8 @@ pub(crate) fn rescued(why: &str) -> Option<&'static str> {
         Fallback::UNKNOWN_FORMAT.0,
         Fallback::NOT_FOUND_MESSAGE.0,
         Fallback::PARAMETER_MISSING.0,
+        Fallback::RECORD_INVALID.0,
+        Fallback::REGISTRATION_INCOMPLETE.0,
     ]
         .into_iter()
         .find(|s| *s == why)
@@ -1055,18 +1121,32 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
         let req = axum::extract::Request::from_parts(parts, Body::from(bytes));
         return crate::routes::chrome::routing_not_found_route(axum::extract::State(app.clone()), req).await;
     }
-    if why == Fallback::UNKNOWN_FORMAT.0 || why == Fallback::PARAMETER_MISSING.0 {
-        let bad_request = why == Fallback::PARAMETER_MISSING.0;
+    if why == Fallback::UNKNOWN_FORMAT.0 || why == Fallback::PARAMETER_MISSING.0 || why == Fallback::RECORD_INVALID.0 {
+        let status = match why {
+            w if w == Fallback::PARAMETER_MISSING.0 => StatusCode::BAD_REQUEST,
+            w if w == Fallback::RECORD_INVALID.0 => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::NOT_ACCEPTABLE,
+        };
         if api {
             return crate::proxy::forward_parts(app, parts, Body::from(bytes), "API UnknownFormat or ParameterMissing").await;
         }
         let headers = parts.headers.clone();
         return crate::page::serve_error_page(app.clone(), parts, bytes, move |mut req| async move {
-            if bad_request {
-                render_bad_request_at(&mut req, &headers, at).await
-            } else {
-                render_not_acceptable_at(&mut req, &headers, at).await
+            match status {
+                StatusCode::BAD_REQUEST => render_bad_request_at(&mut req, &headers, at).await,
+                StatusCode::UNPROCESSABLE_ENTITY => render_unprocessable_at(&mut req, &headers, at).await,
+                _ => render_not_acceptable_at(&mut req, &headers, at).await,
             }
+        })
+        .await;
+    }
+    if why == Fallback::REGISTRATION_INCOMPLETE.0 {
+        if api {
+            return crate::proxy::forward_parts(app, parts, Body::from(bytes), "API registration_incomplete page").await;
+        }
+        let headers = parts.headers.clone();
+        return crate::page::serve_error_page(app.clone(), parts, bytes, move |req| async move {
+            render_registration_incomplete(&req, &headers).await
         })
         .await;
     }
@@ -1124,12 +1204,16 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
     .await
 }
 
-/// `redirect_to_login`: `format.json` (the API, or an XHR asking for JSON)
+/// `redirect_to_login`: `format.json` (the API, or a request whose format is JSON)
 /// renders `render_json_unauthorized` without `set_no_cache_headers`; HTML
 /// with nobody logged in stores the location and redirects with a warning.
 async fn login_required(app: &AppState, parts: Parts, bytes: Bytes, enc: crate::api::Encoding, api: bool) -> Response {
     let headers = parts.headers.clone();
-    if api || xhr_json(&headers) {
+    // `request.format`: the path's `.json`, else a negotiated `Accept`
+    let json_format = parts.uri.path().ends_with(".json")
+        || crate::api::format::negotiated_accept(&headers)
+            .is_some_and(|a| a.split(',').next().is_some_and(|t| t.trim().starts_with("application/json")));
+    if api || json_format {
         if let Some(user) = crate::after_write::who_user().map(|u| u.is_some()) {
             let mut res = if user {
                 crate::api::ApiError::Unauthorized.render(enc)

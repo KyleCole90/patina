@@ -1579,6 +1579,19 @@ pub(crate) async fn render_account_notifications(
     list: &[canvas_db::accounts_ext_rows::AccountNotificationRow],
     for_display: bool,
 ) -> Result<String, Fallback> {
+    render_account_notifications_in(pool, "en", host_with_port, me, list, for_display).await
+}
+
+/// [`render_account_notifications`] with the partial's strings in `locale`.
+pub(crate) async fn render_account_notifications_in(
+    pool: &canvas_db::PgPool,
+    locale: &str,
+    host_with_port: &str,
+    me: i64,
+    list: &[canvas_db::accounts_ext_rows::AccountNotificationRow],
+    for_display: bool,
+) -> Result<String, Fallback> {
+    let l = locale;
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let mut out = String::new();
     for n in list {
@@ -1601,10 +1614,12 @@ pub(crate) async fn render_account_notifications(
             "question" | "calendar" | "information" => "info",
             _ => "alert",
         };
+        // `accessible_message_icon_text`
         let icon_text = match icon_type {
             "information" | "error" | "question" | "calendar" | "announcement" | "invitation" => icon_type,
             _ => "warning",
         };
+        let icon_text = erb_escape(&crate::i18n::t(l, &format!("global_message_icons.{icon_text}"), icon_text, &[]));
         let message = match n.message.as_deref() {
             None => String::new(),
             Some(m) => {
@@ -1623,18 +1638,19 @@ pub(crate) async fn render_account_notifications(
             }
         };
         let from = if Some(n.account_id) == site_admin {
-            "This is an announcement from <b>Canvas Administration</b>".to_string()
+            crate::i18n::t_wrapped(l, "", "This is an announcement from *Canvas Administration*", &[], &["<b>\\1</b>"])
         } else {
             let name = canvas_db::accounts_rows::find_account(pool, n.account_id)
                 .await?
                 .and_then(|a| a.name)
                 .unwrap_or_default();
-            format!("This is an announcement from <b>{}</b>", erb_escape(&name))
+            crate::i18n::t_wrapped(l, "", "This is an announcement from *%{name}*", &[("name", &name)], &["<b>\\1</b>"])
         };
         let actions = if for_display {
             String::new()
         } else {
-            format!("    <div class=\"ic-notification__actions\">\n      <a href=\"#\" class=\"Button Button--icon-action\" onClick='showGlobalAlert()' data-url=\"/dashboard/account_notifications/{}\" data-remove=\".ic-notification\" title=\"close\" role=\"button\">\n        <i class=\"icon-x\"></i>\n        <span class=\"screenreader-only\">close</span>\n      </a>\n    </div>\n    <script>\n      function showGlobalAlert() {{\n        const event = new Event('globalAlertShouldRender')\n        document.dispatchEvent(event)\n      }}\n    </script>\n", n.id)
+            let close = erb_escape(&crate::i18n::t(l, "shared.account_notification.close", "close", &[]));
+            format!("    <div class=\"ic-notification__actions\">\n      <a href=\"#\" class=\"Button Button--icon-action\" onClick='showGlobalAlert()' data-url=\"/dashboard/account_notifications/{}\" data-remove=\".ic-notification\" title=\"{close}\" role=\"button\">\n        <i class=\"icon-x\"></i>\n        <span class=\"screenreader-only\">{close}</span>\n      </a>\n    </div>\n    <script>\n      function showGlobalAlert() {{\n        const event = new Event('globalAlertShouldRender')\n        document.dispatchEvent(event)\n      }}\n    </script>\n", n.id)
         };
         out.push_str(&format!(
             "\n<div class=\"ic-notification ic-notification--admin-created ic-notification--{container} account_notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"{icon_class}\"></i>\n    <span class=\"screenreader-only\">\n      {icon_text}\n    </span>\n  </div>\n\n<div class=\"notification_account_content\">\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h2 class=\"ic-notification__title\">\n        {}\n      </h2>\n      <span class=\"notification_message\">\n      {message}\n      </span>\n    </div>\n{actions}  </div>\n  <span class=\"notification_account_content_text\">\n      {from}\n  </span>\n</div>\n\n</div>\n",

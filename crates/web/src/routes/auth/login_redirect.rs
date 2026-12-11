@@ -95,6 +95,15 @@ pub(crate) fn no_cache(mut res: Response) -> Response {
     res
 }
 
+/// A response a `before_action` rendered: the `cache_buster` after_action
+/// never ran, so Rails' default `Cache-Control: no-cache` and no Pragma.
+pub(crate) fn halted_before_cache_buster(mut res: Response) -> Response {
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.remove(header::PRAGMA);
+    res
+}
+
 /// `ApplicationController#cache_buster`: every non-XHR web request gets
 /// the no-cache headers before the action runs.
 pub(crate) fn cache_buster(xhr: bool, res: Response) -> Response {

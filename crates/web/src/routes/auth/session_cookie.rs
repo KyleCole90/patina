@@ -452,58 +452,72 @@ pub fn cookie_raw<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         })
 }
 
-/// `AuthenticationMethods#clean_return_to` (`lib/authentication_methods.rb:367`)
-/// hardened against open redirects:
-/// - rejects empty strings, control chars / CRLF, protocol-relative (`//evil.com`),
-///   non-http(s) schemes (`javascript:`, `data:`), external hosts, and relative paths
-///   that don't start with `/`.
-/// - rewrites `/files/(<shard>~)<id>/download` to strip `/download`.
-/// - returns an absolute URL anchored to `origin` (`scheme://host_with_port`).
+/// `AuthenticationMethods#clean_return_to(url)`:
+/// `URI.parse` (nil when it raises), nil unless the path starts with `/`,
+/// then the path, query and fragment on this request's origin (the parsed
+/// host is dropped), `/files/:id/download` cut to `/files/:id`.
 pub fn clean_return_to(url: &str, origin: &str) -> Option<String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    // `blank?`
+    if url.chars().all(char::is_whitespace) {
         return None;
     }
-    let rest = if let Some(after_scheme) = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-    {
-        let origin_host = origin
-            .strip_prefix("http://")
-            .or_else(|| origin.strip_prefix("https://"))?;
-        let (host_part, path_part) = match after_scheme.find(['/', '?', '#']) {
-            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
-            None => (after_scheme, "/"),
-        };
-        if !host_part.eq_ignore_ascii_case(origin_host) {
+    // `URI::RFC3986_Parser` raises on anything outside its character set
+    // and on a `%` not followed by two hex digits
+    let b = url.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        let ok = c.is_ascii_alphanumeric() || b"-._~:/?#@!$&'()*+,;=".contains(&c);
+        let pct = c == b'%' && b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit);
+        if !ok && !pct {
             return None;
         }
-        path_part
-    } else if trimmed.starts_with('/') {
-        if trimmed.starts_with("//") || trimmed.starts_with("/\\") {
-            return None;
-        }
-        trimmed
-    } else {
-        return None;
+    }
+    let (before_frag, fragment) = match url.split_once('#') {
+        Some((a, f)) => (a, Some(f)),
+        None => (url, None),
     };
-
-    if !rest.starts_with('/') || rest.starts_with("//") || rest.starts_with("/\\") {
+    if fragment.is_some_and(|f| f.contains('#')) {
         return None;
     }
-
-    let (path, suffix) = match rest.find(['?', '#']) {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
+    let (before_query, query) = match before_frag.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (before_frag, None),
     };
-
+    // a scheme: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`
+    let rest = match before_query.find(':') {
+        Some(i)
+            if before_query[..i].bytes().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && before_query[..i].bytes().all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c)) =>
+        {
+            &before_query[i + 1..]
+        }
+        _ => before_query,
+    };
+    let path = match rest.strip_prefix("//") {
+        Some(auth_path) => match auth_path.find('/') {
+            Some(i) => &auth_path[i..],
+            None => "",
+        },
+        None => rest,
+    };
+    if !path.starts_with('/') {
+        return None;
+    }
+    // `%r{/files/(\d+~)?\d+/download$}`
     if let Some(prefix) = path.strip_suffix("/download")
         && is_file_download_prefix(prefix)
     {
         return Some(format!("{origin}{prefix}"));
     }
-
-    Some(format!("{origin}{path}{suffix}"))
+    let mut out = format!("{origin}{path}");
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    Some(out)
 }
 
 fn is_file_download_prefix(prefix: &str) -> bool {
@@ -556,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_return_to_blocks_open_redirects() {
+    fn clean_return_to_stays_on_this_origin() {
         let origin = "http://www.example.com";
         assert_eq!(
             clean_return_to("/courses/1?x=2#top", origin),
@@ -570,15 +584,15 @@ mod tests {
             clean_return_to("/courses/1/files/42/download", origin),
             Some("http://www.example.com/courses/1/files/42".into())
         );
-        assert_eq!(clean_return_to("https://evil.com/phish", origin), None);
-        assert_eq!(clean_return_to("//evil.com/phish", origin), None);
+        // other hosts keep only their path, on this origin
+        let phish = Some("http://www.example.com/phish".to_string());
+        assert_eq!(clean_return_to("https://evil.com/phish", origin), phish);
+        assert_eq!(clean_return_to("//evil.com/phish", origin), phish);
         assert_eq!(clean_return_to("/\\evil.com", origin), None);
         assert_eq!(clean_return_to("javascript:alert(1)", origin), None);
         assert_eq!(clean_return_to("/ok\r\nSet-Cookie: bad=1", origin), None);
-        assert_eq!(
-            clean_return_to("http://www.example.com.evil.com/", origin),
-            None
-        );
+        assert_eq!(clean_return_to("/a%zz", origin), None);
+        assert_eq!(clean_return_to("http://www.example.com.evil.com", origin), None);
     }
 }
 

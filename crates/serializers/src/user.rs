@@ -228,7 +228,8 @@ impl View<'_> {
         Ok(json)
     }
 
-    fn user_json_is_admin_account(&self, account: i64) -> bool {
+    /// `user_json_is_admin?(account, current_user)`.
+    pub fn user_json_is_admin_account(&self, account: i64) -> bool {
         let Some(me) = self.viewer else {
             return false;
         };
@@ -395,12 +396,7 @@ pub fn sortable_name(u: &User) -> String {
     if let Some(s) = &u.sortable_name {
         return s.clone();
     }
-    let (given, surname, suffix) = name_parts(u.name.as_deref(), false);
-    let given = [given, suffix].into_iter().flatten().collect::<Vec<_>>().join(" ");
-    match surname {
-        Some(s) => format!("{s}, {given}").trim().to_string(),
-        None => given,
-    }
+    last_name_first(u.name.as_deref(), None, false)
 }
 
 /// `User::SUFFIXES`, matched against a whole word.
@@ -416,6 +412,27 @@ const WS: &[char] = &[' ', '\t', '\n', '\r', '\x0c', '\x0b'];
 
 /// `User.name_parts(name, likely_already_surname_first:)`: given, surname, suffix.
 pub fn name_parts(name: Option<&str>, likely_surname_first: bool) -> (Option<String>, Option<String>, Option<String>) {
+    name_parts_with_prior(name, None, likely_surname_first)
+}
+
+/// `User.last_name_first(name, name_was, likely_already_surname_first:)`:
+/// the sortable name, steered by the surname of the prior sortable name.
+pub fn last_name_first(name: Option<&str>, name_was: Option<&str>, likely_surname_first: bool) -> String {
+    let prior = name_parts(name_was, likely_surname_first).1;
+    let (given, surname, suffix) = name_parts_with_prior(name, prior.as_deref(), false);
+    let given = [given, suffix].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    match surname {
+        Some(s) => format!("{s}, {given}").trim_matches(WS).to_string(),
+        None => given,
+    }
+}
+
+/// `User.name_parts(name, prior_surname:, likely_already_surname_first:)`.
+pub fn name_parts_with_prior(
+    name: Option<&str>,
+    prior_surname: Option<&str>,
+    likely_surname_first: bool,
+) -> (Option<String>, Option<String>, Option<String>) {
     let Some(name) = name else { return (None, None, None) };
     let stripped = name.trim_matches(|c| WS.contains(&c) || c == '\0');
     // `split(/\s*,\s*/, 3)`
@@ -460,6 +477,15 @@ pub fn name_parts(name: Option<&str>, likely_surname_first: bool) -> (Option<Str
     if suffix.is_none() && given_parts.len() > 1 && given_parts.last().is_some_and(|l| is_suffix(l)) {
         suffix = given_parts.pop();
     }
+    // the prior surname's words, when the name ends with them
+    let prior: Vec<&str> = prior_surname.map(|p| p.split(WS).filter(|w| !w.is_empty()).collect()).unwrap_or_default();
+    if surname.is_none()
+        && !prior.is_empty()
+        && given_parts.len() >= prior.len()
+        && given_parts[given_parts.len() - prior.len()..].iter().zip(&prior).all(|(a, b)| a == b)
+    {
+        surname = Some(given_parts.split_off(given_parts.len() - prior.len()).join(" "));
+    }
     if surname.is_none() && given_parts.len() > 1 {
         surname = given_parts.pop();
     }
@@ -473,6 +499,14 @@ mod tests {
 
     fn parts(n: &str, first: bool) -> (Option<String>, Option<String>, Option<String>) {
         name_parts(Some(n), first)
+    }
+
+    #[test]
+    fn last_name_first_keeps_a_multi_word_prior_surname() {
+        assert_eq!(last_name_first(Some("Ana Van Dyke"), Some("Van Dyke, Ann"), true), "Van Dyke, Ana");
+        assert_eq!(last_name_first(Some("Ana Smith"), Some("Van Dyke, Ann"), true), "Smith, Ana");
+        assert_eq!(last_name_first(Some("Dyke"), Some("Dyke, Ann"), true), "Dyke,");
+        assert_eq!(last_name_first(Some("John Doe Jr"), None, true), "Doe, John Jr");
     }
 
     #[test]
