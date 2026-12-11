@@ -385,9 +385,8 @@ pub(crate) async fn load_course(
     call: &Call,
     raw_course_id: &str,
 ) -> Result<Result<CourseRow, Response>, Fallback> {
-    // logged out, Rails answers 401 or 403 by the course's visibility
-    if call.ctx.login.is_none() {
-        return Err(Fallback("logged-out course lookup"));
+    if call.ctx.login.is_none() && !call.ctx.api {
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let pool = call.ctx.app.db.default_pool();
     let Some(id) = crate::api::find::course_id(call, strip_json_ext(raw_course_id)).await? else {
@@ -413,7 +412,7 @@ impl<'a> Perms<'a> {
         let pool = call.ctx.app.db.default_pool();
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
             .await?
-            .ok_or(Fallback("site admin account"))?
+            .ok_or_else(|| Fallback::nil_method("id"))?
             .id;
         let users = call
             .ctx
@@ -458,7 +457,7 @@ impl<'a> Perms<'a> {
         right: &str,
     ) -> Result<bool, Fallback> {
         let Some(c) = self.facts.courses.get(&CourseId(course_id)) else {
-            return Err(Fallback("course missing in policy facts"));
+            return Ok(false);
         };
         let u = user_id.map(UserId);
         let now = self.now;
@@ -484,7 +483,11 @@ impl<'a> Perms<'a> {
     }
 
     pub async fn site_admin_flag(&self, flag: &str) -> Result<bool, Fallback> {
-        let t = Target::account(&self.fenv, self.site_admin)
+        self.account_flag(self.site_admin, flag).await
+    }
+
+    pub async fn account_flag(&self, account_id: i64, flag: &str) -> Result<bool, Fallback> {
+        let t = Target::account(&self.fenv, account_id)
             .await
             .map_err(crate::api::raised::db_err)?;
         self.fenv
@@ -583,7 +586,35 @@ pub(crate) fn yaml_to_json(v: &Yaml) -> Option<Value> {
             }
             Some(Value::Object(m))
         }
+        Yaml::BigDecimal(s) => Some(Value::String(s.clone())),
+        Yaml::Date(d) => Some(Value::String(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day))),
+        Yaml::Time(t) | Yaml::DateTime(t) => Some(Value::String(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            t.year, t.month, t.day, t.hour, t.min, t.sec
+        ))),
         _ => None,
+    }
+}
+
+pub(crate) fn yaml_to_json_lossy(v: &Yaml) -> Value {
+    if let Some(j) = yaml_to_json(v) {
+        return j;
+    }
+    match v {
+        Yaml::Array(arr) => Value::Array(arr.iter().map(yaml_to_json_lossy).collect()),
+        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
+            let mut m = Map::new();
+            for (k, val) in entries {
+                let key = match k {
+                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+                    Yaml::Int(n) => n.to_string(),
+                    _ => continue,
+                };
+                m.insert(key, yaml_to_json_lossy(val));
+            }
+            Value::Object(m)
+        }
+        _ => Value::Null,
     }
 }
 
@@ -706,7 +737,12 @@ pub(crate) async fn set_user_preference(
         Some(raw) => match crate::api::raised::yaml(raw)? {
             Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => entries,
             Yaml::Nil => vec![],
-            _ => return Err(Fallback("non-hash users.preferences")),
+            _ => {
+                return Err(Fallback::raised(
+                    "ActiveRecord::SerializationTypeMismatch",
+                    "Attribute was supposed to be a Hash".into(),
+                ));
+            }
         },
         None => vec![],
     };
@@ -756,8 +792,11 @@ pub(crate) async fn get_gradebook_settings_map(
         None => Ok(Map::new()),
         Some(v) => match yaml_to_json(&v) {
             Some(Value::Object(m)) => Ok(m),
-            Some(Value::Null) => Ok(Map::new()),
-            _ => Err(Fallback("non-object gradebook_settings preference")),
+            Some(Value::Null) | Some(Value::Bool(false)) => Ok(Map::new()),
+            _ => Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'dig' for gradebook_settings".into(),
+            )),
         },
     }
 }
@@ -768,7 +807,7 @@ pub(crate) fn progress_json(p: &ProgressRow, origin: &str) -> Result<Value, Fall
         None => Value::Null,
         Some(raw) => {
             let y = crate::api::raised::yaml(raw)?;
-            yaml_to_json(&y).ok_or(Fallback("progress results JSON"))?
+            yaml_to_json_lossy(&y)
         }
     };
     let mut m = Map::new();

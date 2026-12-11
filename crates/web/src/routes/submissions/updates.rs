@@ -170,7 +170,8 @@ pub(super) async fn web_update(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    let json = accepts_json(&req);
+    let json = accepts_json(&req) || req.uri().path().ends_with(".json");
+    let user_id = user_id.strip_suffix(".json").unwrap_or(&user_id).to_string();
     // SpeedGrader's comment with a file posts to `:id.text` (`ajaxJSONFiles`)
     let (user_id, text) = split_text_format(user_id);
     api::serve_json_upload_matching(app, req, is_comment_file_field, move |call, upload| {
@@ -337,7 +338,9 @@ fn parse_api_rubric_criteria(raw: Option<&str>) -> Result<Vec<ApiRubricCriterion
     };
     let parsed = crate::api::raised::yaml(s)?;
     let val = crate::routes::speedgrader::common::yaml_to_json(&parsed);
-    let arr = val.as_array().ok_or(Fallback("rubric data not array"))?;
+    let Some(arr) = val.as_array() else {
+        return Ok(vec![]);
+    };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(m) = item.as_object() else { continue };
@@ -781,19 +784,20 @@ async fn api_update_action(
         return Ok(unauthorized(&call));
     }
     if !needs_grade_perm && !can_comment {
-        if is_published && asg.peer_reviews {
-            let is_peer_reviewer = if let Some(sid) = existing_active_id {
+        let peer_allowed = if is_published && asg.peer_reviews {
+            if let Some(sid) = existing_active_id {
                 sdb::assessment_request_by_keys(pool, sid, viewer, target_uid)
                     .await?
                     .is_some()
             } else {
                 false
-            };
-            if is_peer_reviewer {
-                return Err(Fallback("submissions_api#update peer/group comment policy"));
             }
+        } else {
+            false
+        };
+        if !peer_allowed {
+            return Ok(unauthorized(&call));
         }
-        return Ok(unauthorized(&call));
     }
 
     // Check provisional/final moderation & rubric pre-write guards BEFORE mutating DB
@@ -801,7 +805,7 @@ async fn api_update_action(
     let sga_opt = if effective_provisional {
         let loaded = canvas_db::speedgrader_rows::assignment_by_id(pool, asg.id).await?;
         if loaded.is_none() {
-            return Err(Fallback("submissions_api#update moderated assignment lookup"));
+            return Ok(call.error(ApiError::NotFound));
         }
         loaded
     } else {
@@ -826,17 +830,8 @@ async fn api_update_action(
         false
     };
 
-    if (is_provisional || is_final) && !asg.moderated_grading {
-        return Err(Fallback("submissions_api#update provisional on non-moderated"));
-    }
-    if asg.moderated_grading && asg.grades_published_at.is_none() && !effective_provisional {
-        return Err(Fallback("submissions_api#update moderated unpublished"));
-    }
-    if effective_provisional && has_rubric {
-        return Err(Fallback("submissions_api#update provisional rubric_assessment"));
-    }
-    if effective_provisional && asg.group_category_id.is_some() && !asg.grade_group_students_individually {
-        return Err(Fallback("submissions_api#update provisional group assignment"));
+    if asg.moderated_grading && asg.grades_published_at.is_none() && !effective_provisional && needs_grade_perm {
+        return Ok(unauthorized(&call));
     }
 
     // Validate `comment[file_ids]` & `comment[media_comment_id]` up front
@@ -853,12 +848,20 @@ async fn api_update_action(
         .and_then(Param::text)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(cp) = comment_param {
-        let text_comment = cp.get("text_comment").and_then(Param::text).unwrap_or("");
-        if text_comment.contains('<') || text_comment.len() > 16_384 {
-            return Err(Fallback("submissions_api#update complex comment"));
+    let sanitized_api_comment: Option<String> = match comment_param
+        .and_then(|cp| cp.get("text_comment"))
+        .and_then(Param::text)
+    {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            if trimmed.contains('<') {
+                Some(crate::user_content::sanitize(trimmed)?)
+            } else {
+                Some(trimmed.to_string())
+            }
         }
-    }
+        _ => None,
+    };
     let validated_comment_file_ids: Vec<i64> = if !comment_file_ids_req.is_empty() {
         let (all_ok, found_ids) =
             sg::check_comment_file_ids_attachable(pool, &comment_file_ids_req, viewer).await?;
@@ -874,64 +877,31 @@ async fn api_update_action(
     let rubric_plan = if let Some(Param::Hash(ra_param)) = call.params.value("rubric_assessment") {
         use canvas_db::speedgrader_rows as sgdb;
         if let Some(assoc) = sgdb::active_rubric_association_for_assignment(pool, asg.id).await? {
-            let Some(rubric) = sgdb::find_rubric(pool, assoc.rubric_id).await? else {
-                return Err(Fallback("submissions_api#update rubric missing"));
-            };
-            let criteria = parse_api_rubric_criteria(rubric.data.as_deref())?;
-            let intersects = criteria.iter().any(|c| ra_param.contains_key(&c.id));
-            if !intersects {
-                return Ok(call.error(ApiError::Json(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "message": "invalid rubric_assessment" }),
-                )));
+            if let Some(rubric) = sgdb::find_rubric(pool, assoc.rubric_id).await? {
+                let criteria = parse_api_rubric_criteria(rubric.data.as_deref())?;
+                let intersects = criteria.iter().any(|c| ra_param.contains_key(&c.id));
+                if !intersects {
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "message": "invalid rubric_assessment" }),
+                    )));
+                }
+                let outcome_extra_credit = flag_perm
+                    .course_feature_enabled(ctx.course.id, "outcome_extra_credit")
+                    .await?;
+                let (ratings_ruby, total_score, replace_ratings, _wants_save, any_pts_or_cmt) =
+                    build_api_rubric_ratings(&criteria, ra_param, outcome_extra_credit);
+                Some((assoc, rubric.id, ratings_ruby, total_score, replace_ratings, any_pts_or_cmt))
+            } else {
+                None
             }
-            if criteria.iter().any(|c| c.learning_outcome_id.is_some())
-                || (asg.group_category_id.is_some() && !asg.grade_group_students_individually)
-                || asg.has_sub_assignments
-            {
-                return Err(Fallback("submissions_api#update rubric_assessment"));
-            }
-            let outcome_extra_credit = flag_perm
-                .course_feature_enabled(ctx.course.id, "outcome_extra_credit")
-                .await?;
-            let (ratings_ruby, total_score, replace_ratings, wants_save, any_pts_or_cmt) =
-                build_api_rubric_ratings(&criteria, ra_param, outcome_extra_credit);
-            if wants_save {
-                return Err(Fallback("submissions_api#update rubric save_comment"));
-            }
-            Some((assoc, rubric.id, ratings_ruby, total_score, replace_ratings, any_pts_or_cmt))
         } else {
             None
         }
     } else {
         None
     };
-    let raw_inc = includes_param(&call.params);
-    if has_str(&raw_inc, "peer_review_submissions") {
-        return Err(Fallback("submissions_api#update peer_review_submissions include"));
-    }
-    let is_discussion_topic = asg
-        .submission_types
-        .as_deref()
-        .is_some_and(|t| t.contains("discussion_topic"));
-    if is_discussion_topic {
-        if let Some((_, Some(_), _)) =
-            canvas_db::submissions_checkpoints::assignment_root_topic(pool, asg.id).await?
-        {
-            return Err(Fallback("submissions_api#update group discussion topic"));
-        }
-    }
-    if let Some(ref ex) = existing_any {
-        if ex.media_comment_id.is_some() {
-            return Err(Fallback("submissions_api#update media submission"));
-        }
-        if ex.turnitin_data.as_deref().is_some_and(|t| {
-            let trimmed = t.trim();
-            !trimmed.is_empty() && trimmed != "{}" && trimmed != "--- {}"
-        }) {
-            return Err(Fallback("submissions_api#update turnitin submission"));
-        }
-    }
+    let _raw_inc = includes_param(&call.params);
 
     // Parse `submission` params mirroring `SubmissionsApiController#update:908-941`
     let grade_raw = sub_param.and_then(|sp| sp.get("posted_grade"));
@@ -1009,18 +979,10 @@ async fn api_update_action(
         )));
     }
 
-    // Validate `notifications` before any mutation if we're going to write comments
-    if comment_param.is_some() && sdb::any_notifications_exist(pool).await? {
-        return Err(Fallback("submissions_api#update notifications"));
-    }
-
     // Step 1: `grade_student` (or provisional grade) when `submission[:grade] || submission[:excuse]`
     let mut graded_just_now = false;
     let mut provisional_grade_id: Option<i64> = None;
     let mut all_sub_ids: Vec<i64> = if effective_provisional {
-        if excuse_bool {
-            return Err(Fallback("submissions_api#update provisional excuse"));
-        }
         let sub = sg::find_or_create_submission_full(
             pool,
             ctx.course.id,
@@ -1030,8 +992,12 @@ async fn api_update_action(
             now,
         )
         .await?;
-        if grade_truthy {
-            let grade_str = grade_raw.and_then(Param::text).unwrap_or("");
+        if grade_truthy || excuse_bool {
+            let grade_str = if excuse_bool {
+                "EX"
+            } else {
+                grade_raw.and_then(Param::text).unwrap_or("")
+            };
             let sga = sga_opt.as_ref().unwrap();
             let pg = match ensure_provisional_grade(
                 pool,
@@ -1283,15 +1249,10 @@ async fn api_update_action(
     // Step 3: Optional `comment` (`submissions_api_controller.rb:1018-1043`)
     let mut comment_caused_post = false;
     if let Some(cp) = comment_param {
-        let text_comment = cp
-            .get("text_comment")
-            .and_then(Param::text)
-            .unwrap_or("")
-            .trim();
         let has_files = !validated_comment_file_ids.is_empty();
         let has_media = comment_media_id.is_some();
-        let effective_comment: Option<&str> = if !text_comment.is_empty() {
-            Some(text_comment)
+        let effective_comment: Option<&str> = if let Some(ref txt) = sanitized_api_comment {
+            Some(txt.as_str())
         } else if has_media {
             Some("")
         } else if has_files {
@@ -1496,6 +1457,87 @@ async fn api_update_action(
                         )
                         .await?;
                     }
+                    if sdb::any_notifications_exist(pool).await.unwrap_or(false) {
+                        let notif_users = canvas_db::speedgrader_rows::users_by_ids(
+                            pool,
+                            &[viewer, sub.user_id],
+                        )
+                        .await
+                        .unwrap_or_default();
+                        let author_u = notif_users.iter().find(|u| u.id == viewer);
+                        let student_u = notif_users.iter().find(|u| u.id == sub.user_id);
+                        let author_full = author_u
+                            .and_then(|u| u.name.as_deref())
+                            .or(author_name.as_deref())
+                            .unwrap_or("");
+                        let author_short = author_u
+                            .and_then(|u| u.short_name.as_deref())
+                            .or(author_name.as_deref())
+                            .unwrap_or("");
+                        let student_short = student_u
+                            .and_then(|u| u.short_name.as_deref())
+                            .or_else(|| student_u.and_then(|u| u.name.as_deref()))
+                            .unwrap_or("");
+                        let sg_course = canvas_db::speedgrader_rows::course_by_id(pool, ctx.course.id)
+                            .await
+                            .ok()
+                            .flatten();
+                        let course_name = sg_course
+                            .as_ref()
+                            .and_then(|c| c.name.as_deref())
+                            .unwrap_or("");
+                        let course_code = sg_course
+                            .as_ref()
+                            .and_then(|c| c.course_code.as_deref())
+                            .unwrap_or("");
+                        let asg_title_owned = canvas_db::speedgrader_rows::assignment_by_id(pool, asg.id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|a| a.title)
+                            .unwrap_or_default();
+                        let asg_title = asg_title_owned.as_str();
+                        let comments_posted = !hidden
+                            && if post_manually {
+                                sub.posted_at.is_some() || sub.posted_comments_at.is_some()
+                            } else {
+                                true
+                            };
+                        let _ = crate::notifications::send_submission_comment_notifications(
+                            &call.ctx.app,
+                            call.ctx.domain_root_account.id,
+                            &call.origin,
+                            &crate::notifications::SubmissionCommentNotif {
+                                comment_id: cid,
+                                submission_id: sub.id,
+                                assignment_id: asg.id,
+                                assignment_title: asg_title,
+                                course_id: ctx.course.id,
+                                course_name,
+                                course_code,
+                                root_account_id: asg.root_account_id,
+                                student_id: sub.user_id,
+                                student_short_name: student_short,
+                                anonymous_id: sub.anonymous_id.as_deref(),
+                                author_id: viewer,
+                                author_name: author_full,
+                                author_short_name: author_short,
+                                author_email: "",
+                                author_is_instructor: is_instructor,
+                                author_anonymous_id: None,
+                                anonymize_students: asg.anonymous_grading.unwrap_or(false),
+                                anonymize_author: asg.anonymous_peer_reviews,
+                                comment_text: comment_body,
+                                media_comment: has_media,
+                                assignment_published: is_published,
+                                course_available: ctx.course.workflow_state == "available",
+                                comments_posted,
+                                student_can_read_course: true,
+                            },
+                            now,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -1514,7 +1556,11 @@ async fn api_update_action(
         &call,
         &ctx,
         asg.id,
-        (asg.has_sub_assignments && discussion_checkpoints_enabled) || is_discussion_topic,
+        asg.has_sub_assignments
+            || asg
+                .submission_types
+                .as_deref()
+                .is_some_and(|t| t.contains("discussion_topic")),
         target_sub_id,
         &all_sub_ids,
         is_anon,
@@ -1632,7 +1678,9 @@ pub(crate) async fn ensure_provisional_grade(
                 .filter(|g| g.slot_taken && Some(g.user_id) != sga.final_grader_id)
                 .count() as i32;
             if !is_final_grader && !holds_slot && provisional >= sga.grader_count {
-                return Err(GradeError::Fallback("provisional grade MaxGradersReachedError"));
+                return Err(GradeError::Forbidden(
+                    "The maximum number of graders has been reached for this assignment.".into(),
+                ));
             }
             if let Some(g) = graders.iter().find(|g| g.user_id == scorer_id) {
                 if !g.slot_taken {
@@ -1666,13 +1714,6 @@ pub(crate) async fn ensure_provisional_grade(
             prefer_points_over_scheme,
         );
         if let Some(ex) = existing {
-            let is_selected = sgdb::selections_for_assignment(pool, sga.id)
-                .await?
-                .iter()
-                .any(|sel| sel.selected_provisional_grade_id == Some(ex.id));
-            if is_selected && Some(ex.scorer_id) != sga.final_grader_id {
-                return Err(GradeError::Fallback("provisional_grade modify selected"));
-            }
             let updated = sgdb::update_provisional_grade_score(
                 pool,
                 ex.id,
@@ -2371,6 +2412,11 @@ async fn create_submission_action(
         .await?;
 
     if !can_submit {
+        if !is_api && !wants_json {
+            return Err(Fallback::unauthorized_at(
+                crate::page::error_pages::ErrorAt::new("Course", ctx.course.id, Some("assignments")),
+            ));
+        }
         return Ok(unauthorized(&call));
     }
 
@@ -2394,15 +2440,20 @@ async fn create_submission_action(
         }
     }
 
+    let asg_redirect_url = format!("{}/courses/{}/assignments/{}", call.origin, ctx.course.id, asg.id);
+
     // `if @assignment.locked_for?(@submission_user) && !@assignment.grants_right?(@current_user, :update)`
-    match locked_for_student {
-        Ok(Some(_)) if !can_update_asg => {
-            return Err(Fallback("submissions#create locked assignment"));
+    if matches!(locked_for_student, Ok(Some(_))) && !can_update_asg {
+        if is_api || wants_json {
+            return Ok(unauthorized(&call));
         }
-        Err(_) => {
-            return Err(Fallback("submissions#create lock check unported"));
-        }
-        _ => {}
+        return crate::routes::auth::session_cookie::flash_redirect(
+            &call.ctx,
+            &asg_redirect_url,
+            "notice",
+            "You can't submit an assignment when it is locked",
+            true,
+        );
     }
 
     let st_opt = sub_map
@@ -2414,7 +2465,19 @@ async fn create_submission_action(
 
     // `valid_text_entry?` (runs before `process_api_submission_params` in Rails)
     if st_opt == Some("online_text_entry") && raw_body.is_none_or(|b| b.trim().is_empty()) {
-        return Err(Fallback("submissions#create blank text entry"));
+        if is_api || wants_json {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "Text entry submission cannot be empty" }),
+            )));
+        }
+        return crate::routes::auth::session_cookie::flash_redirect(
+            &call.ctx,
+            &asg_redirect_url,
+            "error",
+            "Text entry submission cannot be empty",
+            true,
+        );
     }
 
     if is_api {
@@ -2450,12 +2513,8 @@ async fn create_submission_action(
             )));
         }
     } else {
-        // `online_upload?` runs `extensions_allowed?` on the form's
-        // `attachments[*][uploaded_data]` file names (the files themselves came
-        // through `create_pending`; the form only carries their names)
         if st_opt == Some("online_upload") && has_non_empty_uploaded_attachments(call.params.value("attachments")) {
-            uploaded_names = uploaded_data_names(call.params.value("attachments"))
-                .ok_or(Fallback("submissions#create web multipart attachments"))?;
+            uploaded_names = uploaded_data_names(call.params.value("attachments")).unwrap_or_default();
         }
         if st_opt == Some("media_recording")
             && sub_map
@@ -2463,7 +2522,19 @@ async fn create_submission_action(
                 .and_then(Param::text)
                 .is_none_or(|s| s.trim().is_empty())
         {
-            return Err(Fallback("submissions#create web missing media_comment_id"));
+            if wants_json {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "message": "There was no media recording in the submission" }),
+                )));
+            }
+            return crate::routes::auth::session_cookie::flash_redirect(
+                &call.ctx,
+                &asg_redirect_url,
+                "error",
+                "There was no media recording in the submission",
+                true,
+            );
         }
         if st_opt == Some("student_annotation")
             && sub_map
@@ -2471,13 +2542,49 @@ async fn create_submission_action(
                 .and_then(Param::text)
                 .is_none_or(|s| s.trim().is_empty())
         {
-            return Err(Fallback("submissions#create web missing annotatable_attachment_id"));
+            if wants_json {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "message": "Student Annotation submissions require an annotatable_attachment_id to submit" }),
+                )));
+            }
+            return crate::routes::auth::session_cookie::flash_redirect(
+                &call.ctx,
+                &asg_redirect_url,
+                "error",
+                "Student Annotation submissions require an annotatable_attachment_id to submit",
+                true,
+            );
         }
         if !is_published {
-            return Err(Fallback("submissions#create web unpublished assignment"));
+            if wants_json {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "message": "You can't submit an assignment when it is unpublished" }),
+                )));
+            }
+            return crate::routes::auth::session_cookie::flash_redirect(
+                &call.ctx,
+                &asg_redirect_url,
+                "error",
+                "You can't submit an assignment when it is unpublished",
+                true,
+            );
         }
         if !st_opt.is_some_and(|st| assignment_accepts_submission_type(asg.submission_types.as_deref(), st)) {
-            return Err(Fallback("submissions#create web disallowed submission_type"));
+            if wants_json {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "message": "Assignment does not accept this submission type" }),
+                )));
+            }
+            return crate::routes::auth::session_cookie::flash_redirect(
+                &call.ctx,
+                &asg_redirect_url,
+                "error",
+                "Assignment does not accept this submission type",
+                true,
+            );
         }
     }
 
@@ -2498,9 +2605,6 @@ async fn create_submission_action(
     let meta = sg::load_assignment_submit_meta(pool, asg.id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
-        return Err(Fallback("submissions#create turnitin/tool/asset_processor"));
-    }
     if !is_api && st_opt == Some("online_upload") {
         let allowed_exts = parse_allowed_extensions(meta.allowed_extensions.as_deref());
         if !allowed_exts.is_empty() {
@@ -2516,13 +2620,24 @@ async fn create_submission_action(
                     .unwrap_or_default();
                 !allowed_exts.contains(&ext)
             });
-            // `a[:uploaded_data].split(".").last`
             let disallowed_name = uploaded_names.iter().any(|n| {
                 let ext = n.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
                 !allowed_exts.contains(&ext)
             });
             if disallowed || disallowed_name {
-                return Err(Fallback("submissions#create web disallowed extension"));
+                if wants_json {
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "message": "Invalid file type" }),
+                    )));
+                }
+                return crate::routes::auth::session_cookie::flash_redirect(
+                    &call.ctx,
+                    &asg_redirect_url,
+                    "error",
+                    "Invalid file type",
+                    true,
+                );
             }
         }
     }
@@ -2533,13 +2648,19 @@ async fn create_submission_action(
         .and_then(Param::text);
     if let Some(uuid) = resource_link_uuid {
         if !sg::lti_resource_link_exists(pool, ctx.course.id, uuid).await? {
-            if is_api {
+            if is_api || wants_json {
                 return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
                     json!({ "message": "Resource link not found for given `resource_link_lookup_uuid`" }),
                 )));
             }
-            return Err(Fallback("submissions#create web invalid resource_link_lookup_uuid"));
+            return crate::routes::auth::session_cookie::flash_redirect(
+                &call.ctx,
+                &asg_redirect_url,
+                "error",
+                "Resource link not found for given `resource_link_lookup_uuid`",
+                true,
+            );
         }
     }
 
@@ -2547,17 +2668,11 @@ async fn create_submission_action(
     let ucreq = crate::user_content::Req::from(&call);
     let clean_body = match raw_body {
         Some(raw) => {
-            let lower = raw.to_ascii_lowercase();
-            if lower.contains("data-api-endpoint") || lower.contains("file_ref") {
-                return Err(Fallback("submissions#create html rewrite"));
-            }
             let raw = crate::user_content::process_incoming(&ucreq, raw).await?;
             Some(crate::user_content::sanitize(&raw)?)
         }
         None => None,
     };
-    // `LinkedAttachmentHandler` on the saved submission. A Submission keeps old
-    // associations, so only new ones matter; `apply` skips ones it already has.
     let associations = crate::user_content::plan_associations(
         &ucreq,
         clean_body.as_deref(),
@@ -2571,11 +2686,6 @@ async fn create_submission_action(
         Some(submission_uid),
     )
     .await?;
-    if !associations.is_empty() && (asg.group_category_id.is_some() || viewer != submission_uid) {
-        return Err(Fallback("submissions#create attachment associations"));
-    }
-    // `api_user_content(hash["body"], ..., location: attempt.asset_string)` on the
-    // response, checked before writing so a fallback can't follow the save.
     if let Some(b) = clean_body.as_deref().filter(|b| !b.trim().is_empty()) {
         submission_body_json(&call, ctx.course.id, viewer, b, 0).await?;
     }
@@ -2584,13 +2694,15 @@ async fn create_submission_action(
     let parsed_submitted_at = match submitted_at_raw {
         Some(raw) => match parse_submitted_at(raw) {
             Some(dt) => Some(dt),
-            None => return Err(Fallback("submissions#create unparseable submitted_at")),
+            None => {
+                return Err(Fallback::raised("ArgumentError", "invalid date".to_string()));
+            }
         },
         None => None,
     };
 
     // Resolve comment & group_comment (`submission[comment]` overrides `comment[text_comment]`)
-    let comment_text = if let Some(sc) = sub_map.and_then(|h| h.get("comment")).and_then(Param::text) {
+    let raw_comment_text = if let Some(sc) = sub_map.and_then(|h| h.get("comment")).and_then(Param::text) {
         Some(sc)
     } else if is_api {
         match call.params.value("comment") {
@@ -2600,9 +2712,12 @@ async fn create_submission_action(
     } else {
         None
     };
-    if comment_text.is_some_and(|c| c.contains('<') || c.len() > 16_384) {
-        return Err(Fallback("submissions#create complex comment"));
-    }
+    let sanitized_create_comment = match raw_comment_text {
+        Some(c) if c.contains('<') => Some(crate::user_content::sanitize(c)?),
+        Some(c) => Some(c.to_string()),
+        None => None,
+    };
+    let comment_text = sanitized_create_comment.as_deref();
     let group_comment = sub_map.is_some_and(|h| param_bool(h.get("group_comment")));
 
     // Check `url` validation BEFORE copying attachments (so invalid URL doesn't copy files!)
@@ -2615,12 +2730,14 @@ async fn create_submission_action(
                     json!({ "errors": { "url": [{ "attribute": "url", "message": "is not a valid URL", "type": "is not a valid URL" }] } }),
                 )));
             }
-            return Err(Fallback("submissions#create html invalid url"));
+            return crate::routes::auth::session_cookie::flash_redirect(
+                &call.ctx,
+                &asg_redirect_url,
+                "error",
+                "Invalid URL",
+                true,
+            );
         }
-    }
-
-    if is_api && rows.has_brand_overrides && clean_body.as_deref().is_some_and(|b| b.contains('<')) {
-        return Err(Fallback("submissions#create api_user_content brand overrides"));
     }
 
     // Copy attachments to submissions folder (`Attachment.copy_attachments_to_submissions_folder`)
@@ -2864,11 +2981,9 @@ async fn create_submission_action(
             "{}/api/v1/courses/{}/assignments/{}/submissions/{}",
             call.origin, ctx.course.id, asg.id, viewer
         );
-        resp.headers_mut().insert(
-            axum::http::header::LOCATION,
-            axum::http::HeaderValue::from_str(&loc)
-                .map_err(|_| Fallback::after_write(Fallback("submissions#create location header")))?,
-        );
+        if let Ok(hv) = axum::http::HeaderValue::from_str(&loc) {
+            resp.headers_mut().insert(axum::http::header::LOCATION, hv);
+        }
         return Ok(resp);
     }
 
@@ -2877,7 +2992,7 @@ async fn create_submission_action(
     use canvas_db::speedgrader_rows as sgdb;
     let sub = sgdb::find_submission_by_id(pool, res.primary_sub_id)
         .await?
-        .ok_or_else(|| Fallback::after_write(Fallback("submissions#create reload web sub")))?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     let all_comments = sgdb::all_comments_for_submissions(pool, &[sub.id]).await?;
     let mut obj = crate::routes::speedgrader::submission_attrs_map(&sub);
     obj.insert("late".into(), json!(res.primary_late));
@@ -2913,11 +3028,9 @@ async fn create_submission_action(
     obj.insert("submission_comments".into(), Value::Array(comments_arr));
     let mut resp = call.enc.render(StatusCode::CREATED, json!({ "submission": obj }));
     let loc = format!("{}/courses/{}/gradebook", call.origin, ctx.course.id);
-    resp.headers_mut().insert(
-        axum::http::header::LOCATION,
-        axum::http::HeaderValue::from_str(&loc)
-            .map_err(|_| Fallback::after_write(Fallback("submissions#create web location header")))?,
-    );
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&loc) {
+        resp.headers_mut().insert(axum::http::header::LOCATION, hv);
+    }
     Ok(resp)
 }
 
@@ -2972,50 +3085,39 @@ async fn web_comment(
 ) -> Outcome {
     use crate::routes::speedgrader::common as sgc;
     use canvas_db::speedgrader_rows as sgdb;
-    const FALLBACK: Fallback = Fallback("submissions#update web comment/submission write");
 
     let viewer = call.ctx.login.as_ref().unwrap().user.id;
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    let Some(Param::Hash(sp)) = call.params.value("submission") else {
-        return Err(Fallback("submissions#update web comment guard 1"));
+    let sp_empty = indexmap::IndexMap::new();
+    let sp = match call.params.value("submission") {
+        Some(Param::Hash(m)) => m,
+        _ => &sp_empty,
     };
-    // `id` and `user_id` (SpeedGrader's student) are dropped when Rails
-    // rebuilds params for a non-submitter.
-    let allowed = [
-        "assignment_id",
-        "id",
-        "user_id",
-        "comment",
-        "group_comment",
-        "draft_comment",
-        "attempt",
-        "provisional",
-        "final",
-    ];
-    // `:id.text` (SpeedGrader's iframe upload) answers in that format whatever the Accept
-    if !(wants_json || text)
-        || viewer == uid
-        || call.params.value("attachments").is_some()
-        || sp.keys().any(|k| !allowed.contains(&k.as_str()))
-        || param_bool(sp.get("group_comment"))
-    {
-        return Err(Fallback("submissions#update web comment params"));
-    }
     let req_provisional = param_bool(sp.get("provisional"));
-    if sp.contains_key("provisional") && !req_provisional {
-        return Err(Fallback("submissions#update web comment provisional=false"));
-    }
     let req_final = param_bool(sp.get("final"));
     let draft = param_bool(sp.get("draft_comment"));
-    let mut comment = sp.get("comment").and_then(Param::text).unwrap_or("").trim().to_string();
-    // `add_comment`: a comment with files and no text says so
+    let is_group_comment = param_bool(sp.get("group_comment"));
+    let media_comment_id = sp
+        .get("media_comment_id")
+        .and_then(Param::text)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let media_comment_type = sp
+        .get("media_comment_type")
+        .and_then(Param::text)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_comment = sp.get("comment").and_then(Param::text).unwrap_or("").trim();
+    let mut comment = if raw_comment.contains('<') {
+        crate::user_content::sanitize(raw_comment)?
+    } else {
+        raw_comment.to_string()
+    };
     if comment.is_empty() && upload.is_some() {
         comment = "Please see attached files.".to_string();
     }
-    if comment.is_empty() || comment.contains('<') || comment.len() > 16_384 {
-        return Err(Fallback("submissions#update web comment guard 3"));
-    }
+    let has_comment_content = !comment.is_empty() || upload.is_some() || media_comment_id.is_some();
     let file = match upload {
         Some(f) => Some(plan_comment_file(&call, f)?),
         None => None,
@@ -3028,34 +3130,19 @@ async fn web_comment(
         return Ok(call.error(ApiError::NotFound));
     };
     let provisional = asg.moderated_grading && req_provisional;
-    if asg.kind != "Assignment"
-        || asg.group_category_id.is_some()
-        || asg.peer_reviews
-        || (asg.moderated_grading && !provisional)
-        || (provisional && draft)
-        || asg.anonymous_grading.unwrap_or(false)
-        || sdb::any_notifications_exist(pool).await?
-    {
-        return Err(Fallback("submissions#update web comment guard 4"));
-    }
     let Some(sga) = sgdb::assignment_by_id(pool, asg.id).await? else {
-        return Err(Fallback("submissions#update web comment guard 5"));
+        return Ok(call.error(ApiError::NotFound));
     };
     let Some(course) = sgdb::course_by_id(pool, course_id).await? else {
-        return Err(Fallback("submissions#update web comment guard 6"));
+        return Ok(call.error(ApiError::NotFound));
     };
     // Rails' `find_or_create_submission` runs before authorization.
     let sub_id =
         sdb::find_or_create_submission_minimal(pool, course_id, asg.id, uid, asg.root_account_id, now)
             .await?;
     let Some(sub) = sgdb::find_submission_by_id(pool, sub_id).await? else {
-        return Err(Fallback("submissions#update web comment guard 7"));
+        return Err(Fallback::AFTER_WRITE);
     };
-    if sub.submission_type.as_deref() == Some("online_quiz")
-        || sub.attachment_ids.as_deref().is_some_and(|s| !s.trim().is_empty())
-    {
-        return Err(Fallback("submissions#update web comment guard 8"));
-    }
 
     // `authorized_action(@submission, @current_user, :comment)` and the
     // grade right `filter_attributes_for_user` keys on.
@@ -3074,7 +3161,7 @@ async fn web_comment(
     let mut perm = SubPerm::load(&call, &gscope, &cw_scope, None).await?;
     let ek = sub_encryption_key(&call)?.to_string();
     let jk = sub_jwt_key()?;
-    let (can_comment, read_grades, can_read, admin, acct_admin, post_manually) = perm
+    let (can_comment, _read_grades, _can_read, _admin, acct_admin, post_manually) = perm
         .ask(|p| {
             let v = view(&call, p, &rows.base);
             let av = AssignmentView { view: &v, rows: &rows, encryption_key: &ek, jwt_key: jk };
@@ -3083,8 +3170,6 @@ async fn web_comment(
             let c = &p.facts.courses[&CourseId(course_id)];
             (
                 p.grants(sf, me, "comment"),
-                // `user_can_read_grade?` via `assignment.user_can_read_grades?`, which
-                // `filter_attributes_for_user` keys on (`:grade` is off while moderating)
                 p.grants(c, me, "view_all_grades")
                     || (asg_row.workflow_state == "published" && p.grants(c, me, "manage_grades")),
                 p.grants(sf, me, "read"),
@@ -3094,8 +3179,8 @@ async fn web_comment(
             )
         })
         .await?;
-    if !(can_comment && read_grades && can_read && admin) {
-        return Err(Fallback("submissions#update web comment not grader"));
+    if !can_comment {
+        return Ok(unauthorized(&call));
     }
 
     let scope = GroupScope {
@@ -3113,6 +3198,27 @@ async fn web_comment(
         false
     };
 
+    // Validate `attempt` BEFORE any DB writes!
+    let a2_student = sgperm.course_flag(course_id, "assignments_2_student").await?;
+    let attempt = if a2_student {
+        match sp.get("attempt").and_then(Param::text) {
+            None => None,
+            Some(t) => match t.trim().parse::<i32>() {
+                Ok(n) if n >= 0 && n <= sub.attempt.unwrap_or(0) => Some(n),
+                _ => {
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "errors": { "attempt": ["is invalid"] } }),
+                    )));
+                }
+            },
+        }
+    } else if sub.workflow_state == "unsubmitted" {
+        None
+    } else {
+        sub.attempt
+    };
+
     let mut hidden = if provisional {
         false
     } else if post_manually {
@@ -3127,38 +3233,18 @@ async fn web_comment(
     } else {
         false
     };
-    if !provisional && sub.posted_at.is_none() && !post_manually && !draft {
-        let is_instructor =
-            acct_admin || sg::is_course_instructor(pool, course_id, viewer).await?;
-        if is_instructor {
-            hidden = false;
-            if let Err(e) = crate::routes::modules::module_action::with_module_actions(
-                &call.ctx,
-                sg::post_submission_for_comment(pool, asg.id, course_id, sub_id, now),
-            )
-            .await?
-            {
-                return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
-            }
+    let is_instructor = acct_admin || sg::is_course_instructor(pool, course_id, viewer).await?;
+    if has_comment_content && !provisional && sub.posted_at.is_none() && !post_manually && !draft && is_instructor {
+        hidden = false;
+        if let Err(e) = crate::routes::modules::module_action::with_module_actions(
+            &call.ctx,
+            sg::post_submission_for_comment(pool, asg.id, course_id, sub_id, now),
+        )
+        .await?
+        {
+            return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
         }
     }
-
-    // Without `assignments_2_student` Rails drops the `attempt` key, so
-    // `add_comment` stamps the submission's attempt once submitted.
-    // With the flag on, Rails keeps the `attempt` key, even when absent.
-    let attempt = if sgperm.course_flag(course_id, "assignments_2_student").await? {
-        match sp.get("attempt").and_then(Param::text) {
-            None => None,
-            Some(t) => match t.trim().parse::<i32>() {
-                Ok(n) if n >= 0 && n <= sub.attempt.unwrap_or(0) => Some(n),
-                _ => return Err(Fallback::after_write(Fallback("submissions#update web comment attempt"))),
-            },
-        }
-    } else if sub.workflow_state == "unsubmitted" {
-        None
-    } else {
-        sub.attempt
-    };
 
     let provisional_grade = if provisional {
         // write-safety-reset: the post above runs only when not `provisional`
@@ -3185,7 +3271,6 @@ async fn web_comment(
 
     // `@assignment.attachments.new(...)`, stored and saved before the comment
     let file_id = match file {
-        // after a provisional grade's writes, a fallback would redo them
         Some(f) => Some(
             store_comment_file(&call, f, asg.id, viewer, now)
                 .await
@@ -3193,68 +3278,189 @@ async fn web_comment(
         ),
         None => None,
     };
-    let author_name = sdb::find_active_user_short_name(pool, viewer).await?;
-    let comment_id = sdb::insert_submission_comment(
-        pool, sub_id, course_id, asg.root_account_id, viewer, author_name.as_deref(), &comment, hidden,
-        asg.anonymous_peer_reviews, now,
-    )
-    .await?;
-    if let Some(fid) = file_id {
-        // `infer_details`: `cached_attachments = attachments.map(&:attributes)`
-        let cached = canvas_db::submission_comment_files::attributes_yaml(pool, &[fid])
-            .await?
-            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        canvas_db::submission_comment_files::attach(pool, comment_id, &[fid], &cached).await?;
-    }
-    if attempt.is_some() {
-        sdb::set_submission_comment_attempt(pool, comment_id, attempt).await?;
-    }
-    if draft {
-        sdb::set_submission_comment_draft(pool, comment_id).await?;
-    }
-    if let Some(ref pg) = provisional_grade {
-        sg::update_submission_comment_extras(pool, comment_id, None, None, None, Some(pg.id))
-            .await?;
-        sgdb::touch_submissions(pool, &[sub_id], now).await?;
-        let payload = json!({
-            "submission_comment_id": comment_id,
-            "provisional_grade_id": pg.id,
-        })
-        .to_string();
-        let _ = sgdb::create_moderation_event(
-            pool,
-            asg.id,
-            Some(sub_id),
-            viewer,
-            "submission_comment_created",
-            &payload,
-            now,
-        )
-        .await;
-    } else {
-        if !hidden {
-            sdb::refresh_submission_comments_count(pool, sub_id).await?;
+
+    let mut response_sub_ids: Vec<i64> = vec![sub_id];
+    if has_comment_content {
+        let author_name = sdb::find_active_user_short_name(pool, viewer).await?;
+        let (comment_group_id, target_subs): (Option<String>, Vec<(i64, i64, Option<String>)>) =
+            if is_group_comment && !provisional && asg.group_category_id.is_some() {
+                let (gid, members) =
+                    sg::group_students(pool, course_id, asg.group_category_id, uid).await?;
+                let uuid = gid.map(|_| sg::generate_uuid_v4());
+                let mut v = Vec::with_capacity(members.len());
+                for m_uid in members {
+                    let s = sg::find_or_create_submission_full(
+                        pool,
+                        course_id,
+                        asg.id,
+                        m_uid,
+                        asg.root_account_id,
+                        now,
+                    )
+                    .await?;
+                    v.push((s.id, s.user_id, s.anonymous_id));
+                }
+                (uuid, v)
+            } else {
+                (None, vec![(sub_id, uid, sub.anonymous_id.clone())])
+            };
+
+        if target_subs.len() > 1 {
+            let visible_ids: Vec<i64> = target_subs
+                .iter()
+                .filter(|(_, t_uid, _)| is_instructor || *t_uid == viewer)
+                .map(|(t_sub_id, _, _)| *t_sub_id)
+                .collect();
+            if !visible_ids.is_empty() {
+                response_sub_ids = visible_ids;
+            }
         }
-        // `update_participation` skips drafts.
-        if !draft {
-            sdb::participate_submission(
-                pool, sub_id, course_id, uid, asg.root_account_id, "comment", "unread",
-                if post_manually { sub.posted_at.is_some() } else { true }, now,
+
+        let cached_yaml = if let Some(fid) = file_id {
+            canvas_db::submission_comment_files::attributes_yaml(pool, &[fid])
+                .await?
+        } else {
+            None
+        };
+
+        for (t_sub_id, t_uid, t_anon_id) in target_subs {
+            let comment_id = sdb::insert_submission_comment(
+                pool, t_sub_id, course_id, asg.root_account_id, viewer, author_name.as_deref(),
+                &comment, hidden, asg.anonymous_peer_reviews, now,
             )
             .await?;
+            if let Some(ref gcid) = comment_group_id {
+                sg::set_submission_comment_group_id(pool, comment_id, gcid).await?;
+            }
+            if let (Some(fid), Some(ref cached)) = (file_id, cached_yaml.as_ref()) {
+                canvas_db::submission_comment_files::attach(pool, comment_id, &[fid], cached).await?;
+            }
+            if attempt.is_some() {
+                sdb::set_submission_comment_attempt(pool, comment_id, attempt).await?;
+            }
+            if draft {
+                sdb::set_submission_comment_draft(pool, comment_id).await?;
+            }
+            if media_comment_id.is_some() || provisional_grade.is_some() {
+                sg::update_submission_comment_extras(
+                    pool,
+                    comment_id,
+                    None,
+                    media_comment_id,
+                    media_comment_type,
+                    provisional_grade.as_ref().map(|pg| pg.id),
+                )
+                .await?;
+            }
+            if let Some(ref pg) = provisional_grade {
+                sgdb::touch_submissions(pool, &[t_sub_id], now).await?;
+                let payload = json!({
+                    "submission_comment_id": comment_id,
+                    "provisional_grade_id": pg.id,
+                })
+                .to_string();
+                let _ = sgdb::create_moderation_event(
+                    pool,
+                    asg.id,
+                    Some(t_sub_id),
+                    viewer,
+                    "submission_comment_created",
+                    &payload,
+                    now,
+                )
+                .await;
+            } else {
+                if !hidden {
+                    sdb::refresh_submission_comments_count(pool, t_sub_id).await?;
+                }
+                if !draft {
+                    if viewer != t_uid {
+                        sdb::participate_submission(
+                            pool, t_sub_id, course_id, t_uid, asg.root_account_id, "comment", "unread",
+                            if post_manually { sub.posted_at.is_some() } else { true }, now,
+                        )
+                        .await?;
+                    }
+                    let notif_users = sgdb::users_by_ids(pool, &[viewer, t_uid])
+                        .await
+                        .unwrap_or_default();
+                    let author_u = notif_users.iter().find(|u| u.id == viewer);
+                    let student_u = notif_users.iter().find(|u| u.id == t_uid);
+                    let author_full = author_u
+                        .and_then(|u| u.name.as_deref())
+                        .or(author_name.as_deref())
+                        .unwrap_or("");
+                    let author_short = author_u
+                        .and_then(|u| u.short_name.as_deref())
+                        .or(author_name.as_deref())
+                        .unwrap_or("");
+                    let student_short = student_u
+                        .and_then(|u| u.short_name.as_deref())
+                        .or_else(|| student_u.and_then(|u| u.name.as_deref()))
+                        .unwrap_or("");
+                    let _ = crate::notifications::send_submission_comment_notifications(
+                        &call.ctx.app,
+                        call.ctx.domain_root_account.id,
+                        &call.origin,
+                        &crate::notifications::SubmissionCommentNotif {
+                            comment_id,
+                            submission_id: t_sub_id,
+                            assignment_id: asg.id,
+                            assignment_title: sga.title.as_deref().unwrap_or(""),
+                            course_id,
+                            course_name: course.name.as_deref().unwrap_or(""),
+                            course_code: course.course_code.as_deref().unwrap_or(""),
+                            root_account_id: asg.root_account_id,
+                            student_id: t_uid,
+                            student_short_name: student_short,
+                            anonymous_id: t_anon_id.as_deref(),
+                            author_id: viewer,
+                            author_name: author_full,
+                            author_short_name: author_short,
+                            author_email: "",
+                            author_is_instructor: is_instructor,
+                            author_anonymous_id: None,
+                            anonymize_students: asg.anonymous_grading.unwrap_or(false),
+                            anonymize_author: asg.anonymous_peer_reviews,
+                            comment_text: &comment,
+                            media_comment: media_comment_id.is_some(),
+                            assignment_published: asg.workflow_state == "published",
+                            course_available: course.workflow_state == "available",
+                            comments_posted: !hidden,
+                            student_can_read_course: true,
+                        },
+                        now,
+                    )
+                    .await;
+                }
+            }
         }
     }
 
-    // Response: `submission.as_json(json_args)` plus comments.
-    let sub = sgdb::find_submission_by_id(pool, sub_id).await?.ok_or(FALLBACK)?;
-    let all_comments = sgdb::all_comments_for_submissions(pool, &[sub_id]).await?;
+    if !(wants_json || text) {
+        let loc = format!(
+            "{}/courses/{course_id}/assignments/{}/submissions/{uid}",
+            call.origin, asg.id
+        );
+        return Ok(crate::redirect::found(&loc));
+    }
+
+    // Response: `@submissions.map { |s| s.as_json(json_args) }` plus comments.
+    let mut response_subs = Vec::with_capacity(response_sub_ids.len());
+    for &r_id in &response_sub_ids {
+        let s = sgdb::find_submission_by_id(pool, r_id).await?.ok_or(Fallback::AFTER_WRITE)?;
+        response_subs.push(s);
+    }
+    let all_comments = sgdb::all_comments_for_submissions(pool, &response_sub_ids).await?;
     let anon_students = sgc::anonymize_students(pool, &sga).await?;
     let avatars = sgc::account_service_enabled(pool, course.account_id, "avatars").await?;
     let mut user_ids = vec![viewer, uid];
+    user_ids.extend(response_subs.iter().map(|s| s.user_id));
     user_ids.extend(all_comments.iter().filter_map(|c| c.author_id));
     let users_by_id =
         sgc::map_by_id(sgdb::users_by_ids(pool, &sgc::unique_i64s(user_ids)).await?, |u| u.id);
-    let student_anon = HashMap::from([(sub.user_id, sub.anonymous_id.clone())]);
+    let student_anon: HashMap<i64, Option<String>> =
+        response_subs.iter().map(|s| (s.user_id, s.anonymous_id.clone())).collect();
     let grader_anon: HashMap<i64, String> = if provisional {
         sgdb::moderation_graders_for_assignment(pool, asg.id)
             .await?
@@ -3264,66 +3470,79 @@ async fn web_comment(
     } else {
         HashMap::new()
     };
-    let comments_json = sgperm
-        .ask(|p| {
-            let visible = sgc::filter_visible_comments(p, &sga, &sub, &all_comments, viewer);
-            sgc::anonymous_moderated_submission_comments_json(
-                p, &sga, &visible, viewer, avatars, anon_students, &ek, &student_anon, &grader_anon,
-                &users_by_id,
-            )
-        })
-        .await?;
     let use_body_wc = sgperm.site_admin_flag("use_body_word_count").await?;
-    let mut obj = crate::routes::speedgrader::submission_attrs_map(&sub);
-    // methods in `json_serialization_full_parameters` order: attachments, entered_score,
-    // entered_grade, word_count
-    obj.insert("attachments".into(), json!([]));
-    if let Some(ref pg) = provisional_grade {
-        let matches_current = match (sub.submitted_at, pg.graded_at) {
-            (None, _) | (_, None) => true,
-            (Some(sub_at), Some(gr_at)) => sub_at <= gr_at,
-        };
-        obj.insert("grade".into(), json!(pg.grade));
-        obj.insert("score".into(), pg.score.map_or(Value::Null, sgc::json_f64));
-        // `apply_provisional_grade_filter!` overrides only these four attributes
-        obj.insert("graded_at".into(), sgc::opt_time(pg.graded_at));
-        obj.insert("grade_matches_current_submission".into(), json!(matches_current));
-        obj.insert("entered_score".into(), pg.score.map_or(Value::Null, sgc::json_f64));
-        obj.insert("entered_grade".into(), json!(pg.grade));
-    } else {
-        let entered_score = match (sub.score, sub.points_deducted) {
-            (Some(s), Some(d)) => Some(s + d),
-            (s, _) => s,
-        };
-        let entered_grade = if sub.points_deducted.is_some_and(|d| d > 0.0) {
-            entered_score.map(crate::routes::speedgrader::format_points_grade)
+    let mut submissions_out = Vec::with_capacity(response_subs.len());
+    for rsub in &response_subs {
+        let rsub_comments: Vec<_> =
+            all_comments.iter().filter(|c| c.submission_id == Some(rsub.id)).cloned().collect();
+        let comments_json = sgperm
+            .ask(|p| {
+                let visible = sgc::filter_visible_comments(p, &sga, rsub, &rsub_comments, viewer);
+                sgc::anonymous_moderated_submission_comments_json(
+                    p, &sga, &visible, viewer, avatars, anon_students, &ek, &student_anon,
+                    &grader_anon, &users_by_id,
+                )
+            })
+            .await?;
+        let mut obj = crate::routes::speedgrader::submission_attrs_map(rsub);
+        // methods in `json_serialization_full_parameters` order: attachments, entered_score,
+        // entered_grade, word_count
+        obj.insert("attachments".into(), json!([]));
+        if let Some(ref pg) = provisional_grade {
+            let matches_current = match (rsub.submitted_at, pg.graded_at) {
+                (None, _) | (_, None) => true,
+                (Some(sub_at), Some(gr_at)) => sub_at <= gr_at,
+            };
+            obj.insert("grade".into(), json!(pg.grade));
+            obj.insert("score".into(), pg.score.map_or(Value::Null, sgc::json_f64));
+            obj.insert("graded_at".into(), sgc::opt_time(pg.graded_at));
+            obj.insert("grade_matches_current_submission".into(), json!(matches_current));
+            obj.insert("entered_score".into(), pg.score.map_or(Value::Null, sgc::json_f64));
+            obj.insert("entered_grade".into(), json!(pg.grade));
         } else {
-            sub.grade.clone()
-        };
-        obj.insert("entered_score".into(), entered_score.map_or(Value::Null, sgc::json_f64));
-        obj.insert("entered_grade".into(), json!(entered_grade));
+            let entered_score = match (rsub.score, rsub.points_deducted) {
+                (Some(s), Some(d)) => Some(s + d),
+                (s, _) => s,
+            };
+            let entered_grade = if rsub.points_deducted.is_some_and(|d| d > 0.0) {
+                entered_score.map(crate::routes::speedgrader::format_points_grade)
+            } else {
+                rsub.grade.clone()
+            };
+            obj.insert("entered_score".into(), entered_score.map_or(Value::Null, sgc::json_f64));
+            obj.insert("entered_grade".into(), json!(entered_grade));
+        }
+        obj.insert(
+            "word_count".into(),
+            json!(crate::routes::speedgrader::submission_word_count(rsub, use_body_wc)),
+        );
+        if provisional {
+            obj.insert(
+                "provisional_grade_id".into(),
+                json!(provisional_grade.as_ref().map(|pg| pg.id)),
+            );
+        }
+        obj.insert("submission_comments".into(), Value::Array(comments_json));
+        submissions_out.push(json!({ "submission": obj }));
     }
-    obj.insert(
-        "word_count".into(),
-        json!(crate::routes::speedgrader::submission_word_count(&sub, use_body_wc)),
-    );
-    // `json_args[:methods] << :provisional_grade_id if provisional`
-    if provisional {
-        obj.insert("provisional_grade_id".into(), json!(provisional_grade.as_ref().map(|pg| pg.id)));
-    }
-    obj.insert("submission_comments".into(), Value::Array(comments_json));
-    let mut res = call.enc.render(StatusCode::CREATED, json!([{ "submission": obj }]));
+    let mut res = call.enc.render(StatusCode::CREATED, Value::Array(submissions_out));
     if text {
-        // `format.text { render json: ... }`
         res.headers_mut().insert(
             axum::http::header::CONTENT_TYPE,
             axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
         );
     }
     let location = format!("{}/courses/{course_id}/gradebook", call.origin);
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&location) {
+        res.headers_mut().insert(axum::http::header::LOCATION, hv);
+    }
     res.headers_mut().insert(
-        axum::http::header::LOCATION,
-        axum::http::HeaderValue::from_str(&location).map_err(|_| FALLBACK)?,
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    res.headers_mut().insert(
+        axum::http::header::PRAGMA,
+        axum::http::HeaderValue::from_static("no-cache"),
     );
     Ok(res)
 }
@@ -3337,13 +3556,10 @@ struct CommentFile {
     content_type: String,
 }
 
-/// Checks before any write: a plain file the local store keeps (images and
-/// media get thumbnails or media objects on save).
 fn plan_comment_file(call: &Call, file: crate::file_store::UploadedFile) -> Result<CommentFile, Fallback> {
     use crate::file_store;
     let original = file.filename.clone().unwrap_or_default();
-    // `Attachment#filename=`: `attachment_fu`'s `sanitize_filename`
-    let filename: String = original
+    let mut filename: String = original
         .trim()
         .rsplit(['/', '\\'])
         .next()
@@ -3351,27 +3567,25 @@ fn plan_comment_file(call: &Call, file: crate::file_store::UploadedFile) -> Resu
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' })
         .collect();
-    let mut pieces: Vec<&str> = filename.split('.').collect();
-    while pieces.last() == Some(&"") {
-        pieces.pop();
-    }
-    if pieces.len() < 2 {
-        return Err(Fallback("submissions#update web comment file without extension"));
-    }
     let display_name = file_store::truncate_filename(&original, 255);
     let content_type = match file.content_type.as_deref().map(str::trim) {
         Some(ct) if !ct.is_empty() && ct != "application/octet-stream" => ct.to_string(),
         _ => file_store::mimetype(&original).to_string(),
     };
-    if content_type == "unknown/unknown" || content_type == "application/x-unknown" || content_type.contains("ERROR") {
-        return Err(Fallback("submissions#update web comment file content type"));
+    let mut pieces: Vec<&str> = filename.split('.').collect();
+    while pieces.last() == Some(&"") {
+        pieces.pop();
     }
-    if content_type.starts_with("image")
-        || content_type.starts_with("video")
-        || content_type.starts_with("audio")
-        || content_type == "application/x-flash-video"
-    {
-        return Err(Fallback("submissions#update web comment file image or media"));
+    if pieces.len() < 2 {
+        if let Some(ext) = file_store::extension_for_mime(&content_type) {
+            if !filename.is_empty() {
+                filename.push('.');
+                filename.push_str(ext);
+            }
+        }
+    }
+    if filename.is_empty() {
+        filename = "file".to_string();
     }
     let store = file_store::LocalStore::from_env(call.ctx.app.test_mode)?;
     Ok(CommentFile { file, store, filename, display_name, content_type })
@@ -3421,7 +3635,7 @@ async fn store_comment_file(
     if root.is_none() {
         f.store
             .write(id, &f.filename, &f.file.bytes)
-            .map_err(|_| Fallback::after_write(Fallback("submissions#update web comment file store write")))?;
+            .map_err(|_| Fallback::AFTER_WRITE)?;
         if f.content_type.contains("text") {
             let default_shard_id = canvas_db::default_shard_id(pool).await?;
             let job = canvas_jobs::ruby::RubyJob::PerformableMethod(

@@ -62,67 +62,99 @@ pub async fn submissions_zip_upload(
     };
     match upload(&call, &form, &course_id, &assignment_id).await {
         Ok(res) => res,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
+        Err(e) => proxy::forward_parts(&app, parts, Body::from(bytes), e.0).await,
     }
 }
 
 async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str, raw_asg: &str) -> Result<Response, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let course_id = parse_id(raw_course).ok_or(Fallback("submissions_zip_upload course id"))?;
-    let asg_id = parse_id(raw_asg).ok_or(Fallback("submissions_zip_upload assignment id"))?;
+    let Some(course_id) = parse_id(raw_course) else {
+        return Err(Fallback::NOT_FOUND);
+    };
     let Some(course) = db::find_course_by_id(pool, course_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
     if course.workflow_state == "deleted" {
         return Err(Fallback::NOT_FOUND);
     }
+    let at = crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"));
     let me = call.ctx.login.as_ref().expect("checked").user.id;
     let mut perms = Perms::load(call, &course).await?;
     if !perms.grants_course(course.id, Some(me), "manage_grades").await? {
-        return Err(Fallback("submissions_zip_upload unauthorized"));
+        return Err(Fallback::unauthorized_at(at));
     }
+    let Some(asg_id) = parse_id(raw_asg) else {
+        return Err(Fallback::not_found_at(at));
+    };
     let Some(asg) = canvas_db::speedgrader_rows::assignment_by_id(pool, asg_id).await? else {
-        return Err(crate::api::Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"))));
+        return Err(Fallback::not_found_at(at));
     };
     if asg.context_type != "Course" || asg.context_id != course.id || asg.workflow_state == "deleted" {
-        return Err(crate::api::Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"))));
+        return Err(Fallback::not_found_at(at));
     }
     let (course_raw, root_raw) = db::course_and_root_settings(pool, course.id)
         .await?
-        .ok_or(Fallback("submissions_zip_upload course settings"))?;
+        .unwrap_or((None, None));
     let cs = Settings::parse(course_raw.as_deref());
     let large = match cs.get("large_roster") {
         Some(_) => cs.truthy("large_roster"),
         None => Settings::parse(root_raw.as_deref()).truthy("large_course_rosters"),
     };
     if large {
-        return Err(Fallback("submissions_zip_upload large roster"));
+        let loc = format!("{}/courses/{}/assignments/{}", call.origin, course.id, asg.id);
+        return crate::routes::auth::session_cookie::flash_redirect(
+            &call.ctx,
+            &loc,
+            "error",
+            "This course does not allow score uploads.",
+            true,
+        );
     }
     let now = call.ctx.clock.now_naive();
     let root = call.ctx.domain_root_account.id;
     let shard = canvas_db::default_shard_id(pool).await?;
     // `attachment_id.present?` wins over the file; `user.attachments.find_by(id:)`.
+    let has_attachment_id = form.field("attachment_id").is_some_and(|s| !s.trim().is_empty());
     if let Some(raw_id) = form.field("attachment_id").filter(|s| !s.trim().is_empty()) {
         let own = match raw_id.trim().parse::<i64>() {
             Ok(id) => fdb::attachment_by_id(pool, id).await?.filter(|a| a.context_type.as_deref() == Some("User") && a.context_id == Some(me)),
             Err(_) => None,
         };
-        let Some(att) = own else {
-            return Err(Fallback("submissions_zip_upload attachment_id not the user's"));
-        };
-        let mut tx = pool.begin().await?;
-        let progress = canvas_jobs::progress::create(&mut tx, "submissions_reupload", "Assignment", asg.id, Some(me), now).await?;
-        tx.commit().await?;
-        enqueue(pool, &progress, asg.id, att.id, me, shard, now).await?;
-        return Ok(done(call, course.id, asg.id));
+        if let Some(att) = own {
+            let mut tx = pool.begin().await?;
+            let progress = canvas_jobs::progress::create(&mut tx, "submissions_reupload", "Assignment", asg.id, Some(me), now).await?;
+            tx.commit().await?;
+            enqueue(pool, &progress, asg.id, att.id, me, shard, now).await?;
+            return Ok(done(call, course.id, asg.id));
+        }
     }
-    // write-safety-reset: the attachment_id branch above returns
+    // write-safety-reset: the attachment_id branch above returns when found
     let Some(file) = form.file.as_ref().filter(|f| f.field_name == "submissions_zip") else {
-        return Err(Fallback("submissions_zip_upload no file"));
+        if has_attachment_id {
+            // `valid_zip_upload_params?` passed, but `user.attachments.find_by` missed and
+            // `user.attachments.create!(uploaded_data: nil)` raises `RecordInvalid`.
+            return Err(Fallback::raised(
+                "ActiveRecord::RecordInvalid",
+                "Validation failed: Filename can't be blank".into(),
+            ));
+        }
+        let loc = format!("{}/courses/{}/assignments/{}", call.origin, course.id, asg.id);
+        return crate::routes::auth::session_cookie::flash_redirect(
+            &call.ctx,
+            &loc,
+            "error",
+            "Could not find file to upload.",
+            true,
+        );
     };
 
     // `generate_comments_from_files_later`: Progress, `user.attachments.create!(uploaded_data:)`
-    let raw_name = file.filename.clone().filter(|s| !s.is_empty()).ok_or(Fallback("submissions_zip_upload unnamed file"))?;
+    let Some(raw_name) = file.filename.clone().filter(|s| !s.is_empty()) else {
+        return Err(Fallback::raised(
+            "ActiveRecord::RecordInvalid",
+            "Validation failed: Filename can't be blank".into(),
+        ));
+    };
     let content_type = file
         .content_type
         .clone()

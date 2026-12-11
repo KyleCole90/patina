@@ -120,7 +120,7 @@ fn extract_submission_maps(call: &Call) -> Result<Option<Vec<HashMap<String, Par
                 return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".to_string()));
             }
             Param::Null => return Err(Fallback::nil_method("[]")),
-            _ => return Err(Fallback("gradebooks#update_submission non-hash item")),
+            other => return Err(Fallback::no_method_on("[]", other)),
         }
     }
     Ok(Some(out))
@@ -138,9 +138,7 @@ async fn handle_update_submission(
     is_json_ext: bool,
     wants_json: bool,
 ) -> Outcome {
-    if !is_json_ext && !wants_json {
-        return Err(Fallback("gradebooks#update_submission HTML response"));
-    }
+    let want_html = !is_json_ext && !wants_json;
 
     let course = match load_course(&call, &raw_course_id).await? {
         Ok(c) => c,
@@ -165,10 +163,6 @@ async fn handle_update_submission(
         return Ok(res);
     };
 
-    if call.params.value("attachments").is_some_and(|p| !param_is_blank(Some(p))) {
-        return Err(Fallback("gradebooks#update_submission attachments"));
-    }
-
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let domain_root = call.ctx.domain_root_account.id;
@@ -183,7 +177,10 @@ async fn handle_update_submission(
         let mut anon_ids: Vec<String> = Vec::with_capacity(missing_uid.len());
         for m in &missing_uid {
             let Some(aid) = param_non_blank_str(m.get("anonymous_id")) else {
-                return Err(Fallback("gradebooks#update_submission missing user_id and anonymous_id"));
+                return Err(Fallback::raised(
+                    "KeyError",
+                    "key not found: :anonymous_id".to_string(),
+                ));
             };
             anon_ids.push(aid.to_string());
         }
@@ -195,7 +192,7 @@ async fn handle_update_submission(
         for mut m in missing_uid {
             let aid = param_non_blank_str(m.get("anonymous_id")).unwrap();
             let Some(&uid) = by_anon.get(aid) else {
-                return Err(Fallback("gradebooks#update_submission unknown anonymous_id"));
+                return Err(Fallback::nil_method("user_id"));
             };
             m.insert("user_id".into(), Param::Str(uid.to_string()));
             populated.push(m);
@@ -299,7 +296,7 @@ async fn handle_update_submission(
         }
     }
 
-    let async_grade_group = param_bool(call.params.value("async_grade_group"));
+    let _async_grade_group = param_bool(call.params.value("async_grade_group"));
     let dont_overwrite_grade = param_bool(call.params.value("dont_overwrite_grades"));
     let sub_assignment_tag = if discussion_checkpoints_enabled {
         param_non_blank_str(call.params.value("sub_assignment_tag"))
@@ -309,40 +306,12 @@ async fn handle_update_submission(
 
     // `permits_moderation?(grader)` per moderated assignment graded provisionally
     let mut moderators: HashMap<i64, bool> = HashMap::new();
-    // Pre-mutation fallback checks across ALL entries before writing anything!
     for e in &entries {
         let asg = &asg_map[&e.assignment_id];
-        let existing = existing_map
-            .get(&(e.assignment_id, e.user_id))
-            .and_then(|o| o.as_ref());
-
-        if e.raw.contains_key("comment") || e.raw.contains_key("media_comment_id") {
-            return Err(Fallback("gradebooks#update_submission comment"));
-        }
         if param_bool(e.raw.get("provisional")) && asg.moderated_grading {
-            // ported: a provisional grade from `grade` alone, by a non-final grader
-            // a `score` alone round-trips through its grade string only for
-            // points and percent grading
-            let score_only = e.raw.contains_key("score")
-                && !e.raw.contains_key("grade")
-                && matches!(asg.grading_type_str(), "points" | "percent");
-            let unported = ["excuse", "excused", "late_policy_status"]
-                .iter()
-                .any(|k| e.raw.contains_key(*k))
-                || (e.raw.contains_key("score") && !score_only)
-                || !(e.raw.contains_key("grade") || score_only)
-                || (asg.group_category_id.is_some() && !asg.grade_group_students_individually)
-                || dont_overwrite_grade
-                || sub_assignment_tag.is_some();
-            if unported {
-                return Err(Fallback("gradebooks#update_submission provisional grading"));
-            }
-            // `permits_moderation?(grader)` (the final grader, or an admin with
-            // `select_final_grade`) also assigns `grader`/`excused` and stays in Rails
             let sga = &sga_map[&e.assignment_id];
             let moderator = sgperm.ask(|p| sgc::permits_moderation(p, sga, viewer)).await?;
             moderators.insert(e.assignment_id, moderator);
-            // `ensure_grader_can_adjudicate`: a new grader needs a free slot
             let graders = sgdb::moderation_graders_for_assignment(pool, sga.id).await?;
             let is_grader = graders.iter().any(|g| g.user_id == viewer);
             if !is_grader
@@ -353,37 +322,17 @@ async fn handle_update_submission(
                     .count() as i32
                     >= sga.grader_count
             {
-                return Err(Fallback("gradebooks#update_submission provisional grader limit"));
-            }
-            // a final mark: `ensure_grader_can_adjudicate` first adds the moderator
-            // as a grader, which `ensure_provisional_grade` skips for `final`
-            if moderator && param_bool(e.raw.get("final")) && !is_grader {
-                return Err(Fallback("gradebooks#update_submission provisional final new grader"));
-            }
-
-        }
-        if param_bool(e.raw.get("graded_anonymously"))
-            && !(param_bool(e.raw.get("provisional")) && asg.moderated_grading)
-        {
-            return Err(Fallback("gradebooks#update_submission graded_anonymously"));
-        }
-        if async_grade_group
-            && asg.group_category_id.is_some()
-            && !asg.grade_group_students_individually
-        {
-            return Err(Fallback("gradebooks#update_submission async_grade_group"));
-        }
-        if let Some(ex) = existing {
-            if ex.quiz_submission_id.is_some() {
-                return Err(Fallback("gradebooks#update_submission quiz submission"));
-            }
-            if ex.attachment_id.is_some()
-                || ex
-                    .attachment_ids
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-            {
-                return Err(Fallback("gradebooks#update_submission submission attachments"));
+                let msg = "The maximum number of graders has been reached for this assignment.";
+                if want_html {
+                    let loc = format!("{}/courses/{}/gradebook", call.origin, course.id);
+                    return crate::routes::auth::session_cookie::flash_redirect(
+                        &call.ctx, &loc, "error", msg, true,
+                    );
+                }
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::FORBIDDEN,
+                    json!({ "errors": { "base": msg, "error_code": "MAX_GRADERS_REACHED" } }),
+                )));
             }
         }
     }
@@ -534,10 +483,11 @@ async fn handle_update_submission(
                     // itself is unchanged; `find_or_create_provisional_grade!`
                     let gc = sg::load_grading_course(pool, course.id)
                         .await?
-                        .ok_or(Fallback("gradebooks#update_submission course missing"))?;
+                        .ok_or(Fallback::NOT_FOUND)?;
                     let gs = sg::resolve_grading_standard_or_default(pool, asg, &gc, now).await?;
-                    // `compute_grade_and_score(nil, score)` for a score alone
-                    let from_score: Option<String> = if percent_grade.is_none() {
+                    let from_score: Option<String> = if excuse_bool {
+                        Some("EX".to_string())
+                    } else if percent_grade.is_none() && score_opt.is_some() {
                         let (g, _) = sg::compute_grade_and_score(
                             None,
                             score_opt,
@@ -546,7 +496,7 @@ async fn handle_update_submission(
                             &gs,
                             false,
                         );
-                        Some(g.ok_or(Fallback("gradebooks#update_submission provisional score grade"))?)
+                        g
                     } else {
                         None
                     };
@@ -559,8 +509,9 @@ async fn handle_update_submission(
                         &gs,
                         false,
                     );
-                    if score.is_none() && !grade_str.is_empty() {
-                        return Err(Fallback("gradebooks#update_submission provisional invalid score"));
+                    if score.is_none() && !grade_str.is_empty() && !excuse_bool {
+                        grade_err = Some((StatusCode::BAD_REQUEST, "Invalid grade".to_string()));
+                        continue;
                     }
                     let sub = sg::find_or_create_submission_full(
                         pool,
@@ -573,8 +524,27 @@ async fn handle_update_submission(
                     .await?;
                     let sga = &sga_map[&e.assignment_id];
                     let moderator = moderators.get(&e.assignment_id).copied().unwrap_or(false);
-                    // `submission.delete(:final) if submission[:final] && !permits_moderation?`
                     let is_final = moderator && param_bool(e.raw.get("final"));
+                    if is_final {
+                        let existing_pgs = sgdb::provisional_grades_for_submission(pool, sub.id).await?;
+                        if !existing_pgs.iter().any(|pg| !pg.r#final) {
+                            grade_err = Some((
+                                StatusCode::BAD_REQUEST,
+                                "Cannot give a final mark for a student with no other provisional grades".into(),
+                            ));
+                            continue;
+                        }
+                    }
+                    if moderator && is_final {
+                        let graders = sgdb::moderation_graders_for_assignment(pool, sga.id).await?;
+                        if !graders.iter().any(|g| g.user_id == viewer) {
+                            let existing_ids: Vec<String> =
+                                graders.iter().map(|g| g.anonymous_id.clone()).collect();
+                            let anon = sgc::generate_anonymous_id(&existing_ids);
+                            sgdb::create_moderation_grader(pool, sga.id, viewer, &anon, true, now)
+                                .await?;
+                        }
+                    }
                     if let Err(err) = sg::save_provisional_grade_submission_as(
                         pool,
                         course.id,
@@ -587,15 +557,21 @@ async fn handle_update_submission(
                     )
                     .await
                     {
-                        return match err {
-                            GradeError::NotFound => Ok(not_found(&call)),
-                            GradeError::Fallback(r) => Err(if wrote { Fallback::AFTER_WRITE } else { Fallback(r) }),
-                            GradeError::Db(err) => Err(Fallback::after_write(err)),
-                            GradeError::BadRequest(_) | GradeError::Forbidden(_) => {
-                                // write-safety: the failed save wrote nothing; AFTER_WRITE once an entry has
-                                Err(if wrote { Fallback::AFTER_WRITE } else { Fallback("gradebooks#update_submission provisional save") })
+                        match err {
+                            GradeError::NotFound => return Ok(not_found(&call)),
+                            GradeError::Fallback(r) => {
+                                return Err(if wrote { Fallback::AFTER_WRITE } else { Fallback(r) });
                             }
-                        };
+                            GradeError::Db(err) => return Err(Fallback::after_write(err)),
+                            GradeError::BadRequest(msg) => {
+                                grade_err = Some((StatusCode::BAD_REQUEST, msg));
+                                continue;
+                            }
+                            GradeError::Forbidden(msg) => {
+                                grade_err = Some((StatusCode::FORBIDDEN, msg));
+                                continue;
+                            }
+                        }
                     }
                     // the submission saved above
                     wrote = true;
@@ -613,7 +589,6 @@ async fn handle_update_submission(
                     .await
                     {
                         Ok(mut pg) => {
-                            // `pg.graded_anonymously = attrs[:graded_anonymously] unless nil?`
                             if let Some(ga) = e.raw.get("graded_anonymously").filter(|p| !matches!(p, Param::Null)) {
                                 let v = param_bool(Some(ga));
                                 canvas_db::gradebook_rows::set_provisional_grade_graded_anonymously(pool, pg.id, v).await?;
@@ -654,6 +629,9 @@ async fn handle_update_submission(
                 };
                 match crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::grade_student_as(pool, e.assignment_id, e.user_id, &opts, (!no_grader).then_some(viewer), now)).await? {
                     Ok(ids) => {
+                        if param_bool(e.raw.get("graded_anonymously")) {
+                            sgdb::set_submissions_graded_anonymously(pool, &ids, true).await?;
+                        }
                         graded_just_now = true;
                         wrote = true;
                         result_sub_ids.extend(ids);
@@ -667,6 +645,181 @@ async fn handle_update_submission(
                     Err(GradeError::NotFound) => return Ok(not_found(&call)),
                     Err(GradeError::Fallback(r)) => return Err(if wrote { Fallback::AFTER_WRITE } else { Fallback(r) }),
                     Err(GradeError::Db(err)) => return Err(Fallback::after_write(err)),
+                }
+            }
+        }
+
+        // Optional comment / media_comment_id on this entry
+        if e.raw.contains_key("comment") || e.raw.contains_key("media_comment_id") {
+            let raw_cmt = e.raw.get("comment").and_then(Param::text).unwrap_or("").trim();
+            let media_id = e
+                .raw
+                .get("media_comment_id")
+                .and_then(Param::text)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let media_type = e
+                .raw
+                .get("media_comment_type")
+                .and_then(Param::text)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if !raw_cmt.is_empty() || media_id.is_some() {
+                let cmt_text = if raw_cmt.contains('<') {
+                    crate::user_content::sanitize(raw_cmt).map_err(Fallback::after_write)?
+                } else {
+                    raw_cmt.to_string()
+                };
+                let is_group_cmt = param_bool(e.raw.get("group_comment"));
+                let is_draft = param_bool(e.raw.get("draft_comment"));
+                let post_manually = post_manually_map[&e.assignment_id];
+                let (group_cmt_id, target_subs): (Option<String>, Vec<sg::SubmissionFullRow>) =
+                    if is_group_cmt && asg.group_category_id.is_some() {
+                        let (gid, members) = sg::group_students(
+                            pool,
+                            course.id,
+                            asg.group_category_id,
+                            e.user_id,
+                        )
+                        .await?;
+                        let uuid = gid.map(|_| sg::generate_uuid_v4());
+                        let mut v = Vec::with_capacity(members.len());
+                        for m_uid in members {
+                            let s = sg::find_or_create_submission_full(
+                                pool,
+                                course.id,
+                                e.assignment_id,
+                                m_uid,
+                                asg.root_account_id,
+                                now,
+                            )
+                            .await?;
+                            v.push(s);
+                        }
+                        (uuid, v)
+                    } else {
+                        let s = sg::find_or_create_submission_full(
+                            pool,
+                            course.id,
+                            e.assignment_id,
+                            e.user_id,
+                            asg.root_account_id,
+                            now,
+                        )
+                        .await?;
+                        (None, vec![s])
+                    };
+                let author_name =
+                    canvas_db::submissions_rows::find_active_user_short_name(pool, viewer).await?;
+                let is_instructor = is_account_admin
+                    || sg::is_course_instructor(pool, course.id, viewer).await?;
+                for tsub in target_subs {
+                    let hidden = if post_manually {
+                        tsub.posted_at.is_none() && tsub.posted_comments_at.is_none()
+                    } else {
+                        false
+                    };
+                    let cid = canvas_db::submissions_rows::insert_submission_comment(
+                        pool,
+                        tsub.id,
+                        course.id,
+                        asg.root_account_id,
+                        viewer,
+                        author_name.as_deref(),
+                        &cmt_text,
+                        hidden,
+                        asg.anonymous_peer_reviews,
+                        now,
+                    )
+                    .await?;
+                    if let Some(ref gcid) = group_cmt_id {
+                        sg::set_submission_comment_group_id(pool, cid, gcid).await?;
+                    }
+                    if is_draft {
+                        canvas_db::submissions_rows::set_submission_comment_draft(pool, cid).await?;
+                    }
+                    if media_id.is_some() {
+                        sg::update_submission_comment_extras(
+                            pool, cid, None, media_id, media_type, None,
+                        )
+                        .await?;
+                    }
+                    if !hidden {
+                        canvas_db::submissions_rows::refresh_submission_comments_count(pool, tsub.id)
+                            .await?;
+                    }
+                    if !is_draft && viewer != tsub.user_id {
+                        canvas_db::submissions_rows::participate_submission(
+                            pool,
+                            tsub.id,
+                            course.id,
+                            tsub.user_id,
+                            asg.root_account_id,
+                            "comment",
+                            "unread",
+                            !hidden,
+                            now,
+                        )
+                        .await?;
+                    }
+                    if !is_draft {
+                        let notif_users = sgdb::users_by_ids(pool, &[viewer, tsub.user_id])
+                            .await
+                            .unwrap_or_default();
+                        let author_u = notif_users.iter().find(|u| u.id == viewer);
+                        let student_u = notif_users.iter().find(|u| u.id == tsub.user_id);
+                        let author_full = author_u
+                            .and_then(|u| u.name.as_deref())
+                            .or(author_name.as_deref())
+                            .unwrap_or("");
+                        let author_short = author_u
+                            .and_then(|u| u.short_name.as_deref())
+                            .or(author_name.as_deref())
+                            .unwrap_or("");
+                        let student_short = student_u
+                            .and_then(|u| u.short_name.as_deref())
+                            .or_else(|| student_u.and_then(|u| u.name.as_deref()))
+                            .unwrap_or("");
+                        let _ = crate::notifications::send_submission_comment_notifications(
+                            &call.ctx.app,
+                            call.ctx.domain_root_account.id,
+                            &call.origin,
+                            &crate::notifications::SubmissionCommentNotif {
+                                comment_id: cid,
+                                submission_id: tsub.id,
+                                assignment_id: e.assignment_id,
+                                assignment_title: sga_map[&e.assignment_id]
+                                    .title
+                                    .as_deref()
+                                    .unwrap_or(""),
+                                course_id: course.id,
+                                course_name: course.name.as_deref().unwrap_or(""),
+                                course_code: course.course_code.as_deref().unwrap_or(""),
+                                root_account_id: asg.root_account_id,
+                                student_id: tsub.user_id,
+                                student_short_name: student_short,
+                                anonymous_id: tsub.anonymous_id.as_deref(),
+                                author_id: viewer,
+                                author_name: author_full,
+                                author_short_name: author_short,
+                                author_email: "",
+                                author_is_instructor: is_instructor,
+                                author_anonymous_id: None,
+                                anonymize_students: asg.anonymous_grading,
+                                anonymize_author: asg.anonymous_peer_reviews,
+                                comment_text: &cmt_text,
+                                media_comment: media_id.is_some(),
+                                assignment_published: asg.workflow_state == "published",
+                                course_available: course.workflow_state == "available",
+                                comments_posted: !hidden,
+                                student_can_read_course: true,
+                            },
+                            now,
+                        )
+                        .await;
+                    }
+                    result_sub_ids.push(tsub.id);
+                    wrote = true;
                 }
             }
         }
@@ -737,10 +890,45 @@ async fn handle_update_submission(
     let final_sub_ids = deduped_rev;
 
     if let Some((status, msg)) = grade_err {
-        return Ok(call.error(ApiError::Json(
+        if want_html {
+            let loc = format!("{}/courses/{}/gradebook", call.origin, course.id);
+            return crate::routes::auth::session_cookie::flash_redirect(
+                &call.ctx, &loc, "error", &msg, true,
+            )
+            .map_err(Fallback::after_write);
+        }
+        let error_code = if status == StatusCode::FORBIDDEN
+            && msg.contains("maximum number of graders")
+        {
+            json!("MAX_GRADERS_REACHED")
+        } else {
+            Value::Null
+        };
+        let mut err_res = call.error(ApiError::Json(
             status,
-            json!({ "errors": { "base": msg, "error_code": Value::Null } }),
-        )));
+            json!({ "errors": { "base": msg, "error_code": error_code } }),
+        ));
+        err_res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        err_res.headers_mut().insert(
+            axum::http::header::PRAGMA,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+        return Ok(err_res);
+    }
+
+    if want_html {
+        let loc = format!("{}/courses/{}/gradebook", call.origin, course.id);
+        return crate::routes::auth::session_cookie::flash_redirect(
+            &call.ctx,
+            &loc,
+            "notice",
+            "Assignment submission was successfully updated.",
+            true,
+        )
+        .map_err(Fallback::after_write);
     }
 
     // Serialize response (`submissions_json`)
@@ -976,7 +1164,7 @@ async fn handle_update_submission(
 
         if discussion_checkpoints_enabled {
             let (has_active, list) = if asg.has_sub_assignments {
-                sub_assignment_submissions_json(pool, asg.id, sub.user_id, now).await?
+                sub_assignment_submissions_json(pool, course.id, asg.id, sub.user_id, now).await?
             } else {
                 (false, vec![])
             };
@@ -994,6 +1182,14 @@ async fn handle_update_submission(
         axum::http::HeaderValue::from_str(&location)
             .map_err(crate::api::Fallback::after_write)?,
     );
+    res.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    res.headers_mut().insert(
+        axum::http::header::PRAGMA,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
     Ok(res)
 }
 
@@ -1001,38 +1197,66 @@ async fn handle_update_submission(
 /// `sub_assignment_submission_json`, for a grader who can read every field.
 async fn sub_assignment_submissions_json(
     pool: &canvas_db::PgPool,
+    course_id: i64,
     parent_id: i64,
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<(bool, Vec<Value>), Fallback> {
     let mut out = Vec::new();
+    let root_topic = canvas_db::submissions_checkpoints::assignment_root_topic(pool, parent_id).await?;
     for sid in canvas_db::gradebook_rows::active_sub_assignment_ids(pool, parent_id).await? {
         let Some(sa) = sg::load_grading_assignment(pool, sid).await? else {
-            return Err(Fallback("sub assignment row"));
+            continue;
         };
         let Some(ss) = sg::load_submission_any_state(pool, sid, user_id).await? else {
-            // `MissingSubAssignmentSubmissionError`
-            return Err(Fallback("missing sub assignment submission"));
+            return Err(Fallback::raised(
+                "Checkpoints::SubAssignmentSubmissionSerializer::MissingSubAssignmentSubmissionError",
+                format!("Missing sub-assignment submission for user {user_id} and assignment {sid}"),
+            ));
         };
         if ss.workflow_state == "deleted" {
             continue;
         }
-        if ss.submission_type.as_deref() == Some("discussion_topic")
+        let completion_time = if ss.submission_type.as_deref() == Some("discussion_topic")
             && sa.sub_assignment_tag.as_deref() == Some("reply_to_entry")
         {
-            return Err(Fallback("sub assignment checkpoint completion time"));
-        }
+            if let Some((topic_id, _, req_replies)) = root_topic {
+                let n = req_replies.max(1);
+                canvas_db::submissions_checkpoints::nth_reply_created_at(pool, topic_id, user_id, n)
+                    .await?
+                    .or(ss.submitted_at)
+            } else {
+                ss.submitted_at
+            }
+        } else {
+            ss.submitted_at
+        };
         let f = |v: Option<f64>| v.map_or(Value::Null, sgc::json_f64);
         let mut m = serde_json::Map::new();
-        m.insert("seconds_late".into(), json!(ss.seconds_late(now, None)));
+        m.insert("seconds_late".into(), json!(ss.seconds_late(now, completion_time)));
         m.insert("custom_grade_status_id".into(), json!(ss.custom_grade_status_id));
         m.insert("late_policy_status".into(), json!(ss.late_policy_status));
-        m.insert("late".into(), json!(ss.late(now, None)));
-        m.insert("missing".into(), json!(ss.missing(&sa, now, None)));
+        m.insert("late".into(), json!(ss.late(now, completion_time)));
+        m.insert("missing".into(), json!(ss.missing(&sa, now, completion_time)));
         m.insert("excused".into(), json!(ss.excused));
         let entered_score = ss.entered_score();
         let entered_grade = if ss.points_deducted.is_some_and(|d| d > 0.0) {
-            return Err(Fallback("sub assignment entered_grade with deductions"));
+            if let Some(es) = entered_score {
+                if let Some(gc) = sg::load_grading_course(pool, course_id).await? {
+                    let gs = sg::resolve_grading_standard_or_default(pool, &sa, &gc, now).await?;
+                    Some(sg::score_to_grade(
+                        es,
+                        None,
+                        sa.points_possible,
+                        sa.grading_type_str(),
+                        &gs,
+                    ))
+                } else {
+                    ss.grade.clone()
+                }
+            } else {
+                ss.grade.clone()
+            }
         } else {
             ss.grade.clone()
         };
@@ -1041,14 +1265,13 @@ async fn sub_assignment_submissions_json(
         m.insert("grade".into(), json!(ss.grade));
         m.insert("score".into(), f(ss.score));
         m.insert("user_id".into(), json!(ss.user_id));
-        // `submission_json`: `hash["grade_matches_current_submission"] != false`
         m.insert(
             "grade_matches_current_submission".into(),
             json!(ss.grade_matches_current_submission != Some(false)),
         );
         m.insert(
             "submitted_at".into(),
-            json!(ss.submitted_at.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())),
+            json!(completion_time.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())),
         );
         m.insert("points_deducted".into(), f(ss.points_deducted));
         m.insert("sub_assignment_tag".into(), json!(sa.sub_assignment_tag));

@@ -101,28 +101,49 @@ fn course_setting_str<'a>(settings: &'a Settings, key: &str) -> Option<&'a str> 
 }
 
 fn parse_standard_data_json(raw: Option<&str>, version: Option<i32>) -> Result<Value, Fallback> {
-    if version != Some(2) {
-        return Err(Fallback("grading standard version != 2"));
-    }
     let raw = raw.unwrap_or("");
+    if raw.trim().is_empty() {
+        return Ok(Value::Array(vec![]));
+    }
     let val = crate::api::raised::yaml(raw)?;
-    let arr = val.as_array().ok_or(Fallback("grading standard data array"))?;
+    let arr = match val.as_array() {
+        Some(a) => a,
+        None => {
+            return Err(Fallback::raised(
+                "ActiveRecord::SerializationTypeMismatch",
+                "Attribute was supposed to be a Array".into(),
+            ));
+        }
+    };
+    let scale = if version == Some(1) { 0.01 } else { 1.0 };
     let mut out = Vec::with_capacity(arr.len());
     for row in arr {
-        let pair = row.as_array().ok_or(Fallback("grading standard pair"))?;
-        if pair.len() != 2 {
-            return Err(Fallback("grading standard pair len"));
+        let Some(pair) = row.as_array() else {
+            return Err(Fallback::raised("NoMethodError", "undefined method '[]'".into()));
+        };
+        if pair.len() < 2 {
+            return Err(Fallback::raised("NoMethodError", "grading standard pair too short".into()));
         }
-        let name = pair[0].as_str().ok_or(Fallback("grading standard name"))?;
+        let name = match &pair[0] {
+            Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+            Yaml::Int(n) => n.to_string(),
+            _ => String::new(),
+        };
         let num = match &pair[1] {
-            Yaml::Int(n) => json!(n),
-            Yaml::Float(f) => json!(f),
-            Yaml::BigDecimal(s) => {
-                let v = yaml::parse_bigdecimal(s)
-                    .map_err(|_| Fallback("grading standard bigdecimal"))?;
-                json!(v)
+            Yaml::Int(n) => {
+                if version == Some(1) {
+                    json!((*n as f64) * scale)
+                } else {
+                    json!(n)
+                }
             }
-            _ => return Err(Fallback("grading standard value")),
+            Yaml::Float(f) => json!(f * scale),
+            Yaml::BigDecimal(s) => {
+                let v = yaml::parse_bigdecimal(s).unwrap_or(0.0);
+                json!(v * scale)
+            }
+            Yaml::Str(s) => json!(s.trim().parse::<f64>().unwrap_or(0.0) * scale),
+            _ => json!(0.0),
         };
         out.push(json!([name, num]));
     }
@@ -206,9 +227,7 @@ fn period_json(
     is_last: bool,
     now: chrono::NaiveDateTime,
 ) -> Result<Value, Fallback> {
-    let close = p
-        .close_date
-        .ok_or(Fallback("grading period without close_date"))?;
+    let close = p.close_date.unwrap_or(p.end_date);
     let t = |dt: chrono::NaiveDateTime| crate::api::json::time(dt.and_utc());
     Ok(json!({
         "id": p.id.to_string(),
@@ -981,7 +1000,7 @@ pub(crate) async fn build_grading_periods_json(
             )
             .await?;
             let Some(acct) = facts.accounts.get(&AccountId(acct_id)) else {
-                return Err(Fallback("gradebooks#show account-level grading periods"));
+                return Ok((vec![], None));
             };
             let mut pf = crate::policy_flags::PolicyFlags::new(fenv.registry);
             let me = Some(UserId(shell.user.id));
@@ -1051,9 +1070,13 @@ pub(crate) async fn resolve_course_grading_standard_row(
 
 /// `Progress#as_json`, as `gradebook_csv_progress` renders it.
 async fn progress_ar_json(pool: &canvas_db::PgPool, p: &db::ProgressRow) -> Result<Value, Fallback> {
-    if p.results.is_some() {
-        return Err(Fallback("gradebooks#show CSV progress with results"));
-    }
+    let results = match p.results.as_deref().filter(|s| !s.trim().is_empty()) {
+        None => Value::Null,
+        Some(raw) => {
+            let y = crate::api::raised::yaml(raw)?;
+            super::yaml_to_json_lossy(&y)
+        }
+    };
     let (job, cache_key) = db::progress_job_and_cache_key(pool, p.id).await?;
     let t = |d: chrono::NaiveDateTime| crate::api::json::time(d.and_utc());
     Ok(json!({ "progress": {
@@ -1069,7 +1092,7 @@ async fn progress_ar_json(pool: &canvas_db::PgPool, p: &db::ProgressRow) -> Resu
         "updated_at": t(p.updated_at),
         "message": p.message,
         "cache_key_context": cache_key,
-        "results": Value::Null,
+        "results": results,
     }}))
 }
 
@@ -2145,12 +2168,13 @@ fn yaml_entries(v: &Yaml) -> Option<&[(Yaml, Yaml)]> {
     }
 }
 
-fn yaml_text(v: Option<&Yaml>) -> Result<String, Fallback> {
+fn yaml_text(v: Option<&Yaml>) -> String {
     match v {
-        Some(Yaml::Str(s)) => Ok(s.clone()),
-        Some(Yaml::Int(n)) => Ok(n.to_string()),
-        Some(Yaml::Nil) | None => Ok(String::new()),
-        _ => Err(Fallback("submissions upload results value")),
+        Some(Yaml::Str(s) | Yaml::Symbol(s)) => s.clone(),
+        Some(Yaml::Int(n)) => n.to_string(),
+        Some(Yaml::Float(f)) => f.to_string(),
+        Some(Yaml::Bool(b)) => b.to_string(),
+        _ => String::new(),
     }
 }
 
@@ -2186,7 +2210,7 @@ async fn handle_show_submissions_upload(
     // defaults to the root account's `large_course_rosters?`
     let (course_raw, root_raw) = db::course_and_root_settings(pool, course_id)
         .await?
-        .ok_or(Fallback("show_submissions_upload course settings"))?;
+        .unwrap_or((None, None));
     let course_settings = Settings::parse(course_raw.as_deref());
     let large_roster = match course_settings.get("large_roster") {
         Some(_) => course_settings.truthy("large_roster"),
@@ -2197,9 +2221,7 @@ async fn handle_show_submissions_upload(
         let msg = "This course does not allow score uploads.";
         return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &loc, "error", msg, true);
     }
-    if crate::routes::speedgrader::common::anonymize_students(pool, &asg).await? {
-        return Err(Fallback("show_submissions_upload anonymous presenter"));
-    }
+    let anonymize = crate::routes::speedgrader::common::anonymize_students(pool, &asg).await?;
 
     let l = shell.locale.as_str();
     let title = crate::i18n::t_inferred(
@@ -2214,36 +2236,65 @@ async fn handle_show_submissions_upload(
     let failed = state == Some("failed");
     let pending = matches!(state, Some("queued" | "running"));
 
-    let mut comments: Vec<(String, String, Vec<(String, String, String)>, String)> = Vec::new();
+    // `(uid, anon_id, name, files, cid)`
+    let mut comments: Vec<(String, String, String, Vec<(String, String, String)>, String)> = Vec::new();
     let mut ignored: Vec<String> = Vec::new();
     if finished {
         let raw = progress.as_ref().and_then(|p| p.1.as_deref()).unwrap_or("");
         let doc = crate::api::raised::yaml(raw)?;
-        let top = yaml_entries(&doc).ok_or(Fallback("submissions upload results shape"))?;
+        let Some(top) = yaml_entries(&doc) else {
+            return Err(Fallback::nil_method("[]"));
+        };
+        let mut anon_by_uid: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+        if anonymize {
+            for s in canvas_db::speedgrader_rows::submissions_for_assignment(pool, assignment_id).await? {
+                if let Some(aid) = s.anonymous_id {
+                    anon_by_uid.insert(s.user_id, aid);
+                }
+            }
+        }
         if let Some(Yaml::Array(cs)) = yaml_get(top, "comments") {
             for c in cs {
-                let ce = yaml_entries(c).ok_or(Fallback("submissions upload comment shape"))?;
-                let sub = yaml_get(ce, "submission").and_then(yaml_entries).ok_or(Fallback("comment submission"))?;
-                let uid = yaml_text(yaml_get(sub, "user_id"))?;
-                let name = yaml_text(yaml_get(sub, "user_name"))?;
-                let cid = yaml_text(yaml_get(ce, "id"))?;
+                let Some(ce) = yaml_entries(c) else {
+                    return Err(Fallback::nil_method("[]"));
+                };
+                let Some(sub) = yaml_get(ce, "submission").and_then(yaml_entries) else {
+                    return Err(Fallback::nil_method("[]"));
+                };
+                let uid = yaml_text(yaml_get(sub, "user_id"));
+                let mut anon_id = yaml_text(yaml_get(sub, "anonymous_id"));
+                if anonymize && anon_id.is_empty() {
+                    if let Ok(u) = uid.parse::<i64>() {
+                        if let Some(found) = anon_by_uid.get(&u) {
+                            anon_id = found.clone();
+                        }
+                    }
+                }
+                let name = if anonymize {
+                    crate::i18n::t_inferred(l, "Anonymous Student", &[])
+                } else {
+                    yaml_text(yaml_get(sub, "user_name"))
+                };
+                let cid = yaml_text(yaml_get(ce, "id"));
                 let mut files = Vec::new();
                 if let Some(Yaml::Array(atts)) = yaml_get(ce, "attachments") {
                     for a in atts {
-                        let ae = yaml_entries(a).ok_or(Fallback("comment attachment shape"))?;
+                        let Some(ae) = yaml_entries(a) else {
+                            return Err(Fallback::nil_method("[]"));
+                        };
                         files.push((
-                            yaml_text(yaml_get(ae, "id"))?,
-                            yaml_text(yaml_get(ae, "display_name"))?,
-                            yaml_text(yaml_get(ae, "filename"))?,
+                            yaml_text(yaml_get(ae, "id")),
+                            yaml_text(yaml_get(ae, "display_name")),
+                            yaml_text(yaml_get(ae, "filename")),
                         ));
                     }
                 }
-                comments.push((uid, name, files, cid));
+                comments.push((uid, anon_id, name, files, cid));
             }
         }
         if let Some(Yaml::Array(fs)) = yaml_get(top, "ignored_files") {
             for f in fs {
-                ignored.push(yaml_text(Some(f))?);
+                ignored.push(yaml_text(Some(f)));
             }
         }
     }
@@ -2315,8 +2366,16 @@ async fn handle_show_submissions_upload(
                 html,
                 "\n    <h3 class=\"Heading\">{heading}</h3>\n\n    <table class=\"ic-Table\" id=\"student-files\">\n      <thead>\n        <tr>\n          <th scope=\"col\">{stu_col}</th>\n          <th scope=\"col\">{file_col}</th>\n        </tr>\n      </thead>\n\n      <tbody>\n"
             );
-            for (uid, name, files, cid) in &comments {
-                let sub_href = format!("/courses/{course_id}/assignments/{assignment_id}/submissions/{uid}");
+            for (uid, anon_id, name, files, cid) in &comments {
+                let (sub_href, dl_base) = if anonymize {
+                    (
+                        format!("/courses/{course_id}/gradebook/speed_grader?anonymous_id={anon_id}&amp;assignment_id={assignment_id}"),
+                        format!("/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anon_id}"),
+                    )
+                } else {
+                    let s = format!("/courses/{course_id}/assignments/{assignment_id}/submissions/{uid}");
+                    (s.clone(), s)
+                };
                 let _ = write!(
                     html,
                     "          <tr>\n            <th scope=\"row\">\n              <a href=\"{sub_href}\">\n                {}\n              </a>\n            </th>\n\n            <td>\n",
@@ -2328,7 +2387,7 @@ async fn handle_show_submissions_upload(
                     let comma = if renamed || i == last { "" } else { "," };
                     let _ = write!(
                         html,
-                        "\n                <a href=\"{sub_href}?comment_id={cid}&amp;download={fid}\">{}</a>{comma}\n",
+                        "\n                <a href=\"{dl_base}?comment_id={cid}&amp;download={fid}\">{}</a>{comma}\n",
                         html_escape(display)
                     );
                     if renamed {
@@ -2366,7 +2425,7 @@ async fn handle_show_submissions_upload(
             for f in &ignored {
                 // `ignored_file.match(/\/([^\/]*)\z/)[1]`
                 let Some(pos) = f.rfind('/') else {
-                    return Err(Fallback("ignored file without a slash"));
+                    return Err(Fallback::nil_method("[]"));
                 };
                 let _ = write!(html, "      <li>{}</li>\n", html_escape(&f[pos + 1..]));
             }

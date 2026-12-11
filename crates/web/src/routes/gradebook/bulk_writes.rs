@@ -108,23 +108,30 @@ async fn handle_update_final_grade_overrides(
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
     };
-    let Some(items) = param_list(override_param) else {
-        return Err(Fallback("update_final_grade_overrides non-array override_scores"));
-    };
-
-    let mut ruby_updates = Vec::with_capacity(items.len());
-    for item in items {
-        let Param::Hash(map) = item else {
-            return Err(Fallback("update_final_grade_overrides non-hash item"));
-        };
+    let permit_item = |map: &indexmap::IndexMap<String, Param>| -> Result<RubyValue, Fallback> {
         let mut entries = Vec::new();
         for key in ["student_id", "override_score", "override_status_id"] {
             if let Some(val) = map.get(key) {
-                entries.push((RubyValue::Str(key.into()), param_to_ruby(val)?));
+                if matches!(val, Param::Str(_) | Param::Num(_) | Param::Bool(_) | Param::Null) {
+                    entries.push((RubyValue::Str(key.into()), param_to_ruby(val)?));
+                }
             }
         }
-        ruby_updates.push(RubyValue::HashWithIndifferentAccess(entries));
-    }
+        Ok(RubyValue::HashWithIndifferentAccess(entries))
+    };
+    let override_updates_ruby = if let Some(items) = param_list(override_param) {
+        let mut ruby_updates = Vec::with_capacity(items.len());
+        for item in items {
+            if let Param::Hash(map) = item {
+                ruby_updates.push(permit_item(map)?);
+            }
+        }
+        RubyValue::Array(ruby_updates)
+    } else if let Param::Hash(map) = override_param {
+        permit_item(map)?
+    } else {
+        RubyValue::Nil
+    };
 
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
@@ -155,7 +162,7 @@ async fn handle_update_final_grade_overrides(
         RubyValue::ActiveRecord { class: "Progress".into(), id: progress.id },
         RubyValue::ActiveRecord { class: "Course".into(), id: course.id },
         RubyValue::ActiveRecord { class: "User".into(), id: me },
-        RubyValue::Array(ruby_updates),
+        override_updates_ruby,
         gp_arg,
     ]);
     let job = RubyJob::ProgressWork {

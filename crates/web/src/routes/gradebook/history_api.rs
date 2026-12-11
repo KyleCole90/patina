@@ -69,26 +69,31 @@ pub async fn feed(
     api::serve(app, req, move |call| handle_feed(call, course_id, has_json_ext)).await
 }
 
-fn parse_day_bounds(raw_date: &str) -> Result<(NaiveDateTime, NaiveDateTime), Fallback> {
+fn parse_day_bounds(
+    raw_date: &str,
+    tz: &crate::routes::calendar::tz::CalTz,
+) -> Result<(NaiveDateTime, NaiveDateTime), Fallback> {
     let clean = strip_json_ext(raw_date);
     let d = NaiveDate::parse_from_str(clean, "%Y-%m-%d")
-        .map_err(|_| Fallback("invalid gradebook_history date"))?;
-    let start = d.and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-    let end = d.and_time(NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap());
-    Ok((start, end))
+        .map_err(|_| Fallback::raised("Date::Error", "invalid date".into()))?;
+    let start_local = d.and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+    let end_local = d.and_time(NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap());
+    Ok((tz.local_to_utc(start_local), tz.local_to_utc(end_local)))
 }
 
-fn is_utc_tz(tz: Option<&str>) -> bool {
-    matches!(tz, None | Some("") | Some("UTC") | Some("Etc/UTC") | Some("GMT"))
-}
-
-async fn ensure_utc_tz(call: &Call, user_id: i64, course: &db::CourseRow) -> Result<(), Fallback> {
+async fn resolve_history_tz(
+    call: &Call,
+    user_id: i64,
+    course: &db::CourseRow,
+) -> Result<crate::routes::calendar::tz::CalTz, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let user_tz = db::user_time_zone(pool, user_id).await?;
-    if !is_utc_tz(user_tz.as_deref()) || !is_utc_tz(course.time_zone.as_deref()) {
-        return Err(Fallback("gradebook_history non-UTC time zone"));
-    }
-    Ok(())
+    let (user_tz, root_tz) =
+        db::user_and_root_time_zones(pool, user_id, course.root_account_id).await?;
+    let primary = user_tz
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| course.time_zone.as_deref().filter(|s| !s.trim().is_empty()));
+    crate::routes::calendar::tz::CalTz::for_request(primary, root_tz.as_deref())
 }
 
 async fn serialize_assignments_map(
@@ -153,7 +158,7 @@ async fn handle_days(call: Call, raw_course_id: String) -> Outcome {
     {
         return Ok(unauthorized(&call));
     }
-    ensure_utc_tz(&call, login.user.id, &course).await?;
+    let tz = resolve_history_tz(&call, login.user.id, &course).await?;
 
     let pool = call.ctx.app.db.default_pool();
     let all_subs = db::history_submissions(pool, course.id, None, None, None).await?;
@@ -187,7 +192,7 @@ async fn handle_days(call: Call, raw_course_id: String) -> Outcome {
     for s in shown {
         let day_str = s
             .graded_at
-            .map(|dt| dt.date().format("%Y-%m-%d").to_string())
+            .map(|dt| tz.utc_to_local(dt).date().format("%Y-%m-%d").to_string())
             .unwrap_or_default();
         let (gid, gname) = match (s.grader_id.filter(|&id| id > 0), s.grader_name.as_deref()) {
             (Some(id), Some(name)) => (id, name.to_string()),
@@ -247,9 +252,9 @@ async fn handle_day_details(call: Call, raw_course_id: String, raw_date: String)
     {
         return Ok(unauthorized(&call));
     }
-    ensure_utc_tz(&call, login.user.id, &course).await?;
+    let tz = resolve_history_tz(&call, login.user.id, &course).await?;
 
-    let bounds = parse_day_bounds(&raw_date)?;
+    let bounds = parse_day_bounds(&raw_date, &tz)?;
     let pool = call.ctx.app.db.default_pool();
     let all_subs = db::history_submissions(pool, course.id, Some(bounds), None, None).await?;
     let Some(page) = Page::from_params(&call.params, all_subs.len()) else {
@@ -353,12 +358,13 @@ async fn render_versions_json(
         let Some(base_sub) = rows.submissions.get(&v.versionable_id) else {
             continue;
         };
-        let raw_yaml = v
-            .yaml
-            .as_deref()
-            .ok_or(Fallback("gradebook_history version missing yaml"))?;
-        let mut ver_sub = parse_submission_version_yaml(base_sub, raw_yaml)
-            .map_err(|_| Fallback("gradebook_history version yaml parse"))?;
+        let raw_yaml = v.yaml.as_deref().unwrap_or("");
+        let mut ver_sub = if raw_yaml.trim().is_empty() {
+            base_sub.clone()
+        } else {
+            let _ = crate::api::raised::yaml(raw_yaml)?;
+            parse_submission_version_yaml(base_sub, raw_yaml).unwrap_or_else(|_| base_sub.clone())
+        };
         ver_sub.id = base_sub.id;
         // Match `Submission#submitted_at`: returns nil when `submission_type` is nil.
         if ver_sub.submission_type.is_none() {
@@ -479,12 +485,10 @@ async fn handle_submissions(
     {
         return Ok(unauthorized(&call));
     }
-    ensure_utc_tz(&call, login.user.id, &course).await?;
+    let tz = resolve_history_tz(&call, login.user.id, &course).await?;
 
-    let bounds = parse_day_bounds(&raw_date)?;
-    let grader_id = strip_json_ext(&raw_grader_id)
-        .parse::<i64>()
-        .map_err(|_| Fallback("invalid grader_id"))?;
+    let bounds = parse_day_bounds(&raw_date, &tz)?;
+    let grader_id = crate::api::paginate::ruby_to_i(strip_json_ext(&raw_grader_id));
     let Some(aid) = parse_id(&raw_assignment_id) else {
         return Ok(not_found(&call));
     };
@@ -506,8 +510,9 @@ async fn handle_submissions(
     };
     let shown = page.slice(&all_subs);
     let clean_date = strip_json_ext(&raw_date);
+    let clean_grader = strip_json_ext(&raw_grader_id);
     let base = format!(
-        "{}/api/v1/courses/{}/gradebook_history/{clean_date}/graders/{grader_id}/assignments/{aid}/submissions",
+        "{}/api/v1/courses/{}/gradebook_history/{clean_date}/graders/{clean_grader}/assignments/{aid}/submissions",
         call.origin, course.id
     );
     if shown.is_empty() {

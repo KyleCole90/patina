@@ -380,13 +380,27 @@ async fn handle_gradebook_upload_data(call: Call, raw_course_id: String) -> Outc
     let Some(upload) = db::find_gradebook_upload(pool, course.id, login.user.id).await? else {
         return Ok(not_found(&call));
     };
-    let parsed: Value = match upload.gradebook.as_deref() {
-        Some(raw) if !raw.is_empty() => serde_json::from_str(raw)
-            .map_err(|_| Fallback("gradebook_upload.gradebook JSON parse"))?,
-        _ => Value::Null,
+    let raw_gradebook = upload.gradebook.as_deref().unwrap_or("");
+    let parsed: Option<Value> = if raw_gradebook.is_empty() {
+        Some(Value::Null)
+    } else {
+        serde_json::from_str(raw_gradebook).ok()
     };
     db::delete_gradebook_upload(pool, upload.id).await?;
-    Ok(call.json(parsed))
+    match parsed {
+        Some(v) => Ok(call.json(v)),
+        None => {
+            use axum::response::IntoResponse;
+            Ok((
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+                )],
+                raw_gradebook.to_string(),
+            )
+                .into_response())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -439,50 +453,63 @@ async fn gradebook_csv_enqueue(
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     // The UI posts JSON: `current_view` is a boolean and `student_order` an
     // array of id strings; Rails passes them through as-is.
-    fn scalar(p: &api::Param) -> Option<RubyValue> {
+    fn param_to_ruby_any(p: &api::Param) -> RubyValue {
         match p {
-            api::Param::Null => Some(RubyValue::Nil),
-            api::Param::Str(t) => Some(RubyValue::Str(t.clone())),
-            api::Param::Bool(b) => Some(RubyValue::Bool(*b)),
-            api::Param::Num(n) => n.parse().ok().map(RubyValue::Int),
-            _ => None,
+            api::Param::Null => RubyValue::Nil,
+            api::Param::Str(t) => RubyValue::Str(t.clone()),
+            api::Param::Bool(b) => RubyValue::Bool(*b),
+            api::Param::Num(n) => {
+                if let Ok(i) = n.parse::<i64>() {
+                    RubyValue::Int(i)
+                } else if let Ok(f) = n.parse::<f64>() {
+                    RubyValue::Float(f)
+                } else {
+                    RubyValue::Str(n.clone())
+                }
+            }
+            api::Param::List(items) => {
+                RubyValue::Array(items.iter().map(param_to_ruby_any).collect())
+            }
+            api::Param::Hash(map) => RubyValue::HashWithIndifferentAccess(
+                map.iter()
+                    .map(|(k, v)| (RubyValue::Str(k.clone()), param_to_ruby_any(v)))
+                    .collect(),
+            ),
         }
     }
-    let text = |k: &str| -> Result<RubyValue, Fallback> {
+    let text = |k: &str| -> RubyValue {
         match call.params.value(k) {
-            None => Ok(RubyValue::Nil),
-            Some(api::Param::List(items)) => items
-                .iter()
-                .map(|p| match p {
-                    api::Param::Null => None,
-                    p => scalar(p),
-                })
-                .collect::<Option<Vec<_>>>()
-                .map(RubyValue::Array)
-                .ok_or(Fallback("gradebook_csvs#create non-string param")),
-            Some(p) => scalar(p).ok_or(Fallback("gradebook_csvs#create non-string param")),
+            None => RubyValue::Nil,
+            Some(p) => param_to_ruby_any(p),
         }
     };
     let include_sis_id = perms.grants_course_any(course.id, Some(me), &["read_sis", "manage_sis"]).await?;
     let sym = |s: &str| RubyValue::Symbol(s.into());
     let mut options = vec![
         (sym("include_sis_id"), RubyValue::Bool(include_sis_id)),
-        (sym("grading_period_id"), text("grading_period_id")?),
-        (sym("student_order"), text("student_order")?),
-        (sym("current_view"), text("current_view")?),
+        (sym("grading_period_id"), text("grading_period_id")),
+        (sym("student_order"), text("student_order")),
+        (sym("current_view"), text("current_view")),
     ];
     if let Some(order) = call.params.value("assignment_order") {
         let api::Param::List(items) = order else {
-            return Err(Fallback("gradebook_csvs#create assignment_order shape"));
+            return Err(Fallback::no_method_on("map", order));
         };
-        let ids = items
+        let ids: Vec<RubyValue> = items
             .iter()
             .map(|p| match p {
-                api::Param::Str(t) => Some(RubyValue::Int(api::paginate::ruby_to_i(t))),
-                _ => None,
+                api::Param::Str(t) | api::Param::Num(t) => RubyValue::Int(api::paginate::ruby_to_i(t)),
+                api::Param::Null => RubyValue::Int(0),
+                other => {
+                    // non-string/int item in `map(&:to_i)` raises NoMethodError in Rails
+                    let _ = other;
+                    RubyValue::Nil
+                }
             })
-            .collect::<Option<Vec<_>>>()
-            .ok_or(Fallback("gradebook_csvs#create assignment_order entry"))?;
+            .collect();
+        if ids.iter().any(|v| matches!(v, RubyValue::Nil)) {
+            return Err(Fallback::raised("NoMethodError", "undefined method 'to_i'".into()));
+        }
         options.push((sym("assignment_order"), RubyValue::Array(ids)));
     }
     // `allow_gradebook_show_first_last_names? && gradebook_show_first_last_names && params[...]`
@@ -495,8 +522,10 @@ async fn gradebook_csv_enqueue(
             if allowed {
                 let v = match p {
                     api::Param::Bool(b) => *b,
-                    api::Param::Str(t) => matches!(t.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
-                    _ => return Err(Fallback("gradebook_csvs#create show_student_first_last_name shape")),
+                    api::Param::Str(t) | api::Param::Num(t) => {
+                        matches!(t.trim().to_ascii_lowercase().as_str(), "1" | "t" | "true" | "yes" | "on")
+                    }
+                    _ => false,
                 };
                 options.push((sym("show_student_first_last_name"), RubyValue::Bool(v)));
             }

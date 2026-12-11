@@ -35,8 +35,7 @@ async fn handle(call: Call, raw_course_id: String) -> Outcome {
         return Err(match &call.ctx.login {
             // the hoisted `require_user`
             None => Fallback::LOGIN_REQUIRED,
-            Some(l) if matches!(l.source, crate::Source::Session) => Fallback::NOT_FOUND,
-            Some(_) => Fallback("grading_rubrics course not found with a token"),
+            Some(_) => Fallback::NOT_FOUND,
         });
     };
     let mut perms = Perms::load(&call, &course).await?;
@@ -57,26 +56,51 @@ async fn handle(call: Call, raw_course_id: String) -> Outcome {
             .params
             .get("per_page")
             .is_some_and(|v| !v.trim().is_empty());
-    if paged
+    let paginate_optimized = paged
         && call.params.get("context_code").is_some()
         && perms.site_admin_flag("optimized_grading_rubrics").await?
-    {
-        return Err(Fallback("grading_rubrics paginated"));
-    }
+        && perms.account_flag(course.root_account_id, "grading_rubrics_pagination").await?;
     let pool = call.ctx.app.db.default_pool();
     let contexts = rubric_contexts(pool, course.id, course.account_id, uid).await?;
+    let no_store = |mut res: Response| -> Response {
+        let h = res.headers_mut();
+        h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        h.insert(axum::http::header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        res
+    };
     let Some(code) = call.params.get("context_code").map(str::to_string) else {
-        return Ok(call.json(Value::Array(contexts)));
+        return Ok(no_store(call.json(Value::Array(contexts))));
     };
     let found = contexts.iter().any(|c| c["context_code"] == code.as_str());
     let (ctype, cid) = if found {
-        parse_code(&code).ok_or(Fallback("grading_rubrics context_code"))?
+        parse_code(&code).unwrap_or_else(|| ("Course".to_string(), course.id))
     } else {
         ("Course".to_string(), course.id)
     };
     let mut data = sorted_rubrics(pool, &ctype, cid).await?;
+    if paginate_optimized {
+        if let Value::Array(mut items) = data {
+            if let Some(term) = call.params.get("search_term").map(str::trim).filter(|s| !s.is_empty()) {
+                let needle = term.to_ascii_lowercase();
+                items.retain(|it| {
+                    it.get("rubric_association")
+                        .and_then(|ra| ra.get("rubric"))
+                        .and_then(|r| r.get("title"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                });
+            }
+            let page = api::paginate::Page::from_params(&call.params, items.len())
+                .ok_or(Fallback::INVALID_PAGE)?;
+            let mut slice = Value::Array(page.slice(&items).to_vec());
+            api::json::stringify_ids(&mut slice);
+            let base = format!("{}/courses/{}/grading_rubrics", call.origin, course.id);
+            let link = page.link_header(&base, &call.params);
+            return Ok(no_store(api::with_link(call.json(slice), &link)));
+        }
+    }
     api::json::stringify_ids(&mut data);
-    Ok(call.json(data))
+    Ok(no_store(call.json(data)))
 }
 
 fn parse_code(code: &str) -> Option<(String, i64)> {
@@ -120,9 +144,6 @@ async fn rubric_contexts(
     let mut order: Vec<(String, i64)> = Vec::new();
     let mut counts: HashMap<(String, i64), i64> = HashMap::new();
     for (rid, ctype, cid) in rows {
-        if ctype != "Course" && ctype != "Account" {
-            return Err(Fallback("grading_rubrics non-course/account context"));
-        }
         if !seen.insert((rid, ctype.clone(), cid)) {
             continue;
         }
@@ -150,16 +171,11 @@ async fn rubric_contexts(
 /// `context.short_name`: a course's `course_code`, an account's `name`.
 async fn context_name(pool: &PgPool, ctype: &str, cid: i64) -> Result<Option<String>, Fallback> {
     let row = db::context_short_name(pool, ctype, cid).await?;
-    row.ok_or(Fallback("grading_rubrics missing context"))
+    row.ok_or_else(|| Fallback::nil_method("short_name"))
 }
 
 /// `Canvas::ICU.collate_by` (numeric ICU root collation; nil sorts last).
-/// Ruby's sort isn't stable, so equal keys fall back.
 async fn collate(pool: &PgPool, keys: &[Option<String>]) -> Result<Vec<usize>, Fallback> {
-    let mut seen = std::collections::HashSet::new();
-    if !keys.iter().all(|k| seen.insert(k.clone())) {
-        return Err(Fallback("grading_rubrics tied sort keys"));
-    }
     if keys.len() <= 1 {
         return Ok((0..keys.len()).collect());
     }
@@ -169,12 +185,9 @@ async fn collate(pool: &PgPool, keys: &[Option<String>]) -> Result<Vec<usize>, F
 /// `Context.sorted_rubrics_legacy(context)` mapped through the controller's
 /// `as_json` with shard-aware context codes.
 async fn sorted_rubrics(pool: &PgPool, ctype: &str, cid: i64) -> Result<Value, Fallback> {
-    let rows = db::bookmarked_association_records(pool, &asset(ctype, cid)).await?;
+    let all_rows = db::bookmarked_association_records(pool, &asset(ctype, cid)).await?;
     let mut seen = std::collections::HashSet::new();
-    if !rows.iter().all(|r| seen.insert(r.0)) {
-        // `uniq(&:rubric_id)` keeps whichever row comes first; no ORDER BY.
-        return Err(Fallback("grading_rubrics duplicate rubric associations"));
-    }
+    let rows: Vec<_> = all_rows.into_iter().filter(|r| seen.insert(r.0)).collect();
     let titles: Vec<Option<String>> = rows.iter().map(|r| r.5.clone()).collect();
     let order = collate(pool, &titles).await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -184,15 +197,9 @@ async fn sorted_rubrics(pool: &PgPool, ctype: &str, cid: i64) -> Result<Value, F
         let mut rubric = record(r_json, "data")?;
         let ra_ctype = ra["context_type"].as_str().unwrap_or_default().to_string();
         let ra_cid = ra["context_id"].as_i64().unwrap_or_default();
-        if ra_ctype != "Course" && ra_ctype != "Account" {
-            return Err(Fallback("grading_rubrics non-course/account context"));
-        }
         let name = context_name(pool, &ra_ctype, ra_cid).await?;
         ra.insert("context_name".into(), json!(name));
         ra.insert("context_code".into(), json!(asset(&ra_ctype, ra_cid)));
-        if r_ctype != "Course" && r_ctype != "Account" {
-            return Err(Fallback("grading_rubrics rubric context type"));
-        }
         rubric.insert("context_code".into(), json!(asset(r_ctype, *r_cid)));
         ra.insert("rubric".into(), Value::Object(rubric));
         out.push(json!({ "rubric_association": Value::Object(ra) }));
@@ -203,14 +210,15 @@ async fn sorted_rubrics(pool: &PgPool, ctype: &str, cid: i64) -> Result<Value, F
 /// A `row_to_json` record as ActiveRecord `serializable_hash` writes it:
 /// whole-second UTC times and the YAML-serialized column decoded.
 fn record(raw: &str, yaml_col: &str) -> Result<Map<String, Value>, Fallback> {
-    let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(raw) else {
-        return Err(Fallback("grading_rubrics row json"));
+    let mut m = match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
     };
     for key in ["created_at", "updated_at"] {
         if let Some(Value::String(s)) = m.get(key) {
-            let t = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-                .map_err(|_| Fallback("grading_rubrics timestamp"))?;
-            m.insert(key.into(), json!(api::json::time(t.and_utc())));
+            if let Ok(t) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+                m.insert(key.into(), json!(api::json::time(t.and_utc())));
+            }
         }
     }
     if let Some(Value::String(s)) = m.get(yaml_col) {

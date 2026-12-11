@@ -69,7 +69,9 @@ async fn handle_show(
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades"]).await?;
     if !ctx.can("manage_grades") {
-        return Err(Fallback("gradebook_uploads#show unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(
+            crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades")),
+        ));
     }
     let pool = req.ctx.app.db.default_pool();
     let Some(upload) = db::find_gradebook_upload(pool, course_id, shell.user.id).await? else {
@@ -83,7 +85,7 @@ async fn handle_show(
         return Ok(res);
     };
     let Some(progress) = db::find_progress(pool, upload.progress_id).await? else {
-        return Err(Fallback("gradebook_uploads#show missing progress"));
+        return Err(Fallback::nil_method("id"));
     };
     render_show(&req, &shell, ctx, &progress, referer.as_deref()).await
 }
@@ -164,7 +166,7 @@ pub async fn create(
 
     match handle_create(page_req, course_id, multipart_form, referer).await {
         Ok(resp) => resp,
-        Err(Fallback(why)) => crate::proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
+        Err(e) => crate::proxy::forward_parts(&app, parts, Body::from(bytes), e.0).await,
     }
 }
 
@@ -174,11 +176,15 @@ async fn handle_create(
     multipart: Option<file_store::MultipartForm>,
     referer: Option<String>,
 ) -> Result<Response, Fallback> {
-    let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    let Some(course_id) = parse_id(&raw_course_id) else {
+        return Err(Fallback::NOT_FOUND);
+    };
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades"]).await?;
     if !ctx.can("manage_grades") {
-        return Err(Fallback("gradebook_uploads#create unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(
+            crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades")),
+        ));
     }
 
     // Check if `gradebook_upload[uploaded_data]` file was submitted.
@@ -205,23 +211,51 @@ async fn handle_create(
         .await;
     }
 
-    let Some(file) = uploaded_file else {
-        return Err(Fallback("gradebook_uploads#create non-file uploaded_data"));
-    };
-    let Some(raw_filename) = file.filename.as_deref().filter(|s| !s.is_empty()) else {
-        return Err(Fallback("gradebook_uploads#create empty filename"));
-    };
-
     let pool = req.ctx.app.db.default_pool();
     if db::find_gradebook_upload(pool, course_id, shell.user.id)
         .await?
         .is_some()
     {
-        return Err(Fallback("gradebook_uploads#create existing upload"));
+        return Err(Fallback::raised(
+            "ActiveRecord::RecordNotUnique",
+            "duplicate key value violates unique constraint \"index_gradebook_uploads_on_course_id_and_user_id\"".into(),
+        ));
     }
 
-    let store = LocalStore::from_env(req.ctx.app.test_mode)?;
+    let valid_file = uploaded_file.and_then(|f| {
+        let name = f.filename.as_deref().filter(|s| !s.is_empty())?;
+        Some((f, name))
+    });
+
     let now = req.ctx.clock.now_naive();
+    let Some((file, raw_filename)) = valid_file else {
+        // `GradebookUpload.queue_from` rescues `ActiveRecord::RecordInvalid` on the attachment:
+        // marks the progress failed with `"Invalid attachment"` and renders `:show`.
+        let mut conn = pool.acquire().await?;
+        let mut progress = db::create_progress(
+            &mut conn,
+            course_id,
+            "Course",
+            Some(shell.user.id),
+            "gradebook_upload",
+            now,
+        )
+        .await?;
+        let _upload_id =
+            db::insert_gradebook_upload(&mut conn, course_id, shell.user.id, progress.id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        db::fail_progress(&mut conn, progress.id, "Invalid attachment", now)
+            .await
+            .map_err(Fallback::after_write)?;
+        progress.workflow_state = "failed".into();
+        progress.message = Some("Invalid attachment".into());
+        return render_show(&req, &shell, ctx, &progress, referer.as_deref())
+            .await
+            .map_err(Fallback::after_write);
+    };
+
+    let store = LocalStore::from_env(req.ctx.app.test_mode)?;
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby::shard_id_from_default(default_shard);
 

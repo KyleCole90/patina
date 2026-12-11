@@ -379,7 +379,7 @@ async fn handle_reorder(call: Call, raw_course_id: String) -> Outcome {
             }
         }
         None => {}
-        _ => return Err(Fallback("unexpected order param shape")),
+        Some(other) => return Err(Fallback::no_method_on("each", other)),
     }
 
     let pool = call.ctx.app.db.default_pool();
@@ -515,20 +515,22 @@ async fn handle_data_update(
     };
 
     let content = match cd_params.get("content") {
-        None | Some(Param::Null) => String::new(),
-        Some(Param::Str(s) | Param::Num(s)) => s.clone(),
-        Some(Param::Bool(b)) => b.to_string(),
-        _ => return Err(Fallback("non-scalar column_data[content]")),
+        None | Some(Param::Null) => None,
+        Some(Param::Str(s) | Param::Num(s)) => Some(s.clone()),
+        Some(Param::Bool(b)) => Some(b.to_string()),
+        // `params.require(:column_data).permit(:content)` drops non-scalar values -> nil
+        _ => None,
     };
 
-    if content.trim().is_empty() {
+    let content_non_empty = content.as_deref().filter(|c| !c.trim().is_empty());
+    let Some(content_str) = content_non_empty else {
         db::delete_custom_column_datum(pool, col.id, target_uid).await?;
         return Ok(call.json(json!({
             "user_id": target_uid,
             "content": content,
         })));
-    }
-    if content.chars().count() > 255 {
+    };
+    if content_str.chars().count() > 255 {
         return Ok(call.json(json!({
             "content": ["is too long (maximum is 255 characters)"]
         })));
@@ -538,7 +540,7 @@ async fn handle_data_update(
         pool,
         col.id,
         target_uid,
-        &content,
+        &content_str,
         course.root_account_id,
         call.ctx.clock.now_naive(),
     )
@@ -613,21 +615,32 @@ async fn handle_data_bulk_update(call: Call, raw_course_id: String, raw: crate::
         };
         let col_raw = match map.get("column_id") {
             Some(Param::Str(s) | Param::Num(s)) => s.clone(),
-            _ => return Err(Fallback("missing column_id in column_data")),
+            _ => {
+                return Err(Fallback::raised(
+                    "KeyError",
+                    "key not found: \"column_id\"".into(),
+                ));
+            }
         };
         let Ok(col_id) = col_raw.trim().parse::<i64>() else {
             return Ok(not_found(&call));
         };
         let uid_raw = match map.get("user_id") {
             Some(Param::Str(s) | Param::Num(s)) => s.clone(),
-            _ => return Err(Fallback("missing user_id in column_data")),
+            _ => {
+                return Err(Fallback::raised(
+                    "KeyError",
+                    "key not found: \"user_id\"".into(),
+                ));
+            }
         };
         let uid = uid_raw.trim().parse::<i64>().unwrap_or(0);
         let content = match map.get("content") {
             None | Some(Param::Null) => String::new(),
             Some(Param::Str(s) | Param::Num(s)) => s.clone(),
             Some(Param::Bool(b)) => b.to_string(),
-            _ => return Err(Fallback("non-scalar content in column_data")),
+            // `params.permit(column_data: %i[...])` drops non-scalar values
+            _ => String::new(),
         };
         col_ids_set.insert(col_id);
         user_ids.push(uid);
