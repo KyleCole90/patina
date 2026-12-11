@@ -337,6 +337,33 @@ pub async fn find_active_custom_grade_status(
     .await
 }
 
+pub async fn insert_custom_grade_status_opt(
+    pool: &PgPool,
+    root_account_id: i64,
+    created_by_id: i64,
+    name: &str,
+    color: &str,
+    icon: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<CustomGradeStatusRow, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO public.custom_grade_statuses
+            (root_account_id, created_by_id, name, color, icon, workflow_state,
+             applies_to_submissions, applies_to_final_grade, allow_final_grade_value,
+             created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, 'active', TRUE, TRUE, TRUE, $6, $6)
+         RETURNING id, name, color, icon, root_account_id, workflow_state",
+    )
+    .bind(root_account_id)
+    .bind(created_by_id)
+    .bind(name)
+    .bind(color)
+    .bind(icon)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn insert_custom_grade_status(
     pool: &PgPool,
     root_account_id: i64,
@@ -548,7 +575,7 @@ pub async fn upsert_assignment_post_policy(
     post_manually: bool,
     now: NaiveDateTime,
 ) -> Result<(i64, bool), sqlx::Error> {
-    sqlx::query_as(
+    let (id, pm, touched): (i64, bool, bool) = sqlx::query_as(
         "INSERT INTO public.post_policies
             (course_id, assignment_id, root_account_id, post_manually, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $5)
@@ -557,7 +584,7 @@ pub async fn upsert_assignment_post_policy(
             -- `update(post_manually:)` doesn't save an unchanged record
             updated_at = CASE WHEN post_policies.post_manually IS DISTINCT FROM EXCLUDED.post_manually
                               THEN EXCLUDED.updated_at ELSE post_policies.updated_at END
-         RETURNING id, post_manually",
+         RETURNING id, post_manually, (xmax = 0 OR updated_at = $5) AS touched",
     )
     .bind(course_id)
     .bind(assignment_id)
@@ -565,7 +592,16 @@ pub async fn upsert_assignment_post_policy(
     .bind(post_manually)
     .bind(now)
     .fetch_one(pool)
-    .await
+    .await?;
+    if touched {
+        // `PostPolicy`: `belongs_to :assignment, touch: true`
+        sqlx::query("UPDATE public.assignments SET updated_at = $2 WHERE id = $1")
+            .bind(assignment_id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    Ok((id, pm))
 }
 
 pub async fn post_policy_has_scheduled_post(
@@ -1065,6 +1101,12 @@ pub struct SubmissionForCreateCommentRow {
     pub moderated_grading: bool,
     pub anonymous_grading: bool,
     pub anonymous_peer_reviews: bool,
+    pub grade_group_students_individually: bool,
+    pub submission_workflow_state: String,
+    pub score: Option<f64>,
+    pub excused: bool,
+    pub grade_matches_current_submission: Option<bool>,
+    pub submission_type: Option<String>,
 }
 
 pub async fn find_submission_for_create_comment(
@@ -1084,7 +1126,13 @@ pub async fn find_submission_for_create_comment(
                 a.group_category_id,
                 COALESCE(a.moderated_grading, FALSE) AS moderated_grading,
                 COALESCE(a.anonymous_grading, FALSE) AS anonymous_grading,
-                COALESCE(a.anonymous_peer_reviews, FALSE) AS anonymous_peer_reviews
+                COALESCE(a.anonymous_peer_reviews, FALSE) AS anonymous_peer_reviews,
+                COALESCE(a.grade_group_students_individually, FALSE) AS grade_group_students_individually,
+                s.workflow_state AS submission_workflow_state,
+                s.score,
+                COALESCE(s.excused, FALSE) AS excused,
+                s.grade_matches_current_submission,
+                s.submission_type
          FROM public.submissions s
          INNER JOIN public.assignments a ON a.id = s.assignment_id
          INNER JOIN public.courses c ON c.id = s.course_id
@@ -1093,6 +1141,313 @@ pub async fn find_submission_for_create_comment(
     .bind(submission_id)
     .fetch_optional(pool)
     .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CommentAttachmentRow {
+    pub id: i64,
+    pub context_type: String,
+    pub user_id: Option<i64>,
+    pub display_name: Option<String>,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub uuid: Option<String>,
+}
+
+pub async fn find_attachments_for_comment(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<CommentAttachmentRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT id, context_type, user_id, display_name, filename, content_type, uuid
+         FROM public.attachments
+         WHERE id = ANY($1) AND file_state <> 'deleted'",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn media_object_exists_by_media_id(
+    pool: &PgPool,
+    media_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.media_objects WHERE media_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(media_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn is_course_instructor(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2
+           AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
+           AND workflow_state IN ('active', 'invited', 'creation_pending'))",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn group_member_submissions_for_comment(
+    pool: &PgPool,
+    assignment_id: i64,
+    group_category_id: i64,
+    student_id: i64,
+) -> Result<Option<(i64, Vec<(i64, i64)>)>, sqlx::Error> {
+    let group_id: Option<i64> = sqlx::query_scalar(
+        "SELECT g.id FROM public.groups g
+         JOIN public.group_memberships gm ON gm.group_id = g.id
+         WHERE g.group_category_id = $1 AND g.workflow_state <> 'deleted'
+           AND gm.user_id = $2 AND gm.workflow_state = 'accepted'
+         ORDER BY g.id LIMIT 1",
+    )
+    .bind(group_category_id)
+    .bind(student_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(gid) = group_id else {
+        return Ok(None);
+    };
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT s.id, s.user_id FROM public.submissions s
+         JOIN public.group_memberships gm ON gm.user_id = s.user_id
+         WHERE s.assignment_id = $1 AND s.workflow_state <> 'deleted'
+           AND gm.group_id = $2 AND gm.workflow_state = 'accepted'
+         ORDER BY s.id",
+    )
+    .bind(assignment_id)
+    .bind(gid)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some((gid, rows)))
+}
+
+pub async fn post_submission_for_comment(
+    pool: &PgPool,
+    submission_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE public.submissions SET posted_at = $2, updated_at = $2 WHERE id = $1 AND posted_at IS NULL")
+        .bind(submission_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE public.submission_comments SET hidden = FALSE, updated_at = $2 WHERE submission_id = $1 AND hidden = TRUE")
+        .bind(submission_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn find_rubric_data_by_id(
+    pool: &PgPool,
+    rubric_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT data FROM public.rubrics WHERE id = $1")
+            .bind(rubric_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.and_then(|(d,)| d))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_student_submission_comment_ext(
+    pool: &PgPool,
+    submission_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    author_id: i64,
+    author_name: Option<&str>,
+    comment: &str,
+    attempt: Option<i32>,
+    hidden: bool,
+    anonymous: bool,
+    assessment_request_id: Option<i64>,
+    attachment_ids: &[i64],
+    media_comment_id: Option<&str>,
+    media_comment_type: Option<&str>,
+    group_comment_id: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(i64, NaiveDateTime), sqlx::Error> {
+    let att_ids_str = attachment_ids
+        .iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let cached_att = if attachment_ids.is_empty() {
+        "--- []\n".to_string()
+    } else {
+        crate::submission_comment_files::attributes_yaml(pool, attachment_ids)
+            .await?
+            .unwrap_or_else(|| "--- []\n".to_string())
+    };
+    let mut tx = pool.begin().await?;
+    let (id, updated_at): (i64, NaiveDateTime) = sqlx::query_as(
+        "INSERT INTO public.submission_comments
+            (submission_id, context_id, context_type, root_account_id,
+             author_id, author_name, comment, attempt, hidden, draft,
+             anonymous, assessment_request_id, attachment_ids, cached_attachments,
+             media_comment_id, media_comment_type, group_comment_id,
+             workflow_state, created_at, updated_at)
+         VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $8, FALSE,
+                 $9, $10, $11, $12, $13, $14, $15, 'active', $16, $16)
+         RETURNING id, updated_at",
+    )
+    .bind(submission_id)
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(author_id)
+    .bind(author_name)
+    .bind(comment)
+    .bind(attempt)
+    .bind(hidden)
+    .bind(anonymous)
+    .bind(assessment_request_id)
+    .bind(&att_ids_str)
+    .bind(&cached_att)
+    .bind(media_comment_id)
+    .bind(media_comment_type)
+    .bind(group_comment_id)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if hidden {
+        sqlx::query("UPDATE public.submissions SET updated_at = $2 WHERE id = $1")
+            .bind(submission_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query(
+            "UPDATE public.submissions
+             SET updated_at = $2,
+                 submission_comments_count = (
+                     SELECT COUNT(*)::int
+                     FROM public.submission_comments
+                     WHERE submission_id = $1
+                       AND draft = FALSE
+                       AND hidden = FALSE
+                       AND provisional_grade_id IS NULL
+                 )
+             WHERE id = $1",
+        )
+        .bind(submission_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query(
+        "INSERT INTO public.viewed_submission_comments
+            (user_id, submission_comment_id, viewed_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (user_id, submission_comment_id) DO NOTHING",
+    )
+    .bind(author_id)
+    .bind(id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok((id, updated_at))
+}
+
+/// `Submission#touch` (called in `Submission#add_comment` before `submission_comments.create!`).
+pub async fn touch_submission(
+    pool: &PgPool,
+    submission_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.submissions SET updated_at = $2 WHERE id = $1")
+        .bind(submission_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Candidate instructor user ids for `Course#instructors_in_charge_of(user_id)`
+/// (filtered by active instructor enrollment and section visibility; caller
+/// filters by `view_all_grades || manage_grades` via policy).
+pub async fn instructor_candidates_for_student(
+    pool: &PgPool,
+    course_id: i64,
+    student_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let mut section_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT e.course_section_id
+         FROM public.enrollments e
+         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_id = $1 AND e.user_id = $2
+           AND e.course_section_id IS NOT NULL
+           AND es.state = 'active'",
+    )
+    .bind(course_id)
+    .bind(student_id)
+    .fetch_all(pool)
+    .await?;
+    if section_ids.is_empty() {
+        section_ids = sqlx::query_scalar(
+            "SELECT DISTINCT e.course_section_id
+             FROM public.enrollments e
+             WHERE e.course_id = $1 AND e.user_id = $2
+               AND e.course_section_id IS NOT NULL
+               AND e.workflow_state IN ('completed', 'inactive')",
+        )
+        .bind(course_id)
+        .bind(student_id)
+        .fetch_all(pool)
+        .await?;
+    }
+    if section_ids.is_empty() {
+        sqlx::query_scalar(
+            "SELECT DISTINCT e.user_id
+             FROM public.enrollments e
+             INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
+             WHERE e.course_id = $1
+               AND e.type IN ('TeacherEnrollment', 'TaEnrollment')
+               AND es.state = 'active'
+             ORDER BY e.user_id ASC",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_scalar(
+            "SELECT DISTINCT e.user_id
+             FROM public.enrollments e
+             INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
+             WHERE e.course_id = $1
+               AND e.type IN ('TeacherEnrollment', 'TaEnrollment')
+               AND es.state = 'active'
+               AND (e.limit_privileges_to_course_section IS NULL
+                    OR e.limit_privileges_to_course_section <> TRUE
+                    OR e.course_section_id = ANY($2))
+             ORDER BY e.user_id ASC",
+        )
+        .bind(course_id)
+        .bind(&section_ids)
+        .fetch_all(pool)
+        .await
+    }
 }
 
 #[derive(Clone, Debug, FromRow)]

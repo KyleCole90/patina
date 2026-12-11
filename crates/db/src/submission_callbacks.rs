@@ -35,9 +35,26 @@ pub async fn send_to_stream(
 /// item is the reloaded submission's (`StreamItem.root_object`).
 pub async fn send_comment_to_stream(pool: &PgPool, submission_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     match crate::submissions_grading::load_submission_by_id(pool, submission_id).await? {
-        Some(sub) => generate_all(pool, &sub, &[], now).await,
+        Some(sub) => generate_all_for(pool, &sub, &["assignment_id", "group_id"], &[sub.user_id], now).await,
         None => Ok(()),
     }
+}
+
+/// `SubmissionComment`'s `on_create_send_to_streams` for arbitrary recipients
+/// (e.g. `course.instructors_in_charge_of(author_id)` when the student comments).
+pub async fn send_comment_to_stream_recipients(
+    pool: &PgPool,
+    submission_id: i64,
+    recipients: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if recipients.is_empty() {
+        return Ok(());
+    }
+    let Some(sub) = crate::submissions_grading::load_submission_by_id(pool, submission_id).await? else {
+        return Ok(());
+    };
+    generate_all_for(pool, &sub, &["assignment_id", "group_id"], recipients, now).await
 }
 
 /// `StreamItem.generate_all(submission, [submission.user_id])`.
@@ -45,6 +62,16 @@ async fn generate_all(
     pool: &PgPool,
     sub: &SubmissionFullRow,
     leading: &[&str],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    generate_all_for(pool, sub, leading, &[sub.user_id], now).await
+}
+
+async fn generate_all_for(
+    pool: &PgPool,
+    sub: &SubmissionFullRow,
+    leading: &[&str],
+    recipients: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let course_id = sub.course_id;
@@ -86,31 +113,45 @@ async fn generate_all(
         }
     };
 
-    // the owner's instance is hidden until the grade is posted
-    let hidden = sub.posted_at.is_none() || suppress_assignment;
-    let state = read_state(pool, sub).await?;
-    sqlx::query("DELETE FROM public.stream_item_instances WHERE stream_item_id = $1 AND user_id = $2")
+    let owner_state = if recipients.contains(&sub.user_id) {
+        Some(read_state(pool, sub).await?)
+    } else {
+        None
+    };
+    sqlx::query("DELETE FROM public.stream_item_instances WHERE stream_item_id = $1 AND user_id = ANY($2)")
         .bind(item_id)
-        .bind(sub.user_id)
+        .bind(recipients)
         .execute(pool)
         .await?;
-    sqlx::query(
-        "INSERT INTO public.stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
-         VALUES ($1, $2, $3, $4, 'Course', $5)",
-    )
-    .bind(item_id)
-    .bind(sub.user_id)
-    .bind(hidden)
-    .bind(state)
-    .bind(course_id)
-    .execute(pool)
-    .await?;
+    for &uid in recipients {
+        let hidden = if uid == sub.user_id {
+            sub.posted_at.is_none() || suppress_assignment
+        } else {
+            suppress_assignment
+        };
+        let state = if uid == sub.user_id {
+            owner_state.unwrap_or("read")
+        } else {
+            "read"
+        };
+        sqlx::query(
+            "INSERT INTO public.stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
+             VALUES ($1, $2, $3, $4, 'Course', $5)",
+        )
+        .bind(item_id)
+        .bind(uid)
+        .bind(hidden)
+        .bind(state)
+        .bind(course_id)
+        .execute(pool)
+        .await?;
+    }
     // `touch_all_skip_locked`
     sqlx::query(
         "UPDATE public.users SET updated_at = $2 WHERE id IN (
-           SELECT id FROM public.users WHERE id = $1 ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)",
+           SELECT id FROM public.users WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)",
     )
-    .bind(sub.user_id)
+    .bind(recipients)
     .bind(now)
     .execute(pool)
     .await

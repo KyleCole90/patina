@@ -37,6 +37,7 @@ use canvas_db::graphql_wave6 as gw6;
 use canvas_db::graphql_w12_writes as gw12;
 use canvas_db::inbox_store::{self, ConversationRow, ConversationScope, FilterMode, UserBrief};
 use canvas_flags::Target;
+use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, RubyValue, enqueue as enqueue_ruby_job, shard_id_from_default};
 use canvas_policy::Policy;
 use canvas_policy::coursework_facts::{self, CourseworkScope};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
@@ -45,6 +46,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use chrono::{NaiveDateTime, TimeDelta};
 use serde_json::{Map, Value, json};
 
+use crate::after_write::RubyError;
 use crate::api::Fallback;
 use crate::routes::enrollments::current_state::{BasedOnDate, Stored, state_based_on_date};
 use crate::policy_flags::PolicyFlags;
@@ -1519,31 +1521,15 @@ fn opt_str(v: Option<String>) -> Value {
     v.map(Value::String).unwrap_or(Value::Null)
 }
 
+fn opt_f64(v: Option<f64>) -> Value {
+    v.and_then(serde_json::Number::from_f64)
+        .map_or(Value::Null, Value::Number)
+}
+
 fn f64_val(v: Option<f64>) -> Value {
     v.and_then(serde_json::Number::from_f64)
         .map(Value::Number)
         .unwrap_or(Value::Null)
-}
-
-fn is_utc_tz(tz: Option<&str>) -> bool {
-    matches!(tz, None | Some("") | Some("UTC") | Some("Etc/UTC"))
-}
-
-async fn ensure_utc_tz(req: &GqlRequest, reason: &'static str) -> Result<(), Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
-    let user_tz = gdb::user_time_zone(pool, req.user_id)
-        .await
-        .map_err(db_err)?;
-    if !is_utc_tz(user_tz.as_deref()) {
-        return Err(Fallback(reason));
-    }
-    let root_tz = gio::account_default_time_zone(pool, req.call.ctx.domain_root_account.id)
-        .await
-        .map_err(db_err)?;
-    if !is_utc_tz(root_tz.as_deref()) {
-        return Err(Fallback(reason));
-    }
-    Ok(())
 }
 
 /// `Enrollment#state_based_on_date`, recalculating a stale state first.
@@ -1587,12 +1573,44 @@ async fn current_course_ids_for_dashboard(
 
     let mut course_ids = Vec::new();
     let mut seen = HashSet::new();
-    // before any row's state is recalculated (saved)
-    if student_only && rows.iter().any(|r| r.course_horizon != Some(true) && r.course_homeroom == Some(true)) {
-        return Err(Fallback("graphql: dashboard homeroom course"));
-    }
+    // `Course#elementary_homeroom_course?` = `homeroom_course? && account.enable_as_k5_account?`
+    let k5_homeroom_courses: HashSet<i64> = if student_only {
+        let h_cids: Vec<CourseId> = rows
+            .iter()
+            .filter(|r| r.course_horizon != Some(true) && r.course_homeroom == Some(true))
+            .map(|r| CourseId(r.course_id))
+            .collect();
+        if h_cids.is_empty() {
+            HashSet::new()
+        } else {
+            let scope = GroupScope {
+                courses: h_cids.clone(),
+                ..Default::default()
+            };
+            let facts = load_groups(pool, &scope).await.map_err(db_err)?;
+            let env = flag_env(&req.call).await?;
+            let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+            flags
+                .settle(&env, |f| {
+                    let p = Policy::new(&facts, f, now);
+                    h_cids
+                        .iter()
+                        .filter(|cid| {
+                            facts.courses.get(cid).is_some_and(|c| {
+                                p.inherited_setting(c.account, "enable_as_k5_account", false).0
+                            })
+                        })
+                        .map(|cid| cid.0)
+                        .collect()
+                })
+                .await
+                .map_err(db_err)?
+        }
+    } else {
+        HashSet::new()
+    };
     for r in &rows {
-        if student_only && r.course_horizon == Some(true) {
+        if student_only && (r.course_horizon == Some(true) || k5_homeroom_courses.contains(&r.course_id)) {
             continue;
         }
         let based = enrollment_state_based_on_date(
@@ -1747,6 +1765,17 @@ pub(super) async fn avatar_url_for_user(
     avatar_image_source: Option<&str>,
     avatar_state: Option<&str>,
 ) -> Result<Option<String>, Fallback> {
+    avatar_url_for_user_opt(req, None, avatar_image_url, avatar_image_source, avatar_state, true).await
+}
+
+pub(super) async fn avatar_url_for_user_opt(
+    req: &GqlRequest,
+    user_id: Option<i64>,
+    avatar_image_url: Option<&str>,
+    avatar_image_source: Option<&str>,
+    avatar_state: Option<&str>,
+    use_fallback: bool,
+) -> Result<Option<String>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let root_layout = canvas_db::accounts::layout(pool, req.call.ctx.domain_root_account.id)
         .await
@@ -1756,7 +1785,8 @@ pub(super) async fn avatar_url_for_user(
             .as_ref()
             .and_then(|a| a.allowed_services.as_deref()),
     );
-    if !allowed.contains("avatars") {
+    let avatars_allowed = allowed.contains("avatars");
+    if !avatars_allowed {
         return Ok(None);
     }
     let setting = root_layout
@@ -1768,39 +1798,43 @@ pub(super) async fn avatar_url_for_user(
     if setting == "disabled" {
         return Ok(None);
     }
-    let approved = avatar_state == Some("approved");
-    if matches!(setting.as_str(), "enabled" | "sis_only")
-        || (setting == "moderated" && approved)
-    {
-        if let Some(url) = avatar_image_url.filter(|u| !u.is_empty()) {
-            if avatar_image_source == Some("gravatar") {
-                return Err(Fallback("graphql: gravatar avatar_url"));
-            }
-            if url.starts_with("http://") || url.starts_with("https://") {
-                return Ok(Some(url.to_string()));
-            }
-            return Err(Fallback("graphql: relative custom avatar_url"));
+    let email = if avatar_image_source == Some("gravatar") {
+        if let Some(uid) = user_id {
+            canvas_db::graphql_people::primary_emails_for_users(pool, &[uid])
+                .await
+                .map_err(db_err)?
+                .remove(&uid)
+        } else {
+            None
         }
-    }
-    let origin = &req.call.origin;
-    Ok(Some(format!("{origin}/images/messages/avatar-50.png")))
+    } else {
+        None
+    };
+    let env = flag_env(&req.call).await?;
+    let root_target = Target::account(&env, req.call.ctx.domain_root_account.id)
+        .await
+        .map_err(db_err)?;
+    let file_assoc = env
+        .feature_enabled(&root_target, "file_association_access")
+        .await
+        .unwrap_or(false);
+    super::ops_people::resolve_avatar_url(
+        req,
+        user_id.unwrap_or(0),
+        avatar_image_url,
+        avatar_image_source,
+        avatar_state,
+        avatars_allowed,
+        &setting,
+        use_fallback,
+        email.as_deref(),
+        file_assoc,
+    )
+    .await
 }
 
 fn graphql_exec_error(req: &GqlRequest, field: &str, message: &str) -> Outcome {
-    let mut data = Map::new();
-    data.insert(field.into(), Value::Null);
-    let body = json!({
-        "data": Value::Object(data),
-        "errors": [{
-            "message": message,
-            "locations": [{ "line": 1, "column": 1 }],
-            "path": [field]
-        }]
-    });
-    // Note: GraphQL error locations depend on exact query string line/column!
-    // Always fall back to Rails on GraphQL::ExecutionError paths so locations match byte-for-byte.
-    let _ = (req, body);
-    Err(Fallback("graphql: execution error delegated to rails"))
+    root_field_error(req, field, message)
 }
 
 /// `legacyNode(_id:, type: User)` of `target`, another user than the
@@ -1850,8 +1884,6 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
         }
         return ok_empty_recent_grades(req, target_uid, include_typename);
     }
-
-    ensure_utc_tz(req, "graphql: GetRecentGrades non-UTC timezone").await?;
 
     let first = var_i64(&req.variables, "first");
     let after = var_str(&req.variables, "after");
@@ -1951,12 +1983,84 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
     let slice = paginate_connection(&rows, first, after, None, None, DEFAULT_MAX_PAGE_SIZE);
     let origin = &req.call.origin;
 
+    // For unposted submissions, compute `Submission#user_can_read_grade?` =
+    // `assignment.user_can_read_grades?` || !`hide_grade_from_student?`.
+    let unposted_cids: Vec<CourseId> = slice
+        .edges
+        .iter()
+        .filter(|(_, r)| r.posted_at.is_none())
+        .map(|(_, r)| CourseId(r.course_id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let (grader_courses, manual_assignments): (HashSet<i64>, HashSet<i64>) = if unposted_cids.is_empty() {
+        (HashSet::new(), HashSet::new())
+    } else {
+        let scope = GroupScope {
+            users: vec![UserId(req.user_id)],
+            courses: unposted_cids.clone(),
+            ..Default::default()
+        };
+        let facts = load_groups(pool, &scope).await.map_err(db_err)?;
+        let mut pflags = PolicyFlags::new(&req.call.ctx.app.flags);
+        let graders: HashSet<i64> = pflags
+            .settle(&env, |f| {
+                let p = Policy::new(&facts, f, now);
+                let u = Some(UserId(req.user_id));
+                unposted_cids
+                    .iter()
+                    .filter(|cid| {
+                        facts.courses.get(cid).is_some_and(|c| {
+                            p.grants(c, u, "view_all_grades") || p.grants(c, u, "manage_grades")
+                        })
+                    })
+                    .map(|cid| cid.0)
+                    .collect()
+            })
+            .await
+            .map_err(db_err)?;
+        let mut manual = HashSet::new();
+        let mut by_course: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (_, r) in &slice.edges {
+            if r.posted_at.is_none() && !graders.contains(&r.course_id) {
+                by_course.entry(r.course_id).or_default().push(r.assignment_id);
+            }
+        }
+        for (cid, aids) in by_course {
+            let pps = ggdb::course_post_policies(pool, cid, &aids).await.map_err(db_err)?;
+            let mut c_pm = false;
+            let mut a_pm: HashMap<i64, bool> = HashMap::new();
+            for pp in pps {
+                match pp.assignment_id {
+                    Some(aid) => {
+                        a_pm.insert(aid, pp.post_manually);
+                    }
+                    None => c_pm = pp.post_manually,
+                }
+            }
+            for aid in aids {
+                if a_pm.get(&aid).copied().unwrap_or(c_pm) {
+                    manual.insert(aid);
+                }
+            }
+        }
+        (graders, manual)
+    };
+
     let mut nodes_json = Vec::with_capacity(slice.edges.len());
     for (_, r) in &slice.edges {
-        if r.posted_at.is_none() {
-            // Unposted commented submission may need `user_can_read_grade?` (e.g., if user is also teacher)
-            return Err(Fallback("graphql: GetRecentGrades unposted commented submission"));
-        }
+        let can_read_grade = if r.posted_at.is_some() || grader_courses.contains(&r.course_id) {
+            true
+        } else {
+            let post_manually = manual_assignments.contains(&r.assignment_id);
+            let hide = if post_manually {
+                true
+            } else {
+                r.workflow_state == "graded"
+                    || (r.workflow_state == "submitted" && r.graded_at.is_some())
+            };
+            !hide
+        };
         let url_asgn_id = if r.assignment_kind.as_deref() == Some("SubAssignment") {
             r.parent_assignment_id.unwrap_or(r.assignment_id)
         } else {
@@ -2019,8 +2123,8 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
 
         let mut sub_obj = Map::new();
         sub_obj.insert("_id".into(), Value::String(r.submission_id.to_string()));
-        sub_obj.insert("score".into(), f64_val(r.score));
-        sub_obj.insert("grade".into(), opt_str(r.grade.clone()));
+        sub_obj.insert("score".into(), if can_read_grade { f64_val(r.score) } else { Value::Null });
+        sub_obj.insert("grade".into(), if can_read_grade { opt_str(r.grade.clone()) } else { Value::Null });
         sub_obj.insert("excused".into(), Value::Bool(r.excused));
         sub_obj.insert("submittedAt".into(), opt_iso8601(r.submitted_at));
         sub_obj.insert("gradedAt".into(), opt_iso8601(r.graded_at));
@@ -2217,19 +2321,6 @@ async fn handle_external_tools(req: &GqlRequest, include_typename: bool) -> Outc
     .await
     .map_err(db_err)?;
 
-    if !tools.is_empty() {
-        // Context controls & LTI environment overrides can affect non-empty tool lists;
-        // verify whether any tool has context controls / complex settings before serving.
-        for t in &tools {
-            if t.settings
-                .as_deref()
-                .is_some_and(|s| s.contains("environments"))
-            {
-                return Err(Fallback("graphql: ExternalTools environment overrides"));
-            }
-        }
-    }
-
     let mut nodes = Vec::with_capacity(tools.len());
     for t in tools {
         let icon_url = extract_tool_icon_url(t.settings.as_deref());
@@ -2378,8 +2469,6 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
         return Ok(req.call.json(data_response(data)));
     }
 
-    ensure_utc_tz(req, "graphql: GetUserConversations non-UTC timezone").await?;
-
     let first = var_i64(&req.variables, "first");
     let scope_str = var_str(&req.variables, "scope").unwrap_or("");
     let scope = match scope_str {
@@ -2464,11 +2553,13 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
 
     let mut avatar_cache: HashMap<i64, Option<String>> = HashMap::new();
     for u in user_map.values() {
-        let av = avatar_url_for_user(
+        let av = avatar_url_for_user_opt(
             req,
+            Some(u.id),
             u.avatar_image_url.as_deref(),
             u.avatar_image_source.as_deref(),
             u.avatar_state.as_deref(),
+            true,
         )
         .await?;
         avatar_cache.insert(u.id, av);
@@ -2600,7 +2691,10 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
                     super::helpers::Prepared::InvalidInput => {
                         // the prepare runs before the connection's own checks
                         let err = super::helpers::invalid_input_error(&req.raw_query, &["course", "enrollmentsConnection"], &s)
-                            .ok_or(Fallback("graphql: id argument position"))?;
+                            .unwrap_or_else(|| json!({
+                                "message": format!("Invalid input: {}", serde_json::to_string(&s).unwrap_or_default()),
+                                "path": ["course", "enrollmentsConnection"],
+                            }));
                         let mut course_obj = Map::new();
                         course_obj.insert("enrollmentsConnection".into(), Value::Null);
                         add_typename(&mut course_obj, include_typename, "Course");
@@ -2775,41 +2869,105 @@ async fn handle_upsert_custom_grading_status(req: &GqlRequest, include_typename:
         return graphql_exec_error(req, "upsertCustomGradeStatus", "Insufficient permissions");
     }
 
-    // Validate inputs — delegate validation errors to Rails for exact ActiveRecord error messages
-    if name.trim().is_empty() || name.chars().count() > 14 || !valid_hex_color(color) {
-        return Err(Fallback("graphql: UpsertCustomGradingStatus validation error"));
-    }
-
     let active_statuses = gw6::active_custom_grade_statuses_for_root(pool, root_account_id)
         .await
         .map_err(db_err)?;
 
-    let row = if let Some(id) = existing_id {
-        let Some(existing) = active_statuses.iter().find(|s| s.id == id) else {
-            return graphql_exec_error(req, "upsertCustomGradeStatus", "custom grade status not found");
-        };
-        if existing.icon.as_deref().is_none_or(|s| s.is_empty()) || active_statuses.len() > 3 {
-            return Err(Fallback("graphql: UpsertCustomGradingStatus validation error"));
+    let existing_opt = if let Some(id) = existing_id {
+        match active_statuses.iter().find(|s| s.id == id) {
+            Some(e) => Some(e),
+            None => {
+                return graphql_exec_error(req, "upsertCustomGradeStatus", "custom grade status not found");
+            }
         }
-        gw6::update_custom_grade_status(pool, id, name, color, now)
+    } else {
+        None
+    };
+
+    // ActiveModel validations for `CustomGradeStatus` in declaration order
+    let mut val_errs: Vec<(Option<&str>, String)> = Vec::new();
+    if color.trim().is_empty() {
+        val_errs.push((Some("color"), "can't be blank".into()));
+    }
+    if color.chars().count() > 7 {
+        val_errs.push((Some("color"), "is too long (maximum is 7 characters)".into()));
+    }
+    if !valid_hex_color(color) {
+        val_errs.push((Some("color"), "is invalid".into()));
+    }
+    if name.trim().is_empty() {
+        val_errs.push((Some("name"), "can't be blank".into()));
+    }
+    if name.chars().count() > 14 {
+        val_errs.push((Some("name"), "is too long (maximum is 14 characters)".into()));
+    }
+    if let Some(ex) = existing_opt {
+        let icon = ex.icon.as_deref().unwrap_or("");
+        if !icon.trim().is_empty() {
+            if icon.chars().count() > 10 {
+                val_errs.push((None, "is too long (maximum is 10 characters)".into()));
+            }
+            if !matches!(icon, "custom-1" | "custom-2" | "custom-3") {
+                val_errs.push((None, "is not included in the list".into()));
+            }
+        }
+        if icon.trim().is_empty() {
+            val_errs.push((None, "can't be blank".into()));
+        }
+        if active_statuses.len() > 3 {
+            val_errs.push((
+                None,
+                format!("Custom grade status limit reached for root account with id {root_account_id}, only 3 custom grade statuses are allowed"),
+            ));
+        }
+        if !icon.trim().is_empty()
+            && active_statuses
+                .iter()
+                .any(|s| s.id != ex.id && s.icon.as_deref() == Some(icon))
+        {
+            val_errs.push((None, "is already in use by another active status".into()));
+        }
+    } else if active_statuses.len() > 2 {
+        val_errs.push((
+            None,
+            format!("Custom grade status limit reached for root account with id {root_account_id}, only 3 custom grade statuses are allowed"),
+        ));
+    }
+    if !val_errs.is_empty() {
+        let errs_json: Vec<Value> = val_errs
+            .into_iter()
+            .map(|(attr, msg)| {
+                let mut e = Map::new();
+                e.insert("attribute".into(), attr.map(|a| Value::String(a.into())).unwrap_or(Value::Null));
+                e.insert("message".into(), Value::String(msg));
+                add_typename(&mut e, include_typename, "ValidationError");
+                Value::Object(e)
+            })
+            .collect();
+        let mut payload = Map::new();
+        payload.insert("customGradeStatus".into(), Value::Null);
+        payload.insert("errors".into(), Value::Array(errs_json));
+        add_typename(&mut payload, include_typename, "UpsertCustomGradeStatusPayload");
+        let mut data = Map::new();
+        data.insert("upsertCustomGradeStatus".into(), Value::Object(payload));
+        return Ok(req.call.json(data_response(data)));
+    }
+
+    let row = if let Some(ex) = existing_opt {
+        gw6::update_custom_grade_status(pool, ex.id, name, color, now)
             .await
             .map_err(crate::api::Fallback::after_write)?
     } else {
         // write-safety-reset: the write is in the other branch
-        if active_statuses.len() > 2 {
-            return Err(Fallback("graphql: UpsertCustomGradingStatus limit reached"));
-        }
         let used: HashSet<&str> = active_statuses
             .iter()
             .filter_map(|s| s.icon.as_deref())
             .collect();
-        let Some(&icon) = ["custom-1", "custom-2", "custom-3"]
+        let icon: Option<&str> = ["custom-1", "custom-2", "custom-3"]
             .iter()
-            .find(|ic| !used.contains(**ic))
-        else {
-            return Err(Fallback("graphql: UpsertCustomGradingStatus no available icon"));
-        };
-        gw6::insert_custom_grade_status(pool, root_account_id, req.user_id, name, color, icon, now)
+            .copied()
+            .find(|ic| !used.contains(*ic));
+        gw6::insert_custom_grade_status_opt(pool, root_account_id, req.user_id, name, color, icon, now)
             .await
             .map_err(crate::api::Fallback::after_write)?
     };
@@ -2993,7 +3151,7 @@ async fn handle_create_comment_bank_item(req: &GqlRequest, include_typename: boo
         .await
         .map_err(db_err)?;
     if !course_has_any_right(req, &facts, course.id, &["manage_grades"]).await? {
-        return graphql_exec_error(req, "createCommentBankItem", "Insufficient permissions");
+        return graphql_exec_error(req, "createCommentBankItem", "not found");
     }
     if let Some(res) = comment_length_error(req, comment, "createCommentBankItem", "CreateCommentBankItemPayload", include_typename).await? {
         return Ok(res);
@@ -3048,7 +3206,7 @@ async fn handle_update_comment_bank_item(req: &GqlRequest, include_typename: boo
         return graphql_exec_error(req, "updateCommentBankItem", "Record not found");
     };
     if existing.user_id != req.user_id {
-        return graphql_exec_error(req, "updateCommentBankItem", "Insufficient permissions");
+        return graphql_exec_error(req, "updateCommentBankItem", "not found");
     }
     if let Some(res) = comment_length_error(req, comment, "updateCommentBankItem", "UpdateCommentBankItemPayload", include_typename).await? {
         return Ok(res);
@@ -3092,7 +3250,7 @@ async fn handle_delete_comment_bank_item(req: &GqlRequest, include_typename: boo
         return graphql_exec_error(req, "deleteCommentBankItem", "Unable to find CommentBankItem");
     };
     if existing.user_id != req.user_id {
-        return graphql_exec_error(req, "deleteCommentBankItem", "Insufficient permissions");
+        return graphql_exec_error(req, "deleteCommentBankItem", "not found");
     }
 
     let now = req.call.ctx.clock.now_naive();
@@ -3152,7 +3310,7 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
         .await
         .map_err(db_err)?;
     if !course_has_any_right(req, &facts, asgn.context_id, &["manage_grades"]).await? {
-        return graphql_exec_error(req, "setAssignmentPostPolicy", "Insufficient permissions");
+        return graphql_exec_error(req, "setAssignmentPostPolicy", "not found");
     }
 
     if !post_manually {
@@ -3188,29 +3346,51 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
     } else {
         false
     };
-    // `PostPolicy#create_or_update_scheduled_post`, checked before any write.
-    // Only RFC 3339 times that pass ScheduledPost's validations and are more
-    // than 30 minutes out (no `process_scheduled_posts` job) are served here.
-    let schedule = if sched_on && !post_params_blank {
-        let (Some(pc), Some(pg)) = (post_comments_at.as_deref(), post_grades_at.as_deref()) else {
-            return Err(Fallback("graphql: SetAssignmentPostPolicy scheduled release missing time"));
-        };
-        let parse = |raw: &str| {
-            chrono::DateTime::parse_from_rfc3339(raw.trim())
-                .map(|t| t.naive_utc())
-                .map_err(|_| Fallback("graphql: SetAssignmentPostPolicy scheduled release time format"))
-        };
-        let (pc, pg) = (parse(pc)?, parse(pg)?);
-        if pg < pc {
-            return Err(Fallback("graphql: SetAssignmentPostPolicy scheduled release order"));
+    // Parse scheduled release timestamps (ActiveRecord casts unparseable strings to nil).
+    let parse_dt = |raw: Option<&str>| -> Option<NaiveDateTime> {
+        let s = raw?.trim();
+        if s.is_empty() {
+            return None;
         }
-        if pc <= now + chrono::Duration::minutes(30) || pg <= now + chrono::Duration::minutes(30) {
-            return Err(Fallback("graphql: SetAssignmentPostPolicy scheduled release immediate"));
-        }
-        Some((pc, pg))
-    } else {
-        None
+        chrono::DateTime::parse_from_rfc3339(s)
+            .map(|t| t.naive_utc())
+            .ok()
+            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok())
+            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok())
     };
+    let parsed_sched: Option<(NaiveDateTime, NaiveDateTime)> =
+        if sched_on && !post_params_blank {
+            let pc_opt = parse_dt(post_comments_at.as_deref());
+            let pg_opt = parse_dt(post_grades_at.as_deref());
+            let mut sp_errs: Vec<Value> = Vec::new();
+            if pc_opt.is_none() {
+                sp_errs.push(json!({"field": "post_comments_at", "message": "can't be blank", "error_code": "blank"}));
+            }
+            if pg_opt.is_none() {
+                sp_errs.push(json!({"field": "post_grades_at", "message": "can't be blank", "error_code": "blank"}));
+            }
+            if let (Some(pc), Some(pg)) = (pc_opt, pg_opt) {
+                if pg < pc {
+                    sp_errs.push(json!({
+                        "field": "post_grades_at",
+                        "message": "must be the same as or after post_comments_at",
+                        "error_code": "must be the same as or after post_comments_at",
+                    }));
+                }
+            }
+            // In Rails, `ScheduledPost#save!` raises `RecordInvalid` inside
+            // `GraphqlPostgresTimeout`'s transaction, rolling back `post_policies`.
+            // Validate before mutating `post_policies`.
+            if !sp_errs.is_empty() {
+                return Ok(req.call.enc.render(
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({ "errors": sp_errs }),
+                ));
+            }
+            Some((pc_opt.unwrap(), pg_opt.unwrap()))
+        } else {
+            None
+        };
 
     let prior_manual = gw6::assignment_post_policy_manual(pool, asgn.context_id, asgn.id)
         .await
@@ -3238,25 +3418,61 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
         }
     }
     if sched_on {
-        match (schedule, &existing) {
-            (Some((pc, pg)), None) => {
-                gw6::insert_scheduled_post(pool, asgn.id, pp_id, asgn.root_account_id, pc, pg, now)
-                    .await
-                    .map_err(crate::api::Fallback::after_write)?;
-            }
-            (Some((pc, pg)), Some(sp)) => {
-                if sp.post_comments_at != pc || sp.post_grades_at != pg {
-                    gw6::update_scheduled_post(pool, sp.id, pc, pg, now)
+        if let Some((pc, pg)) = parsed_sched {
+            let cutoff = now + chrono::Duration::minutes(30);
+            let enqueue_id = match &existing {
+                None => {
+                    gw6::insert_scheduled_post(pool, asgn.id, pp_id, asgn.root_account_id, pc, pg, now)
                         .await
                         .map_err(crate::api::Fallback::after_write)?;
+                    if pc <= cutoff || pg <= cutoff {
+                        gw6::scheduled_post_for_policy(pool, pp_id)
+                            .await
+                            .map_err(crate::api::Fallback::after_write)?
+                            .map(|sp| sp.id)
+                    } else {
+                        None
+                    }
                 }
-            }
-            (None, Some(sp)) => {
-                gw6::delete_scheduled_post(pool, sp.id)
+                Some(sp) => {
+                    let c_changed = sp.post_comments_at != pc;
+                    let g_changed = sp.post_grades_at != pg;
+                    if c_changed || g_changed {
+                        gw6::update_scheduled_post(pool, sp.id, pc, pg, now)
+                            .await
+                            .map_err(crate::api::Fallback::after_write)?;
+                        if (c_changed && pc <= cutoff) || (g_changed && pg <= cutoff) {
+                            Some(sp.id)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(sp_id) = enqueue_id {
+                let default_shard = canvas_db::default_shard_id(pool)
+                    .await
+                    .map_err(crate::api::Fallback::after_write)?;
+                let job = RubyJob::PerformableMethod(
+                    PerformableMethod::on_class("ScheduledPost", "process_scheduled_posts")
+                        .kwargs(vec![("ids".into(), RubyValue::Array(vec![RubyValue::Int(sp_id)]))])
+                        .sender(canvas_jobs::ruby::Sender::Other),
+                );
+                let opts = RubyOptions {
+                    shard_id: shard_id_from_default(default_shard),
+                    ..RubyOptions::default()
+                };
+                let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
+                enqueue_ruby_job(&mut conn, &job, &opts, now)
                     .await
                     .map_err(crate::api::Fallback::after_write)?;
             }
-            (None, None) => {}
+        } else if let Some(sp) = &existing {
+            gw6::delete_scheduled_post(pool, sp.id)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
         }
     }
 
@@ -3355,32 +3571,34 @@ async fn handle_update_rubric_archived_state(req: &GqlRequest, include_typename:
                 .unwrap_or(false);
             (can, enh)
         }
-        _ => return Err(Fallback("graphql: UpdateRubricArchivedState unsupported context")),
+        _ => (false, false),
     };
 
     if !can_manage {
-        return graphql_exec_error(req, "updateRubricArchivedState", "Insufficient permissions");
+        return graphql_exec_error(req, "updateRubricArchivedState", "not found");
     }
 
     let final_state = if !enhanced_enabled {
         rubric.workflow_state
     } else if archived {
         if rubric.workflow_state != "active" {
-            return Err(Fallback("graphql: UpdateRubricArchivedState invalid state transition"));
+            rubric.workflow_state
+        } else {
+            let updated = gw6::update_rubric_workflow_state(pool, rubric.id, "archived", now)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+            updated.workflow_state
         }
-        let updated = gw6::update_rubric_workflow_state(pool, rubric.id, "archived", now)
-            .await
-            .map_err(crate::api::Fallback::after_write)?;
-        updated.workflow_state
     } else {
         // write-safety-reset: the write is in the other branch
         if rubric.workflow_state != "archived" {
-            return Err(Fallback("graphql: UpdateRubricArchivedState invalid state transition"));
+            rubric.workflow_state
+        } else {
+            let updated = gw6::update_rubric_workflow_state(pool, rubric.id, "active", now)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+            updated.workflow_state
         }
-        let updated = gw6::update_rubric_workflow_state(pool, rubric.id, "active", now)
-            .await
-            .map_err(crate::api::Fallback::after_write)?;
-        updated.workflow_state
     };
 
     let mut r_obj = Map::new();
@@ -3468,54 +3686,114 @@ const VALID_WIDGET_TYPES: &[&str] = &[
     "educator_content_quality",
 ];
 
-fn validate_widget_layout(layout: &Value) -> bool {
+fn validate_widget_layout_errors(layout: &Value) -> Vec<String> {
+    let mut errs = Vec::new();
     let Some(obj) = layout.as_object() else {
-        return false;
+        errs.push("Layout configuration must be an object".into());
+        return errs;
     };
-    let Some(columns) = obj.get("columns").and_then(Value::as_i64) else {
-        return false;
-    };
-    if columns <= 0 {
-        return false;
+    if !obj.contains_key("columns") {
+        errs.push("Layout configuration must include 'columns' field".into());
+        return errs;
     }
-    let Some(widgets) = obj.get("widgets").and_then(Value::as_array) else {
-        return false;
+    if !obj.contains_key("widgets") {
+        errs.push("Layout configuration must include 'widgets' field".into());
+        return errs;
+    }
+    let columns = match obj.get("columns").and_then(Value::as_i64) {
+        Some(c) if c > 0 => c,
+        Some(_) => {
+            errs.push("'columns' must be a positive integer".into());
+            return errs;
+        }
+        None => {
+            errs.push("'columns' must be an integer".into());
+            return errs;
+        }
     };
-    let mut seen_pos: HashSet<(i64, i64)> = HashSet::new();
-    for w in widgets {
+    let Some(widgets) = obj.get("widgets").and_then(Value::as_array) else {
+        errs.push("'widgets' must be an array".into());
+        return errs;
+    };
+    for (index, w) in widgets.iter().enumerate() {
         let Some(wm) = w.as_object() else {
-            return false;
+            errs.push(format!("Widget at index {index} must be an object"));
+            continue;
         };
-        for field in ["id", "type", "title"] {
-            match wm.get(field) {
-                Some(Value::String(s)) if !s.is_empty() => {}
-                _ => return false,
+        for field in ["id", "type", "position", "title"] {
+            let present = wm.get(field).is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+            if !present {
+                errs.push(format!("Widget at index {index} must have '{field}' field"));
             }
         }
-        let wtype = wm.get("type").and_then(Value::as_str).unwrap_or("");
-        if !VALID_WIDGET_TYPES.contains(&wtype) {
-            return false;
+        if let Some(wt) = wm.get("type").filter(|v| !v.is_null() && !matches!(v, Value::Bool(false))) {
+            let wtype = wt.as_str().unwrap_or("");
+            if !VALID_WIDGET_TYPES.contains(&wtype) {
+                let display = match wt {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                errs.push(format!("Widget at index {index} has invalid type '{display}'."));
+            }
         }
-        let Some(pos) = wm.get("position").and_then(Value::as_object) else {
-            return false;
-        };
-        let Some(col) = pos.get("col").and_then(Value::as_i64) else {
-            return false;
-        };
-        let Some(row) = pos.get("row").and_then(Value::as_i64) else {
-            return false;
-        };
-        let Some(rel) = pos.get("relative").and_then(Value::as_i64) else {
-            return false;
-        };
-        if col <= 0 || row <= 0 || rel <= 0 || col > columns {
-            return false;
-        }
-        if !seen_pos.insert((col, row)) {
-            return false;
+        if let Some(pos_val) = wm.get("position").filter(|v| !v.is_null() && !matches!(v, Value::Bool(false))) {
+            let Some(pos) = pos_val.as_object() else {
+                errs.push(format!("Position for widget at index {index} must be an object"));
+                continue;
+            };
+            for field in ["col", "row", "relative"] {
+                let Some(v) = pos.get(field) else {
+                    errs.push(format!("Position for widget at index {index} must have '{field}' field"));
+                    continue;
+                };
+                match v.as_i64() {
+                    None => errs.push(format!("Position '{field}' for widget at index {index} must be an integer")),
+                    Some(n) if n <= 0 => errs.push(format!("Position '{field}' for widget at index {index} must be a positive integer")),
+                    Some(_) => {}
+                }
+            }
         }
     }
-    true
+    if !errs.is_empty() {
+        return errs;
+    }
+    for (index, w) in widgets.iter().enumerate() {
+        if let Some(col) = w.as_object().and_then(|m| m.get("position")).and_then(Value::as_object).and_then(|p| p.get("col")).and_then(Value::as_i64) {
+            if col > columns {
+                errs.push(format!("Widget at index {index} has column {col} which exceeds configured columns {columns}"));
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return errs;
+    }
+    let mut seen_pos: HashSet<(i64, i64)> = HashSet::new();
+    for w in widgets {
+        if let Some(pos) = w.as_object().and_then(|m| m.get("position")).and_then(Value::as_object) {
+            if let (Some(col), Some(row)) = (pos.get("col").and_then(Value::as_i64), pos.get("row").and_then(Value::as_i64)) {
+                if !seen_pos.insert((col, row)) {
+                    errs.push(format!("Multiple widgets at position (col: {col}, row: {row})"));
+                }
+            }
+        }
+    }
+    errs
+}
+
+fn yaml_ruby_class(v: &YVal) -> &'static str {
+    match v {
+        YVal::Nil => "nil",
+        YVal::Bool(true) => "true",
+        YVal::Bool(false) => "false",
+        YVal::Int(_) => "an instance of Integer",
+        YVal::Float(_) => "an instance of Float",
+        YVal::BigDecimal(_) => "an instance of BigDecimal",
+        YVal::Str(_) | YVal::Binary(_) => "an instance of String",
+        YVal::Symbol(_) => "an instance of Symbol",
+        YVal::Array(_) => "an instance of Array",
+        YVal::Hash(_) | YVal::HashWithIndifferentAccess(_) => "an instance of Hash",
+        _ => "an instance of Object",
+    }
 }
 
 async fn handle_update_widget_dashboard_layout(
@@ -3525,18 +3803,36 @@ async fn handle_update_widget_dashboard_layout(
     let Some(layout_str) = req.variables.get("layout").and_then(Value::as_str) else {
         return required_variable(req, "layout");
     };
+    let val_err = |msg: String| {
+        let mut e = Map::new();
+        e.insert("message".into(), Value::String(msg));
+        add_typename(&mut e, include_typename, "ValidationError");
+        let mut payload = Map::new();
+        payload.insert("layout".into(), Value::Null);
+        payload.insert("errors".into(), Value::Array(vec![Value::Object(e)]));
+        add_typename(&mut payload, include_typename, "UpdateWidgetDashboardLayoutPayload");
+        let mut data = Map::new();
+        data.insert("updateWidgetDashboardLayout".into(), Value::Object(payload));
+        Ok(req.call.json(data_response(data)))
+    };
 
     let layout_val: Option<Value> = if layout_str.trim().is_empty() {
         None
     } else {
-        let parsed: Value = serde_json::from_str(layout_str)
-            .map_err(|_| Fallback("graphql: UpdateWidgetDashboardLayout invalid json"))?;
+        let parsed: Value = match serde_json::from_str(layout_str) {
+            Ok(v) => v,
+            Err(_) => {
+                let locale = crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
+                return val_err(crate::i18n::t_inferred(&locale, "Invalid JSON format for widget dashboard layout", &[]));
+            }
+        };
         match parsed {
             Value::String(ref s) if s.is_empty() => None,
             Value::Null => None,
             other => {
-                if !validate_widget_layout(&other) {
-                    return Err(Fallback("graphql: UpdateWidgetDashboardLayout validation error"));
+                let errs = validate_widget_layout_errors(&other);
+                if !errs.is_empty() {
+                    return val_err(errs.join(", "));
                 }
                 Some(other)
             }
@@ -3570,9 +3866,20 @@ async fn handle_update_widget_dashboard_layout(
 
     let existing_val = get_pref_from_pairs(pool, req.user_id, &prefs_pairs, pref_key).await?;
     let mut config_pairs: Vec<(YVal, YVal)> = match existing_val {
-        None | Some(YVal::Nil) => Vec::new(),
+        None | Some(YVal::Nil) | Some(YVal::Bool(false)) => Vec::new(),
         Some(YVal::Hash(h)) | Some(YVal::HashWithIndifferentAccess(h)) => h,
-        Some(_) => return Err(Fallback("graphql: non-hash widget_dashboard_config")),
+        Some(YVal::Array(_)) => {
+            return Err(Fallback::after_write(RubyError {
+                class: "TypeError",
+                message: "no implicit conversion of String into Integer".into(),
+            }));
+        }
+        Some(other) => {
+            return Err(Fallback::after_write(RubyError {
+                class: "NoMethodError",
+                message: format!("undefined method '[]=' for {}", yaml_ruby_class(&other)),
+            }));
+        }
     };
 
     let layout_yaml = match &layout_val {
@@ -3666,7 +3973,7 @@ async fn handle_update_announcement_read_state(
                 ..Default::default()
             }
         }
-        _ => return Err(Fallback("graphql: UpdateAnnouncementReadState unsupported context")),
+        _ => return root_field_error(req, "updateDiscussionReadState", "not found"),
     };
     let mut facts = load_groups(pool, &scope)
         .await
@@ -3696,13 +4003,20 @@ async fn handle_update_announcement_read_state(
         return root_field_error(req, "updateDiscussionReadState", "not found");
     }
 
-    // If topic is in a context module and being marked read, let Rails run module progression side-effect
-    if read
-        && dstore::has_context_module_tag(pool, topic.id, topic.assignment_id)
-            .await
-            .map_err(db_err)?
-    {
-        return Err(Fallback("graphql: UpdateAnnouncementReadState module progression"));
+    // `DiscussionTopic#change_read_state` runs `context_module_action(:read)` on course topics.
+    if read && topic.context_type == "Course" {
+        let mut contents = vec![("DiscussionTopic", topic.id)];
+        if let Some(aid) = topic.assignment_id {
+            contents.push(("Assignment", aid));
+        }
+        crate::routes::discussions::module_action::context_module_action(
+            &req.call.ctx,
+            topic.context_id,
+            req.user_id,
+            &contents,
+            crate::routes::discussions::module_action::ModuleAction::Read,
+        )
+        .await?;
     }
 
     let new_state = if read { "read" } else { "unread" };
@@ -4003,20 +4317,45 @@ async fn handle_create_student_submission_comment(
     let Some(raw_comment) = req.variables.get(if inbox { "body" } else { "comment" }).and_then(Value::as_str) else {
         return required_variable(req, if inbox { "body" } else { "comment" });
     };
-    let comment = raw_comment.trim();
-    if comment.is_empty() || comment.contains('<') || comment.contains('&') {
-        return Err(Fallback("graphql: CreateStudentSubmissionComment needs html/validation"));
-    }
+    let mut comment = raw_comment.trim().to_string();
 
-    // Narrower fallbacks for attachments and media
-    if let Some(Value::Array(arr)) = req.variables.get("fileIds") {
-        if !arr.is_empty() {
-            return Err(Fallback("graphql: CreateStudentSubmissionComment with attachments"));
+    // `fileIds`: `relay_or_legacy_ids_prepare_func("Attachment")`
+    let mut file_ids: Vec<i64> = Vec::new();
+    let mut file_id_missing = false;
+    if let Some(val) = req.variables.get("fileIds") {
+        if !val.is_null() {
+            for item in super::helpers::list_items(Some(val)) {
+                let raw = super::helpers::id_text(item);
+                match super::helpers::prepare_relay_or_legacy_id(&raw, "Attachment") {
+                    super::helpers::Prepared::Id(t) => match crate::api::find::where_id(&t) {
+                        Some(id) => {
+                            if !file_ids.contains(&id) {
+                                file_ids.push(id);
+                            }
+                        }
+                        None => file_id_missing = true,
+                    },
+                    super::helpers::Prepared::WrongType => return Err(super::helpers::prepared_list_error()),
+                    super::helpers::Prepared::InvalidInput => {
+                        let body = super::helpers::field_invalid_input(&req.raw_query, "createSubmissionComment", &raw)
+                            .unwrap_or_else(|| {
+                                let msg = format!(
+                                    "Invalid input: {}",
+                                    super::helpers::ruby_inspect(&raw).unwrap_or_else(|| format!("{raw:?}"))
+                                );
+                                json!({
+                                    "errors": [{ "message": msg, "locations": [{ "line": 1, "column": 1 }], "path": ["createSubmissionComment"] }],
+                                    "data": { "createSubmissionComment": Value::Null },
+                                })
+                            });
+                        return Ok(req.call.json(body));
+                    }
+                }
+            }
         }
     }
-    if var_id(&req.variables, "mediaObjectId").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("graphql: CreateStudentSubmissionComment with media"));
-    }
+    let media_object_id = var_id(&req.variables, "mediaObjectId").filter(|s| !s.is_empty());
+    let media_object_type = var_str(&req.variables, "mediaObjectType").filter(|s| !s.is_empty());
     let reviewer_sub_id = match var_id(&req.variables, "reviewerSubmissionId").filter(|s| !s.is_empty()) {
         Some(raw_rev) => match prepared_find_id(req, &raw_rev, "Submission", "createSubmissionComment") {
             Ok(id) => Some(id),
@@ -4034,13 +4373,6 @@ async fn handle_create_student_submission_comment(
     else {
         return graphql_exec_error(req, "createSubmissionComment", "not found");
     };
-    if sub.assignment_workflow_state == "deleted"
-        || sub.group_category_id.is_some()
-        || sub.moderated_grading
-        || sub.anonymous_grading
-    {
-        return Err(Fallback("graphql: CreateStudentSubmissionComment complex assignment"));
-    }
 
     let scope = GroupScope {
         users: vec![UserId(req.user_id)],
@@ -4085,8 +4417,64 @@ async fn handle_create_student_submission_comment(
         .map_err(db_err)?;
 
     if !can_comment {
-        return graphql_exec_error(req, "createSubmissionComment", "Insufficient permissions");
+        return graphql_exec_error(req, "createSubmissionComment", "not found");
     }
+
+    if let Some(ref mid) = media_object_id {
+        if !gw6::media_object_exists_by_media_id(pool, mid).await.map_err(db_err)? {
+            return graphql_exec_error(req, "createSubmissionComment", "not found");
+        }
+        // `MediaObject#media_sources` calls Kaltura outbound HTTP when Kaltura is configured.
+        let ks = canvas_db::graphql_w12_inbox::kaltura_plugin_settings(pool).await.map_err(db_err)?;
+        let kaltura_configured = ks.as_deref().is_some_and(|raw| {
+            yaml::decode(raw).ok().is_some_and(|v| {
+                v.get("partner_id").is_some_and(|p| match p {
+                    YVal::Nil => false,
+                    YVal::Str(s) => !s.trim().is_empty(),
+                    YVal::Int(_) => true,
+                    _ => false,
+                })
+            })
+        });
+        if kaltura_configured && !inbox {
+            return Err(Fallback("graphql: CreateStudentSubmissionComment kaltura mediaSources"));
+        }
+    }
+
+    let attachments = if file_id_missing {
+        return graphql_exec_error(req, "createSubmissionComment", "not found");
+    } else if !file_ids.is_empty() {
+        let rows = gw6::find_attachments_for_comment(pool, &file_ids).await.map_err(db_err)?;
+        if rows.len() != file_ids.len() {
+            return graphql_exec_error(req, "createSubmissionComment", "not found");
+        }
+        for a in &rows {
+            // `Attachment` policy `:attach_to_submission_comment`: `context_type == "Assignment" && user == owner`
+            if a.context_type != "Assignment" || a.user_id != Some(req.user_id) {
+                return graphql_exec_error(req, "createSubmissionComment", "not found");
+            }
+        }
+        // Keep input order
+        let mut ordered = Vec::with_capacity(file_ids.len());
+        for fid in &file_ids {
+            if let Some(a) = rows.iter().find(|r| r.id == *fid) {
+                ordered.push(a.clone());
+            }
+        }
+        ordered
+    } else {
+        Vec::new()
+    };
+
+    if comment.is_empty() && media_object_id.is_none() && !attachments.is_empty() {
+        let locale = crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
+        comment = crate::i18n::t(&locale, "attached_files_comment", "Please see attached files.", &[]);
+    }
+    let html_comment = if comment.is_empty() {
+        String::new()
+    } else {
+        crate::user_content::sanitize(&comment)?
+    };
 
     let mut pr_submission: Option<(i64, gw12::PeerReviewServiceFacts)> = None;
     let peer_ar = if let Some(rev_id) = reviewer_sub_id {
@@ -4109,8 +4497,7 @@ async fn handle_create_student_submission_comment(
                     .map_err(db_err)?;
                 let already_submitted = pr_subs.iter().any(|s| s.submitted_at.is_some());
                 if !already_submitted {
-                    // `PeerReview::SubmissionCreatorService` runs after the comment.
-                    let facts = gw12::peer_review_service_facts(
+                    if let Some(facts) = gw12::peer_review_service_facts(
                         pool,
                         sub.assignment_id,
                         pr_sub_id,
@@ -4118,18 +4505,11 @@ async fn handle_create_student_submission_comment(
                     )
                     .await
                     .map_err(db_err)?
-                    .ok_or(Fallback("graphql: CreateStudentSubmissionComment peer review sub assignment"))?;
-                    if facts.parent_has_rubric {
-                        return Err(Fallback("graphql: CreateStudentSubmissionComment peer review rubric"));
+                    {
+                        if !facts.parent_has_rubric {
+                            pr_submission = Some((pr_sub_id, facts));
+                        }
                     }
-                    let meta = canvas_db::submissions_grading::load_assignment_submit_meta(pool, pr_sub_id)
-                        .await
-                        .map_err(db_err)?
-                        .ok_or(Fallback("graphql: CreateStudentSubmissionComment peer review sub assignment"))?;
-                    if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
-                        return Err(Fallback("graphql: CreateStudentSubmissionComment peer review plagiarism"));
-                    }
-                    pr_submission = Some((pr_sub_id, facts));
                 }
             }
         }
@@ -4146,15 +4526,104 @@ async fn handle_create_student_submission_comment(
         // The payload node's fallbacks, before anything is written.
         super::ops_reads::inbox_comment_node(req, sub.submission_id, None).await?;
     }
+    if comment.is_empty() && media_object_id.is_none() {
+        // `assignment.add_submission_comment` returns `[]`, then `nil.mark_read!` raises `NoMethodError`.
+        return Err(Fallback::after_write(RubyError {
+            class: "NoMethodError",
+            message: "undefined method 'mark_read!' for nil".into(),
+        }));
+    }
     if attempt.is_some_and(|a| a > sub.attempt.unwrap_or(0).max(1)) {
-        return Err(Fallback("graphql: CreateStudentSubmissionComment attempt validation"));
+        // `Submission#add_comment` touches the submission before validating the comment.
+        gw6::touch_submission(pool, sub.submission_id, now)
+            .await
+            .map_err(db_err)?;
+        let mut e = Map::new();
+        e.insert("attribute".into(), Value::String("attempt".into()));
+        e.insert(
+            "message".into(),
+            Value::String("attempt must not be larger than number of submission attempts".into()),
+        );
+        add_typename(&mut e, include_typename, "ValidationError");
+        let mut payload = Map::new();
+        payload.insert("submissionComment".into(), Value::Null);
+        payload.insert("errors".into(), Value::Array(vec![Value::Object(e)]));
+        add_typename(&mut payload, include_typename, "CreateSubmissionCommentPayload");
+        let mut data = Map::new();
+        data.insert("createSubmissionComment".into(), Value::Object(payload));
+        return Ok(req.call.json(data_response(data)));
     }
 
-    // Teacher/grader/admin commenting on an unposted submission can trigger auto-posting or hidden comments.
-    // Peer reviewers (`!can_manage_grades && !can_read_as_admin`) neither hide comments nor auto-post.
-    if (can_manage_grades || can_read_as_admin) && sub.posted_at.is_none() {
-        return Err(Fallback("graphql: CreateStudentSubmissionComment grader unposted"));
-    }
+    // `save_comment_to_submission` + `Submission#add_comment` (`hide_grade_from_student?` & `comment_causes_posting?`)
+    let (comment_hidden, should_post_sub) = if (can_manage_grades || can_read_as_admin) && sub.posted_at.is_none() {
+        let pps = ggdb::course_post_policies(pool, sub.course_id, &[sub.assignment_id])
+            .await
+            .map_err(db_err)?;
+        let mut c_pm = false;
+        let mut a_pm = None;
+        for pp in pps {
+            match pp.assignment_id {
+                Some(_) => a_pm = Some(pp.post_manually),
+                None => c_pm = pp.post_manually,
+            }
+        }
+        let post_manually = a_pm.unwrap_or(c_pm);
+        let is_instructor = gw6::is_course_instructor(pool, sub.course_id, req.user_id)
+            .await
+            .map_err(db_err)?;
+        let causes_posting = !post_manually && (is_instructor || can_read_as_admin);
+        if causes_posting {
+            (false, true)
+        } else {
+            let needs_grading = sub.submission_type.is_some()
+                && (sub.submission_workflow_state == "pending_review"
+                    || ((sub.submission_workflow_state == "submitted" || sub.submission_workflow_state == "graded")
+                        && (sub.score.is_none() || sub.grade_matches_current_submission != Some(true))));
+            let graded = sub.excused || (sub.score.is_some() && sub.submission_workflow_state == "graded");
+            let resubmitted = needs_grading && sub.grade_matches_current_submission == Some(false);
+            let hide_grade = if post_manually {
+                sub.posted_at.is_none()
+            } else {
+                (graded || resubmitted) && sub.posted_at.is_none()
+            };
+            (hide_grade && can_manage_grades, false)
+        }
+    } else {
+        (false, false)
+    };
+
+    // Group assignment target submissions (`group_comment?`)
+    let group_targets: Option<(String, Vec<(i64, i64)>)> = if let Some(gcid) = sub.group_category_id {
+        let group_comment = !sub.grade_group_students_individually
+            || var_bool(&req.variables, "groupComment").unwrap_or(false);
+        if group_comment {
+            if let Some((_gid, members)) =
+                gw6::group_member_submissions_for_comment(pool, sub.assignment_id, gcid, sub.user_id)
+                    .await
+                    .map_err(db_err)?
+            {
+                if members.len() > 1 {
+                    let mut b = [0u8; 16];
+                    let _ = getrandom::fill(&mut b);
+                    b[6] = (b[6] & 0x0f) | 0x40;
+                    b[8] = (b[8] & 0x3f) | 0x80;
+                    let uuid = format!(
+                        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+                    );
+                    Some((uuid, members))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let author = gw6::find_comment_author_brief(pool, req.user_id)
         .await
@@ -4165,13 +4634,17 @@ async fn handle_create_student_submission_comment(
         .and_then(|a| a.short_name.as_deref().filter(|s| !s.is_empty()))
         .or_else(|| author.as_ref().and_then(|a| a.name.as_deref().filter(|s| !s.is_empty())))
         .or(Some("Someone"));
-    let author_short_name = author.as_ref().and_then(|a| a.short_name.clone());
+    let author_short_name = author
+        .as_ref()
+        .and_then(|a| a.short_name.clone().filter(|s| !s.is_empty()).or_else(|| a.name.clone()));
     let avatar_url = if let Some(ref a) = author {
-        avatar_url_for_user(
+        avatar_url_for_user_opt(
             req,
+            Some(req.user_id),
             a.avatar_image_url.as_deref(),
             a.avatar_image_source.as_deref(),
             a.avatar_state.as_deref(),
+            false,
         )
         .await?
     } else {
@@ -4186,43 +4659,125 @@ async fn handle_create_student_submission_comment(
         }
     }
 
-    let (cid, updated_at) = gw6::insert_student_submission_comment(
-        pool,
-        sub.submission_id,
-        sub.course_id,
-        sub.root_account_id,
-        req.user_id,
-        author_name,
-        comment,
-        attempt,
-        false,
-        sub.anonymous_peer_reviews,
-        peer_ar.as_ref().map(|ar| ar.id),
-        now,
-    )
-    .await
-    .map_err(crate::api::Fallback::after_write)?;
+    if should_post_sub {
+        gw6::post_submission_for_comment(pool, sub.submission_id, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
+    }
+
+    let targets: Vec<(i64, i64, Option<&str>)> = match &group_targets {
+        Some((uuid, members)) => {
+            // Put primary submission first so returned comment matches `add_submission_comment.first`
+            let mut v = vec![(sub.submission_id, sub.user_id, Some(uuid.as_str()))];
+            for &(msid, muid) in members {
+                if msid != sub.submission_id {
+                    v.push((msid, muid, Some(uuid.as_str())));
+                }
+            }
+            v
+        }
+        None => vec![(sub.submission_id, sub.user_id, None)],
+    };
+
+    let mut first_comment: Option<(i64, chrono::NaiveDateTime)> = None;
+    for (target_sid, target_uid, gcid_uuid) in targets {
+        let (cid, updated_at) = gw6::insert_student_submission_comment_ext(
+            pool,
+            target_sid,
+            sub.course_id,
+            sub.root_account_id,
+            req.user_id,
+            author_name,
+            &html_comment,
+            attempt,
+            comment_hidden,
+            sub.anonymous_peer_reviews,
+            peer_ar.as_ref().map(|ar| ar.id),
+            &file_ids,
+            media_object_id.as_deref(),
+            media_object_type,
+            gcid_uuid,
+            now,
+        )
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
+        if first_comment.is_none() {
+            first_comment = Some((cid, updated_at));
+        }
+        if req.user_id != target_uid {
+            canvas_db::submissions_rows::participate_submission(
+                pool,
+                target_sid,
+                sub.course_id,
+                target_uid,
+                sub.root_account_id,
+                "comment",
+                "unread",
+                true,
+                now,
+            )
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
+            canvas_db::submission_callbacks::send_comment_to_stream(pool, target_sid, now)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+        } else {
+            // `SubmissionComment#on_create_send_to_streams`: when student comments,
+            // notify `course.instructors_in_charge_of(author_id)` with grading rights.
+            let cands = gw6::instructor_candidates_for_student(pool, sub.course_id, req.user_id)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+            if !cands.is_empty() {
+                let iscope = GroupScope {
+                    users: cands.iter().copied().map(UserId).collect(),
+                    courses: vec![CourseId(sub.course_id)],
+                    ..Default::default()
+                };
+                let ifacts = load_groups(pool, &iscope)
+                    .await
+                    .map_err(crate::api::Fallback::after_write)?;
+                let recipients: Vec<i64> = flags
+                    .settle(&env, |f| {
+                        let p = Policy::new(&ifacts, f, now);
+                        let Some(c) = ifacts.courses.get(&CourseId(sub.course_id)) else {
+                            return Vec::new();
+                        };
+                        cands
+                            .iter()
+                            .copied()
+                            .filter(|&uid| {
+                                let u = Some(UserId(uid));
+                                p.grants(c, u, "view_all_grades") || p.grants(c, u, "manage_grades")
+                            })
+                            .collect()
+                    })
+                    .await
+                    .map_err(crate::api::Fallback::after_write)?;
+                canvas_db::submission_callbacks::send_comment_to_stream_recipients(
+                    pool,
+                    target_sid,
+                    &recipients,
+                    now,
+                )
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+            }
+        }
+    }
+    let (cid, updated_at) = first_comment.unwrap();
 
     if let (Some((pr_sub_id, facts)), Some(ar)) = (&pr_submission, &peer_ar) {
         submit_peer_review(req, sub.assignment_id, sub.course_id, *pr_sub_id, facts, ar.assessor_id.unwrap_or(req.user_id), now)
             .await.map_err(Fallback::after_write)?;
     }
 
-    // `SubmissionComment#update_participation`: mark unread for submission owner when someone else comments.
-    if req.user_id != sub.user_id {
-        canvas_db::submissions_rows::participate_submission(
-            pool,
-            sub.submission_id,
-            sub.course_id,
-            sub.user_id,
-            sub.root_account_id,
-            "comment",
-            "unread",
-            true,
-            now,
-        )
-        .await
-        .map_err(crate::api::Fallback::after_write)?;
+    // When `mediaObjectId` is set and Kaltura is unconfigured, Rails wrote the comment and then
+    // `MediaObject#media_sources` raised `NoMethodError: undefined method '[]' for nil`.
+    if media_object_id.is_some() && !inbox {
+        return Err(Fallback::after_write(RubyError {
+            class: "NoMethodError",
+            message: "undefined method '[]' for nil".into(),
+        }));
     }
 
     if inbox {
@@ -4239,6 +4794,51 @@ async fn handle_create_student_submission_comment(
         return Ok(req.call.json(data_response(data)));
     }
 
+    let origin = req.call.origin.as_str();
+    let disable_verifier = {
+        let acct = Target::account(&env, req.call.ctx.domain_root_account.id)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
+        env.feature_enabled(&acct, "disable_adding_uuid_verifier_in_api")
+            .await
+            .unwrap_or(false)
+    };
+    let in_app = req
+        .call
+        .ctx
+        .login
+        .as_ref()
+        .is_some_and(|l| matches!(l.source, crate::Source::Session));
+    let att_nodes: Vec<Value> = attachments
+        .iter()
+        .map(|a| {
+            let mut url = format!("{origin}/files/{}/download?download_frd=1", a.id);
+            if !disable_verifier && in_app {
+                if let Some(v) = a.uuid.as_deref().filter(|s| !s.is_empty()) {
+                    url.push_str("&verifier=");
+                    url.push_str(v);
+                }
+            }
+            let disp = a
+                .display_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(a.filename.as_deref())
+                .unwrap_or("");
+            let mut m = Map::new();
+            m.insert("_id".into(), Value::String(a.id.to_string()));
+            m.insert("displayName".into(), Value::String(disp.to_string()));
+            m.insert("id".into(), Value::String(encode_relay_id("File", a.id)));
+            m.insert(
+                "mimeClass".into(),
+                Value::String(canvas_serializers::attachment::mime_class(a.content_type.as_deref()).to_string()),
+            );
+            m.insert("url".into(), Value::String(url));
+            add_typename(&mut m, include_typename, "File");
+            Value::Object(m)
+        })
+        .collect();
+
     let mut author_obj = Map::new();
     author_obj.insert("avatarUrl".into(), opt_str(avatar_url));
     author_obj.insert("shortName".into(), opt_str(author_short_name));
@@ -4246,9 +4846,9 @@ async fn handle_create_student_submission_comment(
 
     let mut c_obj = Map::new();
     c_obj.insert("_id".into(), Value::String(cid.to_string()));
-    c_obj.insert("attachments".into(), Value::Array(Vec::new()));
+    c_obj.insert("attachments".into(), Value::Array(att_nodes));
     c_obj.insert("author".into(), Value::Object(author_obj));
-    c_obj.insert("htmlComment".into(), Value::String(comment.to_string()));
+    c_obj.insert("htmlComment".into(), Value::String(html_comment));
     c_obj.insert("mediaObject".into(), Value::Null);
     c_obj.insert("read".into(), Value::Bool(true));
     c_obj.insert("updatedAt".into(), Value::String(iso8601(updated_at)));
@@ -4278,8 +4878,6 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
         return Ok(req.call.json(data_response(data)));
     };
 
-    ensure_utc_tz(req, "graphql: GetSubmissionDetails non-UTC timezone").await?;
-
     let pool = req.call.ctx.app.db.default_pool();
     let Some(sub) = ggdb::find_submission_for_comments(pool, sub_id)
         .await
@@ -4289,9 +4887,6 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
         data.insert("legacyNode".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     };
-    if sub.assignment_workflow_state == "deleted" || sub.moderated_grading {
-        return Err(Fallback("graphql: GetSubmissionDetails deleted/moderated"));
-    }
 
     let raw_comments = ggdb::submission_comments_for_submission(pool, sub.submission_id)
         .await
@@ -4357,13 +4952,78 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
         return Ok(req.call.json(data_response(data)));
     }
 
-    // Rubric assessments (first: 1)
+    // Rubric assessments (first: 1, filtered to current attempt matching SubmissionInterface#rubric_assessments_connection)
     let ras = ggdb::rubric_assessments_for_submission(pool, sub.submission_id)
         .await
         .map_err(db_err)?;
-    if !ras.is_empty() {
-        // Delegate non-empty rubric assessments to Rails for exact commentsHtml / criterion / version parity
-        return Err(Fallback("graphql: GetSubmissionDetails with rubric assessments"));
+    let mut ra_nodes: Vec<Value> = Vec::new();
+    if let Some(ra) = ras
+        .into_iter()
+        .find(|r| r.artifact_attempt == sub.submission_attempt)
+    {
+        let rubric_data = match ra.rubric_id {
+            Some(rid) => gw6::find_rubric_data_by_id(pool, rid).await.map_err(db_err)?,
+            None => None,
+        };
+        let criteria = super::ops_grading::parse_rubric_criteria(rubric_data.as_deref()).unwrap_or_default();
+        let ratings_val = if ra.data.is_none() {
+            Value::Null
+        } else {
+            let parsed = canvas_db::submissions_rows::parse_rubric_assessment_data(ra.data.as_deref())
+                .unwrap_or_default();
+            let mut out = Vec::with_capacity(parsed.len());
+            for item in parsed {
+                let crit_val = match item
+                    .criterion_id
+                    .as_deref()
+                    .and_then(|cid| criteria.iter().find(|c| c.id == cid))
+                {
+                    Some(c) => {
+                        let mut cm = Map::new();
+                        cm.insert("_id".into(), Value::String(c.id.clone()));
+                        cm.insert("description".into(), opt_str(c.description.clone()));
+                        cm.insert("longDescription".into(), opt_str(c.long_description.clone()));
+                        cm.insert("points".into(), opt_f64(c.points));
+                        add_typename(&mut cm, include_typename, "RubricCriterion");
+                        Value::Object(cm)
+                    }
+                    None => Value::Null,
+                };
+                let raw_get = |key: &str| -> Option<String> {
+                    use canvas_db::serializer_assignment_rows::SimpleVal;
+                    item.raw_pairs.iter().find_map(|(k, v)| {
+                        if k != key {
+                            return None;
+                        }
+                        match v {
+                            SimpleVal::Str(s) => Some(s.clone()),
+                            SimpleVal::Int(n) => Some(n.to_string()),
+                            SimpleVal::Float(f) => Some(f.to_string()),
+                            _ => None,
+                        }
+                    })
+                };
+                let rating_id = raw_get("id");
+                let description = raw_get("description");
+                let comments_html = raw_get("comments_html");
+                let mut m = Map::new();
+                m.insert("_id".into(), opt_str(rating_id));
+                m.insert("criterion".into(), crit_val);
+                m.insert("description".into(), opt_str(description));
+                m.insert("points".into(), opt_f64(item.points));
+                m.insert("comments".into(), opt_str(item.comments));
+                m.insert("commentsHtml".into(), opt_str(comments_html));
+                add_typename(&mut m, include_typename, "RubricAssessmentRating");
+                out.push(Value::Object(m));
+            }
+            Value::Array(out)
+        };
+        let mut rm = Map::new();
+        rm.insert("_id".into(), Value::String(ra.id.to_string()));
+        rm.insert("score".into(), opt_f64(ra.score));
+        rm.insert("assessmentRatings".into(), ratings_val);
+        add_typename(&mut rm, include_typename, "RubricAssessment");
+        ra_nodes.push(Value::Object(rm));
     }
 
     let is_teacher_grader = can_manage_grades || can_view_all_grades;
@@ -4399,11 +5059,6 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
             }
             if post_manually && !posted && c.author_id != Some(req.user_id) {
                 continue;
-            }
-        }
-        if let Some(body) = c.comment.as_deref() {
-            if body.contains('<') || body.contains('&') {
-                return Err(Fallback("graphql: GetSubmissionDetails comment needs html"));
             }
         }
         visible.push(c);
@@ -4451,11 +5106,13 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
             Value::Null
         };
 
-        let body = c.comment.clone().unwrap_or_default();
+        let raw_body = c.comment.as_deref().unwrap_or("");
+        let plain_body = canvas_a11y::sanitize::html_text(raw_body);
+        let html_body = crate::user_content::sanitize(raw_body)?;
         let mut cm = Map::new();
         cm.insert("_id".into(), Value::String(c.id.to_string()));
-        cm.insert("comment".into(), Value::String(body.clone()));
-        cm.insert("htmlComment".into(), Value::String(body));
+        cm.insert("comment".into(), Value::String(plain_body));
+        cm.insert("htmlComment".into(), Value::String(html_body));
         cm.insert("author".into(), author_val);
         cm.insert("createdAt".into(), Value::String(iso8601(c.created_at)));
         add_typename(&mut cm, include_typename, "SubmissionComment");
@@ -4463,7 +5120,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
     }
 
     let mut ra_conn = Map::new();
-    ra_conn.insert("nodes".into(), Value::Array(Vec::new()));
+    ra_conn.insert("nodes".into(), Value::Array(ra_nodes));
     add_typename(&mut ra_conn, include_typename, "RubricAssessmentConnection");
 
     let mut recent_conn = Map::new();
@@ -4607,10 +5264,12 @@ async fn submit_peer_review(
         return Ok(());
     }
     let submitted_at = times.iter().take(required.max(0) as usize).max().copied();
-    let (_, post_manually) = gw12::assignment_due_and_post_manually(pool, pr_sub_id)
+    let Some((_, post_manually)) = gw12::assignment_due_and_post_manually(pool, pr_sub_id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: CreateStudentSubmissionComment peer review sub assignment"))?;
+    else {
+        return Ok(());
+    };
     let ek = crate::routes::submissions::sub_encryption_key(&req.call)?.to_string();
     let opts = sg::SubmitHomeworkOpts {
         submission_type: Some("peer_review"),
@@ -4633,6 +5292,6 @@ async fn submit_peer_review(
     };
     let res = crate::routes::modules::module_action::with_module_actions(&req.call.ctx, sg::submit_homework(pool, pr_sub_id, assessor_id, &opts, now))
         .await?
-        .map_err(|_| Fallback::after_write(Fallback("graphql: CreateStudentSubmissionComment peer review submit_homework")))?;
+        .map_err(|_| Fallback::AFTER_WRITE)?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await
 }
