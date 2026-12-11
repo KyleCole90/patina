@@ -16,7 +16,6 @@ use canvas_db::feature_flags::ContextRef;
 use canvas_db::modules_html_rows as mhdb;
 use canvas_db::modules_rows as mdb;
 use canvas_db::page_env_store as pedb;
-use canvas_db::unported;
 use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
@@ -334,9 +333,6 @@ async fn progressions_page(mut req: Req, raw_course: String) -> Result<Response,
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
-    if unported::account_notifications(pool).await? {
-        return Err(Fallback("progressions global announcements"));
-    }
     let ctx = CourseShell::load(&req, &shell, cid, PROGRESSIONS_RIGHTS).await?;
     if !ctx.can("read") {
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
@@ -789,9 +785,6 @@ async fn index_page(
         return login_redirect::unauthorized_to_login(&req, cookie_header.as_deref()).map(login_redirect::no_cache);
     };
     let pool = req.ctx.app.db.default_pool();
-    if unported::account_notifications(pool).await? {
-        return Err(Fallback("context_modules#index global announcements"));
-    }
     let Some(course_row) = mdb::find_course(pool, cid).await? else {
         return Err(Fallback::NOT_FOUND);
     };
@@ -1043,6 +1036,17 @@ async fn index_build<'a>(
     } else {
         Value::Null
     };
+    // `usage_rights` is an AR object when `js_env` stringifies ids, so its ids stay numbers
+    let usage_rights_paths: Vec<String> = module_file_details
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| v.pointer("/content_details/usage_rights").is_some())
+        .map(|(k, _)| format!("MODULE_FILE_DETAILS.{k}.content_details.usage_rights"))
+        .collect();
+    if course_home && !usage_rights_paths.is_empty() {
+        return Err(Fallback("course home module_file_details usage_rights"));
+    }
 
     let assign_to_tags =
         account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
@@ -1719,6 +1723,7 @@ async fn index_build<'a>(
         content,
         student_view_button,
         csp,
+        raw_env_paths: usage_rights_paths,
         ..Page::default()
     });
     Ok(IndexOutcome::Page(page, Some(effects)))
@@ -2141,14 +2146,16 @@ async fn build_module_file_details(
         let Some(att) = atts.get(&cid) else {
             continue;
         };
-        if att.usage_rights_id.is_some() {
-            return Err(Fallback("module_file_details attachment usage_rights"));
-        }
         let folder = att.folder_id.and_then(|fid| folders.get(&fid));
         let locked = att.locked == Some(true) || folder.is_some_and(|f| f.locked == Some(true));
         let hidden = att.file_state.as_deref() == Some("hidden")
             || folder.is_some_and(|f| f.hidden == Some(true));
         let mut details = Map::new();
+        // `details[:usage_rights] = attachment.usage_rights`, with its JSON root
+        if let Some(raw) = att.usage_rights_json.as_deref() {
+            let ur: Value = serde_json::from_str(raw).map_err(crate::api::raised::db_err)?;
+            details.insert("usage_rights".into(), json!({ "usage_rights": ur }));
+        }
         if locked {
             details.insert("locked".into(), Value::Bool(true));
         }

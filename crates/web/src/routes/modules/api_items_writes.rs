@@ -349,19 +349,8 @@ pub(super) async fn create_action(
             });
             continue;
         }
+        let (kind, resolved_asset) = super::add_item::submittable(pool, kind, resolved_asset).await?;
         if let Some(a) = &resolved_asset {
-            if kind == "assignment"
-                && a.submission_types.as_deref().is_some_and(|s| {
-                    s.contains("online_quiz")
-                        || s.contains("discussion_topic")
-                        || s.contains("wiki_page")
-                })
-            {
-                return Err(Fallback("module_items_api create submittable_object"));
-            }
-            if a.workflow_state == "deleted" {
-                return Err(Fallback("module_items_api create deleted content"));
-            }
             // `update_module_item_submissions`: the tag joins a module with overrides
             if has_overrides {
                 let content_type = match kind.as_str() {
@@ -413,6 +402,8 @@ pub(super) async fn create_action(
 
         let workflow_state = match (&resolved_asset, kind.as_str()) {
             (None, _) => "unpublished",
+            // `ContentTag.asset_workflow_state`: a deleted page, quiz or topic
+            (Some(a), _) if a.workflow_state == "deleted" => "deleted",
             (Some(a), "assignment") => {
                 if a.workflow_state == "published" {
                     "active"
@@ -611,7 +602,7 @@ pub(super) async fn create_action(
                 if let Some(ls) = &link_settings {
                     mdb::set_tag_link_settings_conn(&mut tx, tag_id, ls).await?;
                 }
-                pace_saves.push(SavedTag { id: tag_id, deleted: false, position_changed: true });
+                pace_saves.push(SavedTag { id: tag_id, deleted: workflow_state == "deleted", position_changed: true });
                 if let Some(t) = tbl {
                     mdb::mark_could_be_locked_conn(&mut tx, t, &[content_id]).await?;
                 }
@@ -620,7 +611,7 @@ pub(super) async fn create_action(
                         mdb::tag_insert_at(&mut tx, cm.id, tag_id, Some(init_pos), pos, now)
                             .await?;
                         // `insert_at`'s `update_attribute` saves the tag again
-                        pace_saves.push(SavedTag { id: tag_id, deleted: false, position_changed: true });
+                        pace_saves.push(SavedTag { id: tag_id, deleted: workflow_state == "deleted", position_changed: true });
                     }
                     mdb::touch_context_modules_conn(&mut tx, &[cm.id], now).await?;
                     mdb::touch_course_conn(&mut tx, course.id, now).await?;

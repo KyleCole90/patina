@@ -4145,6 +4145,36 @@ pub async fn add_item_asset(
     sqlx::query_as(sql).bind(course_id).bind(id).fetch_optional(pool).await
 }
 
+/// `Assignment#submittable_object` for `submission_types` (`has_one :quiz`,
+/// `:discussion_topic` (root topics by `created_at`), `:wiki_page`), as the
+/// item kind it stands in as. Deleted rows count: the associations have no scope.
+pub async fn submittable_asset(
+    pool: &PgPool,
+    assignment_id: i64,
+    submission_types: Option<&str>,
+) -> Result<Option<(&'static str, AddItemAsset)>, sqlx::Error> {
+    let (kind, sql) = match submission_types {
+        Some("online_quiz") => (
+            "quiz",
+            "SELECT id, title, workflow_state, NULL::text AS submission_types FROM public.quizzes \
+             WHERE assignment_id = $1 LIMIT 1",
+        ),
+        Some("discussion_topic") => (
+            "discussion_topic",
+            "SELECT id, title, workflow_state, NULL::text AS submission_types FROM public.discussion_topics \
+             WHERE assignment_id = $1 AND root_topic_id IS NULL ORDER BY created_at LIMIT 1",
+        ),
+        Some("wiki_page") => (
+            "wiki_page",
+            "SELECT id, title, workflow_state, NULL::text AS submission_types FROM public.wiki_pages \
+             WHERE assignment_id = $1 LIMIT 1",
+        ),
+        _ => return Ok(None),
+    };
+    let row: Option<AddItemAsset> = sqlx::query_as(sql).bind(assignment_id).fetch_optional(pool).await?;
+    Ok(row.map(|r| (kind, r)))
+}
+
 /// `content_tags.not_deleted.pluck(:position)` for one module.
 pub async fn module_tag_positions(pool: &PgPool, module_id: i64) -> Result<Vec<i32>, sqlx::Error> {
     sqlx::query_scalar(

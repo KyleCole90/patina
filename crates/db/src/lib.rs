@@ -160,6 +160,7 @@ pub mod graphql_w12_inbox;
 pub mod graphql_reads;
 pub mod graphql_notif_prefs;
 pub mod notify_store;
+pub mod observer_grade_alerts;
 pub mod media_services_rows;
 pub mod conference_extra_rows;
 pub mod media_objects_rows;

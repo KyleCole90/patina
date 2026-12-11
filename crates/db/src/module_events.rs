@@ -62,6 +62,8 @@ pub enum ModuleEvent {
     ConditionalRelease { assignment_id: i64, submission_id: i64, user_id: i64, score: Option<f64> },
     /// Pre-planned `Submission Graded` or `Submission Grade Changed` notification.
     GradeNotification(Box<GradeNotificationEvent>),
+    /// `Submission#create_alert` or `#create_alert_on_post`: observer grade alerts.
+    GradeAlert(Box<crate::observer_grade_alerts::GradeAlert>),
 }
 
 tokio::task_local! {

@@ -237,6 +237,8 @@ pub struct Page {
     /// `ENV` keys whose values skip `stringify_ids` (`ENV.ALERTS`); a dotted key names a
     /// nested value (`DISCUSSION_TOPIC.ATTRIBUTES.ungraded_discussion_overrides`).
     pub raw_env_keys: Vec<&'static str>,
+    /// [`Page::raw_env_keys`] built at runtime (`MODULE_FILE_DETAILS.<tag id>.x`).
+    pub raw_env_paths: Vec<String>,
     /// `layout: "layouts/bare"`: `_head`, `<body class="bare-layout">`, the
     /// content, `_foot`.
     pub bare: bool,

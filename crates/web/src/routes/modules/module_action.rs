@@ -40,7 +40,7 @@ where
     F: std::future::Future<Output = Result<T, E>>,
 {
     let base = crate::notifications::base_url(ctx);
-    with_module_actions_inner(ActionEnv::from(ctx), &base, f).await
+    with_module_actions_inner(ActionEnv::from(ctx), &base, Some(ctx), f).await
 }
 
 /// [`with_module_actions`] without a `Ctx`.
@@ -48,17 +48,22 @@ pub(crate) async fn with_module_actions_env<T, E, F>(env: ActionEnv<'_>, f: F) -
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
-    with_module_actions_inner(env, "http://localhost", f).await
+    with_module_actions_inner(env, "http://localhost", None, f).await
 }
 
-async fn with_module_actions_inner<T, E, F>(env: ActionEnv<'_>, base: &str, f: F) -> Result<Result<T, E>, Fallback>
+async fn with_module_actions_inner<T, E, F>(
+    env: ActionEnv<'_>,
+    base: &str,
+    req: Option<&Ctx>,
+    f: F,
+) -> Result<Result<T, E>, Fallback>
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
     let (out, events) = ev::collect(f).await;
     if out.is_ok() {
         // `f` wrote: Rails must not redo it
-        run_events_with_base(env, base, &events).await.map_err(Fallback::after_write)?;
+        run_events_with_base(env, base, req, &events).await.map_err(Fallback::after_write)?;
     }
     Ok(out)
 }
@@ -66,11 +71,17 @@ where
 /// `assignment.context_module_action(user, action, points)` for each event, in order.
 // write-safety-answered: run only by `with_module_actions_env`, after its write
 pub(crate) async fn run_events(ctx: ActionEnv<'_>, events: &[ModuleEvent]) -> Result<(), Fallback> {
-    run_events_with_base(ctx, "http://localhost", events).await
+    run_events_with_base(ctx, "http://localhost", None, events).await
 }
 
 // write-safety-answered: run only by `with_module_actions_inner`, after its write
-async fn run_events_with_base(ctx: ActionEnv<'_>, base: &str, events: &[ModuleEvent]) -> Result<(), Fallback> {
+/// `req` is the request, when there is one: an observer alert's title uses its locale.
+async fn run_events_with_base(
+    ctx: ActionEnv<'_>,
+    base: &str,
+    req: Option<&Ctx>,
+    events: &[ModuleEvent],
+) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
     for e in events {
         match e {
@@ -90,6 +101,7 @@ async fn run_events_with_base(ctx: ActionEnv<'_>, base: &str, events: &[ModuleEv
             ModuleEvent::ConditionalRelease { assignment_id, submission_id, user_id, score } => {
                 queue_conditional_release_handler(ctx, *assignment_id, *submission_id, *user_id, *score).await?;
             }
+            ModuleEvent::GradeAlert(alert) => create_grade_alerts(ctx, req, alert).await?,
             ModuleEvent::GradeNotification(ev) => {
                 crate::notifications::send_grade_notification(
                     ctx.app,
@@ -101,6 +113,46 @@ async fn run_events_with_base(ctx: ActionEnv<'_>, base: &str, events: &[ModuleEv
                 .await?;
             }
         }
+    }
+    Ok(())
+}
+
+/// `create_assignment_grade_alerts`: an `ObserverAlert` for each threshold the
+/// score passed, titled in the request's `I18n.locale`.
+// write-safety-answered: run only by `with_module_actions_inner`, after its write
+async fn create_grade_alerts(
+    env: ActionEnv<'_>,
+    req: Option<&Ctx>,
+    alert: &canvas_db::observer_grade_alerts::GradeAlert,
+) -> Result<(), Fallback> {
+    use canvas_db::observer_grade_alerts as oga;
+    let pool = env.app.db.default_pool();
+    let passed = oga::passed_thresholds(pool, alert).await?;
+    if passed.is_empty() {
+        return Ok(());
+    }
+    let Some((asg_title, course_code, course_locale, account_id)) = oga::names(pool, alert.assignment_id).await? else {
+        return Ok(());
+    };
+    let locale = match req {
+        Some(ctx) => {
+            crate::api::locale::infer(ctx, crate::api::locale::Context::Course(course_locale.as_deref(), account_id)).await?
+        }
+        // a tool's service call grades as the tool (`autograded?`), which makes no alerts
+        None => "en".to_string(),
+    };
+    let title = crate::i18n::t_inferred(
+        &locale,
+        "Assignment graded: %{grade} on %{assignment_name} in %{course_code}",
+        &[
+            ("grade", alert.grade.as_deref().unwrap_or("")),
+            ("assignment_name", &asg_title),
+            ("course_code", &course_code),
+        ],
+    );
+    let now = env.clock.now_naive();
+    for (id, observer, ty) in &passed {
+        oga::create(pool, alert, (*id, *observer, ty), &title, now).await?;
     }
     Ok(())
 }

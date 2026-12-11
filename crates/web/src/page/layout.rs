@@ -551,7 +551,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let raw: Vec<(&str, Value)> = page
         .raw_env_keys
         .iter()
-        .filter_map(|&k| js_env.pointer(&format!("/{}", k.replace('.', "/"))).map(|v| (k, v.clone())))
+        .copied()
+        .chain(page.raw_env_paths.iter().map(String::as_str))
+        .filter_map(|k| js_env.pointer(&format!("/{}", k.replace('.', "/"))).map(|v| (k, v.clone())))
         .collect();
     env::stringify_ids(&mut js_env);
     // `js_env` returns `{}` for a non-HTML format

@@ -547,10 +547,8 @@ pub(super) async fn plan_asset_rename(
             if page.workflow_state == "deleted" {
                 return Ok(AssetRenamePlan::None);
             }
-            let front = mdb::wiki_front_page_url(pool, wiki_id).await?;
-            if front.is_some() && front == page.url {
-                return Err(Fallback("context_modules#update_item wiki_page front_page"));
-            }
+            // a front page renames like any other: its new url leaves
+            // `wikis.front_page_url` behind, as in Rails
             let base_url = Some(crate::stringex::url_for(&safe))
                 .filter(|u| !u.trim().is_empty())
                 .unwrap_or_else(|| page.url.clone().unwrap_or_else(|| "page".to_string()));

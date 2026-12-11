@@ -196,17 +196,11 @@ pub(crate) async fn add_item_action(
             json!({"error": "Could not find item to tag"}),
         ));
     }
-    if let Some(a) = &asset {
-        if kind == "assignment"
-            && a.submission_types.as_deref().is_some_and(|s| {
-                s.contains("online_quiz") || s.contains("discussion_topic") || s.contains("wiki_page")
-            })
-        {
-            return Err(Fallback("add_item assignment submittable_object"));
-        }
-        if a.workflow_state == "deleted" {
-            return Err(Fallback("add_item deleted content"));
-        }
+    let from_assignment = kind == "assignment";
+    let (kind, asset) = submittable(pool, kind, asset).await?;
+    if from_assignment && kind == "wiki_page" {
+        // the response's `content_details` for a graded page, checked before the write
+        return Err(Fallback("add_item graded wiki_page content_details"));
     }
     // `update_module_item_submissions`: the new tag joins a module with overrides
     let recompute = match (&asset, kind.as_str()) {
@@ -233,6 +227,8 @@ pub(crate) async fn add_item_action(
     };
     let workflow_state = match (&asset, kind.as_str()) {
         (None, _) => "unpublished",
+        // `ContentTag.asset_workflow_state`: a deleted page, quiz or topic
+        (Some(a), _) if a.workflow_state == "deleted" => "deleted",
         (Some(a), "assignment") => if a.workflow_state == "published" { "active" } else { "unpublished" },
         (Some(a), "quiz") => if a.workflow_state == "available" { "active" } else { "unpublished" },
         // `DiscussionTopic#published?`; a delayed announcement isn't
@@ -322,7 +318,7 @@ pub(crate) async fn add_item_action(
     if let Some(ls) = &link_settings {
         mdb::set_tag_link_settings(pool, tag_id, ls).await?;
     }
-    let saved = [super::course_paces::SavedTag { id: tag_id, deleted: false, position_changed: true }];
+    let saved = [super::course_paces::SavedTag { id: tag_id, deleted: workflow_state == "deleted", position_changed: true }];
     super::course_paces::after_tag_saves(pool, &course, &saved, now).await?;
     if kind == "external_url" || is_tool {
         let raw_prefs = mdb::user_preferences_raw(pool, me).await?;
@@ -358,6 +354,22 @@ pub(crate) async fn add_item_action(
             Ok(call.error(ApiError::Status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)))
         }
     }
+}
+
+/// `item = item.submittable_object if item.respond_to?(:submittable_object) && item.submittable_object`:
+/// an assignment's quiz, topic or page is what the tag points at.
+pub(super) async fn submittable(
+    pool: &canvas_db::PgPool,
+    kind: String,
+    asset: Option<mdb::AddItemAsset>,
+) -> Result<(String, Option<mdb::AddItemAsset>), Fallback> {
+    if kind == "assignment"
+        && let Some(a) = &asset
+        && let Some((k, sub)) = mdb::submittable_asset(pool, a.id, a.submission_types.as_deref()).await?
+    {
+        return Ok((k.to_string(), Some(sub)));
+    }
+    Ok((kind, asset))
 }
 
 /// The new tag's stream callbacks on a topic. `clear_stream_items_if_module_is_unpublished`

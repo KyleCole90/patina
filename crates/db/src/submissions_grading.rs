@@ -1301,7 +1301,8 @@ async fn check_guards_besides_notifications(
         .bind(user_ids)
         .fetch_one(pool)
         .await?;
-        if has_alerts {
+        // with a collector, the save pushes the alerts for the web layer to write
+        if has_alerts && !crate::module_events::active() {
             return Err(GradeError::Fallback("grade_student observer alerts"));
         }
     }
@@ -2576,6 +2577,30 @@ async fn save_submission_with_callbacks(
 
     // 11. after_save :delete_ignores
     delete_ignores_after_save(pool, sub).await?;
+
+    // after_save :create_alert (the guards fell back before any write without a collector)
+    if crate::module_events::active() {
+        // `hide_grade_from_student?`
+        let posted = sub.posted_at.is_some();
+        let resubmitted = sub.needs_grading() && sub.grade_matches_current_submission == Some(false);
+        let hidden = if opts.post_manually { !posted } else { (sub.graded() || resubmitted) && !posted };
+        let ctx_type = if asg.parent_assignment_id.is_some() { "SubAssignment" } else { "Assignment" };
+        if let Some(alert) = crate::observer_grade_alerts::on_save(
+            sub.user_id,
+            asg.id,
+            ctx_type,
+            course.id,
+            asg.points_possible,
+            sub.grader_id,
+            before.score,
+            sub.score,
+            sub.grade.as_deref(),
+            sub.graded_at,
+            hidden,
+        ) {
+            crate::module_events::push(crate::module_events::ModuleEvent::GradeAlert(Box::new(alert)));
+        }
+    }
 
     // 12. after_save :create_audit_event!
     if asg.auditable() && opts.audit_grade_changes {
@@ -3909,8 +3934,48 @@ pub async fn post_submissions_guard(pool: &PgPool, assignment_id: i64) -> Result
     .bind(&user_ids)
     .fetch_one(pool)
     .await?;
-    if has_alerts {
+    if has_alerts && !crate::module_events::active() {
         return Err(GradeError::Fallback("post_submissions observer alerts"));
+    }
+    Ok(())
+}
+
+/// `submission.create_alert_on_post if submission.graded?` for each previously
+/// unposted submission, in the order `post_submissions` loaded them.
+async fn alerts_on_post(
+    pool: &PgPool,
+    assignment_id: i64,
+    course_id: i64,
+    prev_unposted_ids: &[i64],
+) -> Result<(), GradeError> {
+    if prev_unposted_ids.is_empty() {
+        return Ok(());
+    }
+    let Some(asg) = load_grading_assignment(pool, assignment_id).await? else {
+        return Ok(());
+    };
+    let Some(pp) = asg.points_possible.filter(|p| *p > 0.0) else {
+        return Ok(());
+    };
+    let ctx_type = if asg.parent_assignment_id.is_some() { "SubAssignment" } else { "Assignment" };
+    for &id in prev_unposted_ids {
+        let Some(sub) = load_submission_by_id(pool, id).await? else { continue };
+        // `graded?`, then `grader_id && !autograded?`
+        if !sub.graded() || sub.grader_id.is_none_or(|g| g < 0) {
+            continue;
+        }
+        crate::module_events::push(crate::module_events::ModuleEvent::GradeAlert(Box::new(
+            crate::observer_grade_alerts::GradeAlert {
+                student_id: sub.user_id,
+                assignment_id,
+                context_type: ctx_type,
+                course_id,
+                grade: sub.grade.clone(),
+                graded_at: sub.graded_at,
+                prev_percentage: None,
+                percentage: sub.score.map(|s| s / pp * 100.0),
+            },
+        )));
     }
     Ok(())
 }
@@ -4007,7 +4072,8 @@ async fn post_submissions_with(
             .bind(&user_ids)
             .fetch_one(pool)
             .await?;
-            if has_alerts {
+            // with a collector, `create_alert_on_post` below pushes the alerts
+            if has_alerts && !crate::module_events::active() {
                 return Err(GradeError::Fallback("post_submissions observer alerts"));
             }
         }
@@ -4018,6 +4084,9 @@ async fn post_submissions_with(
         .bind(now)
         .execute(pool)
         .await?;
+        if crate::module_events::active() {
+            alerts_on_post(pool, assignment_id, course_id, &prev_unposted_ids).await?;
+        }
     }
 
     // `show_stream_items(submissions:)`
