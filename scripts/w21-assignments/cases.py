@@ -2,7 +2,7 @@
 import importlib.util, os
 _spec = importlib.util.spec_from_file_location(
     "timeparse_cases",
-    os.path.join("/scratch/wt/w21-assignments/rust/scripts/timeparse/cases.py"),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "timeparse", "cases.py"),
 )
 _tp = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_tp)

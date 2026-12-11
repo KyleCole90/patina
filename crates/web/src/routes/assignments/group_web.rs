@@ -9,7 +9,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use canvas_db::assignments_store as store;
-use canvas_db::serializer_assignment_rows as adb;
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
@@ -371,10 +370,6 @@ async fn web_update_action(
         return Ok(unauthorized(&call));
     }
 
-    if gp.contains_key("assignment_weighting_scheme") {
-        return Err(Fallback("assignment_groups#update web complex params"));
-    }
-
     let now = call.ctx.clock.now_naive();
     // `assignment_groups#update` has no `can_update_assignment_group?` check
     let active_count = if gp.contains_key("rules") {
@@ -507,12 +502,13 @@ async fn web_destroy_action(
         ..Default::default()
     };
     let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
-    let (can_delete, is_account_admin) = perm
+    let (can_delete, is_account_admin, can_manage_frozen) = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
             let del = p.grants(c, me.map(UserId), "manage_assignments_delete");
             let acct_admin = p.grants(&p.facts.accounts[&AccountId(course.account_id)], me.map(UserId), "manage_grades");
-            (del, acct_admin)
+            let frozen = p.grants(c, me.map(UserId), "manage_frozen_assignments");
+            (del, acct_admin, frozen)
         })
         .await?;
     if !can_delete {
@@ -530,9 +526,19 @@ async fn web_destroy_action(
 
     let mut needs_recompute = false;
     let move_to: Option<i64> = if active_count > 0 {
-        let plugins = adb::active_plugin_names(pool, &["assignment_freezer"]).await?;
-        if !plugins.is_empty() {
-            return Err(Fallback("assignment_group destroy web assignment_freezer"));
+        if store::assignment_freezer_settings(pool).await?.is_some()
+            && (me.is_none() || !can_manage_frozen)
+            && store::group_has_frozen_assignment(pool, course.id, group_id).await?
+        {
+            if !wants_json {
+                let loc = format!("{}/courses/{}/assignments", call.origin, course.id);
+                return Ok(crate::redirect::found(&loc));
+            }
+            let msg = "You can not delete a group with a locked assignment.";
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": { "workflow_state": [{ "attribute": "workflow_state", "type": msg, "message": msg }] } }),
+            ));
         }
         if let Some(raw_target) = call.params.get("move_assignments_to").filter(|s| !s.is_empty()) {
             let tid = parse_id(raw_target, "move_assignments_to")?;
@@ -544,16 +550,7 @@ async fn web_destroy_action(
         } else {
             let ids = store::group_active_assignment_ids(pool, course.id, group_id).await?;
             for &aid in &ids {
-                if store::is_master_course_child_content(pool, "Assignment", aid).await?
-                    || store::assignment_has_submittables_or_tags(pool, aid).await?
-                    || store::assignment_grading_rubric_association_active(pool, aid).await?
-                    || store::assignment_has_conditional_release_rows(pool, aid).await?
-                {
-                    return Err(Fallback("assignment_group destroy web cascading active assignments"));
-                }
-            }
-            for &aid in &ids {
-                store::soft_delete_assignment(pool, aid, Some(group_id), now).await?;
+                super::groups_api::cascade_destroy_assignment(pool, aid, Some(group_id), now).await?;
             }
             store::mark_course_progressions_outdated(pool, course.id).await?;
             needs_recompute = store::course_has_student_enrollments(pool, course.id).await?;

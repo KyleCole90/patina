@@ -316,7 +316,14 @@ pub(super) fn parse_and_validate_rules(
         match nd {
             Param::List(items) => {
                 for item in items {
-                    let s = item.text().ok_or(Fallback("assignment_group non-scalar never_drop"))?;
+                    let s = match item.text() {
+                        Some(t) => t.to_string(),
+                        None => match item {
+                            Param::Null => String::new(),
+                            Param::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+                            other => serde_json::to_string(&super::param_to_json(other)?).unwrap_or_default(),
+                        },
+                    };
                     out.push_str(&format!("never_drop:{s}\n"));
                 }
             }
@@ -369,11 +376,13 @@ fn render_group_row(call: &Call, g: &adb::AssignmentGroup) -> Result<Response, F
     );
     let idata = super::yaml_hash_to_json(g.integration_data.as_deref())?;
     m.insert("integration_data".into(), idata);
+    // `validate_assignment_group_rules` calls `rules_hash(stringify_json_ids: true)`
+    // during save, memoizing `@rules_hash` with stringified `never_drop` elements.
     m.insert(
         "rules".into(),
         Value::Object(canvas_serializers::assignment_group::rules_hash(
             g.rules.as_deref(),
-            call.enc.string_ids,
+            true,
         )),
     );
     Ok(call.json(Value::Object(m)))
@@ -640,6 +649,55 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
     render_group_row(&call, &updated)
 }
 
+/// Parse `PluginSetting` YAML for `assignment_freezer` and evaluate
+/// `Canvas::Plugin.value_to_boolean(settings[attr])`.
+pub(super) fn freezer_attr_enabled(raw_yaml: &str, attr: &str) -> bool {
+    let Ok(val) = canvas_core::yaml::decode(raw_yaml) else {
+        return false;
+    };
+    match val.get(attr) {
+        Some(canvas_core::yaml::Value::Bool(b)) => *b,
+        Some(canvas_core::yaml::Value::Int(i)) => *i == 1,
+        Some(canvas_core::yaml::Value::Str(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "yes" | "y" | "true" | "t" | "on" | "1"
+        ),
+        _ => false,
+    }
+}
+
+/// Cascade-destroy an active assignment (rubrics, conditional release, content tags,
+/// sub-assignments, linked submittables, extra cascades, line items, soft-delete,
+/// and Master Course downstream tag).
+pub(super) async fn cascade_destroy_assignment(
+    pool: &canvas_db::PgPool,
+    aid: i64,
+    group_id: Option<i64>,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let mid = canvas_db::master_courses::content_migration_id(pool, "Assignment", aid).await?;
+    store::destroy_assignment_rubric_associations(pool, aid, now).await?;
+    store::destroy_assignment_conditional_release(pool, aid, now).await?;
+    store::destroy_assignment_content_tags(pool, aid, now).await?;
+    store::destroy_assignment_sub_assignments(pool, aid, now).await?;
+    store::destroy_assignment_linked_submittables(pool, aid, now).await?;
+    store::destroy_assignment_extra_cascades(pool, aid, now).await?;
+    store::soft_delete_assignment_line_items(pool, aid, now).await?;
+    store::soft_delete_assignment(pool, aid, group_id, now).await?;
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "Assignment",
+        aid,
+        mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Assignment,
+        &[],
+        true,
+        now,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn destroy_action(call: Call, raw_course: String, raw_group: String, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
@@ -666,12 +724,13 @@ async fn destroy_action(call: Call, raw_course: String, raw_group: String, lang:
         ..Default::default()
     };
     let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
-    let (can_delete, is_account_admin) = perm
+    let (can_delete, is_account_admin, can_manage_frozen) = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
             let del = p.grants(c, me.map(UserId), "manage_assignments_delete");
             let acct_admin = p.grants(&p.facts.accounts[&AccountId(course.account_id)], me.map(UserId), "manage_grades");
-            (del, acct_admin)
+            let frozen = p.grants(c, me.map(UserId), "manage_frozen_assignments");
+            (del, acct_admin, frozen)
         })
         .await?;
     if !can_delete {
@@ -689,9 +748,17 @@ async fn destroy_action(call: Call, raw_course: String, raw_group: String, lang:
 
     let mut needs_recompute = false;
     let move_to: Option<i64> = if active_count > 0 {
-        let plugins = adb::active_plugin_names(pool, &["assignment_freezer"]).await?;
-        if !plugins.is_empty() {
-            return Err(Fallback("assignment_group destroy assignment_freezer"));
+        if let Some(raw_settings) = store::assignment_freezer_settings(pool).await? {
+            if freezer_attr_enabled(&raw_settings, "assignment_group_id")
+                && (me.is_none() || !can_manage_frozen)
+                && store::group_has_frozen_assignment(pool, course.id, group_id).await?
+            {
+                let msg = "You cannot delete a group with a locked assignment.";
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": { "workflow_state": [{ "attribute": "workflow_state", "type": msg, "message": msg }] } }),
+                ));
+            }
         }
         if let Some(raw_target) = call.params.get("move_assignments_to").filter(|s| !s.is_empty()) {
             let tid = parse_id(raw_target, "move_assignments_to")?;
@@ -701,19 +768,9 @@ async fn destroy_action(call: Call, raw_course: String, raw_group: String, lang:
             needs_recompute = store::course_has_student_enrollments(pool, course.id).await?;
             Some(tid)
         } else {
-            // `dependent: :destroy` on `active_assignments`: each assignment's own destroy
             let ids = store::group_active_assignment_ids(pool, course.id, group_id).await?;
             for &aid in &ids {
-                if store::is_master_course_child_content(pool, "Assignment", aid).await?
-                    || store::assignment_has_submittables_or_tags(pool, aid).await?
-                    || store::assignment_grading_rubric_association_active(pool, aid).await?
-                    || store::assignment_has_conditional_release_rows(pool, aid).await?
-                {
-                    return Err(Fallback("assignment_group destroy cascading active assignments"));
-                }
-            }
-            for &aid in &ids {
-                store::soft_delete_assignment(pool, aid, Some(group_id), now).await?;
+                cascade_destroy_assignment(pool, aid, Some(group_id), now).await?;
             }
             store::mark_course_progressions_outdated(pool, course.id).await?;
             needs_recompute = store::course_has_student_enrollments(pool, course.id).await?;

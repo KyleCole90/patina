@@ -283,10 +283,13 @@ async fn user_index_action(
         .await?;
     let mut visible = can_read_user;
     if !visible && can_view_all_grades {
-        if store::user_has_limited_section_visibility(pool, course.id, me).await? {
-            return Err(Fallback("user_index limited section visibility"));
-        }
-        if store::find_active_course_student(pool, course.id, target_id).await?.is_some() {
+        let allowed = if store::user_has_limited_section_visibility(pool, course.id, me).await? {
+            store::user_shares_active_section_with(pool, course.id, me, target_id).await?
+                && store::find_active_course_student(pool, course.id, target_id).await?.is_some()
+        } else {
+            store::find_active_course_student(pool, course.id, target_id).await?.is_some()
+        };
+        if allowed {
             visible = true;
         }
     }
@@ -652,9 +655,7 @@ async fn outcomes_service_enabled(pool: &canvas_db::PgPool, root_account_id: i64
     if raw.trim().is_empty() || !raw.contains("outcomes") {
         return Ok(false);
     }
-    let Ok(doc) = yaml::decode(&raw) else {
-        return Err(Fallback("account settings yaml parse"));
-    };
+    let doc = crate::api::raised::yaml(&raw)?;
     fn lookup<'a>(v: &'a Y, key: &str) -> Option<&'a Y> {
         match v {
             Y::Hash(entries) | Y::HashWithIndifferentAccess(entries) => entries.iter().find_map(|(k, val)| match k {
@@ -728,27 +729,29 @@ async fn bulk_update_action(call: Call, raw_course: String, lang: Option<String>
                 json!({ "message": "missing assignment id" }),
             ));
         };
-        let id_str = id_param.text().ok_or(Fallback("bulk_update non-scalar id"))?;
+        let Some(id_str) = id_param.text() else {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "missing assignment id" }),
+            ));
+        };
         let aid = parse_id(id_str, "assignment_id")?;
         asg_ids.push(aid);
 
-        let mut entry_pairs = vec![(
-            canvas_jobs::ruby::RubyValue::Str("id".into()),
-            param_to_ruby_value(id_param)?,
-        )];
+        let mut entry_pairs = Vec::new();
+        if let Some(rv) = param_to_ruby_value(id_param) {
+            entry_pairs.push((canvas_jobs::ruby::RubyValue::Str("id".into()), rv));
+        }
         if let Some(Param::List(dates)) = h.get("all_dates") {
             let mut ruby_dates = Vec::with_capacity(dates.len());
             for d in dates {
                 let Param::Hash(dh) = d else {
-                    return Err(Fallback("bulk_update all_dates element"));
+                    continue;
                 };
                 let mut dpairs = Vec::new();
                 for k in ["id", "base", "due_at", "unlock_at", "lock_at"] {
-                    if let Some(v) = dh.get(k) {
-                        dpairs.push((
-                            canvas_jobs::ruby::RubyValue::Str(k.into()),
-                            param_to_ruby_value(v)?,
-                        ));
+                    if let Some(rv) = dh.get(k).and_then(param_to_ruby_value) {
+                        dpairs.push((canvas_jobs::ruby::RubyValue::Str(k.into()), rv));
                     }
                 }
                 ruby_dates.push(canvas_jobs::ruby::RubyValue::Hash(dpairs));
@@ -861,20 +864,20 @@ async fn bulk_update_action(call: Call, raw_course: String, lang: Option<String>
     })))
 }
 
-fn param_to_ruby_value(p: &Param) -> Result<canvas_jobs::ruby::RubyValue, Fallback> {
+fn param_to_ruby_value(p: &Param) -> Option<canvas_jobs::ruby::RubyValue> {
     use canvas_jobs::ruby::RubyValue;
     match p {
-        Param::Null => Ok(RubyValue::Nil),
-        Param::Bool(b) => Ok(RubyValue::Bool(*b)),
-        Param::Str(s) => Ok(RubyValue::Str(s.clone())),
+        Param::Null => Some(RubyValue::Nil),
+        Param::Bool(b) => Some(RubyValue::Bool(*b)),
+        Param::Str(s) => Some(RubyValue::Str(s.clone())),
         Param::Num(s) => {
             if let Ok(i) = s.parse::<i64>() {
-                Ok(RubyValue::Int(i))
+                Some(RubyValue::Int(i))
             } else {
-                Ok(RubyValue::Str(s.clone()))
+                Some(RubyValue::Str(s.clone()))
             }
         }
-        _ => Err(Fallback("bulk_update nested param")),
+        _ => None,
     }
 }
 
@@ -1265,17 +1268,45 @@ async fn no_context_show_non_html(
     // `render body: "endpoint does not support #{request.format.symbol}"`
     let fmt = match suffix {
         api::format::Format::Other(ext) => api::format::mime_symbol(ext),
-        _ if headers
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|a| a.contains("application/json")) =>
-        {
-            "json"
-        }
-        _ => return Err(Fallback("assignments#show non-html format")),
+        _ => accept_mime_symbol(&headers),
     };
     let xhr = headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
     Ok(unsupported_format(fmt, xhr))
+}
+
+/// Map a non-HTML `Accept` header's first media type to Rails' `Mime::Type#symbol`.
+fn accept_mime_symbol(headers: &HeaderMap) -> &'static str {
+    let Some(accept) = api::format::negotiated_accept(headers) else {
+        return "";
+    };
+    let first = accept
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match first.as_str() {
+        "application/json" | "text/x-json" | "application/jsonrequest" => "json",
+        "application/xml" | "text/xml" | "application/x-xml" => "xml",
+        "text/plain" => "text",
+        "text/csv" => "csv",
+        "application/atom+xml" => "atom",
+        "application/rss+xml" => "rss",
+        "text/javascript" | "application/javascript" | "application/x-javascript" => "js",
+        "text/css" => "css",
+        "text/calendar" => "ics",
+        "text/yaml" | "application/x-yaml" | "application/yaml" => "yaml",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "image/png" => "png",
+        "image/jpeg" => "jpeg",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        _ => "",
+    }
 }
 
 /// `assignments#show`'s `render body: "endpoint does not support #{request.format.symbol}", status: :bad_request`.
@@ -1532,8 +1563,11 @@ async fn assign_peer_review_action(
     let Some(a) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if store::user_has_limited_section_visibility(pool, course.id, me).await? {
-        return Err(Fallback("assignments#assign_peer_review limited section visibility"));
+    if store::user_has_limited_section_visibility(pool, course.id, me).await?
+        && (!store::user_shares_active_section_with(pool, course.id, me, reviewer_id).await?
+            || !store::user_shares_active_section_with(pool, course.id, me, reviewee_id).await?)
+    {
+        return Ok(call.error(ApiError::NotFound));
     }
     let Some(_reviewer) = store::find_active_course_student(pool, course.id, reviewer_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -1681,7 +1715,11 @@ async fn tool_launch_action(
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     let pool = preq.ctx.app.db.default_pool();
     let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
-        return Err(Fallback("assignments#tool_launch missing assignment"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(
+            "Course",
+            course_id,
+            Some("assignments"),
+        )));
     };
     let has_tool_tag = asg.submission_types.as_deref() == Some("external_tool")
         && canvas_db::lti_rows::find_assignment_external_tool_tag(pool, asg_id)
@@ -2023,10 +2061,7 @@ async fn assignment_copy_title(
     };
     let mut search = base.clone();
     search.pop();
-    if search.contains(['%', '_', '\\']) {
-        return Err(Fallback("duplicate copy title LIKE pattern"));
-    }
-    let titles = canvas_db::modules_rows::active_assignment_titles_starting_with(pool, course_id, &search).await?;
+    let titles = store::active_assignment_titles_starting_with_escaped(pool, course_id, &search).await?;
     let taken: HashSet<String> = titles.iter().map(|t| normalize_title(t)).collect();
     if !taken.contains(&normalize_title(&potential)) {
         return Ok(potential);

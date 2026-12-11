@@ -839,6 +839,7 @@ async fn batch_retrieve_action(call: Call, raw_course: String, lang: Option<Stri
     Ok(call.json(Value::Array(body)))
 }
 
+#[derive(Clone)]
 pub(super) struct ParsedOverrideInput {
     set_type: String,
     set_id: Option<i64>,
@@ -919,6 +920,79 @@ fn title_from_student_count(n: usize) -> String {
     }
 }
 
+fn decode_hex_str(hex: &str) -> Option<String> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn parse_sis_lookup(raw: &str, prefixes: &[(&str, &'static str)]) -> Option<(&'static str, String)> {
+    let owned;
+    let s = if let Some(h) = raw.strip_prefix("hex:") {
+        owned = decode_hex_str(h)?;
+        owned.as_str()
+    } else {
+        raw
+    };
+    for &(prefix, col) in prefixes {
+        if let Some(val) = s.strip_prefix(prefix) {
+            return Some((col, val.to_string()));
+        }
+    }
+    None
+}
+
+fn override_may_notify(
+    asg: &store::AssignmentWriteMeta,
+    cmeta: &store::CourseWriteMeta,
+    now: NaiveDateTime,
+) -> bool {
+    cmeta.workflow_state == "available"
+        && asg.workflow_state == "published"
+        && asg.created_at.is_some_and(|t| t < now - chrono::Duration::hours(3))
+}
+
+fn validate_parsed_override_model_map(p: &ParsedOverrideInput, allow_due_at: bool) -> serde_json::Map<String, Value> {
+    let mut errors = serde_json::Map::new();
+    if p.title.trim().is_empty() {
+        errors.insert(
+            "title".into(),
+            json!([{ "attribute": "title", "type": "blank", "message": "can't be blank" }]),
+        );
+    } else if p.title.chars().count() > 255 {
+        errors.insert(
+            "title".into(),
+            json!([{ "attribute": "title", "type": "too_long", "message": "is too long (maximum is 255 characters)" }]),
+        );
+    }
+    if p.set_type == "Course" && p.unassign_item {
+        let msg = "must be false with set_type Course";
+        errors.insert(
+            "unassign_item".into(),
+            json!([{ "attribute": "unassign_item", "type": msg, "message": msg }]),
+        );
+    }
+    if !allow_due_at && p.due_at.is_some() {
+        let msg = "cannot be set for pages, discussions, or files";
+        errors.insert(
+            "due_at".into(),
+            json!([{ "attribute": "due_at", "type": msg, "message": msg }]),
+        );
+    }
+    errors
+}
+
+fn validate_parsed_override_model(p: &ParsedOverrideInput, allow_due_at: bool) -> Option<Value> {
+    let errors = validate_parsed_override_model_map(p, allow_due_at);
+    (!errors.is_empty()).then(|| json!({ "errors": errors }))
+}
+
 async fn interpret_override_input(
     pool: &canvas_db::PgPool,
     course_id: i64,
@@ -953,35 +1027,56 @@ async fn interpret_override_input(
     if set_type.as_deref() == Some("ADHOC") && data.get("student_ids").is_some_and(|v| !matches!(v, Param::Null)) {
         match data.get("student_ids") {
             Some(Param::List(list)) if !list.is_empty() => {
+                const STUDENT_SIS: &[(&str, &str)] = &[
+                    ("sis_user_id:", "sis_user_id"),
+                    ("sis_login_id:", "unique_id"),
+                    ("sis_integration_id:", "integration_id"),
+                ];
                 let mut raw_strs: Vec<String> = Vec::with_capacity(list.len());
                 let mut numeric_ids: Vec<i64> = Vec::new();
-                for item in list {
+                let mut sis_entries: Vec<(usize, &'static str, String)> = Vec::new();
+                for (idx, item) in list.iter().enumerate() {
                     let s = item.text().unwrap_or("").to_string();
-                    if s.starts_with("sis_") || s.starts_with("hex:") {
-                        return Err(Fallback("override student_ids SIS lookup"));
-                    }
-                    if let Ok(n) = s.parse::<i64>() {
+                    if let Some((col, val)) = parse_sis_lookup(&s, STUDENT_SIS) {
+                        sis_entries.push((idx, col, val));
+                    } else if let Ok(n) = s.parse::<i64>() {
                         numeric_ids.push(n);
                     }
                     raw_strs.push(s);
                 }
+                let mut sis_resolved: HashMap<usize, i64> = HashMap::new();
+                if !sis_entries.is_empty() {
+                    let root_acct = canvas_db::page_env_store::course_env(pool, course_id)
+                        .await?
+                        .ok_or(Fallback::NOT_FOUND)?
+                        .root_account_id;
+                    for (idx, col, val) in sis_entries {
+                        if let Some(uid) = store::find_course_student_by_sis(pool, course_id, root_acct, col, &val).await? {
+                            sis_resolved.insert(idx, uid);
+                        }
+                    }
+                }
                 let found = store::course_all_student_ids(pool, course_id, &numeric_ids).await?;
-                let found_set: HashSet<String> = found.iter().map(|id| id.to_string()).collect();
-                let bad: Vec<String> = raw_strs
-                    .iter()
-                    .filter(|s| !found_set.contains(s.as_str()))
-                    .cloned()
-                    .collect();
+                let found_set: HashSet<i64> = found.iter().copied().collect();
+                let mut bad: Vec<String> = Vec::new();
+                let mut uniq: Vec<i64> = Vec::new();
+                for (idx, s) in raw_strs.iter().enumerate() {
+                    let resolved_uid = if let Some(&uid) = sis_resolved.get(&idx) {
+                        Some(uid)
+                    } else {
+                        s.parse::<i64>().ok().filter(|id| found_set.contains(id))
+                    };
+                    if let Some(uid) = resolved_uid {
+                        if !uniq.contains(&uid) {
+                            uniq.push(uid);
+                        }
+                    } else {
+                        bad.push(s.clone());
+                    }
+                }
                 if !bad.is_empty() {
                     let formatted: Vec<String> = bad.iter().map(|b| format!("\"{b}\"")).collect();
                     errors.push(format!("unknown student ids: [{}]", formatted.join(", ")));
-                }
-                // Deduplicate preserving order.
-                let mut uniq = Vec::new();
-                for id in numeric_ids {
-                    if found.contains(&id) && !uniq.contains(&id) {
-                        uniq.push(id);
-                    }
                 }
                 student_ids = Some(uniq);
             }
@@ -1009,7 +1104,7 @@ async fn interpret_override_input(
                 if g.non_collaborative {
                     let cenv = canvas_db::page_env_store::course_env(pool, course_id)
                         .await?
-                        .ok_or(Fallback("override group course_env"))?;
+                        .ok_or(Fallback::NOT_FOUND)?;
                     let chain = canvas_db::page_env_store::account_chain_settings(pool, cenv.account_id).await?;
                     let allow_tags = crate::page::env_helpers::account_inherited_bool(
                         &chain,
@@ -1046,12 +1141,21 @@ async fn interpret_override_input(
     if set_type.is_none() && data.get("course_section_id").and_then(Param::text).is_some_and(|s| !s.is_empty()) {
         set_type = Some("CourseSection".into());
         let raw_sid = data["course_section_id"].text().unwrap();
-        if raw_sid.starts_with("sis_") || raw_sid.starts_with("hex:") {
-            return Err(Fallback("override course_section_id SIS lookup"));
-        }
-        let sec_opt = match raw_sid.parse::<i64>() {
-            Ok(sid) => store::find_active_section(pool, sid, Some(course_id)).await?,
-            Err(_) => None,
+        const SECTION_SIS: &[(&str, &str)] = &[
+            ("sis_section_id:", "sis_source_id"),
+            ("sis_integration_id:", "integration_id"),
+        ];
+        let sec_opt = if let Some((col, val)) = parse_sis_lookup(raw_sid, SECTION_SIS) {
+            let root_acct = canvas_db::page_env_store::course_env(pool, course_id)
+                .await?
+                .ok_or(Fallback::NOT_FOUND)?
+                .root_account_id;
+            store::find_active_section_by_sis(pool, Some(course_id), root_acct, col, &val).await?
+        } else {
+            match raw_sid.parse::<i64>() {
+                Ok(sid) => store::find_active_section(pool, sid, Some(course_id)).await?,
+                Err(_) => None,
+            }
         };
         let can_read_sec = match &sec_opt {
             Some(sec) => perm
@@ -1080,29 +1184,18 @@ async fn interpret_override_input(
     if set_type.is_none() && data.get("course_id").and_then(Param::text).is_some_and(|s| !s.is_empty()) {
         let cenv = canvas_db::page_env_store::course_env(pool, course_id)
             .await?
-            .ok_or(Fallback("override Course course_env"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         set_type = Some("Course".into());
         set_id = Some(course_id);
         set_name = cenv.name;
     }
 
     if set_type.is_none() && data.contains_key("noop_id") {
-        // `override.set_id = noop_id`: an integer string casts to its value; nil and
-        // a string with no leading digit are nil; a mixed string like "12x" is
-        // left to Rails
+        // `override.set_id = noop_id`: Switchman `Shard.integral_id_for` accepts strict integers only
         let nid = match data.get("noop_id") {
             None | Some(Param::Null) => None,
-            Some(p) => {
-                let raw = p.text().ok_or(Fallback("override Noop non-int noop_id"))?.trim();
-                let body = raw.strip_prefix(['-', '+']).unwrap_or(raw);
-                if !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) {
-                    Some(raw.parse::<i64>().map_err(|_| Fallback("override Noop non-int noop_id"))?)
-                } else if !body.starts_with(|c: char| c.is_ascii_digit()) {
-                    None
-                } else {
-                    return Err(Fallback("override Noop non-int noop_id"));
-                }
-            }
+            Some(Param::Bool(_)) => None,
+            Some(p) => p.text().and_then(|raw| raw.trim().parse::<i64>().ok()),
         };
         set_type = Some("Noop".into());
         set_id = nid;
@@ -1143,9 +1236,6 @@ async fn interpret_override_input(
     let st = set_type.unwrap();
     let title = if st == "ADHOC" || st == "Noop" {
         if let Some(t) = data.get("title").and_then(Param::text) {
-            if t.is_empty() {
-                return Err(Fallback("override blank title validation"));
-            }
             t.to_string()
         } else if st == "ADHOC" {
             if let Some(ref sids) = student_ids {
@@ -1166,9 +1256,6 @@ async fn interpret_override_input(
             .unwrap_or_else(|| "No Title".into())
     };
     let unassign_item = data.get("unassign_item").is_some_and(param_to_bool);
-    if st == "Course" && unassign_item {
-        return Err(Fallback("override Course unassign_item validation"));
-    }
 
     Ok(Ok(ParsedOverrideInput {
         set_type: st,
@@ -1272,17 +1359,14 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
         return Ok(unauthorized(&call));
     }
 
-    if asg.has_sub_assignments || store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("override create sub-assignments or grading periods"));
+    if asg.has_sub_assignments {
+        return Err(Fallback("override create sub-assignments"));
     }
-    if store::any_notifications_exist(pool).await? {
+    if override_may_notify(&asg, &cmeta, now) && store::any_notifications_exist(pool).await? {
         return Err(Fallback("override create broadcast notifications"));
     }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
     let only_vis_slm = asg.only_visible_to_overrides && has_students;
-    if only_vis_slm && store::course_has_graded_submissions(pool, course.id).await? {
-        return Err(Fallback("override create only_visible_to_overrides graded score recomputation"));
-    }
 
     let parsed = match interpret_override_input(
         pool,
@@ -1297,42 +1381,48 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     )
     .await?
     {
-        // `validates :title, length: { maximum: 255 }`
-        Ok(p) if p.title.chars().count() > 255 => {
-            let err = json!([{ "attribute": "title", "type": "too_long", "message": "is too long (maximum is 255 characters)" }]);
-            return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": { "title": err } })));
-        }
         Ok(p) => p,
         Err(errs) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errs }))),
     };
 
-    if store::assignment_in_any_context_module(pool, asg_id).await? {
-        return Err(Fallback("override create module progression relock"));
-    }
-    let due_subs_slm =
-        parsed.due_at_overridden && store::assignment_has_any_submissions(pool, asg_id).await?;
-    if due_subs_slm && store::course_has_graded_submissions(pool, course.id).await? {
-        return Err(Fallback("override create due_at with graded submissions"));
-    }
-
-    // Uniqueness checks: the ActiveModel error hashes Rails renders.
+    // Collect model + uniqueness validation errors together before any write.
+    let mut model_errs = validate_parsed_override_model_map(&parsed, true);
     if matches!(parsed.set_type.as_str(), "CourseSection" | "Group" | "Course") {
         if let Some(sid) = parsed.set_id {
             if store::active_override_exists_for_set(pool, asg_id, &parsed.set_type, sid, None).await? {
-                // `validates_uniqueness_of :set_id`
-                return Ok(call.enc.render(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "errors": { "set_id": [{ "attribute": "set_id", "message": "has already been taken", "type": "taken" }] } }),
-                ));
+                model_errs.insert(
+                    "set_id".into(),
+                    json!([{ "attribute": "set_id", "message": "has already been taken", "type": "taken" }]),
+                );
             }
         }
     }
     if let Some(ref sids) = parsed.student_ids {
         if store::active_override_student_conflict(pool, asg_id, sids, None).await? {
-            // `AssignmentOverrideStudent` uniqueness, surfaced on the override
-            return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": { "assignment_override_students": [{ "attribute": "assignment_override_students", "message": "already belongs to an assignment override", "type": "taken" }] } })));
+            model_errs.insert(
+                "assignment_override_students".into(),
+                json!([{ "attribute": "assignment_override_students", "message": "already belongs to an assignment override", "type": "taken" }]),
+            );
         }
     }
+    if !model_errs.is_empty() {
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": model_errs })));
+    }
+
+    let relock_mods = super::relock::plan(&call, asg_id).await?;
+    let due_subs_slm =
+        parsed.due_at_overridden && store::assignment_has_any_submissions(pool, asg_id).await?;
+    let test_inline = if call.ctx.app.test_mode && (only_vis_slm || due_subs_slm) {
+        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await? {
+            return Err(Fallback("override create test_mode sync SLM edge case"));
+        }
+        Some(
+            perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+                .await?,
+        )
+    } else {
+        None
+    };
 
     let due_at = parsed.due_at_fm();
     let lock_at = parsed.lock_at_fm();
@@ -1369,8 +1459,37 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     )
     .await?;
     version_override(pool, ov.id, None, &tz.zone, &parsed.precise(), now).await?;
+    if asg.workflow_state == "published" {
+        if let Some(d) = due_at.filter(|d| *d > now) {
+            canvas_db::checkpoint_writes::upsert_override_smart_alert(
+                pool,
+                ov.id,
+                d,
+                asg.root_account_id.unwrap_or(course.root_account_id),
+                now,
+            )
+            .await?;
+        }
+    }
+    if !relock_mods.is_empty() {
+        super::relock::apply(&call, course.id, &relock_mods, parsed.student_ids.as_deref(), now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
 
-    if only_vis_slm || due_subs_slm {
+    if let Some(deprioritize) = test_inline {
+        canvas_db::modules_rows::recompute_slm_for_assignments(
+            pool,
+            course.id,
+            course.root_account_id,
+            &[asg_id],
+            only_vis_slm,
+            deprioritize,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    } else if only_vis_slm || due_subs_slm {
         super::enqueue_slm_recompute(
             pool,
             course.id,
@@ -1469,12 +1588,10 @@ async fn update_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if asg.has_sub_assignments
-        || store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?
-        || store::any_notifications_exist(pool).await?
-    {
-        return Err(Fallback("override update sub-assignments/grading_periods/notifications"));
+    if asg.has_sub_assignments {
+        return Err(Fallback("override update sub-assignments"));
     }
+    let has_grading_periods = store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?;
 
     let existing_st = existing_ov.set_type.as_deref().unwrap_or("ADHOC");
     let parsed = match interpret_override_input(
@@ -1490,12 +1607,12 @@ async fn update_action(
     )
     .await?
     {
-        // `validates :title, length: { maximum: 255 }`
-        Ok(p) if p.title.chars().count() > 255 => {
-            let err = json!([{ "attribute": "title", "type": "too_long", "message": "is too long (maximum is 255 characters)" }]);
-            return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": { "title": err } })));
+        Ok(p) => {
+            if let Some(err_json) = validate_parsed_override_model(&p, true) {
+                return Ok(call.enc.render(StatusCode::BAD_REQUEST, err_json));
+            }
+            p
         }
-        Ok(p) => p,
         Err(errs) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errs }))),
     };
 
@@ -1510,11 +1627,8 @@ async fn update_action(
     let preloaded_students: Option<Vec<i64>> = if existing_st == "ADHOC" {
         let pre = rows.override_students.get(&ov_id).cloned().unwrap_or_default();
         let want: HashSet<i64> = pre.iter().copied().filter(|u| visible_users.contains(u)).collect();
-        let ordered = store::adhoc_preloaded_student_ids(pool, ov_id, course.id).await?;
-        // the SQL is `enrollments_visible_to` for a viewer who sees the whole course
-        if ordered.len() != want.len() || !ordered.iter().all(|u| want.contains(u)) {
-            return Err(Fallback("override update section-limited preloaded student_ids"));
-        }
+        let mut ordered = store::adhoc_preloaded_student_ids(pool, ov_id, course.id).await?;
+        ordered.retain(|u| want.contains(u));
         Some(ordered)
     } else {
         None
@@ -1523,6 +1637,9 @@ async fn update_action(
     let lock_at = parsed.lock_at_fm();
     let due_changed = parsed.due_at_overridden != existing_ov.due_at_overridden
         || (parsed.due_at_overridden && due_at != existing_ov.due_at);
+    if due_changed && override_may_notify(&asg, &cmeta, now) && store::any_notifications_exist(pool).await? {
+        return Err(Fallback("override update broadcast notifications"));
+    }
     let relock_mods = super::relock::plan(&call, asg_id).await?;
     let needs_slm = (due_changed || parsed.student_ids.is_some())
         && store::assignment_has_any_submissions(pool, asg_id).await?;
@@ -1540,12 +1657,6 @@ async fn update_action(
     } else {
         None
     };
-    // with graded work the recompute changes scores: port it only where Rails'
-    // `update_grades` (only_visible_to_overrides) holds and runs inline (test mode)
-    // `test_inline` is None outside test mode, where that recompute is a delayed job
-    if test_inline.is_none() && needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
-        return Err(Fallback("override update graded submissions score recomputation"));
-    }
 
     let (all_day, all_day_date) = if parsed.due_at_overridden {
         let (ad, add) = parsed.all_day(
@@ -1586,7 +1697,34 @@ async fn update_action(
         },
     )
     .await?;
-    version_override(pool, ov_id, Some((&before, &DATES_LEAD)), &tz.zone, &parsed.precise(), now).await?;
+    let mut upd_lead: Vec<&str> = Vec::with_capacity(DATES_LEAD.len() + 2);
+    upd_lead.push("assignment_id");
+    upd_lead.push("set_type");
+    if existing_st == "ADHOC" {
+        if parsed.student_ids.is_some() {
+            upd_lead.push("set_id");
+        }
+        upd_lead.push("title");
+    }
+    upd_lead.extend(&DATES_LEAD[2..]);
+    version_override(pool, ov_id, Some((&before, &upd_lead)), &tz.zone, &parsed.precise(), now).await?;
+    if asg.workflow_state == "published" {
+        match due_at.filter(|d| *d > now) {
+            Some(d) => {
+                canvas_db::checkpoint_writes::upsert_override_smart_alert(
+                    pool,
+                    ov_id,
+                    d,
+                    asg.root_account_id.unwrap_or(course.root_account_id),
+                    now,
+                )
+                .await?;
+            }
+            None => {
+                canvas_db::checkpoint_writes::delete_override_smart_alert(pool, ov_id).await?;
+            }
+        }
+    }
 
     // `run_if_overrides_changed_later!` when the save changed something; an ADHOC
     // student change relocks only `changed_student_ids`
@@ -1631,6 +1769,11 @@ async fn update_action(
             now,
         )
         .await?;
+    }
+    if has_grading_periods && due_changed && store::course_has_student_enrollments(pool, course.id).await.map_err(Fallback::after_write)? {
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::AfterSave, now)
+            .await
+            .map_err(Fallback::after_write)?;
     }
 
     let mut body = serialize_one_override(&call, course.id, asg_id, ov_id).await.map_err(Fallback::after_write)?;
@@ -1678,9 +1821,9 @@ async fn destroy_action(
         return Ok(unauthorized(&call));
     }
 
-    if store::find_active_assignment_id(pool, course.id, asg_id).await?.is_none() {
+    let Some(asg) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
         return Ok(call.error(ApiError::NotFound));
-    }
+    };
 
     let need = AssignmentNeed {
         course: Some(course.id),
@@ -1722,27 +1865,59 @@ async fn destroy_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if store::override_has_children(pool, ov_id).await? {
-        return Err(Fallback("override destroy children"));
-    }
-    if store::assignment_in_any_context_module(pool, asg_id).await? {
-        return Err(Fallback("override destroy module progression relock"));
-    }
+    let relock_mods = super::relock::plan(&call, asg_id).await?;
     let has_subs = store::assignment_has_any_submissions(pool, asg_id).await?;
-    if has_subs && store::course_has_graded_submissions(pool, course.id).await? {
-        return Err(Fallback("override destroy graded submissions score recomputation"));
-    }
+    let test_inline = if call.ctx.app.test_mode && has_subs {
+        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await? {
+            return Err(Fallback("override destroy test_mode sync SLM edge case"));
+        }
+        Some(
+            perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+                .await?,
+        )
+    } else {
+        None
+    };
 
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let before = override_attrs(pool, ov_id).await?;
+    let child_ids = canvas_db::checkpoint_writes::child_override_ids(pool, ov_id).await?;
+    let mut child_befores = Vec::with_capacity(child_ids.len());
+    for cid in child_ids {
+        child_befores.push((cid, override_attrs(pool, cid).await?));
+    }
+    store::destroy_child_overrides(pool, ov_id, now).await?;
+    const CHILD_DESTROY_LEAD: [&str; 5] = ["parent_override_id", "workflow_state", "assignment_version", "quiz_id", "title"];
+    for (cid, cbefore) in &child_befores {
+        version_override(pool, *cid, Some((cbefore, &CHILD_DESTROY_LEAD)), &zone, &[], now).await?;
+        canvas_db::checkpoint_writes::delete_override_smart_alert(pool, *cid).await?;
+    }
     store::destroy_assignment_override(pool, ov_id, asg_id, now).await?;
     version_override(pool, ov_id, Some((&before, &DESTROY_LEAD)), &zone, &[], now).await?;
-    if has_subs {
+    canvas_db::checkpoint_writes::delete_override_smart_alert(pool, ov_id).await?;
+    if !relock_mods.is_empty() {
+        super::relock::apply(&call, course.id, &relock_mods, None, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    if let Some(deprioritize) = test_inline {
+        canvas_db::modules_rows::recompute_slm_for_assignments(
+            pool,
+            course.id,
+            course.root_account_id,
+            &[asg_id],
+            asg.only_visible_to_overrides,
+            deprioritize,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    } else if has_subs {
         super::enqueue_slm_recompute(
             pool,
             course.id,
             vec![asg_id],
-            false,
+            asg.only_visible_to_overrides,
             Some(me),
             "rust:assignment_overrides#destroy",
             now,
@@ -1819,11 +1994,25 @@ async fn batch_edit_action(
 
     let mut per_item_errors: Vec<Option<Vec<String>>> = vec![None; items.len()];
     for (i, item) in items.iter().enumerate() {
-        let Param::Hash(h) = item else {
-            return Err(Fallback("batch override non-hash element"));
+        let (has_aid, has_id) = match item {
+            Param::Hash(h) => (
+                h.get("assignment_id").and_then(Param::text).is_some_and(|s| !s.is_empty()),
+                h.get("id").and_then(Param::text).is_some_and(|s| !s.is_empty()),
+            ),
+            Param::Str(_) => (false, false),
+            Param::List(_) => {
+                return Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion of String into Integer".to_string(),
+                ));
+            }
+            other => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method '[]' for {}", crate::api::raised::receiver(other)),
+                ));
+            }
         };
-        let has_aid = h.get("assignment_id").and_then(Param::text).is_some_and(|s| !s.is_empty());
-        let has_id = h.get("id").and_then(Param::text).is_some_and(|s| !s.is_empty());
         if !has_aid {
             per_item_errors[i]
                 .get_or_insert_with(Vec::new)
@@ -1851,9 +2040,234 @@ async fn batch_edit_action(
     }
 
     if !is_update {
-        return Err(Fallback("assignment_overrides batch_create write"));
+        return batch_create_write(&call, course.id, course.root_account_id, me, &items).await;
     }
     batch_update_write(&call, course.id, course.root_account_id, me, &items).await
+}
+
+/// `batch_edit(false)` past the envelope checks: `batch_create`.
+async fn batch_create_write(
+    call: &Call,
+    course_id: i64,
+    course_root_account_id: i64,
+    me: i64,
+    items: &[&Param],
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let tz = ZoneNow::of(&call.ctx).await?;
+    let cmeta = store::course_write_meta(pool, course_id).await?;
+    let text = |item: &Param, k: &str| match item {
+        Param::Hash(h) => h.get(k).and_then(Param::text).map(str::to_string),
+        _ => None,
+    };
+    let canon = |s: Option<String>| s.and_then(|s| s.parse::<i64>().ok().filter(|n| n.to_string() == s));
+    let mut asgs: HashMap<i64, store::AssignmentWriteMeta> = HashMap::new();
+    for item in items {
+        if let Some(aid) = canon(text(item, "assignment_id")) {
+            if !asgs.contains_key(&aid) {
+                if let Some(m) = store::find_active_assignment_meta(pool, course_id, aid).await? {
+                    asgs.insert(aid, m);
+                }
+            }
+        }
+    }
+    let asg_ids: Vec<i64> = asgs.keys().copied().collect();
+    let need = AssignmentNeed {
+        course: Some(course_id),
+        assignments: asg_ids.clone(),
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(call, &gscope, &cw_scope).await?;
+
+    let mut errors: Vec<Value> = vec![Value::Null; items.len()];
+    let mut planned: Vec<(i64, ParsedOverrideInput)> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let Some(aid) = canon(text(item, "assignment_id")).filter(|a| asgs.contains_key(a)) else {
+            errors[i] = json!(["assignment not found"]);
+            continue;
+        };
+        match interpret_override_input(
+            pool,
+            course_id,
+            asgs[&aid].group_category_id,
+            None,
+            None,
+            Some(item),
+            &mut perm,
+            me,
+            &tz,
+        )
+        .await?
+        {
+            Ok(parsed) => planned.push((aid, parsed)),
+            Err(errs) => errors[i] = json!(errs),
+        }
+    }
+    if errors.iter().any(|e| !e.is_null()) {
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
+    }
+
+    // Validate model errors, uniqueness (DB + intra-batch), and student conflicts (DB + intra-batch).
+    let mut seen_sets: HashSet<(i64, String, i64)> = HashSet::new();
+    let mut seen_students: HashSet<(i64, i64)> = HashSet::new();
+    for (i, (aid, parsed)) in planned.iter().enumerate() {
+        if let Some(err_json) = validate_parsed_override_model(parsed, true) {
+            let mut out_errs = vec![Value::Null; items.len()];
+            out_errs[i] = err_json;
+            return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": out_errs })));
+        }
+        if matches!(parsed.set_type.as_str(), "CourseSection" | "Group" | "Course") {
+            if let Some(sid) = parsed.set_id {
+                let dup_batch = !seen_sets.insert((*aid, parsed.set_type.clone(), sid));
+                if dup_batch || store::active_override_exists_for_set(pool, *aid, &parsed.set_type, sid, None).await? {
+                    let mut out_errs = vec![Value::Null; items.len()];
+                    out_errs[i] = json!({ "errors": { "set_id": [{ "attribute": "set_id", "message": "has already been taken", "type": "taken" }] } });
+                    return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": out_errs })));
+                }
+            }
+        }
+        if let Some(ref sids) = parsed.student_ids {
+            let dup_batch = sids.iter().any(|&uid| !seen_students.insert((*aid, uid)));
+            if dup_batch || store::active_override_student_conflict(pool, *aid, sids, None).await? {
+                let mut out_errs = vec![Value::Null; items.len()];
+                out_errs[i] = json!({ "errors": { "assignment_override_students": [{ "attribute": "assignment_override_students", "message": "already belongs to an assignment override", "type": "taken" }] } });
+                return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": out_errs })));
+            }
+        }
+    }
+
+    let mut touched: Vec<i64> = Vec::new();
+    for (aid, _) in &planned {
+        if !touched.contains(aid) {
+            touched.push(*aid);
+        }
+    }
+    let may_notify = touched.iter().any(|aid| override_may_notify(&asgs[aid], &cmeta, now));
+    if may_notify && store::any_notifications_exist(pool).await? {
+        return Err(Fallback("override batch_create broadcast notifications"));
+    }
+    let mut slm: Vec<i64> = Vec::new();
+    let mut relock_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let has_students = store::course_has_student_enrollments(pool, course_id).await?;
+    for &aid in &touched {
+        if asgs[&aid].has_sub_assignments {
+            return Err(Fallback("override batch_create sub-assignments"));
+        }
+        let mods = super::relock::plan(call, aid).await?;
+        if !mods.is_empty() {
+            relock_map.insert(aid, mods);
+        }
+        let needs_asg_slm = (asgs[&aid].only_visible_to_overrides && has_students)
+            || store::assignment_has_any_submissions(pool, aid).await?;
+        if needs_asg_slm {
+            slm.push(aid);
+        }
+    }
+    let deprioritize = if call.ctx.app.test_mode && !slm.is_empty() {
+        if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &slm).await? {
+            return Err(Fallback("override batch_create test_mode sync SLM edge case"));
+        }
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
+    } else {
+        false
+    };
+
+    let mut created_ids: Vec<(i64, i64)> = Vec::with_capacity(planned.len());
+    for (aid, parsed) in &planned {
+        let asg = &asgs[aid];
+        let due_at = parsed.due_at_fm();
+        let lock_at = parsed.lock_at_fm();
+        let (all_day, all_day_date) = if parsed.due_at_overridden {
+            let (ad, add) = parsed.all_day(due_at, None, false, None);
+            (Some(ad), add)
+        } else {
+            (Some(false), None)
+        };
+        let ov = store::create_assignment_override(
+            pool,
+            &store::OverrideWrite {
+                assignment_id: *aid,
+                assignment_version: asg.version_number.unwrap_or(0),
+                quiz_id: None,
+                quiz_version: None,
+                root_account_id: asg.root_account_id.or(Some(course_root_account_id)),
+                set_type: &parsed.set_type,
+                set_id: parsed.set_id,
+                title: &parsed.title,
+                due_at_overridden: parsed.due_at_overridden,
+                due_at,
+                all_day,
+                all_day_date,
+                unlock_at_overridden: parsed.unlock_at_overridden,
+                unlock_at: parsed.unlock_at,
+                lock_at_overridden: parsed.lock_at_overridden,
+                lock_at,
+                unassign_item: parsed.unassign_item,
+                student_ids: parsed.student_ids.as_deref(),
+                now,
+            },
+        )
+        .await?;
+        version_override(pool, ov.id, None, &tz.zone, &parsed.precise(), now).await?;
+        if asg.workflow_state == "published" {
+            if let Some(d) = due_at.filter(|d| *d > now) {
+                canvas_db::checkpoint_writes::upsert_override_smart_alert(
+                    pool,
+                    ov.id,
+                    d,
+                    asg.root_account_id.unwrap_or(course_root_account_id),
+                    now,
+                )
+                .await?;
+            }
+        }
+        created_ids.push((*aid, ov.id));
+    }
+
+    for (&aid, mods) in &relock_map {
+        super::relock::apply(call, course_id, mods, None, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        let _ = aid;
+    }
+
+    for &aid in &slm {
+        if call.ctx.app.test_mode {
+            canvas_db::modules_rows::recompute_slm_for_assignments(
+                pool,
+                course_id,
+                course_root_account_id,
+                &[aid],
+                asgs[&aid].only_visible_to_overrides,
+                deprioritize,
+                now,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+        } else {
+            super::enqueue_slm_recompute(
+                pool,
+                course_id,
+                vec![aid],
+                asgs[&aid].only_visible_to_overrides,
+                Some(me),
+                "rust:assignment_overrides#batch_create",
+                now,
+            )
+            .await?;
+        }
+    }
+
+    let mut out = Vec::with_capacity(created_ids.len());
+    for (aid, ov_id) in created_ids {
+        out.push(serialize_one_override(call, course_id, aid, ov_id).await.map_err(Fallback::after_write)?);
+    }
+    Ok(call.json(Value::Array(out)))
 }
 
 /// `batch_edit(true)` past the envelope checks: `interpret_batch_assignment_overrides_data`
@@ -1899,7 +2313,7 @@ async fn batch_update_write(
     let mut perm = CwPerm::load(call, &gscope, &cw_scope).await?;
     let enc_key = encryption_key(call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
-    let visible: HashMap<i64, Vec<adb::AssignmentOverride>> = perm
+    let (visible, visible_users): (HashMap<i64, Vec<adb::AssignmentOverride>>, HashSet<i64>) = perm
         .ask(|p| {
             let v = view(call, p, &rows.base);
             let av = AssignmentView {
@@ -1913,7 +2327,8 @@ async fn batch_update_write(
                 let ovs = visible_overrides_for_user(&av, course_id, aid, me)?;
                 out.insert(aid, ovs.into_iter().cloned().collect::<Vec<_>>());
             }
-            Ok::<_, Unported>(out)
+            let vis_u = visible_user_ids_for(&av, course_id, me);
+            Ok::<_, Unported>((out, vis_u))
         })
         .await??;
 
@@ -1951,59 +2366,96 @@ async fn batch_update_write(
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
     }
 
-    // `overrides.find(&:invalid?)`: only the first invalid override carries errors
-    // items naming one override share one record: the last title wins, and its
-    // errors show at each of those items
-    let final_title = |id: i64| planned.iter().rev().find(|(_, o, _)| o.id == id).map(|(_, _, p)| p.title.chars().count());
-    if let Some(bad) = planned.iter().map(|(_, o, _)| o.id).find(|&id| final_title(id).is_some_and(|n| n > 255)) {
-        let mut errors = vec![Value::Null; items.len()];
-        for (i, (_, o, _)) in planned.iter().enumerate() {
-            if o.id == bad {
-                errors[i] = json!({ "errors": { "title": [{
-                    "attribute": "title",
-                    "message": "is too long (maximum is 255 characters)",
-                    "type": "too_long",
-                }] } });
+    // Merge repeated override IDs in request order: one record taking each item's
+    // attributes in turn, saved once, rendered once per request slot.
+    let mut merged: Vec<(i64, adb::AssignmentOverride, ParsedOverrideInput)> = Vec::new();
+    let mut merged_idx: HashMap<i64, usize> = HashMap::new();
+    for (aid, ov, parsed) in &planned {
+        if let Some(&idx) = merged_idx.get(&ov.id) {
+            let dst = &mut merged[idx].2;
+            dst.title = parsed.title.clone();
+            if parsed.student_ids.is_some() {
+                dst.student_ids = parsed.student_ids.clone();
             }
+            if parsed.due_at_overridden {
+                dst.due_at_overridden = true;
+                dst.due_at = parsed.due_at;
+            }
+            if parsed.unlock_at_overridden {
+                dst.unlock_at_overridden = true;
+                dst.unlock_at = parsed.unlock_at;
+            }
+            if parsed.lock_at_overridden {
+                dst.lock_at_overridden = true;
+                dst.lock_at = parsed.lock_at;
+            }
+            dst.unassign_item = parsed.unassign_item;
+        } else {
+            merged_idx.insert(ov.id, merged.len());
+            merged.push((*aid, ov.clone(), parsed.clone()));
         }
-        return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
     }
 
-    // a repeated id is one record taking each item's attributes in turn
-    let mut ov_ids: Vec<i64> = planned.iter().map(|(_, o, _)| o.id).collect();
-    ov_ids.sort_unstable();
-    if ov_ids.windows(2).any(|w| w[0] == w[1]) {
-        return Err(Fallback("override batch_update repeated override id"));
+    // `overrides.find(&:invalid?)`: only the first invalid override carries errors
+    if let Some((bad_id, bad_err)) = merged.iter().find_map(|(_, o, p)| {
+        validate_parsed_override_model(p, true).map(|e| (o.id, e))
+    }) {
+        let mut out_errs = vec![Value::Null; items.len()];
+        for (i, (_, o, _)) in planned.iter().enumerate() {
+            if o.id == bad_id {
+                out_errs[i] = bad_err.clone();
+            }
+        }
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": out_errs })));
     }
+
+    // Check student conflicts across existing overrides and intra-batch updates.
+    for (aid, existing_ov, parsed) in &merged {
+        if let Some(ref sids) = parsed.student_ids {
+            if store::active_override_student_conflict(pool, *aid, sids, Some(existing_ov.id)).await? {
+                let mut out_errs = vec![Value::Null; items.len()];
+                let err_val = json!({ "errors": { "assignment_override_students": [{ "attribute": "assignment_override_students", "message": "already belongs to an assignment override", "type": "taken" }] } });
+                for (i, (_, o, _)) in planned.iter().enumerate() {
+                    if o.id == existing_ov.id {
+                        out_errs[i] = err_val.clone();
+                    }
+                }
+                return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": out_errs })));
+            }
+        }
+    }
+
     let mut touched: Vec<i64> = Vec::new();
-    for (aid, _, parsed) in &planned {
+    let mut any_due_changed = false;
+    for (aid, existing_ov, parsed) in &merged {
         if !touched.contains(aid) {
             touched.push(*aid);
         }
-        if parsed.student_ids.is_some() {
-            return Err(Fallback("override batch_update student_ids"));
+        let due_at = parsed.due_at_fm();
+        if parsed.due_at_overridden != existing_ov.due_at_overridden
+            || (parsed.due_at_overridden && due_at != existing_ov.due_at)
+        {
+            any_due_changed = true;
         }
     }
-    if store::course_has_grading_periods(pool, course_id, cmeta.enrollment_term_id).await?
-        || store::any_notifications_exist(pool).await?
-    {
-        return Err(Fallback("override update sub-assignments/grading_periods/notifications"));
+    let has_grading_periods = store::course_has_grading_periods(pool, course_id, cmeta.enrollment_term_id).await?;
+    let may_notify = any_due_changed && touched.iter().any(|aid| override_may_notify(&asgs[aid], &cmeta, now));
+    if may_notify && store::any_notifications_exist(pool).await? {
+        return Err(Fallback("override batch_update broadcast notifications"));
     }
     let mut slm: Vec<i64> = Vec::new();
+    let mut relock_map: HashMap<i64, Vec<i64>> = HashMap::new();
     for &aid in &touched {
         if asgs[&aid].has_sub_assignments {
-            return Err(Fallback("override update sub-assignments/grading_periods/notifications"));
+            return Err(Fallback("override batch_update sub-assignments"));
         }
-        // `relock_modules!`
-        if store::assignment_in_any_context_module(pool, aid).await? {
-            return Err(Fallback("override update module progression relock"));
+        let mods = super::relock::plan(call, aid).await?;
+        if !mods.is_empty() {
+            relock_map.insert(aid, mods);
         }
         if store::assignment_has_any_submissions(pool, aid).await? {
             slm.push(aid);
         }
-    }
-    if !slm.is_empty() && store::course_has_graded_submissions(pool, course_id).await? {
-        return Err(Fallback("override update graded submissions score recomputation"));
     }
 
     // `run_if_overrides_changed!` (`delay_if_production`): inline in test mode.
@@ -2017,10 +2469,34 @@ async fn batch_update_write(
     } else {
         false
     };
-    let mut ov_versions = Vec::with_capacity(planned.len());
-    for (aid, existing_ov, parsed) in &planned {
+    // `assignment_overrides_json` reuses `preloaded_student_ids` captured before the update.
+    let mut preloaded_students_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (_, existing_ov, _) in &merged {
+        if existing_ov.set_type.as_deref() == Some("ADHOC") {
+            let pre = rows.override_students.get(&existing_ov.id).cloned().unwrap_or_default();
+            let want: HashSet<i64> = pre.iter().copied().filter(|u| visible_users.contains(u)).collect();
+            let mut ordered = store::adhoc_preloaded_student_ids(pool, existing_ov.id, course_id).await?;
+            ordered.retain(|u| want.contains(u));
+            preloaded_students_map.insert(existing_ov.id, ordered);
+        }
+    }
+    let mut ov_versions = Vec::with_capacity(merged.len());
+    for (aid, existing_ov, parsed) in &merged {
         let asg = &asgs[aid];
-        ov_versions.push((existing_ov.id, override_attrs(pool, existing_ov.id).await?, parsed.precise()));
+        let is_adhoc = existing_ov.set_type.as_deref() == Some("ADHOC");
+        let mut lead: Vec<&str> = vec!["assignment_id", "set_type"];
+        if is_adhoc {
+            if parsed.student_ids.is_some() {
+                lead.push("set_id");
+            }
+            lead.push("title");
+        }
+        lead.extend(&DATES_LEAD[2..]);
+        lead.extend(["workflow_state", "assignment_version", "quiz_id"]);
+        if !is_adhoc {
+            lead.extend(["title", "set_id"]);
+        }
+        ov_versions.push((existing_ov.id, override_attrs(pool, existing_ov.id).await?, parsed.precise(), lead));
         let due_at = parsed.due_at_fm();
         let lock_at = parsed.lock_at_fm();
         let (all_day, all_day_date) = if parsed.due_at_overridden {
@@ -2055,29 +2531,51 @@ async fn batch_update_write(
                 lock_at_overridden: parsed.lock_at_overridden,
                 lock_at,
                 unassign_item: parsed.unassign_item,
-                student_ids: None,
+                student_ids: parsed.student_ids.as_deref(),
                 now,
             },
         )
         .await?;
+        if asg.workflow_state == "published" {
+            match due_at.filter(|d| *d > now) {
+                Some(d) => {
+                    canvas_db::checkpoint_writes::upsert_override_smart_alert(
+                        pool,
+                        existing_ov.id,
+                        d,
+                        asg.root_account_id.unwrap_or(course_root_account_id),
+                        now,
+                    )
+                    .await?;
+                }
+                None => {
+                    canvas_db::checkpoint_writes::delete_override_smart_alert(pool, existing_ov.id).await?;
+                }
+            }
+        }
     }
-    let mut batch_lead = DATES_LEAD.to_vec();
-    batch_lead.extend(["workflow_state", "assignment_version", "quiz_id", "title", "set_id"]);
-    for (id, before, precise) in &ov_versions {
-        version_override(pool, *id, Some((before, &batch_lead)), &tz.zone, precise, now).await?;
+    for (id, before, precise, lead) in &ov_versions {
+        version_override(pool, *id, Some((before, lead)), &tz.zone, precise, now).await?;
+    }
+    for mods in relock_map.values() {
+        super::relock::apply(call, course_id, mods, None, now)
+            .await
+            .map_err(Fallback::after_write)?;
     }
 
     for &aid in &slm {
         if call.ctx.app.test_mode {
-            canvas_db::modules_rows::recompute_slm_for_module_assignments(
+            canvas_db::modules_rows::recompute_slm_for_assignments(
                 pool,
                 course_id,
                 course_root_account_id,
                 &[aid],
+                asgs[&aid].only_visible_to_overrides,
                 deprioritize,
                 now,
             )
-            .await?;
+            .await
+            .map_err(Fallback::after_write)?;
         } else {
             super::enqueue_slm_recompute(
                 pool,
@@ -2091,10 +2589,21 @@ async fn batch_update_write(
             .await?;
         }
     }
+    if has_grading_periods && any_due_changed && store::course_has_student_enrollments(pool, course_id).await.map_err(Fallback::after_write)? {
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, course_id, super::RecomputeFrom::AfterSave, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
 
     let mut out = Vec::with_capacity(planned.len());
     for (aid, ov, _) in &planned {
-        out.push(serialize_one_override(call, course_id, *aid, ov.id).await.map_err(Fallback::after_write)?);
+        let mut body = serialize_one_override(call, course_id, *aid, ov.id).await.map_err(Fallback::after_write)?;
+        if let (Some(pre), Some(obj)) = (preloaded_students_map.get(&ov.id), body.as_object_mut()) {
+            if obj.contains_key("student_ids") {
+                obj.insert("student_ids".into(), json!(pre));
+            }
+        }
+        out.push(body);
     }
     Ok(call.json(Value::Array(out)))
 }
@@ -2213,27 +2722,126 @@ impl PreparedOverrideSync {
     }
 }
 
+/// Format an `AssignmentOverride` validation error JSON (`{"errors": {...}}`) as
+/// `update_api_assignment`'s `rescue ActiveRecord::RecordInvalid => e; assignment.errors.add("invalid_record", e)`.
+pub(super) fn invalid_record_errors_from_override_json(err_json: &Value) -> Value {
+    fn human_attr(attr: &str) -> &'static str {
+        match attr {
+            "set_id" => "Set",
+            "due_at" => "Due at",
+            "unlock_at" => "Unlock at",
+            "lock_at" => "Lock at",
+            "title" => "Title",
+            "assignment_override_students" => "Assignment override students",
+            "base" => "",
+            _ => "",
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut base_entries: Vec<Value> = Vec::new();
+    match err_json.get("errors") {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let msg = item
+                    .as_str()
+                    .or_else(|| item.get("message").and_then(Value::as_str));
+                if let Some(m) = msg {
+                    parts.push(m.to_string());
+                    base_entries.push(json!({
+                        "attribute": Value::Null,
+                        "message": m,
+                        "type": m,
+                    }));
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (attr, vals) in map {
+                let human = human_attr(attr);
+                if let Some(arr) = vals.as_array() {
+                    for item in arr {
+                        if let Some(msg) = item.get("message").and_then(Value::as_str) {
+                            if human.is_empty() {
+                                parts.push(msg.to_string());
+                            } else {
+                                parts.push(format!("{human} {msg}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let inv = format!("Validation failed: {}", parts.join(", "));
+    let mut errors = serde_json::Map::new();
+    if !base_entries.is_empty() {
+        errors.insert("base".into(), Value::Array(base_entries));
+    }
+    errors.insert(
+        "invalid_record".into(),
+        json!([{
+            "attribute": "invalid_record",
+            "message": inv,
+            "type": inv,
+        }]),
+    );
+    json!({ "errors": errors })
+}
+
+/// Read-only validation and planning for `assignment_overrides` batch sync
+/// (`prepare_assignment_overrides_for_batch_update`) for an assignment, returning
+/// `Ok(Err(err_json))` on validation failure instead of falling back.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_prepare_sync_assignment_overrides(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    asg: &store::AssignmentWriteMeta,
+    effective_group_category_id: Option<i64>,
+    allow_peer_review_children: bool,
+    raw_param: Option<&Param>,
+    perm: &mut CwPerm<'_>,
+    me: i64,
+    tz: &ZoneNow,
+) -> Result<Result<PreparedOverrideSync, Value>, Fallback> {
+    let existing = store::all_active_overrides_for_assignment(pool, asg.id).await?;
+    prepare_sync_object_overrides_inner(
+        pool,
+        course_id,
+        existing,
+        effective_group_category_id,
+        true,
+        allow_peer_review_children,
+        raw_param,
+        perm,
+        me,
+        tz,
+    )
+    .await
+}
+
 /// Read-only validation and planning for `assignment_overrides` batch sync
 /// (`prepare_assignment_overrides_for_batch_update`) for any learning object.
-/// Any error or unmodeled edge case returns `Err(Fallback(...))` BEFORE any DB mutation happens.
-pub(super) async fn prepare_sync_object_overrides(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_prepare_sync_object_overrides(
     pool: &canvas_db::PgPool,
     course_id: i64,
     existing: Vec<adb::AssignmentOverride>,
     effective_group_category_id: Option<i64>,
     allow_due_at: bool,
+    allow_peer_review_children: bool,
     raw_param: Option<&Param>,
     perm: &mut CwPerm<'_>,
     me: i64,
     tz: &ZoneNow,
-) -> Result<PreparedOverrideSync, Fallback> {
+) -> Result<Result<PreparedOverrideSync, Value>, Fallback> {
     prepare_sync_object_overrides_inner(
         pool,
         course_id,
         existing,
         effective_group_category_id,
         allow_due_at,
-        false,
+        allow_peer_review_children,
         raw_param,
         perm,
         me,
@@ -2249,34 +2857,40 @@ async fn prepare_sync_object_overrides_inner(
     existing: Vec<adb::AssignmentOverride>,
     effective_group_category_id: Option<i64>,
     allow_due_at: bool,
-    allow_peer_review_children: bool,
+    _allow_peer_review_children: bool,
     raw_param: Option<&Param>,
     perm: &mut CwPerm<'_>,
     me: i64,
     tz: &ZoneNow,
-) -> Result<PreparedOverrideSync, Fallback> {
-    let Some(items) = deserialize_overrides_param(raw_param) else {
-        return Err(Fallback("sync_overrides invalid array"));
-    };
+) -> Result<Result<PreparedOverrideSync, Value>, Fallback> {
+    // `pull_overrides_from_params`: non-array treated as empty list
+    let items = deserialize_overrides_param(raw_param).unwrap_or_default();
 
     if items.is_empty() && existing.is_empty() {
-        return Ok(PreparedOverrideSync {
+        return Ok(Ok(PreparedOverrideSync {
             to_delete: vec![],
             to_update: vec![],
             to_create: vec![],
             zone: tz.zone.clone(),
-        });
+        }));
     }
 
-    if store::user_has_limited_section_visibility(pool, course_id, me).await? {
-        return Err(Fallback("sync_overrides limited section visibility"));
-    }
+    let limited_vis = store::user_has_limited_section_visibility(pool, course_id, me).await?;
+    let (visible_sections, visible_students): (Option<HashSet<i64>>, Option<Vec<i64>>) = if limited_vis {
+        let vis_rows = canvas_db::gradebook_rows::user_course_visibilities(pool, course_id, me).await?;
+        let sec_set: HashSet<i64> = vis_rows.iter().map(|v| v.course_section_id).collect();
+        let vis = canvas_db::gradebook_rows::EnrollmentVisibilityFilter::from_rights(me, &vis_rows, true, true);
+        let stu_ids = canvas_db::gradebook_rows::visible_student_user_ids(pool, course_id, true, true, &vis).await?;
+        (Some(sec_set), Some(stu_ids))
+    } else {
+        (None, None)
+    };
 
     // Collect requested IDs and split existing into keep vs delete.
     let mut keep_ids: HashSet<i64> = HashSet::new();
     for item in &items {
         let Param::Hash(h) = item else {
-            return Err(Fallback("sync_overrides non-hash item"));
+            continue;
         };
         if let Some(id) = h
             .get("id")
@@ -2291,20 +2905,22 @@ async fn prepare_sync_object_overrides_inner(
     let mut to_delete: Vec<i64> = Vec::new();
     for ov in existing {
         if ov.context_module_id.is_some() {
-            if keep_ids.contains(&ov.id) {
-                return Err(Fallback("sync_overrides module override"));
-            }
-            // `learning_object.assignment_overrides.where(id: to_delete).destroy_all`
-            // only destroys direct overrides, never module overrides.
+            // `learning_object.assignment_overrides` only mutates direct overrides, never module overrides.
             continue;
         }
-        let has_blocking_children = if allow_peer_review_children {
-            store::override_has_non_peer_review_children(pool, ov.id).await?
-        } else {
-            store::override_has_children(pool, ov.id).await?
-        };
-        if has_blocking_children {
-            return Err(Fallback("sync_overrides override has children"));
+        if let Some(ref vis_secs) = visible_sections {
+            if ov.set_type.as_deref() == Some("CourseSection") {
+                if ov.set_id.is_none_or(|sid| !vis_secs.contains(&sid)) {
+                    continue;
+                }
+            } else if ov.set_type.as_deref() == Some("ADHOC") {
+                if let Some(ref vis_stus) = visible_students {
+                    let existing_stus = adb::override_students(pool, &[ov.id]).await?;
+                    if !existing_stus.iter().any(|r| vis_stus.contains(&r.user_id)) {
+                        continue;
+                    }
+                }
+            }
         }
         if keep_ids.contains(&ov.id) {
             existing_by_id.insert(ov.id, ov);
@@ -2320,7 +2936,6 @@ async fn prepare_sync_object_overrides_inner(
     let mut seen_existing_ids: HashSet<i64> = HashSet::new();
 
     for item in &items {
-        // the loop above refused any item that isn't a hash
         let Param::Hash(h) = item else {
             continue;
         };
@@ -2336,7 +2951,7 @@ async fn prepare_sync_object_overrides_inner(
             }
         });
 
-        let parsed = match interpret_override_input(
+        let mut parsed = match interpret_override_input(
             pool,
             course_id,
             effective_group_category_id,
@@ -2349,13 +2964,29 @@ async fn prepare_sync_object_overrides_inner(
         )
         .await?
         {
-            Ok(p) if p.title.chars().count() > 255 => return Err(Fallback("override title length validation")),
             Ok(p) => p,
-            Err(_) => return Err(Fallback("sync_overrides validation error")),
+            Err(errs) => return Ok(Err(json!({ "errors": errs }))),
         };
 
-        if !allow_due_at && parsed.due_at.is_some() {
-            return Err(Fallback("sync_overrides due_at on ungraded object"));
+        // Preserve invisible students on section-limited ADHOC override updates.
+        if let (Some(ex), Some(vis_stus)) = (&matched, &visible_students) {
+            if parsed.set_type == "ADHOC" {
+                if let Some(ref mut sids) = parsed.student_ids {
+                    let invis = store::invisible_adhoc_override_students(pool, ex.id, vis_stus).await?;
+                    for uid in invis {
+                        if !sids.contains(&uid) {
+                            sids.push(uid);
+                        }
+                    }
+                    if h.get("title").and_then(Param::text).is_none() {
+                        parsed.title = title_from_student_count(sids.len());
+                    }
+                }
+            }
+        }
+
+        if let Some(err_json) = validate_parsed_override_model(&parsed, allow_due_at) {
+            return Ok(Err(err_json));
         }
 
         // Check duplicate set_type + set_id across final set of overrides
@@ -2363,7 +2994,7 @@ async fn prepare_sync_object_overrides_inner(
         if matches!(parsed.set_type.as_str(), "CourseSection" | "Group" | "Course") {
             if let Some(sid) = eff_set_id {
                 if !seen_sets.insert((parsed.set_type.clone(), sid)) {
-                    return Err(Fallback("sync_overrides duplicate set validation"));
+                    return Ok(Err(json!({ "errors": { "set_id": [{ "attribute": "set_id", "message": "has already been taken", "type": "taken" }] } })));
                 }
             }
         }
@@ -2383,11 +3014,12 @@ async fn prepare_sync_object_overrides_inner(
                 }
             };
             if sids.is_empty() {
-                return Err(Fallback("sync_overrides empty adhoc students"));
+                let msg = "must have at least one student";
+                return Ok(Err(json!({ "errors": { "assignment_override_students": [{ "attribute": "assignment_override_students", "message": msg, "type": msg }] } })));
             }
             for uid in sids {
                 if !seen_adhoc_students.insert(uid) {
-                    return Err(Fallback("sync_overrides duplicate adhoc student"));
+                    return Ok(Err(json!({ "errors": { "assignment_override_students": [{ "attribute": "assignment_override_students", "message": "already belongs to an assignment override", "type": "taken" }] } })));
                 }
             }
         }
@@ -2398,15 +3030,15 @@ async fn prepare_sync_object_overrides_inner(
         }
     }
 
-    Ok(PreparedOverrideSync {
+    Ok(Ok(PreparedOverrideSync {
         to_delete,
         to_update,
         to_create,
         zone: tz.zone.clone(),
-    })
+    }))
 }
 
-/// Apply a validated [`PreparedOverrideSync`] for any learning object (`Assignment`, `Quiz`, `WikiPage`, `DiscussionTopic`).
+/// Apply a validated [`PreparedOverrideSync`] for any learning object (`Assignment`, `Quiz`, `WikiPage`, `DiscussionTopic`, `Attachment`).
 pub(super) async fn apply_sync_object_overrides(
     pool: &canvas_db::PgPool,
     root_account_id: Option<i64>,
@@ -2423,6 +3055,7 @@ pub(super) async fn apply_sync_object_overrides(
     // destroy, update and create writes a version
     for &del_id in &plan.to_delete {
         let before = override_attrs(pool, del_id).await?;
+        store::destroy_child_overrides(pool, del_id, now).await?;
         store::destroy_override_and_peer_review_children(pool, del_id, now).await?;
         saves.push(OverrideSave { id: del_id, before: Some((before, &DESTROY_LEAD[..])), zone: plan.zone.clone(), precise: vec![] });
     }
@@ -2521,20 +3154,19 @@ pub(crate) async fn prepare_sync_assignment_overrides(
     me: i64,
     tz: &ZoneNow,
 ) -> Result<PreparedOverrideSync, Fallback> {
-    let existing = store::all_active_overrides_for_assignment(pool, asg.id).await?;
-    prepare_sync_object_overrides_inner(
+    try_prepare_sync_assignment_overrides(
         pool,
         course_id,
-        existing,
+        asg,
         effective_group_category_id,
-        true,
         allow_peer_review_children,
         raw_param,
         perm,
         me,
         tz,
     )
-    .await
+    .await?
+    .map_err(|_| Fallback("graphql assignment sync_overrides validation error"))
 }
 
 /// Apply a validated [`PreparedOverrideSync`] (delete -> update -> create -> touch assignment).

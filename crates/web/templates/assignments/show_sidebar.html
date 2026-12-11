@@ -37,6 +37,9 @@
 </form>
         {% endif %}
       </li>
+  {% endif %}{% if can_grade and has_reupload_progress %}<li>
+      <a href="/courses/{{ course_id }}/gradebook/submissions_upload/{{ assignment_id }}" class="icon-clock">View Uploads Status</a>
+    </li>
   {% endif %}{% if show_legacy_peer_reviews_link %}<li>
       <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/peer_reviews"
         class="assignment_peer_reviews_link icon-peer-review">{{ t("Peer Reviews", key="assignments.grade_assignment.links.peer_reviews") }}</a>

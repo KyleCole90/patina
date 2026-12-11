@@ -20,7 +20,25 @@ pub(crate) struct LineItemFields<'a> {
 
 pub(crate) struct Update {
     line_item: Option<rows::LineItem>,
+    line_item_meta: Option<(i64, Option<String>, Option<String>)>,
     link: Option<LinkUpdate>,
+}
+
+pub(crate) enum PlanError {
+    InvalidCustomParams,
+    Fb(Fallback),
+}
+
+impl From<Fallback> for PlanError {
+    fn from(f: Fallback) -> Self {
+        PlanError::Fb(f)
+    }
+}
+
+impl From<canvas_db::Error> for PlanError {
+    fn from(e: canvas_db::Error) -> Self {
+        PlanError::Fb(e.into())
+    }
 }
 
 struct LinkUpdate {
@@ -51,13 +69,26 @@ pub(crate) async fn plan_update(
     attrs: Option<&Param>,
     tool_1_3: bool,
     changed: Option<LineItemFields<'_>>,
-) -> Result<Option<Update>, Fallback> {
+) -> Result<Option<Update>, PlanError> {
     let mut line_item = None;
+    let mut line_item_meta = None;
     if let Some(f) = changed {
         // `line_items.find(&:assignment_line_item?)`: the first by created_at
         if let Some(mut li) = rows::assignment_line_item(pool, asg_id).await? {
-            if attrs.and_then(|a| a.get("line_item")).is_some_and(|l| matches!(l, Param::Hash(h) if !h.is_empty())) {
-                return Err(Fallback("assignment update line_item resourceId or tag"));
+            let mut res_id: Option<String> = None;
+            let mut tag: Option<String> = None;
+            if let Some(Param::Hash(h)) = attrs.and_then(|a| a.get("line_item")) {
+                res_id = h
+                    .get("resourceId")
+                    .or_else(|| h.get("resource_id"))
+                    .and_then(Param::text)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                tag = h
+                    .get("tag")
+                    .and_then(Param::text)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
             }
             let next = rows::LineItem {
                 label: f.label.to_string(),
@@ -68,7 +99,10 @@ pub(crate) async fn plan_update(
             };
             if next != li {
                 li = next;
-                line_item = Some(li);
+                line_item = Some(li.clone());
+            }
+            if res_id.is_some() || tag.is_some() {
+                line_item_meta = Some((li.id, res_id, tag));
             }
         }
     }
@@ -77,16 +111,20 @@ pub(crate) async fn plan_update(
     } else {
         None
     };
-    Ok((line_item.is_some() || link.is_some()).then_some(Update { line_item, link }))
+    Ok((line_item.is_some() || line_item_meta.is_some() || link.is_some()).then_some(Update {
+        line_item,
+        line_item_meta,
+        link,
+    }))
 }
 
-async fn plan_link(pool: &PgPool, asg_id: i64, attrs: Option<&Param>) -> Result<Option<LinkUpdate>, Fallback> {
+async fn plan_link(pool: &PgPool, asg_id: i64, attrs: Option<&Param>) -> Result<Option<LinkUpdate>, PlanError> {
     let Some(Param::Hash(attrs)) = attrs else { return Ok(None) };
     // `.presence`
     let present = |k: &str| attrs.get(k).and_then(Param::text).filter(|s| !s.trim().is_empty()).map(str::to_string);
     let custom = match attrs.get("custom_params") {
         None => None,
-        Some(v) => Some(custom_json(v).ok_or(Fallback("assignment update invalid custom params"))?),
+        Some(v) => Some(custom_json(v).ok_or(PlanError::InvalidCustomParams)?),
     };
     let (url, title) = (present("url"), present("title"));
     if custom.is_none() && url.is_none() && title.is_none() {
@@ -94,7 +132,7 @@ async fn plan_link(pool: &PgPool, asg_id: i64, attrs: Option<&Param>) -> Result<
     }
     let Some(link) = rows::primary_link(pool, asg_id).await? else {
         // `primary_resource_link` is nil: Rails raises NoMethodError
-        return Err(Fallback("assignment update 1.3 without a primary resource link"));
+        return Err(PlanError::Fb(Fallback("assignment update 1.3 without a primary resource link")));
     };
     // `custom` is assigned only when it differs; AR saves only changed columns
     let stored: Option<Value> = link.custom.as_deref().and_then(|t| serde_json::from_str(t).ok());
@@ -110,6 +148,16 @@ async fn plan_link(pool: &PgPool, asg_id: i64, attrs: Option<&Param>) -> Result<
 pub(crate) async fn apply(pool: &PgPool, u: &Update, now: NaiveDateTime) -> Result<(), Fallback> {
     if let Some(li) = &u.line_item {
         rows::update_line_item(pool, li, now).await?;
+    }
+    if let Some((id, res_id, tag)) = &u.line_item_meta {
+        canvas_db::assignments_store::update_line_item_meta(
+            pool,
+            *id,
+            res_id.as_deref().map(Some),
+            tag.as_deref().map(Some),
+            now,
+        )
+        .await?;
     }
     if let Some(l) = &u.link {
         rows::update_link(pool, l.id, l.custom.as_deref(), l.url.as_deref(), l.title.as_deref(), now).await?;

@@ -36,11 +36,9 @@ pub(super) async fn allow_create(
     if ungraded || !grading_periods || admin {
         return Ok(None);
     }
-    // `return true if submittable_params[:only_visible_to_overrides]` (Ruby
-    // truthiness); the save then writes grading period scores Rust's
-    // create path doesn't
+    // `return true if submittable_params[:only_visible_to_overrides]` (Ruby truthiness)
     if ap.get("only_visible_to_overrides").is_some_and(|v| !matches!(v, Param::Null | Param::Bool(false))) {
-        return Err(Fallback("assignment create only_visible_to_overrides with grading periods"));
+        return Ok(None);
     }
     let due_at = cast_time(zone, ap.get("due_at"), now)?;
     let periods = qdb::course_grading_periods(call.ctx.app.db.default_pool(), course_id).await?;
@@ -59,18 +57,17 @@ pub(super) fn forbidden(call: &Call, attribute: &str, message: &str) -> Response
 }
 
 /// A time-zone-aware attribute's cast of a param: `Time.zone.parse`, nil for
-/// a blank one. Anything the cast's other paths would decide goes to Rails.
+/// a blank, non-string, or unparseable value.
 fn cast_time(zone: &CalTz, p: Option<&Param>, now: NaiveDateTime) -> Result<Option<NaiveDateTime>, Fallback> {
-    let raw = match p {
-        None | Some(Param::Null) => return Ok(None),
-        Some(p) => p.text().ok_or(Fallback("grading period check non-string due_at"))?,
+    let Some(raw) = p.and_then(Param::text) else {
+        return Ok(None);
     };
     if raw.trim().is_empty() {
         return Ok(None);
     }
     match crate::time_parse::zone_parse(zone, raw, now) {
         Ok(Some(t)) => Ok(Some(t)),
-        _ => Err(Fallback("grading period check unparseable due_at")),
+        _ => Ok(None),
     }
 }
 

@@ -252,6 +252,7 @@ pub(super) struct RenderRubricOpts<'a> {
     pub non_scoring_rubrics: bool,
     pub range_rating_enabled: bool,
     pub show_grading_checkbox: bool,
+    pub viewer_is_student: bool,
 }
 
 pub(super) async fn render_active_rubric_html(
@@ -260,10 +261,7 @@ pub(super) async fn render_active_rubric_html(
     ar: &ActiveRubricCtx,
     opts: &RenderRubricOpts<'_>,
 ) -> Result<String, Fallback> {
-    let raw_criteria = ar
-        .data_json
-        .as_array()
-        .ok_or(Fallback("rubric data not array"))?;
+    let raw_criteria: &[Value] = ar.data_json.as_array().map(Vec::as_slice).unwrap_or(&[]);
 
     let mut outcome_ids: Vec<i64> = Vec::new();
     for c in raw_criteria {
@@ -271,11 +269,14 @@ pub(super) async fn render_active_rubric_html(
             outcome_ids.push(oid);
         }
     }
-    if !outcome_ids.is_empty()
-        && store::rubric_has_outcome_friendly_descriptions(pool, &outcome_ids).await?
-    {
-        return Err(Fallback("legacy rubric outcome friendly description"));
-    }
+    let friendly_descs: std::collections::HashMap<i64, String> = if opts.viewer_is_student && !outcome_ids.is_empty() {
+        store::rubric_outcome_friendly_descriptions(pool, &outcome_ids)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
     let result_outcome_ids: HashSet<i64> = if opts.edit_view && !outcome_ids.is_empty() {
         store::rubric_learning_outcome_ids_from_results(pool, ar.rubric.id)
             .await?
@@ -329,9 +330,14 @@ pub(super) async fn render_active_rubric_html(
             .and_then(Value::as_str)
             .unwrap_or("");
         let lo_id = c.get("learning_outcome_id").and_then(Value::as_i64);
-        // `long_description_text = Sanitize.clean(long_description_text) if learning_outcome_criterion`
-        let long_desc = if lo_id.is_some() {
-            crate::user_content::sanitize_default(long_desc)?
+        // `_rubric_criterion.html.erb`: students see non-empty friendly_description;
+        // otherwise `long_description_text = Sanitize.clean(long_description_text) if learning_outcome_criterion`
+        let long_desc = if let Some(oid) = lo_id {
+            if let Some(fd) = friendly_descs.get(&oid).filter(|s| !s.is_empty()) {
+                fd.clone()
+            } else {
+                crate::user_content::sanitize_default(long_desc)?
+            }
         } else {
             long_desc.to_string()
         };
@@ -442,7 +448,11 @@ pub(super) async fn render_active_rubric_html(
         .title
         .as_deref()
         .unwrap_or("Some Rubric");
-    let points_possible_rounded = format_rubric_num(ar.rubric.points_possible.unwrap_or(5.0));
+    let points_possible_rounded = ar
+        .rubric
+        .points_possible
+        .map(format_rubric_num)
+        .unwrap_or_default();
 
     env_tpl
         .get_template("rubric_full.html")

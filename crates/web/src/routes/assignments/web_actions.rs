@@ -110,9 +110,10 @@ pub async fn web_create_assignment(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let headers = req.headers().clone();
     let wants_json = wants_json_request(&req);
     super::super::grading_content::serve_web(app, req, true, move |call| {
-        web_create_assignment_action(call, course, wants_json, lang)
+        web_create_assignment_action(call, course, headers, wants_json, lang)
     })
     .await
 }
@@ -319,10 +320,62 @@ async fn toggle_mute_action(
     }
 
     if toggle_value {
-        // `mute!`: `hide_submissions` and `clear_broadcast_messages` aren't ported
-        return Err(Fallback("assignments#toggle_mute mute"));
+        return mute(&call, course.id, asg_id).await;
     }
     unmute(&call, course.id, asg_id, grades_published).await
+}
+
+/// `mute!` (`Mutable#mute!` behind `AbstractAssignment#mute!`):
+/// `update_attribute(:muted, true)` with its save callbacks, `hide_submissions`,
+/// `ensure_post_policy(post_manually: true)`, then
+/// `as_json(methods: :anonymize_students)`.
+async fn mute(call: &Call, course_id: i64, asg_id: i64) -> Outcome {
+    use canvas_db::assignment_versions as av;
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let Some(meta) = store::find_active_assignment_meta(pool, course_id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if meta.muted {
+        let row = canvas_db::speedgrader_rows::assignment_by_id(pool, asg_id)
+            .await?
+            .ok_or(ApiError::NotFound);
+        let row = match row {
+            Ok(r) => r,
+            Err(e) => return Ok(call.error(e)),
+        };
+        let json = crate::routes::speedgrader::json::assignment_base_as_json(&row);
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "assignment": Value::Object(json) })));
+    }
+    let pre = av::load_attrs(pool, asg_id).await?;
+    store::set_assignment_muted(pool, asg_id, true, now).await?;
+    let post = av::load_attrs(pool, asg_id).await.map_err(crate::api::Fallback::after_write)?;
+    if !post.same_except_updated_at(&pre) {
+        let mut tx = pool.begin().await?;
+        av::insert_version(&mut tx, asg_id, &post.version_yaml(&["context_id", "muted", "context_type", "title", "points_possible", "workflow_state"]), now).await?;
+        tx.commit().await?;
+    }
+    store::touch_assignment_group_of(pool, asg_id, now).await?;
+    canvas_db::calendar_rows::touch_context(pool, "Course", course_id, now).await?;
+
+    let hidden_users = store::hide_submissions_for_mute(pool, course_id, asg_id, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    if !hidden_users.is_empty() && store::course_has_student_enrollments(pool, course_id).await.map_err(Fallback::after_write)? {
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, course_id, super::RecomputeFrom::AfterSave, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    store::ensure_assignment_post_policy(pool, course_id, asg_id, true, now)
+        .await
+        .map_err(Fallback::after_write)?;
+
+    let row = canvas_db::speedgrader_rows::assignment_by_id(pool, asg_id)
+        .await?
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
+    let mut json = crate::routes::speedgrader::json::assignment_base_as_json(&row);
+    json.insert("anonymize_students".into(), json!(meta.anonymous_grading));
+    Ok(call.json(json!({ "assignment": Value::Object(json) })))
 }
 
 /// `unmute!` (`Mutable#unmute!` behind `AbstractAssignment#unmute!`):
@@ -348,19 +401,12 @@ async fn unmute(call: &Call, course_id: i64, asg_id: i64, grades_published: bool
         let json = crate::routes::speedgrader::json::assignment_base_as_json(&row);
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "assignment": Value::Object(json) })));
     }
-    // save callbacks and post_submissions steps the port doesn't model
-    let sub_types = meta.submission_types.as_deref().unwrap_or("");
-    if sub_types.split(',').any(|t| matches!(t.trim(), "online_quiz" | "discussion_topic" | "external_tool" | "wiki_page"))
-        || meta.automatic_peer_reviews
-        || meta.has_sub_assignments
-        || store::assignment_in_any_context_module(pool, asg_id).await?
-        || store::assignment_has_conditional_release_rows(pool, asg_id).await?
-    {
-        return Err(Fallback("assignments#toggle_mute unmute callbacks"));
-    }
     canvas_db::submissions_grading::post_submissions_guard(pool, asg_id).await.map_err(|e| match e {
         canvas_db::submissions_grading::GradeError::Fallback(r) => Fallback(r),
-        _ => Fallback("assignments#toggle_mute post_submissions"),
+        canvas_db::submissions_grading::GradeError::Db(e) => crate::api::raised::db_err(e),
+        canvas_db::submissions_grading::GradeError::NotFound => Fallback::NOT_FOUND,
+        canvas_db::submissions_grading::GradeError::BadRequest(m)
+        | canvas_db::submissions_grading::GradeError::Forbidden(m) => Fallback::raised("StandardError", m),
     })?;
 
     let pre = av::load_attrs(pool, asg_id).await?;
@@ -463,12 +509,15 @@ async fn delete_peer_review_action(
         return Ok(crate::redirect::found(&loc));
     };
 
-    if ar.peer_review_sub_assignment_id.is_some() && ar.workflow_state == "completed" {
-        return Err(Fallback("delete_peer_review completed sub_assignment update"));
-    }
+    let update_sub_after = ar.peer_review_sub_assignment_id.filter(|_| ar.workflow_state == "completed");
 
     if !wants_json {
         store::delete_assessment_request_by_id(pool, ar.id).await?;
+        if let Some(sub_asg_id) = update_sub_after {
+            store::update_peer_review_submission_after_ar_destroy(pool, asg_id, sub_asg_id, ar.assessor_id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
         let loc = format!(
             "{}/courses/{}/assignments/{asg_id}/peer_reviews",
             call.origin, course.id
@@ -482,6 +531,11 @@ async fn delete_peer_review_action(
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     store::delete_assessment_request_by_id(pool, ar.id).await?;
+    if let Some(sub_asg_id) = update_sub_after {
+        store::update_peer_review_submission_after_ar_destroy(pool, asg_id, sub_asg_id, ar.assessor_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     let mut row = ar_row_as_json(&raw).map_err(Fallback::after_write)?;
     row.remove("uuid");
     Ok(call.enc.render(StatusCode::OK, json!({ "assessment_request": row })))
@@ -539,7 +593,7 @@ async fn assign_peer_reviews_action(
         // `render json: request`: each AssessmentRequest under its root, `uuid` excluded
         let mut out = Vec::with_capacity(made.len());
         for id in made {
-            let raw = store::assessment_request_row_json(pool, id).await?.ok_or_else(|| Fallback::after_write(Fallback("assign_peer_reviews request row")))?;
+            let raw = store::assessment_request_row_json(pool, id).await?.ok_or(Fallback::AFTER_WRITE)?;
             let mut row = ar_row_as_json(&raw).map_err(Fallback::after_write)?;
             row.remove("uuid");
             out.push(json!({ "assessment_request": row }));
@@ -558,6 +612,7 @@ async fn assign_peer_reviews_action(
 async fn web_create_assignment_action(
     call: Call,
     raw_course: String,
+    headers: axum::http::HeaderMap,
     wants_json: bool,
     lang: Option<String>,
 ) -> Outcome {
@@ -607,66 +662,6 @@ async fn web_create_assignment_action(
             ));
         }
     };
-    if !wants_json {
-        return Err(Fallback("assignments#create web html flash redirect"));
-    }
-
-    // Only handle clean quick-add params; fall back on any complex or exotic key.
-    const ALLOWED_WEB_KEYS: &[&str] = &[
-        "title",
-        "name",
-        "description",
-        "due_at",
-        "unlock_at",
-        "lock_at",
-        "points_possible",
-        "grading_type",
-        "submission_types",
-        "assignment_group_id",
-        "position",
-        "omit_from_final_grade",
-        "hide_in_gradebook",
-        "post_to_sis",
-        "only_visible_to_overrides",
-        "important_dates",
-        "notify_of_update",
-        "peer_reviews",
-        "automatic_peer_reviews",
-        "anonymous_peer_reviews",
-        "intra_group_peer_reviews",
-        "grade_group_students_individually",
-        "time_zone_edited",
-        "quiz_lti",
-        "new_quizzes_quiz_type",
-        "new_quizzes_anonymous_submission",
-    ];
-    for (k, v) in ap {
-        if !ALLOWED_WEB_KEYS.contains(&k.as_str()) {
-            // Allow blank/null values for known harmless keys sent by forms.
-            if matches!(
-                k.as_str(),
-                "group_category_id"
-                    | "grading_standard_id"
-                    | "sis_assignment_id"
-                    | "integration_id"
-                    | "peer_reviews_due_at"
-                    | "peer_reviews_assign_at"
-                    | "peer_review_count"
-            ) && v.text().is_none_or(|s| s.trim().is_empty() || s == "0")
-            {
-                continue;
-            }
-            return Err(Fallback("assignments#create web complex param"));
-        }
-    }
-    if ap.get("peer_reviews").is_some_and(super::param_to_bool) {
-        return Err(Fallback("assignments#create web peer_reviews"));
-    }
-    if let Some(desc) = ap.get("description").and_then(crate::api::Param::text) {
-        if !desc.is_empty() && (desc.contains('<') || desc.contains("http://") || desc.contains("https://")) {
-            return Err(Fallback("assignments#create web description html"));
-        }
-    }
 
     let pool = call.ctx.app.db.default_pool();
     // `set_time_zone`: Time.zone is the user's zone, else the root account's default
@@ -676,18 +671,41 @@ async fn web_create_assignment_action(
     // `assignments#create` runs no `SubmittablesGradingPeriodProtection` check
     // no broadcast: the web create saves unpublished, so `should_dispatch_assignment_created?`
     // is false, and new overrides notify only 3 hours after the assignment's creation
-    let acct_chain = canvas_db::serializer_rows::accounts_with_chain(pool, &[course.account_id]).await?;
-    for a in &acct_chain {
-        if let Some(s) = a.settings.as_deref() {
-            if s.contains("require_due_date")
-                || s.contains("max_assignment_name_length")
-                || s.contains("sis_default_grade_export")
-                || s.contains("post_grades_to_sis")
-            {
-                return Err(Fallback("assignments#create web account setting"));
+    let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+    let chain_ids: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
+    let sis_syncing = crate::page::env_helpers::account_inherited_bool(&chain, "sis_syncing", false);
+    let sis_default_export = crate::page::env_helpers::account_inherited_bool(&chain, "sis_default_grade_export", false);
+    let new_sis_enabled = if sis_syncing {
+        super::api_crud::course_feature_enabled(&call, course.id, "new_sis_integrations").await?
+    } else {
+        false
+    };
+    let sis_require_due_date = new_sis_enabled
+        && crate::page::env_helpers::account_inherited_bool(&chain, "sis_require_assignment_due_date", false);
+    let sis_name_len_req = new_sis_enabled
+        && crate::page::env_helpers::account_inherited_bool(&chain, "sis_assignment_name_length", false);
+    let sis_max_name_len: Option<usize> = if sis_name_len_req {
+        let mut val = None;
+        for a in chain.iter().rev() {
+            if let Some(raw) = a.settings.as_deref() {
+                if let Ok(y) = canvas_core::yaml::decode(raw) {
+                    if let Some(entry) = y.get("sis_assignment_name_length_input") {
+                        let inner = entry.get("value").unwrap_or(entry);
+                        if let Some(i) = inner.as_i64() {
+                            val = Some(i.max(0) as usize);
+                            break;
+                        } else if let Some(s) = inner.as_str() {
+                            val = Some(crate::api::paginate::ruby_to_i128(s).max(0) as usize);
+                            break;
+                        }
+                    }
+                }
             }
         }
-    }
+        Some(val.unwrap_or(0))
+    } else {
+        None
+    };
 
     let now = call.ctx.clock.now_naive();
     let mut invalid = super::api_crud::ModelErrors::default();
@@ -699,32 +717,41 @@ async fn web_create_assignment_action(
     if title.trim().is_empty() {
         invalid.title_blank();
     }
-    if title.chars().count() > 255 {
-        invalid.title_too_long();
-    }
 
     let grading_type = ap
         .get("grading_type")
         .and_then(crate::api::Param::text)
         .filter(|s| !s.is_empty())
         .unwrap_or("points");
-    if !matches!(grading_type, "points" | "percent" | "pass_fail" | "not_graded") {
-        if matches!(grading_type, "letter_grade" | "gpa_scale") {
-            return Err(Fallback("assignments#create web grading_type"));
-        }
+    if !matches!(grading_type, "points" | "percent" | "pass_fail" | "not_graded" | "letter_grade" | "gpa_scale") {
         invalid.grading_type();
+    }
+
+    let post_to_sis = match ap.get("post_to_sis") {
+        Some(crate::api::Param::Null) | None => sis_default_export,
+        Some(v) => super::param_to_bool(v),
+    } && grading_type != "not_graded";
+
+    let max_title_len = if post_to_sis {
+        sis_max_name_len.unwrap_or(255)
+    } else {
+        255
+    };
+    if title.chars().count() > max_title_len && grading_type != "not_graded" {
+        if max_title_len == 255 {
+            invalid.title_too_long();
+        } else {
+            invalid.title_too_long_max(max_title_len);
+        }
     }
 
     // `@assignment.quiz_lti! if params.key?(:quiz_lti) || params[:assignment][:quiz_lti]`:
     // with the course's quiz tool, an external tool assignment tagged with that tool
     let quiz_lti = call.params.has("quiz_lti") || ap.get("quiz_lti").is_some_and(|v| !matches!(v, crate::api::Param::Null));
     let quiz_tool = if quiz_lti {
-        let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
-        // `contexts_to_search`: the course, then its accounts nearest first
-        let chain_ids: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
         let tool = store::course_quiz_lti_tool(pool, course.id, &chain_ids).await?;
         if tool.as_ref().is_some_and(|t| t.lti_version.as_deref() == Some("1.3")) {
-            return Err(Fallback("assignments#create web quiz_lti 1.3 tool"));
+            return Err(Fallback("assignments#create web quiz_lti 1.3"));
         }
         tool
     } else {
@@ -743,15 +770,8 @@ async fn web_create_assignment_action(
             let parts: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
             if parts.is_empty() {
                 "none".to_string()
-            } else if parts.iter().all(|s| {
-                matches!(
-                    *s,
-                    "none" | "on_paper" | "online_upload" | "online_text_entry" | "online_url" | "not_graded"
-                )
-            }) {
-                parts.join(",")
             } else {
-                return Err(Fallback("assignments#create web non-simple submission_types"));
+                parts.join(",")
             }
         }
     };
@@ -773,6 +793,8 @@ async fn web_create_assignment_action(
     let lock_at = parse_opt_date("lock_at").map(fancy);
     if super::api_crud::due_outside_availability(due_at, unlock_at, lock_at) {
         invalid.add(super::api_crud::Check::DueDate, "must be between availability dates", None);
+    } else if sis_require_due_date && post_to_sis && grading_type != "not_graded" && due_at.is_none() {
+        invalid.add(super::api_crud::Check::DueDate, "cannot be blank when Post to Sis is checked", None);
     }
 
     let points_possible: Option<f64> = match ap.get("points_possible") {
@@ -782,7 +804,7 @@ async fn web_create_assignment_action(
             Some(_) => {
                 let v = super::peer_review_crud::ruby_to_f64(p);
                 if !v.is_finite() {
-                    return Err(Fallback("assignments#create web points validation"));
+                    return Err(Fallback::raised("FloatDomainError", format!("{v}")));
                 }
                 Some(v)
             }
@@ -797,16 +819,14 @@ async fn web_create_assignment_action(
     // `settings["new_quizzes"]` in this order
     let mut new_quizzes = serde_json::Map::new();
     if quiz_tool.is_some() {
-        new_quizzes = new_quizzes_settings(ap)?;
+        let (nq, bad_nq_type) = new_quizzes_settings(ap);
+        if bad_nq_type {
+            invalid.new_quizzes_type();
+        }
+        new_quizzes = nq;
         if let Some(t) = new_quizzes.get("type").and_then(Value::as_str) {
             hide_in_gradebook = t == "ungraded_survey";
             omit_from_final_grade = t == "ungraded_survey";
-        }
-    } else if ap.get("new_quizzes_quiz_type").is_some() || ap.get("new_quizzes_anonymous_submission").is_some() {
-        // without a quiz tool `quiz_lti?` is false and Rails ignores them, but the
-        // tag-less external_tool create isn't modeled either way
-        if quiz_lti {
-            return Err(Fallback("assignments#create web complex param"));
         }
     }
     let settings = (!new_quizzes.is_empty()).then(|| json!({ "new_quizzes": new_quizzes }));
@@ -848,17 +868,63 @@ async fn web_create_assignment_action(
 
     let position = match ap.get("position").and_then(super::param_to_i32) {
         Some(p) => p,
-        None => store::next_assignment_position(pool, group_id).await?,
+        None => canvas_db::assignments_submittable::acts_as_list_bottom(pool, group_id).await? + 1,
     };
     let (all_day, all_day_date) = super::all_day_interpretation(due_at.map(|d| zone.utc_to_local(d)), None, false, None);
-    let post_to_sis =
-        ap.get("post_to_sis").is_some_and(super::param_to_bool) && grading_type != "not_graded";
     let only_visible_to_overrides = ap
         .get("only_visible_to_overrides")
         .is_some_and(super::param_to_bool);
     let important_dates = ap.get("important_dates").is_some_and(super::param_to_bool);
-    let description = ap.get("description").and_then(crate::api::Param::text);
-    let lti_context_id = super::random_uuid_v4()?;
+    let description_owned: Option<String> = match ap.get("description").and_then(crate::api::Param::text) {
+        Some(d) if !d.is_empty() && (d.contains('<') || d.contains("http://") || d.contains("https://")) => {
+            Some(super::api_crud::incoming_description(&call, d).await?)
+        }
+        Some(d) => Some(d.to_string()),
+        None => None,
+    };
+    let description = description_owned.as_deref();
+    let peer_reviews = ap.get("peer_reviews").is_some_and(super::param_to_bool);
+    let automatic_peer_reviews = peer_reviews && ap.get("automatic_peer_reviews").is_some_and(super::param_to_bool);
+    let anonymous_peer_reviews = peer_reviews && ap.get("anonymous_peer_reviews").is_some_and(super::param_to_bool);
+    let intra_group_peer_reviews = peer_reviews && ap.get("intra_group_peer_reviews").is_some_and(super::param_to_bool);
+    let peer_review_count = if peer_reviews {
+        ap.get("peer_review_count").and_then(super::param_to_i32).unwrap_or(0).max(0)
+    } else {
+        0
+    };
+    let peer_reviews_due_at = if peer_reviews {
+        parse_opt_date("peer_reviews_due_at")
+    } else {
+        None
+    };
+    let grade_group_students_individually = ap.get("grade_group_students_individually").is_some_and(super::param_to_bool);
+    let group_category_id = ap
+        .get("group_category_id")
+        .and_then(crate::api::Param::text)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&id| id > 0);
+    let grading_standard_id = ap
+        .get("grading_standard_id")
+        .and_then(crate::api::Param::text)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&id| id > 0);
+    let sis_source_id = ap.get("sis_assignment_id").and_then(crate::api::Param::text);
+    let integration_id = ap.get("integration_id").and_then(crate::api::Param::text);
+    let integration_data_yaml: Option<String> = match ap.get("integration_data") {
+        Some(crate::api::Param::Hash(h)) if !h.is_empty() => Some(super::yaml_encode_param_hash(h)?),
+        _ => None,
+    };
+    let freeze_on_copy = ap.get("freeze_on_copy").is_some_and(super::param_to_bool);
+    let suppress_assignment = ap.get("suppress_assignment").is_some_and(super::param_to_bool);
+    let lti_context_id = if let Some(sp) = ap.get("secure_params").and_then(crate::api::Param::text).filter(|s| !s.is_empty()) {
+        super::api_crud::decode_secure_params_lti_id(sp)?.unwrap_or(super::random_uuid_v4()?)
+    } else {
+        super::random_uuid_v4()?
+    };
     let time_zone_edited = Some(zone_name.as_str());
     let muted = true;
 
@@ -874,7 +940,7 @@ async fn web_create_assignment_action(
             position,
             points_possible,
             grading_type,
-            grading_standard_id: None,
+            grading_standard_id,
             submission_types: &submission_types_str,
             workflow_state: "unpublished",
             due_at,
@@ -886,20 +952,20 @@ async fn web_create_assignment_action(
             omit_from_final_grade,
             hide_in_gradebook,
             post_to_sis,
-            peer_reviews: false,
-            automatic_peer_reviews: false,
-            peer_review_count: 0,
-            peer_reviews_due_at: None,
-            intra_group_peer_reviews: false,
-            anonymous_peer_reviews: false,
-            group_category_id: None,
-            grade_group_students_individually: false,
+            peer_reviews,
+            automatic_peer_reviews,
+            peer_review_count,
+            peer_reviews_due_at,
+            intra_group_peer_reviews,
+            anonymous_peer_reviews,
+            group_category_id,
+            grade_group_students_individually,
             allowed_attempts: None,
             allowed_extensions: None,
             important_dates,
-            sis_source_id: None,
-            integration_id: None,
-            integration_data: None,
+            sis_source_id,
+            integration_id,
+            integration_data: integration_data_yaml.as_deref(),
             lti_context_id: &lti_context_id,
             time_zone_edited,
             muted,
@@ -907,6 +973,21 @@ async fn web_create_assignment_action(
         },
     )
     .await?;
+    if freeze_on_copy || suppress_assignment {
+        store::set_assignment_extra_flags(
+            pool,
+            new_id,
+            None,
+            None,
+            freeze_on_copy.then_some(true),
+            suppress_assignment.then_some(true),
+            None,
+            None,
+            None,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
     // `update_cached_due_dates?` holds for a new record: `mark_module_progressions_outdated`
     store::mark_course_progressions_outdated(pool, course.id).await?;
     // `setup_valid_quiz_lti_settings!` runs before `quiz_lti!` looks for the tool
@@ -941,6 +1022,16 @@ async fn web_create_assignment_action(
     )
     .await?;
     slm.after_create(&call, course.id, course.root_account_id, new_id, me, "rust:assignments#create", now).await?;
+
+    if !wants_json {
+        let loc = format!("{}/courses/{}/assignments/{new_id}", call.origin, course.id);
+        return Ok(with_flash_notice(
+            &call,
+            &headers,
+            crate::redirect::found(&loc),
+            "Assignment was successfully created.",
+        ));
+    }
 
     // Compute `rights_status` for ActiveModel `as_json(permissions: { user:, session: })`.
     let need = AssignmentNeed {
@@ -999,23 +1090,23 @@ async fn web_create_assignment_action(
     a.insert("context_id".into(), json!(course.id));
     a.insert("context_type".into(), json!("Course"));
     a.insert("assignment_group_id".into(), json!(group_id));
-    a.insert("grading_standard_id".into(), Value::Null);
+    a.insert("grading_standard_id".into(), json!(grading_standard_id));
     a.insert("created_at".into(), fmt_ts(Some(now)));
     a.insert("updated_at".into(), fmt_ts(Some(now)));
     a.insert("submissions_downloads".into(), json!(0));
-    a.insert("peer_review_count".into(), json!(0));
-    a.insert("peer_reviews_due_at".into(), Value::Null);
+    a.insert("peer_review_count".into(), json!(peer_review_count));
+    a.insert("peer_reviews_due_at".into(), fmt_ts(peer_reviews_due_at));
     a.insert("peer_reviews_assigned".into(), json!(false));
-    a.insert("peer_reviews".into(), json!(false));
-    a.insert("automatic_peer_reviews".into(), json!(false));
+    a.insert("peer_reviews".into(), json!(peer_reviews));
+    a.insert("automatic_peer_reviews".into(), json!(automatic_peer_reviews));
     a.insert("all_day".into(), json!(all_day));
     a.insert("all_day_date".into(), fmt_dt(all_day_date));
     a.insert("could_be_locked".into(), json!(false));
     a.insert("cloned_item_id".into(), Value::Null);
     a.insert("position".into(), json!(position));
     a.insert("migration_id".into(), Value::Null);
-    a.insert("grade_group_students_individually".into(), json!(false));
-    a.insert("anonymous_peer_reviews".into(), json!(false));
+    a.insert("grade_group_students_individually".into(), json!(grade_group_students_individually));
+    a.insert("anonymous_peer_reviews".into(), json!(anonymous_peer_reviews));
     a.insert("time_zone_edited".into(), json!(time_zone_edited));
     a.insert("turnitin_enabled".into(), json!(false));
     a.insert("allowed_extensions".into(), json!([]));
@@ -1034,19 +1125,20 @@ async fn web_create_assignment_action(
         }),
     );
     a.insert("muted".into(), json!(muted));
-    a.insert("group_category_id".into(), Value::Null);
-    a.insert("freeze_on_copy".into(), json!(false));
+    a.insert("group_category_id".into(), json!(group_category_id));
+    a.insert("freeze_on_copy".into(), json!(freeze_on_copy));
     a.insert("copied".into(), json!(false));
     a.insert("only_visible_to_overrides".into(), json!(only_visible_to_overrides));
     a.insert("post_to_sis".into(), json!(post_to_sis));
-    a.insert("integration_id".into(), Value::Null);
-    a.insert("integration_data".into(), json!({}));
+    a.insert("integration_id".into(), json!(integration_id));
+    let idata_json = super::yaml_hash_to_json(integration_data_yaml.as_deref()).unwrap_or_else(|_| json!({}));
+    a.insert("integration_data".into(), idata_json);
     a.insert("turnitin_id".into(), Value::Null);
     a.insert("moderated_grading".into(), json!(false));
     a.insert("grades_published_at".into(), Value::Null);
     a.insert("omit_from_final_grade".into(), json!(omit_from_final_grade));
     a.insert("vericite_enabled".into(), json!(false));
-    a.insert("intra_group_peer_reviews".into(), json!(false));
+    a.insert("intra_group_peer_reviews".into(), json!(intra_group_peer_reviews));
     a.insert("lti_context_id".into(), json!(lti_context_id));
     a.insert("anonymous_instructor_annotations".into(), json!(false));
     a.insert("duplicate_of_id".into(), Value::Null);
@@ -1061,7 +1153,7 @@ async fn web_create_assignment_action(
     a.insert("importing_started_at".into(), Value::Null);
     a.insert("allowed_attempts".into(), Value::Null);
     a.insert("root_account_id".into(), json!(course.root_account_id));
-    a.insert("sis_source_id".into(), Value::Null);
+    a.insert("sis_source_id".into(), json!(sis_source_id));
     a.insert("migrate_from_id".into(), Value::Null);
     a.insert("settings".into(), settings.clone().unwrap_or(Value::Null));
     a.insert("annotatable_attachment_id".into(), Value::Null);
@@ -1072,7 +1164,7 @@ async fn web_create_assignment_action(
     a.insert("sub_assignment_tag".into(), Value::Null);
     a.insert("has_sub_assignments".into(), json!(false));
     a.insert("rubric_self_assessment_enabled".into(), json!(false));
-    a.insert("suppress_assignment".into(), json!(false));
+    a.insert("suppress_assignment".into(), json!(suppress_assignment));
     a.insert("peer_review_submission_required".into(), json!(!quiz_lti));
     a.insert("peer_review_across_sections".into(), json!(!quiz_lti));
     a.insert("lti_resource_link_custom_params".into(), Value::Null);
@@ -1194,21 +1286,19 @@ async fn web_create_assignment_group_action(
         let at = crate::page::error_pages::ErrorAt::new("Course", course.id, None);
         return Err(Fallback::parameter_missing_at(at));
     };
-    if ["rules", "sis_source_id", "integration_data", "assignment_weighting_scheme", "position"]
-        .iter()
-        .any(|k| gp.contains_key(*k))
-    {
-        return Err(Fallback("assignment_groups#create web complex params"));
+    if let Some(id_val) = gp.get("integration_data") {
+        let ok = matches!(id_val, crate::api::Param::Hash(_) | crate::api::Param::Null)
+            || id_val.text().is_some_and(str::is_empty);
+        if !ok {
+            return Ok(super::groups_api::invalid_integration_data_response());
+        }
     }
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    // `course_grading_change`: the new group_weight (nil -> 0) recomputes percent weights
-    if store::course_group_weighting_scheme(pool, course.id).await?.as_deref() == Some("percent") {
-        return Err(Fallback("assignment_groups#create web percent weighting"));
-    }
+    let (rules, rule_errors) = super::groups_api::parse_and_validate_rules(gp.get("rules"), 0)?;
     // `generate_default_values`
     let raw_name = gp.get("name").and_then(crate::api::Param::text).unwrap_or("").trim().to_string();
-    if let Some(errors) = super::groups_api::group_errors(gp.get("name").and_then(crate::api::Param::text), &[]) {
+    if let Some(errors) = super::groups_api::group_errors(gp.get("name").and_then(crate::api::Param::text), &rule_errors) {
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, errors));
     }
     let name = if raw_name.is_empty() { "Assignments".to_string() } else { raw_name };
@@ -1217,7 +1307,16 @@ async fn web_create_assignment_group_action(
         .and_then(super::param_to_f64)
         .filter(|w| !w.is_nan())
         .unwrap_or(0.0);
-    let position = store::next_assignment_group_position(pool, course.id).await?;
+    let sis_source_id = gp.get("sis_source_id").and_then(crate::api::Param::text);
+    let integration_data_yaml: Option<String> = match gp.get("integration_data") {
+        Some(crate::api::Param::Hash(h)) if !h.is_empty() => Some(super::yaml_encode_param_hash(h)?),
+        _ => None,
+    };
+    let explicit_pos = gp.get("position").and_then(super::param_to_i32);
+    let position = match explicit_pos {
+        Some(p) => p,
+        None => store::next_assignment_group_position(pool, course.id).await?,
+    };
     let created = store::create_assignment_group(
         pool,
         &store::NewAssignmentGroup {
@@ -1227,13 +1326,18 @@ async fn web_create_assignment_group_action(
             default_assignment_name: &super::singularize_en(&name),
             position,
             group_weight,
-            rules: None,
-            sis_source_id: None,
-            integration_data: None,
+            rules: rules.as_deref(),
+            sis_source_id,
+            integration_data: integration_data_yaml.as_deref(),
             now,
         },
     )
     .await?;
+    if let Some(scheme) = gp.get("assignment_weighting_scheme").and_then(crate::api::Param::text) {
+        store::set_assignment_group_weighting_scheme(pool, created.id, Some(scheme))
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     store::move_new_assignment_group_to_top(pool, course.id, created.id, position, now).await?;
     // `update_student_grades`: group_weight changed from nil
     if store::course_has_student_enrollments(pool, course.id).await? {
@@ -1250,7 +1354,8 @@ async fn web_create_assignment_group_action(
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut row = ar_row_as_json(&raw).map_err(Fallback::after_write)?;
     // `serialize :integration_data, type: Hash` reads nil as {}
-    row.insert("integration_data".into(), json!({}));
+    let idata_json = super::yaml_hash_to_json(integration_data_yaml.as_deref()).unwrap_or_else(|_| json!({}));
+    row.insert("integration_data".into(), idata_json);
     if let Some(Value::Number(w)) = row.get("group_weight") {
         row.insert("group_weight".into(), json!(w.as_f64().unwrap_or(0.0)));
     }
@@ -1345,7 +1450,7 @@ async fn selection_test_action(call: Call, wants_json: bool) -> Outcome {
         return Ok(res);
     };
     if wants_json {
-        return Err(Fallback("selection_test non-html format"));
+        return Err(Fallback::UNKNOWN_FORMAT);
     }
 
     let key_esc = html_escape(call.params.get("oauth_consumer_key").unwrap_or(""));
@@ -1426,10 +1531,13 @@ fn _keep_value(_: Value) {}
 
 /// `update_new_quizzes_params` for a `quiz_lti?` new record: `settings["new_quizzes"]`
 /// gets `type` then `anonymous_participants`, each only when its param is present.
+/// Returns `(map, invalid_type)` where `invalid_type` is true when `new_quizzes_quiz_type`
+/// is not one of the allowed values.
 pub(super) fn new_quizzes_settings(
     ap: &indexmap::IndexMap<String, crate::api::Param>,
-) -> Result<serde_json::Map<String, Value>, Fallback> {
+) -> (serde_json::Map<String, Value>, bool) {
     let mut nq = serde_json::Map::new();
+    let mut invalid_type = false;
     // `.present?`: a JSON `false` is blank too
     let present = |k: &str| {
         ap.get(k)
@@ -1439,7 +1547,7 @@ pub(super) fn new_quizzes_settings(
     };
     if let Some(t) = present("new_quizzes_quiz_type") {
         if !matches!(t, "graded_quiz" | "graded_survey" | "ungraded_survey") {
-            return Err(Fallback("assignment create invalid new_quizzes_quiz_type"));
+            invalid_type = true;
         }
         nq.insert("type".into(), json!(t));
     }
@@ -1448,5 +1556,5 @@ pub(super) fn new_quizzes_settings(
         let on = !matches!(v.to_ascii_lowercase().as_str(), "0" | "f" | "false" | "off");
         nq.insert("anonymous_participants".into(), json!(on));
     }
-    Ok(nq)
+    (nq, invalid_type)
 }

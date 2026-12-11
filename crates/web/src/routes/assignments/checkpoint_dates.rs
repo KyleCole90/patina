@@ -30,12 +30,13 @@ pub(super) async fn update_checkpointed_topic(
     let mut perm = CwPerm::load(call, &gscope, &CourseworkScope::default()).await?;
     let enabled = perm.ask(|p| p.feature_enabled(AccountId(course.account_id), "discussion_checkpoints")).await?;
     if !enabled {
-        return Err(Fallback("learning_object_dates checkpoints flag disabled"));
+        return Err(Fallback::raised(
+            "Checkpoints::FlagDisabledError",
+            "discussion_checkpoints feature flag must be enabled".to_string(),
+        ));
     }
     let cmeta = store::course_write_meta(pool, course.id).await?;
-    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-        return Err(Fallback("learning_object_dates update assignment time zone"));
-    }
+    let (zone, _) = super::assignment_zone(call).await?;
     if super::date_details::lod_blueprint_date_lock_blocks(
         call,
         pool,
@@ -62,7 +63,7 @@ pub(super) async fn update_checkpointed_topic(
         return Err(Fallback("learning_object_dates checkpoint required replies"));
     }
 
-    let (inputs, dates_present) = prepare_checkpoints_dates(call, pool, required).await?;
+    let (inputs, dates_present) = prepare_checkpoints_dates(call, pool, &zone, now, required).await?;
     let diff_tags = crate::routes::groups_collab::account_allows_diff_tags(call, course.account_id).await?;
     cp::check_lod_checkpoint_overrides(pool, course.id, parent_id, effective_gc, diff_tags, &inputs).await?;
     // the reply_to_entry save's `sync_with_parent` (the first is `saved_by: :transaction`)
@@ -84,6 +85,7 @@ pub(super) async fn update_checkpointed_topic(
             published: parent.workflow_state == "published",
             only_visible_to_overrides: first.only_visible,
             dates_changed: false,
+            desc_has_associations: false,
         };
         Some(super::submittable::plan(pool, &linked, &saved, now).await?)
     } else {
@@ -189,22 +191,21 @@ async fn sync_parent_dates(
     Ok(())
 }
 
-/// `params[key]` as a time, `None` for a blank; `Err` for one Rails would
-/// read differently.
-fn date(p: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+/// `params[key]` as a time in `Time.zone`, `None` for a blank or unparseable value.
+fn date(p: Option<&Param>, zone: &crate::routes::calendar::tz::CalTz, now: NaiveDateTime) -> Option<NaiveDateTime> {
     match p {
-        None | Some(Param::Null) => Ok(None),
+        None | Some(Param::Null) => None,
         Some(v) => match v.text() {
-            None | Some("") => Ok(None),
-            Some(s) => parse_iso8601_utc(s).map(Some).ok_or(Fallback("date_details invalid date")),
+            None | Some("") => None,
+            Some(s) => parse_iso8601_utc(s).or_else(|| crate::time_parse::ar_cast(zone, s, now)),
         },
     }
 }
 
-fn int(p: Option<&Param>) -> Result<Option<i64>, Fallback> {
+fn int(p: Option<&Param>) -> Option<i64> {
     match p {
-        None | Some(Param::Null) => Ok(None),
-        Some(v) => v.text().and_then(|s| s.parse().ok()).map(Some).ok_or(Fallback("learning_object_dates checkpoint id")),
+        None | Some(Param::Null) => None,
+        Some(v) => v.text().and_then(|s| i64::try_from(crate::api::paginate::ruby_to_i128(s)).ok()),
     }
 }
 
@@ -213,13 +214,15 @@ fn int(p: Option<&Param>) -> Result<Option<i64>, Fallback> {
 async fn prepare_checkpoints_dates(
     call: &Call,
     pool: &canvas_db::PgPool,
+    zone: &crate::routes::calendar::tz::CalTz,
+    now: NaiveDateTime,
     required: i32,
 ) -> Result<(Vec<CheckpointInput>, Vec<[bool; 3]>), Fallback> {
     let params = &call.params;
     let items: Vec<&Param> = match params.value("assignment_overrides") {
         None | Some(Param::Null) => vec![],
         Some(Param::List(l)) => l.iter().collect(),
-        Some(_) => return Err(Fallback("learning_object_dates checkpoint overrides shape")),
+        Some(other) => return Err(Fallback::no_method_on("each", other)),
     };
     // per checkpoint: its override dates, and a Course override's date (`everyone_date` prefers it)
     let mut overrides: [Vec<CheckpointOverride>; 2] = [vec![], vec![]];
@@ -227,38 +230,38 @@ async fn prepare_checkpoints_dates(
     let due_keys = ["reply_to_topic_due_at", "required_replies_due_at"];
     for item in items {
         let Param::Hash(h) = item else {
-            return Err(Fallback("learning_object_dates checkpoint overrides shape"));
+            return Err(Fallback::no_method_on("key?", item));
         };
         let has = |k: &str| h.contains_key(k);
 
         let present = |k: &str| h.get(k).is_some_and(|v| !matches!(v, Param::Null));
         let (set_type, set_id, student_ids) = if present("student_ids") {
             let ids = match h.get("student_ids") {
-                Some(Param::List(l)) => l.iter().map(|x| int(Some(x))?.ok_or(Fallback("learning_object_dates checkpoint id"))).collect::<Result<Vec<_>, _>>()?,
-                _ => return Err(Fallback("learning_object_dates checkpoint overrides shape")),
+                Some(Param::List(l)) => l.iter().filter_map(|x| int(Some(x))).collect::<Vec<_>>(),
+                Some(other) => return Err(Fallback::no_method_on("map", other)),
+                None => vec![],
             };
             ("ADHOC", None, ids)
         } else if present("course_section_id") {
-            ("CourseSection", int(h.get("course_section_id"))?, vec![])
+            ("CourseSection", int(h.get("course_section_id")), vec![])
         } else if present("group_id") {
-            ("Group", int(h.get("group_id"))?, vec![])
+            ("Group", int(h.get("group_id")), vec![])
         } else if present("course_id") {
             ("Course", None, vec![])
         } else {
-            return Err(Fallback("learning_object_dates checkpoint override set type"));
+            return Err(Fallback::raised(
+                "Checkpoints::SetTypeRequiredError",
+                "set_type is required, but was not provided".to_string(),
+            ));
         };
-        let unassign_item = match h.get("unassign_item") {
-            None | Some(Param::Null) | Some(Param::Bool(false)) => false,
-            Some(Param::Bool(true)) => true,
-            Some(_) => return Err(Fallback("learning_object_dates checkpoint unassign_item")),
-        };
-        let unlock_at = date(h.get("unlock_at"))?;
-        let lock_at = date(h.get("lock_at"))?;
+        let unassign_item = h.get("unassign_item").is_some_and(super::param_to_bool);
+        let unlock_at = date(h.get("unlock_at"), zone, now);
+        let lock_at = date(h.get("lock_at"), zone, now);
         // an id names the parent override; each checkpoint's child is the one updated
-        let children = match int(h.get("id"))? {
+        let children = match int(h.get("id")) {
             Some(pid) => {
                 if cdb::override_dates(pool, pid).await?.is_none() {
-                    return Err(Fallback("learning_object_dates checkpoint override not found"));
+                    return Err(Fallback::NOT_FOUND);
                 }
                 cdb::child_overrides_with_tags(pool, pid).await?
             }
@@ -266,10 +269,13 @@ async fn prepare_checkpoints_dates(
         };
         let has_id = h.get("id").is_some_and(|v| !matches!(v, Param::Null));
         for (n, tag) in [REPLY_TO_TOPIC, REPLY_TO_ENTRY].into_iter().enumerate() {
-            let due_at = date(h.get(due_keys[n]))?;
+            let due_at = date(h.get(due_keys[n]), zone, now);
             let id = children.iter().find(|(_, t)| t.as_deref() == Some(tag)).map(|(id, _)| *id);
             if has_id && id.is_none() {
-                return Err(Fallback("learning_object_dates checkpoint override child"));
+                return Err(Fallback::raised(
+                    "Checkpoints::OverrideNotFoundError",
+                    "Checkpoints::OverrideNotFoundError".to_string(),
+                ));
             }
             let absent = [!has(due_keys[n]), !has("unlock_at"), !has("lock_at")];
             if set_type == "Course" {
@@ -297,7 +303,7 @@ async fn prepare_checkpoints_dates(
             None
         } else {
             let present = [params.has(due_keys[n]), params.has("unlock_at"), params.has("lock_at")];
-            Some(((date(params.value(due_keys[n]))?, date(params.value("unlock_at"))?, date(params.value("lock_at"))?), present))
+            Some(((date(params.value(due_keys[n]), zone, now), date(params.value("unlock_at"), zone, now), date(params.value("lock_at"), zone, now)), present))
         };
         let only_visible = everyone.is_none() && !list.is_empty();
         let ((due_at, unlock_at, lock_at), dates_present) =

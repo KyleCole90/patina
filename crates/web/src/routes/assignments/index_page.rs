@@ -104,7 +104,7 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
         .ok_or(Fallback::NOT_FOUND)?;
     let index_meta = store::course_index_meta(pool, course_id)
         .await?
-        .ok_or(Fallback("assignments#index course meta"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     // `@context.require_assignment_group`: create default assignment group if absent.
     if store::active_assignment_group_count(pool, course_id).await? == 0 {

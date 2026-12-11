@@ -35,6 +35,10 @@ pub(crate) async fn duplicate_assignment_in(
     now: NaiveDateTime,
 ) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
+    let horizon = match horizon {
+        Some(h) => h,
+        None => super::api_crud::course_feature_enabled(call, course_id, "horizon_course").await?,
+    };
     // `should_duplicate_peer_review_sub`: the copy gets its own
     // `PeerReviewSubAssignment` when the course has the feature; without it the
     // copy has none (and `peer_review_count` 0)
@@ -51,7 +55,7 @@ pub(crate) async fn duplicate_assignment_in(
                 pr_sub = Some(sub);
             }
         }
-        Some("assignment duplicate estimated duration") if horizon.is_some() => {}
+        Some("assignment duplicate estimated duration") => {}
         Some(why) => return Err(Fallback(why)),
         None => {}
     }
@@ -78,16 +82,13 @@ pub(crate) async fn duplicate_assignment_in(
     };
     let associations =
         super::api_crud::plan_description_associations(call, description.as_deref(), None, course_id, root_account_id).await?;
-    if !associations.is_empty() && pr_sub.is_some() {
-        return Err(Fallback("assignment description associations with peer reviews"));
-    }
 
     let new_id = canvas_db::assignments_store::insert_duplicate_assignment(pool, src_id, copy_title, now).await?;
     associations
         .apply(&crate::user_content::Req::from(call), new_id)
         .await
         .map_err(|_| crate::api::Fallback::AFTER_WRITE)?;
-    if horizon == Some(true) {
+    if horizon {
         canvas_db::modules_rows::copy_estimated_duration(pool, "assignment_id", src_id, new_id, root_account_id, now).await?;
     }
     if pr_sub.is_some() {

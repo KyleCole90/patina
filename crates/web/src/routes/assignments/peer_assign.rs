@@ -48,7 +48,7 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
     let fb = |why| Err(Fallback(why));
     let a = canvas_db::assignments_store::find_active_assignment_meta(pool, course_id, asg_id)
         .await?
-        .ok_or(Fallback("assign_peer_reviews assignment row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     // `params[:peer_review_count].to_i` (leading digits) and `.present?`
     let count_param: i32 = call
         .params
@@ -58,6 +58,9 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
         .and_then(|d| d.parse().ok())
         .unwrap_or(0);
     let count = if count_param > 0 { Some(count_param) } else { a.peer_review_count };
+    let Some(count) = count.filter(|c| *c > 0) else {
+        return Ok(Vec::new());
+    };
     let intra = call.params.value("intra_group_peer_reviews").and_then(|p| p.text()).is_some_and(|s| !s.trim().is_empty());
     // groups, Mastery-style visibility, rubrics, graded peer reviews, automatic
     // scheduling and notifications aren't ported here
@@ -71,9 +74,6 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
     {
         return fb("assignments#assign_peer_reviews creates assessment requests and reminders");
     }
-    let Some(count) = count.filter(|c| *c > 0) else {
-        return fb("assignments#assign_peer_reviews without a count");
-    };
 
     let subs: Vec<PeerSubmission> = sdb::peer_review_submissions(pool, asg_id, course_id).await?;
     let ids: Vec<i64> = subs.iter().map(|s| s.id).collect();

@@ -342,7 +342,9 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
                 .map_err(crate::api::Fallback::after_write)?;
         }
     } else if points_changed {
-        return Err(crate::api::Fallback::AFTER_WRITE);
+        super::api_crud::enqueue_update_submissions(pool, "SubAssignment", c.id, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
     let workflow = ch.workflow_state.clone().unwrap_or_else(|| c.c_workflow_state.clone());
     if due_changed {
@@ -452,7 +454,7 @@ pub(crate) async fn check_checkpoint_update_supported(
     course_id: i64,
     parent_id: i64,
     inputs: &[CheckpointInput],
-    test_mode: bool,
+    _test_mode: bool,
 ) -> Result<(), Fallback> {
     check_checkpoints_supported(pool, course_id).await?;
     check_new_overrides(pool, course_id, inputs).await?;
@@ -460,11 +462,8 @@ pub(crate) async fn check_checkpoint_update_supported(
         let c = cdb::checkpoint_pair(pool, parent_id, i.tag)
             .await?
             .ok_or(Fallback("checkpoint update creates a checkpoint"))?;
-        if i.overrides.iter().any(|o| o.id.is_some()) {
-            return Err(Fallback("checkpoint update of an existing override"));
-        }
-        if !test_mode && i.points_possible.is_some() && i.points_possible != c.points_possible {
-            return Err(Fallback("checkpoint points re-save job"));
+        for o in i.overrides.iter().filter(|o| o.id.is_some()) {
+            updatable_override(pool, course_id, c.id, parent_id, o).await?;
         }
     }
     Ok(())
@@ -487,14 +486,19 @@ async fn create_checkpoint_override(
         "ADHOC" => {
             let ids = cdb::course_student_ids(pool, course_id, &o.student_ids).await?;
             if ids.is_empty() {
-                return Err(Fallback("checkpoint override without students"));
+                return Err(Fallback::raised(
+                    "Checkpoints::StudentIdsRequiredError",
+                    "student_ids is required, but was not provided".to_string(),
+                ));
             }
             let title = if ids.len() == 1 { "1 student".to_string() } else { format!("{} students", ids.len()) };
             (None, title, Some(ids))
         }
         "CourseSection" => {
-            let sid = o.set_id.ok_or(Fallback("checkpoint override set id"))?;
-            let name = cdb::active_section_name(pool, course_id, sid).await?.ok_or(Fallback("checkpoint override section"))?;
+            let sid = o.set_id.ok_or_else(|| {
+                Fallback::raised("Checkpoints::SetIdRequiredError", "set_id is required, but was not provided".to_string())
+            })?;
+            let name = cdb::active_section_name(pool, course_id, sid).await?.ok_or(Fallback::NOT_FOUND)?;
             (Some(sid), name, None)
         }
         "Course" => {
@@ -502,11 +506,18 @@ async fn create_checkpoint_override(
             (Some(course_id), name, None)
         }
         "Group" => {
-            let gid = o.set_id.ok_or(Fallback("checkpoint override set id"))?;
-            let (name, ..) = cdb::course_group(pool, course_id, gid).await?.ok_or(Fallback("checkpoint override group"))?;
+            let gid = o.set_id.ok_or_else(|| {
+                Fallback::raised("Checkpoints::SetIdRequiredError", "set_id is required, but was not provided".to_string())
+            })?;
+            let (name, ..) = cdb::course_group(pool, course_id, gid).await?.ok_or(Fallback::NOT_FOUND)?;
             (Some(gid), name, None)
         }
-        _ => return Err(Fallback("checkpoint override set type")),
+        other => {
+            return Err(Fallback::raised(
+                "Checkpoints::SetTypeNotSupportedError",
+                format!("set_type of '{other}' not supported"),
+            ));
+        }
     };
     let existing = match (&students, set_id) {
         (Some(ids), _) => cdb::parent_adhoc_override(pool, parent_id, ids).await?,
@@ -593,7 +604,10 @@ pub(crate) async fn check_checkpoint_overrides(
     inputs: &[CheckpointInput],
 ) -> Result<(), Fallback> {
     if inputs.iter().flat_map(|i| &i.overrides).any(|o| o.id.is_some()) {
-        return Err(Fallback("checkpoint override id on create"));
+        return Err(Fallback::raised(
+            "Checkpoints::OverrideNotFoundError",
+            "Checkpoints::OverrideNotFoundError".to_string(),
+        ));
     }
     check_new_overrides(pool, course_id, inputs).await
 }
@@ -602,12 +616,17 @@ async fn check_new_overrides(pool: &canvas_db::PgPool, course_id: i64, inputs: &
     for o in inputs.iter().flat_map(|i| &i.overrides).filter(|o| o.id.is_none()) {
         match o.set_type {
             "ADHOC" if cdb::course_student_ids(pool, course_id, &o.student_ids).await?.is_empty() => {
-                return Err(Fallback("checkpoint override without students"));
+                return Err(Fallback::raised(
+                    "Checkpoints::StudentIdsRequiredError",
+                    "student_ids is required, but was not provided".to_string(),
+                ));
             }
             "CourseSection" => {
-                let sid = o.set_id.ok_or(Fallback("checkpoint override set id"))?;
+                let sid = o.set_id.ok_or_else(|| {
+                    Fallback::raised("Checkpoints::SetIdRequiredError", "set_id is required, but was not provided".to_string())
+                })?;
                 if cdb::active_section_name(pool, course_id, sid).await?.is_none() {
-                    return Err(Fallback("checkpoint override section"));
+                    return Err(Fallback::NOT_FOUND);
                 }
             }
             _ => {}
@@ -686,61 +705,143 @@ async fn replace_checkpoint_overrides(
     Ok((touched, touched || created))
 }
 
-/// The override a date's id names and its parent shell, for the updater
-/// services (`*OverrideUpdaterService`); checked before any write.
+/// What an override updater changes besides its dates.
+enum OverrideSetUpdate {
+    None,
+    AdhocStudents {
+        valid_ids: Vec<i64>,
+        title: String,
+        child_changed: bool,
+        parent_changed: bool,
+    },
+    SetChange {
+        set_id: i64,
+        title: String,
+    },
+}
+
+/// The override a date's id names, its parent shell, and any student/set update,
+/// for `*OverrideUpdaterService`; checked before any write.
 async fn updatable_override(
     pool: &canvas_db::PgPool,
     course_id: i64,
     checkpoint_id: i64,
     parent_id: i64,
     o: &CheckpointOverride,
-) -> Result<(cdb::OverrideDates, cdb::OverrideDates), Fallback> {
+) -> Result<(cdb::OverrideDates, cdb::OverrideDates, OverrideSetUpdate), Fallback> {
+    let not_found_err = || {
+        Fallback::raised(
+            "Checkpoints::OverrideNotFoundError",
+            "Checkpoints::OverrideNotFoundError".to_string(),
+        )
+    };
     let id = o.id.expect("callers pass an override with an id");
-    let row = cdb::override_dates(pool, id).await?.ok_or(Fallback("checkpoint override not found"))?;
+    let row = cdb::override_dates(pool, id).await?.ok_or_else(not_found_err)?;
     if row.assignment_id != Some(checkpoint_id) || row.set_type.as_deref() != Some(o.set_type) || row.workflow_state != "active" {
-        return Err(Fallback("checkpoint override not found"));
+        return Err(not_found_err());
     }
-    let parent = match o.set_type {
+    let (parent_id_opt, set_update) = match o.set_type {
         "ADHOC" => {
-            let valid = cdb::course_student_ids(pool, course_id, &o.student_ids).await?;
-            if valid.is_empty() {
-                return Err(Fallback("checkpoint override without students"));
+            let have_child = cdb::override_student_ids(pool, id).await?;
+            let desired: Vec<i64> = if o.student_ids.is_empty() {
+                have_child.clone()
+            } else {
+                o.student_ids.clone()
+            };
+            if desired.is_empty() {
+                return Err(Fallback::raised(
+                    "Checkpoints::StudentIdsRequiredError",
+                    "student_ids is required, but was not provided".to_string(),
+                ));
             }
-            let mut have = cdb::override_student_ids(pool, id).await?;
-            let mut want = valid.clone();
-            have.sort_unstable();
-            want.sort_unstable();
-            if have != want {
-                return Err(Fallback("checkpoint override student changes"));
-            }
-            row.parent_override_id
+            let valid = cdb::course_student_ids(pool, course_id, &desired).await?;
+            let mut s_have = have_child;
+            let mut s_want = valid.clone();
+            s_have.sort_unstable();
+            s_want.sort_unstable();
+            s_want.dedup();
+            let child_changed = s_have != s_want;
+            let title = if valid.len() == 1 {
+                "1 student".to_string()
+            } else {
+                format!("{} students", valid.len())
+            };
+            (
+                row.parent_override_id,
+                OverrideSetUpdate::AdhocStudents {
+                    valid_ids: valid,
+                    title,
+                    child_changed,
+                    parent_changed: false,
+                },
+            )
         }
         "CourseSection" | "Group" | "Course" => {
-            let set_id = if o.set_type == "Course" { Some(course_id) } else { o.set_id };
-            if set_id.is_none() || set_id != row.set_id {
-                return Err(Fallback("checkpoint override set change"));
-            }
-            cdb::parent_set_override(pool, parent_id, o.set_type, row.set_id.unwrap_or_default()).await?
+            let target_set_id = if o.set_type == "Course" {
+                Some(course_id)
+            } else {
+                o.set_id.or(row.set_id)
+            };
+            let Some(sid) = target_set_id else {
+                return Err(Fallback::raised(
+                    "Checkpoints::SetIdRequiredError",
+                    "set_id is required, but was not provided".to_string(),
+                ));
+            };
+            let update = if Some(sid) != row.set_id {
+                let title = match o.set_type {
+                    "CourseSection" => cdb::active_section_name(pool, course_id, sid)
+                        .await?
+                        .ok_or(Fallback::NOT_FOUND)?,
+                    "Group" => cdb::course_group(pool, course_id, sid)
+                        .await?
+                        .map(|(n, ..)| n)
+                        .ok_or(Fallback::NOT_FOUND)?,
+                    _ => cdb::course_name(pool, course_id).await?,
+                };
+                OverrideSetUpdate::SetChange { set_id: sid, title }
+            } else {
+                OverrideSetUpdate::None
+            };
+            let p_opt = cdb::parent_set_override(pool, parent_id, o.set_type, row.set_id.unwrap_or_default()).await?;
+            (p_opt, update)
         }
-        _ => return Err(Fallback("checkpoint override set type")),
+        other => {
+            return Err(Fallback::raised(
+                "Checkpoints::SetTypeNotSupportedError",
+                format!("set_type of '{other}' not supported"),
+            ));
+        }
     };
-    let parent = match parent {
-        Some(p) => cdb::override_dates(pool, p).await?.ok_or(Fallback("checkpoint parent override not found"))?,
-        None => return Err(Fallback("checkpoint parent override not found")),
+    let parent = match parent_id_opt {
+        Some(p) => cdb::override_dates(pool, p).await?.ok_or_else(not_found_err)?,
+        None => return Err(not_found_err()),
     };
     if parent.assignment_id != Some(parent_id) || parent.workflow_state != "active" {
-        return Err(Fallback("checkpoint parent override not found"));
+        return Err(not_found_err());
     }
-    if o.set_type == "ADHOC" {
-        let mut have = cdb::override_student_ids(pool, parent.id).await?;
-        let mut want = cdb::override_student_ids(pool, row.id).await?;
-        have.sort_unstable();
-        want.sort_unstable();
-        if have != want {
-            return Err(Fallback("checkpoint override student changes"));
+    let set_update = match set_update {
+        OverrideSetUpdate::AdhocStudents {
+            valid_ids,
+            title,
+            child_changed,
+            ..
+        } => {
+            let mut p_have = cdb::override_student_ids(pool, parent.id).await?;
+            let mut want = valid_ids.clone();
+            p_have.sort_unstable();
+            want.sort_unstable();
+            want.dedup();
+            OverrideSetUpdate::AdhocStudents {
+                valid_ids,
+                title,
+                child_changed,
+                parent_changed: p_have != want,
+            }
         }
-    }
-    Ok((row, parent))
+        other => other,
+    };
+    Ok((row, parent, set_update))
 }
 
 /// An updater service for one date with an id: the checkpoint's override,
@@ -758,13 +859,116 @@ async fn update_checkpoint_override(
     o: &CheckpointOverride,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
-    let (row, parent) = updatable_override(pool, course_id, checkpoint_id, parent_id, o).await?;
-    let touched = save_override_dates(pool, root_account_id, &row, o, false, published, now).await?;
-    save_override_dates(pool, root_account_id, &parent, o, true, published, now).await.map_err(crate::api::Fallback::after_write)?;
+    let (row, parent, set_update) = updatable_override(pool, course_id, checkpoint_id, parent_id, o).await?;
+    let (child_force_save, parent_force_save) = match &set_update {
+        OverrideSetUpdate::None => (false, false),
+        OverrideSetUpdate::AdhocStudents {
+            valid_ids,
+            title,
+            child_changed,
+            parent_changed,
+        } => {
+            if *child_changed {
+                store::replace_override_students(
+                    pool,
+                    row.assignment_id.unwrap_or_default(),
+                    row.id,
+                    valid_ids,
+                    root_account_id,
+                    now,
+                )
+                .await?;
+            }
+            if *parent_changed {
+                store::replace_override_students(
+                    pool,
+                    parent.assignment_id.unwrap_or_default(),
+                    parent.id,
+                    valid_ids,
+                    root_account_id,
+                    now,
+                )
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+            }
+            // Update ADHOC titles when student count changed.
+            if *child_changed {
+                let _ = store::update_assignment_override(
+                    pool,
+                    row.id,
+                    &store::OverrideWrite {
+                        assignment_id: row.assignment_id.unwrap_or_default(),
+                        assignment_version: row.assignment_version.unwrap_or(0),
+                        quiz_id: None,
+                        quiz_version: None,
+                        root_account_id: Some(root_account_id),
+                        set_type: "ADHOC",
+                        set_id: None,
+                        title,
+                        due_at_overridden: row.due_at_overridden,
+                        due_at: row.due_at,
+                        all_day: row.all_day,
+                        all_day_date: row.all_day_date,
+                        unlock_at_overridden: row.unlock_at_overridden,
+                        unlock_at: row.unlock_at,
+                        lock_at_overridden: row.lock_at_overridden,
+                        lock_at: row.lock_at,
+                        unassign_item: o.unassign_item,
+                        student_ids: None,
+                        now,
+                    },
+                )
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+            }
+            if *parent_changed {
+                let _ = store::update_assignment_override(
+                    pool,
+                    parent.id,
+                    &store::OverrideWrite {
+                        assignment_id: parent.assignment_id.unwrap_or_default(),
+                        assignment_version: parent.assignment_version.unwrap_or(0),
+                        quiz_id: None,
+                        quiz_version: None,
+                        root_account_id: Some(root_account_id),
+                        set_type: "ADHOC",
+                        set_id: None,
+                        title,
+                        due_at_overridden: parent.due_at_overridden,
+                        due_at: parent.due_at,
+                        all_day: parent.all_day,
+                        all_day_date: parent.all_day_date,
+                        unlock_at_overridden: parent.unlock_at_overridden,
+                        unlock_at: parent.unlock_at,
+                        lock_at_overridden: parent.lock_at_overridden,
+                        lock_at: parent.lock_at,
+                        unassign_item: o.unassign_item,
+                        student_ids: None,
+                        now,
+                    },
+                )
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+            }
+            (*child_changed, *parent_changed)
+        }
+        OverrideSetUpdate::SetChange { set_id, title } => {
+            store::update_override_set(pool, row.id, *set_id, title, now).await?;
+            store::update_override_set(pool, parent.id, *set_id, title, now)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+            (true, true)
+        }
+    };
+    let touched = save_override_dates(pool, root_account_id, &row, o, false, published, child_force_save, now).await?;
+    save_override_dates(pool, root_account_id, &parent, o, true, published, parent_force_save, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(touched)
 }
 
 /// `apply_overridden_dates(override, dates, shell_override:)` and the save.
+#[allow(clippy::too_many_arguments)]
 async fn save_override_dates(
     pool: &canvas_db::PgPool,
     root_account_id: i64,
@@ -772,6 +976,7 @@ async fn save_override_dates(
     o: &CheckpointOverride,
     shell: bool,
     published: bool,
+    force_save: bool,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
     let assignment_id = row.assignment_id.unwrap_or_default();
@@ -799,15 +1004,15 @@ async fn save_override_dates(
         || row.lock_at_overridden != overridden[2]
         || secs(row.lock_at) != secs(lock_at);
     // the ADHOC updater saves only a changed override
-    if o.set_type == "ADHOC" && !dates_changed {
+    if o.set_type == "ADHOC" && !dates_changed && !force_save {
         return Ok(false);
     }
     let version = av::max_version_number(pool, "Assignment", assignment_id).await?;
     let before = av::load_override_attrs(pool, row.id).await.map_err(crate::api::Fallback::after_write)?;
-    if dates_changed || row.assignment_version != Some(version) {
+    if dates_changed || force_save || row.assignment_version != Some(version) {
         cdb::update_override_dates(pool, row.id, overridden, due_at, all_day, all_day_date, unlock_at, lock_at, version, now).await?;
         let after = av::load_override_attrs(pool, row.id).await.map_err(crate::api::Fallback::after_write)?;
-        if !before.same_except_updated_at(&after) {
+        if force_save || !before.same_except_updated_at(&after) {
             let mut tx = pool.begin().await?;
             let lead = override_update_lead(o.set_type, shell, o.absent);
             av::insert_typed_version(&mut tx, "AssignmentOverride", row.id, &after.version_yaml(&lead), av::OVERRIDE_KEEP, now).await?;
@@ -882,13 +1087,24 @@ pub(crate) async fn check_lod_checkpoint_overrides(
                 updatable_override(pool, course_id, c.id, parent_id, o).await?;
             }
             if o.set_type == "Group" {
-                let gid = o.set_id.ok_or(Fallback("checkpoint override set id"))?;
+                let gid = o.set_id.ok_or_else(|| {
+                    Fallback::raised(
+                        "Checkpoints::SetIdRequiredError",
+                        "set_id is required, but was not provided".to_string(),
+                    )
+                })?;
                 let Some((_, non_collab, active, gc)) = cdb::course_group(pool, course_id, gid).await? else {
-                    return Err(Fallback("checkpoint override group"));
+                    return Err(Fallback::NOT_FOUND);
                 };
                 let tag = diff_tags_allowed && non_collab;
                 if !tag && (effective_group_category_id.is_none() || non_collab || !active || gc != effective_group_category_id) {
-                    return Err(Fallback("checkpoint override group"));
+                    if effective_group_category_id.is_none() {
+                        return Err(Fallback::raised(
+                            "Checkpoints::GroupAssignmentRequiredError",
+                            "must be a group assignment in order to create group overrides".to_string(),
+                        ));
+                    }
+                    return Err(Fallback::NOT_FOUND);
                 }
             }
         }
@@ -912,7 +1128,10 @@ pub(crate) async fn delete_discussion_checkpoints(
     let pool = call.ctx.app.db.default_pool();
     let checkpoints = cdb::active_checkpoints(pool, parent_id).await?;
     if checkpoints.is_empty() {
-        return Err(Fallback("checkpoints not found"));
+        return Err(Fallback::raised(
+            "Checkpoints::NoCheckpointsFoundError",
+            "Checkpoints not found".to_string(),
+        ));
     }
     for (id, _) in &checkpoints {
         for o in cdb::active_override_ids(pool, *id).await? {
@@ -975,12 +1194,26 @@ pub(crate) async fn convert_checkpointed_tag_overrides(
         return Ok(());
     }
     check_checkpoints_supported(pool, course_id).await?;
-    let topic = cdb::checkpoint_pair(pool, parent_id, REPLY_TO_TOPIC).await?.ok_or(Fallback("convert_tag_overrides checkpoint missing"))?;
-    let entry = cdb::checkpoint_pair(pool, parent_id, REPLY_TO_ENTRY).await?.ok_or(Fallback("convert_tag_overrides checkpoint missing"))?;
+    let topic = cdb::checkpoint_pair(pool, parent_id, REPLY_TO_TOPIC)
+        .await?
+        .ok_or_else(|| {
+            Fallback::raised(
+                "Checkpoints::CheckpointNotFoundError",
+                format!("Checkpoint '{REPLY_TO_TOPIC}' not found"),
+            )
+        })?;
+    let entry = cdb::checkpoint_pair(pool, parent_id, REPLY_TO_ENTRY)
+        .await?
+        .ok_or_else(|| {
+            Fallback::raised(
+                "Checkpoints::CheckpointNotFoundError",
+                format!("Checkpoint '{REPLY_TO_ENTRY}' not found"),
+            )
+        })?;
     let overridden = store::adhoc_overridden_student_ids(pool, "assignment_id", parent_id).await?;
     let mut members: Vec<(i64, Vec<i64>)> = Vec::new();
     for t in &tag_ovs {
-        let gid = t.set_id.ok_or(Fallback("convert_tag_overrides tag"))?;
+        let Some(gid) = t.set_id else { continue };
         members.push((gid, store::accepted_group_member_ids(pool, gid).await?));
     }
     let in_tags = |uid: i64| members.iter().filter(|(_, m)| m.contains(&uid)).count();

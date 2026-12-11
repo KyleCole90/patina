@@ -50,7 +50,7 @@
 
       <ul class="unstyled_list Submission__List">
         <li style="{% if peer_reviews|length > 0 %}display: none;{% endif %}">None Assigned</li>
-        {% for pr in peer_reviews %}<li><a href="{{ pr.url }}" class="{{ pr.class_name }}">{{ pr.label }}</a></li>
+        {% for pr in peer_reviews %}<li><a title="{{ pr.title }}" href="{{ pr.url }}"><i class="{{ pr.icon_class }}" aria-hidden="true"></i>{{ pr.label }}</a></li>
         {% endfor %}</ul>
     {% endif %}<div class="comments module">
       {% if hide_grade %}

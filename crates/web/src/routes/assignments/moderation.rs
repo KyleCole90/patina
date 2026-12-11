@@ -18,91 +18,163 @@ use crate::api::{Call, Fallback, Param};
 pub(super) struct Plan {
     pub grader_count: i32,
     pub final_grader_id: Option<i64>,
+    pub grader_section_id: Option<i64>,
     pub graders_anonymous_to_graders: bool,
     pub grader_comments_visible_to_graders: bool,
     pub grader_names_visible_to_final_grader: bool,
 }
 
-/// `value_to_boolean`, unrecognized values left to Rails.
-fn boolean(p: &Param) -> Result<bool, Fallback> {
-    match p {
-        Param::Bool(b) => Ok(*b),
-        _ => match p.text().map(str::to_ascii_lowercase).as_deref() {
-            Some("yes" | "true" | "on" | "1") => Ok(true),
-            Some("no" | "false" | "off" | "0") => Ok(false),
-            _ => Err(Fallback("assignment complex param moderated_grading")),
-        },
+/// Validation failure from `plan`, distinguishing pre-save API parameter errors
+/// (`assignment_final_grader_valid?`, no `invalid_record`) from AR model errors
+/// (`grader_count`, `grader_section_ok?`, `final_grader_ok?`).
+pub(super) enum PlanError {
+    ApiValidation(Value),
+    ModelValidation(Vec<(&'static str, &'static str, &'static str, &'static str)>),
+    Fb(Fallback),
+}
+
+impl From<Fallback> for PlanError {
+    fn from(f: Fallback) -> Self {
+        PlanError::Fb(f)
     }
+}
+
+impl From<canvas_db::Error> for PlanError {
+    fn from(e: canvas_db::Error) -> Self {
+        PlanError::Fb(e.into())
+    }
+}
+
+/// `value_to_boolean`.
+fn boolean(p: &Param) -> bool {
+    super::param_to_bool(p)
 }
 
 /// Whether the params turn moderated grading on for an unmoderated assignment.
-pub(super) fn enabling(ap: &IndexMap<String, Param>, existing: &AssignmentWriteMeta) -> Result<bool, Fallback> {
-    Ok(!existing.moderated_grading && ap.get("moderated_grading").map(boolean).transpose()?.unwrap_or(false))
+pub(super) fn enabling(ap: &IndexMap<String, Param>, existing: &AssignmentWriteMeta) -> bool {
+    !existing.moderated_grading && ap.get("moderated_grading").is_some_and(boolean)
 }
 
 /// The model's moderated validations and `assignment_final_grader_valid?`, checked
-/// before any write; an invalid request falls back for Rails' error answer.
-pub(super) async fn plan(call: &Call, course_id: i64, ap: &IndexMap<String, Param>, existing: &AssignmentWriteMeta) -> Result<Plan, Fallback> {
-    let fb = |why| Err(Fallback(why));
+/// before any write; invalid requests return exact 400 validation errors.
+pub(super) async fn plan(
+    call: &Call,
+    course_id: i64,
+    ap: &IndexMap<String, Param>,
+    existing: Option<&AssignmentWriteMeta>,
+    graded: bool,
+    has_group_category: bool,
+    peer_reviews: bool,
+) -> Result<Plan, PlanError> {
     let pool = call.ctx.app.db.default_pool();
-    if !call.ctx.app.test_mode {
-        // the lifecycle recompute that makes the selections is a job outside test mode
-        return fb("assignment complex param moderated_grading");
-    }
-    if existing.anonymous_grading || existing.grader_section_id.is_some() || ap.get("grader_section_id").is_some_and(|v| !matches!(v, Param::Null) && v.text() != Some("")) {
-        return fb("assignment moderated grading section or anonymity");
-    }
-    let grader_count = match ap.get("grader_count") {
-        Some(p) => p.text().and_then(|s| s.trim().parse::<i32>().ok()),
-        None => existing.grader_count,
-    };
-    let Some(grader_count) = grader_count.filter(|c| *c > 0) else {
-        return fb("assignment moderated grading grader_count");
-    };
+    let cur_fg = existing.and_then(|e| e.final_grader_id);
+    let cur_gc = existing.and_then(|e| e.grader_count);
+    let cur_gs = existing.and_then(|e| e.grader_section_id);
     let final_grader_id = match ap.get("final_grader_id") {
-        None => existing.final_grader_id,
+        None => cur_fg,
         Some(Param::Null) => None,
         Some(p) => match p.text().map(str::trim) {
             None | Some("") => None,
-            Some(s) => Some(s.parse::<i64>().map_err(|_| Fallback("assignment moderated grading final_grader_id"))?),
+            Some(s) => Some(crate::api::paginate::ruby_to_i128(s) as i64),
         },
     };
-    if let Some(fg) = final_grader_id.filter(|fg| Some(*fg) != existing.final_grader_id) {
-        // `participating_instructors` with `:select_final_grade`
+    // `assignment_final_grader_valid?` runs BEFORE `save!` (no `invalid_record`)
+    if let Some(fg) = final_grader_id.filter(|fg| Some(*fg) != cur_fg) {
         if !canvas_db::assignments_submittable::is_participating_instructor(pool, course_id, fg).await? {
-            return fb("assignment moderated grading final grader");
+            let msg = "course has no active instructors with this ID";
+            return Err(PlanError::ApiValidation(json!({
+                "errors": { "final_grader_id": [{ "attribute": "final_grader_id", "message": msg, "type": msg }] }
+            })));
         }
         let scope = GroupScope { users: vec![UserId(fg)], courses: vec![CourseId(course_id)], ..GroupScope::default() };
         let mut perm = CwPerm::load(call, &scope, &CourseworkScope::default()).await?;
         if !perm.ask(|p| p.grants(&p.facts.courses[&CourseId(course_id)], Some(UserId(fg)), "select_final_grade")).await? {
-            return fb("assignment moderated grading final grader");
+            let msg = "user does not have permission to select final grade";
+            return Err(PlanError::ApiValidation(json!({
+                "errors": { "final_grader_id": [{ "attribute": "final_grader_id", "message": msg, "type": msg }] }
+            })));
         }
     }
-    let flag = |k: &str, cur: bool| -> Result<bool, Fallback> {
+
+    let mut model_errs: Vec<(&'static str, &'static str, &'static str, &'static str)> = Vec::new();
+    // `moderation_setting_ok?`
+    if !graded {
+        let msg = "Moderated grading setting cannot be enabled for ungraded assignments";
+        model_errs.push(("moderated_grading", "Moderated grading", msg, msg));
+    }
+    if has_group_category {
+        let msg = "Moderated grading setting cannot be enabled for group assignments";
+        model_errs.push(("moderated_grading", "Moderated grading", msg, msg));
+    }
+    if peer_reviews {
+        let msg = "Moderated grading setting cannot be enabled for peer reviewed assignments";
+        model_errs.push(("moderated_grading", "Moderated grading", msg, msg));
+    }
+
+    let grader_count = match ap.get("grader_count") {
+        Some(Param::Null) => None,
+        Some(p) => match p.text().map(str::trim) {
+            None | Some("") => None,
+            Some(s) => Some(crate::api::paginate::ruby_to_i128(s) as i32),
+        },
+        None => cur_gc.or(Some(0)),
+    };
+    let grader_count = match grader_count {
+        Some(c) if c > 0 => c,
+        _ => {
+            model_errs.push(("grader_count", "Grader count", "greater_than", "must be greater than 0"));
+            0
+        }
+    };
+
+    let grader_section_id = match ap.get("grader_section_id") {
+        None => cur_gs,
+        Some(Param::Null) => None,
+        Some(p) => match p.text().map(str::trim) {
+            None | Some("") => None,
+            Some(s) => {
+                let id = crate::api::paginate::ruby_to_i128(s) as i64;
+                if id == 0 { None } else { Some(id) }
+            }
+        },
+    };
+    if let Some(sec_id) = grader_section_id {
+        if canvas_db::assignments_store::find_active_section(pool, course_id, Some(sec_id)).await?.is_none() {
+            let msg = "must be active and in same course as assignment";
+            model_errs.push(("grader_section", "Grader section", msg, msg));
+        } else if let Some(fg) = final_grader_id.filter(|fg| Some(*fg) != cur_fg) {
+            if !canvas_db::assignments_store::user_enrolled_in_section(pool, course_id, sec_id, fg).await? {
+                let msg = "must be enrolled in selected section";
+                model_errs.push(("final_grader", "Final grader", msg, msg));
+            }
+        }
+    }
+
+    if !model_errs.is_empty() {
+        return Err(PlanError::ModelValidation(model_errs));
+    }
+    let flag = |k: &str, cur: bool| -> bool {
         match ap.get(k) {
-            None | Some(Param::Null) => Ok(cur),
+            None | Some(Param::Null) => cur,
             Some(p) => boolean(p),
         }
     };
     Ok(Plan {
         grader_count,
         final_grader_id,
-        graders_anonymous_to_graders: flag("graders_anonymous_to_graders", existing.graders_anonymous_to_graders)?,
-        grader_comments_visible_to_graders: flag("grader_comments_visible_to_graders", existing.grader_comments_visible_to_graders)?,
-        grader_names_visible_to_final_grader: flag("grader_names_visible_to_final_grader", existing.grader_names_visible_to_final_grader)?,
+        grader_section_id,
+        graders_anonymous_to_graders: flag("graders_anonymous_to_graders", existing.is_some_and(|e| e.graders_anonymous_to_graders)),
+        grader_comments_visible_to_graders: flag("grader_comments_visible_to_graders", existing.map_or(true, |e| e.grader_comments_visible_to_graders)),
+        grader_names_visible_to_final_grader: flag("grader_names_visible_to_final_grader", existing.map_or(true, |e| e.grader_names_visible_to_final_grader)),
     })
 }
 
 /// The save's moderation columns, its audit event and manual posting.
-/// `before` is [`audited`] read before the assignment was written.
-pub(super) async fn apply(
+/// `before` is [`audited`] read before the assignment was written (None on create).
+pub(super) async fn apply_columns(
     pool: &canvas_db::PgPool,
-    course_id: i64,
     asg_id: i64,
-    user_id: Option<i64>,
     plan: &Plan,
-    before: &[(String, Value)],
-    now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     use canvas_db::assignments_submittable as sdb;
     sdb::enable_moderated_grading(
@@ -115,27 +187,62 @@ pub(super) async fn apply(
         plan.grader_names_visible_to_final_grader,
     )
     .await?;
-    // `became_auditable?`: every non-nil auditable attribute, as its change or
-    // an unchanged pair
+    if plan.grader_section_id.is_some() {
+        canvas_db::assignments_store::set_assignment_grader_section_id(pool, asg_id, plan.grader_section_id).await?;
+    }
+    Ok(())
+}
+
+/// Audit event + manual post policy for newly created or newly moderated/anonymous assignment.
+pub(super) async fn apply_audit_and_policy(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    asg_id: i64,
+    user_id: Option<i64>,
+    before: Option<&[(String, Value)]>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
     let after = audited(pool, asg_id).await.map_err(Fallback::after_write)?;
     let mut payload = Map::new();
-    for ((k, old), (_, new)) in before.iter().zip(&after) {
-        if !new.is_null() {
-            payload.insert(k.clone(), json!([old, new]));
+    let event_type = match before {
+        Some(before) => {
+            for ((k, old), (_, new)) in before.iter().zip(&after) {
+                if !new.is_null() {
+                    payload.insert(k.clone(), json!([old, new]));
+                }
+            }
+            "assignment_updated"
         }
+        None => {
+            for (k, new) in &after {
+                if !new.is_null() {
+                    payload.insert(k.clone(), new.clone());
+                }
+            }
+            "assignment_created"
+        }
+    };
+    if user_id.is_some() && !payload.is_empty() {
+        canvas_db::assignments_store::insert_assignment_audit_event(
+            pool,
+            asg_id,
+            user_id,
+            event_type,
+            &Value::Object(payload).to_string(),
+            now,
+        )
+        .await?;
     }
-    sdb::insert_assignment_updated_event(pool, asg_id, user_id, &Value::Object(payload).to_string(), now).await?;
     canvas_db::assignments_store::ensure_assignment_post_policy(pool, course_id, asg_id, true, now).await?;
     Ok(())
 }
 
-/// `AUDITABLE_ATTRIBUTES` as JSON values (a set `due_at` falls back: its JSON
-/// time format isn't ported).
+/// `AUDITABLE_ATTRIBUTES` as JSON values (formats `due_at` as Rails UTC ISO8601).
 pub(super) async fn audited(pool: &canvas_db::PgPool, asg_id: i64) -> Result<Vec<(String, Value)>, Fallback> {
     let v: Value = canvas_db::assignments_submittable::auditable_attributes_json(pool, asg_id)
         .await?
         .and_then(|t| serde_json::from_str(&t).ok())
-        .ok_or(Fallback("assignment moderated grading audit row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     const KEYS: [&str; 13] = [
         "muted",
         "due_at",
@@ -151,15 +258,18 @@ pub(super) async fn audited(pool: &canvas_db::PgPool, asg_id: i64) -> Result<Vec
         "graders_anonymous_to_graders",
         "anonymous_instructor_annotations",
     ];
-    if !v["due_at"].is_null() {
-        return Err(Fallback("assignment moderated grading audit due_at"));
-    }
-    // a float column prints as one (`10.0`), which `json_build_object` drops
+    // a float column prints as one (`10.0`), which `json_build_object` drops;
+    // `due_at` from PG `json_build_object` is `YYYY-MM-DDTHH:MM:SS(.ffffff)` without `Z`
     Ok(KEYS
         .iter()
         .map(|k| {
-            let val = match (*k, v[*k].as_f64()) {
-                ("points_possible", Some(f)) => json!(f),
+            let val = match (*k, v[*k].as_f64(), v[*k].as_str()) {
+                ("points_possible", Some(f), _) => json!(f),
+                ("due_at", _, Some(s)) => {
+                    let base = s.split('.').next().unwrap_or(s);
+                    let iso = if base.ends_with('Z') { base.to_string() } else { format!("{base}Z") };
+                    Value::String(iso)
+                }
                 _ => v[*k].clone(),
             };
             (k.to_string(), val)

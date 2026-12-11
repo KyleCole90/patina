@@ -636,19 +636,25 @@ pub(super) async fn assignment_zone(call: &Call) -> Result<(CalTz, String), Fall
     Ok((zone, name))
 }
 
-/// An API date param: `Api::ISO8601_REGEX` (offset optional), then the
-/// attribute cast, `Time.zone.parse`, to the nanosecond as Ruby holds it.
-/// `None` when either refuses it.
-pub(super) fn parse_api_time(zone: &CalTz, raw: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
+fn iso8601_regex() -> &'static regex::Regex {
     static ISO: OnceLock<regex::Regex> = OnceLock::new();
-    let iso = ISO.get_or_init(|| {
+    ISO.get_or_init(|| {
         regex::Regex::new(
             r"^[0-9]{4}-(1[0-2]|0[1-9])-(3[0-1]|0[1-9]|[1-2][0-9])T(2[0-3]|[0-1][0-9]):[0-5][0-9]:(60|[0-5][0-9])(\.[0-9]+)?(Z|[+-](2[0-3]|[0-1][0-9]):[0-5][0-9])?$",
         )
         .expect("ISO8601_REGEX")
-    });
-    // Ruby's `^`/`$` anchor lines; a multi-line value is left to Rails
-    if raw.contains('\n') || !iso.is_match(raw) {
+    })
+}
+
+/// An API date param: `Api::ISO8601_REGEX` (offset optional), then the
+/// attribute cast, `Time.zone.parse`, to the nanosecond as Ruby holds it.
+/// `None` when either refuses it.
+pub(super) fn parse_api_time(zone: &CalTz, raw: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
+    if raw.contains('\n') {
+        let matched = raw.split('\n').find(|line| iso8601_regex().is_match(line))?;
+        return crate::time_parse::zone_parse(zone, matched, now).ok().flatten();
+    }
+    if !iso8601_regex().is_match(raw) {
         return None;
     }
     crate::time_parse::zone_parse(zone, raw, now).ok().flatten()
@@ -656,7 +662,7 @@ pub(super) fn parse_api_time(zone: &CalTz, raw: &str, now: NaiveDateTime) -> Opt
 
 /// `assignment_dates_valid?` over `keys` (in Rails' order): each present value
 /// that isn't `Api::ISO8601_REGEX` adds `assignment[<key>]`'s error. `Ok(None)`
-/// when all are valid; a value Rust can't read the way Ruby would falls back.
+/// when all are valid.
 pub(super) fn invalid_assignment_dates(
     params: &crate::api::Params,
     keys: &[&str],
@@ -665,16 +671,25 @@ pub(super) fn invalid_assignment_dates(
 ) -> Result<Option<serde_json::Value>, Fallback> {
     let mut errors = serde_json::Map::new();
     for &key in keys {
-        let raw = match params.value(key) {
-            None | Some(Param::Null) => continue,
-            Some(p) => p.text().ok_or(Fallback("assignment date not a string"))?,
+        let valid = match params.value(key) {
+            None | Some(Param::Null) | Some(Param::Bool(false)) => true,
+            Some(Param::List(v)) if v.is_empty() => true,
+            Some(Param::Hash(h)) if h.is_empty() => true,
+            Some(p) => match p.text() {
+                Some(raw) => {
+                    if raw.trim().is_empty() {
+                        true
+                    } else if raw.contains('\n') {
+                        raw.split('\n').any(|line| iso8601_regex().is_match(line))
+                    } else {
+                        parse_api_time(zone, raw, now).is_some()
+                    }
+                }
+                None => false,
+            },
         };
-        // `present?`
-        if raw.trim().is_empty() || parse_api_time(zone, raw, now).is_some() {
+        if valid {
             continue;
-        }
-        if raw.contains('\n') {
-            return Err(Fallback("assignment date with a newline"));
         }
         let msg = format!("Invalid datetime for {key}");
         let attr = format!("assignment[{key}]");
@@ -810,36 +825,74 @@ pub(super) fn yaml_encode_param_hash(
     yaml_encode_json_map(&m)
 }
 
+fn json_to_yaml_value(v: &Value) -> canvas_core::yaml::Value {
+    match v {
+        Value::Null => canvas_core::yaml::Value::Nil,
+        Value::Bool(b) => canvas_core::yaml::Value::Bool(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                canvas_core::yaml::Value::Int(i)
+            } else if let Some(f) = n.as_f64() {
+                canvas_core::yaml::Value::Float(f)
+            } else {
+                canvas_core::yaml::Value::Str(n.to_string())
+            }
+        }
+        Value::String(s) => canvas_core::yaml::Value::Str(s.clone()),
+        Value::Array(arr) => canvas_core::yaml::Value::Array(arr.iter().map(json_to_yaml_value).collect()),
+        Value::Object(map) => canvas_core::yaml::Value::Hash(
+            map.iter()
+                .map(|(k, v)| (canvas_core::yaml::Value::Str(k.clone()), json_to_yaml_value(v)))
+                .collect(),
+        ),
+    }
+}
+
 pub(super) fn yaml_encode_json_map(
     m: &serde_json::Map<String, Value>,
 ) -> Result<String, Fallback> {
-    let mut out = String::from("---\n");
-    for (k, v) in m {
-        let key_s = serde_json::to_string(k).expect("a string encodes");
-        let val_s = match v {
-            Value::Null => "null".to_string(),
-            Value::Bool(b) => b.to_string(),
-            Value::Number(n) => n.to_string(),
-            Value::String(s) => serde_json::to_string(s).expect("a string encodes"),
-            _ => return Err(Fallback("nested YAML integration_data")),
-        };
-        out.push_str(&format!("{key_s}: {val_s}\n"));
-    }
-    Ok(out)
+    let pairs = m
+        .iter()
+        .map(|(k, v)| (canvas_core::yaml::Value::Str(k.clone()), json_to_yaml_value(v)))
+        .collect();
+    Ok(canvas_core::yaml::encode(&canvas_core::yaml::Value::Hash(pairs)))
 }
 
-fn simple_val_to_json(v: adb::SimpleVal) -> Value {
+fn yaml_val_to_json(v: &canvas_core::yaml::Value) -> Value {
     match v {
-        adb::SimpleVal::Null => Value::Null,
-        adb::SimpleVal::Bool(b) => Value::Bool(b),
-        adb::SimpleVal::Int(i) => Value::Number(i.into()),
-        adb::SimpleVal::Float(f) => serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number),
-        adb::SimpleVal::Str(s) => Value::String(s),
-        adb::SimpleVal::Array(arr) => Value::Array(arr.into_iter().map(simple_val_to_json).collect()),
-        adb::SimpleVal::Map(pairs) => {
+        canvas_core::yaml::Value::Nil => Value::Null,
+        canvas_core::yaml::Value::Bool(b) => Value::Bool(*b),
+        canvas_core::yaml::Value::Int(i) => Value::Number((*i).into()),
+        canvas_core::yaml::Value::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
+        canvas_core::yaml::Value::BigDecimal(s) => canvas_core::yaml::parse_bigdecimal(s)
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map_or(Value::String(s.clone()), Value::Number),
+        canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s) => Value::String(s.clone()),
+        canvas_core::yaml::Value::Binary(b) => Value::String(String::from_utf8_lossy(b).into_owned()),
+        canvas_core::yaml::Value::Date(d) => Value::String(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day)),
+        canvas_core::yaml::Value::Time(t) | canvas_core::yaml::Value::DateTime(t) => Value::String(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            t.year, t.month, t.day, t.hour, t.min, t.sec
+        )),
+        canvas_core::yaml::Value::Array(arr) => Value::Array(arr.iter().map(yaml_val_to_json).collect()),
+        canvas_core::yaml::Value::Hash(pairs) | canvas_core::yaml::Value::HashWithIndifferentAccess(pairs) => {
             let mut m = serde_json::Map::new();
             for (k, val) in pairs {
-                m.insert(k, simple_val_to_json(val));
+                let key = match k {
+                    canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s) => s.clone(),
+                    other => yaml_val_to_json(other).to_string(),
+                };
+                m.insert(key, yaml_val_to_json(val));
+            }
+            Value::Object(m)
+        }
+        canvas_core::yaml::Value::Object { ivars, .. } => {
+            let mut m = serde_json::Map::new();
+            for (k, val) in ivars {
+                if let canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s) = k {
+                    m.insert(s.clone(), yaml_val_to_json(val));
+                }
             }
             Value::Object(m)
         }
@@ -848,12 +901,17 @@ fn simple_val_to_json(v: adb::SimpleVal) -> Value {
 
 /// Convert a Rails serialized YAML hash string into a JSON object (empty `{}` on NULL).
 pub(super) fn yaml_hash_to_json(raw: Option<&str>) -> Result<Value, Fallback> {
-    let pairs = adb::parse_yaml_hash(raw).map_err(|_| Fallback("yaml hash parse"))?;
-    let mut m = serde_json::Map::new();
-    for (k, v) in pairs {
-        m.insert(k, simple_val_to_json(v));
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(Value::Object(serde_json::Map::new()));
+    };
+    let parsed = crate::api::raised::yaml(s)?;
+    match parsed {
+        canvas_core::yaml::Value::Nil => Ok(Value::Object(serde_json::Map::new())),
+        canvas_core::yaml::Value::Hash(_) | canvas_core::yaml::Value::HashWithIndifferentAccess(_) => {
+            Ok(yaml_val_to_json(&parsed))
+        }
+        _ => Ok(Value::Object(serde_json::Map::new())),
     }
-    Ok(Value::Object(m))
 }
 
 /// Generate a random UUIDv4 string without extra crate dependencies.
@@ -1101,6 +1159,7 @@ async fn grading_period_assignment_ids(
     pool: &canvas_db::PgPool,
     course_id: i64,
     params: &crate::api::Params,
+    me: Option<i64>,
 ) -> Result<Option<Vec<i64>>, Fallback> {
     let Some(raw) = params.get("grading_period_id").filter(|g| !g.is_empty() && *g != "0") else {
         return Ok(None);
@@ -1108,6 +1167,28 @@ async fn grading_period_assignment_ids(
     let Ok(gp_id) = raw.parse::<i64>() else {
         return Ok(None);
     };
+    let scope_to_student = matches!(
+        params.value("scope_assignments_to_student"),
+        Some(p) if !matches!(p, Param::Null | Param::Bool(false))
+    );
+    if scope_to_student {
+        if let Some(uid) = me {
+            let term = canvas_db::assignments_store::course_index_meta(pool, course_id)
+                .await?
+                .and_then(|m| m.enrollment_term_id)
+                .unwrap_or(0);
+            let (_, periods) = canvas_db::gradebook_rows::course_grading_periods(pool, course_id, term).await?;
+            if !periods.iter().any(|p| p.id == gp_id) {
+                return Ok(None);
+            }
+            if canvas_db::assignments_store::user_is_course_student_incl_future(pool, course_id, uid).await? {
+                return Ok(Some(
+                    canvas_db::assignments_store::grading_period_assignments_for_student(pool, course_id, gp_id, uid)
+                        .await?,
+                ));
+            }
+        }
+    }
     period_assignment_ids(pool, course_id, gp_id).await
 }
 
@@ -1138,9 +1219,6 @@ async fn period_assignment_ids(
 
 async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
     let params = &call.params;
-    if params.boolean("scope_assignments_to_student") {
-        return Err(Fallback("assignment_groups scope_assignments_to_student"));
-    }
     english(&call, lang.as_deref()).await?;
     let course = match find_course(&call, &raw).await? {
         Ok(c) => c,
@@ -1244,7 +1322,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
             true
         });
         // `filter_assignments_by_grading_period` (`grading_period.assignments(course, assignments)`)
-        if let Some(gp_ids) = grading_period_assignment_ids(pool, course.id, params).await? {
+        if let Some(gp_ids) = grading_period_assignment_ids(pool, course.id, params, me).await? {
             list.retain(|a| gp_ids.contains(&a.id));
         }
         list.sort_by(|a, b| {
@@ -1426,11 +1504,12 @@ async fn splice_full_submissions(
             let Some(aid) = asg_of(a) else { continue };
             let Some(slot) = a.get_mut("submission") else { continue };
             let ids = subs_by_asg.get(&aid).map(Vec::as_slice).unwrap_or(&[]);
-            let take = |sid: &i64| rendered.get(sid).cloned().ok_or(Fallback("assignment_groups full submission missing"));
             *slot = if slot.is_array() {
-                Value::Array(ids.iter().map(take).collect::<Result<_, _>>()?)
+                Value::Array(ids.iter().filter_map(|sid| rendered.get(sid).cloned()).collect())
             } else {
-                take(ids.first().ok_or(Fallback("assignment_groups full submission missing"))?)?
+                ids.first()
+                    .and_then(|sid| rendered.get(sid).cloned())
+                    .unwrap_or(Value::Null)
             };
         }
     }
@@ -1455,12 +1534,16 @@ pub(super) async fn assignments_action_for_user(
 ) -> Outcome {
     let params = &call.params;
     let search_term = params.get("search_term").filter(|t| !t.is_empty());
-    if params.has("bucket") {
-        return Err(Fallback("assignments_api bucket"));
-    }
-    if params.has("new_quizzes") {
-        return Err(Fallback("assignments_api new_quizzes"));
-    }
+    let bucket_param: Option<String> = match params.value("bucket") {
+        None | Some(Param::Null) | Some(Param::Bool(false)) => None,
+        Some(p) => Some(p.text().map(str::to_string).unwrap_or_else(|| {
+            serde_json::to_string(&param_to_json(p).unwrap_or(Value::Null)).unwrap_or_default()
+        })),
+    };
+    let new_quizzes_truthy = matches!(
+        params.value("new_quizzes"),
+        Some(p) if !matches!(p, Param::Null | Param::Bool(false))
+    );
     let order_by = params.get("order_by").filter(|o| !o.is_empty());
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
@@ -1495,19 +1578,22 @@ pub(super) async fn assignments_action_for_user(
         ..Default::default()
     };
     let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
-    let (allowed, read_as_admin, can_manage_asgs, can_include_vis, can_manage_grades) = perm
+    let (allowed, read_as_admin, can_manage_asgs, can_include_vis, can_manage_grades, me_read_as_admin, me_read_roster) = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
             let can = |r: &str| p.grants(c, subject.map(UserId), r);
             let gran = can("manage_assignments_add")
                 || can("manage_assignments_edit")
                 || can("manage_assignments_delete");
+            let me_u = me.map(UserId);
             (
                 can("read"),
                 can("read_as_admin"),
                 gran,
                 can("read_as_admin") || can("manage_grades") || gran,
                 can("manage_grades"),
+                p.grants(c, me_u, "read_as_admin"),
+                p.grants(c, me_u, "read_roster"),
             )
         })
         .await?;
@@ -1551,6 +1637,17 @@ pub(super) async fn assignments_action_for_user(
         }
     }
 
+    let new_quiz_ids: Option<std::collections::HashSet<i64>> = if new_quizzes_truthy {
+        Some(
+            canvas_db::assignments_store::course_new_quizzes_assignment_ids(pool, course.id)
+                .await?
+                .into_iter()
+                .collect(),
+        )
+    } else {
+        None
+    };
+
     let can_see_unpublished = read_as_admin || can_manage_asgs;
     let mut list = adb::course_active_assignments(pool, course.id).await?;
     let search_lower = search_term.map(str::to_lowercase);
@@ -1564,8 +1661,152 @@ pub(super) async fn assignments_action_for_user(
                 return false;
             }
         }
+        true
+    });
+
+    if let Some(ref bucket) = bucket_param {
+        const VALID_BUCKETS: &[&str] = &[
+            "past",
+            "overdue",
+            "undated",
+            "ungraded",
+            "unsubmitted",
+            "upcoming",
+            "future",
+        ];
+        if !VALID_BUCKETS.contains(&bucket.as_str()) {
+            let msg = "bucket name must be one of the following: past, overdue, undated, ungraded, unsubmitted, upcoming, future";
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": { "bucket": [{ "attribute": "bucket", "type": msg, "message": msg }] } }),
+            ));
+        }
+        let student_ids: Vec<i64> = if target_user.is_some() && target_user != me {
+            target_user.into_iter().collect()
+        } else if me_read_as_admin {
+            if let Some(uid) = me {
+                let vis_rows = canvas_db::gradebook_rows::user_course_visibilities(pool, course.id, uid).await?;
+                let vis = canvas_db::gradebook_rows::EnrollmentVisibilityFilter::from_rights(
+                    uid,
+                    &vis_rows,
+                    me_read_roster,
+                    true,
+                );
+                canvas_db::gradebook_rows::visible_student_user_ids(pool, course.id, false, false, &vis).await?
+            } else {
+                Vec::new()
+            }
+        } else if let Some(uid) = me {
+            let obs = adb::observed_student_ids(pool, course.id, uid).await?;
+            if !obs.is_empty() {
+                obs
+            } else {
+                vec![uid]
+            }
+        } else {
+            Vec::new()
+        };
+        let cand_ids: Vec<i64> = list.iter().map(|a| a.id).collect();
+        let sub_rows = canvas_db::assignments_store::bucket_student_submissions(
+            pool,
+            course.id,
+            &cand_ids,
+            &student_ids,
+            false,
+        )
+        .await?;
+        let week_later = now + chrono::Duration::days(7);
+        let expects_sub = |st: Option<&str>, extra: &[&str]| -> bool {
+            let Some(s) = st else { return false };
+            if s.is_empty() {
+                return false;
+            }
+            !matches!(s, "none" | "not_graded" | "on_paper" | "wiki_page") && !extra.contains(&s)
+        };
+        let not_submitted_or_graded = |r: &canvas_db::assignments_store::BucketSubmissionRow| -> bool {
+            r.submission_type.is_none()
+                && (r.score.is_none() || r.workflow_state != "graded")
+                && r.excused != Some(true)
+        };
+        let needs_grading = |r: &canvas_db::assignments_store::BucketSubmissionRow| -> bool {
+            r.submission_type.is_some()
+                && r.excused != Some(true)
+                && (r.workflow_state == "pending_review"
+                    || (matches!(r.workflow_state.as_str(), "submitted" | "graded")
+                        && (r.score.is_none() || r.grade_matches_current_submission == Some(false))))
+        };
+        let mut matched_asg_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut overdue_candidates: HashMap<i64, Vec<i64>> = HashMap::new();
+        for r in &sub_rows {
+            let ok = match bucket.as_str() {
+                "past" => r.cached_due_date.is_some_and(|d| d < now),
+                "overdue" => {
+                    r.cached_due_date.is_some_and(|d| d < now)
+                        && expects_sub(r.submission_types.as_deref(), &["external_tool", "online_quiz", "attendance"])
+                        && not_submitted_or_graded(r)
+                }
+                "undated" => r.cached_due_date.is_none(),
+                "ungraded" => expects_sub(r.submission_types.as_deref(), &["external_tool"]) && needs_grading(r),
+                "unsubmitted" => {
+                    expects_sub(r.submission_types.as_deref(), &["external_tool"]) && not_submitted_or_graded(r)
+                }
+                "upcoming" => r.cached_due_date.is_some_and(|d| d >= now && d <= week_later),
+                "future" => r.cached_due_date.is_none_or(|d| d >= now),
+                _ => false,
+            };
+            if ok {
+                if bucket == "overdue" {
+                    overdue_candidates.entry(r.assignment_id).or_default().push(r.user_id);
+                } else {
+                    matched_asg_ids.insert(r.assignment_id);
+                }
+            }
+        }
+        if bucket == "overdue" && !overdue_candidates.is_empty() {
+            let ov_asg_ids: Vec<i64> = overdue_candidates.keys().copied().collect();
+            let mut ov_users: Vec<i64> = overdue_candidates.values().flatten().copied().collect();
+            ov_users.sort_unstable();
+            ov_users.dedup();
+            let ov_need = AssignmentNeed {
+                course: Some(course.id),
+                assignments: ov_asg_ids.clone(),
+                viewer: me,
+                ..AssignmentNeed::default()
+            };
+            let ov_rows = AssignmentRows::load(pool, &ov_need, call.ctx.domain_root_account.id, now).await?;
+            let (mut gs, cw) = ov_rows.policy_scopes(me, call.ctx.domain_root_account.id);
+            for uid in &ov_users {
+                if !gs.users.contains(&UserId(*uid)) {
+                    gs.users.push(UserId(*uid));
+                }
+            }
+            let mut ov_perm = CwPerm::load(&call, &gs, &cw).await?;
+            let submittable = ov_perm
+                .ask(|p| {
+                    let mut out = std::collections::HashSet::new();
+                    for (&aid, uids) in &overdue_candidates {
+                        if let Some(af) = p.facts.coursework.assignments.get(&aid) {
+                            if uids.iter().any(|&uid| p.grants(af, Some(UserId(uid)), "submit")) {
+                                out.insert(aid);
+                            }
+                        }
+                    }
+                    out
+                })
+                .await?;
+            matched_asg_ids = submittable;
+        }
+        list.retain(|a| matched_asg_ids.contains(&a.id));
+    }
+
+    list.retain(|a| {
         if params.has("post_to_sis") && a.post_to_sis != params.boolean("post_to_sis") {
             return false;
+        }
+        if let Some(ref nq) = new_quiz_ids {
+            if !nq.contains(&a.id) {
+                return false;
+            }
         }
         if params.boolean("exclude_checkpoints") && a.has_sub_assignments {
             return false;
@@ -1788,7 +2029,7 @@ pub(super) async fn assignments_action_for_user(
                 } else {
                     None
                 };
-                let aj = av.assignment_json(&AssignmentArgs {
+                let mut aj = av.assignment_json(&AssignmentArgs {
                     assignment: aid,
                     include_discussion_topic: true,
                     include_all_dates,
@@ -1807,6 +2048,9 @@ pub(super) async fn assignments_action_for_user(
                     submission_includes: &includes,
                     ..AssignmentArgs::default()
                 })?;
+                if let Some(ref b) = bucket_param {
+                    aj.insert("bucket".into(), Value::String(b.clone()));
+                }
                 out.push(Value::Object(aj));
             }
             Ok::<Vec<Value>, Unported>(out)

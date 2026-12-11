@@ -110,7 +110,7 @@
     <span class='title'>Due</span>
     <span class='value'>
           <span class="date_text">
-            {% if due_date_display %}<span class="display_date">{{ due_date_display }}</span> by <span class="display_time">{{ due_time_display }}</span>{% else %}No Due Date{% endif %}
+            {% if multiple_due_dates_html %}{{ multiple_due_dates_html|safe }}{% elif due_date_display %}<span class="display_date">{{ due_date_display }}</span> by <span class="display_time">{{ due_time_display }}</span>{% else %}No Due Date{% endif %}
           </span><!--
         --></span>
   </li>

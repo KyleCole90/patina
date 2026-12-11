@@ -20,7 +20,7 @@
         title="{% if st.has_submission %}submitted{% else %}not yet submitted{% endif %}"
         href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/{{ st.id }}"
       >
-        <span class="assessor_name">{{ st.last_name_first }} </span>
+        <span class="assessor_name">{{ st.last_name_first }} {% if st.pronouns %}<i>({{ st.pronouns }})</i>{% endif %}</span>
         <span class="user_id student_review_id" style="display: none;">{{ st.id }}</span>
       </a>
       <ul class="unstyled_list peer_reviews" style="padding-left: 21px; font-size: 0.8em; width: 50%;">
