@@ -1809,25 +1809,26 @@ pub async fn reconcile_rubric_criteria(
     Ok(())
 }
 
-pub async fn rubric_has_auditable_assignment_in_context(
+/// The auditable (anonymous or moderated) assignment of each active
+/// association of the rubric in the context, in association order.
+pub async fn rubric_auditable_assignments_in_context(
     pool: &PgPool,
     rubric_id: i64,
     context_type: &str,
     context_id: i64,
-) -> Result<bool, Error> {
+) -> Result<Vec<i64>, Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS( \
-           SELECT 1 FROM public.rubric_associations ra \
-           JOIN public.assignments a ON ra.association_type = 'Assignment' AND a.id = ra.association_id \
-           WHERE ra.rubric_id = $1 AND ra.context_type = $2 AND ra.context_id = $3 \
-             AND ra.workflow_state = 'active' \
-             AND (COALESCE(a.anonymous_grading, false) OR COALESCE(a.moderated_grading, false)) \
-         )",
+        "SELECT a.id FROM public.rubric_associations ra \
+         JOIN public.assignments a ON ra.association_type = 'Assignment' AND a.id = ra.association_id \
+         WHERE ra.rubric_id = $1 AND ra.context_type = $2 AND ra.context_id = $3 \
+           AND ra.workflow_state = 'active' \
+           AND (COALESCE(a.anonymous_grading, false) OR COALESCE(a.moderated_grading, false)) \
+         ORDER BY ra.id",
     )
     .bind(rubric_id)
     .bind(context_type)
     .bind(context_id)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await
 }
 

@@ -1817,6 +1817,27 @@ pub async fn active_rubric_associations_json_by_ids(
     .await
 }
 
+/// The course of each association whose `assignment` is set
+/// (`association_type = 'Assignment'`): id, settings, root account, account.
+pub async fn rubric_association_assignment_courses(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<String>, i64, i64)>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT ra.id, c.settings, c.root_account_id, c.account_id
+         FROM public.rubric_associations ra
+         JOIN public.assignments a ON a.id = ra.association_id
+         JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course'
+         WHERE ra.id = ANY($1) AND ra.association_type = 'Assignment'",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn rubric_associations_for_rubric(
     pool: &PgPool,
     rubric_id: i64,

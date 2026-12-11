@@ -16,7 +16,7 @@ use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use serde_json::{Map, Value, json};
 
 use super::common::{
-    Outcome, OutcomeCriterion, OutcomeJsonOpts, OutcomeRating, Perm, ScopeKind, can_edit_outcome,
+    Outcome, OutcomeCriterion, OutcomeJsonOpts, OutcomeRating, Perm, ScopeKind, can_edit_outcome, check_outcome_owner,
     load_context, outcome_json, parse_id, reject, scope_for_context, unauthorized,
 };
 use crate::AppState;
@@ -96,6 +96,7 @@ async fn show_action(call: Call, raw_id: String) -> Outcome {
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let (gs, ors) = scope_for_outcome(&outcome, me);
     let mut perm = Perm::load(&call, gs, &ors).await?;
+    check_outcome_owner(&perm, &outcome)?;
     let allowed = perm
         .ask(|p| p.grants(&p.facts.outcomes_rubrics.learning_outcomes[&id], me, "read"))
         .await?;

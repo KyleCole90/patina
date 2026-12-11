@@ -24,7 +24,7 @@ use super::common::{json_number_f64, outcome_group_json};
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::env_helpers::insert_tutorial_js_env;
-use crate::page::nav::{self, TabId};
+use crate::page::nav;
 use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
 use crate::page::{self, AccountShell, CourseShell, Crumb, Page, Req, Shell};
 
@@ -556,9 +556,14 @@ async fn account_outcomes_page(mut req: Req, raw_account: String, headers: axum:
         let gp = crate::routes::groups_collab::pages::render_unauthorized_in_account_env;
         return gp(&req, &shell, &headers, ctx, env, Some("outcomes")).await;
     }
-    let has_outcomes_tab = ctx.tabs().iter().any(|t| t.id == TabId::Builtin(nav::TAB_OUTCOMES));
-    if !has_outcomes_tab && !ctx.can("manage_outcomes") {
-        return Err(Fallback("account outcomes tab disabled"));
+    // `tab_enabled?(Account::TAB_OUTCOMES)`: `Account#tabs_available` lists the
+    // tab for `manage_outcomes`, and never under the site admin root account
+    let root_is_site_admin = ctx.account.root_account_id.filter(|&r| r != 0).unwrap_or(account_id) == shell.site_admin;
+    if root_is_site_admin || !ctx.can("manage_outcomes") {
+        // `render_tab_disabled`
+        let msg = crate::i18n::t(&shell.locale, "application.notices.page_disabled_for_account", "That page has been disabled for this account", &[]);
+        let res = crate::routes::modules::redirect_302(&format!("{}/accounts/{account_id}", req.base_url()), true)?;
+        return Ok(crate::routes::auth::session_cookie::with_flash(&req.ctx, res, "notice", &msg));
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -2014,7 +2019,8 @@ async fn build_legacy_rubrics_page(
             let ctx_edit = if own_ctx {
                 can_rubric_ctx_edit
             } else {
-                let aid = r.context_id.ok_or(Fallback("rubric context id"))?;
+                // `rubrics.context_id` is NOT NULL
+                let aid = r.context_id.unwrap_or_default();
                 let acct = page::AccountShell::load(req, shell, aid, &["manage_rubrics", "manage_assignments_edit"]).await?;
                 acct.can("manage_rubrics") || acct.can("manage_assignments_edit")
             };

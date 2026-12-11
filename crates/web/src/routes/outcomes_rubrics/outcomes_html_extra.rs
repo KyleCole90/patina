@@ -880,6 +880,8 @@ async fn outcome_result_redirect(
         return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let Some(rcid) = result.context_id else {
+        // `authorized_action(@result.context, ...)` raises on nil; its 500 page
+        // keeps the outcomes tab, which a raise from a `Call` route doesn't
         return Err(Fallback("outcome_result missing context"));
     };
     let rctx = match load_context(&call, ScopeKind::Course, Some(&rcid.to_string())).await? {
@@ -890,24 +892,38 @@ async fn outcome_result_redirect(
     if !rperm.context_grants(&rctx, me, "manage_outcomes").await? {
         return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
+    // `@result.artifact` (or a rubric assessment's own artifact) when it is a `Submission`
     let sub_id = match (result.artifact_type.as_deref(), result.artifact_id) {
         (Some("Submission"), Some(sid)) => Some(sid),
-        (Some("RubricAssessment"), Some(raid)) => {
-            match edb::rubric_assessment_artifact(pool, raid).await? {
-                Some((atype, aid)) if atype == "Submission" => Some(aid),
-                _ => None,
-            }
+        (Some("RubricAssessment"), Some(raid)) => match edb::rubric_assessment_artifact(pool, raid).await? {
+            Some((atype, aid)) if atype == "Submission" => Some(aid),
+            _ => None,
+        },
+        (Some("Quizzes::QuizSubmission"), Some(_)) if result.associated_asset_id.is_some() => {
+            return Err(Fallback("outcome_result quiz submission artifact"));
         }
-        _ => return Err(Fallback("outcome_result non-submission artifact")),
+        _ => None,
     };
-    let Some(sid) = sub_id else {
-        return Err(Fallback("outcome_result unrecognized artifact"));
+    let found = match sub_id {
+        Some(sid) => edb::submission_assignment_and_user(pool, sid).await?,
+        None => None,
     };
-    let Some((asg_id, user_id)) = edb::submission_assignment_and_user(pool, sid).await? else {
-        return Err(Fallback("outcome_result missing submission"));
+    let Some((asg_id, user_id)) = found else {
+        // the `else` branch: a flash error and the outcome's page
+        let kind = result.artifact_type.as_deref().unwrap_or("nil");
+        let prefix = if ct == "Account" { "accounts" } else { "courses" };
+        let loc = format!("{}/{prefix}/{cid}/outcomes/{}", call.origin, outcome.id);
+        // a web action's redirect: `no-store`, as Rails sends it to a session
+        let res = crate::routes::modules::redirect_302(&loc, true)?;
+        return Ok(crate::routes::auth::session_cookie::with_flash(
+            &call.ctx,
+            res,
+            "error",
+            &format!("Unrecognized artifact type: {kind}"),
+        ));
     };
     let loc = format!("{}/courses/{rcid}/assignments/{asg_id}/submissions/{user_id}", call.origin);
-    Ok(redirect_302(&loc))
+    crate::routes::modules::redirect_302(&loc, true)
 }
 
 async fn associated_account_codes(

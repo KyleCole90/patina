@@ -1189,24 +1189,30 @@ pub fn outcome_link_json(
     Ok(Value::Object(h))
 }
 
+/// `nil.grants_right?`: the outcome names an owner whose row is gone. Every
+/// caller scopes the owner, so a missing one isn't in the facts.
+pub fn check_outcome_owner(perm: &Perm<'_>, outcome: &LearningOutcomeRow) -> Result<(), Fallback> {
+    let missing = match (outcome.context_type.as_deref(), outcome.context_id) {
+        (Some("Account"), Some(id)) => !perm.facts.accounts.contains_key(&AccountId(id)),
+        (Some("Course"), Some(id)) => !perm.facts.courses.contains_key(&CourseId(id)),
+        _ => false,
+    };
+    if missing { Err(Fallback::nil_method("grants_right?")) } else { Ok(()) }
+}
+
 /// `outcome.context.grants_right?(user, :manage_outcomes)` or global `manage_global_outcomes`.
 pub async fn can_edit_outcome(
     perm: &mut Perm<'_>,
     outcome: &LearningOutcomeRow,
     user: Option<UserId>,
 ) -> Result<bool, Fallback> {
+    check_outcome_owner(perm, outcome)?;
     match (outcome.context_type.as_deref(), outcome.context_id) {
         (Some("Account"), Some(id)) => {
-            if !perm.facts.accounts.contains_key(&AccountId(id)) {
-                return Err(Fallback("outcome owner account not loaded in policy scope"));
-            }
             perm.ask(|p| p.grants(p.account(AccountId(id)), user, "manage_outcomes"))
                 .await
         }
         (Some("Course"), Some(id)) => {
-            if !perm.facts.courses.contains_key(&CourseId(id)) {
-                return Err(Fallback("outcome owner course not loaded in policy scope"));
-            }
             perm.ask(|p| p.grants(&p.facts.courses[&CourseId(id)], user, "manage_outcomes"))
                 .await
         }

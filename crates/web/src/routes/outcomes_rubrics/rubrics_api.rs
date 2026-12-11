@@ -471,24 +471,32 @@ async fn show(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_rubric_id: S
     if style == Some("full") {
         if let Some(ref ass_list) = assessments {
             if !ass_list.is_empty() {
-                if perm
-                    .account_feature_enabled(
-                        ctx.root_account_id(call.ctx.domain_root_account.id),
-                        "restrict_quantitative_data",
-                    )
-                    .await?
-                {
-                    return Err(Fallback(
-                        "rubric_assessment_json style=full with restrict_quantitative_data",
-                    ));
-                }
                 let mut assoc_ids: Vec<i64> =
                     ass_list.iter().map(|a| a.rubric_association_id).collect();
                 assoc_ids.sort_unstable();
                 assoc_ids.dedup();
+                // `RubricAssociation#hide_points(user)`: true when the
+                // assignment's course restricts quantitative data for the user
+                let mut restricted = std::collections::HashSet::new();
+                if let Some(me) = me {
+                    let now = call.ctx.clock.now_naive();
+                    for (aid, settings, root, account) in
+                        db::rubric_association_assignment_courses(pool, &assoc_ids).await?
+                    {
+                        let settings = canvas_policy::facts::Settings::parse(settings.as_deref());
+                        if crate::routes::gradebook::restrict_quantitative_data(
+                            pool, &perm.env, &call.ctx.app.flags, &settings, root, account, me.0, now,
+                        )
+                        .await?
+                        {
+                            restricted.insert(aid);
+                        }
+                    }
+                }
                 for (aid, hp, raw) in
                     db::active_rubric_associations_json_by_ids(pool, &assoc_ids).await?
                 {
+                    let hp = if restricted.contains(&aid) { Some(true) } else { hp };
                     assoc_json_map.insert(aid, rubric_assoc_full_json(&raw, hp)?);
                 }
             }

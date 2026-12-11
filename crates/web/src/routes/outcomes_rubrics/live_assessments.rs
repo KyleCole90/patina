@@ -270,18 +270,6 @@ async fn index_results(
     Ok(api::with_link(call.json(body), &link))
 }
 
-fn parse_bool_param(p: Option<&Param>) -> Option<bool> {
-    match p {
-        Some(Param::Bool(b)) => Some(*b),
-        Some(Param::Str(s)) | Some(Param::Num(s)) => match s.to_ascii_lowercase().as_str() {
-            "true" | "t" | "1" | "yes" | "y" | "on" => Some(true),
-            "false" | "f" | "0" | "no" | "n" | "off" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// `assessed_at:` from the param: the time-zone-aware attribute cast.
 fn parse_assessed_at(zone: &CalTz, now: NaiveDateTime, p: Option<&Param>) -> Option<NaiveDateTime> {
     crate::time_parse::ar_cast(zone, p.and_then(Param::text)?, now)
@@ -323,12 +311,18 @@ async fn create_results(
     let mut grouped_order: Vec<i64> = Vec::new();
     let mut grouped: std::collections::HashMap<i64, Vec<(bool, NaiveDateTime)>> =
         std::collections::HashMap::new();
+    // `group_by { |result| result[:links] and result[:links][:user] }`,
+    // then each group in turn inside the transaction
+    let mut by_user: Vec<(Option<&str>, Vec<&Param>)> = Vec::new();
     for item in items {
-        let Some(uid_str) = item
-            .get("links")
-            .and_then(|l| l.get("user"))
-            .and_then(Param::text)
-        else {
+        let key = item.get("links").and_then(|l| l.get("user")).and_then(Param::text);
+        match by_user.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, list)) => list.push(item),
+            None => by_user.push((key, vec![item])),
+        }
+    }
+    for (key, group) in by_user {
+        let Some(uid_str) = key else {
             return Ok(reject(&call, StatusCode::BAD_REQUEST, "missing required key :user"));
         };
         let uid = parse_id(uid_str)?;
@@ -339,17 +333,26 @@ async fn create_results(
                 "user must be in the context",
             ));
         }
-        let Some(passed) = parse_bool_param(item.get("passed")) else {
-            return Err(Fallback("live_assessments_results invalid passed"));
-        };
-        // nil fails `save!`'s presence validation inside the transaction
-        let Some(assessed_at) = parse_assessed_at(&zone, now, item.get("assessed_at")) else {
-            return Err(Fallback("live_assessments_results nil assessed_at"));
-        };
-        if !grouped.contains_key(&uid) {
-            grouped_order.push(uid);
+        for item in group {
+            let passed = item.get("passed").and_then(Param::ar_bool);
+            let assessed_at = parse_assessed_at(&zone, now, item.get("assessed_at"));
+            // `save!` raises `RecordInvalid`; the transaction rolls back
+            // every earlier result, and nothing is written before this loop ends
+            let (Some(passed), Some(assessed_at)) = (passed, assessed_at) else {
+                let mut errors: Vec<crate::api::error::RecordError> = Vec::new();
+                if assessed_at.is_none() {
+                    errors.push(("assessed_at", "can't be blank", "blank"));
+                }
+                if passed.is_none() {
+                    errors.push(("passed", "is not included in the list", "inclusion"));
+                }
+                return Ok(crate::api::error::record_invalid(&call, &errors));
+            };
+            if !grouped.contains_key(&uid) {
+                grouped_order.push(uid);
+            }
+            grouped.entry(uid).or_default().push((passed, assessed_at));
         }
-        grouped.entry(uid).or_default().push((passed, assessed_at));
     }
 
     let assessor_id = call

@@ -1830,11 +1830,16 @@ async fn destroy(
         return if is_api { Ok(unauthorized(&call)) } else { Err(unauthorized_in(&ctx, Some("rubrics"))) };
     }
 
-    if writes::rubric_has_auditable_assignment_in_context(pool, rubric.id, ct, cid).await? {
-        return Err(Fallback("auditable assignment rubric_association destroy"));
-    }
-
     let now = call.ctx.clock.now_naive();
+    // `destroy_for(@context, current_user:)`: only a course destroys its
+    // associations one by one with an `updating_user`, so only it records
+    // `record_deletion_audit_event`
+    if let (true, Some(UserId(me_id))) = (ct == "Course", me) {
+        let payload = json!({ "id": rubric.id }).to_string();
+        for aid in writes::rubric_auditable_assignments_in_context(pool, rubric.id, ct, cid).await? {
+            writes::insert_rubric_audit_event(pool, aid, me_id, "rubric_deleted", &payload, now).await?;
+        }
+    }
     let updated = writes::destroy_rubric_for_context(pool, rubric.id, ct, cid, now).await?;
     let body = json!({ "rubric": rubric_full_json(&updated, false, None)? });
     Ok(web_or_api_json(&call, body, is_api))

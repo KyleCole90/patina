@@ -517,7 +517,11 @@ async fn link_index(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outcome
     let link = page.link_header(&base_url, &call.params);
     let ostyle = call.params.get("outcome_style").unwrap_or("abbrev");
     let gstyle = call.params.get("outcome_group_style").unwrap_or("abbrev");
-    let out = build_links_response(&call, &ctx, me, page.slice(&all_links), None, ostyle, gstyle).await?;
+    let out = match build_links_response(&call, &ctx, me, page.slice(&all_links), None, ostyle, gstyle).await {
+        // Rails' 500 keeps the `Link` header `Api.paginate` already set
+        Err(e) if e.0 == Fallback::RAISED.0 => return Err(Fallback("outcome_group_links raise after its Link header")),
+        r => r?,
+    };
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
@@ -1543,40 +1547,61 @@ async fn account_chain(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outc
     let gctx = crate::routes::grading_config::context::load_context(&call, which, &raw_ctx_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    if !gctx.english(&call).await? {
-        return Err(Fallback("translated account_chain description"));
-    }
+    let locale = gctx.locale(&call).await?;
+    let description = crate::i18n::t(
+        &locale,
+        "outcome_groups_api.account_group_description",
+        "Account level outcomes group.",
+        &[],
+    );
     let pool = call.ctx.app.db.default_pool();
     let ids = match &ctx {
         ContextObj::Account(a) => db::account_chain_ids(pool, a.id).await?.into_iter().skip(1).collect::<Vec<_>>(),
         ContextObj::Course(c) => db::account_chain_ids(pool, c.account_id).await?,
         ContextObj::Global => unreachable!("account_chain is called for a Course or an Account"),
     };
-    let page = Page::from_params(&call.params, ids.len()).ok_or(Fallback::INVALID_PAGE)?;
-    // `root_outcome_group` creates a missing group, but only for the page's
-    // accounts as it maps all of them first; any missing one goes to Rails
+    // `account_chain.map!` runs `a.root_outcome_group` (find or create) for
+    // every account before `Api.paginate` reads the page
     let mut all = Vec::new();
     for id in &ids {
         let acct = db::find_account(pool, *id).await?.ok_or(Fallback::NOT_FOUND)?;
-        let Some(g) = db::find_root_outcome_group(pool, Some(("Account", *id))).await? else {
-            return Err(Fallback("account_chain creates a root outcome group"));
+        let g = match db::find_root_outcome_group(pool, Some(("Account", *id))).await? {
+            Some(g) => g,
+            None => {
+                let root_acct = acct.root_account_id.filter(|&r| r != 0).unwrap_or(*id);
+                writes::create_outcome_group(
+                    pool,
+                    Some(("Account", *id)),
+                    None,
+                    acct.name.as_deref().unwrap_or("ROOT"),
+                    None,
+                    None,
+                    root_acct,
+                    call.ctx.clock.now_naive(),
+                )
+                .await?
+            }
         };
         let base = format!("/api/v1/accounts/{id}/outcome_groups/{}", g.id);
         all.push(json!({
             "id": g.id,
             "title": acct.name,
-            "description": "Account level outcomes group.",
+            "description": description,
             "dontImport": true,
             "url": base,
             "subgroups_url": format!("{base}/subgroups"),
             "outcomes_url": format!("{base}/outcomes"),
         }));
     }
+    let page = Page::from_params(&call.params, ids.len()).ok_or(Fallback::INVALID_PAGE)?;
     let path = format!("/api/v1/{}/outcome_groups/account_chain", ctx.api_segment());
     let link = page.link_header(&path, &call.params);
     let mut res = call.json(Value::Array(page.slice(&all).to_vec()));
-    if !link.is_empty() {
-        res.headers_mut().insert(header::LINK, HeaderValue::from_str(&link).map_err(|_| Fallback("link header"))?);
+    // `link_header` percent-encodes the params, so the value is always valid
+    if !link.is_empty()
+        && let Ok(v) = HeaderValue::from_str(&link)
+    {
+        res.headers_mut().insert(header::LINK, v);
     }
     Ok(res)
 }
