@@ -282,7 +282,7 @@ async fn show_page_in_opts(
             }
             Ok(res)
         }
-        Loaded::NotFound(course) => not_found(&req, course).await,
+        Loaded::NotFound(context) => not_found(&req, context).await,
         Loaded::Redirect { .. } => unreachable!(),
     }
 }
@@ -316,8 +316,11 @@ pub(super) async fn log_course_attachment_access(ctx: &crate::ctx::Ctx, att: &fd
 
 /// `rescue_action_in_public` for RecordNotFound: `shared/errors/404_message`
 /// in the layout (404s write no ErrorReport).
-async fn not_found(req: &Req, course: Option<i64>) -> Result<Response, Fallback> {
-    let shell = Shell::load(req).await?;
+async fn not_found(req: &Req, context: Option<(Owner, i64)>) -> Result<Response, Fallback> {
+    let shell = match req.ctx.login {
+        Some(_) => Shell::load(req).await?,
+        None => Shell::load_anonymous(req).await?,
+    };
     let mut p = Page {
         title: Some("Page Not Found".into()),
         js_bundles: vec!["not_found_index"],
@@ -331,13 +334,32 @@ async fn not_found(req: &Req, course: Option<i64>) -> Result<Response, Fallback>
     p.env.insert("SENTRY_BOOT_MESSAGE".into(), serde_json::json!("Invalid authenticity token on post"));
     // `get_context` found the course (`Course.active`) before the file lookup raised
     let pool = req.ctx.app.db.default_pool();
-    let active = match course {
-        Some(cid) => canvas_db::page_env_store::course_env(pool, cid).await?.filter(|c| c.workflow_state != "deleted").map(|_| cid),
-        None => None,
+    let active = match context {
+        Some((Owner::Course, cid)) => canvas_db::page_env_store::course_env(pool, cid).await?.filter(|c| c.workflow_state != "deleted").map(|_| cid),
+        _ => None,
     };
+    if let Some((Owner::User, uid)) = context {
+        // `get_context` found the user: `@context` with no `ContextEnv`
+        if let Some(user) = fdb::find_user(pool, uid).await? {
+            p.context_asset = Some(format!("user_{uid}"));
+            p.context_in_env = true;
+            p.context_features = Some([false, false]);
+            // `js_env`'s `current_context` needs a `@current_user`
+            if req.ctx.login.is_some() {
+                p.user_current_context = Some(serde_json::json!({
+                    "id": uid.to_string(),
+                    "name": user.name,
+                    "type": "User",
+                    "url": format!("{}/about/{uid}", shell.base_url),
+                }));
+            }
+        }
+    }
     if let Some(cid) = active {
         let ctx = CourseShell::load(req, &shell, cid, &[]).await?;
         p.context_in_env = true;
+        // `STUDENT_VIEW_PAGES["files#show"]` is nil: no tab to check
+        p.student_view_button = ctx.can("use_student_view").then(|| format!("/courses/{cid}/student_view/1"));
         p = ctx.page(p);
         // `render_rescue_action` clears the crumbs; the course menu stays
         p.crumbs.clear();
@@ -356,8 +378,8 @@ async fn not_found(req: &Req, course: Option<i64>) -> Result<Response, Fallback>
 enum Loaded {
     Page(View),
     NeedsModuleEval(Box<ModuleEval>),
-    /// No such file in the context (a course's id, for its context).
-    NotFound(Option<i64>),
+    /// No such file in the context, the `@context` it rendered in.
+    NotFound(Option<(Owner, i64)>),
     /// Inline content off to the safe files domain, which sends the browser back with `fd_cookie_set`.
     Redirect { url: String, att: Box<fdb::AttachmentRow>, module_read: bool },
 }
@@ -380,12 +402,19 @@ async fn load(
         }
     }
     let cid = parse_numeric_id(raw_cid)?;
-    let id = parse_numeric_id(raw_id)?;
     let viewer = viewer_id(call);
     let logged_out_other_user = owner == Owner::User && viewer.is_none();
     if owner == Owner::User && viewer != Some(cid) && !logged_out_other_user {
         return Err(Fallback("files#show HTML another user's files"));
     }
+    let id = match parse_numeric_id(raw_id) {
+        // `find` casts the id with `String#to_i`: no leading digits is 0,
+        // which no row has
+        Err(_) if crate::api::paginate::ruby_to_i(raw_id) <= 0 => {
+            return Ok(Loaded::NotFound(Some((owner, cid))));
+        }
+        id => id?,
+    };
     let verifier = call.params.get("verifier").filter(|v| !v.is_empty()).map(str::to_string);
     let pool = call.ctx.app.db.default_pool();
     let kind = if owner == Owner::User { "User" } else { "Course" };
@@ -396,7 +425,7 @@ async fn load(
     };
     let Some(att) = att_opt else {
         // `attachment_or_replacement` raises RecordNotFound: the 404 page
-        return Ok(Loaded::NotFound((owner == Owner::Course).then_some(cid)));
+        return Ok(Loaded::NotFound(Some((owner, cid))));
     };
     if att.file_state.as_deref() == Some("deleted") {
         return Err(Fallback("files#show HTML deleted file"));
