@@ -47,14 +47,6 @@ fn header<'a>(h: &'a HeaderMap, n: &str) -> Option<&'a str> {
     h.get(n).and_then(|v| v.to_str().ok())
 }
 
-/// `forbid_on_files_domain`
-fn forbid_on_files_domain(parts: &Parts) -> Result<(), Fallback> {
-    let host = header(&parts.headers, "host").unwrap_or("localhost");
-    if header(&parts.headers, "x-canvas-test-host").is_some_and(|th| !th.is_empty() && th != host) {
-        return Err(Fallback("forbid_on_files_domain"));
-    }
-    Ok(())
-}
 
 /// `request.host_with_port`: the Host header without the scheme's default port.
 fn host_with_port(parts: &Parts) -> (String, String) {
@@ -88,6 +80,86 @@ fn faraday_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// `URI.encode_www_form_component`: `[*\-.0-9A-Z_a-z]` stay, a space is `+`.
+fn www_form_escape(b: &[u8]) -> String {
+    let mut out = String::new();
+    for &c in b {
+        match c {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => out.push(c as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{c:02X}")),
+        }
+    }
+    out
+}
+
+/// `URI.decode_www_form_component`: `+` and valid `%XX` only.
+fn www_form_unescape(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit) => {
+                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap_or(0));
+                i += 2;
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `OpenIDConnect#user_logout_redirect` with an `end_session_endpoint`:
+/// `client_id`, `post_logout_redirect_uri` and `id_token_hint`, then the
+/// endpoint's own query params, which win where they overlap.
+/// `None` when `URI.parse` refuses the endpoint (Rails falls to `super`).
+pub(super) fn end_session_url(endpoint: &str, client_id: Option<&str>, login_url: &str, id_token: Option<String>) -> Option<String> {
+    if !super::cas::ruby_uri_ok(endpoint) {
+        return None;
+    }
+    let (before_frag, frag) = match endpoint.split_once('#') {
+        Some((a, f)) => (a, Some(f)),
+        None => (endpoint, None),
+    };
+    let (head, query) = match before_frag.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (before_frag, None),
+    };
+    // `explicit.reverse_merge(ours)` is `ours.merge(explicit)`: Canvas's keys
+    // first, an explicit value replacing ours, then the other explicit keys
+    let mut params: Vec<(Vec<u8>, Option<Vec<u8>>)> = vec![
+        (b"client_id".to_vec(), client_id.map(|c| c.as_bytes().to_vec())),
+        (b"post_logout_redirect_uri".to_vec(), Some(login_url.as_bytes().to_vec())),
+    ];
+    if let Some(t) = id_token {
+        params.push((b"id_token_hint".to_vec(), Some(t.into_bytes())));
+    }
+    for seg in query.filter(|q| !q.is_empty()).map(|q| q.split('&').collect::<Vec<_>>()).unwrap_or_default() {
+        let (k, v) = seg.split_once('=').unwrap_or((seg, ""));
+        let (k, v) = (www_form_unescape(k), www_form_unescape(v));
+        match params.iter_mut().find(|(x, _)| *x == k) {
+            Some(e) => e.1 = Some(v),
+            None => params.push((k, Some(v))),
+        }
+    }
+    let q: Vec<String> = params
+        .iter()
+        .map(|(k, v)| match v {
+            Some(v) => format!("{}={}", www_form_escape(k), www_form_escape(v)),
+            None => www_form_escape(k),
+        })
+        .collect();
+    let mut out = format!("{head}?{}", q.join("&"));
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Some(out)
 }
 
 /// An absolute `http(s)://host[:port]/path` URL Faraday's `build_url` keeps
@@ -225,10 +297,9 @@ fn set_return_to_from_provider(
 }
 
 pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String, path_id: Option<String>) -> Outcome {
-    forbid_on_files_domain(&parts)?;
     // `fix_ms_office_redirects`
-    if header(&parts.headers, "user-agent").is_some_and(|ua| ua.contains("ms-office") || ua.contains("Microsoft Office")) {
-        return Err(Fallback("oidc ms office"));
+    if super::login_redirect::ms_office(header(&parts.headers, "user-agent")) {
+        return Ok(super::login_redirect::ms_office_page(&ctx));
     }
     let key = &ctx.app.cookie_key;
     if ctx.voided_session {
@@ -321,11 +392,7 @@ pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String, 
         let Some(hint) = hint.text() else { return Err(Fallback("oidc non-scalar login_hint")) };
         query.push(("login_hint", hint.to_string()));
     }
-    // `force_login_after_logout?` deletes `just_logged_out` and compares a Time
-    if sess.get("just_logged_out").is_some() {
-        return Err(Fallback("oidc force_login_after_logout"));
-    }
-    if params.get("force_login").is_some_and(truthy) {
+    if super::session_cookie::force_login_after_logout(&mut sess, ctx.clock.now()) || params.get("force_login").is_some_and(truthy) {
         query.push(("prompt", "login".into()));
     } else if params.value("force_login").is_some_and(|v| v.text().is_none()) {
         return Err(Fallback("oidc non-scalar force_login"));
@@ -420,7 +487,6 @@ async fn connect_failure(ep: &TokenEndpoint) -> Option<String> {
 }
 
 pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: String) -> Outcome {
-    forbid_on_files_domain(&parts)?;
     let key = &ctx.app.cookie_key;
     if ctx.voided_session {
         return Err(Fallback("oidc voided session"));
@@ -560,6 +626,15 @@ pub async fn google_new_with_id(
     .await
 }
 
+/// `GET`/`POST /login/google`, `/login/microsoft` and `GET /login/clever`
+/// (`Login::OAuth2Controller#new` without an id).
+pub async fn oauth2_provider_new_without_id(app: AppState, req: Request, auth_type: &'static str) -> Response {
+    super::login::run_web(app, req, move |ctx, parts, params, origin| {
+        oauth2_provider_new(ctx, parts, params, origin, auth_type, None)
+    })
+    .await
+}
+
 /// `GET /login/microsoft/{id}` (`Login::MicrosoftController#new`).
 pub async fn microsoft_new_with_id(
     State(app): State<AppState>,
@@ -587,7 +662,6 @@ pub async fn clever_new_with_id(
 /// `GET /login/clever/callback` (`Login::CleverController#create`).
 pub async fn clever_callback(State(app): State<AppState>, req: Request) -> Response {
     super::login::run_web(app, req, |ctx, parts, params, origin| async move {
-        forbid_on_files_domain(&parts)?;
         if params.get("state").is_none() {
             return Ok(super::login_redirect::cache_buster(
                 false,
@@ -607,11 +681,9 @@ async fn oauth2_provider_new(
     auth_type: &'static str,
     path_id: Option<String>,
 ) -> Outcome {
-    forbid_on_files_domain(&parts)?;
-    if header(&parts.headers, "user-agent")
-        .is_some_and(|ua| ua.contains("ms-office") || ua.contains("Microsoft Office"))
-    {
-        return Err(Fallback("oauth2 ms office"));
+    // `fix_ms_office_redirects`
+    if super::login_redirect::ms_office(header(&parts.headers, "user-agent")) {
+        return Ok(super::login_redirect::ms_office_page(&ctx));
     }
     let pool = ctx.app.db.default_pool();
     let root_id = ctx.domain_root_account.id;
@@ -644,9 +716,8 @@ async fn oauth2_provider_new(
     let key = &ctx.app.cookie_key;
     let now = ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now, ctx.session_expire_after);
-    if sess.get("just_logged_out").is_some() {
-        return Err(Fallback("oauth2 force_login_after_logout"));
-    }
+    // `OAuth2Controller#additional_authorize_params` is `{}`: no `login_hint`,
+    // no `prompt`, and `just_logged_out` stays
     let (_, host_port) = host_with_port(&parts);
     let nonce = random_hex(24);
     let mut nonces = match sess.get("oauth2_nonce") {
@@ -762,12 +833,6 @@ async fn oauth2_provider_new(
         ("scope", scope),
     ];
     query.extend(extra_params);
-    if let Some(hint) = params.value("login_hint").and_then(|v| v.text()) {
-        query.push(("login_hint", hint.to_string()));
-    }
-    if params.get("force_login").is_some_and(truthy) && auth_type != "clever" {
-        query.push(("prompt", "login".into()));
-    }
     query.sort_by(|a, b| a.0.cmp(b.0));
     let qs: Vec<String> = query.iter().map(|(k, v)| format!("{k}={}", faraday_escape(v))).collect();
     rails_redirect(&ctx, &format!("{authorize_url}?{}", qs.join("&")), sess.to_set_cookie(key, now))
@@ -775,8 +840,7 @@ async fn oauth2_provider_new(
 
 /// `POST /login/openid_connect/logout` (`Login::OpenidConnectController#destroy`).
 pub async fn backchannel_logout(State(app): State<AppState>, req: Request) -> Response {
-    super::login::run_web(app, req, |ctx, parts, params, _origin| async move {
-        forbid_on_files_domain(&parts)?;
+    super::login::run_web(app, req, |ctx, _parts, params, _origin| async move {
         let plain = |status: StatusCode, body: &str| {
             let mut res = (status, body.to_string()).into_response();
             res.headers_mut()
@@ -938,6 +1002,34 @@ fn md5_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // expected values from `OpenIDConnect#user_logout_redirect` on Rails
+    #[test]
+    fn end_session_url_like_rails() {
+        let login = "http://www.example.com/login";
+        let l = "http%3A%2F%2Fwww.example.com%2Flogin";
+        for (ep, tok, want) in [
+            ("https://idp.example.com/logout", None, format!("https://idp.example.com/logout?client_id=cid+%26+x&post_logout_redirect_uri={l}")),
+            (
+                "https://idp.example.com/logout?foo=bar&client_id=mine",
+                Some("tok.en"),
+                format!("https://idp.example.com/logout?client_id=mine&post_logout_redirect_uri={l}&id_token_hint=tok.en&foo=bar"),
+            ),
+            (
+                "https://idp.example.com/logout?post_logout_redirect_uri=x&a=1&a=2",
+                None,
+                "https://idp.example.com/logout?client_id=cid+%26+x&post_logout_redirect_uri=x&a=2".to_string(),
+            ),
+            (
+                "https://idp.example.com/logout#f",
+                Some("t t"),
+                format!("https://idp.example.com/logout?client_id=cid+%26+x&post_logout_redirect_uri={l}&id_token_hint=t+t#f"),
+            ),
+            ("https://idp.example.com", None, format!("https://idp.example.com?client_id=cid+%26+x&post_logout_redirect_uri={l}")),
+        ] {
+            assert_eq!(end_session_url(ep, Some("cid & x"), login, tok.map(str::to_string)).as_deref(), Some(want.as_str()), "{ep}");
+        }
+    }
 
     #[test]
     fn faraday_escape_like_ruby() {

@@ -125,14 +125,43 @@ pub(crate) fn cache_buster_after_action(xhr: bool, res: Response) -> Response {
     if res.status().as_u16() < 400 { cache_buster(xhr, res) } else { res }
 }
 
+/// `ms_office?`: the user agent has `ms-office` or matches `Word/\d+\.\d+`.
+pub(crate) fn ms_office(ua: Option<&str>) -> bool {
+    let Some(ua) = ua else { return false };
+    if ua.contains("ms-office") {
+        return true;
+    }
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    ua.match_indices("Word/").any(|(i, _)| {
+        let rest = &ua[i + 5..];
+        let major = digits(rest);
+        major > 0 && rest[major..].strip_prefix('.').is_some_and(|minor| digits(minor) > 0)
+    })
+}
+
+/// `fix_ms_office_redirects`: Office follows redirects itself and loses the
+/// cookies, so it gets an empty 200 (`render plain: ""`) instead.
+pub(crate) fn ms_office_page(ctx: &crate::ctx::Ctx) -> Response {
+    let mut res = Response::new(axum::body::Body::empty());
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    // a before_action answers: no after_actions, and a new session is never
+    // written, so there is no session id to log
+    res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+    if ctx.session_cookie.is_none()
+        && let Some(rc) = &ctx.request_context
+    {
+        rc.forget_session_id();
+    }
+    res
+}
+
 fn login_redirect(req: &Req, cookie: Option<&str>, warning: bool) -> Result<Response, Fallback> {
     if req.ctx.login.is_some() {
         return Err(Fallback("redirect_to_login with a login"));
     }
-    // `fix_ms_office_redirects` renders an empty 200 instead
-    let ua = req.user_agent.as_deref().unwrap_or_default();
-    if ua.contains("ms-office") || ua.contains("Word/") {
-        return Err(Fallback("ms_office login redirect"));
+    if ms_office(req.user_agent.as_deref()) {
+        return Ok(ms_office_page(&req.ctx));
     }
     if req.params.get("canvas_login").is_some() || req.params.get("authentication_provider").is_some() {
         return Err(Fallback("login redirect params"));

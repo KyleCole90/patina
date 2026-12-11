@@ -36,13 +36,6 @@ fn header_str<'a>(h: &'a HeaderMap, n: &str) -> Option<&'a str> {
     h.get(n).and_then(|v| v.to_str().ok())
 }
 
-fn forbid_on_files_domain(headers: &HeaderMap) -> Result<(), Fallback> {
-    let host = header_str(headers, "host").unwrap_or("localhost");
-    if header_str(headers, "x-canvas-test-host").is_some_and(|th| !th.is_empty() && th != host) {
-        return Err(Fallback("forbid_on_files_domain"));
-    }
-    Ok(())
-}
 
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -224,7 +217,6 @@ async fn resolve_entity_id_and_hosts(
 /// `GET /saml2` (`Login::SamlController#metadata`)
 pub async fn metadata(State(app): State<AppState>, req: Request) -> Response {
     run_web(app, req, |ctx, parts, _params, _origin| async move {
-        forbid_on_files_domain(&parts.headers)?;
         if saml_config_exists() {
             return Err(Fallback("saml config/saml.yml present"));
         }
@@ -314,11 +306,9 @@ pub async fn new_inner(
     params: Params,
     path_id: Option<String>,
 ) -> Outcome {
-    forbid_on_files_domain(&parts.headers)?;
-    if header_str(&parts.headers, "user-agent")
-        .is_some_and(|ua| ua.contains("ms-office") || ua.contains("Microsoft Office"))
-    {
-        return Err(Fallback("saml ms office"));
+    // `fix_ms_office_redirects`
+    if super::login_redirect::ms_office(header_str(&parts.headers, "user-agent")) {
+        return Ok(super::login_redirect::ms_office_page(&ctx));
     }
     let pool = ctx.app.db.default_pool();
     let aps = db::list_active_auth_providers(pool, ctx.domain_root_account.id)
@@ -392,8 +382,7 @@ pub async fn new_inner(
 
 /// `POST /login/saml` and `POST /saml_consume` (`Login::SamlController#create`)
 pub async fn create(State(app): State<AppState>, req: Request) -> Response {
-    run_web(app, req, |ctx, parts, params, origin| async move {
-        forbid_on_files_domain(&parts.headers)?;
+    run_web(app, req, |ctx, _parts, params, origin| async move {
         let Some(b64) = params.get("SAMLRequest").or_else(|| params.get("SAMLResponse")) else {
             return plain_bad_request(&ctx, "SAML2::MissingMessage");
         };
@@ -418,8 +407,7 @@ pub async fn create(State(app): State<AppState>, req: Request) -> Response {
 /// `GET/POST /login/saml/logout` and `GET /saml_logout` (`Login::SamlController#destroy`)
 pub async fn destroy(State(app): State<AppState>, req: Request) -> Response {
     let is_post = req.method() == axum::http::Method::POST;
-    run_web(app, req, move |ctx, parts, params, _origin| async move {
-        forbid_on_files_domain(&parts.headers)?;
+    run_web(app, req, move |ctx, _parts, params, _origin| async move {
         let Some(b64) = params.get("SAMLRequest").or_else(|| params.get("SAMLResponse")) else {
             return plain_bad_request(&ctx, "SAML2::MissingMessage");
         };
@@ -448,8 +436,7 @@ pub async fn destroy(State(app): State<AppState>, req: Request) -> Response {
 
 /// `GET /saml_observee` (`Login::SamlController#observee_validation`)
 pub async fn observee_validation(State(app): State<AppState>, req: Request) -> Response {
-    run_web(app, req, |_ctx, parts, _params, origin| async move {
-        forbid_on_files_domain(&parts.headers)?;
+    run_web(app, req, |_ctx, _parts, _params, origin| async move {
         // Rails' `Login::SamlController#observee_validation` invokes `redirect_to`
         // with no arguments on line 425 (self-redirect to `/saml_observee`).
         Ok(redirect::found(&format!("{origin}/saml_observee")))
@@ -464,11 +451,9 @@ pub async fn idp_discovery_with_id(
     req: Request,
 ) -> Response {
     run_web(app, req, move |ctx, parts, _params, origin| async move {
-        forbid_on_files_domain(&parts.headers)?;
-        if header_str(&parts.headers, "user-agent")
-            .is_some_and(|ua| ua.contains("ms-office") || ua.contains("Microsoft Office"))
-        {
-            return Err(Fallback("saml_idp_discovery ms office"));
+        // `fix_ms_office_redirects`
+        if super::login_redirect::ms_office(header_str(&parts.headers, "user-agent")) {
+            return Ok(super::login_redirect::ms_office_page(&ctx));
         }
         let pool = ctx.app.db.default_pool();
         let Some(pid) = crate::api::find::find_id(&id)? else {

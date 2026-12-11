@@ -70,10 +70,6 @@ async fn refused(app: &AppState, parts: &axum::http::request::Parts) -> Result<O
     {
         return Err(Fallback("login/otp configuring or session state"));
     }
-    let host = parts.headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("localhost");
-    if parts.headers.get("x-canvas-test-host").and_then(|v| v.to_str().ok()).is_some_and(|th| !th.is_empty() && th != host) {
-        return Err(Fallback("forbid_on_files_domain"));
-    }
     let pool = ctx.app.db.default_pool();
     let user = db::find_user(pool, login.user.id).await?.ok_or(Fallback::NOT_FOUND)?;
     if user.otp_secret_key_enc.as_deref().is_none_or(str::is_empty) {

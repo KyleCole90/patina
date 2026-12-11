@@ -230,36 +230,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         }
     }
 
-    // `forbid_on_files_domain`
-    let host = header_str(&parts.headers, "host").unwrap_or("localhost");
-    if let Some(th) = header_str(&parts.headers, "x-canvas-test-host")
-        && !th.is_empty()
-        && th != host
-    {
-        return Err(Fallback("forbid_on_files_domain"));
-    }
-
-    // `fix_ms_office_redirects` & `mobile_device?`
-    let ua = header_str(&parts.headers, "user-agent")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if [
-        "ipod",
-        "iphone",
-        "ipad",
-        "android",
-        "ms-office",
-        "microsoft office",
-        "word",
-        "excel",
-        "powerpoint",
-        "onenote",
-    ]
-    .iter()
-    .any(|m| ua.contains(m))
-    {
-        return Err(Fallback("mobile or ms-office user-agent on login"));
-    }
+    // `forbid_on_files_domain`: never a files host (see `login.rs`)
 
     let pool = ctx.app.db.default_pool();
     if canvas_db::settings::get(pool, "deferred_js_bundles")
@@ -295,6 +266,15 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         // `take!` raises RecordNotFound: the 404 page
         return super::login::not_found_page(ctx, &parts).await;
     };
+    // `fix_ms_office_redirects`
+    if super::login_redirect::ms_office(header_str(&parts.headers, "user-agent")) {
+        return Ok(super::login_redirect::ms_office_page(&ctx));
+    }
+    // `mobile_device?`: `params[:mobile]` or `/ipod|iphone|ipad|Android/i`
+    let ua = header_str(&parts.headers, "user-agent").unwrap_or_default().to_ascii_lowercase();
+    if params.get("mobile").is_some() || ["ipod", "iphone", "ipad", "android"].iter().any(|m| ua.contains(m)) {
+        return Err(Fallback("mobile login page"));
+    }
 
     let Some(root_row) = db::find_account(pool, root_id)
         .await
@@ -395,6 +375,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         .map_err(crate::api::raised::db_err)?;
     let (_, csrf_set_cookie) = ensure_csrf_token(&parts.headers);
 
+    let host = header_str(&parts.headers, "host").unwrap_or("localhost");
     let scheme = header_str(&parts.headers, "x-forwarded-proto").unwrap_or("http");
     let base_url = format!("{scheme}://{host}");
     let default_host = header_str(&parts.headers, "x-canvas-test-host")
@@ -1562,7 +1543,7 @@ async fn render_classic_login_content(
     ));
     out.push_str("        </div>\n        <a href=\"http://www.instructure.com\" class=\"ic-Login-footer__logo-link\" aria-label=\"By Instructure\">\n");
     out.push_str(INSTRUCTURE_LOGO_SVG);
-    out.push_str("\n        </a>\n        <div id=\"footer-epilogue\" class=\"ic-Login-footer__links\"></div>\n      </footer>\n    </div> <!-- end ic-Login__content -->\n  </div>\n</div> <!-- end ic-Login -->\n");
+    out.push_str("\n        </a>\n        <div id=\"footer-epilogue\" class=\"ic-Login-footer__links\">\n          \n        </div>\n      </footer>\n    </div> <!-- end ic-Login__content -->\n  </div>\n</div> <!-- end ic-Login -->\n");
     if logged_out_flash && !default_host.is_empty() {
         out.push_str(&format!(
             "<img class=\"hidden-readable\" src=\"//{}/file_session/clear\"/>\n",

@@ -536,7 +536,7 @@ async fn finish_destroy(
     let now = call.ctx.clock.now_naive();
     let retired = db::retire_comm_channel(pool, cc.id, now)
         .await
-        .map_err(|_| Fallback::after_write(Fallback("db retire communication_channel error")))?;
+        .map_err(Fallback::after_write)?;
     let _ = db::touch_user(pool, target_user_id, now).await;
 
     let show_bounce = can_read_bounce_details(&call.ctx, actor_id)

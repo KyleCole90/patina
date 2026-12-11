@@ -105,6 +105,45 @@ impl SessionVal {
             _ => None,
         }
     }
+
+    /// `Time.now.utc` as `Time#_dump` packs it (to the microsecond), with
+    /// the `zone` ivar a UTC Time carries.
+    pub fn time_utc(t: chrono::DateTime<chrono::Utc>) -> Self {
+        use chrono::{Datelike, Timelike};
+        let p: u32 = 1 << 31
+            | 1 << 30
+            | ((t.year() - 1900) as u32 & 0xffff) << 14
+            | t.month0() << 10
+            | t.day() << 5
+            | t.hour();
+        let s: u32 = t.minute() << 26 | t.second().min(59) << 20 | (t.nanosecond() % 1_000_000_000) / 1000;
+        let mut packed = [0u8; 8];
+        packed[..4].copy_from_slice(&p.to_le_bytes());
+        packed[4..].copy_from_slice(&s.to_le_bytes());
+        SessionVal::Time(packed, vec![("zone".into(), SessionVal::Str(b"UTC".to_vec(), Encoding::UsAscii))])
+    }
+
+    /// A Time's seconds since the epoch and nanoseconds.
+    pub fn as_time(&self) -> Option<(i64, u32)> {
+        match self {
+            SessionVal::Time(..) => match self.to_marshal() {
+                Value::Time(t) => t.unix().ok(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// `Login::Shared#force_login_after_logout?`: `session.delete(:just_logged_out)`,
+/// then whether that Time is under a minute old. Only logout writes the key,
+/// always a Time.
+pub fn force_login_after_logout(sess: &mut SessionHash, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let Some((secs, nsec)) = sess.delete("just_logged_out").and_then(|t| t.as_time()) else {
+        return false;
+    };
+    let cutoff = now - chrono::Duration::minutes(1);
+    (secs, nsec) > (cutoff.timestamp(), cutoff.timestamp_subsec_nanos())
 }
 
 /// Mutable, `Send`-safe representation of a Ruby Marshal session hash (`_normandy_session`).

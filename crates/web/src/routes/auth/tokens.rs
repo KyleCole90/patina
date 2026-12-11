@@ -54,7 +54,8 @@ pub async fn user_generated_tokens(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| user_generated_tokens_action(call, user_id)).await
+    let rq = Rq::of(&req);
+    api::serve(app, req, move |call| user_generated_tokens_action(call, rq, user_id)).await
 }
 
 pub async fn show(
@@ -62,7 +63,8 @@ pub async fn show(
     Path((user_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| show_action(call, user_id, id)).await
+    let rq = Rq::of(&req);
+    api::serve(app, req, move |call| show_action(call, rq, user_id, id)).await
 }
 
 pub async fn create(
@@ -70,7 +72,8 @@ pub async fn create(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| create_action(call, user_id)).await
+    let rq = Rq::of(&req);
+    api::serve_json(app, req, move |call| create_action(call, rq, user_id)).await
 }
 
 pub async fn update(
@@ -78,7 +81,8 @@ pub async fn update(
     Path((user_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| update_action(call, user_id, id)).await
+    let rq = Rq::of(&req);
+    api::serve_json(app, req, move |call| update_action(call, rq, user_id, id)).await
 }
 
 pub async fn destroy(
@@ -86,7 +90,8 @@ pub async fn destroy(
     Path((user_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| destroy_action(call, user_id, id)).await
+    let rq = Rq::of(&req);
+    api::serve(app, req, move |call| destroy_action(call, rq, user_id, id)).await
 }
 
 /// `POST` with `_method` (Rack::MethodOverride, as `$.ajaxJSON` sends a DELETE).
@@ -95,10 +100,11 @@ pub async fn method_override(
     Path((user_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let rq = Rq::of(&req);
     api::serve(app, req, move |call| async move {
         match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
-            Some("delete") => destroy_action(call, user_id, id).await,
-            Some("put") => update_action(call, user_id, id).await,
+            Some("delete") => destroy_action(call, rq, user_id, id).await,
+            Some("put") => update_action(call, rq, user_id, id).await,
             _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
@@ -121,14 +127,15 @@ pub async fn activate(State(app): State<AppState>, Path(id): Path<String>, req: 
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let rq = Rq::of(&req);
     api::serve(app, req, move |call| async move {
-        let res = activate_action(call, id, json, xhr).await?;
+        let res = activate_action(call, rq, id, json, xhr).await?;
         Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
     })
     .await
 }
 
-async fn activate_action(call: Call, raw_id: String, json: bool, xhr: bool) -> Outcome {
+async fn activate_action(call: Call, rq: Rq, raw_id: String, json: bool, xhr: bool) -> Outcome {
     if call.ctx.login.is_none() || !json {
         return Err(Fallback("tokens#activate login redirect or HTML format"));
     }
@@ -138,11 +145,14 @@ async fn activate_action(call: Call, raw_id: String, json: bool, xhr: bool) -> O
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(token) = find_token_for_user(pool, target_user_id, &raw_id).await? else {
-        return Err(Fallback("tokens#activate 404 page"));
+        return Err(Fallback::NOT_FOUND);
     };
     // `@context.access_tokens` holds only active and pending tokens
     if token.workflow_state == "deleted" {
-        return Err(Fallback("tokens#activate 404 page"));
+        return Err(Fallback::NOT_FOUND);
+    }
+    if let Some(res) = password_session(&call, &rq).await? {
+        return Ok(res);
     }
     if token.workflow_state != "pending" {
         // `render json: errors, status: :bad_request`: the action rendered
@@ -166,8 +176,39 @@ async fn activate_action(call: Call, raw_id: String, json: bool, xhr: bool) -> O
     Ok(call.json(token_json(&token, default_key_id.unwrap_or(-1), None, now)))
 }
 
+/// What `require_password_session` needs from the request: the cookies,
+/// and `store_location`'s URI (the fullpath of a GET, else the referer).
+struct Rq {
+    headers: axum::http::HeaderMap,
+    return_to: Option<String>,
+}
+
+impl Rq {
+    fn of(req: &Request) -> Self {
+        let return_to = if req.method() == axum::http::Method::GET {
+            req.uri().path_and_query().map(|p| p.as_str().to_string())
+        } else {
+            req.headers().get(axum::http::header::REFERER).and_then(|v| v.to_str().ok()).map(str::to_string)
+        };
+        Rq { headers: req.headers().clone(), return_to }
+    }
+}
+
+/// `require_password_session`, the last before_action (after `find_token`):
+/// a session that logged in by a remember-me token logs in again.
+async fn password_session(call: &Call, rq: &Rq) -> Result<Option<Response>, Fallback> {
+    if !call.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
+        return Ok(None);
+    }
+    let locale = crate::routes::users::profile_api::effective_locale(call).await?;
+    let mut res =
+        crate::routes::users::password_session_redirect_call(call, &rq.headers, rq.return_to.as_deref(), &locale)?;
+    res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+    Ok(Some(res))
+}
+
 /// Shared `TokensController` before_actions:
-/// `require_registered_user`, `get_context`, `require_password_session`.
+/// `require_registered_user`, `get_context`.
 async fn load_token_ctx(call: &Call, raw_user_id: &str) -> Result<Result<(i64, i64, i64), Response>, Fallback> {
     let Some(login) = &call.ctx.login else {
         return Ok(Err(call.error(ApiError::Unauthenticated)));
@@ -181,9 +222,6 @@ async fn load_token_ctx(call: &Call, raw_user_id: &str) -> Result<Result<(i64, i
                 "message": "You need to confirm your email address before you can view this page",
             }),
         )));
-    }
-    if call.ctx.session.as_ref().is_some_and(|s| s.unported_page_state) {
-        return Err(Fallback("require_password_session / session state"));
     }
     let current_user_id = login.user.id;
     let logged_in_user_id = login.real.as_ref().map_or(current_user_id, |r| r.user.id);
@@ -214,11 +252,14 @@ async fn find_token_for_user(
     Ok(None)
 }
 
-async fn user_generated_tokens_action(call: Call, raw_user_id: String) -> Outcome {
+async fn user_generated_tokens_action(call: Call, rq: Rq, raw_user_id: String) -> Outcome {
     let (current_user_id, _logged_in, target_user_id) = match load_token_ctx(&call, &raw_user_id).await? {
         Ok(ids) => ids,
         Err(res) => return Ok(res),
     };
+    if let Some(res) = password_session(&call, &rq).await? {
+        return Ok(res);
+    }
     let pool = call.ctx.app.db.default_pool();
 
     // `unless @context.grants_right?(@current_user, session, :view_user_generated_access_tokens)`
@@ -263,7 +304,7 @@ async fn user_generated_tokens_action(call: Call, raw_user_id: String) -> Outcom
     Ok(api::with_link(call.json(Value::Array(json_tokens)), &link))
 }
 
-async fn show_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome {
+async fn show_action(call: Call, rq: Rq, raw_user_id: String, raw_id: String) -> Outcome {
     let (current_user_id, _logged_in, target_user_id) = match load_token_ctx(&call, &raw_user_id).await? {
         Ok(ids) => ids,
         Err(res) => return Ok(res),
@@ -272,6 +313,9 @@ async fn show_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome
     let Some(token) = find_token_for_user(pool, target_user_id, &raw_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    if let Some(res) = password_session(&call, &rq).await? {
+        return Ok(res);
+    }
     let default_key_id = db::default_developer_key(pool)
         .await
         .map_err(crate::api::raised::db_err)?
@@ -290,12 +334,15 @@ async fn show_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome
     )))
 }
 
-async fn create_action(call: Call, raw_user_id: String) -> Outcome {
+async fn create_action(call: Call, rq: Rq, raw_user_id: String) -> Outcome {
     let (current_user_id, logged_in_user_id, target_user_id) =
         match load_token_ctx(&call, &raw_user_id).await? {
             Ok(ids) => ids,
             Err(res) => return Ok(res),
         };
+    if let Some(res) = password_session(&call, &rq).await? {
+        return Ok(res);
+    }
     let pool = call.ctx.app.db.default_pool();
 
     let token_param = match call.params.require("token") {
@@ -429,7 +476,7 @@ async fn create_action(call: Call, raw_user_id: String) -> Outcome {
     Ok(call.json(token_json(&row, default_key.id, Some(&full_token), now)))
 }
 
-async fn update_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome {
+async fn update_action(call: Call, rq: Rq, raw_user_id: String, raw_id: String) -> Outcome {
     let (current_user_id, logged_in_user_id, target_user_id) =
         match load_token_ctx(&call, &raw_user_id).await? {
             Ok(ids) => ids,
@@ -439,6 +486,9 @@ async fn update_action(call: Call, raw_user_id: String, raw_id: String) -> Outco
     let Some(token) = find_token_for_user(pool, target_user_id, &raw_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    if let Some(res) = password_session(&call, &rq).await? {
+        return Ok(res);
+    }
 
     if !token_grants_create_or_update(&call.ctx, target_user_id, logged_in_user_id).await? {
         if current_user_id == target_user_id {
@@ -544,7 +594,7 @@ async fn update_action(call: Call, raw_user_id: String, raw_id: String) -> Outco
     )))
 }
 
-async fn destroy_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome {
+async fn destroy_action(call: Call, rq: Rq, raw_user_id: String, raw_id: String) -> Outcome {
     let (current_user_id, logged_in_user_id, target_user_id) =
         match load_token_ctx(&call, &raw_user_id).await? {
             Ok(ids) => ids,
@@ -554,6 +604,9 @@ async fn destroy_action(call: Call, raw_user_id: String, raw_id: String) -> Outc
     let Some(token) = find_token_for_user(pool, target_user_id, &raw_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    if let Some(res) = password_session(&call, &rq).await? {
+        return Ok(res);
+    }
     let default_key_id = db::default_developer_key(pool)
         .await
         .map_err(crate::api::raised::db_err)?

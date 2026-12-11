@@ -234,26 +234,11 @@ pub async fn create_web(
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
+    let path = req.uri().path().to_string();
     api::serve_json(app, req, move |call| async move {
         // `format.html` redirects to the profile; only the JSON answer is here.
-        if !headers
-            .get(axum::http::header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|a| a.contains("application/json"))
-        {
+        if !super::login::wants_json(&headers, &path) {
             return Err(Fallback("pseudonyms#create HTML format"));
-        }
-        // `flash[:notice] = ...` would merge into a flash already in the session.
-        {
-        let key = &call.ctx.app.cookie_key;
-            let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
-                key,
-                &headers,
-                call.ctx.clock.now().timestamp(),
-            );
-            if sess.get("flash").is_some() {
-                return Err(Fallback("pseudonyms#create with a flash in the session"));
-            }
         }
         let mut res = create_login(&call, None, Some(user_id)).await?;
         if res.status() == StatusCode::OK
@@ -303,14 +288,30 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
     let account_raw = match &raw_account_id {
         Some(raw) => raw.clone(),
         None => {
+            // `get_user` made the user the error report's context
+            crate::after_write::note_context("User", target_user_id);
             // `params[:pseudonym].delete(:account_id)`, else `@domain_root_account`
-            let Some(Param::Hash(h)) = call.params.value("pseudonym") else {
-                return Err(Fallback("pseudonyms#create without pseudonym params"));
+            let h = match call.params.value("pseudonym") {
+                Some(Param::Hash(h)) => h,
+                None => return Err(Fallback::raised("NoMethodError", "undefined method 'delete' for nil".into())),
+                Some(_) => return Err(Fallback("pseudonyms#create non-hash pseudonym params")),
             };
-            if h.get("account_id").is_some_and(|v| v.text() != Some(&call.ctx.domain_root_account.id.to_string())) {
-                return Err(Fallback("pseudonyms#create in another root account"));
+            let root = call.ctx.domain_root_account.id.to_string();
+            match h.get("account_id").map(Param::text) {
+                None => root,
+                Some(Some(raw)) if raw == root => root,
+                // `Account.root_accounts.find(account_id)`
+                Some(Some(raw)) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
+                    let id: i64 = raw.parse().map_err(|_| Fallback::NOT_FOUND)?;
+                    let row = canvas_db::auth_rows::find_account(pool, id).await.map_err(crate::api::raised::db_err)?;
+                    match row {
+                        Some(a) if a.is_root_account() && a.workflow_state != "deleted" => raw.to_string(),
+                        Some(a) if a.is_root_account() => return Err(Fallback("pseudonyms#create in a deleted root account")),
+                        _ => return Err(Fallback::NOT_FOUND),
+                    }
+                }
+                Some(_) => return Err(Fallback("pseudonyms#create account_id not an id")),
             }
-            call.ctx.domain_root_account.id.to_string()
         }
     };
     let Some(account) = resolve_account(&call.ctx, &account_raw).await? else {
@@ -554,7 +555,29 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
         && u.workflow_state != "creation_pending"
         && u.workflow_state != "deleted"
     {
-        let _ = db::ensure_user_account_association(pool, account.id, target_user_id, now).await;
+        let created = db::ensure_user_account_association(pool, account.id, target_user_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        // the root account association's `user.update_root_account_ids_later`
+        if created
+            && canvas_db::settings::get(pool, "sync_root_account_ids_on_user_records")
+                .await
+                .map_err(Fallback::after_write)?
+                .is_none_or(|v| v == "true")
+        {
+            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                canvas_jobs::ruby::PerformableMethod::on_record("User", target_user_id, "update_root_account_ids")
+                    .sender(canvas_jobs::ruby::Sender::SelfObject),
+            );
+            let default_shard_id = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+            let opts = canvas_jobs::ruby::RubyOptions {
+                max_attempts: 5,
+                shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+                ..canvas_jobs::ruby::RubyOptions::default()
+            };
+            let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+        }
     }
 
     let sis_allowed = can_read_or_manage_sis(&call.ctx, created.account_id, actor_id).await.map_err(Fallback::after_write)?;
@@ -1551,27 +1574,13 @@ async fn update_web_inner(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let path = req.uri().path().to_string();
     api::serve_json(app, req, move |call| async move {
-        if !headers
-            .get(axum::http::header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|a| a.contains("application/json"))
-        {
+        if !super::login::wants_json(&headers, &path) {
             return Err(Fallback("pseudonyms#update HTML format"));
         }
         if !matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Session)) {
             return Err(Fallback("pseudonyms#update non-session"));
-        }
-        {
-        let key = &call.ctx.app.cookie_key;
-            let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
-                key,
-                &headers,
-                call.ctx.clock.now().timestamp(),
-            );
-            if sess.get("flash").is_some() {
-                return Err(Fallback("pseudonyms#update with a flash in the session"));
-            }
         }
         let mut res = update_login(&call, None, Some(user_id), id).await?;
         if res.status() == StatusCode::OK {
@@ -1621,11 +1630,7 @@ async fn destroy_web_inner(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    let wants_json = req
-        .headers()
-        .get(axum::http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| a.contains("application/json"));
+    let wants_json = super::login::wants_json(req.headers(), req.uri().path());
     api::serve_json(app, req, move |call| async move {
         if !matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Session)) {
             return Err(Fallback("pseudonyms#destroy non-session"));

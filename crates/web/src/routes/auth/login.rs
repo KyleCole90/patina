@@ -21,6 +21,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::auth_rows::{self as db, AuthAccountRow, AuthPseudonymRow};
+use canvas_policy::ids::{AccountId, UserId};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -40,7 +41,7 @@ use crate::routes::auth::session_cookie::{
     marshal_hash,
 };
 use crate::routes::auth::{
-    Outcome, account_setting_bool, account_setting_str, fmt_time, fmt_time_opt, parse_local_id,
+    Outcome, account_setting_bool, account_setting_str, eval_policy, fmt_time, fmt_time_opt, parse_local_id,
 };
 
 const MAX_BODY: usize = 1 << 20;
@@ -122,6 +123,9 @@ pub async fn login_new_with_id(
         })
         .await;
     }
+    if let Some(t) = ["google", "microsoft", "clever"].into_iter().find(|t| *t == id) {
+        return crate::routes::auth::oidc::oauth2_provider_new_without_id(app, req, t).await;
+    }
     if RESERVED_LOGIN_SUBROUTES.contains(&id.as_str()) {
         let (parts, body) = req.into_parts();
         return proxy::forward_parts(&app, parts, body, "external/specialized login provider").await;
@@ -153,19 +157,20 @@ pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, re
         })
         .await;
     }
+    if let Some(t) = ["google", "microsoft"].into_iter().find(|t| *t == id) {
+        return crate::routes::auth::oidc::oauth2_provider_new_without_id(app, req, t).await;
+    }
     if id != "saml" {
         let (parts, body) = req.into_parts();
         return proxy::forward_parts(&app, parts, body, "POST /login/:id").await;
     }
-    run_web(app, req, |ctx, parts, params, _origin| async move {
+    run_web(app, req, |ctx, _parts, params, _origin| async move {
         if ctx.login.is_some() {
             return Err(Fallback("saml create with a session"));
         }
-        // `forbid_on_files_domain`
-        let host = header_str(&parts.headers, "host").unwrap_or("localhost");
-        if header_str(&parts.headers, "x-canvas-test-host").is_some_and(|th| !th.is_empty() && th != host) {
-            return Err(Fallback("forbid_on_files_domain"));
-        }
+        // `forbid_on_files_domain`: `HostUrl.is_file_host?` is false, as
+        // `config/domain.yml` sets no `files_domain` (and the test host is
+        // both hosts)
         // `HTTP_POST.decode`: `SAMLRequest || SAMLResponse`, then `Base64.decode64`
         let Some(b64) = params.get("SAMLRequest").or_else(|| params.get("SAMLResponse")) else {
             return Err(Fallback("saml create without a message"));
@@ -359,9 +364,12 @@ async fn delegated_message_page(
         crate::page::nav::esc(&message)
     );
     let page = Page {
-        title: Some("Failed to Log In".into()),
+        // `provide :page_title do` keeps the block's whitespace
+        title: Some("\n  Failed to Log In\n".into()),
         css_bundles: vec!["unauthorized_message"],
         no_headers: true,
+        // no `before_action` called `js_env`: no head `CANVAS_COOKIE_CONSENT_STATE` script
+        js_env_from_view: true,
         content,
         ..Default::default()
     };
@@ -371,15 +379,20 @@ async fn delegated_message_page(
 }
 
 fn is_json_request(parts: &axum::http::request::Parts) -> bool {
-    if parts.uri.path().ends_with(".json") {
+    wants_json(&parts.headers, parts.uri.path())
+}
+
+/// `request.format.json?`: a `.json` path, else the first Accept type when
+/// Rails trusts the header (an XHR, or a list without `*/*`); a
+/// browser-like list from a plain request is HTML.
+pub(super) fn wants_json(headers: &HeaderMap, path: &str) -> bool {
+    if path.ends_with(".json") {
         return true;
     }
-    let accept = parts
-        .headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    accept.contains("application/json") && !accept.contains("text/html")
+    let accept = header_str(headers, "accept").unwrap_or("");
+    let xhr = header_str(headers, "x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let browser_like = accept.contains(',') && accept.split(',').any(|t| t.trim().starts_with("*/*"));
+    (xhr || !browser_like) && accept.split(',').next().is_some_and(|t| t.trim().starts_with("application/json"))
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -529,10 +542,30 @@ async fn login_new_action(
     {
         // a relative URL gets the request's host; a delegated message is
         // appended as `message=`
-        let url = setting.ok_or(Fallback("login discovery redirect"))?;
-        let absolute = url.starts_with("http://") || url.starts_with("https://");
-        if !absolute || delegated_message || url.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        let mut url = setting.ok_or(Fallback("login discovery redirect"))?;
+        if let Some(msg) = sess
+            .get("flash")
+            .and_then(|flash| hash_get(flash, "flashes"))
+            .and_then(|flashes| hash_get_str(flashes, "delegated_message"))
         {
+            if !super::cas::ruby_uri_ok(&url) {
+                return Err(Fallback::raised("URI::InvalidURIError", format!("bad URI (is not URI?): {url:?}")));
+            }
+            // `URI.parse(url).query`: a `?` before any fragment
+            let has_query = url.split('#').next().is_some_and(|u| u.contains('?'));
+            url.push(if has_query { '&' } else { '?' });
+            url.push_str("message=");
+            url.push_str(&canvas_serializers::attachment::canvadoc_uri_escape(&msg));
+        }
+        let url = rails_location(&origin, &url);
+        // `redirect_to`'s `ILLEGAL_HEADER_VALUE_REGEX`
+        if url.bytes().any(|b| b < 0x20 && b != b'\t') {
+            return Err(Fallback::raised(
+                "ActionController::Redirecting::UnsafeRedirectError",
+                format!("The redirect URL {url} contains one or more illegal HTTP header field character. Set of legal characters defined in https://datatracker.ietf.org/doc/html/rfc7230#section-3.2.6"),
+            ));
+        }
+        if axum::http::HeaderValue::from_str(&url).is_err() {
             return Err(Fallback("login discovery redirect"));
         }
         let cookie = (sess_dirty || has_session).then(|| sess.to_set_cookie(cookie_key, now_ts));
@@ -648,9 +681,16 @@ fn auth_discovery_url(settings: Option<&str>) -> Result<Option<Option<String>>, 
     let Some(raw) = settings else {
         return Ok(None);
     };
-    let entries = match yaml::decode(raw) {
-        Ok(Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e)) => e,
-        _ => return Err(Fallback("account settings YAML")),
+    // `serialize :settings, type: Hash`: nil loads as `{}`
+    let entries = match crate::api::raised::yaml(raw)? {
+        Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e) => e,
+        Yaml::Nil => return Ok(None),
+        _ => {
+            return Err(Fallback::raised(
+                "ActiveRecord::SerializationTypeMismatch",
+                "can't load `settings`: was supposed to be a Hash".into(),
+            ));
+        }
     };
     for (k, v) in entries {
         if matches!(&k, Yaml::Symbol(s) | Yaml::Str(s) if s == "auth_discovery_url") {
@@ -996,13 +1036,52 @@ async fn canvas_create_action(
 
     // 7. Check MFA / wrong-account redirect / terms of use
     let login_aac_id = ps.authentication_provider_id.unwrap_or(canvas_aac.id);
-    let pending_otp = mfa_required_at_login(pool, &parts.headers, &user, login_aac_id, &canvas_aac).await?;
-    let require_terms = if pending_otp {
+    let otp_passed = {
+        let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+        let ip = crate::remote_ip::remote_ip(&parts.headers, peer).map(|ip| ip.to_string());
+        let cookie = crate::routes::auth::session_cookie::cookie_raw(&parts.headers, "canvas_otp_remember_me")
+            .and_then(|c| canvas_core::cookie::rack_unescape(&c));
+        otp_remember_me_valid(pool, &ctx.app.encryption_keys, user.id, cookie.as_deref(), ip.as_deref(), ctx.clock.now()).await?
+    };
+    let pending_otp = !otp_passed && mfa_required_at_login(pool, &user, login_aac_id, &canvas_aac).await?;
+    // `redirect_if_wrong_account`: a pseudonym of another root account
+    // either goes home, or logs in here with a notice
+    let mut wrong_account: Option<Result<String, String>> = None;
+    if !pending_otp && ps.account_id != ctx.domain_root_account.id {
+        let root = ctx.domain_root_account.id;
+        let return_to = sess.get("return_to").and_then(SessionVal::as_str);
+        let oauth2_blank = match sess.get("oauth2") {
+            None | Some(SessionVal::Nil) => true,
+            Some(SessionVal::Hash(e, _)) => e.is_empty(),
+            Some(SessionVal::Str(b, _)) => b.iter().all(u8::is_ascii_whitespace),
+            Some(_) => false,
+        };
+        let go_home = return_to.as_deref().is_none_or(|r| r.trim().is_empty() || r == "/")
+            && oauth2_blank
+            && !db::has_user_account_association(pool, root, user.id).await.map_err(crate::api::raised::db_err)?
+            && !eval_policy(&ctx, &[user.id], &[root], |p| p.grants(p.account(AccountId(root)), Some(UserId(user.id)), "read"))
+                .await?;
+        wrong_account = Some(if go_home {
+            // `dashboard_url(host: HostUrl.context_host(..), cross_domain_login: request.host_with_port)`
+            let host = crate::routes::modules::default_host(&ctx).unwrap_or_else(|| "localhost".into());
+            let scheme = origin.split("://").next().unwrap_or("http");
+            let here: String = form_urlencoded::byte_serialize(origin.split("://").nth(1).unwrap_or_default().as_bytes()).collect();
+            Ok(format!("{scheme}://{host}/?cross_domain_login={here}"))
+        } else {
+            let home = db::find_account(pool, ps.account_id).await.map_err(crate::api::raised::db_err)?;
+            let locale = crate::api::locale::infer(&ctx, crate::api::locale::Context::None).await?;
+            let here_name = root_row.as_ref().and_then(|r| r.name.clone()).unwrap_or_default();
+            let home_name = home.and_then(|a| a.name).unwrap_or_default();
+            Err(crate::i18n::t_inferred(
+                &locale,
+                "You are logged in at %{institution1} using your credentials from %{institution2}",
+                &[("institution1", &here_name), ("institution2", &home_name)],
+            ))
+        });
+    }
+    let require_terms = if pending_otp || matches!(wrong_account, Some(Ok(_))) {
         false
     } else {
-        if ps.account_id != ctx.domain_root_account.id {
-            return Err(Fallback("cross-account login redirect/flash"));
-        }
         check_require_acceptance_of_terms(pool, ctx.domain_root_account.id, root_row.as_ref(), &user).await?
     };
 
@@ -1127,6 +1206,33 @@ async fn canvas_create_action(
         return Ok(res);
     }
     sess.delete("shown_instfs_pixel");
+    match wrong_account {
+        Some(Ok(home)) => {
+            let (_, csrf_cookie) = fresh_csrf_cookie();
+            let sess_cookie = sess.to_set_cookie(cookie_key, now_ts);
+            let mut res = if is_json {
+                api_json::Encoding::from_headers(&parts.headers).render(StatusCode::OK, json!({ "location": home }))
+            } else {
+                let mut r = redirect::found(&home);
+                if !is_xhr {
+                    r.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+                    r.headers_mut().insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+                }
+                r
+            };
+            if let Some(gid) = user_gid {
+                res.headers_mut().insert("x-canvas-user-id", axum::http::HeaderValue::from(gid));
+            }
+            if let Some(c) = remember_cookie.as_deref().and_then(|c| c.parse().ok()) {
+                res.headers_mut().append(header::SET_COOKIE, c);
+            }
+            res.headers_mut().append(header::SET_COOKIE, sess_cookie);
+            res.headers_mut().append(header::SET_COOKIE, csrf_cookie);
+            return Ok(res);
+        }
+        Some(Err(notice)) => sess.flash_keep_set("notice", &notice),
+        None => {}
+    }
     if require_terms {
         sess.set("require_terms", SessionVal::Bool(true));
     }
@@ -1213,18 +1319,55 @@ fn yaml_hash_time(raw: Option<&str>, key: &str) -> Option<chrono::NaiveDateTime>
     None
 }
 
+/// `User#validate_otp_secret_key_remember_me_cookie(cookies["canvas_otp_remember_me"],
+/// request.remote_ip)`: `time-ip...-hmac`, no older than 30 days, naming
+/// this IP, HMAC-SHA1 of `"time-sorted ips.otp_secret_key"` under any key.
+async fn otp_remember_me_valid(
+    pool: &canvas_db::PgPool,
+    keys: &[String],
+    user_id: i64,
+    cookie: Option<&str>,
+    remote_ip: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, Fallback> {
+    let Some(cookie) = cookie else { return Ok(false) };
+    // `String#split("-")` drops trailing empty fields
+    let mut parts: Vec<&str> = cookie.split('-').collect();
+    while parts.last() == Some(&"") {
+        parts.pop();
+    }
+    let (time, ips, hmac) = match parts.as_slice() {
+        [] => (0, &[][..], None),
+        [t] => (api::paginate::ruby_to_i(t), &[][..], None),
+        [t, ips @ .., h] => (api::paginate::ruby_to_i(t), ips, Some(*h)),
+    };
+    if time < (now - chrono::Duration::days(30)).timestamp() || !remote_ip.is_some_and(|ip| ips.contains(&ip)) {
+        return Ok(false);
+    }
+    let Some(hmac) = hmac else { return Ok(false) };
+    let secret = match db::user_otp_secret(pool, user_id).await.map_err(crate::api::raised::db_err)? {
+        Some((Some(enc), salt)) => Some(
+            canvas_core::security::decrypt_password(&enc, salt.as_deref().unwrap_or_default(), "otp_secret_key", keys)
+                .ok_or_else(|| Fallback::raised("OpenSSL::Cipher::CipherError", "bad decrypt".into()))?,
+        ),
+        _ => None,
+    };
+    let mut sorted: Vec<&str> = ips.to_vec();
+    sorted.sort_unstable();
+    let mut fields = vec![time.to_string()];
+    fields.extend(sorted.iter().map(|s| s.to_string()));
+    let signed = format!("{}.{}", fields.join("-"), secret.unwrap_or_default());
+    Ok(keys.iter().any(|k| canvas_core::token::hashed(&signed, k) == hmac))
+}
+
 /// `successful_login`'s MFA step: `User#mfa_settings` (no pseudonym hint at
 /// login) and the login provider's `mfa_required?` / `skip_internal_mfa`.
 async fn mfa_required_at_login(
     pool: &canvas_db::PgPool,
-    headers: &HeaderMap,
     user: &db::AuthUserRow,
     login_aac_id: i64,
     canvas_aac: &db::AuthProviderRow,
 ) -> Result<bool, Fallback> {
-    if crate::routes::auth::session_cookie::cookie_raw(headers, "canvas_otp_remember_me").is_some() {
-        return Err(Fallback("otp remember-me cookie"));
-    }
     let provider_settings = if login_aac_id == canvas_aac.id {
         Some(canvas_aac.settings.clone())
     } else {
@@ -1242,13 +1385,14 @@ async fn mfa_required_at_login(
     if flag(provider_settings.as_deref(), "skip_internal_mfa") {
         return Ok(false);
     }
-    // `Account#mfa_settings`: the setting, else :disabled
+    // `Account#mfa_settings`: the setting, else :disabled; 3 is
+    // `:required_for_admins`
     let mfa_of = |account_settings: Option<&str>| -> Result<u8, Fallback> {
         match crate::routes::auth::account_setting_str(account_settings, "mfa_settings").as_deref().map(|v| v.trim_start_matches(':')) {
             None | Some("disabled") => Ok(0),
             Some("optional") => Ok(1),
             Some("required") => Ok(2),
-            Some("required_for_admins") => Err(Fallback("mfa required_for_admins")),
+            Some("required_for_admins") => Ok(3),
             Some(_) => Err(Fallback("unknown mfa_settings")),
         }
     };
@@ -1271,8 +1415,34 @@ async fn mfa_required_at_login(
         }
     }
     if setting.is_none() {
+        let mut seen = Vec::new();
         for r in rows.iter().filter(|r| r.active_root) {
-            setting = setting.max(Some(mfa_of(r.account_settings.as_deref())?));
+            if seen.contains(&r.account_id) {
+                continue;
+            }
+            seen.push(r.account_id);
+            let level = match mfa_of(r.account_settings.as_deref())? {
+                // an admin anywhere under this root or site admin: required
+                3 => {
+                    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+                        .await
+                        .map_err(crate::api::raised::db_err)?
+                        .map_or(0, |a| a.id);
+                    if db::has_account_users_for(pool, user.id, r.account_id, site_admin)
+                        .await
+                        .map_err(crate::api::raised::db_err)?
+                    {
+                        setting = Some(2);
+                        break;
+                    }
+                    1
+                }
+                n => n,
+            };
+            setting = setting.max(Some(level));
+            if level == 2 {
+                break;
+            }
         }
     }
     let login_provider_account = db::find_auth_provider_account_settings(pool, login_aac_id)
@@ -1468,19 +1638,30 @@ async fn logout_destroy_action(
                     redirect_url = Some(format!("{origin}{suffix}"));
                 }
             }
-            Some("saml") | Some("cas") | Some("openid_connect") | Some("delegated") => {
-                return Err(Fallback("IdP SLO logout redirect"));
-            }
-            _ => {
-                if ap.log_out_url.as_deref().is_some_and(|u| !u.is_empty()) {
-                    return Err(Fallback("IdP SLO logout redirect"));
-                }
-            }
+            Some(_) => redirect_url = Some(delegated_logout_redirect(&ctx, &incoming, &ap, &origin).await?),
+            // the base class has no `user_logout_redirect`
+            None => {}
         }
     }
 
+    // `session[:just_logged_out] = Time.now.utc if
+    // @current_pseudonym&.account&.feature_enabled?(:force_login_after_logout)`
+    let mut just_logged_out = false;
+    if let Some(ps) = ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()) {
+        let site_admin = crate::site_admin::id(&ctx).await?;
+        let env = canvas_flags::Env {
+            pool,
+            registry: &ctx.app.flags,
+            site_admin_id: Some(site_admin),
+            domain_root_account_id: Some(ctx.domain_root_account.id),
+            local: ctx.app.test_mode,
+        };
+        let account = canvas_flags::Target::account(&env, ps.account_id).await?;
+        if env.feature_enabled(&account, "force_login_after_logout").await? {
+            just_logged_out = true;
+        }
+    }
     if let Some(ref login) = ctx.login {
-        // Check force_login_after_logout feature flag or LTI logout callbacks -> fallback if needed
         let _ = db::update_user_last_logged_out(pool, login.user.id, now).await;
         if let Some(ref ps) = login.pseudonym {
             let auth_uuid = random_uuid();
@@ -1507,6 +1688,9 @@ async fn logout_destroy_action(
 
     // Reset session + set flash[:logged_out] = true iff redirect.nil?
     let mut out_sess = SessionHash::default();
+    if just_logged_out {
+        out_sess.set("just_logged_out", SessionVal::time_utc(ctx.clock.now()));
+    }
     if redirect_url.is_none() {
         let flash = marshal_hash(vec![
             ("discard", SessionVal::Array(Vec::new())),
@@ -1534,6 +1718,59 @@ async fn logout_destroy_action(
     }
     res.headers_mut().append(header::SET_COOKIE, csrf_cookie);
     Ok(res)
+}
+
+/// `user_logout_redirect` for an `AuthenticationProvider::Delegated` (every
+/// type but canvas and LDAP).
+async fn delegated_logout_redirect(
+    ctx: &Ctx,
+    sess: &SessionHash,
+    ap: &canvas_db::auth_rows::AuthProviderRow,
+    origin: &str,
+) -> Result<String, Fallback> {
+    let blank = |v: Option<&str>| v.is_none_or(|s| s.trim().is_empty());
+    match ap.auth_type.as_deref() {
+        Some("cas") => return super::cas::logout_url(ap.auth_base.as_deref(), &format!("{origin}/login/cas/{}", ap.id)),
+        Some("openid_connect") if !blank(ap.log_out_url.as_deref()) => {
+            let id_token = sess.get("oidc_id_token").and_then(SessionVal::as_str);
+            let endpoint = ap.log_out_url.as_deref().unwrap_or_default();
+            if let Some(url) = super::oidc::end_session_url(endpoint, ap.entity_id.as_deref(), &format!("{origin}/login"), id_token) {
+                return Ok(url);
+            }
+        }
+        // `idp_metadata.identity_providers.first.single_logout_services`:
+        // the synthetic metadata has one only with a `log_out_url`
+        Some("saml") => {
+            let settings: Value = serde_json::from_str(&ap.settings).unwrap_or(Value::Null);
+            let set = |k: &str| settings.get(k).is_some_and(|v| !v.is_null() && v != "" && v != &json!([]));
+            if set("metadata") || set("signing_keys") || !blank(ap.log_out_url.as_deref()) {
+                return Err(Fallback("SAML single logout redirect"));
+            }
+        }
+        _ => {}
+    }
+    // `Delegated#user_logout_redirect`
+    let pool = ctx.app.db.default_pool();
+    let account = db::find_account(pool, ap.account_id).await.map_err(crate::api::raised::db_err)?;
+    match auth_discovery_url(account.as_ref().and_then(|a| a.settings.as_deref()))? {
+        Some(Some(url)) => return Ok(rails_location(origin, &url)),
+        Some(None) => return Err(Fallback("auth_discovery_url not a String")),
+        None => {}
+    }
+    let primary = db::list_active_auth_providers(pool, ap.account_id).await.map_err(crate::api::raised::db_err)?;
+    Ok(match primary.first().and_then(|p| p.auth_type.as_deref()) {
+        Some("canvas" | "ldap") => format!("{origin}/login"),
+        _ => format!("{origin}/logout"),
+    })
+}
+
+/// `redirect_to` a String: one with a scheme (or `//`) as is, anything
+/// else appended to `request.protocol + request.host_with_port`.
+fn rails_location(origin: &str, url: &str) -> String {
+    let b = url.as_bytes();
+    let scheme_len = b.iter().take_while(|c| c.is_ascii_alphanumeric() || b"+-.".contains(c)).count();
+    let has_scheme = b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(scheme_len) == Some(&b':');
+    if has_scheme || url.starts_with("//") { url.to_string() } else { format!("{origin}{url}") }
 }
 
 /// `PseudonymSession#destroy_cookie`: deletes the `SessionPersistenceToken`

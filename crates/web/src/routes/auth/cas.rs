@@ -38,6 +38,89 @@ fn cgi_escape(s: &str) -> String {
     out
 }
 
+/// `CGI.unescape`: `+` is a space, `%XX` a byte.
+fn cgi_unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit) => {
+                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap_or(0));
+                i += 2;
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `URI.parse` (RFC 3986) accepts `url`; it raises
+/// `URI::InvalidURIError` otherwise.
+pub(super) fn ruby_uri_ok(url: &str) -> bool {
+    let b = url.as_bytes();
+    url.matches('#').count() <= 1
+        && b.iter().enumerate().all(|(i, &c)| match c {
+            b'%' => b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit),
+            0x21..=0x7e => !b"\"<>\\^`{|}".contains(&c),
+            _ => false,
+        })
+}
+
+/// `AuthenticationProvider::CAS#user_logout_redirect`: rubycas-client's
+/// `logout_url(nil, service, service)` on `"#{auth_base}/logout"`, the
+/// base's own query (`CGI.parse`) kept ahead of `url` and `service`.
+pub(super) fn logout_url(auth_base: Option<&str>, service: &str) -> Result<String, Fallback> {
+    let Some(base) = auth_base else {
+        return Err(Fallback::raised("NoMethodError", "undefined method '+' for nil".into()));
+    };
+    // `cas_base_url.gsub(/\/$/, "")`
+    let url = format!("{}/logout", base.strip_suffix('/').unwrap_or(base));
+    if !ruby_uri_ok(&url) {
+        return Err(Fallback::raised("URI::InvalidURIError", format!("bad URI (is not URI?): {url:?}")));
+    }
+    let (before_frag, frag) = match url.split_once('#') {
+        Some((a, f)) => (a, Some(f)),
+        None => (url.as_str(), None),
+    };
+    let (head, query) = match before_frag.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (before_frag, None),
+    };
+    // `CGI.parse`: each key's values in order; a key without `=` has none
+    let mut h: Vec<(String, Vec<String>)> = Vec::new();
+    for pair in query.unwrap_or("").split(['&', ';']) {
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (cgi_unescape(k), Some(cgi_unescape(v))),
+            None => (cgi_unescape(pair), None),
+        };
+        let i = match h.iter().position(|(x, _)| *x == k) {
+            Some(i) => i,
+            None => {
+                h.push((k, Vec::new()));
+                h.len() - 1
+            }
+        };
+        h[i].1.extend(v);
+    }
+    for key in ["url", "service"] {
+        match h.iter_mut().find(|(x, _)| x == key) {
+            Some(e) => e.1 = vec![service.to_string()],
+            None => h.push((key.to_string(), vec![service.to_string()])),
+        }
+    }
+    let pairs: Vec<String> =
+        h.iter().flat_map(|(k, vs)| vs.iter().map(move |v| format!("{}={}", cgi_escape(k), cgi_escape(v)))).collect();
+    let mut out = format!("{head}?{}", pairs.join("&"));
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Ok(out)
+}
+
 fn header<'a>(h: &'a HeaderMap, n: &str) -> Option<&'a str> {
     h.get(n).and_then(|v| v.to_str().ok())
 }
@@ -61,11 +144,7 @@ pub async fn destroy_with_id(
     super::login::run_web(app, req, destroy_action).await
 }
 
-async fn destroy_action(ctx: Ctx, parts: Parts, params: Params, _origin: String) -> Outcome {
-    let host = header(&parts.headers, "host").unwrap_or("localhost");
-    if header(&parts.headers, "x-canvas-test-host").is_some_and(|th| !th.is_empty() && th != host) {
-        return Err(Fallback("forbid_on_files_domain"));
-    }
+async fn destroy_action(ctx: Ctx, _parts: Parts, params: Params, _origin: String) -> Outcome {
     let Ok(mut redis) = RedisClient::connect(ctx.app.test_mode) else {
         let mut res = (StatusCode::METHOD_NOT_ALLOWED, "NOT SUPPORTED").into_response();
         res.headers_mut()
@@ -120,14 +199,10 @@ async fn new_action_inner(
     origin: String,
     path_id: Option<String>,
 ) -> Outcome {
-    // `forbid_on_files_domain`
-    let host = header(&parts.headers, "host").unwrap_or("localhost");
-    if header(&parts.headers, "x-canvas-test-host").is_some_and(|th| !th.is_empty() && th != host) {
-        return Err(Fallback("forbid_on_files_domain"));
-    }
+    // `forbid_on_files_domain`: never a files host (see `login.rs`)
     // `fix_ms_office_redirects`
-    if header(&parts.headers, "user-agent").is_some_and(|ua| ua.contains("ms-office") || ua.contains("Microsoft Office")) {
-        return Err(Fallback("cas ms office"));
+    if super::login_redirect::ms_office(header(&parts.headers, "user-agent")) {
+        return Ok(super::login_redirect::ms_office_page(&ctx));
     }
     let pool = ctx.app.db.default_pool();
     let explicit_id = path_id.as_deref().or_else(|| params.get("id"));
@@ -161,15 +236,18 @@ async fn new_action_inner(
     let service = cgi_escape(&service_raw);
     let Some(ticket) = params.get("ticket") else {
         let key = &ctx.app.cookie_key;
-        let sess = SessionHash::from_headers_with_expiry(key, &parts.headers, ctx.clock.now().timestamp(), ctx.session_expire_after);
-        if sess.get("just_logged_out").is_some() {
-            return Err(Fallback("cas force_login_after_logout"));
-        }
+        let now = ctx.clock.now();
+        let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now.timestamp(), ctx.session_expire_after);
         let mut url = format!("{base}/login?service={service}");
-        if params.get("force_login").is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes" | "TRUE" | "True")) {
+        if super::session_cookie::force_login_after_logout(&mut sess, now)
+            || params.get("force_login").is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes" | "TRUE" | "True"))
+        {
             url.push_str("&renew=true");
         }
-        return Ok(super::login_redirect::cache_buster(false, redirect::found(&url)));
+        // `session.delete(:just_logged_out)` loads the session, so it is written
+        let mut res = redirect::found(&url);
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now.timestamp()));
+        return Ok(super::login_redirect::cache_buster(false, res));
     };
 
     // the flash is translated: English only
@@ -236,5 +314,24 @@ mod tests {
     fn cgi_escape_like_ruby() {
         assert_eq!(super::cgi_escape("http://127.0.0.1:3000/login/cas"), "http%3A%2F%2F127.0.0.1%3A3000%2Flogin%2Fcas");
         assert_eq!(super::cgi_escape("a b*~"), "a+b%2A~");
+    }
+
+    // expected values from rubycas `logout_url(nil, svc, svc)` on Rails
+    #[test]
+    fn logout_url_like_rubycas() {
+        let svc = |id| format!("http://www.example.com/login/cas/{id}");
+        let enc = |id| format!("http%3A%2F%2Fwww.example.com%2Flogin%2Fcas%2F{id}");
+        for (base, id, want) in [
+            ("https://cas.example.com/cas", 7, format!("https://cas.example.com/cas/logout?url={}&service={}", enc(7), enc(7))),
+            (
+                "https://cas.example.com/cas/?a=1&b=x%20y#frag",
+                8,
+                format!("https://cas.example.com/cas/?a=1&b=x+y&url={}&service={}#frag/logout", enc(8), enc(8)),
+            ),
+            ("https://cas.example.com:8443/cas/", 9, format!("https://cas.example.com:8443/cas/logout?url={}&service={}", enc(9), enc(9))),
+            ("https://cas.example.com/cas?url=z", 10, format!("https://cas.example.com/cas?url={}&service={}", enc(10), enc(10))),
+        ] {
+            assert_eq!(super::logout_url(Some(base), &svc(id)).unwrap(), want, "{base}");
+        }
     }
 }

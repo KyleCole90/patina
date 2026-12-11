@@ -227,7 +227,7 @@ async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
 }
 
 /// Viewer's effective locale (`infer_locale`) for JSON user/profile answers.
-pub(super) async fn effective_locale(call: &Call) -> Result<String, Fallback> {
+pub(crate) async fn effective_locale(call: &Call) -> Result<String, Fallback> {
     crate::api::locale::infer(&call.ctx, crate::api::locale::Context::None).await
 }
 

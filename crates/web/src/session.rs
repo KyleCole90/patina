@@ -293,7 +293,9 @@ fn flash_pairs(v: &Value) -> Option<Vec<(String, String)>> {
     let mut out = vec![];
     for (k, v) in &flashes.entries {
         let k = text(k)?;
-        if discard.contains(&k) {
+        // `LoginController#new` alone reads `delegated_message`; the layout
+        // ignores it and the request's sweep discards it
+        if discard.contains(&k) || k == "delegated_message" {
             continue;
         }
         if !FLASH_KEYS.contains(&k.as_str()) {

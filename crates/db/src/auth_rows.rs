@@ -84,24 +84,35 @@ pub async fn has_user_account_association(
     .await
 }
 
-/// Insert/touch a `user_account_associations` row (`depth = 0`) if missing.
+/// `User.update_account_associations(incremental: true,
+/// precalculated_associations: { root_account_id => 0 })`: a missing row is
+/// created (`true`), a deeper one moved to depth 0.
 pub async fn ensure_user_account_association(
     pool: &PgPool,
-    account_id: i64,
+    root_account_id: i64,
     user_id: i64,
     now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO public.user_account_associations (user_id, account_id, depth, created_at, updated_at)
-         VALUES ($1, $2, 0, $3, $3)
+) -> Result<bool, sqlx::Error> {
+    let inserted = sqlx::query(
+        "INSERT INTO public.user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
+         VALUES ($1, $2, $2, 0, $3, $3)
          ON CONFLICT (user_id, account_id) DO NOTHING",
     )
     .bind(user_id)
-    .bind(account_id)
+    .bind(root_account_id)
     .bind(now)
     .execute(pool)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected()
+        > 0;
+    if !inserted {
+        sqlx::query("UPDATE public.user_account_associations SET depth = 0 WHERE user_id = $1 AND account_id = $2 AND depth > 0")
+            .bind(user_id)
+            .bind(root_account_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(inserted)
 }
 
 /// Check `account_users` existence for `user_id` on `account_id`.
@@ -1952,6 +1963,7 @@ pub async fn ensure_terms_of_service(
 /// that provider's account settings).
 #[derive(Clone, Debug, FromRow)]
 pub struct MfaPseudonymRow {
+    pub account_id: i64,
     pub account_settings: Option<String>,
     pub active_root: bool,
     pub provider_settings: Option<String>,
@@ -1960,7 +1972,7 @@ pub struct MfaPseudonymRow {
 
 pub async fn mfa_pseudonyms(pool: &PgPool, user_id: i64) -> Result<Vec<MfaPseudonymRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT a.settings AS account_settings,
+        "SELECT a.id AS account_id, a.settings AS account_settings,
                 (a.root_account_id = 0 AND a.id <> 0 AND a.workflow_state <> 'deleted') AS active_root,
                 ap.settings::text AS provider_settings, apa.settings AS provider_account_settings
          FROM public.pseudonyms p
@@ -1972,6 +1984,31 @@ pub async fn mfa_pseudonyms(pool: &PgPool, user_id: i64) -> Result<Vec<MfaPseudo
     .bind(user_id)
     .fetch_all(pool)
     .await
+}
+
+/// `!root.all_account_users_for(user).empty?`: an active `AccountUser` of
+/// the user on the root account, site admin, or an account under either.
+pub async fn has_account_users_for(pool: &PgPool, user_id: i64, root: i64, site_admin: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.account_users au JOIN public.accounts a ON a.id = au.account_id
+           WHERE au.user_id = $1 AND au.workflow_state <> 'deleted'
+             AND (a.root_account_id IN ($2, $3) OR au.account_id IN ($2, $3))
+         )",
+    )
+    .bind(user_id)
+    .bind(root)
+    .bind(site_admin)
+    .fetch_one(pool)
+    .await
+}
+
+/// `users.otp_secret_key_enc` and `otp_secret_key_salt`.
+pub async fn user_otp_secret(pool: &PgPool, user_id: i64) -> Result<Option<(Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT otp_secret_key_enc, otp_secret_key_salt FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
 }
 
 /// `authentication_providers.settings` (JSON text).
