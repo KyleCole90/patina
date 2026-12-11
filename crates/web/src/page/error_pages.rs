@@ -1120,8 +1120,21 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
             // `Rack::MethodOverride` reads the header too
             return crate::proxy::forward_parts(app, parts, Body::from(bytes), "POST with a method override header").await;
         }
-        let req = axum::extract::Request::from_parts(parts, Body::from(bytes));
-        return crate::routes::chrome::routing_not_found_route(axum::extract::State(app.clone()), req).await;
+        // the router raises before any controller filter: no session or
+        // CSRF cookies, and no session id to log
+        let rc = parts.extensions.get::<crate::request_context::RequestContext>().cloned();
+        let mut req = axum::extract::Request::from_parts(parts, Body::from(bytes));
+        if let Some(slot) = req.extensions_mut().remove::<crate::session_sync::UserIdSlot>() {
+            slot.forget();
+        }
+        let mut res = crate::routes::chrome::routing_not_found_route(axum::extract::State(app.clone()), req).await;
+        if res.extensions().get::<crate::proxy::Proxied>().is_none() {
+            res.headers_mut().remove(header::SET_COOKIE);
+            if let Some(rc) = rc {
+                rc.forget_session_id();
+            }
+        }
+        return res;
     }
     if why == Fallback::UNKNOWN_FORMAT.0 || why == Fallback::PARAMETER_MISSING.0 || why == Fallback::RECORD_INVALID.0 {
         let status = match why {

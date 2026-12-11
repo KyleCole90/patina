@@ -99,6 +99,13 @@ impl UserIdSlot {
         self.0.lock().ok().and_then(|mut g| g.remember.take())
     }
 
+    /// The router answered before any controller filter (a routing 404
+    /// rescued after a handler loaded the user): nothing `load_user` left
+    /// applies, so no session write, CSRF cookie or user id headers.
+    pub(crate) fn forget(&self) {
+        drop(self.take());
+    }
+
     pub(crate) fn store_snapshot(&self) -> Option<i64> {
         self.0.lock().ok().and_then(|g| g.store)
     }
