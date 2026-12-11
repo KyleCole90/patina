@@ -1224,6 +1224,136 @@ fn gcd(a: i64, b: i64) -> i64 {
     if b == 0 { a.max(1) } else { gcd(b, a % b) }
 }
 
+/// `Time.zone.iso8601(s)`: ActiveSupport's `TimeZone#iso8601` over
+/// `Date._iso8601`, as UTC; `None` where it raises `ArgumentError`. Only the
+/// calendar and ordinal forms carry a year; week dates, times alone and
+/// anything else are `invalid date`. `Time.new`'s ranges apply (a day past
+/// the month's end rolls over, `24:00:00` and second 60 roll forward); a zone
+/// `date_zone_to_diff` can't read leaves the time local to `zone`.
+pub fn zone_iso8601(zone: &CalTz, s: &str) -> Option<NaiveDateTime> {
+    const WS: &str = r"[ \t\n\x0b\x0c\r]*";
+    static EXT: OnceLock<Regex> = OnceLock::new();
+    static BAS: OnceLock<Regex> = OnceLock::new();
+    // `Date._iso8601`'s length limit is an `ArgumentError` too
+    if s.len() > 128 {
+        return None;
+    }
+    let ext = EXT.get_or_init(|| {
+        Regex::new(&format!(
+            r"(?i)\A{WS}(?:([-+]?[0-9]{{2,}}|-)-([0-9]{{2}})?(?:-([0-9]{{2}}))?|([-+]?[0-9]{{2,}})?-([0-9]{{3}})|([0-9]{{4}}|[0-9]{{2}})?-w([0-9]{{2}})-([0-9])|-w-([0-9]))(?:t([0-9]{{2}}):([0-9]{{2}})(?::([0-9]{{2}})(?:[,.]([0-9]+))?)?(z|[-+][0-9]{{2}}(?::?[0-9]{{2}})?)?)?{WS}\z"
+        ))
+        .expect("iso8601 ext regex")
+    });
+    let bas = BAS.get_or_init(|| {
+        Regex::new(&format!(
+            r"(?i)\A{WS}(?:([-+]?(?:[0-9]{{4}}|[0-9]{{2}})|--)([0-9]{{2}}|-)([0-9]{{2}})|([-+]?(?:[0-9]{{4}}|[0-9]{{2}}))([0-9]{{3}})|-([0-9]{{3}})|([0-9]{{4}}|[0-9]{{2}})w([0-9]{{2}})([0-9])|-w([0-9]{{2}})([0-9])|-w-([0-9]))(?:t?([0-9]{{2}})([0-9]{{2}})(?:([0-9]{{2}})(?:[,.]([0-9]+))?)?(z|[-+][0-9]{{2}}(?:[0-9]{{2}})?)?)?{WS}\z"
+        ))
+        .expect("iso8601 basic regex")
+    });
+    fn text<'a>(c: &Captures<'a>, i: usize) -> Option<&'a str> {
+        c.get(i).map(|m| std::str::from_utf8(m.as_bytes()).unwrap_or(""))
+    }
+    let num = |t: &str| t.parse::<i64>().ok();
+    // `comp_year69` for a year written with fewer than 4 characters
+    let year = |t: &str| num(t).map(|y| if t.len() < 4 { if y >= 69 { y + 1900 } else { y + 2000 } } else { y });
+    struct Found<'a> {
+        year: Option<i64>,
+        mon: Option<i64>,
+        mday: Option<i64>,
+        yday: Option<i64>,
+        time: [Option<&'a str>; 5],
+    }
+    let bytes = s.as_bytes();
+    let ext_found = ext.captures(bytes).and_then(|c| {
+        let mut f = Found { year: None, mon: None, mday: None, yday: None, time: [10, 11, 12, 13, 14].map(|i| text(&c, i)) };
+        if let Some(y) = text(&c, 1) {
+            f.mday = text(&c, 3).and_then(num);
+            if y != "-" {
+                f.year = Some(year(y)?);
+            }
+            match text(&c, 2) {
+                // the callback fails, and the basic pattern gets its turn
+                None if y != "-" => return None,
+                None => {}
+                Some(m) => f.mon = num(m),
+            }
+        } else if let Some(yd) = text(&c, 5) {
+            f.yday = num(yd);
+            f.year = match text(&c, 4) {
+                Some(y) => Some(year(y)?),
+                None => None,
+            };
+        }
+        Some(f)
+    });
+    let found = match ext_found {
+        Some(f) => f,
+        None => {
+            let c = bas.captures(bytes)?;
+            let mut f = Found { year: None, mon: None, mday: None, yday: None, time: [13, 14, 15, 16, 17].map(|i| text(&c, i)) };
+            if let Some(d) = text(&c, 3) {
+                let y = text(&c, 1).unwrap_or("");
+                f.mday = num(d);
+                if y != "--" {
+                    f.year = Some(year(y)?);
+                }
+                match text(&c, 2) {
+                    Some(m) if m.starts_with('-') => {
+                        if y != "--" {
+                            return None;
+                        }
+                    }
+                    Some(m) => f.mon = num(m),
+                    None => {}
+                }
+            } else if let Some(yd) = text(&c, 5) {
+                f.yday = num(yd);
+                f.year = Some(year(text(&c, 4).unwrap_or(""))?);
+            } else if let Some(yd) = text(&c, 6) {
+                f.yday = num(yd);
+            }
+            f
+        }
+    };
+    // `parts.fetch(:year)`, then `Date.ordinal` or `parts.fetch(:mon)`/`(:mday)`
+    let year = i32::try_from(found.year?).ok()?;
+    let (mon, mday) = match found.yday {
+        Some(yd) => {
+            let d = NaiveDate::from_yo_opt(year, u32::try_from(yd).ok()?)?;
+            (i64::from(d.month()), i64::from(d.day()))
+        }
+        None => (found.mon?, found.mday?),
+    };
+    let [hour, min, sec, frac, zone_text] = found.time;
+    let (hour, min, sec) = (hour.and_then(num).unwrap_or(0), min.and_then(num).unwrap_or(0), sec.and_then(num).unwrap_or(0));
+    let nanos = frac.map_or(0, |f| {
+        let digits: String = f.chars().chain(std::iter::repeat('0')).take(9).collect();
+        digits.parse::<i64>().unwrap_or(0)
+    });
+    // `Time.new`'s argument checks
+    if !(1..=12).contains(&mon) || !(1..=31).contains(&mday) || !(0..=24).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+    if hour == 24 && (min != 0 || sec != 0 || nanos != 0) {
+        return None;
+    }
+    let first = NaiveDate::from_ymd_opt(year, u32::try_from(mon).ok()?, 1)?;
+    let local = (first + Duration::days(mday - 1)).and_hms_opt(0, 0, 0)?
+        + Duration::hours(hour)
+        + Duration::minutes(min)
+        + Duration::seconds(sec)
+        + Duration::nanoseconds(nanos);
+    match zone_text.and_then(|z| zone_to_diff(z.as_bytes())) {
+        Some(off) => {
+            if off.num.abs() >= 86_400 * off.den {
+                return None;
+            }
+            Some(local - Duration::seconds(off.num / off.den))
+        }
+        None => Some(local_to_utc(zone, local)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1250,5 +1380,47 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{} mismatches:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    #[test]
+    fn zone_iso8601_matches_rails() {
+        let denver = super::known_zone("America/Denver").expect("zone");
+        let cases = [
+            ("2025-02-30T10:00:00Z", Some("2025-03-02T10:00:00.000000000")),
+            ("2025-02-32T00:00:00Z", None),
+            ("2025-13-01T00:00:00Z", None),
+            ("2025-01-01T24:00:00Z", Some("2025-01-02T00:00:00.000000000")),
+            ("2025-01-01T24:00:01Z", None),
+            ("2025-01-01T23:59:60Z", Some("2025-01-02T00:00:00.000000000")),
+            ("2025-01-01T23:60:00Z", None),
+            ("2025-01-01", Some("2025-01-01T07:00:00.000000000")),
+            ("2025-01", None),
+            ("2025-032", Some("2025-02-01T07:00:00.000000000")),
+            ("2025032T101010Z", Some("2025-02-01T10:10:10.000000000")),
+            ("20250124T175653.221+0000", Some("2025-01-24T17:56:53.221000000")),
+            ("25-01-24T10:00", Some("2025-01-24T17:00:00.000000000")),
+            ("-12-01-24T10:00Z", Some("1988-01-24T10:00:00.000000000")),
+            ("2025-01-24T10:00:00+25:00", Some("2025-01-24T17:00:00.000000000")),
+            ("2025-01-24T10:00:00.123456789-07", Some("2025-01-24T17:00:00.123456789")),
+            (" 2025-01-24t10:00:00z ", Some("2025-01-24T10:00:00.000000000")),
+            ("2025-W03-5", None),
+            ("T10:00", None),
+            ("2025-03-09T02:30:00", Some("2025-03-09T09:30:00.000000000")),
+            ("2025-01-24T10:00:00,5Z", Some("2025-01-24T10:00:00.500000000")),
+            ("1999-366", None),
+            ("2000-366", Some("2000-12-31T07:00:00.000000000")),
+            ("2025-000", None),
+            ("2025-01-00T00:00:00Z", None),
+            ("2025-1-24T10:00Z", None),
+            ("+2025-01-24T10:00Z", Some("2025-01-24T10:00:00.000000000")),
+            ("12025-01-24T10:00Z", Some("+12025-01-24T10:00:00.000000000")),
+            ("2025-01-24T10Z", None),
+            ("2025-01-24T1000Z", None),
+            ("2025-01-24T10:00:00+0530", Some("2025-01-24T04:30:00.000000000")),
+        ];
+        for (input, want) in cases {
+            let got = super::zone_iso8601(&denver, input).map(|t| t.format("%Y-%m-%dT%H:%M:%S%.9f").to_string());
+            assert_eq!(got.as_deref(), want, "{input}");
+        }
     }
 }
