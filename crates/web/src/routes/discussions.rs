@@ -1665,6 +1665,30 @@ pub(crate) async fn log_topic_participate(
     title: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), canvas_db::Error> {
+    log_topic_access(pool, ctx, me, topic_id, title, true, now).await
+}
+
+/// `log_asset_access(@topic, "topics", "topics")`: [`log_topic_participate`] at the view level.
+pub(crate) async fn log_topic_view(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    me: i64,
+    topic_id: i64,
+    title: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), canvas_db::Error> {
+    log_topic_access(pool, ctx, me, topic_id, title, false, now).await
+}
+
+async fn log_topic_access(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    me: i64,
+    topic_id: i64,
+    title: Option<&str>,
+    participate: bool,
+    now: NaiveDateTime,
+) -> Result<(), canvas_db::Error> {
     let (root_account, membership) = match ctx {
         ResolvedContext::Course(c) => {
             let enr = ddb::user_course_enrollment_feed(pool, c.id, me).await?;
@@ -1675,20 +1699,13 @@ pub(crate) async fn log_topic_participate(
             (g.root_account_id, gm.map(|_| "GroupMembership".to_string()))
         }
     };
-    ddb::log_asset_participate(
-        pool,
-        me,
-        ctx.context_type(),
-        ctx.id(),
-        root_account,
-        &format!("discussion_topic_{topic_id}"),
-        "topics",
-        "topics",
-        title,
-        membership.as_deref(),
-        now,
-    )
-    .await?;
+    let (ctype, cid, asset) = (ctx.context_type(), ctx.id(), format!("discussion_topic_{topic_id}"));
+    let membership = membership.as_deref();
+    if participate {
+        ddb::log_asset_participate(pool, me, ctype, cid, root_account, &asset, "topics", "topics", title, membership, now).await?;
+    } else {
+        ddb::log_asset_access(pool, me, ctype, cid, root_account, &asset, "topics", "topics", title, membership, now).await?;
+    }
     Ok(())
 }
 
@@ -1708,29 +1725,6 @@ pub(crate) fn check_no_method_override(call: &Call) -> Result<(), Fallback> {
     let no_op = call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("post"));
     if call.params.has("_method") && !no_op {
         return Err(Fallback("_method override"));
-    }
-    Ok(())
-}
-
-pub(crate) async fn check_utc_user_and_root(call: &Call) -> Result<(), Fallback> {
-    check_utc_root(call).await?;
-    let pool = call.ctx.app.db.default_pool();
-    if let Some(login) = &call.ctx.login {
-        if let Some(profile) = canvas_db::users::profile(pool, login.user.id).await? {
-            if profile.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-                return Err(Fallback("non-UTC user time zone"));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) async fn check_utc_root(call: &Call) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    if let Some(root) = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await? {
-        if root.default_time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-            return Err(Fallback("non-UTC root account time zone"));
-        }
     }
     Ok(())
 }
@@ -1952,14 +1946,6 @@ pub(crate) async fn check_prereqs(call: &Call, lang: Option<&str>) -> Result<Opt
     require_user(call)
 }
 
-/// `check_prereqs` for a handler that parses dates: absolute ones only, so
-/// any user zone reads them the same, but the root account's zone isn't ported.
-pub(crate) async fn check_prereqs_with(call: &Call, lang: Option<&str>) -> Result<Option<Response>, Fallback> {
-    check_no_method_override(call)?;
-    english(call, lang).await?;
-    check_utc_root(call).await?;
-    require_user(call)
-}
 
 pub(crate) fn forbidden_require_initial_post(_call: &Call) -> Response {
     // Rails `render json: "require_initial_post", status: :forbidden` emits raw string bytes

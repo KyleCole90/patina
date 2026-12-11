@@ -2590,53 +2590,13 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     .await
     .map_err(db_err)?;
     // `SendToStream#clear_stream_items_on_destroy` -> `StreamItem#regenerate!` on the topic's stream item
-    if gw10::topic_has_stream_item(pool, topic.id).await.map_err(db_err)? {
-        if let (Some(fresh_topic), Some(extra)) = (
-            gdisc::find_topic(pool, topic.id).await.map_err(db_err)?,
-            gw7::stream_topic_extra(pool, topic.id).await.map_err(db_err)?,
-        ) {
-            let (total_root, latest) = gw7::latest_root_entries_for_stream(pool, topic.id, 3)
-                .await
-                .map_err(db_err)?;
-            let short_name = match &ctx.course {
-                Some(c) if topic.context_type == "Course" => {
-                    gw12::course_short_name(pool, c.id).await.map_err(db_err)?
-                }
-                _ => ctx.group.as_ref().and_then(|g| g.name.clone()),
-            };
-            let user_ids_can_see = if fresh_topic.require_initial_post {
-                let cid = (fresh_topic.context_type == "Course").then_some(fresh_topic.context_id);
-                Some(
-                    gw7::topic_user_ids_who_have_posted_and_admins(pool, topic.id, cid)
-                        .await
-                        .map_err(db_err)?,
-                )
-            } else {
-                None
-            };
-            let att_pair = match fresh_topic.attachment_id {
-                Some(aid) => gdisc::attachments_by_ids(pool, &[aid])
-                    .await
-                    .map_err(db_err)?
-                    .remove(&aid)
-                    .map(|a| (a.id, a.display_name)),
-                None => None,
-            };
-            let yaml = build_topic_stream_item_yaml_ext(
-                &fresh_topic,
-                &extra,
-                total_root,
-                &latest,
-                short_name.as_deref().unwrap_or(""),
-                user_ids_can_see.as_deref(),
-                att_pair.as_ref().map(|(id, name)| (*id, name.as_deref())),
-                crate::routes::graphql::StreamTimes::Loaded,
-            );
-            gw10::update_topic_stream_item_data(pool, topic.id, &yaml, now)
-                .await
-                .map_err(db_err)?;
-        }
-    }
+    let short_name = match &ctx.course {
+        Some(c) if topic.context_type == "Course" => gw12::course_short_name(pool, c.id).await.map_err(db_err)?,
+        _ => ctx.group.as_ref().and_then(|g| g.name.clone()),
+    };
+    regenerate_topic_stream_item(pool, topic.id, short_name.as_deref().unwrap_or(""), crate::routes::graphql::StreamTimes::Loaded, now)
+        .await
+        .map_err(db_err)?;
     gw7::ensure_materialized_view(pool, topic.id, now)
         .await
         .map_err(db_err)?;
@@ -4137,4 +4097,44 @@ async fn refresh_subtopics(
     gw12::copy_topic_attachment_associations(pool, topic_id, &kept, now).await.map_err(db_err)?;
     gw12::delete_other_child_topics(pool, topic_id, &kept).await.map_err(db_err)?;
     Ok(())
+}
+
+/// `StreamItem#regenerate!` on a topic's stream item, if it has one: the data
+/// rebuilt from the topic as it now reads (`SendToStream#clear_stream_items_on_destroy`
+/// for an entry's soft delete).
+pub(crate) async fn regenerate_topic_stream_item(
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    short_name: &str,
+    times: crate::routes::graphql::StreamTimes<'_>,
+    now: NaiveDateTime,
+) -> Result<(), canvas_db::Error> {
+    if !gw10::topic_has_stream_item(pool, topic_id).await? {
+        return Ok(());
+    }
+    let (Some(topic), Some(extra)) = (gdisc::find_topic(pool, topic_id).await?, gw7::stream_topic_extra(pool, topic_id).await?) else {
+        return Ok(());
+    };
+    let (total_root, latest) = gw7::latest_root_entries_for_stream(pool, topic_id, 3).await?;
+    let user_ids_can_see = if topic.require_initial_post {
+        let cid = (topic.context_type == "Course").then_some(topic.context_id);
+        Some(gw7::topic_user_ids_who_have_posted_and_admins(pool, topic_id, cid).await?)
+    } else {
+        None
+    };
+    let att_pair = match topic.attachment_id {
+        Some(aid) => gdisc::attachments_by_ids(pool, &[aid]).await?.remove(&aid).map(|a| (a.id, a.display_name)),
+        None => None,
+    };
+    let yaml = build_topic_stream_item_yaml_ext(
+        &topic,
+        &extra,
+        total_root,
+        &latest,
+        short_name,
+        user_ids_can_see.as_deref(),
+        att_pair.as_ref().map(|(id, name)| (*id, name.as_deref())),
+        times,
+    );
+    gw10::update_topic_stream_item_data(pool, topic_id, &yaml, now).await
 }

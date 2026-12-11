@@ -33,6 +33,7 @@ mod web_actions;
 
 pub(crate) use api_crud::{create_bare_for_rest_topic, create_for_topic, destroy_assignment_saves, publish_for_rest_topic, update_for_rest_topic, update_for_topic};
 pub(crate) use duplicate::{duplicate_assignment, duplicate_assignment_in};
+pub(crate) use pages::course_inherited_string;
 pub(crate) use date_details::{
     apply_quiz_override_batch, check_new_topic_overrides, prepare_quiz_override_batch,
     update_discussion_overrides,

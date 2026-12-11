@@ -885,14 +885,22 @@ pub async fn topic_user_ids_who_have_posted_and_admins(
     topic_id: i64,
     course_id: Option<i64>,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    let mut ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.discussion_entries \
+    // `discussion_entries.active.pluck(:user_id).uniq`: the association's
+    // `created_at` order, each author where they first posted
+    let posted: Vec<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM public.discussion_entries \
          WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted' AND user_id IS NOT NULL \
-         ORDER BY user_id",
+         ORDER BY created_at, id",
     )
     .bind(topic_id)
     .fetch_all(pool)
     .await?;
+    let mut ids: Vec<i64> = Vec::with_capacity(posted.len());
+    for id in posted {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
     if let Some(cid) = course_id {
         let admins: Vec<i64> = sqlx::query_scalar(
             "SELECT user_id FROM public.enrollments \

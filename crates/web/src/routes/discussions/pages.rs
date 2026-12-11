@@ -615,9 +615,7 @@ async fn group_announcements_index_inner(
         return render_group_unauthorized_env(&req, &shell, ctx, &headers, Map::new(), Some("announcements"), false, false, true)
             .await;
     }
-    if !ctx.tab_enabled(page::nav::GROUP_TAB_ANNOUNCEMENTS) {
-        return Err(Fallback("announcements#index group tab disabled"));
-    }
+    // `tab_enabled?(TAB_ANNOUNCEMENTS)`: `Group#tabs_available` always lists it
 
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;

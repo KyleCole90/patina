@@ -519,19 +519,36 @@ pub(crate) async fn view_action(
 
     // Check materialized view: if missing or empty, fallback to Rails; if stale (`updated_at < topic.updated_at`),
     // Rails `handle_asynchronously :update_materialized_view` enqueues a delayed job and serves the existing JSON.
-    let Some(mv) = ddb::find_materialized_view(pool, topic.id).await? else {
-        return Err(Fallback("discussion_topic#view no materialized view"));
+    // `MaterializedView.for` creates a missing row; `materialized_view_json` enqueues the
+    // rebuild unless `up_to_date?`, and a blank `json_structure` is `head :service_unavailable`
+    let now = call.ctx.clock.now_naive();
+    let mv = match ddb::find_materialized_view(pool, topic.id).await? {
+        Some(mv) => mv,
+        None => ddb::create_materialized_view_row(pool, topic.id, now).await.map_err(Fallback::after_write)?,
     };
-    let Some(raw_structure) = mv.json_structure.as_deref().filter(|s| !s.is_empty()) else {
-        return Err(Fallback("discussion_topic#view empty materialized view"));
-    };
-    if mv.updated_at < topic.updated_at {
-        enqueue_materialized_view_update(pool, topic.id, call.ctx.clock.now_naive()).await?;
+    let structure = mv.json_structure.as_deref().filter(|s| !s.trim().is_empty());
+    // Rails parses the stored structure only to unstringify ids or add mobile overrides,
+    // otherwise it splices the string in as is; `JSON::ParserError`'s messages aren't ported
+    let splice_raw = call.enc.string_ids && mobile_overrides.is_none();
+    if !splice_raw && structure.is_some_and(|s| serde_json::from_str::<Value>(s).is_err()) {
+        return Err(Fallback("discussion_topic#view unparseable materialized view"));
     }
+    if structure.is_none() || mv.updated_at < topic.updated_at {
+        enqueue_materialized_view_update(pool, topic.id, canvas_jobs::ruby::Sender::SelfObject, now).await?;
+    }
+    let Some(raw_structure) = structure else {
+        // `log_asset_access(@topic, "topics", "topics")`, then `head :service_unavailable`
+        super::log_topic_view(pool, &ctx, me, topic.id, topic.title.as_deref(), now).await?;
+        let mut res = call.json(Value::Null);
+        *res.body_mut() = axum::body::Body::empty();
+        *res.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+        res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
+        return Ok(res);
+    };
 
     let include_new_entries = call.params.boolean("include_new_entries");
-    let mut participant_ids = parse_yaml_i64_array(mv.participants_array.as_deref())?;
-    let mut entry_ids = parse_yaml_i64_array(mv.entry_ids_array.as_deref())?;
+    let mut participant_ids = parse_yaml_i64_array(mv.participants_array.as_deref(), "participants_array")?;
+    let mut entry_ids = parse_yaml_i64_array(mv.entry_ids_array.as_deref(), "entry_ids_array")?;
 
     let mut new_entries_json: Vec<Value> = vec![];
     if include_new_entries {
@@ -578,10 +595,13 @@ pub(crate) async fn view_action(
     let resolved_structure = raw_structure
         .replace("https:\\/\\/placeholder.invalid", &escaped_origin)
         .replace("https://placeholder.invalid", &call.origin);
-    let mut view_val: Value =
-        serde_json::from_str(&resolved_structure).map_err(|_| Fallback("materialized_view json parse"))?;
-    if !call.enc.string_ids {
-        unstringify_ids(&mut view_val);
+    let mut view_val: Option<Value> = match serde_json::from_str::<Value>(&resolved_structure) {
+        Ok(v) => Some(v),
+        Err(_) if splice_raw => None,
+        Err(e) => return Err(Fallback::after_write(e)),
+    };
+    if let Some(v) = view_val.as_mut().filter(|_| !call.enc.string_ids) {
+        unstringify_ids(v);
     }
 
     // Load participants
@@ -720,7 +740,9 @@ pub(crate) async fn view_action(
     // `"{ \"unread_entries\": ..., \"forced_entries\": ..., ... }"`
     if let Some((css, js)) = &mobile_overrides {
         // `MaterializedView.include_mobile_overrides` on the view and new entries
-        include_mobile_overrides(&mut view_val, css, js)?;
+        if let Some(v) = view_val.as_mut() {
+            include_mobile_overrides(v, css, js)?;
+        }
         for e in &mut new_entries_json {
             include_mobile_overrides(e, css, js)?;
         }
@@ -729,8 +751,13 @@ pub(crate) async fn view_action(
     let s_forced = call.enc.encode(Value::Array(forced_entries));
     let s_ratings = call.enc.encode(Value::Object(entry_ratings));
     let s_parts = call.enc.encode(Value::Array(participants_json));
-    let s_view = call.enc.encode(view_val);
+    let s_view = match view_val {
+        Some(v) => call.enc.encode(v),
+        None => resolved_structure.clone(),
+    };
     let s_new = call.enc.encode(Value::Array(new_entries_json));
+    // `log_asset_access(@topic, "topics", "topics")`, logged once nothing can fall back
+    super::log_topic_view(pool, &ctx, me, topic.id, topic.title.as_deref(), now).await?;
     let raw_body = format!(
         "{{ \"unread_entries\": {s_unread}, \"forced_entries\": {s_forced}, \"entry_ratings\": {s_ratings}, \"participants\": {s_parts}, \"view\": {s_view}, \"new_entries\": {s_new} }}"
     );
@@ -743,33 +770,34 @@ pub(crate) async fn view_action(
 }
 
 
-fn parse_yaml_i64_array(raw: Option<&str>) -> Result<Vec<i64>, Fallback> {
+fn type_mismatch(column: &str, class: &str, inspected: &str) -> Fallback {
+    Fallback::raised(
+        "ActiveRecord::SerializationTypeMismatch",
+        format!("can't load `{column}`: was supposed to be a Array, but was a {class}. -- {inspected}"),
+    )
+}
+
+/// `serialize :participants_array, type: Array` (and `entry_ids_array`): a NULL column
+/// loads as `[]`; a stored value that isn't an Array raises `SerializationTypeMismatch`.
+fn parse_yaml_i64_array(raw: Option<&str>, column: &str) -> Result<Vec<i64>, Fallback> {
+    use canvas_core::yaml::Value as Y;
     let Some(text) = raw else {
         return Ok(vec![]);
     };
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed == "--- []" || trimmed == "[]" {
-        return Ok(vec![]);
-    }
-    let docs = yaml_rust2::YamlLoader::load_from_str(trimmed)
-        .map_err(|_| Fallback("materialized_view yaml parse"))?;
-    let Some(doc) = docs.first() else {
-        return Ok(vec![]);
+    let arr = match crate::api::raised::yaml(text)? {
+        Y::Array(items) => items,
+        // `"... but was a #{obj.class}. -- #{obj.inspect}"`, raised after the rebuild's enqueue
+        Y::Int(i) => return Err(type_mismatch(column, "Integer", &i.to_string())),
+        _ => return Err(Fallback::after_write(format!("{column} is not an Array"))),
     };
-    let Some(arr) = doc.as_vec() else {
-        return Ok(vec![]);
-    };
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        if let Some(i) = item.as_i64() {
-            out.push(i);
-        } else if let Some(s) = item.as_str() {
-            if let Ok(i) = s.parse::<i64>() {
-                out.push(i);
-            }
-        }
-    }
-    Ok(out)
+    Ok(arr
+        .iter()
+        .filter_map(|item| match item {
+            Y::Int(i) => Some(*i),
+            Y::Str(s) => s.parse::<i64>().ok(),
+            _ => None,
+        })
+        .collect())
 }
 
 fn unstringify_ids(val: &mut Value) {
@@ -930,21 +958,27 @@ pub(crate) async fn update_entry(
         return Ok(unauthorized(&call));
     }
 
-    let out = apply_entry_update(&call, &ctx, &topic, &entry, me).await?;
-    Ok(call.json(out))
+    match apply_entry_update(&call, &ctx, &topic, &entry, me).await? {
+        Ok(out) => Ok(call.json(out)),
+        // `render json: @entry.errors, status: :bad_request`
+        Err(errors) => Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errors }))),
+    }
 }
 
 /// The write half of `DiscussionEntriesController#update` once the topic and
-/// entry are found and `:update` is granted; returns `discussion_entry_api_json`.
+/// entry are found and `:update` is granted; returns `discussion_entry_api_json`,
+/// or the model errors of a save that failed validation (nothing written).
 pub(crate) async fn apply_entry_update(
     call: &Call,
     ctx: &ResolvedContext,
     topic: &ddb::TopicRow,
     entry: &ddb::EntryRow,
     me: i64,
-) -> Result<serde_json::Value, Fallback> {
+) -> Result<Result<serde_json::Value, serde_json::Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
+    // mention stream items serialize times in the request's `Time.zone`
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     // Extract message from `discussion_entry[message]` or top-level `message`
     let html_msg: Option<&str> = call
         .params
@@ -968,7 +1002,14 @@ pub(crate) async fn apply_entry_update(
     };
     let clean_msg: Option<String> = match new_msg {
         Some(m) => {
-            Some(super::topics::sanitize_entry_message_html(&call, m, super::topics::ENTRY_MESSAGE_MAX_CHARS).await?)
+            let (clean, too_long) =
+                super::topics::sanitize_entry_message_html(call, m, super::topics::ENTRY_MESSAGE_MAX_CHARS).await?;
+            if too_long {
+                return Ok(Err(json!({
+                    "message": super::topics::message_too_long_error(super::topics::ENTRY_MESSAGE_MAX_CHARS)
+                })));
+            }
+            Some(clean)
         }
         None => None,
     };
@@ -989,15 +1030,12 @@ pub(crate) async fn apply_entry_update(
     {
         return Err(Fallback("discussion_entry#update mention notification"));
     }
-    if topic.root_topic_id.is_some() {
-        return Err(Fallback("discussion_entry#update root_topic"));
-    }
     let has_mv = ddb::find_materialized_view(pool, topic.id).await?.is_some();
 
     let rewritten_msg: Option<Option<String>> = if let Some(ref cm) = clean_msg {
         Some(
             super::topics::resolve_disc_api_user_content(
-                &call,
+                call,
                 &ctx,
                 me,
                 Some(cm.as_str()),
@@ -1083,6 +1121,7 @@ pub(crate) async fn apply_entry_update(
         };
         super::entry_create::upsert_mention_stream_item(
             pool,
+            &zone,
             entry.id,
             topic.title.as_deref(),
             ctx.context_type(),
@@ -1097,8 +1136,14 @@ pub(crate) async fn apply_entry_update(
         .await
         .map_err(Fallback::after_write)?;
     }
+    // `context_module_action_later` on the save (inline outside production)
+    if let (Some(course_id), Some(author)) = (super::module_action::context_course_id(ctx), entry.user_id) {
+        super::module_action::topic_module_action(&call.ctx, course_id, author, &topic, super::module_action::ModuleAction::Contributed)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     if has_mv {
-        enqueue_materialized_view_update(pool, topic.id, now).await?;
+        enqueue_materialized_view_update(pool, topic.id, canvas_jobs::ruby::Sender::Other, now).await?;
     }
 
     let eargs = EntryArgs {
@@ -1110,7 +1155,7 @@ pub(crate) async fn apply_entry_update(
         placeholder_host: false,
         no_avatar_fallback: false,
     };
-    serialize_single_entry(call, ctx, updated.id, eargs, rewritten_msg).await.map_err(Fallback::after_write)
+    serialize_single_entry(call, ctx, updated.id, eargs, rewritten_msg).await.map(Ok).map_err(Fallback::after_write)
 }
 
 /// `DiscussionEntriesController#destroy` (`DELETE .../entries/:entry_id`)
@@ -1132,7 +1177,6 @@ pub(crate) async fn destroy_entry(
     let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
     let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
     let pool = call.ctx.app.db.default_pool();
-    let now = call.ctx.clock.now_naive();
 
     let base_scope = context_base_scope(&ctx, Some(me));
     let mut bperm = DiscPerm::load(
@@ -1156,36 +1200,85 @@ pub(crate) async fn destroy_entry(
         return Ok(call.error(ApiError::NotFound));
     };
 
+    if !destroy_entry_saves(&call, &ctx, &base_scope, &topic, &entry, me).await? {
+        return Ok(unauthorized(&call));
+    }
+    Ok(no_content())
+}
+
+/// `authorized_action(@entry, :delete)` then `DiscussionEntry#destroy`: the
+/// deleted save and its side effects. `false` when the user may not delete it.
+pub(crate) async fn destroy_entry_saves(
+    call: &Call,
+    ctx: &ResolvedContext,
+    base_scope: &canvas_policy::enrollment_facts::GroupScope,
+    topic: &TopicRow,
+    entry: &ddb::EntryRow,
+    me: i64,
+) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
     let cw = CourseworkScope {
         discussion_topics: vec![topic.id],
         discussion_entries: vec![entry.id],
         assignments: topic.assignment_id.into_iter().collect(),
         ..CourseworkScope::default()
     };
-    let mut perm = DiscPerm::load(&call, &base_scope, &cw, &FilesScope::default()).await?;
-    let can_delete = perm
+    let mut scope = base_scope.clone();
+    scope.users.extend(entry.user_id.map(UserId));
+    let mut perm = DiscPerm::load(call, &scope, &cw, &FilesScope::default()).await?;
+    let (can_delete, author_reads_as_admin) = perm
         .ask(|p| {
             let de = &p.facts.coursework.discussion_entries[&entry.id];
-            p.grants(de, Some(UserId(me)), "delete")
+            let dt = &p.facts.coursework.discussion_topics[&topic.id];
+            (
+                p.grants(de, Some(UserId(me)), "delete"),
+                entry.user_id.is_some_and(|u| p.grants(dt, Some(UserId(u)), "read_as_admin")),
+            )
         })
         .await?;
     if !can_delete {
-        return Ok(unauthorized(&call));
+        return Ok(false);
     }
 
-    if topic.assignment_id.is_some()
-        || topic.require_initial_post
-        || topic.root_topic_id.is_some()
-    {
+    if topic.assignment_id.is_some() || topic.root_topic_id.is_some() {
         return Err(Fallback("discussion_entry#destroy submission/subscription side effects"));
     }
 
     let has_mv = ddb::find_materialized_view(pool, topic.id).await?.is_some();
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     ddb::soft_delete_entry(pool, entry.id, topic.id, me, now).await?;
-    if has_mv {
-        enqueue_materialized_view_update(pool, topic.id, now).await?;
+    // `context_module_action_later` on the save (inline outside production)
+    if let (Some(course_id), Some(author)) = (super::module_action::context_course_id(ctx), entry.user_id) {
+        super::module_action::topic_module_action(&call.ctx, course_id, author, topic, super::module_action::ModuleAction::Deleted)
+            .await
+            .map_err(Fallback::after_write)?;
     }
-    Ok(no_content())
+    // `clear_stream_items_on_destroy` regenerates the topic's item from the topic
+    // the save touched: its `created_at` and `updated_at` differ, as `Fresh` writes them
+    let short_name = match ctx {
+        ResolvedContext::Course(c) => ddb::course_code(pool, c.id).await.map_err(Fallback::after_write)?,
+        ResolvedContext::Group(g) => g.name.clone(),
+    };
+    crate::routes::graphql::regenerate_topic_stream_item(
+        pool,
+        topic.id,
+        short_name.as_deref().unwrap_or(""),
+        crate::routes::graphql::StreamTimes::Fresh(&zone),
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    // `update_topic_subscription`: an author who can no longer see the posts
+    // is unsubscribed (a write only when they had subscribed explicitly)
+    if let (true, Some(author), false) = (topic.require_initial_post, entry.user_id, author_reads_as_admin) {
+        let course_id = super::module_action::context_course_id(ctx);
+        ddb::unsubscribe_author_without_posts(pool, topic.id, author, course_id, now).await?;
+    }
+    if has_mv {
+        enqueue_materialized_view_update(pool, topic.id, canvas_jobs::ruby::Sender::Other, now).await?;
+    }
+    Ok(true)
 }
 
 /// `DiscussionTopicsApiController#rate_entry` (`POST .../entries/:entry_id/rating`)
@@ -1248,16 +1341,20 @@ pub(crate) async fn rate_entry(
         ddb::change_entry_rating(pool, entry.id, me, entry.root_account_id, rating as i32, now)
             .await?;
     if changed && has_mv {
-        enqueue_materialized_view_update(pool, topic.id, now).await?;
+        enqueue_materialized_view_update(pool, topic.id, canvas_jobs::ruby::Sender::Other, now).await?;
     }
     Ok(no_content())
 }
 
-/// Enqueues `DiscussionTopic::MaterializedView#update_materialized_view(synchronous: true, xlog_location: nil)`
-/// via `canvas_jobs::ruby`, matching `handle_asynchronously :update_materialized_view`.
+/// Enqueues `DiscussionTopic::MaterializedView#update_materialized_view(synchronous: true,
+/// xlog_location: current_xlog_location)` via `canvas_jobs::ruby`, matching
+/// `handle_asynchronously :update_materialized_view`.
+/// `sender` is `SelfObject` from `materialized_view_json` and `Other` from
+/// `DiscussionTopic#update_materialized_view`.
 pub(crate) async fn enqueue_materialized_view_update(
     pool: &canvas_db::PgPool,
     topic_id: i64,
+    sender: canvas_jobs::ruby::Sender,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let default_shard_id = canvas_db::default_shard_id(pool).await?;
@@ -1267,6 +1364,7 @@ pub(crate) async fn enqueue_materialized_view_update(
     } else {
         default_shard_id * 10_000_000_000_000 + topic_id
     };
+    let xlog = canvas_db::discussions_store::current_xlog_location(pool).await?;
     let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
         canvas_jobs::ruby::PerformableMethod::on_record(
             "DiscussionTopic::MaterializedView",
@@ -1275,8 +1373,9 @@ pub(crate) async fn enqueue_materialized_view_update(
         )
         .kwargs(vec![
             ("synchronous".into(), canvas_jobs::ruby::RubyValue::Bool(true)),
-            ("xlog_location".into(), canvas_jobs::ruby::RubyValue::Nil),
-        ]),
+            ("xlog_location".into(), canvas_jobs::ruby::RubyValue::Str(xlog)),
+        ])
+        .sender(sender),
     );
     let opts = canvas_jobs::ruby::RubyOptions {
         singleton: Some(format!("materialized_discussion:{global_topic_id}")),

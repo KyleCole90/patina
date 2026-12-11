@@ -1616,6 +1616,24 @@ pub async fn find_materialized_view(
     .await
 }
 
+/// `MaterializedView.for`'s `create!(discussion_topic:)` for a topic with no view row.
+pub async fn create_materialized_view_row(
+    pool: &PgPool,
+    topic_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<MaterializedViewRow, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.discussion_topic_materialized_views \
+         (discussion_topic_id, created_at, updated_at) VALUES ($1, $2, $2) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(topic_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    find_materialized_view(pool, topic_id).await?.ok_or(sqlx::Error::RowNotFound)
+}
+
 pub async fn all_topic_entries_ordered(
     pool: &PgPool,
     topic_id: i64,
@@ -2349,8 +2367,11 @@ pub async fn update_entry_message(
         .await?;
     }
 
-    // Touch discussion topic (and root topic if any) so materialized view knows it's stale
-    sqlx::query("UPDATE discussion_topics SET updated_at = $1 WHERE id = $2")
+    // `update_discussion`: touch the topic and its root topic
+    sqlx::query(
+        "UPDATE discussion_topics SET updated_at = $1 \
+         WHERE id = $2 OR id = (SELECT root_topic_id FROM discussion_topics WHERE id = $2)",
+    )
         .bind(now)
         .bind(topic_id)
         .execute(&mut *tx)
@@ -2379,17 +2400,17 @@ pub async fn soft_delete_entry(
     .execute(&mut *tx)
     .await?;
 
-    // Decrement unread_entry_count for topic participants who hadn't read this entry
+    // `decrement_unread_counts_for_this_entry`: an `update_all` for participants
+    // who hadn't read this entry, so no `updated_at`
     sqlx::query(
         "UPDATE discussion_topic_participants \
-         SET unread_entry_count = GREATEST(unread_entry_count - 1, 0), updated_at = $1 \
-         WHERE discussion_topic_id = $2 \
+         SET unread_entry_count = unread_entry_count - 1 \
+         WHERE discussion_topic_id = $1 \
            AND user_id NOT IN ( \
                SELECT user_id FROM discussion_entry_participants \
-               WHERE discussion_entry_id = $3 AND workflow_state = 'read' \
+               WHERE discussion_entry_id = $2 AND workflow_state = 'read' \
            )",
     )
-    .bind(now)
     .bind(topic_id)
     .bind(entry_id)
     .execute(&mut *tx)
@@ -2403,6 +2424,34 @@ pub async fn soft_delete_entry(
 
     tx.commit().await?;
     Ok(())
+}
+
+/// `DiscussionEntry#update_topic_subscription` after a delete: an author with no
+/// active entry left and no admin enrollment in `course_id` who is explicitly
+/// subscribed gets `subscribed = false` (`subscribed?` is already false otherwise).
+pub async fn unsubscribe_author_without_posts(
+    pool: &PgPool,
+    topic_id: i64,
+    user_id: i64,
+    course_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE discussion_topic_participants SET subscribed = FALSE, updated_at = $4 \
+         WHERE discussion_topic_id = $1 AND user_id = $2 AND subscribed \
+           AND NOT EXISTS (SELECT 1 FROM discussion_entries \
+                           WHERE discussion_topic_id = $1 AND user_id = $2 AND workflow_state = 'active') \
+           AND NOT EXISTS (SELECT 1 FROM enrollments \
+                           WHERE course_id = $3 AND user_id = $2 AND workflow_state <> 'deleted' \
+                             AND type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment'))",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .bind(course_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
 }
 
 /// Whether the topic has any active `content_tags` (either as `content` or as `context`).
@@ -2425,20 +2474,46 @@ pub async fn topic_has_content_tags(
     .await
 }
 
-/// Conservative check for `Course#lock_all_announcements?` (`homeroom_course` or settings).
-pub async fn course_may_lock_all_announcements(
+/// What `Course#lock_all_announcements?` reads: the course's settings, its
+/// account, and `homeroom_course`.
+pub async fn course_announcement_lock_facts(
     pool: &PgPool,
     course_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT COALESCE(homeroom_course, FALSE) \
-             OR COALESCE(settings, '') LIKE '%lock_all_announcements%' \
-         FROM courses WHERE id = $1",
+) -> Result<Option<(Option<String>, i64, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT settings, account_id, COALESCE(homeroom_course, FALSE) FROM courses WHERE id = $1",
     )
     .bind(course_id)
     .fetch_optional(pool)
     .await
-    .map(|o| o.unwrap_or(false))
+}
+
+/// `respect_context_lock_rules` on an announcement's save: `locked = true`.
+pub async fn lock_topic(pool: &PgPool, topic_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE discussion_topics SET locked = TRUE WHERE id = $1")
+        .bind(topic_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// `default_values` on a topic's save: a group-set topic's
+/// `subtopics_refreshed_at ||= Time.zone.parse("Jan 1 2000")`. Answers the saved value.
+pub async fn default_subtopics_refreshed_at(
+    pool: &PgPool,
+    topic_id: i64,
+    at: NaiveDateTime,
+) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE discussion_topics SET subtopics_refreshed_at = CASE WHEN group_category_id IS NULL \
+           THEN subtopics_refreshed_at ELSE COALESCE(subtopics_refreshed_at, $2) END \
+         WHERE id = $1 RETURNING subtopics_refreshed_at",
+    )
+    .bind(topic_id)
+    .bind(at)
+    .fetch_optional(pool)
+    .await
+    .map(Option::flatten)
 }
 
 /// Soft-deletes a non-graded, non-child-having, non-tagged topic (`DiscussionTopic#destroy`).
@@ -2595,6 +2670,12 @@ pub async fn any_active_notifications(pool: &PgPool) -> Result<bool, sqlx::Error
 
 /// Checks if a topic has any child topics or stream items or smart search triggers
 /// that need Ruby callbacks on delete.
+/// `child_topics`: every topic under `root_id`, deleted ones included.
+pub async fn all_child_topics(pool: &PgPool, root_id: i64) -> Result<Vec<TopicRow>, sqlx::Error> {
+    let sql = format!("SELECT {TOPIC_COLS} FROM discussion_topics WHERE root_topic_id = $1 ORDER BY id");
+    sqlx::query_as(&sql).bind(root_id).fetch_all(pool).await
+}
+
 pub async fn topic_has_child_topics(pool: &PgPool, topic_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM discussion_topics WHERE root_topic_id = $1 AND workflow_state <> 'deleted')",
@@ -4851,10 +4932,10 @@ pub async fn context_module_tags_for_contents(
     let ids: Vec<i64> = contents.iter().map(|c| c.1).collect();
     sqlx::query_as(
         "SELECT ct.id, ct.context_module_id FROM public.content_tags ct \
-         JOIN unnest($1::text[], $2::bigint[]) AS c(t, i) \
+         JOIN unnest($1::text[], $2::bigint[]) WITH ORDINALITY AS c(t, i, ord) \
            ON ct.content_type = c.t AND ct.content_id = c.i \
          WHERE ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted' \
-         ORDER BY ct.id",
+         ORDER BY c.ord, ct.id",
     )
     .bind(&types)
     .bind(&ids)

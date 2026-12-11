@@ -13,7 +13,6 @@ use canvas_policy::files_facts::FilesScope;
 use canvas_policy::ids::UserId;
 use serde_json::{Value, json};
 
-use super::entries::enqueue_materialized_view_update;
 use super::{
     ContextParam, DiscPerm, context_base_scope, context_can, no_content, parse_local_id,
     resolve_context,
@@ -176,11 +175,10 @@ pub(crate) async fn web_entry_destroy(
     };
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("discussion_entries#destroy context not found")),
+        Err(_) => return Err(context_nf(Some(me))),
     };
     let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
     let pool = call.ctx.app.db.default_pool();
-    let now = call.ctx.clock.now_naive();
     let base_scope = context_base_scope(&ctx, Some(me));
     let mut bperm = DiscPerm::load(
         &call,
@@ -196,7 +194,7 @@ pub(crate) async fn web_entry_destroy(
         return refuse(&call, wants_json);
     }
     let Some(entry) = ddb::find_entry_in_context(pool, ctx.context_type(), ctx.id(), entry_id).await? else {
-        return Err(Fallback("discussion_entries#destroy entry not found"));
+        return Err(in_context_nf(&ctx));
     };
     let Some(tid) = entry.discussion_topic_id else {
         return Err(Fallback("discussion_entries#destroy missing topic_id"));
@@ -204,32 +202,9 @@ pub(crate) async fn web_entry_destroy(
     let Some(topic) = ddb::find_topic(pool, ctx.context_type(), ctx.id(), tid, true).await? else {
         return Err(Fallback("discussion_entries#destroy topic missing"));
     };
-    let cw = CourseworkScope {
-        discussion_topics: vec![topic.id],
-        discussion_entries: vec![entry.id],
-        assignments: topic.assignment_id.into_iter().collect(),
-        ..CourseworkScope::default()
-    };
-    let mut perm = DiscPerm::load(&call, &base_scope, &cw, &FilesScope::default()).await?;
-    let can_delete = perm
-        .ask(|p| {
-            let de = &p.facts.coursework.discussion_entries[&entry.id];
-            p.grants(de, Some(UserId(me)), "delete")
-        })
-        .await?;
-    if !can_delete {
+    if !super::entries::destroy_entry_saves(&call, &ctx, &base_scope, &topic, &entry, me).await? {
+        // write-safety: destroy_entry_saves answers false before it writes
         return refuse(&call, wants_json);
-    }
-    if topic.assignment_id.is_some()
-        || topic.require_initial_post
-        || topic.root_topic_id.is_some()
-    {
-        return Err(Fallback("discussion_entries#destroy side effects"));
-    }
-    let has_mv = ddb::find_materialized_view(pool, topic.id).await?.is_some();
-    ddb::soft_delete_entry(pool, entry.id, topic.id, me, now).await?;
-    if has_mv {
-        enqueue_materialized_view_update(pool, topic.id, now).await?;
     }
     let mut res = if wants_json {
         no_content()
@@ -257,87 +232,21 @@ pub(crate) async fn web_topic_destroy(
         Err(_) => return Err(Fallback::NOT_FOUND),
     };
     let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
-    let pool = call.ctx.app.db.default_pool();
-    let now = call.ctx.clock.now_naive();
-    let Some(topic) = ddb::find_topic(pool, ctx.context_type(), ctx.id(), topic_id, false).await? else {
-        return Err(Fallback("discussion_topics#destroy topic not found"));
+    let (json, is_announcement, title) = match super::topics::destroy_topic(&call, &ctx, topic_id, me).await? {
+        // write-safety: destroy_topic answers NotFound before it writes
+        super::topics::TopicDestroy::NotFound => return Err(Fallback("discussion_topics#destroy topic not found")),
+        super::topics::TopicDestroy::Unauthorized => return refuse(&call, wants_json),
+        super::topics::TopicDestroy::Deleted { json, is_announcement, title } => (json, is_announcement, title),
     };
-    let mut gscope = context_base_scope(&ctx, Some(me));
-    if let Some(uid) = topic.user_id {
-        gscope.users.push(UserId(uid));
-    }
-    let cw = CourseworkScope {
-        discussion_topics: vec![topic.id],
-        assignments: topic.assignment_id.into_iter().collect(),
-        ..CourseworkScope::default()
-    };
-    let mut perm = DiscPerm::load(&call, &gscope, &cw, &FilesScope::default()).await?;
-    let (ctx_read, can_delete) = perm
-        .ask(|p| {
-            let u = Some(UserId(me));
-            let cr = context_can(p, &ctx, u, "read");
-            let dt = &p.facts.coursework.discussion_topics[&topic.id];
-            (cr, p.grants(dt, u, "delete"))
-        })
-        .await?;
-    if !ctx_read || !can_delete {
-        return refuse(&call, wants_json);
-    }
-    if topic.assignment_id.is_some()
-        || topic.group_category_id.is_some()
-        || topic.attachment_id.is_some()
-        || topic.is_announcement()
-        || ddb::topic_has_child_topics(pool, topic.id).await?
-        || ddb::topic_has_content_tags(pool, topic.id, "DiscussionTopic").await?
-    {
-        return Err(Fallback("discussion_topics#destroy side effects"));
-    }
-    if let super::ResolvedContext::Course(c) = &ctx
-        && ddb::course_is_blueprint_child(pool, c.id).await?
-    {
-        return Err(Fallback("discussion_topics#destroy blueprint child"));
-    }
-    let _ = ddb::soft_delete_topic(
-        pool,
-        topic.id,
-        ctx.context_type(),
-        ctx.id(),
-        "DiscussionTopic",
-        call.ctx.app.test_mode,
-        now,
-    )
-    .await?;
     let mut res = if wants_json {
-        let raw = ddb::topic_row_json(pool, topic.id)
-            .await?
-            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        let mut m = match serde_json::from_str::<Value>(&raw)
-            .map_err(crate::api::Fallback::after_write)?
-        {
-            Value::Object(m) => m,
-            _ => return Err(crate::api::Fallback::AFTER_WRITE),
-        };
-        m.shift_remove("type");
-        for v in m.values_mut() {
-            if let Value::String(s) = v {
-                let b = s.as_bytes();
-                if b.len() >= 19 && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':' {
-                    *s = format!("{}Z", &s[..19]);
-                }
-            }
-        }
-        if let Some(uid) = topic.user_id {
-            if let Some(u) = canvas_db::users_rows::find_user(pool, uid).await? {
-                m.insert("user".into(), json!({ "user": { "name": u.name } }));
-            }
-        }
-        call.json(json!({ "discussion_topic": m }))
+        call.json(json)
     } else {
+        let list = if is_announcement { "announcements" } else { "discussion_topics" };
         let base_path = match &ctx {
-            super::ResolvedContext::Course(c) => format!("{}/courses/{}/discussion_topics", call.origin, c.id),
-            super::ResolvedContext::Group(g) => format!("{}/groups/{}/discussion_topics", call.origin, g.id),
+            super::ResolvedContext::Course(c) => format!("{}/courses/{}/{list}", call.origin, c.id),
+            super::ResolvedContext::Group(g) => format!("{}/groups/{}/{list}", call.origin, g.id),
         };
-        let notice = format!("{} deleted successfully", topic.title.as_deref().unwrap_or(""));
+        let notice = format!("{} deleted successfully", title.as_deref().unwrap_or(""));
         let mut r = crate::redirect::found(&base_path);
         crate::routes::accounts::reports_misc::add_flash_cookie(&call, &headers, &mut r, "notice", &notice);
         r
@@ -396,7 +305,18 @@ pub(crate) async fn web_entry_update(
     if !perm.ask(|p| p.grants(&p.facts.coursework.discussion_entries[&entry.id], Some(UserId(me)), "update")).await? {
         return refuse(&call, wants_json);
     }
-    let out = super::entries::apply_entry_update(&call, &ctx, &topic, &entry, me).await?;
+    let out = match super::entries::apply_entry_update(&call, &ctx, &topic, &entry, me).await? {
+        Ok(out) => out,
+        // `respond_to_bad_request(format, "edit")`
+        Err(errors) if wants_json => {
+            let mut res = call.enc.render(axum::http::StatusCode::BAD_REQUEST, json!({ "errors": errors }));
+            apply_cache_buster(&mut res, xhr);
+            return Ok(res);
+        }
+        // `render(action: "edit")` with no such view: Rails' `MissingTemplate` 500 writes no ErrorReport
+        // write-safety: apply_entry_update answers validation errors before it writes
+        Err(_) => return Err(Fallback("discussion_entries#update invalid entry HTML")),
+    };
     let mut res = if wants_json {
         call.json(out)
     } else {

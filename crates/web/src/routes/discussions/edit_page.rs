@@ -258,16 +258,33 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     } else {
         Value::Null
     };
-    if course_env.settings.as_deref().is_some_and(|s| s.contains("default_due_time"))
-        || account_chain.iter().any(|a| a.settings.as_deref().is_some_and(|s| s.contains("default_due_time")))
-    {
-        return Err(Fallback("discussion_topics#edit default_due_time"));
-    }
+    // `append_default_due_time_js_env`
+    let default_due_time = crate::routes::assignments::course_inherited_string(
+        course_env.settings.as_deref(),
+        &account_chain,
+        "default_due_time",
+    )
+    .filter(|t| !t.is_empty());
     let term_id = ddb::course_enrollment_term_id(pool, course_id).await?;
     let has_grading_periods = ddb::course_has_grading_periods(pool, course_id, term_id).await?;
-    if has_grading_periods {
-        return Err(Fallback("discussion_topics#edit grading_periods"));
-    }
+    // `GradingPeriod.json_for(@context, @current_user)`
+    let active_grading_periods = if has_grading_periods {
+        let (gp_group, gp_rows) =
+            canvas_db::gradebook_rows::course_grading_periods(pool, course_id, term_id.unwrap_or(0)).await?;
+        let (periods, _) = crate::routes::gradebook::build_grading_periods_json(
+            pool,
+            &fenv,
+            &shell,
+            &ctx,
+            gp_group.as_ref(),
+            &gp_rows,
+            req.ctx.clock.now_naive(),
+        )
+        .await?;
+        Some(periods)
+    } else {
+        None
+    };
     let sis = SisAssignmentSettings::load(
         fenv.feature_enabled(&account_target, "new_sis_integrations").await?,
         &account_chain,
@@ -859,8 +876,14 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     env.insert("SIS_NAME".into(), json!(sis_name));
     env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
     env.insert("CANCEL_TO".into(), json!(cancel_to));
+    if let Some(periods) = active_grading_periods {
+        env.insert("active_grading_periods".into(), Value::Array(periods));
+    }
     env.insert("allow_self_signup".into(), json!(true));
     env.insert("group_user_type".into(), json!("student"));
+    if let Some(due_time) = default_due_time {
+        env.insert("DEFAULT_DUE_TIME".into(), json!(due_time));
+    }
     env.insert("COURSE_ID".into(), json!(course_id));
     if grading_scheme_updates {
         let gsid = ddb::course_default_grading_standard_id(

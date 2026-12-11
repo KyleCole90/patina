@@ -15,6 +15,8 @@ use crate::routes::modules::progression::{evaluate_existing, evaluate_for};
 pub(crate) enum ModuleAction {
     Read,
     Contributed,
+    /// A deleted entry's save: no requirement matches, the progression is only evaluated.
+    Deleted,
 }
 
 impl ModuleAction {
@@ -23,6 +25,7 @@ impl ModuleAction {
         match self {
             ModuleAction::Read => &["must_view"],
             ModuleAction::Contributed => &["must_view", "must_contribute"],
+            ModuleAction::Deleted => &[],
         }
     }
 }
@@ -41,15 +44,31 @@ pub(crate) async fn context_module_action(
     if tags.is_empty() {
         return Ok(());
     }
-    if tags.len() > 1 {
-        // Rails walks `context_module_tags` with no ORDER BY; each pass can evaluate the
-        // other's module as a prerequisite.
-        return Err(Fallback("context_module_action multiple module items"));
-    }
-    let (tag_id, Some(module_id)) = tags[0] else {
+    // the tag's context is the course (a foreign key), so it is always found
+    let Some(course) = mdb::find_course(pool, course_id).await? else {
         return Ok(());
     };
-    let course = mdb::find_course(pool, course_id).await?.ok_or(Fallback("context_module_action course"))?;
+    // Rails walks `context_module_tags` in the order the query returns them (as the
+    // grading module actions do); each tag reloads its module, which an earlier pass
+    // can have evaluated as a prerequisite
+    for (tag_id, module_id) in tags {
+        let Some(module_id) = module_id else { continue };
+        update_for(ctx, &course, course_id, user_id, tag_id, module_id, action).await?;
+    }
+    Ok(())
+}
+
+/// `ContextModule#update_for(user, action, tag)` for one module item.
+async fn update_for(
+    ctx: &crate::ctx::Ctx,
+    course: &mdb::CourseRow,
+    course_id: i64,
+    user_id: i64,
+    tag_id: i64,
+    module_id: i64,
+    action: ModuleAction,
+) -> Result<(), Fallback> {
+    let pool = ctx.app.db.default_pool();
     let Some(cm) = mdb::context_modules_by_ids(pool, &[module_id]).await?.into_iter().next() else {
         return Ok(());
     };
@@ -66,7 +85,7 @@ pub(crate) async fn context_module_action(
         return Ok(());
     }
     let now = ctx.clock.now_naive();
-    let Some(prog) = evaluate_for(pool, &mut perm, &course, &cm, user_id, now).await? else {
+    let Some(prog) = evaluate_for(pool, &mut perm, course, &cm, user_id, now).await? else {
         return Ok(());
     };
     if prog.workflow_state == "locked" {
@@ -94,7 +113,7 @@ pub(crate) async fn context_module_action(
         now,
     )
     .await?;
-    evaluate_existing(pool, &mut perm, &course, &cm, updated, now).await?;
+    evaluate_existing(pool, &mut perm, course, &cm, updated, now).await?;
     Ok(())
 }
 
@@ -110,12 +129,11 @@ pub(crate) async fn topic_module_action(
 ) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
     let (topic_id, assignment_id) = match topic.root_topic_id {
-        Some(rt) => {
-            let root = ddb::find_topic(pool, "Course", course_id, rt, false)
-                .await?
-                .ok_or(Fallback("context_module_action root topic"))?;
-            (root.id, root.assignment_id)
-        }
+        // `root_topic` is nil when its row is gone: the topic acts for itself
+        Some(rt) => match ddb::find_topic(pool, "Course", course_id, rt, false).await? {
+            Some(root) => (root.id, root.assignment_id),
+            None => (topic.id, topic.assignment_id),
+        },
         None => (topic.id, topic.assignment_id),
     };
     let mut contents = vec![("DiscussionTopic", topic_id)];

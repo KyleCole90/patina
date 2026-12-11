@@ -1620,7 +1620,7 @@ fn account_inherited_i64(chain: &[penv::AccountSettingRow], key: &str) -> i64 {
     value
 }
 
-fn course_inherited_string(
+pub(crate) fn course_inherited_string(
     course_settings: Option<&str>,
     account_chain: &[penv::AccountSettingRow],
     key: &str,

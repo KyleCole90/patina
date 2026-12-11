@@ -646,7 +646,10 @@ pub(crate) async fn topic_accessibility_scan(
         super::ResolvedContext::Course(c) => (c.id, c.account_id, c.root_account_id),
         // `Group` does not define `a11y_checker_enabled?` in Rails.
         super::ResolvedContext::Group(_) => {
-            return Err(Fallback("discussion_topic#accessibility_scan group context"));
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'a11y_checker_enabled?' for an instance of Group".into(),
+            ));
         }
     };
 
@@ -929,7 +932,12 @@ pub(crate) async fn web_account_index(
         )
         .await;
     }
-    Err(Fallback("accounts announcements#index Rails 500"))
+    // `load_announcements`: `@context.announcements` is `AccountNotification`s
+    crate::after_write::note_error_at(crate::page::error_pages::ErrorAt::new("Account", aid, Some("announcements")));
+    Err(Fallback::raised(
+        "NoMethodError",
+        "undefined method 'grants_right?' for an instance of AccountNotification".into(),
+    ))
 }
 
 /// `AnnouncementsController#show` (`GET /accounts/:account_id/announcements/:id`):
@@ -938,5 +946,11 @@ pub(crate) async fn web_account_show(call: Call) -> Outcome {
     if call.ctx.login.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);
     }
-    Err(Fallback("accounts announcements#show Rails 500"))
+    // `named_context_url(@context, :context_discussion_topic_url, ...)` for an account,
+    // after `@active_tab = "announcements"`
+    crate::after_write::note_error_at(crate::page::error_pages::ErrorAt { tab: Some("announcements"), ..Default::default() });
+    Err(Fallback::raised(
+        "NoMethodError",
+        "undefined method 'account_discussion_topic_url' for an instance of AnnouncementsController".into(),
+    ))
 }

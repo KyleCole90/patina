@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::courses::{Outcome, unauthorized};
 use super::{
-    ContextParam, DiscPerm, ResolvedContext, check_prereqs, check_prereqs_with, context_base_scope, context_can,
+    ContextParam, DiscPerm, ResolvedContext, check_prereqs, context_base_scope, context_can,
     encryption_key, include_list, jwt_encryption_key, not_found_anonymous,
     page_offset, page_with_default_per_page, parse_local_id, resolve_context, view,
 };
@@ -599,7 +599,7 @@ pub(crate) async fn create(
     ctx_param: ContextParam,
     lang: Option<String>,
 ) -> Outcome {
-    if let Some(res) = check_prereqs_with(&call, lang.as_deref()).await? {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
         return Ok(res);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
@@ -688,12 +688,8 @@ pub(crate) async fn create(
                 .await?
                 .ok_or(Fallback("discussion_topic#create course env"))?;
             let cs = canvas_policy::facts::Settings::parse(cenv.settings.as_deref());
-            if cs.truthy("horizon_course") || cs.truthy("usage_rights_required") {
-                return Err(Fallback("discussion_topic#create horizon or usage_rights"));
-            }
-            let chain = canvas_db::page_env_store::account_chain_settings(pool, cenv.account_id).await?;
-            if crate::page::env_helpers::account_inherited_bool(&chain, "usage_rights_required", false) {
-                return Err(Fallback("discussion_topic#create usage_rights_required"));
+            if cs.truthy("horizon_course") {
+                return Err(Fallback("discussion_topic#create horizon course"));
             }
             Some(cs)
         }
@@ -756,9 +752,12 @@ pub(crate) async fn create(
         raw_title
     };
 
-    let message: Option<String> = match call.params.get("message") {
-        Some(m) => Some(sanitize_topic_message_html(&call, m, TOPIC_MESSAGE_MAX_CHARS).await?),
-        None => None,
+    let (message, message_too_long): (Option<String>, bool) = match call.params.get("message") {
+        Some(m) => {
+            let (clean, too_long) = sanitize_topic_message_html(&call, m, TOPIC_MESSAGE_MAX_CHARS).await?;
+            (Some(clean), too_long)
+        }
+        None => (None, false),
     };
 
     // An announcement's `locked` comes from `lock_comment`, then `locked`, else false;
@@ -875,17 +874,14 @@ pub(crate) async fn create(
     let expanded = can_edit_opts && call.params.boolean("expanded");
     let expanded_locked = can_edit_opts && call.params.boolean("expanded_locked");
 
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let delayed_post_at = if !is_group && call.params.has("delayed_post_at") {
-        parse_optional_dt(call.params.get("delayed_post_at"))?
+        parse_optional_dt(&zone, call.params.get("delayed_post_at"), now)
     } else {
         None
     };
     let lock_at = if !is_group && call.params.has("lock_at") {
-        let parsed = parse_optional_dt(call.params.get("lock_at"))?;
-        if parsed.is_some_and(is_midnight_utc) {
-            return Err(Fallback("discussion_topic#create fancy_midnight lock_at"));
-        }
-        parsed
+        parse_optional_dt(&zone, call.params.get("lock_at"), now)
     } else {
         None
     };
@@ -897,7 +893,7 @@ pub(crate) async fn create(
             );
             None
         } else {
-            parse_optional_dt(call.params.get("todo_date"))?
+            parse_optional_dt(&zone, call.params.get("todo_date"), now)
         }
     } else {
         None
@@ -972,6 +968,9 @@ pub(crate) async fn create(
             json!([{ "attribute": "discussion_type", "message": "is not included in the list", "type": "inclusion" }]),
         );
     }
+    if message_too_long {
+        model_errors.insert("message".into(), message_too_long_error(TOPIC_MESSAGE_MAX_CHARS));
+    }
     if title_too_long {
         model_errors.insert(
             "title".into(),
@@ -1041,8 +1040,8 @@ pub(crate) async fn create(
     if is_announcement {
         if let ResolvedContext::Course(c) = &ctx {
             // `respect_context_lock_rules`, and `create_observer_alerts_job`
-            if ddb::course_may_lock_all_announcements(pool, c.id).await? {
-                return Err(Fallback("discussion_topic#create lock_all_announcements"));
+            if !locked && course_locks_all_announcements(pool, c.id).await? {
+                locked = true;
             }
             if workflow_state == "active" && ddb::course_has_linked_observers(pool, c.id).await? {
                 return Err(Fallback("discussion_topic#create announcement observer alerts"));
@@ -1084,7 +1083,7 @@ pub(crate) async fn create(
     };
     let stream_recips = if workflow_state == "active" {
         let sids = is_section_specific.then_some(&section_ids[..]);
-        Some(super::topic_stream::topic_stream_participants(pool, &ctx, me, sids, now).await?)
+        Some(super::topic_stream::topic_active_participants(pool, &ctx, me, sids, now).await?)
     } else {
         None
     };
@@ -1164,7 +1163,7 @@ pub(crate) async fn create(
             workflow_state,
             discussion_type,
             delayed_post_at,
-            lock_at,
+            lock_at: fancy_midnight_lock_at(&call, &ctx, lock_at).await?,
             todo_date,
             podcast_enabled,
             podcast_has_student_posts,
@@ -1257,7 +1256,7 @@ pub(crate) async fn update(
     lang: Option<String>,
     raw: Option<crate::routes::raw_request::RawRequest>,
 ) -> Outcome {
-    if let Some(res) = super::check_prereqs_with(&call, lang.as_deref()).await? {
+    if let Some(res) = super::check_prereqs(&call, lang.as_deref()).await? {
         return Ok(res);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
@@ -1447,18 +1446,8 @@ pub(crate) async fn update(
             .await?
             .ok_or(Fallback("discussion_topic#update course env"))?;
         let cs = canvas_policy::facts::Settings::parse(cenv.settings.as_deref());
-        if cs.truthy("horizon_course") || cs.truthy("usage_rights_required") {
-            return Err(Fallback("discussion_topic#update horizon or usage_rights"));
-        }
-        let chain = canvas_db::page_env_store::account_chain_settings(pool, cenv.account_id).await?;
-        if crate::page::env_helpers::account_inherited_bool(&chain, "usage_rights_required", false) {
-            return Err(Fallback("discussion_topic#update usage_rights_required"));
-        }
-        if topic.is_announcement()
-            && (cs.truthy("lock_all_announcements")
-                || crate::page::env_helpers::account_inherited_bool(&chain, "lock_all_announcements", false))
-        {
-            return Err(Fallback("discussion_topic#update lock_all_announcements"));
+        if cs.truthy("horizon_course") {
+            return Err(Fallback("discussion_topic#update horizon course"));
         }
         if topic.is_section_specific {
             let vis = ddb::course_visible_section_ids(pool, c.id, me).await?;
@@ -1631,8 +1620,10 @@ pub(crate) async fn update(
 
     // Message
     let mut update_blank_ann_msg = false;
+    let mut update_message_too_long = false;
     let (new_message, message_changed) = if let Some(m) = call.params.get("message") {
-        let clean_m = sanitize_topic_message_html(&call, m, TOPIC_MESSAGE_MAX_CHARS).await?;
+        let (clean_m, too_long) = sanitize_topic_message_html(&call, m, TOPIC_MESSAGE_MAX_CHARS).await?;
+        update_message_too_long = too_long;
         if is_ann && (m.trim().is_empty() || clean_m.trim().is_empty()) {
             update_blank_ann_msg = true;
         }
@@ -1734,20 +1725,18 @@ pub(crate) async fn update(
     };
     let sort_by_rating_changed = new_sort_by_rating != topic.sort_by_rating;
 
-    // Dates: `process_future_date_parameters`
+    // Dates: `process_future_date_parameters`, cast in the request's `Time.zone`
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let (mut new_delayed_post_at, mut new_unlock_at, delayed_changed) =
         if !is_group && call.params.has("delayed_post_at") && !nulled_dpa {
-            let parsed = parse_optional_dt(call.params.get("delayed_post_at"))?;
+            let parsed = parse_optional_dt(&zone, call.params.get("delayed_post_at"), now);
             let changed = parsed != topic.delayed_post_at || parsed != topic.unlock_at;
             (parsed, parsed, changed)
         } else {
             (topic.delayed_post_at, topic.unlock_at, false)
         };
     let (mut new_lock_at, lock_at_changed) = if !is_group && call.params.has("lock_at") && !nulled_lock {
-        let parsed = parse_optional_dt(call.params.get("lock_at"))?;
-        if parsed.is_some_and(is_midnight_utc) {
-            return Err(Fallback("discussion_topic#update fancy_midnight lock_at"));
-        }
+        let parsed = parse_optional_dt(&zone, call.params.get("lock_at"), now);
         // `discussion_topics_controller.rb:1744`: same second -> treat as unchanged
         let same_sec = match (parsed, topic.lock_at) {
             (Some(a), Some(b)) => a.and_utc().timestamp() == b.and_utc().timestamp(),
@@ -1772,7 +1761,7 @@ pub(crate) async fn update(
                 );
                 topic.todo_date
             } else {
-                parse_optional_dt(call.params.get("todo_date"))?
+                parse_optional_dt(&zone, call.params.get("todo_date"), now)
             }
         } else {
             None
@@ -1920,6 +1909,9 @@ pub(crate) async fn update(
             json!([{ "attribute": "discussion_type", "message": "is not included in the list", "type": "inclusion" }]),
         );
     }
+    if update_message_too_long {
+        model_errors.insert("message".into(), message_too_long_error(TOPIC_MESSAGE_MAX_CHARS));
+    }
     if update_title_too_long {
         model_errors.insert(
             "title".into(),
@@ -1958,6 +1950,12 @@ pub(crate) async fn update(
             .render(StatusCode::BAD_REQUEST, json!({ "errors": model_errors })));
     }
 
+    // `respect_context_lock_rules`
+    if is_ann && !new_locked {
+        if let ResolvedContext::Course(c) = &ctx {
+            new_locked = course_locks_all_announcements(pool, c.id).await?;
+        }
+    }
     let sync_attachment_locked =
         topic.attachment_id.is_some() && (new_ws != topic.workflow_state || new_locked != topic.locked);
 
@@ -1988,7 +1986,7 @@ pub(crate) async fn update(
             new_section_ids.clone()
         };
         let sids = new_is_section_specific.then_some(&kept[..]);
-        Some(super::topic_stream::topic_stream_participants(pool, &ctx, me, sids, now).await?)
+        Some(super::topic_stream::topic_active_participants(pool, &ctx, me, sids, now).await?)
     } else {
         None
     };
@@ -2097,6 +2095,8 @@ pub(crate) async fn update(
     }
 
     let topic_mid = canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", topic.id).await?;
+    // the save's `before_save` moves a midnight `lock_at` to the end of that day
+    new_lock_at = fancy_midnight_lock_at(&call, &ctx, new_lock_at).await?;
     let mut mc_changed_cols: Vec<&'static str> = Vec::new();
     if canvas_db::master_courses::is_child_content(topic_mid.as_deref()) {
         if topic.title.as_deref().unwrap_or("") != new_title.as_str() { mc_changed_cols.push("title"); }
@@ -2314,7 +2314,7 @@ pub(crate) async fn update(
         }
     }
     if sort_by_rating_changed && ddb::find_materialized_view(pool, topic.id).await?.is_some() {
-        super::entries::enqueue_materialized_view_update(pool, topic.id, now).await?;
+        super::entries::enqueue_materialized_view_update(pool, topic.id, canvas_jobs::ruby::Sender::Other, now).await?;
     }
     if let Some(b) = publish_broadcast {
         b.send(pool, &crate::notifications::base_url(&call.ctx), topic.id, &new_title, new_message.as_deref(), now)
@@ -2351,6 +2351,26 @@ pub(crate) async fn resolve_disc_api_user_content(
     crate::user_content::rewrite(call, html, &c).await.map(Some)
 }
 
+/// `@context.try(:usage_rights_required?)`: a group asks its course or account.
+async fn context_usage_rights_required(pool: &canvas_db::PgPool, ctx: &ResolvedContext) -> Result<bool, Fallback> {
+    use crate::page::env_helpers::{account_inherited_bool, course_inherited_bool};
+    use canvas_db::page_env_store::{account_chain_settings, course_env};
+    if let Some(course_id) = super::module_action::context_course_id(ctx) {
+        let Some(cenv) = course_env(pool, course_id).await? else {
+            return Ok(false);
+        };
+        let chain = account_chain_settings(pool, cenv.account_id).await?;
+        return Ok(course_inherited_bool(cenv.settings.as_deref(), &chain, "usage_rights_required", false));
+    }
+    match ctx {
+        ResolvedContext::Group(g) if g.context_type == "Account" => {
+            let chain = account_chain_settings(pool, g.context_id).await?;
+            Ok(account_inherited_bool(&chain, "usage_rights_required", false))
+        }
+        _ => Ok(false),
+    }
+}
+
 async fn render_saved_topic(
     call: &Call,
     ctx: &ResolvedContext,
@@ -2364,6 +2384,7 @@ async fn render_saved_topic(
     let targs = TopicArgs {
         context: Some(ctx.kind()),
         include_assignment: true,
+        include_usage_rights: context_usage_rights_required(pool, ctx).await?,
         override_dates: true,
         include_sections: is_course,
         include_sections_user_count: is_course,
@@ -2463,32 +2484,49 @@ async fn enqueue_delayed_post_job(
     Ok(())
 }
 
-fn parse_optional_dt(raw: Option<&str>) -> Result<Option<chrono::NaiveDateTime>, Fallback> {
-    let Some(s) = raw.map(str::trim) else {
-        return Ok(None);
-    };
-    if s.is_empty() || s == "null" {
-        return Ok(None);
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Ok(Some(dt.naive_utc()));
-    }
-    // `Time#to_s` (`2026-11-28 12:00:00 UTC` / `+0000`), which `Time.zone.parse` reads;
-    // callers have already required a UTC user and root account
-    if let Some(base) = s.strip_suffix(" UTC") {
-        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(base, "%Y-%m-%d %H:%M:%S") {
-            return Ok(Some(dt));
-        }
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z") {
-        return Ok(Some(dt.naive_utc()));
-    }
-    Err(Fallback("discussion_topic non-rfc3339 date"))
+/// A datetime attribute assigned a param: `Time.zone.parse` in the request's zone,
+/// nil for a blank or unreadable value.
+fn parse_optional_dt(zone: &crate::routes::calendar::tz::CalTz, raw: Option<&str>, now: chrono::NaiveDateTime) -> Option<chrono::NaiveDateTime> {
+    crate::time_parse::ar_cast(zone, raw?, now)
 }
 
-fn is_midnight_utc(dt: chrono::NaiveDateTime) -> bool {
-    use chrono::Timelike;
-    dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0
+/// `before_save`: `self.lock_at = CanvasTime.fancy_midnight(lock_at&.in_time_zone(context.time_zone))`.
+async fn fancy_midnight_lock_at(
+    call: &Call,
+    ctx: &ResolvedContext,
+    lock_at: Option<chrono::NaiveDateTime>,
+) -> Result<Option<chrono::NaiveDateTime>, Fallback> {
+    let Some(t) = lock_at else { return Ok(None) };
+    let pool = call.ctx.app.db.default_pool();
+    // `Group#time_zone` delegates to its course or account
+    let (course, account, root) = match ctx {
+        ResolvedContext::Course(c) => (Some(c.id), c.account_id, c.root_account_id),
+        ResolvedContext::Group(g) if g.context_type == "Course" => (Some(g.context_id), g.account_id, g.root_account_id),
+        ResolvedContext::Group(g) => (None, g.context_id, g.root_account_id),
+    };
+    let zone = match course {
+        Some(cid) => {
+            let tz = canvas_db::quizzes_store::course_time_zone(pool, cid).await?;
+            crate::time_parse::course_zone(pool, tz.as_deref(), root).await?
+        }
+        // `Account#default_time_zone`: its own, else its root account's
+        None => {
+            let own = canvas_db::accounts::layout(pool, account).await?.and_then(|a| a.default_time_zone);
+            let stored = match own {
+                Some(z) => Some(z),
+                None if account != root => canvas_db::accounts::layout(pool, root).await?.and_then(|a| a.default_time_zone),
+                None => None,
+            };
+            crate::time_parse::account_zone(stored.as_deref())
+        }
+    };
+    let local = zone.utc_to_local(t);
+    if local.time() != chrono::NaiveTime::MIN {
+        return Ok(Some(t));
+    }
+    // `end_of_day`, stored to the microsecond
+    let eod = local.date().and_hms_micro_opt(23, 59, 59, 999_999).unwrap_or(local);
+    Ok(Some(zone.local_to_utc(eod)))
 }
 
 /// `DiscussionTopic.maximum_long_text_length`, the topic message's length limit.
@@ -2498,22 +2536,24 @@ pub(crate) const ENTRY_MESSAGE_MAX_CHARS: usize = 65_535;
 
 /// `params[:message] = process_incoming_html_content(params[:message])`, then
 /// the model's `CanvasSanitize` on save. A NUL is dropped (or becomes U+FFFD
-/// in an attribute) as Gumbo and Sanitize do. A message over the model's
-/// `validates :message, length:` limit fails validation, which isn't ported.
-pub(crate) async fn sanitize_topic_message_html(call: &Call, s: &str, max_chars: usize) -> Result<String, Fallback> {
+/// in an attribute) as Gumbo and Sanitize do. The flag is the model's
+/// `validates :message, length:` failing on the processed (unsanitized) text.
+pub(crate) async fn sanitize_topic_message_html(call: &Call, s: &str, max_chars: usize) -> Result<(String, bool), Fallback> {
     let s = crate::user_content::process_incoming(&crate::user_content::Req::from(call), s).await?;
-    if s.chars().count() > max_chars {
-        return Err(Fallback("discussion message too long"));
-    }
-    crate::user_content::sanitize(&s)
+    let too_long = s.chars().count() > max_chars;
+    Ok((crate::user_content::sanitize(&s)?, too_long))
 }
 
-pub(crate) async fn sanitize_entry_message_html(call: &Call, s: &str, max_chars: usize) -> Result<String, Fallback> {
+pub(crate) async fn sanitize_entry_message_html(call: &Call, s: &str, max_chars: usize) -> Result<(String, bool), Fallback> {
     let s = crate::user_content::process_incoming(&crate::user_content::Req::from(call), s).await?;
-    if s.chars().count() > max_chars {
-        return Err(Fallback("discussion message too long"));
-    }
-    crate::user_content::sanitize_entry(&s)
+    let too_long = s.chars().count() > max_chars;
+    Ok((crate::user_content::sanitize_entry(&s)?, too_long))
+}
+
+/// The model error a `validates :message, length:` failure adds.
+pub(crate) fn message_too_long_error(max_chars: usize) -> Value {
+    let max = crate::i18n::delimited("en", max_chars as i64);
+    json!([{ "attribute": "message", "message": format!("is too long (maximum is {max} characters)"), "type": "too_long" }])
 }
 
 /// `DiscussionTopicsController#destroy` (`DELETE /api/v1/{courses,groups}/:id/discussion_topics/:topic_id`).
@@ -2532,11 +2572,36 @@ pub(crate) async fn destroy(
         Err(res) => return Ok(res),
     };
     let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
+    Ok(match destroy_topic(&call, &ctx, topic_id, me).await? {
+        TopicDestroy::NotFound => call.error(ApiError::NotFound),
+        TopicDestroy::Unauthorized => unauthorized(&call),
+        TopicDestroy::Deleted { json, .. } => call.json(json),
+    })
+}
+
+/// What `DiscussionTopicsController#destroy` did with a topic.
+pub(crate) enum TopicDestroy {
+    /// `all_discussion_topics.find` raised `RecordNotFound`.
+    NotFound,
+    /// `authorized_action(@topic, :delete)` or `editing_restricted?` refused.
+    Unauthorized,
+    /// `@topic.destroy` ran: `@topic.as_json(include: { user: { only: :name } })`.
+    Deleted { json: Value, is_announcement: bool, title: Option<String> },
+}
+
+/// `DiscussionTopicsController#destroy` from the topic lookup on, for the API and
+/// the web routes, which render the result differently.
+pub(crate) async fn destroy_topic(
+    call: &Call,
+    ctx: &ResolvedContext,
+    topic_id: i64,
+    me: i64,
+) -> Result<TopicDestroy, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
 
     let Some(topic) = ddb::find_topic(pool, ctx.context_type(), ctx.id(), topic_id, false).await? else {
-        return Ok(call.error(ApiError::NotFound));
+        return Ok(TopicDestroy::NotFound);
     };
 
     let mut gscope = context_base_scope(&ctx, Some(me));
@@ -2548,7 +2613,7 @@ pub(crate) async fn destroy(
         assignments: topic.assignment_id.into_iter().collect(),
         ..CourseworkScope::default()
     };
-    let mut perm = DiscPerm::load(&call, &gscope, &cw, &FilesScope::default()).await?;
+    let mut perm = DiscPerm::load(call, &gscope, &cw, &FilesScope::default()).await?;
     let (ctx_read, can_delete) = perm
         .ask(|p| {
             let u = Some(UserId(me));
@@ -2558,7 +2623,7 @@ pub(crate) async fn destroy(
         })
         .await?;
     if !ctx_read || !can_delete {
-        return Ok(unauthorized(&call));
+        return Ok(TopicDestroy::Unauthorized);
     }
 
     // Fall back for graded discussions, group root discussions with child topics,
@@ -2572,14 +2637,23 @@ pub(crate) async fn destroy(
     if topic.assignment_id.is_some() {
         return Err(Fallback("discussion_topic#destroy with assignment"));
     }
-    if ddb::topic_has_child_topics(pool, topic.id).await? {
-        return Err(Fallback("discussion_topic#destroy with child topics"));
-    }
     if topic.is_announcement() && topic.title.is_none() {
+        // the save's "No Title" is a content change: its stream items are made and cleared
         return Err(Fallback("discussion_topic#destroy untitled announcement"));
     }
     if ddb::topic_has_content_tags(pool, topic.id, class_name).await? {
         return Err(Fallback("discussion_topic#destroy with content_tags"));
+    }
+    // `child_topics.each(&:destroy)`: deleted children too, each saved again
+    let children = ddb::all_child_topics(pool, topic.id).await?;
+    for child in &children {
+        if ddb::topic_has_content_tags(pool, child.id, "DiscussionTopic").await? {
+            return Err(Fallback("discussion_topic#destroy with content_tags"));
+        }
+        let child_mid = canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", child.id).await?;
+        if canvas_db::master_courses::is_child_content(child_mid.as_deref()) {
+            return Err(Fallback("discussion_topic#destroy blueprint child topic"));
+        }
     }
     let topic_mid = canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", topic.id).await?;
     if crate::master_courses::is_editing_restricted(
@@ -2590,47 +2664,42 @@ pub(crate) async fn destroy(
     )
     .await?
     {
-        return Ok(unauthorized(&call));
+        return Ok(TopicDestroy::Unauthorized);
     }
-    if let ResolvedContext::Course(c) = &ctx {
-        if topic.is_announcement()
-            && !topic.locked
-            && ddb::course_may_lock_all_announcements(pool, c.id).await?
-        {
-            return Err(Fallback("discussion_topic#destroy lock_all_announcements"));
+    // `default_values`: a group-set topic's `Time.zone.parse("Jan 1 2000")`
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let jan_2000 = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0)).ok_or(Fallback("date"))?;
+    let subtopics_default = zone.local_to_utc(jan_2000);
+    // the announcement's `respect_context_lock_rules` on the save
+    let mut changed_cols = vec!["workflow_state"];
+    if topic.is_announcement() {
+        let lock = match ctx {
+            ResolvedContext::Course(c) => !topic.locked && course_locks_all_announcements(pool, c.id).await?,
+            ResolvedContext::Group(_) => false,
+        };
+        if lock {
+            changed_cols.push("locked");
+            ddb::lock_topic(pool, topic.id).await?;
         }
     }
 
-    let deleted = ddb::soft_delete_topic(
-        pool,
-        topic.id,
-        ctx.context_type(),
-        ctx.id(),
-        class_name,
-        call.ctx.app.test_mode,
-        now,
-    )
-    .await?;
+    let (deleted, subtopics_refreshed_at) =
+        soft_delete_topic_saves(call, &topic, ctx.context_type(), ctx.id(), class_name, subtopics_default).await?;
     crate::master_courses::mark_downstream_if_child(
         pool,
         "DiscussionTopic",
         topic.id,
         topic_mid.as_deref(),
         canvas_db::master_courses::RestrictedModel::DiscussionTopic,
-        &["workflow_state"],
+        &changed_cols,
         true,
         now,
     )
     .await?;
-    // `sync_attachment_with_publish_state` on the save: a deleted topic isn't
-    // unpublished, so only its dates lock the file (a hidden file is left alone)
-    if let Some(att_id) = topic.attachment_id {
-        let locked = topic.delayed_post_at.is_some_and(|d| d > now) || topic.lock_at.is_some_and(|d| d < now);
-        ddb::sync_attachment_publish_state(pool, att_id, locked, now).await?;
-    }
-
-    if !call.ctx.app.test_mode {
-        enqueue_stream_items_delete(pool, topic.id, now).await?;
+    for child in &children {
+        soft_delete_topic_saves(call, child, &child.context_type, child.context_id, "DiscussionTopic", subtopics_default)
+            .await
+            .map_err(Fallback::after_write)?;
     }
 
     let user_name = match deleted.user_id {
@@ -2638,7 +2707,51 @@ pub(crate) async fn destroy(
         None => None,
     };
 
-    Ok(call.json(topic_raw_as_json(&deleted, user_name, topic_mid)))
+    Ok(TopicDestroy::Deleted {
+        json: topic_raw_as_json(&deleted, user_name, topic_mid, subtopics_refreshed_at),
+        is_announcement: deleted.is_announcement(),
+        title: deleted.title.clone(),
+    })
+}
+
+/// The deleted save of `DiscussionTopic#destroy` for one topic: the row and its
+/// callbacks, `sync_attachment_with_publish_state` (a deleted topic isn't
+/// unpublished, so only its dates lock the file), and the stream items.
+async fn soft_delete_topic_saves(
+    call: &Call,
+    topic: &TopicRow,
+    context_type: &str,
+    context_id: i64,
+    class_name: &str,
+    subtopics_default: chrono::NaiveDateTime,
+) -> Result<(TopicRow, Option<chrono::NaiveDateTime>), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let subtopics_refreshed_at = ddb::default_subtopics_refreshed_at(pool, topic.id, subtopics_default).await?;
+    let deleted = ddb::soft_delete_topic(pool, topic.id, context_type, context_id, class_name, call.ctx.app.test_mode, now).await?;
+    if let Some(att_id) = topic.attachment_id {
+        let locked = topic.delayed_post_at.is_some_and(|d| d > now) || topic.lock_at.is_some_and(|d| d < now);
+        ddb::sync_attachment_publish_state(pool, att_id, locked, now).await?;
+    }
+    if !call.ctx.app.test_mode {
+        enqueue_stream_items_delete(pool, topic.id, now).await?;
+    }
+    Ok((deleted, subtopics_refreshed_at))
+}
+
+/// `Course#lock_all_announcements?`: the inherited setting, or an elementary
+/// homeroom course.
+pub(crate) async fn course_locks_all_announcements(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+) -> Result<bool, Fallback> {
+    let Some((settings, account_id, homeroom)) = ddb::course_announcement_lock_facts(pool, course_id).await? else {
+        return Ok(false);
+    };
+    let chain = canvas_db::page_env_store::account_chain_settings(pool, account_id).await?;
+    use crate::page::env_helpers::{account_inherited_bool, course_inherited_bool};
+    Ok(course_inherited_bool(settings.as_deref(), &chain, "lock_all_announcements", false)
+        || (homeroom && account_inherited_bool(&chain, "enable_as_k5_account", false)))
 }
 
 /// `SendToStream#clear_stream_items`: `delay_if_production` runs it inline in test mode.
@@ -2690,7 +2803,7 @@ pub(crate) async fn duplicate(
     topic_raw: String,
     lang: Option<String>,
 ) -> Outcome {
-    if let Some(res) = check_prereqs_with(&call, lang.as_deref()).await? {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
         return Ok(res);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
@@ -3251,7 +3364,12 @@ pub(crate) async fn reorder(
 }
 
 /// Matches `@topic.as_json(include: { user: { only: :name } })` returned by `destroy`.
-fn topic_raw_as_json(t: &TopicRow, user_name: Option<String>, migration_id: Option<String>) -> Value {
+fn topic_raw_as_json(
+    t: &TopicRow,
+    user_name: Option<String>,
+    migration_id: Option<String>,
+    subtopics_refreshed_at: Option<chrono::NaiveDateTime>,
+) -> Value {
     use canvas_serializers::time;
     let opt_s = |o: Option<String>| o.map_or(Value::Null, Value::String);
     let opt_i = |o: Option<i64>| o.map_or(Value::Null, Value::from);
@@ -3279,7 +3397,7 @@ fn topic_raw_as_json(t: &TopicRow, user_name: Option<String>, migration_id: Opti
     m.insert("position".into(), opt_i32(t.position));
     m.insert("migration_id".into(), opt_s(migration_id));
     m.insert("old_assignment_id".into(), Value::Null);
-    m.insert("subtopics_refreshed_at".into(), Value::Null);
+    m.insert("subtopics_refreshed_at".into(), time(subtopics_refreshed_at));
     m.insert("last_assignment_id".into(), Value::Null);
     m.insert("external_feed_id".into(), opt_i(t.external_feed_id));
     m.insert("editor_id".into(), opt_i(t.editor_id));

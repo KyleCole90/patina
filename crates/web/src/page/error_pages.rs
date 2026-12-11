@@ -279,12 +279,14 @@ async fn raised_page(
             Some(_) => crate::page::Shell::load(&req).await?,
             None => crate::page::Shell::load_anonymous(&req).await?,
         };
+        // the tab the action set before it raised (`@active_tab`) stays on the page
+        let noted_tab = error_at.as_ref().and_then(|a| a.tab);
         let layout = if with_context {
             if let Some(at) = error_at.filter(|a| a.ctx.is_some()) {
                 context_layout(&req, &shell, &parts2.headers, at).await?
             } else if in_context {
                 if let Some(ctx) = resolve_route_context(&req, &routed).await? {
-                    let at = ErrorAt { ctx: Some(ctx), ..ErrorAt::default() };
+                    let at = ErrorAt { ctx: Some(ctx), tab: noted_tab, ..ErrorAt::default() };
                     context_layout(&req, &shell, &parts2.headers, at).await?
                 } else {
                     None
@@ -325,7 +327,7 @@ async fn raised_page(
             page.crumbs.clear();
             page.crumb_ids.clear();
             page.context_crumbs = 0;
-            page.active_tab = None;
+            page.active_tab = noted_tab.map(Into::into);
         }
         let mut res = crate::page::render(&req, &shell, page).await?;
         *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;

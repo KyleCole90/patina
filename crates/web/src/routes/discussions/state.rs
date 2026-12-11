@@ -121,14 +121,7 @@ pub(crate) async fn mark_all_topics_read(
         &FilesScope::default(),
     )
     .await?;
-    let (can_read, is_student) = perm
-        .ask(|p| {
-            (
-                context_can(p, &ctx, Some(UserId(me)), "read"),
-                context_can(p, &ctx, Some(UserId(me)), "participate_as_student"),
-            )
-        })
-        .await?;
+    let can_read = perm.ask(|p| context_can(p, &ctx, Some(UserId(me)), "read")).await?;
     if !can_read {
         return Ok(unauthorized(&call));
     }
@@ -164,19 +157,29 @@ pub(crate) async fn mark_all_topics_read(
         })
         .collect();
 
-    if is_student {
-        for t in &eligible {
-            if ddb::has_context_module_tag(pool, t.id, t.assignment_id).await? {
-                return Err(Fallback("mark_all_topic_read context_module_action"));
-            }
-        }
-    }
-
     let ids: Vec<i64> = eligible.iter().map(|t| t.id).collect();
     let subcounts: std::collections::HashMap<i64, i64> =
         ddb::subentry_counts_by_topic(pool, &ids).await?.into_iter().collect();
+    let already_read: std::collections::HashSet<i64> = ddb::topic_participants_for_user(pool, &ids, me)
+        .await?
+        .into_iter()
+        .filter(|p| p.workflow_state == "read")
+        .map(|p| p.discussion_topic_id)
+        .collect();
 
+    // `update_for` itself skips a user who isn't a student of the course
+    let module_course = super::module_action::context_course_id(&ctx);
     for t in &eligible {
+        // `change_read_state("read")` runs `context_module_action(user, :read)` first
+        if let Some(course_id) = module_course {
+            super::module_action::topic_module_action(&call.ctx, course_id, me, t, super::module_action::ModuleAction::Read)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+        // `return true if new_state == read_state(current_user)`: a read topic with unread entries
+        if already_read.contains(&t.id) {
+            continue;
+        }
         // stream items store the base class, DiscussionTopic, for announcements too
         ddb::update_stream_item_read_state(pool, "DiscussionTopic", t.id, me, "read").await?;
         let default_unread = subcounts.get(&t.id).copied().unwrap_or(0) as i32;
@@ -1156,9 +1159,7 @@ pub(crate) async fn insight_entry_update(
             json!({ "error": "Missing notes." }),
         ));
     };
-    if notes.chars().count() > 1024 {
-        return Err(Fallback("insight_entry_update notes > 1024"));
-    }
+    // notes past the column's `varchar(1024)` fail the UPDATE as in Rails (`ValueTooLong`)
     ddb::update_insight_entry_feedback(
         pool,
         entry_id,
@@ -1272,35 +1273,46 @@ pub(crate) async fn update_discussion_types(
         return Ok(unauthorized(&call));
     }
 
-    // `where(id: threaded)`: each id cast as `where` casts it, `None` matching no row
-    let parse_id_list = |key: &str| -> Result<Option<Vec<Option<i64>>>, Fallback> {
-        let Some(p) = call.params.value(key) else {
-            return Ok(None);
-        };
-        let crate::api::Param::List(items) = p else {
-            return Ok(None);
-        };
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let s = item.text().ok_or(Fallback("update_discussion_types non-scalar id"))?;
-            out.push(crate::api::find::where_id(s));
+    // `where(id: threaded)`: each id cast as `where` casts it, `None` matching no row;
+    // with the param's `size` (a scalar is a String, `where(id: "5")` and `"5".size`)
+    struct IdParam {
+        is_array: bool,
+        ids: Vec<Option<i64>>,
+        size: usize,
+    }
+    let parse_id_list = |key: &str| -> Result<Option<IdParam>, Fallback> {
+        use crate::api::Param;
+        let text = |p: &Param| p.text().map(str::to_string).ok_or(Fallback("update_discussion_types non-scalar id"));
+        match call.params.value(key) {
+            None | Some(Param::Null) => Ok(None),
+            Some(Param::List(items)) => {
+                let ids = items
+                    .iter()
+                    .map(|i| text(i).map(|s| crate::api::find::where_id(&s)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Some(IdParam { is_array: true, size: ids.len(), ids }))
+            }
+            Some(p) => {
+                let s = text(p)?;
+                Ok(Some(IdParam { is_array: false, ids: vec![crate::api::find::where_id(&s)], size: s.chars().count() }))
+            }
         }
-        Ok(Some(out))
     };
     let threaded = parse_id_list("threaded")?;
     let not_threaded = parse_id_list("not_threaded")?;
-    let has_threaded = threaded.as_ref().is_some_and(|v| !v.is_empty());
-    let has_not_threaded = not_threaded.as_ref().is_some_and(|v| !v.is_empty());
-    if !has_threaded && !has_not_threaded {
+    let present = |p: &Option<IdParam>| p.as_ref().is_some_and(|p| p.is_array && p.size > 0);
+    if !present(&threaded) && !present(&not_threaded) {
         return Ok(call.enc.render(
             StatusCode::BAD_REQUEST,
             json!({ "error": "Missing data" }),
         ));
     }
-    // Rails calls `threaded.size` and `not_threaded.size` directly without safe navigation.
-    let (Some(threaded_ids), Some(not_threaded_ids)) = (threaded, not_threaded) else {
-        return Err(Fallback("update_discussion_types missing one array"));
+    // Rails calls `threaded.size` and `not_threaded.size` without safe navigation
+    let (Some(threaded), Some(not_threaded)) = (threaded, not_threaded) else {
+        return Err(Fallback::nil_method("size"));
     };
+    let (threaded_size, not_threaded_size) = (threaded.size, not_threaded.size);
+    let (threaded_ids, not_threaded_ids) = (threaded.ids, not_threaded.ids);
 
     let pool = call.ctx.app.db.default_pool();
     let existing: std::collections::HashSet<i64> = ddb::list_side_comment_topic_ids(pool, ctx.id())
@@ -1319,8 +1331,8 @@ pub(crate) async fn update_discussion_types(
             nt_matched.insert(id);
         }
     }
-    if t_matched.len() != threaded_ids.len()
-        || nt_matched.len() != not_threaded_ids.len()
+    if t_matched.len() != threaded_size
+        || nt_matched.len() != not_threaded_size
         || t_matched.len() + nt_matched.len() != existing.len()
     {
         return Ok(call.enc.render(

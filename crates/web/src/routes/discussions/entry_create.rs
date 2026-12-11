@@ -82,6 +82,8 @@ pub(crate) async fn save_entry(
     }
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
+    // stream items serialize times in the request's `Time.zone`
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let Some(topic) = gdisc::find_topic(pool, topic_id).await? else {
         return Err(Fallback("discussion_entry#add_entry topic row"));
     };
@@ -130,20 +132,6 @@ pub(crate) async fn save_entry(
                 return Err(Fallback("discussion_entry#add_reply parent row"));
             };
             let d = pdepth.unwrap_or(0) + 1;
-            if d > 50 {
-                // `validate_depth` fails the save: `render json: @entry.errors`
-                if call.params.has("attachment") {
-                    return Err(Fallback("discussion_entry#add_reply max depth"));
-                }
-                return Ok(Err(call.enc.render(
-                    axum::http::StatusCode::BAD_REQUEST,
-                    serde_json::json!({ "errors": { "base": [{
-                        "attribute": null,
-                        "message": "Maximum entry depth reached",
-                        "type": "Maximum entry depth reached",
-                    }] } }),
-                )));
-            }
             (Some(proot.unwrap_or(pid)), d)
         }
         None => (None, 1),
@@ -152,7 +140,29 @@ pub(crate) async fn save_entry(
     // `process_incoming_html_content`, then `DiscussionEntry`'s sanitize on save, which
     // strips `id` attributes (except `a.instructure_inline_media_comment`);
     // `parse_and_create_mentions` scans `[data-mention]`.
-    let message = super::topics::sanitize_entry_message_html(call, raw, super::topics::ENTRY_MESSAGE_MAX_CHARS).await?;
+    let (message, message_too_long) =
+        super::topics::sanitize_entry_message_html(call, raw, super::topics::ENTRY_MESSAGE_MAX_CHARS).await?;
+    // the model's validations fail the save: `render json: @entry.errors`
+    let mut model_errors = serde_json::Map::new();
+    if message_too_long {
+        model_errors.insert("message".into(), super::topics::message_too_long_error(super::topics::ENTRY_MESSAGE_MAX_CHARS));
+    }
+    if depth > 50 {
+        model_errors.insert(
+            "base".into(),
+            serde_json::json!([{
+                "attribute": null,
+                "message": "Maximum entry depth reached",
+                "type": "Maximum entry depth reached",
+            }]),
+        );
+    }
+    if !model_errors.is_empty() {
+        return Ok(Err(call.enc.render(
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({ "errors": model_errors }),
+        )));
+    }
     let candidate_mention_ids = extract_data_mention_ids(&message)?;
     let mentioned_user_ids = if candidate_mention_ids.is_empty() {
         Vec::new()
@@ -225,22 +235,18 @@ pub(crate) async fn save_entry(
     }
     // `context_module_action_later` (inline outside production):
     // `topic.context_module_action(user, :contributed)` on the topic's and its
-    // assignment's module items, after the entry's submit
-    let mut module_contents = vec![("DiscussionTopic", topic.id)];
-    module_contents.extend(topic.assignment_id.map(|a| ("Assignment", a)));
-    let module_tags = canvas_db::discussions_store::context_module_tags_for_contents(pool, &module_contents).await?;
-    let mut tag_topics = vec![topic.id];
-    tag_topics.extend(topic.root_topic_id);
-    let module_course = match ctx {
-        ResolvedContext::Course(c) if topic.root_topic_id.is_none() && module_tags.len() <= 1 => Some(c.id),
-        _ => None,
+    // assignment's module items, after the entry's submit; a child topic acts for its root
+    let (module_topic, module_assignment) = match topic.root_topic_id {
+        Some(rt) => match gdisc::find_topic(pool, rt).await? {
+            Some(root) => (root.id, root.assignment_id),
+            None => (topic.id, topic.assignment_id),
+        },
+        None => (topic.id, topic.assignment_id),
     };
-    if module_course.is_none() && gw7::has_context_module_tags_for_topics(pool, &tag_topics).await? {
-        return Err(Fallback("discussion_entry#add_entry module tag"));
-    }
-    if module_course.is_none() && !module_tags.is_empty() {
-        return Err(Fallback("discussion_entry#add_entry module tag"));
-    }
+    let mut module_contents = vec![("DiscussionTopic", module_topic)];
+    module_contents.extend(module_assignment.map(|a| ("Assignment", a)));
+    let module_tags = canvas_db::discussions_store::context_module_tags_for_contents(pool, &module_contents).await?;
+    let module_course = super::module_action::context_course_id(ctx);
     if !mentioned_user_ids.is_empty()
         && gw7::has_any_notification(pool, &["New Discussion Entry", "Announcement Reply", "Discussion Mention"]).await?
     {
@@ -321,7 +327,6 @@ pub(crate) async fn save_entry(
     } else {
         None
     };
-    super::check_utc_user_and_root(call).await?;
     // `has_attachment`: a non-empty file the user may `:attach`
     let upload = match upload.filter(|f| !f.bytes.is_empty() && can_attach) {
         Some(f) => Some(plan_upload(call, f, assignment_id)?),
@@ -417,6 +422,7 @@ pub(crate) async fn save_entry(
                     None => None,
                 };
                 let yaml = build_topic_stream_item_yaml_ruby(
+                    &zone,
                     &fresh,
                     &extra,
                     total,
@@ -443,6 +449,7 @@ pub(crate) async fn save_entry(
         if !mentioned_user_ids.is_empty() {
             upsert_mention_stream_item(
                 pool,
+                &zone,
                 entry_id,
                 topic.title.as_deref(),
                 &topic.context_type,
@@ -767,6 +774,7 @@ fn ruby_integer_cast(s: &str) -> Option<i64> {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn upsert_mention_stream_item(
     pool: &canvas_db::PgPool,
+    zone: &CalTz,
     entry_id: i64,
     topic_title: Option<&str>,
     context_type: &str,
@@ -781,7 +789,7 @@ pub(super) async fn upsert_mention_stream_item(
     let Some(se) = gw7::stream_entry_by_id(pool, entry_id).await? else {
         return Ok(());
     };
-    let entry_yaml = build_entry_stream_item_yaml(&se, topic_title, user_ids_can_see, context_short_name, is_update);
+    let entry_yaml = build_entry_stream_item_yaml(zone, &se, topic_title, user_ids_can_see, context_short_name, is_update);
     let mut read_states = std::collections::HashMap::new();
     if let Some(uid) = read_user_id {
         read_states.insert(uid, "read".to_string());
@@ -818,15 +826,23 @@ fn ropt_i32(v: Option<i32>) -> R {
     v.map_or(R::Nil, |n| R::Int(i64::from(n)))
 }
 
-struct TwzBuilder {
+use crate::routes::calendar::tz::CalTz;
+
+/// `ActiveSupport::TimeWithZone`s in the request's `Time.zone`.
+struct TwzBuilder<'a> {
+    zone: &'a CalTz,
     anchors: u32,
     zone_anchor: Option<u32>,
     shared_utc_anchor: Option<u32>,
 }
 
-impl TwzBuilder {
-    fn new() -> Self {
-        Self { anchors: 0, zone_anchor: None, shared_utc_anchor: None }
+impl<'a> TwzBuilder<'a> {
+    fn new(zone: &'a CalTz) -> Self {
+        Self { zone, anchors: 0, zone_anchor: None, shared_utc_anchor: None }
+    }
+
+    fn local(&self, dt: chrono::NaiveDateTime) -> R {
+        R::Time(canvas_jobs::ruby::naive_utc_to_yaml_time(self.zone.utc_to_local(dt)))
     }
 
     fn utc_zone(&mut self) -> R {
@@ -840,7 +856,7 @@ impl TwzBuilder {
                 a,
                 Box::new(R::Object {
                     class: "ActiveSupport::TimeZone".into(),
-                    ivars: vec![(rs("name"), rs("Etc/UTC"))],
+                    ivars: vec![(rs("name"), rs(&self.zone.iana))],
                 }),
             )
         }
@@ -855,9 +871,9 @@ impl TwzBuilder {
         R::Object {
             class: "ActiveSupport::TimeWithZone".into(),
             ivars: vec![
-                (rs("utc"), R::Time(yt.clone())),
+                (rs("utc"), R::Time(yt)),
                 (rs("zone"), zone),
-                (rs("time"), R::Time(yt)),
+                (rs("time"), self.local(dt)),
             ],
         }
     }
@@ -871,9 +887,9 @@ impl TwzBuilder {
         R::Object {
             class: "ActiveSupport::TimeWithZone".into(),
             ivars: vec![
-                (rs("utc"), R::Anchor(utc_a, Box::new(R::Time(yt.clone())))),
+                (rs("utc"), R::Anchor(utc_a, Box::new(R::Time(yt)))),
                 (rs("zone"), zone),
-                (rs("time"), R::Time(yt)),
+                (rs("time"), self.local(dt)),
             ],
         }
     }
@@ -882,7 +898,7 @@ impl TwzBuilder {
         let yt = canvas_jobs::ruby::naive_utc_to_yaml_time(dt);
         let utc = match self.shared_utc_anchor {
             Some(a) => R::Alias(a),
-            None => R::Time(yt.clone()),
+            None => R::Time(yt),
         };
         let zone = self.utc_zone();
         R::Object {
@@ -890,20 +906,21 @@ impl TwzBuilder {
             ivars: vec![
                 (rs("utc"), utc),
                 (rs("zone"), zone),
-                (rs("time"), R::Time(yt)),
+                (rs("time"), self.local(dt)),
             ],
         }
     }
 }
 
 fn build_entry_stream_item_yaml(
+    zone: &CalTz,
     entry: &gw7::StreamEntryRow,
     topic_title: Option<&str>,
     user_ids_can_see: Option<&[i64]>,
     context_short_name: &str,
     is_update: bool,
 ) -> String {
-    let mut tz = TwzBuilder::new();
+    let mut tz = TwzBuilder::new(zone);
     let msg = entry.message.as_deref().map(truncate_4k_bytes);
     let mut pairs: Vec<(R, R)> = Vec::with_capacity(32);
     if is_update {
@@ -984,6 +1001,7 @@ fn build_entry_stream_item_yaml(
 }
 
 fn build_topic_stream_item_yaml_ruby(
+    zone: &CalTz,
     topic: &gdisc::DiscussionTopicFullRow,
     extra: &gw7::StreamTopicExtraRow,
     total_root_entries: i64,
@@ -992,7 +1010,7 @@ fn build_topic_stream_item_yaml_ruby(
     user_ids_can_see: Option<&[i64]>,
     attachment: Option<(i64, Option<&str>)>,
 ) -> String {
-    let mut tz = TwzBuilder::new();
+    let mut tz = TwzBuilder::new(zone);
     let kind_str = if topic.is_announcement() { "Announcement" } else { "DiscussionTopic" };
     let mut pairs: Vec<(R, R)> = vec![
         (rs("id"), R::Int(topic.id)),

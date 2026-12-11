@@ -78,6 +78,24 @@ pub(crate) async fn topic_stream_participants(
     Ok(recips)
 }
 
+/// `active_participants_include_tas_and_teachers` for an ungraded topic: an
+/// unpublished course's topic is `visible_to_admins_only?`, so only its
+/// `participating_admins` get it; otherwise [`topic_stream_participants`].
+pub(crate) async fn topic_active_participants(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    author: i64,
+    section_ids: Option<&[i64]>,
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<i64>, Fallback> {
+    if let ResolvedContext::Course(c) = ctx {
+        if !canvas_db::notify_store::course_available(pool, c.id).await? {
+            return Ok(canvas_db::assignments_submittable::course_participating_admin_ids(pool, c.id).await?);
+        }
+    }
+    topic_stream_participants(pool, ctx, author, section_ids, now).await
+}
+
 /// Writes the topic's `StreamItem` (with its latest root entries) for `recips`.
 pub(crate) async fn upsert_topic_stream_item(
     pool: &canvas_db::PgPool,
