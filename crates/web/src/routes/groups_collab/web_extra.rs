@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use canvas_db::groups_collab_store as gdb;
 use canvas_db::groups_web_rows as gwdb;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -241,48 +241,52 @@ async fn unassigned_members_action(
 
     match &ctx {
         ContextObj::Account(a) => {
-            // `Account#users_not_in_groups` selects only `(id, name)` so Rails raises
-            // `MissingAttributeError: short_name` whenever >= 1 unassigned user exists.
+            let page_num = call.params.get("page").map(api::paginate::ruby_to_i).unwrap_or(1).max(1);
+            let per_page = call.params.get("per_page").map(api::paginate::ruby_to_i).unwrap_or(15).clamp(1, 100);
+            let total = gwdb::account_unassigned_member_count(pool, a.id, &group_ids).await?;
+            // `paginate` raises `Folio::InvalidPage` past the last page, before `authorized_action`
+            if page_num > 1 && page_num > (total + per_page - 1) / per_page {
+                return Err(Fallback::INVALID_PAGE);
+            }
             if !can_manage {
                 if !json_fmt && !xhr {
                     return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Account", a.id, None)));
                 }
                 return Ok(finish_web(unauthorized(&call), xhr));
             }
-            if gwdb::account_has_unassigned_members(pool, a.id, &group_ids).await? {
-                return Err(Fallback("account unassigned_members Rails MissingAttributeError"));
+            let total_pages = ((total + per_page - 1) / per_page).max(1);
+            if page_num <= total_pages && total > 0 {
+                // `select("users.id, users.name", <sortable name key>)`:
+                // `group_member_json` reads the unselected `short_name`
+                return Err(Fallback::raised(
+                    "ActiveModel::MissingAttributeError",
+                    "missing attribute 'short_name' for User".into(),
+                ));
             }
-            let page_num = call
-                .params
-                .get("page")
-                .map(api::paginate::ruby_to_i)
-                .unwrap_or(1)
-                .max(1);
+            let no_html = call.params.get("no_html").is_some();
+            if total_pages > 1 && !no_html {
+                return Err(Fallback("unassigned_members multi-page will_paginate html"));
+            }
             let mut body = json!({
-                "pages": 1,
+                "pages": total_pages,
                 "current_page": page_num,
-                "next_page": Value::Null,
+                "next_page": if page_num < total_pages { json!(page_num + 1) } else { Value::Null },
                 "previous_page": if page_num > 1 { json!(page_num - 1) } else { Value::Null },
-                "total_entries": 0,
+                "total_entries": total,
                 "users": [],
             });
-            if !call.params.has("no_html") || call.params.get("no_html") == Some("") {
-                body.as_object_mut()
-                    .unwrap()
-                    .insert("pagination_html".into(), json!("\n"));
+            if !no_html {
+                body.as_object_mut().unwrap().insert("pagination_html".into(), json!("\n"));
             }
             return Ok(finish_web(call.json(body), xhr));
         }
         ContextObj::Course(c) => {
-            if gwdb::user_has_section_restrictions(pool, c.id, me).await? {
-                return Err(Fallback("unassigned_members section restricted viewer"));
-            }
-            if !can_manage {
-                if !json_fmt && !xhr {
-                    return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", c.id, None)));
-                }
-                return Ok(finish_web(unauthorized(&call), xhr));
-            }
+            // `user_has_section_restrictions?`: only the viewer's own sections
+            let sections = if gdb::user_has_section_restrictions(pool, c.id, me).await? {
+                Some(gwdb::user_section_ids(pool, c.id, me).await?)
+            } else {
+                None
+            };
             let page_num = call
                 .params
                 .get("page")
@@ -295,10 +299,20 @@ async fn unassigned_members_action(
                 .map(api::paginate::ruby_to_i)
                 .unwrap_or(15)
                 .clamp(1, 100) as usize;
-            let all_users = gwdb::course_unassigned_members(pool, c.id, &group_ids).await?;
+            let all_users = gwdb::course_unassigned_members(pool, c.id, &group_ids, sections.as_deref()).await?;
             let total = all_users.len();
+            // `paginate` raises `Folio::InvalidPage` past the last page, before `authorized_action`
+            if page_num > 1 && page_num > total.div_ceil(per_page) {
+                return Err(Fallback::INVALID_PAGE);
+            }
+            if !can_manage {
+                if !json_fmt && !xhr {
+                    return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", c.id, None)));
+                }
+                return Ok(finish_web(unauthorized(&call), xhr));
+            }
             let total_pages = total.div_ceil(per_page).max(1);
-            let no_html = call.params.get("no_html").is_some_and(|v| !v.is_empty());
+            let no_html = call.params.get("no_html").is_some();
             if total_pages > 1 && !no_html {
                 return Err(Fallback("unassigned_members multi-page will_paginate html"));
             }
@@ -380,16 +394,12 @@ async fn accept_invitation_action(
     if let Some(m) = membership.as_mut()
         && m.workflow_state == "invited"
     {
-        if !super::memberships::due_date_assignments(pool, &group).await?.is_empty() {
-            return Err(Fallback("accept_invitation cached due dates"));
-        }
+        let due_date_assignments = super::memberships::due_date_assignments(pool, &group).await?;
         let cat = match group.group_category_id {
             Some(cid) => gdb::find_active_group_category(pool, cid).await?,
             None => None,
         };
-        if cat.as_ref().and_then(|c| c.auto_leader.as_deref()).is_some() {
-            return Err(Fallback("accept_invitation auto_leader"));
-        }
+        let auto_leader = cat.as_ref().and_then(|c| c.auto_leader.as_deref());
         let now = call.ctx.clock.now_naive();
         let mut tx = pool.begin().await?;
         let updated = gdb::update_group_membership(&mut tx, m.id, "accepted", m.moderator, now).await?;
@@ -402,11 +412,18 @@ async fn accept_invitation_action(
             && let Some(cat_id) = group.group_category_id
         {
             for pid in gdb::delete_peer_group_memberships(&mut tx, group.id, cat_id, m.user_id, now).await? {
+                gdb::sync_group_leadership(&mut tx, pid, auto_leader, super::random_u64(), now).await?;
                 touched.push(pid);
             }
         }
         gdb::touch_groups(&mut tx, &touched, now).await?;
+        // `update_group_leadership`
+        gdb::sync_group_leadership(&mut tx, group.id, auto_leader, super::random_u64(), now).await?;
         tx.commit().await?;
+        // after_commit `update_cached_due_dates`
+        super::memberships::update_cached_due_dates(pool, &group, &due_date_assignments, m.user_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
         *m = updated;
     }
 
@@ -457,11 +474,24 @@ async fn accept_invitation_action(
     }
 }
 
+/// `GroupsController#new` on `/groups/new`: `get_context` reads the context
+/// from the query, and with none `authorized_action(nil, ...)` raises.
 pub async fn root_new_html(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, |_req| async {
-        // `GroupsController#new` on `/groups/new` has no `@context` -> Rails 500
-        // (logged-out redirects to /login/canvas via `page::serve` fallback).
-        Err(Fallback("groups#new without context"))
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| async move {
+        if req.ctx.login.is_none() {
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
+        if let Some(cid) = req.params.get("course_id").map(str::to_string) {
+            return course_new_page(req, cid, headers).await;
+        }
+        if let Some(aid) = req.params.get("account_id").map(str::to_string) {
+            return account_new_page(req, aid, headers).await;
+        }
+        if ["group_id", "user_id", "course_section_id", "assessment_question_id"].iter().any(|k| req.params.has(k)) {
+            return Err(Fallback("groups#new with a group, user or section context param"));
+        }
+        Err(Fallback::nil_method("grants_any_right?"))
     })
     .await
 }
@@ -476,6 +506,10 @@ pub async fn course_new_html(
 }
 
 async fn course_new_page(req: Req, raw_course: String, headers: HeaderMap) -> Result<Response, Fallback> {
+    let html = interactive_html(&headers);
+    if !html && req.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
     let cid = match super::before::page_context(&req, super::before::Kind::Course, &raw_course, &headers).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -483,6 +517,10 @@ async fn course_new_page(req: Req, raw_course: String, headers: HeaderMap) -> Re
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, cid, &["manage_groups_add"]).await?;
     if !ctx.can("manage_groups_add") {
+        if !html {
+            // `render_unauthorized_action`'s `format.json` (any non-HTML format)
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
+        }
         let opts = crate::routes::discussions::pages::CourseUnauthOpts {
             js_env_from_view: true,
             ..Default::default()
@@ -523,6 +561,14 @@ async fn account_new_page(req: Req, raw_account: String, headers: HeaderMap) -> 
     new_missing_template(req, &shell, &headers, layout).await
 }
 
+/// A non-XHR request whose format is HTML (an empty, browser-like or
+/// `text/html` `Accept`).
+fn interactive_html(headers: &HeaderMap) -> bool {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("").trim();
+    !crate::page::error_pages::is_xhr(headers)
+        && (accept.is_empty() || crate::routes::files::browser_like_accept(accept) || accept.starts_with("text/html"))
+}
+
 /// `groups#new` has no view: `default_render` raises `MissingExactTemplate`
 /// (Rails' 406) for `interactive_browser_request?` (a non-XHR GET whose
 /// format is HTML) and answers anything else with `head :no_content`.
@@ -532,10 +578,12 @@ async fn new_missing_template(
     headers: &HeaderMap,
     layout: Option<Box<dyn FnOnce(Page) -> Page + Send>>,
 ) -> Result<Response, Fallback> {
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("").trim();
-    let html = accept.is_empty() || crate::routes::files::browser_like_accept(accept) || accept.starts_with("text/html");
-    if crate::page::error_pages::is_xhr(headers) || !html {
-        return Err(Fallback("groups#new head :no_content"));
+    if crate::page::error_pages::is_xhr(headers) {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    if !interactive_html(headers) {
+        // `cache_buster`'s `set_no_cache_headers` on a non-XHR request
+        return Ok(no_cache(StatusCode::NO_CONTENT.into_response()));
     }
     let nf = crate::page::error_pages::NotFound { layout, ..Default::default() };
     crate::page::error_pages::render_not_acceptable(&mut req, Some(shell), headers, nf).await

@@ -457,6 +457,9 @@ macro_rules! api_handler {
                 if let Some(res) = e.reject_student_view().await? {
                     return Ok(res);
                 }
+                if let Some(res) = e.verified_user_check().await? {
+                    return Ok(res);
+                }
                 $action(&e, params).await
             })
             .await
@@ -475,10 +478,25 @@ api_handler!(api_restore, serve_json, api_restore_action);
 // --- Web JSON handlers ---
 
 async fn web_create(State(app): State<AppState>, req: Request) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
-    }
     let xhr = is_xhr(&req);
+    if !wants_json(&req) {
+        // the new-portfolio form
+        let headers = req.headers().clone();
+        return api::serve_json(app, req, move |call| async move {
+            if call.ctx.login.is_none() {
+                return Err(Fallback::LOGIN_REQUIRED);
+            }
+            let e = Env::new(&call, true, xhr).await?;
+            if let Some(res) = e.reject_student_view().await? {
+                return Ok(e.finish(res));
+            }
+            if let Some(res) = e.unverified_page(&headers).await? {
+                return Ok(res);
+            }
+            web_create_html(&e, &headers).await
+        })
+        .await;
+    }
     api::serve_json(app, req, move |call| async move {
         if call.ctx.login.is_none() {
             return Ok(web_unauthenticated(&call));
@@ -486,6 +504,9 @@ async fn web_create(State(app): State<AppState>, req: Request) -> Response {
         let e = Env::new(&call, true, xhr).await?;
         if let Some(res) = e.reject_student_view().await? {
             return Ok(e.finish(res));
+        }
+        if let Some(res) = e.verified_user_check().await? {
+            return Ok(res);
         }
         web_create_action(&e).await.map(|r| e.finish(r))
     })
@@ -1059,6 +1080,8 @@ struct Env<'a> {
     root_settings: Settings,
     /// `session[:eportfolio_ids]`, when the handler read the session.
     session_ep_ids: Option<Vec<i64>>,
+    /// The action runs `verified_user_check`.
+    check_verified: bool,
 }
 
 impl<'a> Env<'a> {
@@ -1070,11 +1093,71 @@ impl<'a> Env<'a> {
             .await?
             .ok_or(Fallback::NOT_FOUND)?;
         let root_settings = Settings::parse(raw_settings.as_deref());
-        if check_verified && root_settings.truthy("require_confirmed_email") {
-            return Err(Fallback("require_confirmed_email"));
-        }
         let shard = canvas_db::default_shard_id(pool).await?;
-        Ok(Env { call, pool, shard, xhr, root_settings, session_ep_ids: None })
+        Ok(Env { call, pool, shard, xhr, root_settings, session_ep_ids: None, check_verified })
+    }
+
+    /// `verified_user_check`: with `require_confirmed_email` on, a user
+    /// without an active email gets `render_unverified_error`'s JSON 401.
+    /// A page request gets the flash and a redirect instead, which only
+    /// `user_index` renders ([`Env::unverified_page`]).
+    async fn verified_user_check(&self) -> Result<Option<Response>, Fallback> {
+        let Some(msg) = self.unverified_message().await? else {
+            return Ok(None);
+        };
+        let l = crate::api::locale::infer(&self.call.ctx, crate::api::locale::Context::None).await?;
+        let msg = crate::i18n::t_inferred(&l, msg, &[]);
+        let res = self.call.error(ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            json!({ "status": "unverified", "errors": [{ "message": msg }] }),
+        ));
+        Ok(Some(crate::routes::auth::login_redirect::no_cache(res)))
+    }
+
+    /// `@domain_root_account.user_needs_verification?(@current_user)`'s JSON message.
+    async fn unverified_message(&self) -> Result<Option<&'static str>, Fallback> {
+        if !self.check_verified || !self.root_settings.truthy("require_confirmed_email") {
+            return Ok(None);
+        }
+        Ok(match self.me() {
+            Some(me) if canvas_db::courses_rows::user_has_active_email(self.pool, me).await? => None,
+            Some(_) => Some("user not authorized to perform that action until verifying email"),
+            None => Some("must be logged in and registered to perform that action"),
+        })
+    }
+
+    /// [`Env::verified_user_check`] on a page: `flash[:warning]` and
+    /// `redirect_back_or_to root_url` (a same-host `Referer`, else the root).
+    async fn unverified_page(&self, headers: &axum::http::HeaderMap) -> Result<Option<Response>, Fallback> {
+        if self.unverified_message().await?.is_none() {
+            return Ok(None);
+        }
+        let flash = if self.me().is_some() {
+            "Complete registration by clicking the \u{201c}finish the registration process\u{201d} link sent to your email."
+        } else {
+            "Please Log in to view this content"
+        };
+        let l = crate::api::locale::infer(&self.call.ctx, crate::api::locale::Context::None).await?;
+        let flash = crate::i18n::t_inferred(&l, flash, &[]);
+        let location = match headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+            None => format!("{}/", self.call.origin),
+            Some(r) if r.starts_with(&format!("{}/", self.call.origin)) => r.to_string(),
+            Some(_) => return Err(Fallback("unverified redirect back to another host")),
+        };
+        let now = self.call.ctx.clock.now().timestamp();
+        let mut res = crate::routes::groups_collab::before::flash_redirect_with(
+            &self.call.ctx.app.cookie_key,
+            now,
+            headers,
+            &location,
+            "warning",
+            &flash,
+            // `render_unverified_error`'s `set_no_cache_headers`
+            true,
+        )?;
+        // still a `before_action` halt
+        res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+        Ok(Some(res))
     }
 
     fn finish(&self, res: Response) -> Response {
@@ -1584,25 +1667,77 @@ async fn name_too_long(e: &Env<'_>, status: StatusCode) -> Outcome {
     Ok(e.call.enc.render(status, errors))
 }
 
-async fn web_create_action(e: &Env<'_>) -> Outcome {
+/// Why `eportfolios#create` saved nothing.
+enum CreateRefused {
+    Unauthorized,
+    NameTooLong,
+}
+
+/// What `eportfolios#create` saves, once it may.
+struct NewEportfolio {
+    facts: Facts,
+    name: Option<String>,
+    public: Option<bool>,
+}
+
+/// `eportfolios#create`'s checks before the save, for both formats.
+async fn check_create(e: &Env<'_>) -> Result<Result<NewEportfolio, CreateRefused>, Fallback> {
     let me = e.me().expect("require_user");
     let facts = e.load_facts(&[me]).await?;
     if !e.can_create_eportfolio(&facts).await? {
-        return Ok(e.unauthorized());
+        return Ok(Err(CreateRefused::Unauthorized));
     }
     let name = e.nested_param("eportfolio", "name");
     if name.as_deref().is_some_and(|n| n.chars().count() > 255) {
-        return name_too_long(e, StatusCode::BAD_REQUEST).await;
+        return Ok(Err(CreateRefused::NameTooLong));
     }
     let public = e.nested_param("eportfolio", "public").map(|v| parse_bool(&v));
     e.check_spam_settings_empty(true).await?;
+    Ok(Ok(NewEportfolio { facts, name, public }))
+}
+
+/// The save and `ensure_defaults`.
+async fn save_eportfolio(e: &Env<'_>, new: &NewEportfolio) -> Result<store::EportfolioRow, Fallback> {
+    let me = e.me().expect("require_user");
     let uuid = generate_securish_uuid();
-    let now = e.now();
-    let ep = store::create_eportfolio(e.pool, me, name.as_deref(), public, &uuid, now).await?;
+    let ep = store::create_eportfolio(e.pool, me, new.name.as_deref(), new.public, &uuid, e.now()).await?;
     e.ensure_defaults(&ep).await?;
-    let ep = store::find_active_eportfolio(e.pool, ep.id)
-        .await?
-        .unwrap_or(ep);
+    Ok(store::find_active_eportfolio(e.pool, ep.id).await?.unwrap_or(ep))
+}
+
+/// `format.html`: the flash notice and a redirect to the new portfolio.
+async fn web_create_html(e: &Env<'_>, headers: &axum::http::HeaderMap) -> Outcome {
+    use crate::routes::auth::session_cookie::SessionHash;
+    let l = crate::api::locale::infer(&e.call.ctx, crate::api::locale::Context::None).await?;
+    let new = match check_create(e).await? {
+        Ok(new) => new,
+        Err(CreateRefused::Unauthorized) => {
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+                no_context: true,
+                ..Default::default()
+            }));
+        }
+        Err(CreateRefused::NameTooLong) => return Err(Fallback("eportfolio create HTML render :new")),
+    };
+    let ep = save_eportfolio(e, &new).await?;
+    let key = &e.call.ctx.app.cookie_key;
+    let now_ts = e.call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now_ts, e.call.ctx.session_expire_after);
+    sess.flash_keep_set("notice", &crate::i18n::t(&l, "eportfolios.notices.created", "ePortfolio successfully created", &[]));
+    let mut res = crate::redirect::found(&format!("{}/eportfolios/{}", e.call.origin, ep.id));
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    Ok(e.finish(res))
+}
+
+async fn web_create_action(e: &Env<'_>) -> Outcome {
+    let new = match check_create(e).await? {
+        Ok(new) => new,
+        Err(CreateRefused::Unauthorized) => return Ok(e.unauthorized()),
+        Err(CreateRefused::NameTooLong) => return name_too_long(e, StatusCode::BAD_REQUEST).await,
+    };
+    let ep = save_eportfolio(e, &new).await?;
+    let facts = new.facts;
     let perms = e.ep_permissions_json(&facts, &ep).await?;
     let mut inner = eportfolio_as_json_map(&ep);
     inner.insert("permissions".into(), perms);

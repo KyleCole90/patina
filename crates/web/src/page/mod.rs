@@ -521,8 +521,9 @@ fn renders_html_for_any_format(path: &str) -> bool {
 }
 
 /// Actions whose handler answers every format itself (`media_objects#show`
-/// at `/media_attachments/:id/info`, and `external_content#cancel` and
-/// `#success` in `routes::lti::external_content`).
+/// at `/media_attachments/:id/info`, `external_content#cancel` and
+/// `#success` in `routes::lti::external_content`, and a course's
+/// `groups#new`, which has no view to pick a format with).
 fn handles_any_format(path: &str) -> bool {
     let media = path
         .strip_prefix("/media_attachments/")
@@ -536,7 +537,8 @@ fn handles_any_format(path: &str) -> bool {
             | ["groups" | "accounts" | "users", _, "external_content", "success", _]
             | ["courses" | "groups" | "accounts" | "users", _, "external_content", "success", _, _]
     );
-    media || external_content
+    let groups_new = matches!(segs.as_slice(), ["courses", _, "groups", "new"]);
+    media || external_content || groups_new
 }
 
 pub use layout::render;

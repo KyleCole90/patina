@@ -150,26 +150,6 @@ pub async fn student_sections_for_course_users(
     .await
 }
 
-/// Whether `user_id` has any section-limited enrollment in `course_id`.
-pub async fn user_has_section_restrictions(
-    pool: &PgPool,
-    course_id: i64,
-    user_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM public.enrollments
-            WHERE course_id = $1 AND user_id = $2
-              AND workflow_state IN ('active', 'invited', 'creation_pending')
-              AND limit_privileges_to_course_section = true
-         )",
-    )
-    .bind(course_id)
-    .bind(user_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// Active groups in a `group_category_id`.
 pub async fn active_group_ids_in_category(pool: &PgPool, category_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
@@ -180,11 +160,26 @@ pub async fn active_group_ids_in_category(pool: &PgPool, category_id: i64) -> Re
     .await
 }
 
-/// `Course#users_not_in_groups` ordered by `LOWER(users.sortable_name)`.
+/// `get_user_section_ids`: `course.enrollments.active_or_pending.where(user:)`'s sections.
+pub async fn user_section_ids(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT course_section_id FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2 AND course_section_id IS NOT NULL
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Course#users_not_in_groups` ordered by `LOWER(users.sortable_name)`, with
+/// `where(enrollments: { course_section_id: sections })` when given.
 pub async fn course_unassigned_members(
     pool: &PgPool,
     course_id: i64,
     group_ids: &[i64],
+    sections: Option<&[i64]>,
 ) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT DISTINCT u.id, u.sortable_name, COALESCE(NULLIF(u.short_name, ''), u.name), LOWER(COALESCE(u.sortable_name, '')) AS sort_key
@@ -198,10 +193,12 @@ pub async fn course_unassigned_members(
                SELECT 1 FROM public.group_memberships gm
                WHERE gm.user_id = u.id AND gm.workflow_state <> 'deleted' AND gm.group_id = ANY($2)
            ))
+           AND ($3::bigint[] IS NULL OR e.course_section_id = ANY($3))
          ORDER BY sort_key ASC, u.id ASC",
     )
     .bind(course_id)
     .bind(group_ids)
+    .bind(sections)
     .fetch_all(pool)
     .await
     .map(|rows: Vec<(i64, Option<String>, Option<String>, String)>| {
@@ -209,23 +206,22 @@ pub async fn course_unassigned_members(
     })
 }
 
-/// Whether `Account#users_not_in_groups` has any matching user.
-pub async fn account_has_unassigned_members(
+/// How many rows `Account#users_not_in_groups` has (`users.total_entries`; no
+/// `distinct`, so one per association row).
+pub async fn account_unassigned_member_count(
     pool: &PgPool,
     account_id: i64,
     group_ids: &[i64],
-) -> Result<bool, sqlx::Error> {
+) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM public.users u
+        "SELECT count(*) FROM public.users u
             JOIN public.user_account_associations uaa ON uaa.user_id = u.id
             WHERE u.workflow_state NOT IN ('deleted')
               AND uaa.account_id = $1
               AND (cardinality($2::bigint[]) = 0 OR NOT EXISTS (
                   SELECT 1 FROM public.group_memberships gm
                   WHERE gm.user_id = u.id AND gm.workflow_state <> 'deleted' AND gm.group_id = ANY($2)
-              ))
-         )",
+              ))",
     )
     .bind(account_id)
     .bind(group_ids)

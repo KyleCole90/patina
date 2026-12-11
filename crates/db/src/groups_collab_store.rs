@@ -835,6 +835,109 @@ pub async fn active_group_override_assignment_ids(pool: &PgPool, group_id: i64) 
     .await
 }
 
+/// What `GroupMembership#update_cached_due_dates` reads for a
+/// differentiation tag (non-collaborative group): its active overrides'
+/// assignments (with their active sub-assignments), wiki pages, discussion
+/// topics, quizzes and modules.
+#[derive(Debug, Default, Clone)]
+pub struct DiffTagOverrideTargets {
+    pub assignments: Vec<i64>,
+    pub wiki_pages: Vec<i64>,
+    pub discussion_topics: Vec<i64>,
+    pub quizzes: Vec<i64>,
+    pub context_modules: Vec<i64>,
+}
+
+pub async fn diff_tag_override_targets(pool: &PgPool, group_id: i64) -> Result<DiffTagOverrideTargets, Error> {
+    let rows: Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT assignment_id, wiki_page_id, discussion_topic_id, quiz_id, context_module_id \
+         FROM public.assignment_overrides \
+         WHERE set_type = 'Group' AND set_id = $1 AND workflow_state = 'active' ORDER BY id",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await?;
+    let mut t = DiffTagOverrideTargets::default();
+    for (a, w, d, q, m) in rows {
+        t.assignments.extend(a);
+        t.wiki_pages.extend(w);
+        t.discussion_topics.extend(d);
+        t.quizzes.extend(q);
+        t.context_modules.extend(m);
+    }
+    if !t.assignments.is_empty() {
+        let subs: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.assignments \
+             WHERE type = 'SubAssignment' AND workflow_state <> 'deleted' AND parent_assignment_id = ANY($1) ORDER BY id",
+        )
+        .bind(&t.assignments)
+        .fetch_all(pool)
+        .await?;
+        t.assignments.extend(subs);
+    }
+    Ok(t)
+}
+
+/// `touch_and_clear_cache_keys(:availability)` on the override targets that
+/// aren't assignments (the cache keys are a null store in tests).
+pub async fn touch_diff_tag_override_targets(
+    pool: &PgPool,
+    t: &DiffTagOverrideTargets,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    for (table, ids) in [
+        ("wiki_pages", &t.wiki_pages),
+        ("discussion_topics", &t.discussion_topics),
+        ("quizzes", &t.quizzes),
+        ("context_modules", &t.context_modules),
+    ] {
+        if ids.is_empty() {
+            continue;
+        }
+        sqlx::query(&format!("UPDATE public.{table} SET updated_at = $2 WHERE id = ANY($1)"))
+            .bind(ids)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// `Group#has_common_section_with_user?(user)` for a course group: some
+/// active section holds a live student enrollment for the user and for every
+/// member with an active or pending enrollment in the course.
+pub async fn group_has_common_section_with_user(
+    pool: &PgPool,
+    group_id: i64,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "WITH us AS (
+           SELECT u.id FROM public.group_memberships gm
+           JOIN public.users u ON u.id = gm.user_id
+           WHERE gm.group_id = $1 AND gm.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted'
+             AND u.id IN (SELECT user_id FROM public.enrollments WHERE course_id = $2
+                          AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive'))
+           UNION SELECT $3::bigint
+         )
+         SELECT EXISTS (
+           SELECT 1 FROM public.course_sections s
+           WHERE s.course_id = $2 AND s.workflow_state <> 'deleted'
+             AND NOT EXISTS (
+               SELECT 1 FROM us WHERE NOT EXISTS (
+                 SELECT 1 FROM public.enrollments e
+                 WHERE e.course_section_id = s.id AND e.user_id = us.id
+                   AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+                   AND e.workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive'))))",
+    )
+    .bind(group_id)
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn category_has_active_group_discussions(pool: &PgPool, category_id: i64) -> Result<bool, Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM public.discussion_topics \
@@ -1460,11 +1563,12 @@ pub async fn user_has_section_restrictions(
     course_id: i64,
     user_id: i64,
 ) -> Result<bool, Error> {
-    // Course#membership_for_user returns first non-deleted enrollment (ordered by id/default)
+    // `Course#membership_for_user`: `enrollments.where(user_id:).order(:workflow_state).first`
+    // (non-deleted; ties in id order)
     let limit: Option<bool> = sqlx::query_scalar(
         "SELECT limit_privileges_to_course_section FROM public.enrollments \
          WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
-         ORDER BY CASE workflow_state WHEN 'active' THEN 0 WHEN 'invited' THEN 1 WHEN 'creation_pending' THEN 2 ELSE 3 END, id ASC \
+         ORDER BY workflow_state, id ASC \
          LIMIT 1",
     )
     .bind(course_id)
@@ -3981,7 +4085,9 @@ pub struct CurrentGroupRow {
     pub restrict_to_dates: Option<bool>,
     pub term_name: Option<String>,
     pub term_end_at: Option<NaiveDateTime>,
-    pub term_has_overrides: bool,
+    /// The term has a `StudentEnrollment` override, and the first one's `end_at`.
+    pub student_override: bool,
+    pub student_override_end_at: Option<NaiveDateTime>,
 }
 
 /// `@current_user.current_groups` (accepted memberships in collaborative, undeleted groups)
@@ -3991,7 +4097,10 @@ pub async fn user_current_groups(pool: &PgPool, user_id: i64) -> Result<Vec<Curr
         "SELECT DISTINCT g.id, g.name, g.context_type, g.context_id, \
                 COALESCE(c.name, a.name) AS context_name, c.workflow_state AS course_state, c.conclude_at, \
                 c.restrict_enrollments_to_course_dates AS restrict_to_dates, t.name AS term_name, t.end_at AS term_end_at, \
-                EXISTS (SELECT 1 FROM public.enrollment_dates_overrides o WHERE o.enrollment_term_id = t.id) AS term_has_overrides \
+                EXISTS (SELECT 1 FROM public.enrollment_dates_overrides o \
+                 WHERE o.enrollment_term_id = t.id AND o.enrollment_type = 'StudentEnrollment') AS student_override, \
+                (SELECT o.end_at FROM public.enrollment_dates_overrides o \
+                 WHERE o.enrollment_term_id = t.id AND o.enrollment_type = 'StudentEnrollment' ORDER BY o.id LIMIT 1) AS student_override_end_at \
          FROM public.group_memberships gm \
          JOIN public.groups g ON g.id = gm.group_id \
          LEFT JOIN public.courses c ON g.context_type = 'Course' AND c.id = g.context_id \

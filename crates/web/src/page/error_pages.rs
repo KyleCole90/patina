@@ -1189,7 +1189,7 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
     }
     let headers = parts.headers.clone();
     let json_path = parts.uri.path().ends_with(".json");
-    if !not_found && xhr_json(&headers) {
+    if !not_found && json_accept(&headers) {
         // `format.json { render_json_unauthorized }`
         if let Some(user) = crate::after_write::who_user() {
             return json_unauthorized(enc, user.is_some(), false);
@@ -1263,11 +1263,11 @@ pub(crate) fn is_xhr(headers: &axum::http::HeaderMap) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
 }
 
-/// An XHR whose Accept list starts with JSON: `respond_to` picks `format.json`.
-fn xhr_json(headers: &axum::http::HeaderMap) -> bool {
-    let xhr = is_xhr(headers);
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
-    xhr && accept.split(',').next().is_some_and(|t| t.trim().starts_with("application/json"))
+/// A negotiated `Accept` (an XHR's, or a non-browser one) whose list
+/// starts with JSON: `respond_to` picks `format.json`.
+fn json_accept(headers: &axum::http::HeaderMap) -> bool {
+    crate::api::format::negotiated_accept(headers)
+        .is_some_and(|a| a.split(',').next().is_some_and(|t| t.trim().starts_with("application/json")))
 }
 
 /// `render_json_unauthorized` and `render_unauthorized_action`'s

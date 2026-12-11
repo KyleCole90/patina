@@ -211,7 +211,10 @@ pub(crate) async fn render_activity_stream(
     paginate_base: &str,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
-    if call.params.get("submission_user_id").is_some() {
+    // the course and group endpoints pass only `contexts:`; the filters are
+    // `UsersController#activity_stream`'s
+    let user_endpoint = context.is_none();
+    if user_endpoint && call.params.get("submission_user_id").is_some() {
         return Err(Fallback("activity_stream submission_user_id filter"));
     }
 
@@ -239,7 +242,7 @@ pub(crate) async fn render_activity_stream(
     // Parse asset_type (scalar or array)
     let asset_types: Option<Vec<String>> = {
         let arr = ruby_array(&call.params, "asset_type");
-        if !arr.is_empty() {
+        if user_endpoint && !arr.is_empty() {
             Some(arr)
         } else {
             None
@@ -247,7 +250,7 @@ pub(crate) async fn render_activity_stream(
     };
 
     // Parse notification_categories (array only, matching Rails `opts[:notification_categories].is_a?(Array)`)
-    let notif_cats: Option<(Vec<String>, bool)> = if call.params.get("notification_categories").is_some() {
+    let notif_cats: Option<(Vec<String>, bool)> = if !user_endpoint || call.params.get("notification_categories").is_some() {
         // Non-array scalar ignored by Rails (`is_a?(Array)` is false)
         None
     } else {

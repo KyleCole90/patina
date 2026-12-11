@@ -13,7 +13,8 @@ use crate::page::{self, Crumb, Page, Req, Shell, nav};
 use crate::redirect::html_escape as h;
 
 pub(super) async fn html_user_index(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, user_index_page).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| user_index_page(r, headers)).await
 }
 
 /// What the view needs, read while `Env` borrows the request as a [`Call`].
@@ -23,20 +24,27 @@ struct View {
     show_deprecation: bool,
 }
 
-async fn user_index_page(req: Req) -> Result<Response, Fallback> {
+async fn user_index_page(req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
-    let view = load(&call).await;
+    let view = match load(&call, &headers).await {
+        Ok(Err(res)) => return Ok(res),
+        Ok(Ok(v)) => Ok(v),
+        Err(f) => Err(f),
+    };
     let Call { mut ctx, params, .. } = call;
     ctx.localized = true;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     render(&req, view?).await
 }
 
-async fn load(call: &Call) -> Result<View, Fallback> {
+async fn load(call: &Call, headers: &axum::http::HeaderMap) -> Result<Result<View, Response>, Fallback> {
     let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback::LOGIN_REQUIRED)?;
     // `before_action :verified_user_check`
     let e = Env::new(call, true, false).await?;
+    if let Some(res) = e.unverified_page(headers).await? {
+        return Ok(Err(res));
+    }
     if e.root_settings.truthy("horizon_account") {
         return Err(Fallback("eportfolios load_canvas_career"));
     }
@@ -44,7 +52,13 @@ async fn load(call: &Call) -> Result<View, Fallback> {
     let facts = e.load_facts(&[me]).await?;
     // `tab_enabled?(UserProfile::TAB_EPORTFOLIOS)`
     if !e.eportfolios_enabled(&facts, me) {
-        return Err(Fallback("eportfolios tab disabled"));
+        // `render_tab_disabled` for the profile: `flash[:notice]` and `profile_url`
+        let now = call.ctx.clock.now().timestamp();
+        let location = format!("{}/profile", call.origin);
+        let l = crate::api::locale::infer(&call.ctx, crate::api::locale::Context::None).await?;
+        let msg = crate::i18n::t(&l, "application.notices.page_disabled", "That page has been disabled", &[]);
+        let res = crate::routes::groups_collab::before::flash_redirect_with(&call.ctx.app.cookie_key, now, headers, &location, "notice", &msg, true)?;
+        return Ok(Err(res));
     }
     let can_create = e.can_create_eportfolio(&facts).await?;
     // `@current_user.eportfolios.active.order(:updated_at)`
@@ -54,7 +68,7 @@ async fn load(call: &Call) -> Result<View, Fallback> {
         let n = store::list_entries_for_eportfolio(e.pool, p.id).await?.len();
         portfolios.push((p, n));
     }
-    Ok(View { portfolios, can_create, show_deprecation })
+    Ok(Ok(View { portfolios, can_create, show_deprecation }))
 }
 
 async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
@@ -150,7 +164,8 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
     content += "<div id='create_portfolio_form_mount'></div>\n";
     let me = shell.user.id;
     let page = Page {
-        title: Some(crate::i18n::t(l, "eportfolios.user_index.page_title", "My ePortfolios", &[])),
+        // `provide :page_title do ... end` keeps the block's whitespace
+        title: Some(format!("\n  {}\n", crate::i18n::t(l, "eportfolios.user_index.page_title", "My ePortfolios", &[]))),
         js_bundles: vec!["eportfolio"],
         env,
         crumbs: vec![

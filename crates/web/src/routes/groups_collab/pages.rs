@@ -42,13 +42,12 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if req.params.has("collaboration_state")
-        || req.params.has("filter")
-        || req.params.has("user_id")
-        || req.params.has("section_restricted")
-    {
-        return Err(Fallback("groups HTML with query filters"));
+    // `filter`, `user_id` and `section_restricted` narrow `@groups`, which
+    // neither HTML view renders
+    if ["filter", "user_id", "section_restricted"].iter().any(|k| matches!(req.params.value(k), Some(crate::api::Param::Hash(_)))) {
+        return Err(Fallback("groups HTML with a hash filter param"));
     }
+    let collab_state = CollabState::from_params(&req.params);
 
     req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
@@ -60,15 +59,21 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
         "manage_groups_delete",
         "view_group_pages",
         "participate_as_student",
+        "manage_tags_add",
+        "manage_tags_manage",
+        "manage_tags_delete",
     ];
     let ctx = CourseShell::load_k5(&req, &shell, course_id, extra).await?;
-    if !ctx.can("read_roster") {
+    let can_tags = super::GRANULAR_MANAGE_TAGS.iter().any(|r| ctx.can(r));
+    if !ctx.can("read_roster") || (collab_state == CollabState::NonCollaborative && !can_tags) {
+        // the `collaboration_state` refusal comes after `page_has_instui_topnav`'s `js_env`
+        let js_env_from_view = !ctx.can("read_roster") || !shell.flag(Owner::Root, "instui_nav");
         return crate::routes::discussions::pages::render_course_unauthorized(
             &req,
             &shell,
             ctx,
             &headers,
-            crate::routes::discussions::pages::CourseUnauthOpts { js_env_from_view: true, ..Default::default() },
+            crate::routes::discussions::pages::CourseUnauthOpts { js_env_from_view, ..Default::default() },
         )
         .await;
     }
@@ -144,7 +149,7 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
 
     let mut page_spec = if can_manage_any {
         let categories =
-            gdb::list_context_group_categories_for_html(pool, "Course", course_id, Some(false))
+            gdb::list_context_group_categories_for_html(pool, "Course", course_id, collab_state.non_collaborative(can_tags))
                 .await?;
         let uncategorized = gdb::list_uncategorized_groups(pool, "Course", course_id).await?;
         let cats_json = serialize_manage_categories(
@@ -224,6 +229,45 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
     page::render(&req, &shell, page_spec).await
 }
 
+/// `context_index`'s `collaboration_state` (`presence || "collaborative"`);
+/// a value none of its `when`s name filters nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollabState {
+    Collaborative,
+    NonCollaborative,
+    All,
+    Other,
+}
+
+impl CollabState {
+    fn from_params(params: &crate::api::Params) -> CollabState {
+        match params.value("collaboration_state") {
+            None | Some(crate::api::Param::Null) => CollabState::Collaborative,
+            Some(crate::api::Param::Str(t)) if t.trim().is_empty() => CollabState::Collaborative,
+            Some(crate::api::Param::List(l)) if l.is_empty() => CollabState::Collaborative,
+            Some(crate::api::Param::Hash(h)) if h.is_empty() => CollabState::Collaborative,
+            Some(p) => match p.text() {
+                Some("collaborative") => CollabState::Collaborative,
+                Some("non_collaborative") => CollabState::NonCollaborative,
+                Some("all") => CollabState::All,
+                _ => CollabState::Other,
+            },
+        }
+    }
+
+    /// The categories' `non_collaborative` filter; `can_tags` is
+    /// `grants_any_right?(GRANULAR_MANAGE_TAGS_PERMISSIONS)`.
+    fn non_collaborative(self, can_tags: bool) -> Option<bool> {
+        match self {
+            CollabState::Collaborative => Some(false),
+            CollabState::NonCollaborative => Some(true),
+            CollabState::All if can_tags => None,
+            CollabState::All => Some(false),
+            CollabState::Other => None,
+        }
+    }
+}
+
 pub async fn account_groups_html(
     State(app): State<AppState>,
     Path(account_id): Path<String>,
@@ -245,15 +289,30 @@ async fn account_groups_page(mut req: Req, raw_account: String, headers: axum::h
         "manage_groups_add",
         "manage_groups_manage",
         "manage_groups_delete",
+        "manage_tags_add",
+        "manage_tags_manage",
+        "manage_tags_delete",
     ];
     let ctx = AccountShell::load(&req, &shell, account_id, extra).await?;
     let can_manage_any = ctx.can("manage_groups_add")
         || ctx.can("manage_groups_manage")
         || ctx.can("manage_groups_delete");
-    if !ctx.can("read_roster") || !can_manage_any {
-        // `context_index`'s `authorized_action`, before `page_has_instui_topnav`
-        return super::pages::render_unauthorized_page(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), None, None, false)
-            .await;
+    let collab_state = CollabState::from_params(&req.params);
+    let can_tags = super::GRANULAR_MANAGE_TAGS.iter().any(|r| ctx.can(r));
+    if !ctx.can("read_roster") || (collab_state == CollabState::NonCollaborative && !can_tags) || !can_manage_any {
+        // `context_index`'s `authorized_action` comes before `page_has_instui_topnav`'s
+        // `js_env`; the later refusals after it
+        let js_env_from_view = !ctx.can("read_roster") || !shell.flag(Owner::Root, "instui_nav");
+        return super::pages::render_unauthorized_page(
+            &req,
+            &shell,
+            &headers,
+            Box::new(move |p| ctx.page(Page { js_env_from_view, ..p })),
+            None,
+            None,
+            false,
+        )
+        .await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -266,7 +325,7 @@ async fn account_groups_page(mut req: Req, raw_account: String, headers: axum::h
         acc.root_account_id
     };
     let categories =
-        gdb::list_context_group_categories_for_html(pool, "Account", account_id, Some(false))
+        gdb::list_context_group_categories_for_html(pool, "Account", account_id, collab_state.non_collaborative(can_tags))
             .await?;
     let uncategorized = gdb::list_uncategorized_groups(pool, "Account", account_id).await?;
     let cats_json = serialize_manage_categories(
@@ -464,15 +523,24 @@ pub async fn groups_index_html(State(app): State<AppState>, req: Request) -> Res
 /// `GroupsController#index` without a context (`groups/index.html.erb`).
 async fn groups_index_page(mut req: Req) -> Result<Response, Fallback> {
     use canvas_policy::ids::{CourseId, UserId};
-    if req.params.has("context_type") || req.path != "/groups" {
-        return Err(Fallback("groups/index HTML view"));
+    if req.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
     }
+    // `groups_scope.where(context_type: params[:context_type]) if params[:context_type]`
+    let context_type_filter = match req.params.value("context_type") {
+        None => None,
+        Some(crate::api::Param::Str(t)) => Some(t.clone()),
+        Some(_) => return Err(Fallback("groups/index non-string context_type")),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
-    let rows = gdb::user_current_groups(pool, me).await?;
+    let mut rows = gdb::user_current_groups(pool, me).await?;
+    if let Some(t) = &context_type_filter {
+        rows.retain(|r| &r.context_type == t);
+    }
 
     // `group.context.grants_right?(user, :read)` and `:read_roster`, per course
     let course_ids: Vec<CourseId> = {
@@ -519,33 +587,37 @@ async fn groups_index_page(mut req: Req) -> Result<Response, Fallback> {
     for r in &rows {
         let course = r.context_type == "Course";
         if course {
-            let Some((read, _)) = rights.get(&r.context_id) else {
-                return Err(Fallback("groups/index HTML view"));
-            };
-            if !*read {
+            if !rights.get(&r.context_id).is_some_and(|(read, _)| *read) {
                 continue;
             }
-        } else if r.context_type != "Account" {
-            return Err(Fallback("groups/index HTML view"));
         }
-        // `course.concluded?("StudentEnrollment")`, decided only without end dates to weigh
+        // `course.concluded?("StudentEnrollment")`: `completed?` or `soft_concluded?`,
+        // where the course's dates win when restricted to them, then the term's
+        // student override (when there is one), then the term's end
         let concluded = if !course {
             false
         } else if r.course_state.as_deref() == Some("completed") {
             true
-        } else if r.conclude_at.is_some() || r.term_end_at.is_some() || r.term_has_overrides {
-            return Err(Fallback("groups/index HTML view"));
+        } else if let (Some(end), Some(true)) = (r.conclude_at, r.restrict_to_dates) {
+            end < now
         } else {
-            false
+            let end = if r.student_override { r.student_override_end_at.or(r.term_end_at) } else { r.term_end_at };
+            end.is_some_and(|e| e < now)
         };
         if concluded { previous.push(r) } else { current.push(r) }
     }
-    if rows.iter().any(|r| !r.name.as_deref().unwrap_or("").is_ascii()) {
-        return Err(Fallback("groups/index HTML view"));
+    // `Canvas::ICU.collation_key(group&.name)` under the page's locale
+    if !canvas_core::icu_collation::root_rules(&shell.locale) {
+        return Err(Fallback("groups/index collation in a tailored locale"));
     }
-    let key = |r: &&gdb::CurrentGroupRow| r.name.as_deref().unwrap_or("").to_lowercase();
-    current.sort_by_key(key);
-    previous.sort_by_key(key);
+    let mut keys: HashMap<i64, Vec<u8>> = HashMap::new();
+    for r in rows.iter() {
+        let k = canvas_core::icu_collation::collation_key(r.name.as_deref().unwrap_or(""))
+            .ok_or(Fallback("groups/index name outside the ICU table"))?;
+        keys.insert(r.id, k);
+    }
+    current.sort_by(|a, b| keys[&a.id].cmp(&keys[&b.id]));
+    previous.sort_by(|a, b| keys[&a.id].cmp(&keys[&b.id]));
     let term = |r: &gdb::CurrentGroupRow| {
         r.term_name.as_deref().filter(|n| r.context_type == "Course" && *n != "Default Term").unwrap_or("").to_string()
     };
@@ -672,9 +744,14 @@ pub async fn context_group_show_html(
             Some(gid) => canvas_db::groups_web_rows::group_context(pool, gid).await?,
             None => None,
         };
+        // `api_find(@context.combined_groups_and_differentiation_tags, params[:id])`
         match (gid, in_context) {
-            (Some(gid), Some((t, c))) if t == context_type && c == cid && id == gid.to_string() => {}
-            _ => return Err(Fallback("group not in the context")),
+            (Some(gid), Some((t, c))) if t == context_type && c == cid => {
+                if id != gid.to_string() {
+                    return Err(Fallback("group page with a non-canonical id"));
+                }
+            }
+            _ => return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(context_type, cid, None))),
         }
         // `get_context`: the context must be active, and `@context_membership`
         // replaces the group's own feed code in the head's atom link
@@ -1487,6 +1564,16 @@ async fn unauthorized_page_inner(
     unauthorized_page_body(req, shell, headers, wrap, public_name, active_tab, instui_topnav, with_context, None).await
 }
 
+/// `ms_office?`: `user_agent.include?("ms-office") || user_agent.match?(%r{Word/\d+\.\d+})`
+fn is_ms_office(ua: &str) -> bool {
+    ua.contains("ms-office")
+        || ua.match_indices("Word/").any(|(i, m)| {
+            let rest = &ua[i + m.len()..];
+            let major = rest.bytes().take_while(u8::is_ascii_digit).count();
+            major > 0 && rest[major..].strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn unauthorized_page_body(
     req: &Req,
@@ -1501,10 +1588,13 @@ async fn unauthorized_page_body(
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::SessionHash;
     use axum::http::{StatusCode, header};
-    // `fix_ms_office_redirects` and `send_broken_content!` aren't modeled
-    if req.user_agent.as_deref().is_some_and(|ua| ua.contains("ms-office") || ua.contains("Word/")) {
-        return Err(Fallback("ms_office unauthorized"));
+    // `fix_ms_office_redirects`: `render plain: ""`, returning before `set_no_cache_headers`
+    if req.user_agent.as_deref().is_some_and(is_ms_office) {
+        // `formats: :html` keeps the HTML content type; `cache_buster` still runs
+        let res = (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "").into_response();
+        return Ok(crate::routes::auth::login_redirect::cache_buster(crate::page::error_pages::is_xhr(headers), res));
     }
+    // `send_broken_content!` isn't modeled
     if headers.contains_key(header::REFERER) {
         return Err(Fallback("unauthorized referer send_broken_content"));
     }
@@ -1735,7 +1825,7 @@ async fn join_or_leave(
         // renders `membership_pending`.
         let existing = gdb::find_group_membership_by_user(pool, gid, me).await?;
         let accepted = role != Some("communities") || existing.as_ref().is_some_and(|m| m.workflow_state == "accepted");
-        match super::memberships::add_user(&call, &group, &mut perm, me, Some("requested")).await? {
+        match super::memberships::add_user(&call, &group, me, Some("requested"), false).await? {
             Ok(_) => {}
             Err(res) => return Ok(JoinOutcome::Done(res)),
         }

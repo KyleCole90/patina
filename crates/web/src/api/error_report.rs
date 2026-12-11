@@ -23,7 +23,7 @@ pub struct Raised<'a> {
     /// any were added; `"at=…;dk=…;o=…;n=…;"` later).
     pub meta_headers: &'a str,
     /// `request.path_parameters` in order, values as Ruby strings
-    /// (`[("format","json"),("controller","files"),…]`).
+    /// (`[("format","json"),("controller","files"),…]`); [`NIL`] for `nil`.
     pub path_parameters: &'a [(&'a str, &'a str)],
     /// `request.request_parameters`, already Ruby-`inspect`ed (`"{}"` for none).
     pub request_parameters: &'a str,
@@ -37,6 +37,10 @@ pub fn unknown_email() -> String {
     let slug: String = domain.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     format!("unknown-{slug}@instructure.example.com")
 }
+
+/// A `nil` path parameter value in [`Raised::path_parameters`]
+/// (`render_unauthorized_action` sets `path_parameters[:format] = nil`).
+pub const NIL: &str = "\0nil";
 
 /// Ruby 3.4 `String#inspect` for the plain strings request params hold.
 pub fn ruby_str(s: &str) -> String {
@@ -457,7 +461,10 @@ fn push_request_env(data: &mut Vec<(Y, Y)>, parts: &Parts, path_parameters: &[(&
     let remote_ip = crate::remote_ip::remote_ip(&parts.headers, peer);
     data.push((s("REMOTE_ADDR"), remote_ip.map_or(Y::Nil, |ip| Y::Str(ip.to_string()))));
     let path_params: Vec<String> =
-        path_parameters.iter().map(|(k, v)| format!("{k}: {}", ruby_str(v))).collect();
+        path_parameters
+            .iter()
+            .map(|(k, v)| if *v == NIL { format!("{k}: nil") } else { format!("{k}: {}", ruby_str(v)) })
+            .collect();
     data.push((s("path_parameters"), Y::Str(format!("{{{}}}", path_params.join(", ")))));
     data.push((s("query_parameters"), Y::Str(inspect_form(query.as_bytes()))));
     data.push((s("request_parameters"), Y::Str(request_parameters.chars().take(65_535).collect())));

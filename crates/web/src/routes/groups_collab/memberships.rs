@@ -232,7 +232,6 @@ async fn create_action(call: Call, raw_group: String, lang: Option<String>) -> O
         Err(res) => return Ok(res),
     };
 
-    let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
 
     let scope = GroupScope {
@@ -257,7 +256,7 @@ async fn create_action(call: Call, raw_group: String, lang: Option<String>) -> O
         return Ok(unauthorized(&call));
     }
 
-    let (membership, just_created) = match add_user(&call, &group, &mut perm, target_uid, None).await? {
+    let (membership, just_created) = match add_user(&call, &group, target_uid, None, false).await? {
         Ok(m) => m,
         Err(res) => return Ok(res),
     };
@@ -452,9 +451,6 @@ async fn update_action(
     let pool = call.ctx.app.db.default_pool();
     let state_changes = new_state != mem.workflow_state;
     let due_date_assignments = if state_changes && group.context_type == "Course" {
-        if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
-            return Err(Fallback("membership update triggers diff tag override recompute"));
-        }
         due_date_assignments(pool, &group).await?
     } else {
         Vec::new()
@@ -627,11 +623,6 @@ async fn destroy_bulk_action(call: Call, raw_group: String, lang: Option<String>
         .collect();
     let memberships = gdb::find_group_memberships_by_users(pool, group.id, &user_ids).await?;
 
-    if !memberships.is_empty() && group.context_type == "Course" {
-        if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
-            return Err(Fallback("destroy_bulk with active overrides"));
-        }
-    }
     let due_date_assignments = if memberships.is_empty() { Vec::new() } else { due_date_assignments(pool, &group).await? };
 
     let mut scope_users = vec![UserId(me)];
@@ -705,9 +696,6 @@ pub(crate) async fn remove_membership(
     mem: &GroupMembershipRow,
     now: chrono::NaiveDateTime,
 ) -> Result<GroupMembershipRow, Fallback> {
-    if group.context_type == "Course" && group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
-        return Err(Fallback("membership destroy triggers diff tag override recompute"));
-    }
     let due_date_assignments = due_date_assignments(pool, group).await?;
     let cat = match group.group_category_id {
         Some(cid) => gdb::find_active_group_category(pool, cid).await?,
@@ -733,7 +721,7 @@ pub(crate) async fn remove_membership(
 
 /// `GroupMembership#update_cached_due_dates` after its `workflow_state`
 /// changed: the recompute, then `User.touch_and_clear_cache_keys([user])`.
-async fn update_cached_due_dates(
+pub(crate) async fn update_cached_due_dates(
     pool: &canvas_db::PgPool,
     group: &GroupRow,
     assignments: &[i64],
@@ -747,47 +735,58 @@ async fn update_cached_due_dates(
         pool, group.context_id, group.root_account_id, assignments, user_id, now,
     )
     .await?;
+    if group.non_collaborative {
+        // `process_cache_for_{wiki_pages,discussion_topics,quizzes,context_modules}`
+        let targets = gdb::diff_tag_override_targets(pool, group.id).await?;
+        gdb::touch_diff_tag_override_targets(pool, &targets, now).await?;
+    }
     canvas_db::users_rows::touch_user(pool, user_id, now).await?;
     Ok(())
 }
 
-/// `GroupMembership#update_cached_due_dates` for a collaborative course group:
-/// the assignments it recomputes (empty when it does nothing). The parts the
+/// `GroupMembership#update_cached_due_dates` for a course group: the
+/// assignments it recomputes (empty when it does nothing). The parts the
 /// port doesn't cover hand the request to Rails.
 pub(crate) async fn due_date_assignments(pool: &canvas_db::PgPool, group: &gdb::GroupRow) -> Result<Vec<i64>, Fallback> {
-    let Some(cat_id) = group.group_category_id.filter(|_| group.context_type == "Course" && !group.non_collaborative)
-    else {
+    let Some(cat_id) = group.group_category_id.filter(|_| group.context_type == "Course") else {
         return Ok(Vec::new());
     };
-    let aids = canvas_db::gradebook_rows::group_category_due_date_assignments(pool, group.context_id, cat_id).await?;
+    // a differentiation tag recomputes its overrides' assignments
+    let aids = if group.non_collaborative {
+        gdb::diff_tag_override_targets(pool, group.id).await?.assignments
+    } else {
+        canvas_db::gradebook_rows::group_category_due_date_assignments(pool, group.context_id, cat_id).await?
+    };
+    check_due_date_recompute(pool, group.context_id, &aids).await?;
+    Ok(aids)
+}
+
+/// The parts of the membership due-date recompute the port doesn't cover.
+pub(crate) async fn check_due_date_recompute(pool: &canvas_db::PgPool, course_id: i64, aids: &[i64]) -> Result<(), Fallback> {
     // `LatePolicyApplicator.for_assignment` runs for a single assignment
-    if aids.len() == 1 && canvas_db::speedgrader_rows::has_late_policy_for_course(pool, group.context_id).await? {
+    if aids.len() == 1 && canvas_db::speedgrader_rows::has_late_policy_for_course(pool, course_id).await? {
         return Err(Fallback("membership change triggers LatePolicyApplicator"));
     }
-    if canvas_db::gradebook_rows::any_auditable_assignment(pool, &aids).await? {
+    if canvas_db::gradebook_rows::any_auditable_assignment(pool, aids).await? {
         return Err(Fallback("membership change audits due dates"));
     }
-    Ok(aids)
+    Ok(())
 }
 
 /// `Group#add_user(user, new_record_state)` and the membership's callbacks
 /// (`auto_join`, mutual exclusion, leadership, touches, due dates). `forced_state`
-/// is the new record state; `None` derives it from the join level. `perm` must
-/// hold the target user. Returns the membership and whether it was created.
+/// is the new record state; `None` derives it from the join level. Returns the
+/// membership and whether it was created.
 pub(crate) async fn add_user(
     call: &Call,
     group: &GroupRow,
-    perm: &mut Perm<'_>,
     target_uid: i64,
     forced_state: Option<&'static str>,
+    // `groups#create`'s invitees: the new `@group.participating_users` was
+    // loaded empty and stays stale, so `full?` never holds
+    new_group: bool,
 ) -> Result<Result<(GroupMembershipRow, bool), Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    // If this write would trigger SubmissionLifecycleManager or visibility cache invalidation, hand off to Rails
-    if group.context_type == "Course" {
-        if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
-            return Err(Fallback("membership create triggers diff tag override recompute"));
-        }
-    }
     let due_date_assignments = due_date_assignments(pool, &group).await?;
 
     let cat = match group.group_category_id {
@@ -901,22 +900,25 @@ pub(crate) async fn add_user(
     } else {
         // write-safety-reset: the update is in the other branch
         // Check `restricted_self_signup` homogeneity validation
+        // (`verify_section_homogeneity_if_necessary` aborts the validation, so
+        // the group limit below isn't checked)
         if cat.as_ref().is_some_and(|c| c.self_signup.as_deref() == Some("restricted")) {
-            let ok = perm
-                .ask(|p| {
-                    p.facts
-                        .group_facts
-                        .groups
-                        .get(&group.id)
-                        .is_some_and(|pg| p.grants(pg, Some(UserId(target_uid)), "join"))
-                })
-                .await?;
+            let ok = group.context_type == "Course"
+                && gdb::group_has_common_section_with_user(pool, group.id, group.context_id, target_uid).await?;
             if !ok {
-                return Err(Fallback("membership restricted_self_signup homogeneity error"));
+                let student = canvas_db::users::profile(pool, target_uid).await?.and_then(|u| u.name).unwrap_or_default();
+                let msg = format!(
+                    "{student} does not share a section with the other members of {}.",
+                    group.name.as_deref().unwrap_or("")
+                );
+                return Ok(Err(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({"user_id": [{"type": msg, "message": msg}]}),
+                ))));
             }
         }
         // Check `group.full?`
-        if !is_student_organized {
+        if !is_student_organized && !new_group {
             let limit = group.max_membership.or_else(|| cat.as_ref().and_then(|c| c.group_limit));
             if let Some(lim) = limit {
                 let cnt = gdb::group_members_counts(pool, &[group.id])

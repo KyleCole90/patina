@@ -79,7 +79,6 @@ pub(self) struct Extra {
     course: String,
     /// `request.query_parameters`, raw, for the nested `filters[...]` params.
     query: Vec<(String, String)>,
-    accept_language: Option<String>,
     accept: Option<String>,
     pub(self) xhr: bool,
     pub(self) headers: axum::http::HeaderMap,
@@ -95,7 +94,6 @@ pub(self) fn extra(course: String, req: &Request) -> Extra {
     Extra {
         course,
         query,
-        accept_language: h(header::ACCEPT_LANGUAGE),
         accept: h(header::ACCEPT),
         xhr,
         headers: req.headers().clone(),
@@ -212,9 +210,8 @@ pub(self) async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, F
     let root = canvas_db::accounts::layout(pool, ctx.domain_root_account.id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    if crate::page::english_only(x.accept_language.as_deref(), profile.browser_locale.as_deref())? {
-        return Err(Fallback("browser_locale save"));
-    }
+    // `set_locale`, with the browser source's `browser_locale` save
+    crate::api::locale::english(ctx, crate::api::locale::Context::None).await?;
     let zone = crate::time_parse::account_zone(
         profile
             .time_zone

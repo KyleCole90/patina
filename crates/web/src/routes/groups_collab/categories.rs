@@ -422,42 +422,71 @@ pub async fn web_index(State(app): State<AppState>, req: Request) -> Response {
     let xhr = req_is_xhr(&req);
     let lang = accept_language(&req);
     api::serve(app, req, move |call| async move {
-        if !json_fmt {
-            return Err(Fallback("group_categories web index non-JSON"));
-        }
         if call.ctx.login.is_none() && !xhr {
             return Err(Fallback::LOGIN_REQUIRED);
         }
         if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
             return Ok(res);
         }
-        let ctx = if let Some(cid) = call.params.get("course_id").filter(|s| !s.is_empty()) {
+        // `require_context`: `get_context` from the query, else `RecordNotFound`
+        let ctx = if let Some(cid) = call.params.get("course_id") {
             match find_course(&call, cid).await? {
                 Ok(c) => ContextObj::Course(c),
                 Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
             }
-        } else if let Some(aid) = call.params.get("account_id").filter(|s| !s.is_empty()) {
+        } else if let Some(aid) = call.params.get("account_id") {
             match find_account(&call, aid).await? {
                 Ok(a) => ContextObj::Account(a),
                 Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
             }
+        } else if ["group_id", "user_id", "course_section_id", "assessment_question_id"].iter().any(|k| call.params.has(k)) {
+            return Err(Fallback("group_categories web index in a group, user or section context"));
         } else {
-            return Err(Fallback("group_categories web index without context"));
+            return Err(Fallback::not_found_at(ErrorAt::default()));
         };
+        // `respond_to` with `format.json` only
+        if !json_fmt {
+            return Err(Fallback::unknown_format_at(ErrorAt::new(ctx.kind(), ctx.id(), None)));
+        }
         let me = viewer_id(&call).expect("require_user");
         let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
-        let allowed = perm
+        let (can_view_groups, can_view_tags) = perm
             .ask(|p| {
                 let u = Some(UserId(me));
-                ctx.grants_any(p, u, super::GRANULAR_MANAGE_GROUPS)
-                    || ctx.grants_any(p, u, super::GRANULAR_MANAGE_TAGS)
+                (ctx.grants_any(p, u, super::GRANULAR_MANAGE_GROUPS), ctx.grants_any(p, u, super::GRANULAR_MANAGE_TAGS))
             })
             .await?;
-        if !allowed {
+        if !can_view_groups && !can_view_tags {
             return Ok(finish_web_resp(unauthorized(&call), xhr));
         }
-        // Authorized GET /group_categories?course_id=... hits UrlGenerationError in Rails
-        Err(Fallback("group_categories web index url generation"))
+        let state = match call.params.get("collaboration_state") {
+            Some(s) if !s.trim().is_empty() => s.to_lowercase(),
+            _ => "collaborative".to_string(),
+        };
+        let refused = match state.as_str() {
+            "collaborative" if !can_view_groups => {
+                Some((StatusCode::FORBIDDEN, json!({"error": "user not authorized to perform that action"})))
+            }
+            "non_collaborative" if !can_view_tags => Some((
+                StatusCode::FORBIDDEN,
+                json!({"error": "Unauthorized to view non-collaborative group categories"}),
+            )),
+            "collaborative" | "non_collaborative" | "all" => None,
+            _ => Some((StatusCode::BAD_REQUEST, json!({"error": "Invalid collaboration_state parameter"}))),
+        };
+        if let Some((status, body)) = refused {
+            return Ok(finish_web_resp(call.error(ApiError::Json(status, body)), xhr));
+        }
+        // `api_v1_<context>_group_categories_url` needs a `course_id`/`account_id`
+        // path parameter, which this route doesn't have
+        let key = if matches!(ctx, ContextObj::Course(_)) { "course_id" } else { "account_id" };
+        crate::after_write::note_context(ctx.kind(), ctx.id());
+        Err(Fallback::raised(
+            "ActionController::UrlGenerationError",
+            format!(
+                "No route matches {{action: \"index\", controller: \"group_categories\", format: \"json\"}}, missing required keys: [:{key}]"
+            ),
+        ))
     })
     .await
 }
@@ -471,11 +500,28 @@ pub async fn web_show(
     let xhr = req_is_xhr(&req);
     let lang = accept_language(&req);
     api::serve(app, req, move |call| async move {
-        if !json_fmt {
-            return Err(Fallback("group_categories#show non-JSON"));
-        }
         if call.ctx.login.is_none() && !xhr {
             return Err(Fallback::LOGIN_REQUIRED);
+        }
+        if !json_fmt {
+            // `get_category_context`, then `respond_to` with `format.json` only
+            if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+                return Ok(res);
+            }
+            let cat = match find_group_category(&call, &cat_id).await? {
+                Ok(c) => c,
+                // the `before_action` renders and halts before `cache_buster`
+                Err(res) => return Ok(res),
+            };
+            // `get_category_context` sets `@context` without `get_context`'s badge counts
+            let at = match (cat.context_type.as_deref(), cat.context_id) {
+                (Some(ct @ ("Course" | "Account")), Some(cid)) => ErrorAt {
+                    no_badge: true,
+                    ..ErrorAt::new(if ct == "Course" { "Course" } else { "Account" }, cid, None)
+                },
+                _ => ErrorAt::default(),
+            };
+            return Err(Fallback::unknown_format_at(at));
         }
         let res = show_action(call, cat_id, lang).await?;
         Ok(finish_web_resp(res, xhr))
@@ -540,12 +586,20 @@ pub async fn web_root_create(State(app): State<AppState>, req: Request) -> Respo
     let xhr = req_is_xhr(&req);
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| async move {
-        if let Some(cid) = call.params.get("course_id").filter(|s| !s.is_empty()).map(str::to_string) {
+        if let Some(cid) = call.params.get("course_id").map(str::to_string) {
             create_action(call, ContextInput::Course(cid), lang, Some((json_fmt, xhr))).await
-        } else if let Some(aid) = call.params.get("account_id").filter(|s| !s.is_empty()).map(str::to_string) {
+        } else if let Some(aid) = call.params.get("account_id").map(str::to_string) {
             create_action(call, ContextInput::Account(aid), lang, Some((json_fmt, xhr))).await
+        } else if call.ctx.login.is_none() && !json_fmt && !xhr {
+            Err(Fallback::LOGIN_REQUIRED)
+        } else if ["group_id", "user_id", "course_section_id", "assessment_question_id"].iter().any(|k| call.params.has(k)) {
+            Err(Fallback("POST /group_categories in a group, user or section context"))
         } else {
-            Err(Fallback("POST /group_categories without context"))
+            // `require_context`: "Context is required, but none found"
+            if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+                return Ok(res);
+            }
+            Err(Fallback::not_found_at(ErrorAt::default()))
         }
     })
     .await
@@ -995,17 +1049,15 @@ async fn create_action(
         });
     }
 
-    let sis_id = call.params.get("sis_group_category_id").filter(|s| !s.is_empty());
-    if sis_id.is_some() && !can_manage_sis {
-        // Note: in Rails, `@group_category.save` runs BEFORE checking `sis_group_category_id`!
-        // Falling back preserves Rails' exact side effect if a spec checks DB after 401.
-        return Err(Fallback("group_category create unauthorized sis_group_category_id"));
-    }
-    if let Some(sis) = sis_id {
-        if gdb::category_sis_id_exists(pool, ctx.root_account_id(), sis, None).await? {
-            return Ok(super::validation_error(&call, "sis_source_id", "has already been taken", "taken"));
-        }
-    }
+    // `params[:sis_group_category_id]` (API only) is checked after the category saves:
+    // without manage_sis the answer is a 401, and a taken id makes `save!` raise
+    let sis_param = if web_mode.is_some() { None } else { call.params.get("sis_group_category_id") };
+    let sis_refused = sis_param.is_some() && !can_manage_sis;
+    let sis_id = sis_param.filter(|_| can_manage_sis);
+    let sis_taken = match sis_id {
+        Some(sis) => gdb::category_sis_id_exists(pool, ctx.root_account_id(), sis, None).await?,
+        None => false,
+    };
 
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
@@ -1021,7 +1073,7 @@ async fn create_action(
             group_limit: parsed.group_limit,
             auto_leader: parsed.auto_leader.as_deref(),
             root_account_id: ctx.root_account_id(),
-            sis_source_id: sis_id,
+            sis_source_id: sis_id.filter(|_| !sis_taken),
             non_collaborative: parsed.non_collaborative,
             now,
         },
@@ -1034,6 +1086,15 @@ async fn create_action(
         }
     }
     tx.commit().await?;
+    if sis_refused {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            json!({"message": "You must have manage_sis permission to set sis attributes"}),
+        )));
+    }
+    if sis_taken {
+        return Ok(crate::api::error::record_invalid(&call, &[("sis_source_id", "has already been taken", "taken")]));
+    }
 
     if let Some((_json_fmt, xhr)) = web_mode {
         let body = json!([{ "group_category": category_attributes_json(&cat) }, []]);
@@ -1135,7 +1196,7 @@ async fn update_action(
         if let Some((json_fmt, xhr)) = web_mode {
             if !json_fmt && !xhr {
                 // `get_category_context` sets `@context` without `get_context`'s badge counts
-                return Err(Fallback("web group_category update unauthorized HTML"));
+                return Err(Fallback::unauthorized_at(ErrorAt { no_badge: true, ..ErrorAt::new(ctx.kind(), ctx.id(), None) }));
             }
             return Ok(finish_web_resp(unauthorized(&call), xhr));
         }
@@ -1319,7 +1380,7 @@ async fn destroy_action(
         if let Some((json_fmt, xhr)) = web_mode {
             if !json_fmt && !xhr {
                 // `get_category_context` sets `@context` without `get_context`'s badge counts
-                return Err(Fallback("web group_category destroy unauthorized HTML"));
+                return Err(Fallback::unauthorized_at(ErrorAt { no_badge: true, ..ErrorAt::new(ctx.kind(), ctx.id(), None) }));
             }
             return Ok(finish_web_resp(unauthorized(&call), xhr));
         }

@@ -167,11 +167,13 @@ async fn log_exception(
         meta.push_str(&format!("t={t};i={i};"));
     }
     let mut path_params: Vec<(&str, &str)> = Vec::new();
+    // a `format` in `act.path_params` replaces the API default in place
+    let format_override = act.path_params.iter().find(|(k, _)| *k == "format").map(|(_, v)| *v);
     if act.format_json {
-        path_params.push(("format", "json"));
+        path_params.push(("format", format_override.unwrap_or("json")));
     }
     path_params.extend([("controller", act.controller), ("action", act.action)]);
-    path_params.extend(act.path_params.iter().copied());
+    path_params.extend(act.path_params.iter().copied().filter(|(k, _)| !(act.format_json && *k == "format")));
     if path_suffix(f, act).is_some() {
         path_params.push(("format", "html"));
     }
