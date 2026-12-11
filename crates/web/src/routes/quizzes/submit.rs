@@ -170,7 +170,7 @@ async fn create_action(
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
-    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, now).await?;
 
     // `is_previewing?` decides `previewing_params` on every redirect below
@@ -317,12 +317,15 @@ pub(super) async fn complete_api(
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let tags = guard_completion(pool, quiz, &qs, now).await?;
     let stored = match decode_yaml_json(qs.submission_data.as_deref())? {
         Some(Value::Object(m)) => m,
-        Some(Value::Array(_)) => return Err(Fallback("quiz complete already graded")),
+        // `snapshot!(full_snapshot: true)`: `sanitize_params(...).merge!(submission_data)`
+        Some(Value::Array(_)) => {
+            return Err(Fallback::raised("TypeError", "no implicit conversion of Array into Hash".into()));
+        }
         _ => Map::new(),
     };
+    let tags = guard_completion(pool, quiz, &qs, now).await?;
     complete(&call.ctx, course, quiz, qs, stored, params, &tags, Completion::Api, now).await
 }
 
@@ -336,6 +339,17 @@ pub(super) async fn grade_outstanding(
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
+    let stored = match decode_yaml_json(qs.submission_data.as_deref())? {
+        Some(Value::Object(m)) => m,
+        // `grade_submission` raises first
+        Some(Value::Array(_)) => {
+            return Err(Fallback::raised(
+                "Quizzes::SubmissionGrader::AlreadyGradedError",
+                format!("Can't grade an already-submitted submission: {} Array", qs.workflow_state),
+            ));
+        }
+        _ => Map::new(),
+    };
     let tags = super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
     if qdb::quiz_has_regrades(pool, quiz.id).await? {
         return Err(Fallback("outstanding grade regrade"));
@@ -343,11 +357,6 @@ pub(super) async fn grade_outstanding(
     if quiz.quiz_type.as_deref() == Some("assignment") && qdb::quiz_submission_questions_aligned(pool, qs.id).await? {
         return Err(Fallback("outstanding grade outcome alignments"));
     }
-    let stored = match decode_yaml_json(qs.submission_data.as_deref())? {
-        Some(Value::Object(m)) => m,
-        Some(Value::Array(_)) => return Err(Fallback("outstanding grade already graded")),
-        _ => Map::new(),
-    };
     let mode = if qs.is_completed() {
         Completion::OutstandingCompleted
     } else {
@@ -977,7 +986,7 @@ pub(super) async fn insert_answered_event(
     let prior = qdb::question_answered_events(pool, qs.id, attempt, started, now).await?;
     let answers = optimize_answers(answers, &prior);
     if !answers.is_empty() {
-        let data = serde_json::to_string(&Value::Array(answers)).unwrap_or_default();
+        let data = crate::api::json::escape_html_entities(&serde_json::to_string(&Value::Array(answers)).unwrap_or_default());
         qdb::insert_quiz_submission_event(
             pool,
             qs.id,

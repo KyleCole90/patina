@@ -91,6 +91,14 @@ async fn quizzes_index_inner(
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
     req.ctx.localized = true;
+    // `ams_integration_enabled?` is checked in the action, before `authorized_action`
+    let root_account_id = penv::course_env(req.ctx.app.db.default_pool(), course_id)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?
+        .root_account_id;
+    if super::ams_page::enabled(&req, course_id, root_account_id).await? {
+        return super::ams_page::render(&req, course_id, false).await;
+    }
     let shell = if req.ctx.login.is_some() {
         Shell::load(&req).await?
     } else if login_redirect::anon_can_read_course(&req, course_id).await? {
@@ -121,16 +129,6 @@ async fn quizzes_index_inner(
     let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
         .await?;
 
-    // Check AMS integration
-    if fenv
-        .feature_enabled(&root_target, "ams_root_account_integration")
-        .await?
-        && fenv
-            .feature_enabled(&course_target, "ams_course_integration")
-            .await?
-    {
-        return Err(Fallback("quizzes#index ams_integration_enabled"));
-    }
     if !ctx.can("read") {
         // `rce_js_env` ran before the action refused
         let env = Box::pin(super::not_found::course_rce_env(&req, &shell, &ctx)).await?;
@@ -210,7 +208,7 @@ async fn quizzes_index_inner(
             .get(&q.id)
             .map(|idxs| idxs.iter().map(|&i| &all_ovs[i]).collect())
             .unwrap_or_default();
-        if quiz_visible_to_user(q, &cp, viewer, &q_ovs, &ov_students, &student_secs)? {
+        if quiz_visible_to_user(pool, q, &cp, viewer, &q_ovs, &ov_students, &student_secs).await? {
             visible.push(q);
         }
     }
@@ -363,7 +361,7 @@ async fn quizzes_index_inner(
             let mut surveys: Vec<((bool, Option<NaiveDateTime>, String), Value)> = Vec::new();
             for nq in &nqs {
                 let ovs: Vec<&QuizOverrideRow> = nq_ovs_all.iter().filter(|o| o.assignment_id == Some(nq.id)).collect();
-                if !super::common::new_quiz_visible_to_user(nq, &cp, viewer, &ovs, &nq_ov_students, &student_secs)? {
+                if !super::common::new_quiz_visible_to_user(pool, nq, &cp, viewer, &ovs, &nq_ov_students, &student_secs).await? {
                     continue;
                 }
                 quiz_options.insert(
@@ -768,10 +766,12 @@ pub async fn quizzes_web_destroy(
         .get("accept")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("application/json"));
-    api::serve_json(app, req, move |call| {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let res = api::serve_json(app, req, move |call| {
         quizzes_web_destroy_action(call, course_id, quiz_id, lang, wants_json)
     })
-    .await
+    .await;
+    crate::routes::auth::login_redirect::cache_buster(xhr, res)
 }
 
 pub(super) const QUIZ_ASSIGNMENT_VERSION_LEAD: &[&str] = &[
@@ -832,22 +832,13 @@ pub(super) async fn quizzes_web_destroy_action(
             .map(|a| (a.id, a.assignment_group_id));
     }
     if let Some((aid, _)) = live_asg {
-        // `assignment.destroy` cascades only through what `destroy_assignment_saves` covers
-        if !qdb::quiz_ids_in_modules(pool, course.id, &[quiz.id]).await?.is_empty()
-            || adb::assignment_has_links_besides_quiz(pool, aid, quiz.id).await?
-            || adb::assignment_grading_rubric_association_active(pool, aid).await?
-            || adb::assignment_has_conditional_release_rows(pool, aid).await?
-        {
-            return Err(Fallback("quizzes#destroy linked assignment cascade"));
-        }
-        // its version yaml, before the quiz's save writes anything
-        canvas_db::assignment_versions::load_attrs(pool, aid)
-            .await
-            .map_err(|_| Fallback("assignment destroy version yaml"))?;
+        super::common::guard_quiz_assignment_destroy(pool, aid, quiz.id).await?;
     }
+    let tags = super::common::QuizTagsDestroy::plan(&call, course.id, quiz.id).await?;
 
     let now = call.ctx.clock.now_naive();
-    qdb::soft_delete_quiz(pool, quiz.id, now).await?;
+    tags.run(&call, now).await?;
+    qdb::soft_delete_quiz(pool, quiz.id, now, &["context_id", "id", "workflow_state", "deleted_at"]).await.map_err(Fallback::after_write)?;
     crate::master_courses::mark_downstream_if_child(
         pool,
         "Quizzes::Quiz",
@@ -860,19 +851,8 @@ pub(super) async fn quizzes_web_destroy_action(
     )
     .await?;
     if let Some((aid, group_id)) = live_asg {
-        // `Quizzes::Quiz#destroy` -> `assignment.destroy`; the version's
-        // leading keys are the quiz sync's attribute writes
-        crate::routes::assignments::api_crud::destroy_assignment_saves(
-            &call,
-            course.id,
-            course.root_account_id,
-            aid,
-            group_id,
-            QUIZ_ASSIGNMENT_VERSION_LEAD,
-            now,
-        )
-        .await
-        .map_err(crate::api::Fallback::after_write)?;
+        // `Quizzes::Quiz#destroy` -> `assignment.destroy`
+        super::common::destroy_quiz_assignment(&call, course.id, course.root_account_id, aid, group_id, now).await?;
     }
     if wants_json {
         // `render json: @quiz`: the destroy's writes lead, then the columns

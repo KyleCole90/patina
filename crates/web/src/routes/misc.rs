@@ -1120,7 +1120,7 @@ async fn analytics_hub_show_page(mut req: Req, raw_account: String) -> Result<Re
     page::render(&req, &shell, p).await
 }
 
-async fn private_yaml_config(pool: &canvas_db::PgPool, test_mode: bool, key: &str) -> serde_json::Map<String, serde_json::Value> {
+pub(crate) async fn private_yaml_config(pool: &canvas_db::PgPool, test_mode: bool, key: &str) -> serde_json::Map<String, serde_json::Value> {
     let raw = crate::dynamic_settings::find(None)
         .tree("private")
         .get_failsafe(Some(pool), test_mode, key)

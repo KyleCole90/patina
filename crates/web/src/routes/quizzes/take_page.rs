@@ -107,7 +107,8 @@ pub async fn quizzes_take_post(
     let uri = req.uri().clone();
     let app2 = app.clone();
     let remote = crate::remote_ip::remote_ip(&headers, crate::remote_ip::peer(&req));
-    api::serve_json(app, req, move |call| async move {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let res = api::serve_json(app, req, move |call| async move {
         let given = call.params.get("access_code").map(str::to_string);
         let key = &app2.cookie_key;
         let now = call.ctx.clock.now().timestamp();
@@ -134,7 +135,8 @@ pub async fn quizzes_take_post(
         }
         Ok(resp)
     })
-    .await
+    .await;
+    crate::routes::auth::login_redirect::cache_buster(xhr, res)
 }
 
 /// `user_content(value, location:)` on a question or answer HTML field the
@@ -257,11 +259,14 @@ pub(crate) fn quiz_is_date_locked(
 pub fn build_submission_questions_json(
     quiz: &QuizRow,
 ) -> Result<Vec<Value>, Fallback> {
-    let Some(raw) = quiz.quiz_data.as_deref() else {
-        return Err(Fallback("generate_submission missing quiz_data"));
-    };
-    let Some(Value::Array(entries)) = decode_yaml_json(Some(raw))? else {
-        return Err(Fallback("generate_submission invalid quiz_data"));
+    // `quiz_data || []`
+    let entries = match quiz.quiz_data.as_deref() {
+        None => Vec::new(),
+        Some(raw) => match decode_yaml_json(Some(raw))? {
+            Some(Value::Array(entries)) => entries,
+            None => Vec::new(),
+            Some(_) => return Err(Fallback("generate_submission invalid quiz_data")),
+        },
     };
 
     let mut result: Vec<Value> = Vec::new();
@@ -319,35 +324,244 @@ fn decorate_submission_question(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if matches!(
-        qtype.as_str(),
-        "fill_in_multiple_blanks_question"
-            | "multiple_dropdowns_question"
-            | "calculated_question"
-    ) {
-        return Err(Fallback("generate_submission dynamic question type"));
-    }
-    if shuffle_answers && matches!(qtype.as_str(), "multiple_choice_question" | "multiple_answers_question") {
-        if let Some(Value::Array(arr)) = obj.get_mut("answers") {
-            shuffle_slice(arr);
+    // `shuffle_quiz_data!` (in `stored_questions`): answers unless the type
+    // isn't shuffleable, and matches always
+    if obj.get("answers").is_some_and(|a| !a.is_null()) {
+        let shuffleable =
+            !matches!(qtype.as_str(), "true_false_question" | "matching_question" | "fill_in_multiple_blanks_question");
+        if shuffle_answers && shuffleable {
+            if let Some(Value::Array(arr)) = obj.get_mut("answers") {
+                shuffle_slice(arr);
+            }
         }
-    }
-    if qtype == "matching_question" {
         if let Some(Value::Array(arr)) = obj.get_mut("matches") {
             shuffle_slice(arr);
         }
     }
-    // `q[:name] = q[:question_name] = question_name`
+    // `decorate_question_for_submission`: the counter skips text-only questions
     let name = if qtype == "text_only_question" {
         "Spacer".to_string()
     } else {
         *pos += 1;
-        obj.insert("position".into(), Value::Number((*pos).into()));
         format!("Question {}", *pos)
     };
+    obj.insert("position".into(), Value::Number((*pos).into()));
+    match qtype.as_str() {
+        "fill_in_multiple_blanks_question" => decorate_blanks(obj, false)?,
+        "multiple_dropdowns_question" => decorate_blanks(obj, true)?,
+        "calculated_question" => decorate_calculated(obj)?,
+        _ => {}
+    }
+    // `q[:name] = q[:question_name] = question_name`
     obj.insert("name".into(), Value::String(name.clone()));
     obj.insert("question_name".into(), Value::String(name));
     Ok(())
+}
+
+/// `Regexp.new("\\[#{variable}\\]")` for a blank or variable name: a name
+/// with regex syntax would be read by Onigmo, not escaped.
+fn blank_regex(variable: &str) -> Result<regex::Regex, Fallback> {
+    if variable.chars().any(|c| "\\^$.|?*+()[]{}".contains(c)) {
+        return Err(Fallback("generate_submission blank name with regex syntax"));
+    }
+    Ok(regex::Regex::new(&format!(r"\[{}\]", regex::escape(variable))).expect("escaped name"))
+}
+
+/// Ruby `String#sub(re, replacement)` / `gsub`: the replacement's `\0`-`\9`,
+/// `\&`, `` \` ``, `\'` and `\\` escapes (the pattern has no groups).
+fn ruby_sub(text: &str, re: &regex::Regex, replacement: &str, global: bool) -> String {
+    let mut out = String::new();
+    let mut last = 0;
+    for m in re.find_iter(text) {
+        out.push_str(&text[last..m.start()]);
+        let mut chars = replacement.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.peek().copied() {
+                Some('0' | '&') => {
+                    chars.next();
+                    out.push_str(m.as_str());
+                }
+                Some('1'..='9') => {
+                    chars.next();
+                }
+                Some('`') => {
+                    chars.next();
+                    out.push_str(&text[..m.start()]);
+                }
+                Some('\'') => {
+                    chars.next();
+                    out.push_str(&text[m.end()..]);
+                }
+                Some('\\') => {
+                    chars.next();
+                    out.push('\\');
+                }
+                _ => out.push('\\'),
+            }
+        }
+        last = m.end();
+        if !global {
+            break;
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Question data Canvas writes but Rust doesn't model here: an id or a name
+/// that isn't a scalar, an option `String#inspect` would escape as `\u`.
+const UNMODELED: Fallback = Fallback("generate_submission question data shape");
+
+/// `"#{v}"` for a scalar from the question data (`nil` is `""`).
+fn scalar_s(v: Option<&Value>) -> Result<String, Fallback> {
+    match v {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Bool(b)) => Ok(b.to_string()),
+        Some(v @ Value::Number(_)) => Ok(v.to_string()),
+        Some(_) => Err(UNMODELED),
+    }
+}
+
+/// The `question_text` a `fill_in_multiple_blanks_question` (an `<input>` per
+/// blank) or `multiple_dropdowns_question` (a `<select>`) shows, each blank's
+/// first `[name]` replaced; the original goes to `original_question_text`.
+fn decorate_blanks(obj: &mut Map<String, Value>, dropdowns: bool) -> Result<(), Fallback> {
+    let qid = scalar_s(obj.get("id"))?;
+    let Some(Value::Array(answers)) = obj.get("answers") else {
+        return Err(Fallback::nil_method("pluck"));
+    };
+    let blank_of = |a: &Value| -> Result<Option<String>, Fallback> {
+        match a.get("blank_id") {
+            None | Some(Value::Null) => Ok(None),
+            b => scalar_s(b).map(Some),
+        }
+    };
+    let mut variables: Vec<Option<String>> = Vec::new();
+    for a in answers {
+        let b = blank_of(a)?;
+        if !variables.contains(&b) {
+            variables.push(b);
+        }
+    }
+    let Some(Value::String(original)) = obj.get("question_text").cloned() else {
+        return Err(Fallback::nil_method("sub"));
+    };
+    let mut text = original.clone();
+    for variable in &variables {
+        let name = variable.clone().unwrap_or_default();
+        let vid = super::grader::variable_id(&name);
+        let replacement = if dropdowns {
+            let mut options = Vec::new();
+            for a in answers.iter() {
+                if blank_of(a)? != *variable {
+                    continue;
+                }
+                let answer_text = match a.get("text") {
+                    Some(Value::String(t)) => t.clone(),
+                    _ => return Err(Fallback::raised("TypeError", "no implicit conversion of nil into String".into())),
+                };
+                let id = scalar_s(a.get("id"))?;
+                let option = format!("<option value='{id}'>{}</option>", super::show_page::html_escape(&answer_text));
+                // `#{options}` interpolates the Array: `Array#inspect`
+                options.push(
+                    crate::routes::graphql::ruby_inspect(&option).ok_or(UNMODELED)?,
+                );
+            }
+            format!(
+                "<select class='question_input' name='question_{qid}_{vid}'>\n  <option value=''>\n    [ Select ]\n  </option>\n  [{}]\n</select>\n",
+                options.join(", ")
+            )
+        } else {
+            format!(
+                "<input\n  class='question_input'\n  type='text'\n  autocomplete='off'\n  style='width: 120px;'\n  name='question_{qid}_{vid}'\n  value='{{{{question_{qid}_{vid}}}}}' />\n"
+            )
+        };
+        text = ruby_sub(&text, &blank_regex(&name)?, &replacement, false);
+    }
+    obj.insert("original_question_text".into(), Value::String(original));
+    obj.insert("question_text".into(), Value::String(text));
+    Ok(())
+}
+
+/// `calculated_question`: one of the answers (`sample`), its variables'
+/// values put into the text (`I18n.n(TextHelper.round_if_whole(value).to_s)`).
+fn decorate_calculated(obj: &mut Map<String, Value>) -> Result<(), Fallback> {
+    let mut answers = match obj.get("answers") {
+        Some(Value::Array(a)) => a.clone(),
+        _ => return Err(Fallback::nil_method("sample")),
+    };
+    let picked = match answers.len() {
+        0 => None,
+        n => Some(answers.swap_remove((random_u64() as usize) % n)),
+    };
+    let mut text = match obj.get("question_text") {
+        Some(Value::String(t)) => Some(t.clone()),
+        _ => None,
+    };
+    if let Some(answer) = &picked {
+        let Some(Value::Array(variables)) = answer.get("variables") else {
+            return Err(Fallback::nil_method("each"));
+        };
+        for variable in variables {
+            let name = scalar_s(variable.get("name"))?;
+            // `TextHelper.round_if_whole(value).to_s`
+            let value = match variable.get("value") {
+                Some(Value::Number(n)) if n.is_f64() => {
+                    let f = n.as_f64().unwrap_or(f64::NAN);
+                    if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.2e18 {
+                        (f as i64).to_string()
+                    } else {
+                        crate::throttle::ruby_float(f)
+                    }
+                }
+                v => scalar_s(v)?,
+            };
+            let Some(t) = text.as_deref() else {
+                return Err(Fallback::nil_method("gsub"));
+            };
+            text = Some(ruby_sub(t, &blank_regex(&name)?, &number_to_delimited(&value), true));
+        }
+    }
+    obj.insert("answers".into(), Value::Array(picked.into_iter().collect()));
+    obj.insert("question_text".into(), text.map_or(Value::Null, Value::String));
+    Ok(())
+}
+
+/// `ActiveSupport::NumberHelper.number_to_delimited` in English on a
+/// string: unchanged unless `Float()` reads it.
+fn number_to_delimited(s: &str) -> String {
+    static FLOAT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = FLOAT.get_or_init(|| {
+        regex::Regex::new(r"^\s*[-+]?(\d+(_\d+)*)(\.\d+(_\d+)*)?([eE][-+]?\d+(_\d+)*)?\s*$").expect("float regex")
+    });
+    if !re.is_match(s) {
+        return s.to_string();
+    }
+    let (left, right) = match s.split_once('.') {
+        Some((l, r)) => (l, Some(r)),
+        None => (s, None),
+    };
+    // `/(\d)(?=(\d\d\d)+(?!\d))/`: a comma after each digit followed by whole groups of three
+    let b: Vec<char> = left.chars().collect();
+    let mut out = String::new();
+    for (i, c) in b.iter().enumerate() {
+        out.push(*c);
+        if c.is_ascii_digit() {
+            let run = b[i + 1..].iter().take_while(|d| d.is_ascii_digit()).count();
+            if run > 0 && run % 3 == 0 {
+                out.push(',');
+            }
+        }
+    }
+    match right {
+        Some(r) => format!("{out}.{r}"),
+        None => out,
+    }
 }
 
 /// The submission's `quiz_data` YAML. A JSON round trip turns each entry's
@@ -392,7 +606,8 @@ pub(super) fn submission_quiz_data_yaml(
                     if let Some(orig) = id.and_then(|id| originals.iter().find(|o| o.0 == id)) {
                         *v = orig.1.clone();
                     } else if let Some(t) = now {
-                        *v = take_yaml_time(t);
+                        // the preview's regenerated questions share one `Time.zone.now`
+                        *v = super::common::time_with_zone_utc(t);
                     }
                 }
             }
@@ -402,14 +617,15 @@ pub(super) fn submission_quiz_data_yaml(
 }
 
 /// `quiz_data` as the `submission_created` event's JSON stores it: each
-/// `published_at` is `TimeWithZone#as_json` (milliseconds).
+/// `published_at` is `TimeWithZone#as_json` (whole seconds).
 pub(super) fn event_quiz_data(mut questions: Vec<Value>, quiz_data: Option<&str>) -> Vec<Value> {
     use canvas_core::yaml::Value as Y;
     fn time_of(v: &Y) -> Option<String> {
         match v {
+            // `ActiveSupport::JSON::Encoding.time_precision = 0`
             Y::Time(t) | Y::DateTime(t) => Some(format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-                t.year, t.month, t.day, t.hour, t.min, t.sec, t.nsec / 1_000_000
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                t.year, t.month, t.day, t.hour, t.min, t.sec
             )),
             Y::Object { ivars, .. } => ivars.iter().find_map(|(k, v)| match k {
                 Y::Str(s) | Y::Symbol(s) if s == "time" => time_of(v),
@@ -572,7 +788,7 @@ async fn quizzes_take_post_action(
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
-    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
     let now = call.ctx.clock.now_naive();
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, now).await?;
@@ -746,6 +962,27 @@ async fn quizzes_take_post_action(
     );
     let token = random_hex_token();
 
+    // `update_assignment_submission`: a quiz for an online_quiz assignment
+    // links the user's submission when it saves
+    let link_submission = match quiz.assignment_id {
+        Some(aid) => match canvas_db::media_services_rows::quiz_assignment_submission(pool, aid, me).await? {
+            Some((types, Some(sub))) if types.as_deref() == Some("online_quiz") => Some(sub),
+            Some((types, None)) if types.as_deref() == Some("online_quiz") => Some(
+                canvas_db::submissions_rows::find_or_create_submission_minimal(
+                    pool,
+                    course.id,
+                    aid,
+                    me,
+                    course.root_account_id,
+                    now,
+                )
+                .await?,
+            ),
+            _ => None,
+        },
+        None => None,
+    };
+
     let qs_id = qdb::create_or_start_first_quiz_submission(
         pool,
         existing.as_ref().map(|s| s.id),
@@ -761,12 +998,17 @@ async fn quizzes_take_post_action(
     )
     .await?;
 
+    if let Some(sub) = link_submission {
+        canvas_db::media_services_rows::link_quiz_submission(pool, qs_id, sub).await?;
+    }
+
     // Record `submission_created` event (`QuizSubmission#record_creation_event`)
     let ev_data = json!({
         "quiz_version": ver,
         "quiz_data": event_quiz_data(sub_questions, quiz.quiz_data.as_deref()),
     });
-    let ev_data_str = serde_json::to_string(&ev_data).unwrap_or_default();
+    // the json column encodes through `ActiveSupport::JSON`
+    let ev_data_str = crate::api::json::escape_html_entities(&serde_json::to_string(&ev_data).unwrap_or_default());
     let new_attempt = existing
         .as_ref()
         .map(|s| s.attempt.unwrap_or(0) + 1)
@@ -783,7 +1025,7 @@ async fn quizzes_take_post_action(
     )
     .await;
 
-    let _ = qdb::log_asset_user_access(
+    let _ = qdb::log_asset_user_access_level(
         pool,
         me,
         "Course",
@@ -793,6 +1035,7 @@ async fn quizzes_take_post_action(
         "quizzes",
         "quizzes",
         quiz.title.as_deref(),
+        true,
         now,
     )
     .await;
@@ -875,7 +1118,7 @@ async fn quizzes_take_get_inner(
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
-    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
     if !visible {
         return super::show_page::quizzes_show_inner(
             req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show,
@@ -2071,7 +2314,7 @@ pub(super) async fn generate_preview_submission(
         now,
     )
     .await?;
-    let _ = qdb::log_asset_user_access(
+    let _ = qdb::log_asset_user_access_level(
         pool,
         me,
         "Course",
@@ -2081,6 +2324,7 @@ pub(super) async fn generate_preview_submission(
         "quizzes",
         "quizzes",
         quiz.title.as_deref(),
+        true,
         now,
     )
     .await;

@@ -1092,6 +1092,39 @@ pub async fn account_bank_show(
     .await
 }
 
+/// `context.root_outcome_group` (find or create).
+// write-safety: Rails' rerun finds the root outcome group
+async fn find_or_create_root_outcome_group(
+    req: &Req,
+    ctx_type: &'static str,
+    ctx_id: i64,
+    ctx_name: &str,
+    root_account_id: i64,
+) -> Result<LearningOutcomeGroupRow, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    Ok(match ordb::find_root_outcome_group(pool, Some((ctx_type, ctx_id))).await? {
+        Some(g) => g,
+        // write-safety: Rails' rerun finds the root outcome group
+        None => {
+            orw::create_outcome_group(pool, Some((ctx_type, ctx_id)), None, ctx_name, None, None, root_account_id, req.ctx.clock.now_naive())
+                .await?
+        }
+    })
+}
+
+/// `outcome_group_json(context.root_outcome_group, ...)`.
+pub(super) async fn root_outcome_group_json(
+    req: &Req,
+    ctx_type: &'static str,
+    ctx_id: i64,
+    ctx_name: &str,
+    root_account_id: i64,
+    can_edit: bool,
+) -> Result<Value, Fallback> {
+    let group = find_or_create_root_outcome_group(req, ctx_type, ctx_id, ctx_name, root_account_id).await?;
+    Ok(qb_outcome_group_json(&group, can_edit))
+}
+
 fn qb_outcome_group_json(group: &LearningOutcomeGroupRow, can_edit: bool) -> Value {
     let prefix = match (group.context_type.as_deref(), group.context_id) {
         (Some("Account"), Some(id)) => format!("/api/v1/accounts/{id}"),
@@ -1372,24 +1405,7 @@ async fn bank_show_html_inner(
 
     // the `js_env` calls (and `rce_js_env`) run before `authorized_action`
     let now = req.ctx.clock.now_naive();
-    let root_group =
-        match ordb::find_root_outcome_group(pool, Some((kind.db_type(), ctx_id))).await? {
-            Some(g) => g,
-            None => {
-                // write-safety: Rails' rerun finds the root outcome group
-                orw::create_outcome_group(
-                    pool,
-                    Some((kind.db_type(), ctx_id)),
-                    None,
-                    &ctx_name,
-                    None,
-                    None,
-                    root_account_id,
-                    now,
-                )
-                .await?
-            }
-        };
+    let root_group = find_or_create_root_outcome_group(&req, kind.db_type(), ctx_id, &ctx_name, root_account_id).await?;
 
     let fenv = FlagEnv {
         pool,
@@ -1408,7 +1424,6 @@ async fn bank_show_html_inner(
         .await?;
 
     let prefix = kind.url_prefix(ctx_id);
-    let origin = &shell.base_url;
     let mut env = Map::new();
     env.insert("CONTEXT_URL_ROOT".into(), Value::String(prefix.clone()));
     env.insert(

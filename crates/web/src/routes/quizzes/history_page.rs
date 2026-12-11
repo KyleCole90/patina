@@ -1513,7 +1513,7 @@ async fn quizzes_history_page_inner(
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
-    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
     // `flash.now[:notice]` when the quiz no longer applies to the user
     let not_visible_notice = !visible;
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;

@@ -17,7 +17,7 @@ use canvas_db::PgPool;
 use crate::api::Fallback;
 use crate::page::CourseShell;
 
-pub(super) struct ActiveRubricCtx {
+pub(crate) struct ActiveRubricCtx {
     pub assoc: sgdb::SgRubricAssociation,
     pub rubric: sgdb::SgRubric,
     pub assessments_count: i64,
@@ -76,7 +76,7 @@ fn decode_rubric_data(raw: Option<&str>) -> Result<Value, Fallback> {
     }
 }
 
-pub(super) async fn load_active_rubric(
+pub(crate) async fn load_active_rubric(
     req: &crate::page::Req,
     shell: &crate::page::Shell,
     pool: &PgPool,
@@ -125,7 +125,7 @@ pub(super) async fn load_active_rubric(
     }))
 }
 
-pub(super) async fn insert_enhanced_rubrics_env(
+pub(crate) async fn insert_enhanced_rubrics_env(
     env: &mut Map<String, Value>,
     pool: &PgPool,
     a_row: &adb::Assignment,

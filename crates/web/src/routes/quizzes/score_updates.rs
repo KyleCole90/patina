@@ -278,7 +278,7 @@ async fn student_sees_quiz(
     student_cp.read_as_admin = false;
     student_cp.user_is_observer = false;
     student_cp.observer_loaded = true;
-    Ok(quiz_visible_to_user(&l.quiz, &student_cp, Some(student), &q_ovs, &ov_students, &secs)?)
+    Ok(quiz_visible_to_user(pool, &l.quiz, &student_cp, Some(student), &q_ovs, &ov_students, &secs).await?)
 }
 
 // ---------------------------------------------------------------------------

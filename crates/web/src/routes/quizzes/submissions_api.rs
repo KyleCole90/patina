@@ -233,7 +233,7 @@ async fn events_create_action(
                 None | Some(Param::Null) => None,
                 Some(p) => {
                     let jv = param_to_json(p);
-                    serde_json::to_string(&jv).ok()
+                    serde_json::to_string(&jv).ok().map(|j| crate::api::json::escape_html_entities(&j))
                 }
             };
             qdb::insert_quiz_submission_event(
@@ -695,7 +695,7 @@ async fn submissions_index_action(
     } else {
         Vec::new()
     };
-    let visible = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, me, &q_ovs, &ov_students, &student_secs).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp, call.ctx.clock.now_naive()).await?;
 
     let now = call.ctx.clock.now_naive();
@@ -849,7 +849,7 @@ async fn submission_self_action(
     } else {
         Vec::new()
     };
-    let visible = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, me, &q_ovs, &ov_students, &student_secs).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp, call.ctx.clock.now_naive()).await?;
 
     if !rights.submit {
@@ -1065,7 +1065,7 @@ async fn submissions_complete_action(
     } else {
         Vec::new()
     };
-    let visible = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, me, &q_ovs, &ov_students, &student_secs).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp, call.ctx.clock.now_naive()).await?;
 
     // Validation & security checks from `QuizSubmissionService#complete`:
@@ -1981,7 +1981,7 @@ async fn submissions_create_action(
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
-    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
 
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, call.ctx.clock.now_naive()).await?;
@@ -2199,7 +2199,8 @@ async fn submissions_create_action(
         "quiz_version": ver,
         "quiz_data": super::take_page::event_quiz_data(sub_questions, quiz.quiz_data.as_deref()),
     });
-    let ev_data_str = serde_json::to_string(&ev_data).unwrap_or_default();
+    // the json column encodes through `ActiveSupport::JSON`
+    let ev_data_str = crate::api::json::escape_html_entities(&serde_json::to_string(&ev_data).unwrap_or_default());
     let new_attempt = existing.as_ref().map_or(1, |s| s.attempt.unwrap_or(0) + 1);
     let _ = qdb::insert_quiz_submission_event(
         pool,
@@ -2213,7 +2214,7 @@ async fn submissions_create_action(
     )
     .await;
 
-    let _ = qdb::log_asset_user_access(
+    let _ = qdb::log_asset_user_access_level(
         pool,
         me,
         "Course",
@@ -2223,6 +2224,7 @@ async fn submissions_create_action(
         "quizzes",
         "quizzes",
         quiz.title.as_deref(),
+        true,
         now,
     )
     .await;

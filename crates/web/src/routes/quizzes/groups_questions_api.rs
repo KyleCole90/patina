@@ -173,7 +173,7 @@ async fn groups_index_action(
     } else {
         Vec::new()
     };
-    let visible = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, me, &q_ovs, &ov_students, &student_secs).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp, call.ctx.clock.now_naive()).await?;
 
@@ -228,7 +228,7 @@ async fn groups_show_action(
     } else {
         Vec::new()
     };
-    let visible = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, me, &q_ovs, &ov_students, &student_secs).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp, call.ctx.clock.now_naive()).await?;
 

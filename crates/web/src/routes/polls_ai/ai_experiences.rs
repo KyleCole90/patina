@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Env, Outcome, apply_cache_buster, eval_fallback, format_time, is_xhr,
-    llm_base_url_configured, parse_id, wants_json,
+    llm_base_url_configured, wants_json,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Fallback, Param};
@@ -496,7 +496,10 @@ async fn load_course_ctx(
     e: &Env<'_>,
     course_id_raw: &str,
 ) -> Result<Result<CourseCtx, Response>, Fallback> {
-    let course_id = parse_id(course_id_raw)?;
+    // `require_context`: `api_find(Course, params[:course_id])`
+    let Some(course_id) = crate::api::find::course_id(e.call, course_id_raw).await? else {
+        return Ok(Err(e.call.error(ApiError::NotFound)));
+    };
     let Some(course) = db::find_course(e.pool, course_id).await? else {
         return Ok(Err(e.call.error(ApiError::NotFound)));
     };
@@ -1305,7 +1308,8 @@ async fn load_html_course(
     req: &Req,
     course_id_raw: &str,
 ) -> Result<Html, Fallback> {
-    let course_id = parse_id(course_id_raw)?;
+    // `require_context`: `api_find(Course, params[:course_id])`
+    let course_id = crate::api::find::course_id_in(&req.ctx, course_id_raw).await?.ok_or(Fallback::NOT_FOUND)?;
     let shell = Shell::load(req).await?;
     let extra = [
         "manage_assignments_add",

@@ -58,6 +58,8 @@ const SHOW_RIGHTS: &[&'static str] = &[
     "manage_tags_delete",
     "use_student_view",
     "send_messages",
+    "manage_rubrics",
+    "manage_outcomes",
 ];
 
 // ============================================================================
@@ -497,22 +499,8 @@ async fn anon_quizzes_show(req: &Req, cookie: Option<&str>, raw_course: &str, ra
     let Some(course_env) = penv::course_env(pool, course_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-    let fenv = FlagEnv {
-        pool,
-        registry: &req.ctx.app.flags,
-        site_admin_id: site_admin,
-        domain_root_account_id: Some(req.ctx.domain_root_account.id),
-        local: req.ctx.app.test_mode,
-    };
-    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
-        .await?;
-    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?;
-    if fenv.feature_enabled(&root_target, "ams_root_account_integration").await?
-        && fenv.feature_enabled(&course_target, "ams_course_integration").await?
-    {
-        return Err(Fallback("quizzes#show ams_integration_enabled"));
+    if super::ams_page::enabled(req, course_id, course_env.root_account_id).await? {
+        return super::ams_page::render(req, course_id, true).await;
     }
     let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(
@@ -579,14 +567,8 @@ pub(super) async fn quizzes_show_inner(
     let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
         .await?;
 
-    if fenv
-        .feature_enabled(&root_target, "ams_root_account_integration")
-        .await?
-        && fenv
-            .feature_enabled(&course_target, "ams_course_integration")
-            .await?
-    {
-        return Err(Fallback("quizzes#show ams_integration_enabled"));
+    if super::ams_page::enabled(&req, course_id, course_env.root_account_id).await? {
+        return super::ams_page::render(&req, course_id, true).await;
     }
 
     let quiz = match quiz_id {
@@ -620,7 +602,7 @@ pub(super) async fn quizzes_show_inner(
     let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
 
-    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
     let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, req.ctx.clock.now_naive()).await?;
 
     // Authorization check BEFORE any fast path or data exposure.
@@ -651,12 +633,10 @@ pub(super) async fn quizzes_show_inner(
         m.get("is_master_course_child_content") == Some(&json!(true))
             && m.get("restricted_by_master_course") == Some(&json!(true))
     });
-    if fenv
-        .feature_enabled(&course_target, "enhanced_rubrics_assignments")
-        .await?
-    {
-        return Err(Fallback("quizzes#show enhanced_rubrics"));
-    }
+    // `Rubric.enhanced_rubrics_assignments_enabled?(@context)`
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin)).await?;
+    let enhanced_rubrics = fenv.feature_enabled(&site_admin_target, "enhanced_rubrics_assignments").await?
+        && fenv.feature_enabled(&course_target, "enhanced_rubrics").await?;
 
     let now = req.ctx.clock.now_naive();
     let in_module_set = qdb::quiz_ids_in_modules(pool, course_id, &[quiz.id]).await?;
@@ -1210,6 +1190,13 @@ pub(super) async fn quizzes_show_inner(
         .await?;
     }
 
+    if enhanced_rubrics {
+        if let Some(aid) = quiz.assignment_id {
+            // `enhanced_rubrics_assignments_js_env(@assignment)`
+            insert_enhanced_rubrics_env(&req, &shell, &ctx, &fenv, &course_env, aid, &mut env).await?;
+        }
+    }
+
     // `show.html.erb:19`
     if mode == ShowMode::Show {
         env.insert(
@@ -1473,6 +1460,7 @@ pub(super) async fn quizzes_show_inner(
         me,
         now,
         csrf: &csrf,
+        enhanced_rubrics,
     })
     };
     let right_side = if mode == ShowMode::Show { right_side } else { None };
@@ -1679,6 +1667,8 @@ struct ShowContentArgs<'a> {
     me: i64,
     now: NaiveDateTime,
     csrf: &'a str,
+    /// `Rubric.enhanced_rubrics_assignments_enabled?(@context)`
+    enhanced_rubrics: bool,
 }
 
 pub(super) fn link_to_take_quiz(
@@ -1809,7 +1799,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                  <ul id=\"toolbar-1\" class=\"al-options\" role=\"menu\" tabindex=\"0\" aria-hidden=\"true\" aria-expanded=\"false\">\n",
             );
             if a.rights.update {
-                if let Some(aid) = q.assignment_id {
+                if let Some(aid) = q.assignment_id.filter(|_| !a.enhanced_rubrics) {
                     let _ = write!(
                         out,
                         "<li role=\"presentation\">\n\
@@ -2140,7 +2130,11 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
 
     out.push_str(&prefetch_assignment_external_tools(cid));
 
-    out.push_str("<div id=\"module_sequence_footer\"></div>\n</div>\n");
+    out.push_str("<div id=\"module_sequence_footer\"></div>\n");
+    if a.rights.update && a.quiz.assignment_id.is_some() && a.enhanced_rubrics {
+        out.push_str("<div id=\"enhanced-rubric-assignment-edit-mount-point\"></div>\n");
+    }
+    out.push_str("</div>\n");
     out
 }
 
@@ -2580,7 +2574,7 @@ async fn submission_versions_inner(
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
-    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
     let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, req.ctx.clock.now_naive()).await?;
 
     if !rights.read {
@@ -2910,4 +2904,52 @@ pub(super) fn redirect_with_flash(
     let mut res = crate::redirect::found(loc);
     res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
     Ok(res)
+}
+
+/// `enhanced_rubrics_assignments_js_env(@assignment)` for the quiz's
+/// assignment, then `enhanced_rubrics_context_js_env(assignment)`: a quiz
+/// isn't a self-assessment type.
+async fn insert_enhanced_rubrics_env(
+    req: &Req,
+    shell: &Shell,
+    ctx: &CourseShell,
+    fenv: &FlagEnv<'_>,
+    course_env: &penv::CourseEnvRow,
+    aid: i64,
+    env: &mut Map<String, Value>,
+) -> Result<(), Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let course_id = ctx.course.id;
+    let Some(a_row) = canvas_db::serializer_assignment_rows::assignments(pool, &[aid]).await?.into_iter().next() else {
+        return Ok(());
+    };
+    let course_target = Target::existing(fenv, ContextRef::Course(course_id)).await?;
+    let root_target = Target::existing(fenv, ContextRef::Account(course_env.root_account_id)).await?;
+    let active = crate::routes::assignments::rubric_views::load_active_rubric(req, shell, pool, ctx, course_id, aid).await?;
+    env.insert("ASSIGNMENT_ID".into(), json!(aid));
+    let ai_rubrics = fenv.feature_enabled(&course_target, "ai_rubrics").await?;
+    crate::routes::assignments::rubric_views::insert_enhanced_rubrics_env(
+        env,
+        pool,
+        &a_row,
+        active.as_ref(),
+        req.ctx.clock.now_naive(),
+        ai_rubrics,
+        false,
+    )
+    .await?;
+    let mastery_scales = fenv.feature_enabled(&root_target, "account_level_mastery_scales").await?;
+    env.insert("ACCOUNT_LEVEL_MASTERY_SCALES".into(), json!(mastery_scales));
+    env.insert("COURSE_ID".into(), json!(course_id));
+    let root_group = super::question_banks::root_outcome_group_json(
+        req,
+        "Course",
+        course_id,
+        course_env.name.as_deref().unwrap_or(""),
+        course_env.root_account_id,
+        ctx.can("manage_outcomes"),
+    )
+    .await?;
+    env.insert("ROOT_OUTCOME_GROUP".into(), root_group);
+    Ok(())
 }

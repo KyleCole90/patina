@@ -143,7 +143,7 @@ async fn overrides_action(
                 .get(&q.id)
                 .map(|idxs| idxs.iter().map(|&i| &all_ovs[i]).collect())
                 .unwrap_or_default();
-            if quiz_visible_to_user(q, &cp, me, &q_ovs, &ov_students, &student_secs)? {
+            if quiz_visible_to_user(pool, q, &cp, me, &q_ovs, &ov_students, &student_secs).await? {
                 visible.push((q, q_ovs));
             }
         }
@@ -395,13 +395,13 @@ async fn all_quizzes_action(call: Call, raw_course_id: String, lang: Option<Stri
             .get(&q.id)
             .map(|idxs| idxs.iter().map(|&i| &all_ovs[i]).collect())
             .unwrap_or_default();
-        if quiz_visible_to_user(q, &cp, me, &q_ovs, &ov_students, &student_secs)? {
+        if quiz_visible_to_user(pool, q, &cp, me, &q_ovs, &ov_students, &student_secs).await? {
             visible.push(AllQuizItem::Classic(q, q_ovs));
         }
     }
     for nq in &new_quizzes {
         let nq_ovs = ovs_by_asg.get(&nq.id).cloned().unwrap_or_default();
-        if new_quiz_visible_to_user(nq, &cp, me, &nq_ovs, &ov_students, &student_secs)? {
+        if new_quiz_visible_to_user(pool, nq, &cp, me, &nq_ovs, &ov_students, &student_secs).await? {
             visible.push(AllQuizItem::NewQuiz(nq, nq_ovs));
         }
     }

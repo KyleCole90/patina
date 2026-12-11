@@ -160,7 +160,7 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers:
     let q_ovs: Vec<&qdb::QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
-    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
     let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, now).await?;
     if !rights.read_statistics {
         return quiz_unauthorized(&req, &shell, ctx, &headers, course_env.is_public.unwrap_or(false).then(|| course_env.name.clone().unwrap_or_default()), Map::new()).await;
@@ -386,7 +386,7 @@ async fn submission_html_inner(
     let q_ovs: Vec<&qdb::QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
-    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
     let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, now).await?;
 
     let current_quiz_ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;

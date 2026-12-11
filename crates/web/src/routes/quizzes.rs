@@ -2,6 +2,7 @@
 //! quiz submissions, quiz submission questions, events, statistics, reports,
 //! extensions, IP filters, assignment overrides, and quiz HTML pages.
 
+mod ams_page;
 mod answer_serializers;
 mod classic_writes;
 pub mod common;

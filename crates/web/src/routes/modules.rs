@@ -9,6 +9,8 @@ mod add_item;
 pub(crate) use add_item::tool_from_url_simple;
 mod api_items;
 pub(crate) use api_items::sequence_items_by_asset_id;
+pub(crate) use api_items::destroy_tag_db;
+pub(crate) use course_paces::deletes_need_rails;
 mod api_items_writes;
 mod api_modules;
 mod api_modules_writes;

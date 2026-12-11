@@ -26,7 +26,7 @@ mod slm;
 mod peer_assign;
 mod peer_review_crud;
 mod resource_links;
-mod rubric_views;
+pub(crate) mod rubric_views;
 mod submittable;
 mod unregistered;
 mod web_actions;

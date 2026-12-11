@@ -45,13 +45,24 @@ pub async fn after_save(
     quiz_id: i64,
     now: NaiveDateTime,
 ) -> Result<RowAttrs, sqlx::Error> {
+    after_save_leading(pool, before, quiz_id, now, &[]).await
+}
+
+/// [`after_save`] with `leading` attributes first in the version yaml.
+pub async fn after_save_leading(
+    pool: &PgPool,
+    before: Option<&RowAttrs>,
+    quiz_id: i64,
+    now: NaiveDateTime,
+    leading: &[&str],
+) -> Result<RowAttrs, sqlx::Error> {
     if let Some(b) = before {
         set_last_assignment_id(pool, b).await?;
     }
     let after = snapshot(pool, quiz_id).await?;
     let yaml = match before {
         Some(b) if b.same_except_updated_at(&after) => return Ok(after),
-        Some(_) => after.version_yaml(&[]),
+        Some(_) => after.version_yaml(leading),
         None => after.new_record_version_yaml(),
     };
     crate::quizzes_store::insert_quiz_version(pool, quiz_id, &yaml, now).await?;

@@ -335,7 +335,7 @@ async fn index_action(
             .get(&q.id)
             .map(|idxs| idxs.iter().map(|&i| &all_ovs[i]).collect())
             .unwrap_or_default();
-        if quiz_visible_to_user(q, &cp, me, &q_ovs, &ov_students, &student_secs)? {
+        if quiz_visible_to_user(pool, q, &cp, me, &q_ovs, &ov_students, &student_secs).await? {
             visible.push((q, q_ovs));
         }
     }
@@ -1082,7 +1082,7 @@ async fn show_action(
     };
 
     // `before_action :check_differentiated_assignments`
-    let visible = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, me, &q_ovs, &ov_students, &student_secs).await?;
     if me.is_some() && !visible {
         return Ok(unauthorized(&call));
     }
@@ -1859,15 +1859,7 @@ async fn destroy_action(
         return Ok(unauthorized(&call));
     }
 
-    // If in modules, or has linked assignment submissions, let Rails handle cascading destroy callbacks
-    let mod_ids = qdb::quiz_ids_in_modules(pool, course.id, &[quiz.id]).await?;
-    if mod_ids.contains(&quiz.id) {
-        return Err(Fallback("quizzes_api destroy module item"));
-    }
     let has_subs = qdb::quiz_has_student_submissions(pool, quiz.id).await?;
-    if quiz.assignment_id.is_some() && has_subs {
-        return Err(Fallback("quizzes_api destroy linked assignment with submissions"));
-    }
     // `for_assignment? && !assignment.deleted?`: (id, assignment group)
     let mut live_asg = None;
     if let Some(aid) = quiz.assignment_id {
@@ -1876,21 +1868,13 @@ async fn destroy_action(
             .map(|a| (a.id, a.assignment_group_id));
     }
     if let Some((aid, _)) = live_asg {
-        // `assignment.destroy` cascades only through what `destroy_assignment_saves` covers
-        if canvas_db::assignments_store::assignment_has_links_besides_quiz(pool, aid, quiz.id).await?
-            || canvas_db::assignments_store::assignment_grading_rubric_association_active(pool, aid).await?
-            || canvas_db::assignments_store::assignment_has_conditional_release_rows(pool, aid).await?
-        {
-            return Err(Fallback("quizzes_api destroy linked assignment cascade"));
-        }
-        // its version yaml, before the quiz's save writes anything
-        canvas_db::assignment_versions::load_attrs(pool, aid)
-            .await
-            .map_err(|_| Fallback("assignment destroy version yaml"))?;
+        super::common::guard_quiz_assignment_destroy(pool, aid, quiz.id).await?;
     }
+    let tags = super::common::QuizTagsDestroy::plan(&call, course.id, quiz.id).await?;
 
     let now = call.ctx.clock.now_naive();
-    qdb::soft_delete_quiz(pool, quiz.id, now).await?;
+    tags.run(&call, now).await?;
+    qdb::soft_delete_quiz(pool, quiz.id, now, &["context_id", "id", "workflow_state", "deleted_at"]).await.map_err(Fallback::after_write)?;
     crate::master_courses::mark_downstream_if_child(
         pool,
         "Quizzes::Quiz",
@@ -1904,17 +1888,7 @@ async fn destroy_action(
     .await?;
     if let Some((aid, group_id)) = live_asg {
         // `Quizzes::Quiz#destroy` -> `assignment.destroy`
-        crate::routes::assignments::api_crud::destroy_assignment_saves(
-            &call,
-            course.id,
-            course.root_account_id,
-            aid,
-            group_id,
-            super::index_page::QUIZ_ASSIGNMENT_VERSION_LEAD,
-            now,
-        )
-        .await
-        .map_err(crate::api::Fallback::after_write)?;
+        super::common::destroy_quiz_assignment(&call, course.id, course.root_account_id, aid, group_id, now).await?;
     }
     quiz.workflow_state = "deleted".into();
     quiz.deleted_at = Some(now);
@@ -2113,7 +2087,7 @@ async fn validate_access_code_action(
     } else {
         Vec::new()
     };
-    let visible = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &student_secs)?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, me, &q_ovs, &ov_students, &student_secs).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp, call.ctx.clock.now_naive()).await?;
 

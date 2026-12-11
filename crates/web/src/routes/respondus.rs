@@ -57,6 +57,16 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn soap_endpoint(State(app): State<AppState>, req: Request) -> Response {
+    // `Middleware#call`: with the plugin off the request goes on to Rails'
+    // router, which has no route for it
+    match plugin_enabled(app.db.default_pool()).await {
+        Ok(true) => {}
+        Ok(false) => return super::chrome::routing_not_found_route(State(app), req).await,
+        Err(f) => {
+            let (parts, body) = req.into_parts();
+            return crate::proxy::forward_parts(&app, parts, body, f.0).await;
+        }
+    }
     let (parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
         return crate::proxy::forward_parts(&app, parts, Body::empty(), "respondus body too large").await;
@@ -90,9 +100,6 @@ async fn plugin_enabled(pool: &canvas_db::PgPool) -> Result<bool, Fallback> {
 async fn serve(app: &AppState, parts: &axum::http::request::Parts, body: &[u8]) -> Result<Response, Fallback> {
     let (clock, root) = crate::ctx::middleware_root(app, &parts.headers).await?;
     let pool = app.db.default_pool();
-    if !plugin_enabled(pool).await? {
-        return Err(Fallback("respondus plugin disabled"));
-    }
     // `Soap4r::Middleware#handle`
     if parts.method != Method::POST {
         let mut res = StatusCode::METHOD_NOT_ALLOWED.into_response();

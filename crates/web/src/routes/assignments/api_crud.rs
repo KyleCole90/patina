@@ -4534,7 +4534,7 @@ pub(super) async fn destroy_cascade(
     }
     if let Some(quiz_id) = sole_quiz {
         // its own `assignment.destroy` is skipped: the assignment is already deleted
-        canvas_db::quizzes_store::soft_delete_quiz(pool, quiz_id, now).await?;
+        canvas_db::quizzes_store::soft_delete_quiz(pool, quiz_id, now, &[]).await?;
     }
     Ok(())
 }

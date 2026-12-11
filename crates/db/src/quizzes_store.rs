@@ -224,11 +224,14 @@ pub async fn insert_quiz_version(
     .map(drop)
 }
 
-/// Soft-delete a quiz (`workflow_state = 'deleted'`, `deleted_at = now`).
+/// Soft-delete a quiz (`workflow_state = 'deleted'`, `deleted_at = now`), its
+/// `after_save :touch_context` and version. `leading`: the attributes the
+/// caller's Rails object had loaded first, which lead the version yaml.
 pub async fn soft_delete_quiz(
     pool: &PgPool,
     quiz_id: i64,
     now: NaiveDateTime,
+    leading: &[&str],
 ) -> Result<(), sqlx::Error> {
     let before = crate::quiz_versions::snapshot(pool, quiz_id).await?;
     sqlx::query(
@@ -240,8 +243,34 @@ pub async fn soft_delete_quiz(
     .bind(now)
     .execute(pool)
     .await?;
-    crate::quiz_versions::after_save(pool, Some(&before), quiz_id, now).await?;
+    crate::quiz_versions::after_save_leading(pool, Some(&before), quiz_id, now, leading).await?;
+    sqlx::query(
+        "UPDATE public.courses SET updated_at = $2 \
+         WHERE id = (SELECT context_id FROM public.quizzes WHERE id = $1 AND context_type = 'Course')",
+    )
+    .bind(quiz_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
     Ok(())
+}
+
+/// `ContentTag.delete_for(quiz)`'s rows: those whose content or context is
+/// the quiz, as `(id, context side, workflow_state, tag_type)`, by id.
+pub async fn quiz_delete_for_tags(
+    pool: &PgPool,
+    quiz_id: i64,
+) -> Result<Vec<(i64, bool, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, NOT (content_type = 'Quizzes::Quiz' AND content_id = $1), workflow_state, tag_type \
+         FROM public.content_tags \
+         WHERE (content_type = 'Quizzes::Quiz' AND content_id = $1) \
+            OR (context_type = 'Quizzes::Quiz' AND context_id = $1) \
+         ORDER BY id",
+    )
+    .bind(quiz_id)
+    .fetch_all(pool)
+    .await
 }
 
 /// Row from `public.quiz_groups`.
@@ -1727,6 +1756,30 @@ pub async fn log_asset_user_access(
     display_name: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    log_asset_user_access_level(
+        pool, user_id, context_type, context_id, root_account_id, asset_code, asset_category,
+        asset_group_code, display_name, false, now,
+    )
+    .await
+}
+
+/// [`log_asset_user_access`] at the `"participate"` level when `participate`:
+/// `log_action` bumps both scores and sets `action_level`.
+#[allow(clippy::too_many_arguments)]
+// write-safety: deferred until Rust answers (`asset_access::after_answer`)
+pub async fn log_asset_user_access_level(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_category: &str,
+    asset_group_code: &str,
+    display_name: Option<&str>,
+    participate: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     let pool = pool.clone();
     let context_type = context_type.to_owned();
     let asset_code = asset_code.to_owned();
@@ -1761,23 +1814,28 @@ pub async fn log_asset_user_access(
             sqlx::query(
                 "UPDATE public.asset_user_accesses \
                  SET view_score = $2, last_access = $3, updated_at = $3, \
-                     membership_type = COALESCE(membership_type, $4) \
+                     membership_type = COALESCE(membership_type, $4), \
+                     participate_score = CASE WHEN $5 THEN COALESCE(participate_score, 0) + 1 ELSE participate_score END, \
+                     action_level = CASE WHEN $5 THEN 'participate' ELSE action_level END \
                  WHERE id = $1",
             )
             .bind(id)
             .bind(view_score.unwrap_or(0.0) + 1.0)
             .bind(now)
             .bind(membership_type.as_deref())
+            .bind(participate)
             .execute(pool)
             .await
-            .map(|_| crate::asset_access::record(id, false))
+            .map(|_| crate::asset_access::record(id, participate))
         } else {
             sqlx::query_scalar::<_, i64>(
                 "INSERT INTO public.asset_user_accesses \
                  (asset_code, asset_group_code, user_id, context_id, context_type, \
                   last_access, created_at, updated_at, asset_category, view_score, \
-                  action_level, display_name, root_account_id, membership_type) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9, $10) RETURNING id",
+                  action_level, display_name, root_account_id, membership_type, participate_score) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, \
+                   CASE WHEN $11 THEN 'participate' ELSE 'view' END, $8, $9, $10, \
+                   CASE WHEN $11 THEN 1.0 END) RETURNING id",
             )
             .bind(asset_code)
             .bind(asset_group_code)
@@ -1789,9 +1847,10 @@ pub async fn log_asset_user_access(
             .bind(crate::asset_access::display_name(asset_code, display_name))
             .bind(root_account_id)
             .bind(membership_type.as_deref())
+            .bind(participate)
             .fetch_one(pool)
             .await
-            .map(|id| crate::asset_access::record(id, false))
+            .map(|id| crate::asset_access::record(id, participate))
         }
     })
     .await
@@ -2189,6 +2248,28 @@ pub async fn override_current_student_ids(
         out.entry(oid).or_default().push(uid);
     }
     Ok(out)
+}
+
+/// `modules_without_overrides?`: a live module holding the item
+/// (`context_module_tags`) has no active override.
+pub async fn in_module_without_overrides(
+    pool: &PgPool,
+    content_type: &str,
+    content_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.content_tags ct \
+           JOIN public.context_modules cm ON cm.id = ct.context_module_id AND cm.workflow_state <> 'deleted' \
+           WHERE ct.tag_type = 'context_module' AND ct.content_type = $1 AND ct.content_id = $2 \
+             AND ct.workflow_state <> 'deleted' \
+             AND NOT EXISTS (SELECT 1 FROM public.assignment_overrides ao \
+               WHERE ao.context_module_id = cm.id AND ao.workflow_state = 'active'))",
+    )
+    .bind(content_type)
+    .bind(content_id)
+    .fetch_one(pool)
+    .await
 }
 
 pub async fn quiz_has_module_overrides(
@@ -4658,7 +4739,8 @@ pub async fn start_preview_quiz_submission(
     .bind(code)
     .bind(quiz_version)
     .bind(quiz_data_yaml)
-    .bind(empty)
+    // a new record's `submission_data = {}` serializes as a plain Hash
+    .bind("--- {}\n")
     .bind(quiz_points_possible)
     .bind(validation_token)
     .bind(now)

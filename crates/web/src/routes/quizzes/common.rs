@@ -500,8 +500,46 @@ pub fn overrides_grant_visibility_to_user(
         || (matched_adhoc && !unassigned_adhoc))
 }
 
+/// `visible_to_user?` when the item's modules carry overrides: `visible_to_everyone`
+/// (`course_overrides? || (!only_visible_to_overrides && modules_without_overrides?)`),
+/// else `DifferentiableAssignment.filter` over the visibility service's SQL.
+async fn module_override_visible(
+    pool: &canvas_db::PgPool,
+    cp: &CoursePerms,
+    me: Option<i64>,
+    overrides: &[&QuizOverrideRow],
+    only_visible_to_overrides: bool,
+    item: (&str, i64),
+    course_id: i64,
+) -> Result<bool, Fallback> {
+    let course_override = overrides.iter().any(|o| o.context_module_id.is_none() && o.set_type == "Course");
+    if course_override
+        || (!only_visible_to_overrides
+            && qdb::in_module_without_overrides(pool, item.0, item.1).await.map_err(crate::api::raised::db_err)?)
+    {
+        return Ok(true);
+    }
+    let Some(uid) = me else {
+        return Ok(false);
+    };
+    let mut user_ids = vec![uid];
+    if cp.user_is_observer {
+        if cp.observed_student_ids.is_empty() {
+            return Ok(true);
+        }
+        user_ids.extend(&cp.observed_student_ids);
+    }
+    let visible = if item.0 == "Quizzes::Quiz" {
+        canvas_db::modules_rows::visible_quiz_ids_for_students(pool, course_id, &user_ids).await
+    } else {
+        canvas_db::modules_rows::visible_assignment_ids_for_students(pool, course_id, &user_ids).await
+    };
+    Ok(visible.map_err(crate::api::raised::db_err)?.contains(&item.1))
+}
+
 /// Evaluate `Quizzes::Quiz#visible_to_user?(user)` for a single quiz.
-pub fn quiz_visible_to_user(
+pub async fn quiz_visible_to_user(
+    pool: &canvas_db::PgPool,
     quiz: &QuizRow,
     cp: &CoursePerms,
     me: Option<i64>,
@@ -513,7 +551,9 @@ pub fn quiz_visible_to_user(
         return Ok(true);
     }
     if overrides.iter().any(|o| o.context_module_id.is_some()) {
-        return Err(Fallback("quiz module overrides visibility"));
+        let item = ("Quizzes::Quiz", quiz.id);
+        return module_override_visible(pool, cp, me, overrides, quiz.only_visible_to_overrides, item, quiz.context_id)
+            .await;
     }
     if !quiz.only_visible_to_overrides {
         return Ok(true);
@@ -549,7 +589,8 @@ pub fn quiz_visible_to_user(
 }
 
 /// Evaluate `Assignment#visible_to_user?(user)` for a New Quiz assignment.
-pub fn new_quiz_visible_to_user(
+pub async fn new_quiz_visible_to_user(
+    pool: &canvas_db::PgPool,
     asg: &NewQuizFullRow,
     cp: &CoursePerms,
     me: Option<i64>,
@@ -561,7 +602,9 @@ pub fn new_quiz_visible_to_user(
         return Ok(true);
     }
     if overrides.iter().any(|o| o.context_module_id.is_some()) {
-        return Err(Fallback("new quiz module overrides visibility"));
+        let item = ("Assignment", asg.id);
+        return module_override_visible(pool, cp, me, overrides, asg.only_visible_to_overrides, item, asg.context_id)
+            .await;
     }
     if !asg.only_visible_to_overrides {
         return Ok(true);
@@ -2689,4 +2732,102 @@ pub fn time_with_zone_in(zone: &crate::routes::calendar::tz::CalTz, dt: NaiveDat
             (YamlValue::Str("time".into()), local_t),
         ],
     }
+}
+
+/// `Quizzes::Quiz#destroy`'s `ContentTag.delete_for(self)`, checked before
+/// any write: the quiz's active module items, each destroyed like
+/// `ContentTag#destroy` (`destroy_tag_db`).
+pub(super) struct QuizTagsDestroy {
+    course: canvas_db::modules_rows::CourseRow,
+    tags: Vec<canvas_db::modules_rows::ContentTagRow>,
+}
+
+impl QuizTagsDestroy {
+    pub(super) async fn plan(call: &Call, course_id: i64, quiz_id: i64) -> Result<QuizTagsDestroy, Fallback> {
+        use canvas_db::modules_rows as mdb;
+        let pool = call.ctx.app.db.default_pool();
+        let rows = canvas_db::quizzes_store::quiz_delete_for_tags(pool, quiz_id).await?;
+        // a deleted tag's destroy reruns its `after_save`s without an update;
+        // a tag whose context is the quiz isn't a module item
+        if rows.iter().any(|(_, ctx_side, ws, tt)| *ctx_side || ws == "deleted" || tt.as_deref() != Some("context_module")) {
+            return Err(Fallback("quiz destroy tags besides active module items"));
+        }
+        let course = mdb::find_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+        let mut tags = mdb::content_tags_by_ids(pool, &ids).await?;
+        tags.sort_by_key(|t| t.id);
+        if !ids.is_empty() {
+            if crate::routes::modules::deletes_need_rails(pool, &course, &ids).await? {
+                return Err(Fallback("content_tag destroy paced assignment overrides"));
+            }
+            let cm_ids: Vec<i64> = tags.iter().filter_map(|t| t.context_module_id).collect();
+            let mods = mdb::context_modules_by_ids(pool, &cm_ids).await?;
+            for t in &tags {
+                let cm = t.context_module_id.and_then(|id| mods.iter().find(|m| m.id == id)).ok_or(Fallback::NOT_FOUND)?;
+                mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+                    .map_err(crate::api::raised::stored_yaml)?;
+            }
+        }
+        Ok(QuizTagsDestroy { course, tags })
+    }
+
+    pub(super) async fn run(&self, call: &Call, now: NaiveDateTime) -> Result<(), Fallback> {
+        let me = call.ctx.login.as_ref().map(|l| l.user.id);
+        for (i, tag) in self.tags.iter().enumerate() {
+            let cm_id = tag.context_module_id.ok_or(Fallback::AFTER_WRITE)?;
+            crate::routes::modules::destroy_tag_db(call, &self.course, cm_id, tag, me, now)
+                .await
+                .map_err(|f| if i == 0 { f } else { Fallback::after_write(f) })?;
+        }
+        Ok(())
+    }
+}
+
+/// `assignment.destroy` from `Quizzes::Quiz#destroy`, checked before any
+/// write: links besides the quiz (`each_submission_type`, `ContentTag.delete_for`)
+/// and an active grading rubric association still go to Rails.
+pub(super) async fn guard_quiz_assignment_destroy(pool: &canvas_db::PgPool, aid: i64, quiz_id: i64) -> Result<(), Fallback> {
+    use canvas_db::assignments_store as adb;
+    if adb::assignment_has_links_besides_quiz(pool, aid, quiz_id).await?
+        || adb::assignment_grading_rubric_association_active(pool, aid).await?
+    {
+        return Err(Fallback("quiz destroy assignment links or rubric association"));
+    }
+    // its version yaml, before the quiz's save writes anything
+    canvas_db::assignment_versions::load_attrs(pool, aid)
+        .await
+        .map_err(|_| Fallback("assignment destroy version yaml"))?;
+    Ok(())
+}
+
+/// `Quizzes::Quiz#destroy`'s `assignment.destroy`, after the quiz's save.
+/// Its score recompute runs outside the request's other saves, so the
+/// inline statistics see the recomputed scores.
+pub(super) async fn destroy_quiz_assignment(
+    call: &Call,
+    course_id: i64,
+    root_account_id: i64,
+    aid: i64,
+    group_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::assignments_store as adb;
+    let pool = call.ctx.app.db.default_pool();
+    adb::destroy_assignment_conditional_release(pool, aid, now).await.map_err(Fallback::after_write)?;
+    adb::destroy_assignment_extra_cascades(pool, aid, now).await.map_err(Fallback::after_write)?;
+    crate::routes::assignments::api_crud::destroy_assignment_saves(
+        call,
+        course_id,
+        root_account_id,
+        aid,
+        group_id,
+        super::index_page::QUIZ_ASSIGNMENT_VERSION_LEAD,
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    if call.ctx.app.test_mode && adb::course_has_student_enrollments(pool, course_id).await.map_err(Fallback::after_write)? {
+        canvas_db::score_statistics::update(pool, course_id, now).await.map_err(Fallback::after_write)?;
+    }
+    Ok(())
 }

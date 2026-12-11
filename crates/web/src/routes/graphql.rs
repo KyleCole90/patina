@@ -12,6 +12,7 @@
 mod doc;
 mod exec;
 mod helpers;
+pub(crate) use helpers::ruby_inspect;
 pub(crate) mod raised;
 mod variables;
 mod introspection;

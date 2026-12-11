@@ -13,7 +13,6 @@ use axum::Router;
 use axum::extract::Request;
 use axum::http::{HeaderValue, header};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_db::PgPool;
 use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Env as FlagEnv, EvalError, Target};
@@ -200,11 +199,10 @@ pub(super) fn eval_fallback(e: EvalError) -> Fallback {
     crate::api::raised::db_err(e)
 }
 
+/// `Model.find(raw)` (`require_poll`, `poll_sessions.find`, ...): a raw id
+/// no row can have reads as [`crate::api::find::NO_ROW`], the 404.
 pub(super) fn parse_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(id) = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw)) else {
-        return Err(Fallback("non-numeric id"));
-    };
-    Ok(id)
+    Ok(crate::api::find::find_id(raw)?.unwrap_or(crate::api::find::NO_ROW))
 }
 
 pub(super) fn accepts_jsonapi(req: &Request) -> bool {
