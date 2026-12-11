@@ -22,6 +22,7 @@ use crate::api::{self, ApiError, Call, Fallback};
 use crate::page::{self, Page, Req, Shell, assets};
 use crate::redirect::html_escape;
 
+mod atom;
 mod feeds;
 mod password_reset;
 mod public_feeds_w16;

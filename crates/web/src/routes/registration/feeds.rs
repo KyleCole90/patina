@@ -1,11 +1,10 @@
 //! `announcements#public_feed`: the Atom feed behind an enrollment's code.
 
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 
+use super::atom::{self, Entry};
 use crate::AppState;
-use crate::routes::calendar::tz::CalTz;
 use crate::api::{Call, Fallback};
 use crate::page::feed_problem::{self, Problem, Refused};
 
@@ -80,16 +79,10 @@ async fn announcements_feed_action(
         .map_err(crate::api::raised::db_err)?;
 
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
-    let stamp = |t: chrono::NaiveDateTime| crate::page::env_helpers::iso8601_in(&zone, t);
     let link = format!("{}/courses/{}/announcements", call.origin, e.course_id);
-    let course_name = e.course_name.clone().ok_or(Fallback("announcements feed course without a name"))?;
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n  <author>\n    <name>canvas-lms</name>\n  </author>\n",
-    );
-    out.push_str(&format!("  <id>{}</id>\n", xml_text(&link)?));
-    out.push_str(&format!("  <link href=\"{}\" rel=\"self\"/>\n", xml_attr(&link)?));
-    out.push_str(&format!("  <title>{}</title>\n", xml_text(&format!("{course_name} Announcements Feed"))?));
-    out.push_str(&format!("  <updated>{}</updated>\n", stamp(now)));
+    // `t("%{course} Announcements Feed", course: nil)` prints the nil as ""
+    let course_name = e.course_name.clone().unwrap_or_default();
+    let mut entries = Vec::new();
     for a in &items {
         let visible = a.user_id == Some(e.user_id)
             || (read
@@ -97,41 +90,20 @@ async fn announcements_feed_action(
         if !visible {
             continue;
         }
-        let author = if a.author_exists {
-            a.author_name.clone().ok_or(Fallback("announcements feed author without a name"))?
-        } else {
-            "No Author".to_string()
-        };
-        let id = format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(a.created_at).format("%Y-%m-%d"), a.id);
-        let href = format!("http://{host}/courses/{}/discussion_topics/{}", e.course_id, a.id);
-        let title = format!("Announcement: {}", a.title.as_deref().unwrap_or(""));
-        out.push_str("  <entry>\n    <author>\n");
-        out.push_str(&format!("      <name>{}</name>\n    </author>\n", xml_text(&author)?));
-        out.push_str(&format!("    <content type=\"html\">{}</content>\n", xml_text(a.message.as_deref().unwrap_or(""))?));
-        out.push_str(&format!("    <id>{}</id>\n", xml_text(&id)?));
-        out.push_str(&format!("    <link href=\"{}\"/>\n", xml_attr(&href)?));
-        out.push_str(&format!("    <published>{}</published>\n", stamp(a.created_at)));
-        out.push_str(&format!("    <title>{}</title>\n", xml_text(&title)?));
-        out.push_str(&format!("    <updated>{}</updated>\n", stamp(a.updated_at)));
-        out.push_str(&format!("    <dc:date>{}</dc:date>\n  </entry>\n", stamp(a.updated_at)));
+        entries.push(Entry {
+            title: format!("Announcement: {}", a.title.as_deref().unwrap_or("")),
+            author: if a.author_exists { a.author_name.clone() } else { Some("No Author".to_string()) },
+            content: Some(a.message.clone().unwrap_or_default()),
+            id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(a.created_at).format("%Y-%m-%d"), a.id),
+            link: format!("http://{host}/courses/{}/discussion_topics/{}", e.course_id, a.id),
+            published: a.created_at,
+            updated: a.updated_at,
+            utc: false,
+        });
     }
-    out.push_str(&format!("  <dc:date>{}</dc:date>\n</feed>\n", stamp(now)));
-    let mut res = out.into_response();
-    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/atom+xml; charset=utf-8"));
-    // AnnouncementsController runs `cache_buster`.
-    Ok(Ok(crate::routes::auth::login_redirect::no_cache(res)))
-}
-
-/// libxml's text escaping; control characters it writes as references are refused.
-fn xml_text(s: &str) -> Result<String, Fallback> {
-    if s.chars().any(|c| (c as u32) < 0x20 && c != '\n' && c != '\t') {
-        return Err(Fallback("Atom feed control character"));
-    }
-    Ok(s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
-}
-
-fn xml_attr(s: &str) -> Result<String, Fallback> {
-    Ok(xml_text(s)?.replace('"', "&quot;"))
+    let title = format!("{course_name} Announcements Feed");
+    let feed = atom::Feed { title: &title, link: &link, id: None, now, zone: &zone };
+    Ok(Ok(atom::response(atom::render_xml(&feed, &entries)?)))
 }
 
 fn test_host_from(app: &AppState, req: &Request) -> Option<String> {
@@ -226,21 +198,8 @@ async fn groups_feed_action(
     };
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
     let now = call.ctx.clock.now_naive();
-    let stamp = |t: NaiveDateTime| crate::page::env_helpers::iso8601_in(&zone, t);
 
-    struct AtomEntry {
-        /// `CalendarEvent#to_atom` passes `.utc` times: `Z` in any zone.
-        utc: bool,
-        updated_at: NaiveDateTime,
-        published: NaiveDateTime,
-        author: String,
-        content: String,
-        id: String,
-        link: String,
-        title: String,
-    }
-
-    let mut entries: Vec<AtomEntry> = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
 
     for ev in fdb::group_feed_calendar_events(pool, group.id).await? {
         // `datetime_string` and the `strftime`s print in `Time.zone`
@@ -260,12 +219,12 @@ async fn groups_feed_action(
             .unwrap_or_default();
         let month = ev.start_at.map(|s| local(s).format("%m").to_string()).unwrap_or_default();
         let year = ev.start_at.map(|s| local(s).format("%Y").to_string()).unwrap_or_default();
-        entries.push(AtomEntry {
+        entries.push(Entry {
             utc: true,
-            updated_at: ev.updated_at,
+            updated: ev.updated_at,
             published: ev.created_at,
-            author: gname.clone(),
-            content: format!("{dt_str}<br/>{desc}"),
+            author: Some(gname.clone()),
+            content: Some(format!("{dt_str}<br/>{desc}")),
             id: format!(
                 "tag:{host},{}:/calendar_events/calendar_event_{}_{start_part}_{end_part}",
                 zone.utc_to_local(ev.created_at).format("%Y-%m-%d"),
@@ -288,22 +247,18 @@ async fn groups_feed_action(
         {
             return Err(Fallback("groups feed locked or differentiated topic"));
         }
-        let author = if dt.author_exists {
-            dt.author_name.clone().ok_or(Fallback("groups feed topic author without name"))?
-        } else {
-            "No Author".to_string()
-        };
+        let author = if dt.author_exists { dt.author_name.clone() } else { Some("No Author".to_string()) };
         let label = if dt.kind.as_deref() == Some("Announcement") {
             "Announcement"
         } else {
             "Discussion"
         };
-        entries.push(AtomEntry {
+        entries.push(Entry {
             utc: false,
-            updated_at: dt.updated_at,
+            updated: dt.updated_at,
             published: dt.created_at,
             author,
-            content: dt.message.unwrap_or_default(),
+            content: Some(dt.message.unwrap_or_default()),
             id: format!(
                 "tag:{host},{}:/discussion_topics/discussion_topic_{}",
                 zone.utc_to_local(dt.created_at).format("%Y-%m-%d"),
@@ -316,12 +271,12 @@ async fn groups_feed_action(
 
     if let Some(wid) = group.wiki_id {
         for wp in fdb::group_feed_wiki_pages(pool, wid).await? {
-            entries.push(AtomEntry {
+            entries.push(Entry {
                 utc: false,
-                updated_at: wp.updated_at,
+                updated: wp.updated_at,
                 published: wp.created_at,
-                author: "Wiki Page".to_string(),
-                content: wp.body.unwrap_or_else(|| "no content".to_string()),
+                author: Some("Wiki Page".to_string()),
+                content: Some(wp.body.unwrap_or_else(|| "no content".to_string())),
                 id: format!(
                     "tag:{host},{}:/wiki_pages/wiki_page_{}_{}",
                     zone.utc_to_local(wp.created_at).format("%Y-%m-%d"),
@@ -334,36 +289,12 @@ async fn groups_feed_action(
         }
     }
 
-    entries.sort_by_key(|e| e.updated_at);
+    entries.sort_by_key(|e| e.updated);
 
     let link = format!("{}/groups/{}", call.origin, group.id);
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n  <author>\n    <name>canvas-lms</name>\n  </author>\n",
-    );
-    out.push_str(&format!("  <id>{}</id>\n", xml_text(&link)?));
-    out.push_str(&format!("  <link href=\"{}\" rel=\"self\"/>\n", xml_attr(&link)?));
-    out.push_str(&format!("  <title>{}</title>\n", xml_text(&format!("{full_name} Feed"))?));
-    out.push_str(&format!("  <updated>{}</updated>\n", stamp(now)));
-    for e in &entries {
-        out.push_str("  <entry>\n    <author>\n");
-        out.push_str(&format!("      <name>{}</name>\n    </author>\n", xml_text(&e.author)?));
-        out.push_str(&format!("    <content type=\"html\">{}</content>\n", xml_text(&e.content)?));
-        out.push_str(&format!("    <id>{}</id>\n", xml_text(&e.id)?));
-        out.push_str(&format!("    <link href=\"{}\"/>\n", xml_attr(&e.link)?));
-        let st = |t| if e.utc { crate::page::env_helpers::iso8601_in(&CalTz::utc(), t) } else { stamp(t) };
-        out.push_str(&format!("    <published>{}</published>\n", st(e.published)));
-        out.push_str(&format!("    <title>{}</title>\n", xml_text(&e.title)?));
-        out.push_str(&format!("    <updated>{}</updated>\n", st(e.updated_at)));
-        out.push_str(&format!("    <dc:date>{}</dc:date>\n  </entry>\n", st(e.updated_at)));
-    }
-    out.push_str(&format!("  <dc:date>{}</dc:date>\n</feed>\n", stamp(now)));
-
-    let mut res = out.into_response();
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/atom+xml; charset=utf-8"),
-    );
-    Ok(Ok(crate::routes::auth::login_redirect::no_cache(res)))
+    let title = format!("{full_name} Feed");
+    let feed = atom::Feed { title: &title, link: &link, id: None, now, zone: &zone };
+    Ok(Ok(atom::response(atom::render_xml(&feed, &entries)?)))
 }
 
 /// `conversations#public_feed` (`GET /feeds/conversations/:feed_code[.:format]`).
@@ -389,7 +320,6 @@ async fn conversations_feed_action(
     use std::collections::{BTreeSet, HashMap};
 
     use canvas_db::public_feeds_rows as fdb;
-    use chrono::NaiveDateTime;
 
     use crate::redirect::html_escape;
 
@@ -507,52 +437,30 @@ async fn conversations_feed_action(
 
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
     let now = call.ctx.clock.now_naive();
-    let stamp = |t: NaiveDateTime| crate::page::env_helpers::iso8601_in(&zone, t);
-    // ConversationMessage#to_atom stamps entries with `created_at.utc`.
-    let utc = |t: NaiveDateTime| crate::page::env_helpers::iso8601_in(&CalTz::utc(), t);
     let link = format!("{}/conversations", call.origin);
-
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n  <author>\n    <name>canvas-lms</name>\n  </author>\n",
-    );
-    out.push_str(&format!("  <id>{}</id>\n", xml_text(&link)?));
-    out.push_str(&format!("  <link href=\"{}\" rel=\"self\"/>\n", xml_attr(&link)?));
-    out.push_str("  <title>Conversations Feed</title>\n");
-    out.push_str(&format!("  <updated>{}</updated>\n", stamp(now)));
+    let mut entries = Vec::with_capacity(messages.len());
     for m in &messages {
         let body = m.body.as_deref().unwrap_or("");
-        let title_raw = html_escape(&truncate_words_and_len(body, 8, 80));
-        let author = m
-            .author_name
-            .as_deref()
-            .ok_or(Fallback("conversations feed missing author"))?;
         let add_ctx = ctx_html_by_conv
             .get(&m.conversation_id)
             .map(String::as_str)
             .unwrap_or("");
-        let content = format!("<div>{}</div>{add_ctx}", html_escape(body));
-        let id = format!(
-            "tag:{host},{}:/conversations/conversation_message_{}",
-            zone.utc_to_local(m.created_at).format("%Y-%m-%d"),
-            m.id
-        );
-        let href = format!("http://{host}/conversations/{}", m.conversation_id);
-        out.push_str("  <entry>\n    <author>\n");
-        out.push_str(&format!("      <name>{}</name>\n    </author>\n", xml_text(author)?));
-        out.push_str(&format!("    <content type=\"html\">{}</content>\n", xml_text(&content)?));
-        out.push_str(&format!("    <id>{}</id>\n", xml_text(&id)?));
-        out.push_str(&format!("    <link href=\"{}\"/>\n", xml_attr(&href)?));
-        out.push_str(&format!("    <published>{}</published>\n", utc(m.created_at)));
-        out.push_str(&format!("    <title>{}</title>\n", xml_text(&title_raw)?));
-        out.push_str(&format!("    <updated>{}</updated>\n", utc(m.created_at)));
-        out.push_str(&format!("    <dc:date>{}</dc:date>\n  </entry>\n", utc(m.created_at)));
+        // ConversationMessage#to_atom stamps entries with `created_at.utc`
+        entries.push(Entry {
+            title: html_escape(&truncate_words_and_len(body, 8, 80)),
+            author: m.author_name.clone(),
+            content: Some(format!("<div>{}</div>{add_ctx}", html_escape(body))),
+            id: format!(
+                "tag:{host},{}:/conversations/conversation_message_{}",
+                zone.utc_to_local(m.created_at).format("%Y-%m-%d"),
+                m.id
+            ),
+            link: format!("http://{host}/conversations/{}", m.conversation_id),
+            published: m.created_at,
+            updated: m.created_at,
+            utc: true,
+        });
     }
-    out.push_str(&format!("  <dc:date>{}</dc:date>\n</feed>\n", stamp(now)));
-
-    let mut res = out.into_response();
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/atom+xml; charset=utf-8"),
-    );
-    Ok(Ok(crate::routes::auth::login_redirect::no_cache(res)))
+    let feed = atom::Feed { title: "Conversations Feed", link: &link, id: None, now, zone: &zone };
+    Ok(Ok(atom::response(atom::render_xml(&feed, &entries)?)))
 }

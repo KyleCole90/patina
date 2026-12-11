@@ -21,26 +21,7 @@ use crate::routes::calendar::tz::CalTz;
 use crate::api::{Call, Fallback};
 use crate::page::feed_problem::{self, Problem, Refused};
 
-pub(crate) struct AtomEntry {
-    pub title: String,
-    pub author: String,
-    pub content: String,
-    pub id: String,
-    pub link: String,
-    pub published: NaiveDateTime,
-    pub updated: NaiveDateTime,
-}
-
-fn xml_text(s: &str) -> Result<String, Fallback> {
-    if s.chars().any(|c| (c as u32) < 0x20 && c != '\n' && c != '\t') {
-        return Err(Fallback("Atom feed control character"));
-    }
-    Ok(s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
-}
-
-fn xml_attr(s: &str) -> Result<String, Fallback> {
-    Ok(xml_text(s)?.replace('"', "&quot;"))
-}
+use super::atom::Entry as AtomEntry;
 
 pub(crate) fn render_atom_xml(
     title: &str,
@@ -50,41 +31,8 @@ pub(crate) fn render_atom_xml(
     entries: &[AtomEntry],
     zone: &CalTz,
 ) -> Result<Response, Fallback> {
-    let stamp = |t: NaiveDateTime| crate::page::env_helpers::iso8601_in(zone, t);
-    let id_val = feed_id.unwrap_or(link);
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n  <author>\n    <name>canvas-lms</name>\n  </author>\n",
-    );
-    out.push_str(&format!("  <id>{}</id>\n", xml_text(id_val)?));
-    out.push_str(&format!("  <link href=\"{}\" rel=\"self\"/>\n", xml_attr(link)?));
-    out.push_str(&format!("  <title>{}</title>\n", xml_text(title)?));
-    out.push_str(&format!("  <updated>{}</updated>\n", stamp(now)));
-    for e in entries {
-        out.push_str("  <entry>\n    <author>\n");
-        out.push_str(&format!("      <name>{}</name>\n    </author>\n", xml_text(&e.author)?));
-        out.push_str(&format!("    <content type=\"html\">{}</content>\n", xml_text(&e.content)?));
-        out.push_str(&format!("    <id>{}</id>\n", xml_text(&e.id)?));
-        out.push_str(&format!("    <link href=\"{}\"/>\n", xml_attr(&e.link)?));
-        out.push_str(&format!("    <published>{}</published>\n", stamp(e.published)));
-        out.push_str(&format!("    <title>{}</title>\n", xml_text(&e.title)?));
-        out.push_str(&format!("    <updated>{}</updated>\n", stamp(e.updated)));
-        out.push_str(&format!("    <dc:date>{}</dc:date>\n  </entry>\n", stamp(e.updated)));
-    }
-    out.push_str(&format!("  <dc:date>{}</dc:date>\n</feed>\n", stamp(now)));
-    let mut res = out.into_response();
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/atom+xml; charset=utf-8"),
-    );
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
-    res.headers_mut().insert(
-        header::PRAGMA,
-        HeaderValue::from_static("no-cache"),
-    );
-    Ok(res)
+    let feed = super::atom::Feed { title, link, id: feed_id, now, zone };
+    Ok(super::atom::response(super::atom::render_xml(&feed, entries)?))
 }
 
 /// English only; `Time.zone` from `set_time_zone`, which ran before the action.
@@ -105,7 +53,8 @@ async fn resolve_feed_ctx(
         if e.course_workflow_state != "available" {
             return Ok(Err(Problem::UnpublishedCourse.into()));
         }
-        let name = e.course_name.ok_or(Fallback("public_feed course name"))?;
+        // `t("%{course} Feed", course: nil)` prints the nil as ""
+        let name = e.course_name.unwrap_or_default();
         return Ok(Ok(("Course", e.course_id, e.user_id, name)));
     }
     if let Some(uuid) = code.strip_prefix("group_membership_").filter(|u| !u.is_empty()) {
@@ -115,7 +64,7 @@ async fn resolve_feed_ctx(
         if gm.group_workflow_state != "available" {
             return Ok(Err(Problem::UnpublishedGroup.into()));
         }
-        let name = gm.group_name.ok_or(Fallback("public_feed group name"))?;
+        let name = gm.group_name.unwrap_or_default();
         return Ok(Ok(("Group", gm.group_id, gm.user_id, name)));
     }
     let prefix = code.split('_').next().unwrap_or("");
@@ -225,26 +174,27 @@ async fn forums_feed_action(
             continue;
         }
         let author = if t.author_exists {
-            t.author_name.clone().ok_or(Fallback("forums feed author name"))?
+            t.author_name.clone()
         } else {
-            "No Author".to_string()
+            Some("No Author".to_string())
         };
         let kind_label = if t.is_announcement { "Announcement" } else { "Discussion" };
         items.push(AtomEntry {
             title: format!("{kind_label}: {}", t.title.as_deref().unwrap_or("")),
             author,
-            content: t.message.clone().unwrap_or_default(),
+            content: Some(t.message.clone().unwrap_or_default()),
             id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(t.created_at).format("%Y-%m-%d"), t.id),
             link: format!("http://{host}/{prefix}/discussion_topics/{}", t.id),
             published: t.created_at,
             updated: t.updated_at,
+            utc: false,
         });
     }
     for e in &entries_rows {
         let author = if e.author_exists {
-            e.author_name.clone().ok_or(Fallback("forums feed entry author"))?
+            e.author_name.clone()
         } else {
-            "No Author".to_string()
+            Some("No Author".to_string())
         };
         let base_title = e.topic_title.as_deref().unwrap_or("");
         let title = if e.parent_id.is_some() {
@@ -255,11 +205,12 @@ async fn forums_feed_action(
         items.push(AtomEntry {
             title,
             author,
-            content: e.message.clone().unwrap_or_default(),
+            content: e.message.clone(),
             id: format!("tag:{host},{}:/discussion_entries/discussion_entry_{}", zone.utc_to_local(e.created_at).format("%Y-%m-%d"), e.id),
             link: format!("http://{host}/{prefix}/discussion_topics/{}", e.discussion_topic_id),
             published: e.created_at,
             updated: e.updated_at,
+            utc: false,
         });
     }
     items.sort_by_key(|it| it.updated);
@@ -348,26 +299,27 @@ async fn topic_entries_feed_action(
         format!("groups/{ctx_id}")
     };
     let t_author = if t.author_exists {
-        t.author_name.clone().ok_or(Fallback("topic_entries feed author"))?
+        t.author_name.clone()
     } else {
-        "No Author".to_string()
+        Some("No Author".to_string())
     };
     let kind_label = if t.is_announcement { "Announcement" } else { "Discussion" };
     let mut items = vec![AtomEntry {
         title: format!("{kind_label}: {}", t.title.as_deref().unwrap_or("")),
         author: t_author,
-        content: t.message.clone().unwrap_or_default(),
+        content: Some(t.message.clone().unwrap_or_default()),
         id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(t.created_at).format("%Y-%m-%d"), t.id),
         link: format!("http://{host}/{prefix}/discussion_topics/{}", t.id),
         published: t.created_at,
         updated: t.updated_at,
+        utc: false,
     }];
     let mut reply_items: Vec<AtomEntry> = Vec::with_capacity(entries_rows.len());
     for e in &entries_rows {
         let author = if e.author_exists {
-            e.author_name.clone().ok_or(Fallback("topic_entries entry author"))?
+            e.author_name.clone()
         } else {
-            "No Author".to_string()
+            Some("No Author".to_string())
         };
         let base_title = e.topic_title.as_deref().unwrap_or("");
         let title = if e.parent_id.is_some() {
@@ -378,11 +330,12 @@ async fn topic_entries_feed_action(
         reply_items.push(AtomEntry {
             title,
             author,
-            content: e.message.clone().unwrap_or_default(),
+            content: e.message.clone(),
             id: format!("tag:{host},{}:/discussion_entries/discussion_entry_{}", zone.utc_to_local(e.created_at).format("%Y-%m-%d"), e.id),
             link: format!("http://{host}/{prefix}/discussion_topics/{}", e.discussion_topic_id),
             published: e.created_at,
             updated: e.updated_at,
+            utc: false,
         });
     }
     reply_items.sort_by_key(|it| it.updated);
@@ -447,19 +400,20 @@ async fn courses_feed_action(
             continue;
         }
         let author = if t.author_exists {
-            t.author_name.clone().ok_or(Fallback("courses feed author"))?
+            t.author_name.clone()
         } else {
-            "No Author".to_string()
+            Some("No Author".to_string())
         };
         let kind_label = if t.is_announcement { "Announcement" } else { "Discussion" };
         items.push(AtomEntry {
             title: format!("{kind_label}: {}", t.title.as_deref().unwrap_or("")),
             author,
-            content: t.message.clone().unwrap_or_default(),
+            content: Some(t.message.clone().unwrap_or_default()),
             id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(t.created_at).format("%Y-%m-%d"), t.id),
             link: format!("http://{host}/courses/{course_id}/discussion_topics/{}", t.id),
             published: t.created_at,
             updated: t.updated_at,
+            utc: false,
         });
     }
     items.sort_by_key(|it| it.updated);
@@ -508,7 +462,8 @@ async fn users_feed_action(
     let Some(user) = fdb::user_by_feed_uuid(pool, uuid).await? else {
         return Err(Fallback("users feed merged user"));
     };
-    let user_name = user.name.ok_or(Fallback("users feed missing name"))?;
+    // `"#{@context.name} Feed"`
+    let user_name = user.name.unwrap_or_default();
     let courses = fdb::user_feed_courses(pool, user.id).await?;
     let now = call.ctx.clock.now_naive();
     let cutoff = now - chrono::Duration::days(7);
@@ -533,19 +488,20 @@ async fn users_feed_action(
                 continue;
             }
             let author = if t.author_exists {
-                t.author_name.clone().ok_or(Fallback("users feed author"))?
+                t.author_name.clone()
             } else {
-                "No Author".to_string()
+                Some("No Author".to_string())
             };
             let kind_label = if t.is_announcement { "Announcement" } else { "Discussion" };
             items.push(AtomEntry {
                 title: format!("{kind_label} and {course_name}: {}", t.title.as_deref().unwrap_or("")),
                 author,
-                content: t.message.clone().unwrap_or_default(),
+                content: Some(t.message.clone().unwrap_or_default()),
                 id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(t.created_at).format("%Y-%m-%d"), t.id),
                 link: format!("http://{host}/courses/{course_id}/discussion_topics/{}", t.id),
                 published: t.created_at,
                 updated: t.updated_at,
+                utc: false,
             });
         }
     }
