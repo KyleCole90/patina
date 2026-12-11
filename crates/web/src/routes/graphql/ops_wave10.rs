@@ -781,6 +781,31 @@ fn opt_dt_map(
     }
 }
 
+/// `CanvasTime.fancy_midnight` for a time held in `zone`: local midnight
+/// becomes `end_of_day` (the column keeps its microseconds).
+fn fancy_midnight_in(zone: &crate::routes::calendar::tz::CalTz, t: NaiveDateTime) -> NaiveDateTime {
+    let local = zone.utc_to_local(t);
+    if local.hour() == 0 && local.minute() == 0 && local.second() == 0 && local.nanosecond() == 0 {
+        zone.local_to_utc(local.date().and_hms_micro_opt(23, 59, 59, 999_999).unwrap_or(local))
+    } else {
+        t
+    }
+}
+
+/// `context.time_zone`: the course's zone, else its root account's default.
+async fn course_zone(
+    pool: &canvas_db::PgPool,
+    course: Option<&gdisc::CourseMetaRow>,
+    root_account_id: i64,
+) -> Result<crate::routes::calendar::tz::CalTz, Fallback> {
+    if let Some(z) = course.and_then(|c| c.time_zone.as_deref()).and_then(crate::time_parse::known_zone) {
+        return Ok(z);
+    }
+    Ok(crate::time_parse::account_zone(
+        gdisc::root_account_default_time_zone(pool, root_account_id).await.map_err(db_err)?.as_deref(),
+    ))
+}
+
 fn create_topic_field_error(req: &GqlRequest, apollo: bool, attr: &str, msg: &str) -> Outcome {
     let mut err = Map::new();
     err.insert("attribute".into(), Value::String(attr.into()));
@@ -1025,26 +1050,9 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     // `Time.zone` formats the lock explanation; `lock_at=` applies
     // `fancy_midnight` in `context.time_zone`
     let zone = crate::time_parse::request_zone(&req.call.ctx).await?;
-    let lock_at = if let Some(lock) = lock_at {
-        let context_zone = match &course_meta {
-            Some(c) => match c.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
-                Some(z) => z,
-                None => crate::time_parse::account_zone(
-                    gdisc::root_account_default_time_zone(pool, root_account_id).await.map_err(db_err)?.as_deref(),
-                ),
-            },
-            None => crate::time_parse::account_zone(
-                gdisc::root_account_default_time_zone(pool, root_account_id).await.map_err(db_err)?.as_deref(),
-            ),
-        };
-        let local = context_zone.utc_to_local(lock);
-        if local.hour() == 0 && local.minute() == 0 && local.second() == 0 {
-            Some(context_zone.local_to_utc(local.date().and_hms_micro_opt(23, 59, 59, 999_999).unwrap()))
-        } else {
-            Some(lock)
-        }
-    } else {
-        None
+    let lock_at = match lock_at {
+        Some(lock) => Some(fancy_midnight_in(&course_zone(pool, course_meta.as_ref(), root_account_id).await?, lock)),
+        None => None,
     };
     if create_checkpoints.is_some() && !zone.is_utc() {
         return Err(Fallback("graphql: CreateDiscussionTopic checkpoints in a non-UTC Time.zone"));
@@ -3347,22 +3355,29 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let delayed_post_at = dt_in("delayedPostAt", cur_delayed)?;
     let unlock_at = if vars.contains_key("delayedPostAt") { delayed_post_at } else { topic.unlock_at };
     let raw_lock_at = dt_in("lockAt", topic.lock_at)?;
-    let lock_at = if let Some(lock) = raw_lock_at {
-        let context_zone = match course.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
-            Some(z) => z,
-            None => crate::time_parse::account_zone(
-                gdisc::root_account_default_time_zone(pool, topic.root_account_id).await.map_err(db_err)?.as_deref(),
-            ),
-        };
-        let local = context_zone.utc_to_local(lock);
-        if local.hour() == 0 && local.minute() == 0 && local.second() == 0 {
-            Some(context_zone.local_to_utc(local.date().and_hms_micro_opt(23, 59, 59, 999_999).unwrap()))
-        } else {
-            Some(lock)
-        }
+    let removing = graded_input.is_some_and(|i| matches!(i.get("setAssignment"), Some(Value::Bool(false))));
+    // after `UpdateAssignment` the topic takes the assignment input's
+    // `lock_at` / `unlock_at` (nil when absent) and saves again; the early
+    // `save!` already ran with the topic's own dates
+    let assignment_raw_dates = match graded_input {
+        Some(input) if topic.assignment_id.is_some() && !removing && !creating_assignment => Some((
+            super::ops_w12_writes::graded_dt(input.get("lockAt"))?,
+            super::ops_w12_writes::graded_dt(input.get("unlockAt"))?,
+        )),
+        _ => None,
+    };
+    // `default_values`: `CanvasTime.fancy_midnight` in the course's zone, every save
+    let context_zone = if raw_lock_at.is_some() || assignment_raw_dates.is_some_and(|(l, _)| l.is_some()) {
+        Some(course_zone(pool, Some(&course), topic.root_account_id).await?)
     } else {
         None
     };
+    let fancy_midnight = |t: Option<NaiveDateTime>| Some(fancy_midnight_in(context_zone.as_ref()?, t?));
+    let lock_at = fancy_midnight(raw_lock_at);
+    // the early save's `delayed_post_at` column
+    let delayed_col = if vars.contains_key("delayedPostAt") { delayed_post_at } else { topic.delayed_post_at };
+    // the second save: `unlock_at=` writes both columns
+    let assignment_dates = assignment_raw_dates.map(|(l, u)| (fancy_midnight(l), u));
     // `visible_to_admins_only?`: inactive course or past lock_at -> only admins get the stream item
     let admins_only = course_unavail || lock_at.is_some_and(|d| d < now);
     // `process_future_date_inputs`: a published topic posting later is post_delayed
@@ -3377,7 +3392,10 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         return fb("graphql: UpdateDiscussionTopic unlock date");
     }
     // `sync_attachment_with_publish_state` relocks a kept file on a state change
-    if (topic.workflow_state == "post_delayed") != post_delayed && kept_file.is_some() {
+    // (the assignment save's `save_submittable` makes a post_delayed topic active)
+    let state_changes = (topic.workflow_state == "post_delayed") != post_delayed
+        || (post_delayed && assignment_raw_dates.is_some());
+    if state_changes && kept_file.is_some() {
         return fb("graphql: UpdateDiscussionTopic kept attachment state change");
     }
     // outside test mode `clear_stream_items` is a job that also clears Redis
@@ -3422,7 +3440,6 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         }
     }
 
-    let removing = graded_input.is_some_and(|i| matches!(i.get("setAssignment"), Some(Value::Bool(false))));
     let graded_remove = match (graded_input, topic.assignment_id) {
         (Some(input), Some(asg_id)) if removing => {
             Some(super::ops_w12_writes::plan_graded_remove(&req.call, input, asg_id, topic.id).await?)
@@ -3506,10 +3523,6 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                     .await?;
                 }
             }
-            // the topic takes the assignment's `lock_at` / `unlock_at`
-            if plan.lock_at != lock_at || plan.unlock_at != unlock_at {
-                return fb("graphql: UpdateDiscussionTopic assignment dates differ");
-            }
             let acct = Target::account(&env, course.account_id)
                 .await
                 .map_err(super::raised::db_err)?;
@@ -3559,6 +3572,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             create_input.insert("name".into(), Value::String(title.clone()));
             let (params, a_lock, a_unlock) =
                 super::ops_w12_writes::plan_graded_create(&create_input, course.id, true, for_checkpoints)?;
+            // `CreateAssignment` saves the topic first through `save_submittable`
             if a_lock != lock_at || a_unlock != unlock_at {
                 return fb("graphql: UpdateDiscussionTopic assignment dates differ");
             }
@@ -3596,11 +3610,15 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             sort_order: &sort_order,
             sort_order_locked,
             todo_date,
-            delayed_post_at: if vars.contains_key("delayedPostAt") { delayed_post_at } else { topic.delayed_post_at },
-            unlock_at,
-            lock_at,
+            delayed_post_at: assignment_dates.map_or(delayed_col, |(_, u)| u),
+            unlock_at: assignment_dates.map_or(unlock_at, |(_, u)| u),
+            lock_at: assignment_dates.map_or(lock_at, |(l, _)| l),
             locked,
-            workflow_state: if unpublished {
+            // the assignment save's `save_submittable` set the state from the
+            // assignment, and the final partial save leaves it alone
+            workflow_state: if let Some((_, api, _)) = &graded {
+                if api.get("published") == Some(&Value::Bool(true)) { "active" } else { "unpublished" }
+            } else if unpublished {
                 "unpublished"
             } else if post_delayed {
                 "post_delayed"
@@ -3634,8 +3652,15 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             enqueue_delayed_post_job(pool, topic.is_announcement(), topic.id, run_at, now).await?;
         }
     }
+    // the second save schedules again when its columns changed
+    if let Some((_, Some(run_at))) = assignment_dates {
+        if Some(run_at) != unlock_at || Some(run_at) != delayed_col {
+            enqueue_delayed_post_job(pool, topic.is_announcement(), topic.id, run_at, now).await?;
+        }
+    }
     if let Some(att) = &new_file {
-        // `sync_attachment_with_publish_state`: locked while the topic isn't available
+        // `sync_attachment_with_publish_state`: locked while the topic isn't
+        // available (the early save, with the topic's own dates)
         gw12::attach_topic_file(pool, topic.id, att.id, not_yet || admins_only, now).await.map_err(db_err)?;
     } else if remove_attachment && topic.attachment_id.is_some() {
         gw12::detach_topic_file(pool, topic.id).await.map_err(db_err)?;
@@ -3673,6 +3698,10 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 let mut streamed = fresh.clone();
                 if vars.contains_key("groupCategoryId") {
                     streamed.editor_id = topic.editor_id;
+                    // and it has the topic's own dates, not the assignment's
+                    streamed.unlock_at = unlock_at;
+                    streamed.delayed_post_at = delayed_col;
+                    streamed.lock_at = lock_at;
                 }
                 let short_name = gw12::course_short_name(pool, course.id).await.map_err(db_err)?;
                 let can_see = if fresh.require_initial_post {

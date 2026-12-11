@@ -1153,9 +1153,6 @@ async fn submissions_read_state(req: &GqlRequest) -> Outcome {
 pub(super) struct GradedTopicPlan {
     pub assignment: wdb::TopicAssignment,
     pub params: Map<String, Value>,
-    /// the assignment input's `lockAt` / `unlockAt`, which the topic takes
-    pub lock_at: Option<NaiveDateTime>,
-    pub unlock_at: Option<NaiveDateTime>,
     /// the topic's message, which its early save makes the description
     description: Option<String>,
     checkpointed: bool,
@@ -1165,7 +1162,7 @@ pub(super) struct GradedTopicPlan {
     group_category: Option<i64>,
 }
 
-fn graded_dt(v: Option<&Value>) -> Result<Option<NaiveDateTime>, Fallback> {
+pub(super) fn graded_dt(v: Option<&Value>) -> Result<Option<NaiveDateTime>, Fallback> {
     match v {
         None | Some(Value::Null) => Ok(None),
         // a `DateTime`, already coerced: only forms other than RFC 3339 go to Rails
@@ -1407,12 +1404,10 @@ pub(super) async fn plan_graded_topic(
     if !grouped && !assignment.has_submitted_submissions {
         ap.insert("group_category_id".into(), Value::Null);
     }
-    let lock_at = graded_dt(input.get("lockAt"))?;
-    let unlock_at = graded_dt(input.get("unlockAt"))?;
     let mut params = Map::new();
     params.insert("assignment".into(), Value::Object(ap));
     let checkpointed = assignment.has_sub_assignments;
-    Ok(GradedTopicPlan { assignment, params, lock_at, unlock_at, description: message.map(str::to_string), checkpointed, converting, group_category })
+    Ok(GradedTopicPlan { assignment, params, description: message.map(str::to_string), checkpointed, converting, group_category })
 }
 
 /// `CreateAssignment(input: assignment, submittable: topic)`: API params for
