@@ -538,7 +538,7 @@ async fn refuse(req: &Req, shell: &Shell, headers: &axum::http::HeaderMap, ctx: 
     let pool = req.ctx.app.db.default_pool();
     let env = canvas_db::page_env_store::course_env(pool, ctx.course.id)
         .await?
-        .ok_or(Fallback("gradebooks#grade_summary course env"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let public = env.is_public.unwrap_or(false).then(|| env.name.clone().unwrap_or_default());
     crate::routes::groups_collab::pages::render_unauthorized_page(
         req,
@@ -563,11 +563,11 @@ async fn handle_grade_summary(
         Ok(id) => id,
         Err(not_found) => return Ok(not_found),
     };
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_k5_nicknames(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let course = db::find_course_by_id(pool, course_id)
         .await?
-        .ok_or(Fallback("course missing"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let now = req.ctx.clock.now_naive();
     let me = shell.user.id;
     let fenv = FlagEnv {
@@ -694,8 +694,23 @@ async fn handle_grade_summary(
     let student_is_user = student.user_id == me;
     let user_is_observer = obs_idx.contains_key(&student.user_id);
     let multiple_observed = observed_by_user.len() > 1;
-    if db::grade_summary_user_has_nicknames(pool, me).await? {
-        return Err(Fallback("gradebooks#grade_summary course nicknames"));
+    let mut course_nicknames: HashMap<i64, String> = HashMap::new();
+    for (sk, val) in db::grade_summary_user_nicknames(pool, me).await? {
+        if let Ok(cid) = sk.parse::<i64>() {
+            if let Some(raw) = val {
+                let decoded = match canvas_core::yaml::decode(&raw) {
+                    Ok(Yaml::Str(s)) => s,
+                    Ok(Yaml::Symbol(s)) => s,
+                    Ok(Yaml::Int(n)) => n.to_string(),
+                    Ok(Yaml::Float(f)) => f.to_string(),
+                    Ok(Yaml::Nil) => continue,
+                    _ => raw,
+                };
+                if !decoded.is_empty() {
+                    course_nicknames.insert(cid, decoded);
+                }
+            }
+        }
     }
 
     let account_chain = db::account_chain_settings(pool, course.account_id).await?;
@@ -722,6 +737,9 @@ async fn handle_grade_summary(
     let ignore_unposted_anon =
         flag_on(&fenv, root_ref, "grade_calc_ignore_unposted_anonymous").await?;
     let non_scoring_rubrics = flag_on(&fenv, root_ref, "non_scoring_rubrics").await?;
+    let new_gb_plagiarism_icon =
+        flag_on(&fenv, root_ref, "new_gradebook_plagiarism_indicator").await?;
+    let range_rating_enabled = flag_on(&fenv, root_ref, "rubric_criterion_range").await?;
     let student_og_enabled = flag_on(&fenv, course_ref, "student_outcome_gradebook").await?;
     let default_lmgb = flag_on(&fenv, course_ref, "default_to_learning_mastery_gradebook").await?;
     let os_results = flag_on(&fenv, course_ref, "outcome_service_results_to_canvas").await?;
@@ -754,16 +772,27 @@ async fn handle_grade_summary(
     // Load assignment groups, assignments, overrides, submissions
     let groups = db::grade_summary_assignment_groups(pool, course.id).await?;
     let group_map: HashMap<i64, &GradeSummaryGroupRow> = groups.iter().map(|g| (g.id, g)).collect();
-    let raw_assignments = db::grade_summary_assignments(pool, course.id, hide_zero_quizzes).await?;
+    let mut raw_assignments = db::grade_summary_assignments(pool, course.id, hide_zero_quizzes).await?;
 
-    for a in &raw_assignments {
-        if peer_review_flag && a.peer_reviews.unwrap_or(false) {
-            return Err(Fallback("gradebooks#grade_summary peer review sub_assignments"));
-        }
-        if a.turnitin_enabled.unwrap_or(false) || a.vericite_enabled.unwrap_or(false) {
-            return Err(Fallback("gradebooks#grade_summary plagiarism tools"));
+    if peer_review_flag {
+        let pr_parent_ids: Vec<i64> = raw_assignments
+            .iter()
+            .filter(|a| a.peer_reviews.unwrap_or(false))
+            .map(|a| a.id)
+            .collect();
+        if !pr_parent_ids.is_empty() {
+            let pr_subs = db::grade_summary_peer_review_sub_assignments(pool, &pr_parent_ids).await?;
+            raw_assignments.extend(pr_subs);
         }
     }
+    let course_has_tii_creds =
+        canvas_db::submissions_rows::turnitin_account_creds(pool, course.account_id)
+            .await?
+            .is_some();
+    let presenter_turnitin_enabled = course_has_tii_creds
+        && raw_assignments
+            .iter()
+            .any(|a| a.turnitin_enabled.unwrap_or(false));
 
     let raw_aids: Vec<i64> = raw_assignments.iter().map(|a| a.id).collect();
     let student_sections = db::student_active_section_ids(pool, course.id, student.user_id).await?;
@@ -905,34 +934,57 @@ async fn handle_grade_summary(
     // Submissions & related rows
     let submissions = db::grade_summary_submissions(pool, course.id, student.user_id).await?;
     let sub_ids: Vec<i64> = submissions.iter().map(|s| s.id).collect();
-    if db::grade_summary_has_originality(pool, &sub_ids).await? {
-        return Err(Fallback("gradebooks#grade_summary rubrics or originality"));
+    let orig_reports_raw =
+        canvas_db::speedgrader_rows::originality_reports_for_submissions(pool, &sub_ids).await?;
+    let mut orig_reports_by_sub: HashMap<i64, Vec<canvas_db::speedgrader_rows::SgOriginalityRow>> =
+        HashMap::new();
+    for r in orig_reports_raw {
+        if r.workflow_state != "deleted" {
+            orig_reports_by_sub.entry(r.submission_id).or_default().push(r);
+        }
     }
     let rubric_assocs = db::grade_summary_rubric_associations(pool, &raw_aids).await?;
     let rubric_assessments_raw = db::grade_summary_rubric_assessments(pool, &sub_ids).await?;
-    for s in &submissions {
-        if s.attachment_ids.as_deref().is_some_and(|a| !a.trim().is_empty()) {
-            return Err(Fallback("gradebooks#grade_summary submission attachments"));
-        }
-        if s.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-            return Err(Fallback("gradebooks#grade_summary turnitin_data"));
-        }
-    }
     let comments = db::grade_summary_comments(pool, &sub_ids, me).await?;
     let raw_asg_by_id: HashMap<i64, &GradeSummaryAssignmentRow> =
         raw_assignments.iter().map(|a| (a.id, a)).collect();
     let sub_by_id: HashMap<i64, &GradeSummarySubmissionRow> =
         submissions.iter().map(|s| (s.id, s)).collect();
     let mut maybe_anon_author_ids: Vec<i64> = Vec::new();
+    let mut comment_att_ids: Vec<i64> = Vec::new();
     for c in &comments {
-        if c.attachment_ids.as_deref().is_some_and(|a| !a.trim().is_empty())
-            || c.media_comment_id.as_deref().is_some_and(|m| !m.is_empty())
-        {
-            return Err(Fallback("gradebooks#grade_summary comment attachments or media"));
+        if let Some(raw_ids) = c.attachment_ids.as_deref() {
+            for part in raw_ids.split(',') {
+                if let Ok(id) = part.trim().parse::<i64>() {
+                    comment_att_ids.push(id);
+                }
+            }
         }
         if c.author_maybe_anonymous && c.author_id != Some(me) {
             if let Some(aid) = c.author_id {
                 maybe_anon_author_ids.push(aid);
+            }
+        }
+    }
+    let comment_att_names: HashMap<i64, String> = if comment_att_ids.is_empty() {
+        HashMap::new()
+    } else {
+        db::grade_summary_attachments_by_ids(pool, &comment_att_ids)
+            .await?
+            .into_iter()
+            .map(|(id, name)| (id, name.unwrap_or_default()))
+            .collect()
+    };
+    let mut anonymize_students_ids: HashSet<i64> = HashSet::new();
+    for a in &raw_assignments {
+        if a.anonymous_grading.unwrap_or(false) {
+            let anon = if a.moderated_grading.unwrap_or(false) {
+                a.grades_published_at.is_none()
+            } else {
+                canvas_db::speedgrader_rows::unposted_anonymous_submissions_exists(pool, a.id, course.id).await?
+            };
+            if anon {
+                anonymize_students_ids.insert(a.id);
             }
         }
     }
@@ -949,30 +1001,21 @@ async fn handle_grade_summary(
     let viewer_view_all_grades = ctx.can("view_all_grades");
     let mut comment_author_display: HashMap<i64, String> = HashMap::with_capacity(comments.len());
     for c in &comments {
-        let can_read = if !c.author_maybe_anonymous || c.author_id == Some(me) {
+        // `SubmissionComment#can_read_author?(user, session)`
+        let can_read = if c.author_id == Some(me) {
             true
         } else {
             let sub = sub_by_id.get(&c.submission_id).copied();
             let asg = sub.and_then(|s| raw_asg_by_id.get(&s.assignment_id).copied());
-            let anon_grading = asg.and_then(|a| a.anonymous_grading).unwrap_or(false);
             let anon_pr = asg.and_then(|a| a.anonymous_peer_reviews).unwrap_or(false);
-            // `return false if author_id != user.id && author_id == submission.user.id && assignment.anonymize_students?`
-            if anon_grading && c.author_id == Some(student.user_id) {
-                if sub.is_some_and(|s| s.posted_at.is_none()) {
-                    false
-                } else {
-                    return Err(Fallback("gradebooks#grade_summary anonymous comment author"));
-                }
-            } else if viewer_view_all_grades
-                || c.author_id.is_some_and(|aid| author_view_all_grades.contains(&aid))
+            if c.author_id == Some(student.user_id)
+                && asg.is_some_and(|a| anonymize_students_ids.contains(&a.id))
             {
-                true
-            } else if anon_pr || !anon_grading {
-                // If `anon_pr`, `(!anonymous && !anonymous_peer_reviews)` is always false.
-                // If `!anon_grading` and `!anon_pr`, `author_maybe_anonymous` implies `sc.anonymous == true`.
                 false
             } else {
-                return Err(Fallback("gradebooks#grade_summary anonymous comment author"));
+                (!c.anonymous && !anon_pr)
+                    || viewer_view_all_grades
+                    || c.author_id.is_some_and(|aid| author_view_all_grades.contains(&aid))
             }
         };
         let label = if can_read {
@@ -1007,6 +1050,15 @@ async fn handle_grade_summary(
     } else {
         vec![]
     };
+    let cp_rows = if (student_is_user || user_is_observer) && !sub_ids.is_empty() {
+        canvas_db::graphql_reads::submission_participations(pool, &sub_ids, me).await?
+    } else {
+        vec![]
+    };
+    let mut cp_states_by_sub: HashMap<i64, Vec<String>> = HashMap::new();
+    for (sid, _, st) in cp_rows {
+        cp_states_by_sub.entry(sid).or_default().push(st);
+    }
     let mut unread_by_sub: HashMap<i64, HashSet<String>> = HashMap::new();
     for (sid, item) in unread_items_raw {
         if let Some(it) = item {
@@ -1163,13 +1215,110 @@ async fn handle_grade_summary(
         }
     }
 
-    if !flat_visible_assessments.is_empty() && !non_scoring_rubrics {
-        return Err(Fallback("gradebooks#grade_summary legacy rubric partial"));
-    }
-
     let rubrics_rows = db::grade_summary_rubrics(pool, &needed_rubric_ids).await?;
     let rubric_map: HashMap<i64, &GradeSummaryRubricRow> =
         rubrics_rows.iter().map(|r| (r.id, r)).collect();
+
+    let mut legacy_rubric_html_by_asg: HashMap<i64, Vec<(String, String)>> = HashMap::new();
+    if !non_scoring_rubrics && !flat_visible_assessments.is_empty() {
+        let find_png = page::assets::get()
+            .ok()
+            .and_then(|a| a.url_for("images/find.png"))
+            .unwrap_or_else(|| "/images/find.png".to_string());
+        let rubric_comment_png = page::assets::get()
+            .ok()
+            .and_then(|a| a.url_for("images/rubric_comment.png"))
+            .unwrap_or_else(|| "/images/rubric_comment.png".to_string());
+        for (vis, assoc) in &flat_visible_assessments {
+            let Some(aid) = assoc.association_id else {
+                continue;
+            };
+            let Some(r) = rubric_map.get(&vis.row.rubric_id) else {
+                continue;
+            };
+            let sg_assoc = canvas_db::speedgrader_rows::SgRubricAssociation {
+                id: assoc.id,
+                rubric_id: assoc.rubric_id.unwrap_or(r.id),
+                association_id: aid,
+                association_type: "Assignment".to_string(),
+                use_for_grading: assoc.use_for_grading,
+                created_at: None,
+                updated_at: None,
+                title: None,
+                summary_data: None,
+                purpose: Some("grading".to_string()),
+                url: None,
+                context_id: course.id,
+                context_type: "Course".to_string(),
+                hide_score_total: r.hide_score_total,
+                bookmarked: None,
+                context_code: Some(format!("course_{}", course.id)),
+                hide_points: assoc.hide_points,
+                hide_outcome_results: None,
+                root_account_id: Some(course.root_account_id),
+                workflow_state: "active".to_string(),
+            };
+            let sg_rubric = canvas_db::speedgrader_rows::SgRubric {
+                id: r.id,
+                user_id: None,
+                rubric_id: None,
+                context_id: r.context_id,
+                context_type: r.context_type.clone(),
+                data: r.data.clone(),
+                points_possible: r.points_possible,
+                title: r.title.clone(),
+                description: None,
+                created_at: None,
+                updated_at: None,
+                reusable: r.reusable,
+                public: r.public,
+                read_only: r.read_only,
+                association_count: None,
+                free_form_criterion_comments: r.free_form_criterion_comments,
+                context_code: None,
+                hide_score_total: r.hide_score_total,
+                workflow_state: "active".to_string(),
+                root_account_id: Some(course.root_account_id),
+                hide_points: assoc.hide_points,
+                rating_order: r.rating_order.clone(),
+                button_display: r.button_display.clone(),
+            };
+            let assessments_count =
+                canvas_db::speedgrader_rows::rubric_assessment_count_for_association(pool, assoc.id)
+                    .await
+                    .unwrap_or(0);
+            let show_grading_checkbox = raw_asg_by_id
+                .get(&aid)
+                .map(|a| !matches!(a.submission_types.as_deref(), Some("online_quiz") | Some("not_graded")))
+                .unwrap_or(true);
+            let hide_points = assoc.hide_points.unwrap_or(false);
+            let rendered = crate::routes::speedgrader::page::render_rubric_full_for_show(
+                course.id,
+                &sg_assoc,
+                &sg_rubric,
+                &shell.base_url,
+                &find_png,
+                &rubric_comment_png,
+                false,
+                ctx.can("manage_rubrics"),
+                false,
+                range_rating_enabled,
+                show_grading_checkbox,
+                assessments_count,
+                false,
+                hide_points,
+            )?;
+            let assessor_label = if vis.can_read_assessor {
+                format!("Assessment by {}", html_escape(&vis.assessor_name))
+            } else {
+                "Anonymous User".to_string()
+            };
+            legacy_rubric_html_by_asg
+                .entry(aid)
+                .or_default()
+                .push((assessor_label, rendered));
+        }
+    }
 
     let mut rubric_assessments_env = Vec::with_capacity(flat_visible_assessments.len());
     for (vis, assoc) in &flat_visible_assessments {
@@ -1208,12 +1357,27 @@ async fn handle_grade_summary(
             }
         }
         let t = |dt: NaiveDateTime| crate::api::json::time(dt.and_utc());
+        let sub_is_read = match cp_states_by_sub.get(&sub.id) {
+            Some(states) if !states.is_empty() => !states.iter().any(|s| s == "unread"),
+            _ => {
+                if sub.posted_at.is_none() {
+                    true
+                } else if sub.grade.is_some() || sub.score.is_some() {
+                    false
+                } else {
+                    !comments_by_sub
+                        .get(&sub.id)
+                        .is_some_and(|list| list.iter().any(|c| c.author_id != Some(sub.user_id)))
+                }
+            }
+        };
         let sub_comments: Vec<Value> = comments_by_sub
             .get(&sub.id)
             .map(|list| {
                 list.iter()
                     .map(|c| {
-                        let is_read = c.viewed_by_me
+                        let is_read = sub_is_read
+                            || c.viewed_by_me
                             || (!student_is_user && !user_is_observer);
                         let author_name = comment_author_display
                             .get(&c.id)
@@ -1335,9 +1499,10 @@ async fn handle_grade_summary(
         vec![]
     };
     let courses_with_grades_json: Vec<Value> = if courses_list.is_empty() {
+        let nick = course_nicknames.get(&course.id).cloned().or_else(|| course.name.clone());
         vec![json!({
             "id": course.id,
-            "nickname": course.name,
+            "nickname": nick,
             "url": format!("/courses/{}/grades", course.id),
             "grading_period_set_id": gp_group.as_ref().map(|g| g.id.to_string()),
         })]
@@ -1345,9 +1510,10 @@ async fn handle_grade_summary(
         courses_list
             .iter()
             .map(|c| {
+                let nick = course_nicknames.get(&c.id).cloned().or_else(|| c.name.clone());
                 json!({
                     "id": c.id,
-                    "nickname": c.name,
+                    "nickname": nick,
                     "url": format!("/courses/{}/grades", c.id),
                     "grading_period_set_id": c.grading_period_group_id.map(|id| id.to_string()),
                 })
@@ -1394,7 +1560,8 @@ async fn handle_grade_summary(
     };
 
     // `can_clear_badge_counts`: `Account.site_admin.grants_right?(@current_user, :manage_students)`
-    let can_clear_badge = {
+    // `site_admin_update`: `Account.site_admin.grants_right?(@current_user, :update)`
+    let (can_clear_badge, site_admin_update) = {
         use canvas_policy::load::{Scope, load};
         let sa_facts = load(
             pool,
@@ -1407,11 +1574,17 @@ async fn handle_grade_summary(
         .await?;
         let mut pf = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags);
         if let Some(sa) = sa_facts.accounts.get(&AccountId(shell.site_admin)) {
-            pf.settle(&fenv, |f| Policy::new(&sa_facts, f, now).grants(sa, Some(UserId(me)), "manage_students"))
+            let manage = pf
+                .settle(&fenv, |f| Policy::new(&sa_facts, f, now).grants(sa, Some(UserId(me)), "manage_students"))
                 .await
-                .map_err(crate::api::raised::db_err)?
+                .map_err(crate::api::raised::db_err)?;
+            let upd = pf
+                .settle(&fenv, |f| Policy::new(&sa_facts, f, now).grants(sa, Some(UserId(me)), "update"))
+                .await
+                .map_err(crate::api::raised::db_err)?;
+            (manage, upd)
         } else {
-            false
+            (false, false)
         }
     };
 
@@ -1608,6 +1781,22 @@ async fn handle_grade_summary(
         &gp_rows,
     );
 
+    let mut any_hidden_published = false;
+    for s in &submissions {
+        let Some(a) = raw_asg_by_id.get(&s.assignment_id) else {
+            continue;
+        };
+        let pm = submission_post_manually(a, course_post_manually);
+        if pm {
+            any_hidden_published = s.posted_at.is_none();
+            break;
+        }
+        if s.workflow_state == "graded" && s.posted_at.is_none() {
+            any_hidden_published = true;
+            break;
+        }
+    }
+
     let (content, needs_progress_pill) = render_grade_summary_body(
         &checkpoints,
         &course,
@@ -1618,10 +1807,18 @@ async fn handle_grade_summary(
         &sub_by_asg,
         &comments_by_sub,
         &comment_author_display,
+        &comment_att_names,
         &stats_map,
         &unread_by_sub,
         &visible_rubrics_by_asg,
         &rubric_map,
+        &legacy_rubric_html_by_asg,
+        non_scoring_rubrics,
+        presenter_turnitin_enabled,
+        new_gb_plagiarism_icon,
+        elevated,
+        &orig_reports_by_sub,
+        &anonymize_students_ids,
         &shell.base_url,
         now,
         instui_nav,
@@ -1640,8 +1837,10 @@ async fn handle_grade_summary(
         a2_student,
         student_is_user,
         user_is_observer,
+        site_admin_update,
         ctx.can("manage_grades"),
         course_post_manually,
+        any_hidden_published,
         enhanced_stats,
         stats_visible_to_all,
     );
@@ -1757,8 +1956,15 @@ async fn standard_base_scheme_json(
     course: &CourseRow,
     manage: bool,
 ) -> Result<Value, Fallback> {
-    let parsed = canvas_db::grading_config_rows::parse_standard_data(s.data.as_deref(), s.version)
-        .ok_or(Fallback("grade_summary grading standard YAML"))?;
+    let parsed = match canvas_db::grading_config_rows::parse_standard_data(s.data.as_deref(), s.version) {
+        Some(v) => v,
+        None => {
+            if let Some(raw) = s.data.as_deref().filter(|raw| !raw.trim().is_empty()) {
+                let _ = crate::api::raised::yaml(raw)?;
+            }
+            vec![]
+        }
+    };
     let data: Vec<Value> = parsed
         .iter()
         .map(|(n, v)| json!({ "name": n, "value": v }))
@@ -1990,7 +2196,7 @@ fn render_sub_assignment_row(
     let graded = sub.is_some_and(|s| (s.grade.is_some() || s.excused.unwrap_or(false)) && !hide);
     if let Some(s) = sub.filter(|s| graded && unread_by_sub.get(&s.id).is_some_and(|u| u.contains("grade"))) {
         out.push_str(&format!(
-            "<span class=\"unread_dot grade_dot\" id=\"submission_unread_dot_{}\" aria-label=\"This grade is unread\">&nbsp;</span>",
+            "<span class=\"unread_dot grade_dot\" id=\"submission_unread_dot_{}\" aria-label=\"This grade is unread\">&nbsp;</span>\n",
             s.id
         ));
     }
@@ -2015,10 +2221,18 @@ fn render_grade_summary_body(
     sub_by_asg: &HashMap<i64, &GradeSummarySubmissionRow>,
     comments_by_sub: &HashMap<i64, Vec<&GradeSummaryCommentRow>>,
     comment_author_display: &HashMap<i64, String>,
+    comment_att_names: &HashMap<i64, String>,
     stats_map: &HashMap<i64, &GradeSummaryStatRow>,
     unread_by_sub: &HashMap<i64, HashSet<String>>,
     visible_rubrics_by_asg: &HashMap<i64, Vec<VisibleRubricAssessment>>,
     rubric_map: &HashMap<i64, &GradeSummaryRubricRow>,
+    legacy_rubric_html_by_asg: &HashMap<i64, Vec<(String, String)>>,
+    non_scoring_rubrics: bool,
+    presenter_turnitin_enabled: bool,
+    new_gb_plagiarism_icon: bool,
+    elevated: bool,
+    orig_reports_by_sub: &HashMap<i64, Vec<canvas_db::speedgrader_rows::SgOriginalityRow>>,
+    anonymize_students_ids: &HashSet<i64>,
     base_url: &str,
     now: NaiveDateTime,
     instui_nav: bool,
@@ -2037,8 +2251,10 @@ fn render_grade_summary_body(
     a2_student: bool,
     student_is_user: bool,
     user_is_observer: bool,
+    site_admin_update: bool,
     can_manage_grades: bool,
     course_post_manually: bool,
+    any_hidden_published: bool,
     enhanced_stats: bool,
     stats_visible_to_all: bool,
 ) -> (String, bool) {
@@ -2050,19 +2266,19 @@ fn render_grade_summary_body(
     out.push_str("<div id=\"print-grades-container\" class=\"ic-Action-header\" style=\"margin-bottom: 2.25rem\">\n");
     out.push_str("  <div class=\"ic-Action-header__Primary\">\n");
     if instui_nav {
-        out.push_str("    <h1 class=\"ic-Action-header__Heading ic-Action-header-title\">Grades</h1>\n");
+        out.push_str("    <h1 class=\"ic-Action-header__Heading ic-Action-header-title\">\n      Grades\n    </h1>\n");
     } else {
         out.push_str(&format!(
-            "    <h1 class=\"ic-Action-header__Heading\">Grades for {student_name_esc}</h1>\n"
+            "    <h1 class=\"ic-Action-header__Heading\">\n      Grades for {student_name_esc}\n    </h1>\n"
         ));
     }
     if !use_responsive {
-        out.push_str("    <div class=\"col-xs-6\"></div>\n");
+        out.push_str("    <div class=\"col-xs-6\" ></div>\n");
     }
     out.push_str("  </div>\n");
     out.push_str(
         "  <div id=\"print-grades-button-container\" class=\"ic-Action-header__Secondary\">\n\
-         <a role=\"button\" id=\"print-grades-button\" class=\"Button print-grades icon-printer\" href=\"javascript:window.print()\">Print Grades</a>\n\
+         <a role=\"button\" id=\"print-grades-button\" class=\"Button print-grades icon-printer\" href=\"javascript:window.print()\">\n  Print Grades\n</a>\n\
          </div>\n\
          <div id=\"ClearBadgeCountsButton\" class=\"ic-Action-header__Secondary\"></div>\n\
          </div>\n\
@@ -2084,7 +2300,6 @@ fn render_grade_summary_body(
     }
 
     let mut needs_progress_pill = false;
-    let mut any_hidden_published = false;
     out.push_str("<div id=\"assignments\">\n");
     if summary_upgrade || rqd {
         out.push_str("  <div id=\"grade-summary-react\"></div>\n");
@@ -2093,7 +2308,7 @@ fn render_grade_summary_body(
         let resp_cls = if use_responsive { "ic-Table--grades-summary-table" } else { "" };
         out.push_str(&format!(
             "<span id=\"aria-announcer\" class=\"hide-text affix\" aria-live=\"polite\"></span>\n\
-             <table id=\"grades_summary\" class=\"{edit_cls} ic-Table ic-Table--hover-row {resp_cls}\">\n"
+             <table id=\"grades_summary\" class=\"{edit_cls} ic-Table ic-Table--hover-row {resp_cls}\" >\n"
         ));
         if suppress_assignments
             && effective_asgs
@@ -2106,16 +2321,16 @@ fn render_grade_summary_body(
             out.push_str("<caption class=\"screenreader-only\">You can view your grades based on What-If scores so that you know how grades will be affected by upcoming or resubmitted assignments. You can test scores for an assignment that already includes a score, or an assignment that has yet to be graded.</caption>\n");
         }
         out.push_str(
-            "<thead><tr>\n\
+            "<thead>\n<tr>\n\
              <th scope=\"col\">Name</th>\n\
              <th scope=\"col\">Due</th>\n\
              <th scope=\"col\">Submitted</th>\n\
              <th scope=\"col\" class=\"status\">Status</th>\n\
              <th scope=\"col\" class=\"assignment_score\">Score</th>\n\
-             <th scope=\"col\" id=\"asset_processors_header\"></th>\n\
+             <th scope=\"col\" id=\"asset_processors_header\"> <!-- React content --></th>\n\
              <th scope=\"col\"><span class=\"screenreader-only\">Details</span></th>\n\
              <th scope=\"col\"><span class=\"screenreader-only\">Submission Progress Status</span></th>\n\
-             </tr></thead>\n",
+             </tr>\n</thead>\n",
         );
 
         let hidden_text = "Instructor has not posted this grade";
@@ -2130,12 +2345,6 @@ fn render_grade_summary_body(
             needs_progress_pill = true;
             let sub = sub_by_asg.get(&a.id).copied();
             let hide = submission_hide_grade_from_student(sub, a, course_post_manually);
-            if let Some(s) = sub {
-                let pm = submission_post_manually(a, course_post_manually);
-                if (pm && s.posted_at.is_none()) || (!pm && s.workflow_state == "graded" && s.posted_at.is_none()) {
-                    any_hidden_published = true;
-                }
-            }
             let excused = sub.is_some_and(|s| s.excused.unwrap_or(false));
             let extended = sub.is_some_and(submission_extended);
             let graded = sub.is_some_and(|s| (s.grade.is_some() || excused) && !hide);
@@ -2163,14 +2372,19 @@ fn render_grade_summary_body(
                 ""
             };
             out.push_str(&format!(
-                "<tr class=\"{}\" data-muted=\"{hide}\" data-pending_quiz=\"{pending_quiz}\" id=\"submission_{}\"{excused_attrs}>\n",
+                "<tr class=\"{}\" data-muted=\"{hide}\" data-pending_quiz=\"{pending_quiz}\" id=\"submission_{}\"{excused_attrs} >\n",
                 tr_classes.join(" "),
                 a.id
             ));
 
             // Title cell
             let title_esc = html_escape(a.title.as_deref().unwrap_or(""));
-            let link_html = if sub.is_some() {
+            let show_sub_details = sub.is_some()
+                && (!anonymize_students_ids.contains(&a.id)
+                    || student_is_user
+                    || user_is_observer
+                    || site_admin_update);
+            let link_html = if show_sub_details {
                 if a2_student {
                     if student_is_user || user_is_observer {
                         format!("<a href=\"/courses/{cid}/assignments/{}\">{title_esc}</a>", a.id)
@@ -2207,7 +2421,7 @@ fn render_grade_summary_body(
             } else {
                 String::new()
             };
-            out.push_str(&format!("<th class=\"title\" scope=\"row\">{toggle}{link_html}{group_div}</th>\n"));
+            out.push_str(&format!("<th class=\"title\" scope=\"row\">\n{toggle}{link_html}\n{group_div}\n</th>\n"));
 
             // Due & Submitted
             let due_str = ea
@@ -2218,8 +2432,8 @@ fn render_grade_summary_body(
                 .and_then(|s| s.submitted_at)
                 .map(|d| format_datetime_string(d, now, false))
                 .unwrap_or_default();
-            out.push_str(&format!("<td class=\"due\">{due_str}</td>\n"));
-            out.push_str(&format!("<td class=\"submitted\">{sub_str}</td>\n"));
+            out.push_str(&format!("<td class=\"due\">\n  {due_str}\n</td>\n"));
+            out.push_str(&format!("<td class=\"submitted\">\n  {sub_str}\n</td>\n"));
 
             // Status pill
             let status_html = if let Some(s) = sub {
@@ -2240,7 +2454,7 @@ fn render_grade_summary_body(
             } else {
                 String::new()
             };
-            out.push_str(&format!("<td class=\"status\" scope=\"row\">{status_html}</td>\n"));
+            out.push_str(&format!("<td class=\"status\" scope=\"row\">\n{status_html}\n</td>\n"));
 
             // Score cell
             let unchangeable = !editable;
@@ -2269,14 +2483,23 @@ fn render_grade_summary_body(
                 .map(|g| g.to_string())
                 .unwrap_or_default();
 
+            let has_upload_status = sub
+                .and_then(|s| s.attachment_ids.as_deref())
+                .is_some_and(|raw| !raw.trim().is_empty());
             out.push_str(&format!(
                 "<td class=\"assignment_score\"{td_title}>\n\
-                 <div style=\"position: relative; height: 100%;\" class=\"score_holder\">\n\
-                 <span class=\"assignment_presenter_for_submission\" style=\"display: none;\"></span>\n\
-                 <span class=\"react_pill_container\"></span>\n\
-                 <span class=\"tooltip\">\n\
-                 <span class=\"grade\"{tabindex}>\n\
-                 <span class=\"tooltip_wrap right\">"
+                 <div style=\"position: relative; height: 100%;\" class=\"score_holder\">\n"
+            ));
+            if !has_upload_status {
+                out.push_str(
+                    "<span class=\"assignment_presenter_for_submission\" style=\"display: none;\"></span>\n\
+                     <span class=\"react_pill_container\"></span>\n",
+                );
+            }
+            out.push_str(&format!(
+                "<span class=\"tooltip\">\n\
+                 <span class=\"grade\"{tabindex} >\n\
+                 <span class=\"tooltip_wrap right\">\n"
             ));
             if editable {
                 let teaser = if hide || sub.is_some_and(|s| s.workflow_state == "pending_review") {
@@ -2284,31 +2507,32 @@ fn render_grade_summary_body(
                 } else {
                     "Click to test a different score"
                 };
-                out.push_str(&format!("<span class=\"tooltip_text score_teaser\">{teaser}</span>"));
+                out.push_str(&format!("<span class=\"tooltip_text score_teaser\">\n  {teaser}\n</span>\n"));
             }
-            out.push_str("</span>");
+            out.push_str("</span>\n");
             if hide {
-                out.push_str(&format!("<i class=\"icon-off\" title=\"{hidden_text}\"></i>"));
+                out.push_str(&format!("<i class=\"icon-off\" title=\"{hidden_text}\"></i>\n"));
             } else {
                 let sr_click = if unchangeable { "" } else { "Click to test a different score" };
                 out.push_str(&format!(
-                    "<span class=\"screenreader-only\" role=\"button\">{sr_click}</span>"
+                    "<span class=\"screenreader-only\" role=\"button\">\n  {sr_click}\n</span>\n"
                 ));
                 if sub.is_some_and(|s| s.workflow_state == "pending_review") {
-                    out.push_str(&format!("<span class=\"screenreader-only\">{hidden_text}</span>"));
+                    out.push_str(&format!("<span class=\"screenreader-only\">{hidden_text}</span>\n"));
                 }
                 out.push_str(&student_score_display_html(sub, gtype, student_view));
+                out.push('\n');
             }
-            out.push_str("</span>");
+            out.push_str("</span>\n");
             if matches!(gtype, "letter_grade" | "gpa_scale") {
                 out.push_str(&format!(
-                    "<span class=\"score_value\">{}</span>",
+                    "<span class=\"score_value\">{}</span>\n",
                     html_escape(&disp_score)
                 ));
             }
             if gtype == "points" {
                 if let Some(pp) = a.points_possible {
-                    out.push_str(&format!("<span>/ {}</span>", ruby_round_if_whole(pp)));
+                    out.push_str(&format!("<span>/ {}</span>\n", ruby_round_if_whole(pp)));
                 }
             }
             if graded
@@ -2320,22 +2544,26 @@ fn render_grade_summary_body(
             {
                 let sub_id = sub.unwrap().id;
                 out.push_str(&format!(
-                    "<span class=\"unread_dot grade_dot\" id=\"submission_unread_dot_{sub_id}\" aria-label=\"This grade is unread\">&nbsp;</span>"
+                    "<span class=\"unread_dot grade_dot\" id=\"submission_unread_dot_{sub_id}\" aria-label=\"This grade is unread\">&nbsp;</span>\n"
                 ));
             }
             out.push_str(&format!(
                 "</span>\n\
                  <div style=\"display: none;\">\n\
-                 <span class=\"original_points\">{orig_pts}</span>\n\
-                 <span class=\"original_score\">{}</span>\n\
-                 <span class=\"what_if_score\">{}</span>\n\
-                 <span class=\"student_entered_score\">{entered_sc}</span>\n\
-                 <span class=\"submission_status\">{sub_status}</span>\n\
+                 <!-- Store the original points so we don't need to parse and guess at locale -->\n\
+                 <span class=\"original_points\">\n  {orig_pts}\n</span>\n\
+                 <!-- Store the original score so that we can retrieve it after any \"What-If\" calculations -->\n\
+                 <span class=\"original_score\">\n  {}\n</span>\n\
+                 <!-- Store the current score so that it can persist between multiple \"What-If\" calculations -->\n\
+                 <span class=\"what_if_score\">\n  {}\n</span>\n\
+                 <!-- Load any previously saved \"What-If\" scores -->\n\
+                 <span class=\"student_entered_score\">\n  {entered_sc}\n</span>\n\
+                 <span class=\"submission_status\">\n  {sub_status}\n</span>\n\
                  <span class=\"assignment_group_id\">{ag_id_str}</span>\n\
                  <span class=\"assignment_id\">{}</span>\n\
                  <span class=\"group_weight\"></span>\n\
                  <span class=\"rules\"></span>\n\
-                 </div></div></td>\n",
+                 </div>\n</div>\n</td>\n",
                 html_escape(&disp_score),
                 html_escape(&disp_score),
                 a.id
@@ -2392,7 +2620,7 @@ fn render_grade_summary_body(
                     .is_some_and(|set| set.contains("comment"))
             }) {
                 format!(
-                    "<div class=\"unread_dot comment_dot\" data-href=\"/api/v1/courses/{cid}/assignments/{}/submissions/{sid}/read/comment\">&nbsp;</div>",
+                    "<div class=\"unread_dot comment_dot\" data-href=\"{base_url}/api/v1/courses/{cid}/assignments/{}/submissions/{sid}/read/comment\">&nbsp;</div>\n",
                     a.id
                 )
             } else {
@@ -2415,20 +2643,43 @@ fn render_grade_summary_body(
                     .is_some_and(|set| set.contains("rubric"))
             }) {
                 format!(
-                    "<div class=\"unread_dot rubric_dot\" data-href=\"{base_url}/api/v1/courses/{cid}/assignments/{}/submissions/{sid}/read/rubric\">&nbsp;</div>",
+                    "<div class=\"unread_dot rubric_dot\" data-href=\"{base_url}/api/v1/courses/{cid}/assignments/{}/submissions/{sid}/read/rubric\">&nbsp;</div>\n",
                     a.id
                 )
             } else {
                 String::new()
             };
 
+            let plagiarism_html = if show_sub_details {
+                if let Some(s) = sub {
+                    render_grade_summary_plagiarism_html(
+                        cid,
+                        a.id,
+                        sid,
+                        s,
+                        orig_reports_by_sub.get(&s.id).map(Vec::as_slice).unwrap_or(&[]),
+                        presenter_turnitin_enabled,
+                        new_gb_plagiarism_icon,
+                        elevated,
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+
             out.push_str(&format!(
                 "<td class=\"details\">\n\
-                 <a href=\"#\" class=\"toggle_final_grade_info tooltip\" aria-label=\"This assignment does not count toward the final grade.\" {omit_attrs}><span class=\"tooltip_wrap right\"><span class=\"tooltip_text\">Grade Info</span></span><i class=\"icon-warning standalone-icon\"></i></a>\n\
-                 <a href=\"#\" class=\"toggle_score_details_link tooltip\" aria-label=\"See scoring details\" {score_attrs}><span class=\"tooltip_wrap right\"><span class=\"tooltip_text\">See scoring details</span></span><i class=\"icon-check-plus standalone-icon\"></i></a>\n\
-                 <a href=\"#\" role=\"button\" class=\"toggle_rubric_assessments_link tooltip\" aria-label=\"See rubric results\" aria-expanded='false' aria-controls=\"rubric_{}\" tabindex='0' style=\"{rubric_link_style}\"><span class=\"tooltip_wrap right\"><span class=\"tooltip_text\">See rubric results</span></span><i class=\"icon-rubric\"></i>{rubric_unread_dot}</a>\n\
-                 <a href=\"#\" id=\"assignment_comment_{}\" class=\"toggle_comments_link tooltip\" aria-label=\"Read comments\" aria-haspopup=\"true\" aria-describedby=\"comment_count_for_assignment_{}\" {cmt_attrs}><span class=\"tooltip_wrap right\"><span class=\"tooltip_text\" id=\"comment_count_for_assignment_{}\">{cmt_count_text}</span></span><i class=\"icon-discussion standalone-icon\"></i><span class=\"comment_count\">{cmt_count_span}</span>{comment_unread_dot}</a>\n\
-                 </td>\n<td></td>\n</tr>\n",
+                 <a href=\"#\" class=\"toggle_final_grade_info tooltip\" aria-label=\"This assignment does not count toward the final grade.\" {omit_attrs} >\n\
+                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text\">Grade Info</span>\n</span>\n<i class=\"icon-warning standalone-icon\"></i>\n</a>\n\
+                 <a href=\"#\" class=\"toggle_score_details_link tooltip\" aria-label=\"See scoring details\" {score_attrs} >\n\
+                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text\">See scoring details</span>\n</span>\n<i class=\"icon-check-plus standalone-icon\"></i>\n</a>\n\
+                 <a href=\"#\" role=\"button\" class=\"toggle_rubric_assessments_link tooltip\" aria-label=\"See rubric results\" aria-expanded='false' aria-controls=\"rubric_{}\" tabindex='0' style=\"{rubric_link_style}\">\n\
+                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text\">See rubric results</span>\n</span>\n<i class=\"icon-rubric\"></i>\n{rubric_unread_dot}</a>\n\
+                 <a href=\"#\" id=\"assignment_comment_{}\" class=\"toggle_comments_link tooltip\" aria-label=\"Read comments\" aria-haspopup=\"true\" aria-describedby=\"comment_count_for_assignment_{}\" {cmt_attrs} >\n\
+                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text\" id=\"comment_count_for_assignment_{}\">\n  {cmt_count_text}\n</span>\n</span>\n<i class=\"icon-discussion standalone-icon\"></i>\n<span class=\"comment_count\">\n  {cmt_count_span}\n</span>\n{comment_unread_dot}</a>\n\
+                 {plagiarism_html}</td>\n<td></td>\n</tr>\n",
                 a.id, a.id, a.id, a.id
             ));
 
@@ -2448,14 +2699,14 @@ fn render_grade_summary_body(
             // Hidden detail rows
             let graded_cls = if graded { "assignment_graded" } else { "" };
             out.push_str(&format!(
-                "<tr id=\"final_grade_info_{}\" class=\"comments {graded_cls}\" style=\"display: none;\">",
+                "<tr id=\"final_grade_info_{}\" class=\"comments {graded_cls}\" style=\"display: none;\">\n",
                 a.id
             ));
             if a.omit_from_final_grade.unwrap_or(false) {
                 out.push_str(&format!(
-                    "<td colspan=\"6\"><table class=\"score_details_table ic-Table ic-Table--condensed\">\
-                     <thead><tr><th colspan=\"3\">Final Grade Info</th><th><a href=\"#\" data-aria=\"final_grade_info_{}\" aria-label=\"Close grade info\" class=\"screenreader-toggle pull-right\">Close</a></th></tr></thead>\
-                     <tbody><tr><td colspan=\"7\">This assignment does not count toward the final grade.</td></tr></tbody></table></td>",
+                    "<td colspan=\"6\"><table class=\"score_details_table ic-Table ic-Table--condensed\">\n\
+                     <thead>\n<tr>\n<th colspan=\"3\">Final Grade Info</th>\n<th><a href=\"#\" data-aria=\"final_grade_info_{}\" aria-label=\"Close grade info\" class=\"screenreader-toggle pull-right\">Close</a></th>\n</tr>\n</thead>\n\
+                     <tbody>\n<tr><td colspan=\"7\">This assignment does not count toward the final grade.</td></tr>\n</tbody>\n</table>\n</td>\n",
                     a.id
                 ));
             }
@@ -2463,7 +2714,7 @@ fn render_grade_summary_body(
 
             // `grade_info_X`
             out.push_str(&format!(
-                "<tr id=\"grade_info_{}\" class=\"comments grade_details {graded_cls}\" style=\"display: none;\">",
+                "<tr id=\"grade_info_{}\" class=\"comments grade_details {graded_cls}\" style=\"display: none;\">\n",
                 a.id
             ));
             // `should_display_details?` wraps both the details cell and the
@@ -2474,36 +2725,79 @@ fn render_grade_summary_body(
                 if dist && show_graph {
                     out.push_str(&render_score_details_td(a, sub, stat, fake_student, enhanced_stats));
                 } else {
-                    out.push_str("<td colspan=\"6\" style=\"padding-bottom: 20px;\">");
+                    out.push_str("<td colspan=\"6\" style=\"padding-bottom: 20px;\">\n");
                 }
                 out.push_str("</tr>\n");
                 // `comments_thread_X`
                 out.push_str(&format!(
-                    "<tr id=\"comments_thread_{}\" class=\"comments comments_thread {graded_cls}\" style=\"display: none;\"><td colspan=\"6\">",
+                    "<tr id=\"comments_thread_{}\" class=\"comments comments_thread {graded_cls}\" style=\"display: none;\">\n<td colspan=\"6\">\n",
                     a.id
                 ));
                 if has_comments {
                     out.push_str(&format!(
-                        "<table class=\"score_details_table ic-Table ic-Table--condensed\">\
-                         <thead><tr><th>Comments</th><th><a href=\"#\" data-aria=\"comments_thread_{}\" aria-label=\"Close comments\" class=\"screenreader-toggle pull-right\">Close</a></th></tr></thead><tbody>",
+                        "<table class=\"score_details_table ic-Table ic-Table--condensed\">\n\
+                         <thead>\n<tr>\n<th>Comments</th>\n<th>\n<a href=\"#\" data-aria=\"comments_thread_{}\" aria-label=\"Close comments\" class=\"screenreader-toggle pull-right\">Close</a>\n</th>\n</tr>\n</thead>\n<tbody>\n",
                         a.id
                     ));
                     for c in sub_comments {
-                        let body = html_escape(c.comment.as_deref().unwrap_or(""));
                         let author_label = comment_author_display
                             .get(&c.id)
                             .map(String::as_str)
                             .unwrap_or("Unknown User");
                         let author = html_escape(author_label);
                         let created = format_datetime_string(c.created_at, now, false);
-                        out.push_str(&format!(
-                            "<tr><td><span style=\"white-space: pre-wrap;\">{body}</span></td><td>{author}, {created}</td></tr>"
-                        ));
+                        out.push_str("<tr>\n<td>\n");
+                        if let (Some(mid), Some(mtype)) = (
+                            c.media_comment_id.as_deref().filter(|s| !s.is_empty()),
+                            c.media_comment_type.as_deref().filter(|s| !s.is_empty()),
+                        ) {
+                            out.push_str("<div class=\"comment_media\">\n");
+                            if let Some(txt) = c.comment.as_deref() {
+                                out.push_str(&format!(
+                                    "<span style=\"white-space: pre-wrap;\">{}</span><br/>\n",
+                                    html_escape(txt)
+                                ));
+                            }
+                            out.push_str(&format!(
+                                "This is a media comment,<br/>\n\
+                                 <a href=\"#\" class=\"play_comment_link {}_comment\">click here to view</a>\n\
+                                 <span class=\"media_comment_id\" style=\"display: none;\">{}</span>\n\
+                                 <div class=\"media_comment_content\"></div>\n</div>\n",
+                                html_escape(mtype),
+                                html_escape(mid)
+                            ));
+                        } else {
+                            let raw_c = c.comment.as_deref().unwrap_or("");
+                            let body = crate::user_content::sanitize(raw_c)
+                                .unwrap_or_else(|_| html_escape(raw_c));
+                            out.push_str(&format!("<span style=\"white-space: pre-wrap;\">{body}</span>\n"));
+                        }
+                        out.push_str("<div style=\"text-align: right; font-size: 0.8em; margin-right: 10px; clear: both;\">\n");
+                        if let Some(raw_ids) = c.attachment_ids.as_deref() {
+                            let file_png = page::assets::get()
+                                .ok()
+                                .and_then(|a| a.url_for("images/file.png"))
+                                .unwrap_or_else(|| "/images/file.png".to_string());
+                            for part in raw_ids.split(',') {
+                                if let Ok(att_id) = part.trim().parse::<i64>() {
+                                    if let Some(dname) = comment_att_names.get(&att_id) {
+                                        out.push_str(&format!(
+                                            "<div>\n<a href=\"/courses/{cid}/assignments/{}/submissions/{sid}?comment_id={}&amp;download={att_id}\"><img style=\"height: 12px;\" alt=\"\" src=\"{}\" />Download {}</a>\n</div>\n",
+                                            a.id,
+                                            c.id,
+                                            html_escape(&file_png),
+                                            html_escape(dname)
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        out.push_str(&format!("</div>\n</td>\n<td>\n{author},\n{created}\n</td>\n"));
                     }
-                    out.push_str("</tbody></table>");
+                    out.push_str("</tr>\n</tbody>\n</table>\n");
                 }
             }
-            out.push_str("</td></tr>\n");
+            out.push_str("</td>\n</tr>\n");
 
             // `rubric_X`
             let rubric_graded_cls = if sub.is_some_and(|s| s.grade.is_some()) {
@@ -2512,37 +2806,48 @@ fn render_grade_summary_body(
                 ""
             };
             out.push_str(&format!(
-                "<tr id=\"rubric_{}\" class=\"rubric_assessments {rubric_graded_cls}\" style=\"display: none;\">",
+                "<tr id=\"rubric_{}\" class=\"rubric_assessments {rubric_graded_cls}\" style=\"display: none;\">\n",
                 a.id
             ));
             if has_rubric_assessments {
-                out.push_str("<td colspan=\"6\">");
-                for vis in asg_rubrics {
-                    let assessor_label = if vis.can_read_assessor {
-                        format!("Assessment by {}", html_escape(&vis.assessor_name))
-                    } else {
-                        "Anonymous User".to_string()
-                    };
-                    let for_grading = if vis.use_for_grading { "for_grading" } else { "" };
-                    let has_rubric = rubric_map.contains_key(&vis.row.rubric_id);
-                    let div_id = if has_rubric {
-                        format!("rubric_{}", vis.row.rubric_id)
-                    } else {
-                        "default_rubric".to_string()
-                    };
-                    let data_rid = if has_rubric {
-                        vis.row.rubric_id.to_string()
-                    } else {
-                        "default".to_string()
-                    };
-                    out.push_str(&format!(
-                        "<div class=\"assessor\" style=\"text-align: right; margin-bottom: 5px\">{assessor_label}</div>\
-                         <div class=\"rubric-toggle\"><a href=\"#\" data-aria=\"rubric_{}\" class=\"screenreader-toggle pull-left\">Close Rubric</a></div>\
-                         <div class=\"react_rubric_container rubric {for_grading}\" id=\"{div_id}\" data-rubric-id=\"{data_rid}\" data-rubric-assessment-id=\"{}\" data-assignment-id=\"{}\" tabindex=\"0\"></div>",
-                        a.id, vis.row.id, a.id
-                    ));
+                out.push_str("<td colspan=\"6\">\n");
+                if non_scoring_rubrics {
+                    for vis in asg_rubrics {
+                        let assessor_label = if vis.can_read_assessor {
+                            format!("Assessment by {}", html_escape(&vis.assessor_name))
+                        } else {
+                            "Anonymous User".to_string()
+                        };
+                        let for_grading = if vis.use_for_grading { "for_grading" } else { "" };
+                        let has_rubric = rubric_map.contains_key(&vis.row.rubric_id);
+                        let div_id = if has_rubric {
+                            format!("rubric_{}", vis.row.rubric_id)
+                        } else {
+                            "default_rubric".to_string()
+                        };
+                        let data_rid = if has_rubric {
+                            vis.row.rubric_id.to_string()
+                        } else {
+                            "default".to_string()
+                        };
+                        out.push_str(&format!(
+                            "<div class=\"assessor\" style=\"text-align: right; margin-bottom: 5px\">\n{assessor_label}\n</div>\n\
+                             <div class=\"rubric-toggle\"><a href=\"#\" data-aria=\"rubric_{}\" class=\"screenreader-toggle pull-left\">Close Rubric</a></div>\n\
+                             <div class=\"react_rubric_container rubric {for_grading}\" id=\"{div_id}\" data-rubric-id=\"{data_rid}\" data-rubric-assessment-id=\"{}\" data-assignment-id=\"{}\" tabindex=\"0\"></div>\n",
+                            a.id, vis.row.id, a.id
+                        ));
+                    }
+                } else if let Some(items) = legacy_rubric_html_by_asg.get(&a.id) {
+                    for (assessor_label, rendered) in items {
+                        out.push_str(&format!(
+                            "<div class=\"assessor\" style=\"text-align: right; margin-bottom: 5px\">\n{assessor_label}\n</div>\n\
+                             <div class=\"rubric-toggle\"><a href=\"#\" data-aria=\"rubric_{}\" class=\"screenreader-toggle pull-left\">Close Rubric</a></div>\n\
+                             {rendered}\n",
+                            a.id
+                        ));
+                    }
                 }
-                out.push_str("</td>");
+                out.push_str("</td>\n");
             }
             out.push_str("</tr>\n");
         }
@@ -2555,32 +2860,38 @@ fn render_grade_summary_body(
                 let pw_str = p.weight.map(ruby_float_to_s).unwrap_or_default();
                 let pp_label = format!("{} of Final", ruby_pct(p.weight.unwrap_or(0.0)));
                 out.push_str(&format!(
-                    "<tr class=\"student_assignment hard_coded group_total\" data-muted=\"true\" data-pending_quiz=\"false\" id=\"submission_period-{}\">\n\
-                     <th class=\"title\" scope=\"row\">{pname}</th>\n\
-                     <td class=\"due\"></td><td class=\"submitted\"></td><td class=\"status\" scope=\"row\"></td>\n\
+                    "<tr class=\"student_assignment hard_coded group_total\" data-muted=\"true\" data-pending_quiz=\"false\" id=\"submission_period-{}\" >\n\
+                     <th class=\"title\" scope=\"row\">\n  {pname}\n</th>\n\
+                     <td class=\"due\">\n</td>\n<td class=\"submitted\">\n</td>\n<td class=\"status\" scope=\"row\">\n</td>\n\
                      <td class=\"assignment_score\" title=\"\">\n\
                      <div style=\"position: relative; height: 100%;\" class=\"score_holder\">\n\
                      <span class=\"assignment_presenter_for_submission\" style=\"display: none;\"></span>\n\
                      <span class=\"react_pill_container\"></span>\n\
-                     <span class=\"tooltip\"><span class=\"grade\">\n\
-                     <span class=\"tooltip_wrap right\"><span class=\"tooltip_text score_teaser\">Instructor has not posted this grade</span></span>\
+                     <span class=\"tooltip\">\n<span class=\"grade\" >\n\
+                     <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text score_teaser\">\n  Instructor has not posted this grade\n</span>\n</span>\n\
                      <i class=\"icon-off\" title=\"Instructor has not posted this grade\"></i>\n\
-                     </span></span>\n\
+                     </span>\n</span>\n\
                      <div style=\"display: none;\">\n\
-                     <span class=\"original_points\"></span><span class=\"original_score\"></span>\n\
-                     <span class=\"what_if_score\"></span><span class=\"student_entered_score\"></span>\n\
-                     <span class=\"submission_status\">none</span>\n\
+                     <!-- Store the original points so we don't need to parse and guess at locale -->\n\
+                     <span class=\"original_points\">\n</span>\n\
+                     <!-- Store the original score so that we can retrieve it after any \"What-If\" calculations -->\n\
+                     <span class=\"original_score\">\n</span>\n\
+                     <!-- Store the current score so that it can persist between multiple \"What-If\" calculations -->\n\
+                     <span class=\"what_if_score\">\n</span>\n\
+                     <!-- Load any previously saved \"What-If\" scores -->\n\
+                     <span class=\"student_entered_score\">\n</span>\n\
+                     <span class=\"submission_status\">\n  none\n</span>\n\
                      <span class=\"assignment_group_id\">{}</span>\n\
                      <span class=\"assignment_id\">period-{}</span>\n\
                      <span class=\"group_weight\">{pw_str}</span>\n\
                      <span class=\"rules\">[]</span>\n\
-                     </div></div></td>\n\
+                     </div>\n</div>\n</td>\n\
                      <td class=\"asset_processors_cell\" data-assignment-id=\"period-{}\" data-submission-id=\"\" data-assignment-name=\"{pname}\"></td>\n\
-                     <td class=\"details\"><span class=\"possible points_possible\">{pp_label}</span></td><td></td>\n\
+                     <td class=\"details\">\n<span class=\"possible points_possible\">{pp_label}</span>\n</td>\n<td></td>\n\
                      </tr>\n\
-                     <tr id=\"final_grade_info_period-{}\" class=\"comments\" style=\"display: none;\"></tr>\n\
-                     <tr id=\"grade_info_period-{}\" class=\"comments grade_details\" style=\"display: none;\"></td></tr>\n\
-                     <tr id=\"rubric_period-{}\" class=\"rubric_assessments\" style=\"display: none;\"></tr>\n",
+                     <tr id=\"final_grade_info_period-{}\" class=\"comments \" style=\"display: none;\">\n</tr>\n\
+                     <tr id=\"grade_info_period-{}\" class=\"comments grade_details \" style=\"display: none;\">\n</td>\n</tr>\n\
+                     <tr id=\"rubric_period-{}\" class=\"rubric_assessments \" style=\"display: none;\">\n</tr>\n",
                     p.id, p.id, p.id, p.id, p.id, p.id, p.id
                 ));
             }
@@ -2595,32 +2906,38 @@ fn render_grade_summary_body(
                     String::new()
                 };
                 out.push_str(&format!(
-                    "<tr class=\"student_assignment hard_coded group_total\" data-muted=\"true\" data-pending_quiz=\"false\" id=\"submission_group-{}\">\n\
-                     <th class=\"title\" scope=\"row\">{gname}</th>\n\
-                     <td class=\"due\"></td><td class=\"submitted\"></td><td class=\"status\" scope=\"row\"></td>\n\
+                    "<tr class=\"student_assignment hard_coded group_total\" data-muted=\"true\" data-pending_quiz=\"false\" id=\"submission_group-{}\" >\n\
+                     <th class=\"title\" scope=\"row\">\n  {gname}\n</th>\n\
+                     <td class=\"due\">\n</td>\n<td class=\"submitted\">\n</td>\n<td class=\"status\" scope=\"row\">\n</td>\n\
                      <td class=\"assignment_score\" title=\"\">\n\
                      <div style=\"position: relative; height: 100%;\" class=\"score_holder\">\n\
                      <span class=\"assignment_presenter_for_submission\" style=\"display: none;\"></span>\n\
                      <span class=\"react_pill_container\"></span>\n\
-                     <span class=\"tooltip\"><span class=\"grade\">\n\
-                     <span class=\"tooltip_wrap right\"><span class=\"tooltip_text score_teaser\">Instructor has not posted this grade</span></span>\
+                     <span class=\"tooltip\">\n<span class=\"grade\" >\n\
+                     <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text score_teaser\">\n  Instructor has not posted this grade\n</span>\n</span>\n\
                      <i class=\"icon-off\" title=\"Instructor has not posted this grade\"></i>\n\
-                     </span></span>\n\
+                     </span>\n</span>\n\
                      <div style=\"display: none;\">\n\
-                     <span class=\"original_points\"></span><span class=\"original_score\"></span>\n\
-                     <span class=\"what_if_score\"></span><span class=\"student_entered_score\"></span>\n\
-                     <span class=\"submission_status\">none</span>\n\
+                     <!-- Store the original points so we don't need to parse and guess at locale -->\n\
+                     <span class=\"original_points\">\n</span>\n\
+                     <!-- Store the original score so that we can retrieve it after any \"What-If\" calculations -->\n\
+                     <span class=\"original_score\">\n</span>\n\
+                     <!-- Store the current score so that it can persist between multiple \"What-If\" calculations -->\n\
+                     <span class=\"what_if_score\">\n</span>\n\
+                     <!-- Load any previously saved \"What-If\" scores -->\n\
+                     <span class=\"student_entered_score\">\n</span>\n\
+                     <span class=\"submission_status\">\n  none\n</span>\n\
                      <span class=\"assignment_group_id\">{}</span>\n\
                      <span class=\"assignment_id\">group-{}</span>\n\
                      <span class=\"group_weight\">{gw_str}</span>\n\
                      <span class=\"rules\">{rules_esc}</span>\n\
-                     </div></div></td>\n\
+                     </div>\n</div>\n</td>\n\
                      <td class=\"asset_processors_cell\" data-assignment-id=\"group-{}\" data-submission-id=\"\" data-assignment-name=\"{gname}\"></td>\n\
-                     <td class=\"details\"><span class=\"possible points_possible\">{pp_label}</span></td><td></td>\n\
+                     <td class=\"details\">\n<span class=\"possible points_possible\">{pp_label}</span>\n</td>\n<td></td>\n\
                      </tr>\n\
-                     <tr id=\"final_grade_info_group-{}\" class=\"comments\" style=\"display: none;\"></tr>\n\
-                     <tr id=\"grade_info_group-{}\" class=\"comments grade_details\" style=\"display: none;\"></td></tr>\n\
-                     <tr id=\"rubric_group-{}\" class=\"rubric_assessments\" style=\"display: none;\"></tr>\n",
+                     <tr id=\"final_grade_info_group-{}\" class=\"comments \" style=\"display: none;\">\n</tr>\n\
+                     <tr id=\"grade_info_group-{}\" class=\"comments grade_details \" style=\"display: none;\">\n</td>\n</tr>\n\
+                     <tr id=\"rubric_group-{}\" class=\"rubric_assessments \" style=\"display: none;\">\n</tr>\n",
                     g.id, g.id, g.id, g.id, g.id, g.id, g.id
                 ));
             }
@@ -2628,31 +2945,38 @@ fn render_grade_summary_body(
 
         if !exclude_total {
             out.push_str(
-                "<tr class=\"student_assignment hard_coded final_grade\" data-muted=\"true\" data-pending_quiz=\"false\" id=\"submission_final-grade\">\n\
-                 <th class=\"title\" scope=\"row\">Total</th>\n\
-                 <td class=\"due\"></td><td class=\"submitted\"></td><td class=\"status\" scope=\"row\"></td>\n\
+                "<tr class=\"student_assignment hard_coded final_grade\" data-muted=\"true\" data-pending_quiz=\"false\" id=\"submission_final-grade\" >\n\
+                 <th class=\"title\" scope=\"row\">\n  Total\n</th>\n\
+                 <td class=\"due\">\n</td>\n<td class=\"submitted\">\n</td>\n<td class=\"status\" scope=\"row\">\n</td>\n\
                  <td class=\"assignment_score\" title=\"\">\n\
                  <div style=\"position: relative; height: 100%;\" class=\"score_holder\">\n\
                  <span class=\"assignment_presenter_for_submission\" style=\"display: none;\"></span>\n\
                  <span class=\"react_pill_container\"></span>\n\
-                 <span class=\"tooltip\"><span class=\"grade\">\n\
-                 <span class=\"tooltip_wrap right\"><span class=\"tooltip_text score_teaser\">Instructor has not posted this grade</span></span>\
+                 <span class=\"tooltip\">\n<span class=\"grade\" >\n\
+                 <span class=\"tooltip_wrap right\">\n<span class=\"tooltip_text score_teaser\">\n  Instructor has not posted this grade\n</span>\n</span>\n\
                  <i class=\"icon-off\" title=\"Instructor has not posted this grade\"></i>\n\
-                 </span></span>\n\
+                 </span>\n</span>\n\
                  <div style=\"display: none;\">\n\
-                 <span class=\"original_points\"></span><span class=\"original_score\"></span>\n\
-                 <span class=\"what_if_score\"></span><span class=\"student_entered_score\"></span>\n\
-                 <span class=\"submission_status\">none</span>\n\
+                 <!-- Store the original points so we don't need to parse and guess at locale -->\n\
+                 <span class=\"original_points\">\n</span>\n\
+                 <!-- Store the original score so that we can retrieve it after any \"What-If\" calculations -->\n\
+                 <span class=\"original_score\">\n</span>\n\
+                 <!-- Store the current score so that it can persist between multiple \"What-If\" calculations -->\n\
+                 <span class=\"what_if_score\">\n</span>\n\
+                 <!-- Load any previously saved \"What-If\" scores -->\n\
+                 <span class=\"student_entered_score\">\n</span>\n\
+                 <span class=\"submission_status\">\n  none\n</span>\n\
                  <span class=\"assignment_group_id\"></span>\n\
                  <span class=\"assignment_id\">final-grade</span>\n\
-                 <span class=\"group_weight\"></span><span class=\"rules\"></span>\n\
-                 </div></div></td>\n\
+                 <span class=\"group_weight\"></span>\n\
+                 <span class=\"rules\"></span>\n\
+                 </div>\n</div>\n</td>\n\
                  <td class=\"asset_processors_cell\" data-assignment-id=\"final-grade\" data-submission-id=\"\" data-assignment-name=\"Total\"></td>\n\
-                 <td class=\"details\"><span class=\"possible points_possible\"></span></td><td></td>\n\
+                 <td class=\"details\">\n<span class=\"possible points_possible\"></span>\n</td>\n<td></td>\n\
                  </tr>\n\
-                 <tr id=\"final_grade_info_final-grade\" class=\"comments\" style=\"display: none;\"></tr>\n\
-                 <tr id=\"grade_info_final-grade\" class=\"comments grade_details\" style=\"display: none;\"></td></tr>\n\
-                 <tr id=\"rubric_final-grade\" class=\"rubric_assessments\" style=\"display: none;\"></tr>\n",
+                 <tr id=\"final_grade_info_final-grade\" class=\"comments \" style=\"display: none;\">\n</tr>\n\
+                 <tr id=\"grade_info_final-grade\" class=\"comments grade_details \" style=\"display: none;\">\n</td>\n</tr>\n\
+                 <tr id=\"rubric_final-grade\" class=\"rubric_assessments \" style=\"display: none;\">\n</tr>\n",
             );
         }
         out.push_str("</table>\n");
@@ -2754,15 +3078,15 @@ fn render_score_details_td(
     enhanced_stats: bool,
 ) -> String {
     let mut out = format!(
-        "<td colspan=\"6\" style=\"padding-bottom: 20px;\">\
-         <table id=\"score_details_{}\" class=\"ic-Table ic-Table--condensed score_details_table\">\
-         <thead><tr><th colspan=\"5\">Score Details</th>\
-         <th><a href=\"#\" data-aria=\"grade_info_{}\" aria-label=\"Close score details\" class=\"screenreader-toggle pull-right\">Close</a></th></tr></thead>\
-         <tbody><tr>",
+        "<td colspan=\"6\" style=\"padding-bottom: 20px;\">\n\
+         <table id=\"score_details_{}\" class=\"ic-Table ic-Table--condensed score_details_table\">\n\
+         <thead>\n<tr>\n<th colspan=\"5\">\nScore Details\n</th>\n\
+         <th>\n<a href=\"#\" data-aria=\"grade_info_{}\" aria-label=\"Close score details\" class=\"screenreader-toggle pull-right\">Close</a>\n</th>\n</tr>\n</thead>\n\
+         <tbody>\n<tr>\n",
         a.id, a.id
     );
     if fake_student {
-        out.push_str("<td colspan=\"6\">Test Student scores are not included in grade statistics.</td>");
+        out.push_str("<td colspan=\"6\">\nTest Student scores are not included in grade statistics.\n</td>\n");
     } else {
         // `grade_distribution`: each stat `&.to_f&.round(2)`
         let r2 = |v: Option<f64>| v.map(|x| canvas_db::grade_calculator::ruby_round(x, 2));
@@ -2779,24 +3103,24 @@ fn render_score_details_td(
         };
         let show_adv = enhanced_stats && median.is_some();
         let stat = |v: Option<f64>| n_delimited(if_whole(v));
-        out.push_str(&format!("<td>Mean: {}", stat(mean)));
+        out.push_str(&format!("<td>\nMean: {}\n", stat(mean)));
         if show_adv {
-            out.push_str(&format!("<br/>Median: {}", stat(median)));
+            out.push_str(&format!("<br/>\nMedian: {}\n", stat(median)));
         }
-        out.push_str(&format!("</td><td>High: {}", stat(high)));
+        out.push_str(&format!("</td>\n<td>\nHigh: {}\n", stat(high)));
         if show_adv {
-            out.push_str(&format!("<br/>Upper Quartile: {}", stat(high_q)));
+            out.push_str(&format!("<br/>\nUpper Quartile: {}\n", stat(high_q)));
         }
-        out.push_str(&format!("</td><td>Low: {}", stat(low)));
+        out.push_str(&format!("</td>\n<td>\nLow: {}\n", stat(low)));
         if show_adv {
-            out.push_str(&format!("<br/>Lower Quartile: {}", stat(low_q)));
+            out.push_str(&format!("<br/>\nLower Quartile: {}\n", stat(low_q)));
         }
-        out.push_str("</td>");
+        out.push_str("</td>\n");
         let deduction = sub.and_then(|s| s.points_deducted).filter(|&d| d > 0.0);
         if let Some(d) = deduction {
             let entered = sub.and_then(|s| s.score).unwrap_or(0.0) + d;
             out.push_str(&format!(
-                "<td>Score: {}</td><td>Late Penalty: <span class=\"error\">{}</span></td>",
+                "<td>\nScore: {}\n</td>\n<td>\nLate Penalty:\n<span class=\"error\">\n{}\n</span>\n</td>\n",
                 ruby_round_if_whole(entered),
                 ruby_round_if_whole(-d)
             ));
@@ -2826,30 +3150,30 @@ fn render_score_details_td(
             ruby_float(uq_pos - lq_pos),
         );
         out.push_str(&format!(
-            "<td colspan=\"{colspan}\"><svg viewBox=\"-1 0 160 30\" xmlns=\"http://www.w3.org/2000/svg\" style=\"cursor: pointer; float: right; height: 30px; margin-left: 20px; width: 161px; position: relative; margin-right: 30px;\" aria-hidden=\"true\">\
-             <title>{title}</title>\
-             <line class=\"zero\" x1=\"0\" y1=\"3\" x2=\"0\" y2=\"27\" stroke=\"#556572\" />\
-             <line class=\"possible\" x1=\"150.0\" y1=\"3\" x2=\"150.0\" y2=\"27\" stroke=\"#556572\" />\
-             <line class=\"min\" x1=\"{low_pos}\" y1=\"6\" x2=\"{low_pos}\" y2=\"24\" stroke=\"#556572\" stroke-width=\"2\" />\
-             <line class=\"bottomQ\" x1=\"{low_pos}\" y1=\"15\" x2=\"{lq_pos}\" y2=\"15\" stroke=\"#556572\" stroke-width=\"2\" />\
-             <line class=\"topQ\" x1=\"{uq_pos}\" y1=\"15\" x2=\"{high_pos}\" y2=\"15\" stroke=\"#556572\" stroke-width=\"2\" />\
-             <line class=\"max\" x1=\"{high_pos}\" y1=\"6\" x2=\"{high_pos}\" y2=\"24\" stroke=\"#556572\" stroke-width=\"2\" />\
-             <rect class=\"mid50\" x=\"{lq_pos}\" y=\"3\" width=\"{width}\" height=\"24\" stroke=\"#556572\" stroke-width=\"2\" rx=\"3\" fill=\"none\" />\
-             <line class=\"median\" x1=\"{med_pos}\" y1=\"3\" x2=\"{med_pos}\" y2=\"27\" stroke=\"#556572\" stroke-width=\"2\" />",
+            "<td colspan=\"{colspan}\">\n<svg viewBox=\"-1 0 160 30\" xmlns=\"http://www.w3.org/2000/svg\" style=\"cursor: pointer; float: right; height: 30px; margin-left: 20px; width: 161px; position: relative; margin-right: 30px;\" aria-hidden=\"true\">\n\
+             <title>{title}</title>\n\
+             <line class=\"zero\" x1=\"0\" y1=\"3\" x2=\"0\" y2=\"27\" stroke=\"#556572\" />\n\
+             <line class=\"possible\" x1=\"150.0\" y1=\"3\" x2=\"150.0\" y2=\"27\" stroke=\"#556572\" />\n\
+             <line class=\"min\" x1=\"{low_pos}\" y1=\"6\" x2=\"{low_pos}\" y2=\"24\" stroke=\"#556572\" stroke-width=\"2\" />\n\
+             <line class=\"bottomQ\" x1=\"{low_pos}\" y1=\"15\" x2=\"{lq_pos}\" y2=\"15\" stroke=\"#556572\" stroke-width=\"2\" />\n\
+             <line class=\"topQ\" x1=\"{uq_pos}\" y1=\"15\" x2=\"{high_pos}\" y2=\"15\" stroke=\"#556572\" stroke-width=\"2\" />\n\
+             <line class=\"max\" x1=\"{high_pos}\" y1=\"6\" x2=\"{high_pos}\" y2=\"24\" stroke=\"#556572\" stroke-width=\"2\" />\n\
+             <rect class=\"mid50\" x=\"{lq_pos}\" y=\"3\" width=\"{width}\" height=\"24\" stroke=\"#556572\" stroke-width=\"2\" rx=\"3\" fill=\"none\" />\n\
+             <line class=\"median\" x1=\"{med_pos}\" y1=\"3\" x2=\"{med_pos}\" y2=\"27\" stroke=\"#556572\" stroke-width=\"2\" />\n",
         ));
         if let Some(sc) = sub.and_then(|s| s.score) {
             out.push_str(&format!(
-                "<rect class=\"myScore\" x=\"{}\" y=\"8\" width=\"14\" height=\"14\" stroke=\"#224488\" stroke-width=\"2\" rx=\"3\" fill=\"#aabbdd\">\
-                 <title>Your Score: {} out of {}</title></rect>",
+                "<rect class=\"myScore\" x=\"{}\" y=\"8\" width=\"14\" height=\"14\" stroke=\"#224488\" stroke-width=\"2\" rx=\"3\" fill=\"#aabbdd\">\n\
+                 <title>Your Score: {} out of {}</title>\n</rect>\n",
                 ruby_float(px(Some(sc)) - 7.0),
                 n_delimited(Some(NumOrFloat::Float(sc))),
                 n_delimited(if_whole(a.points_possible))
             ));
         }
-        out.push_str("</svg></td>");
+        out.push_str("</svg>\n</td>\n");
     }
     // the outer `<td>` is left open, as the template leaves it
-    out.push_str("</tr></tbody></table>");
+    out.push_str("</tr>\n</tbody>\n</table>\n");
     out
 }
 
@@ -2860,7 +3184,7 @@ const RUBRIC_CRITERION_DIALOG: &str = r#"<div id="rubric_long_description_dialog
         <label class="rating_form_label">Description
           <textarea class="description" rows="1" name="description"></textarea>
         </label>
-        <i class="icon-warning icon-Solid description_error_message" aria-hidden="true" style="color: red; display: none">Please include a description</i>
+        <i class="icon-warning icon-Solid description_error_message" aria-hidden="true" style="color: red; display: none"> Please include a description </i>
       </div>
       <div>
         <label class="rating_form_label">Long Description
@@ -2873,34 +3197,42 @@ const RUBRIC_CRITERION_DIALOG: &str = r#"<div id="rubric_long_description_dialog
       </div>
     </form>
   </div>
-  <div class="displaying"><div class="long_description"></div></div>
+  <div class="displaying">
+    <div class="long_description">
+    </div>
+  </div>
 </div>
 <div id="rubric_criterion_comments_dialog" style="display: none;">
-  <div class="criterion_description" style="border-bottom: 1px solid #ccc; padding: 5px 0; font-size: 1.2em; font-weight: bold; margin-bottom: 5px;" tabindex="-1"></div>
+  <div class="criterion_description" style="border-bottom: 1px solid #ccc; padding: 5px 0; font-size: 1.2em; font-weight: bold; margin-bottom: 5px;" tabindex="-1" ></div>
   <div class="editing">
-    <label for="criterion_comments_textarea">Additional Comments:</label>
+    <label for="criterion_comments_textarea"> Additional Comments: </label>
     <textarea id="criterion_comments_textarea" class="criterion_comments" name="criterion_comments" style="width: 370px;"></textarea>
     <div class="button-container">
       <button type="button" class="btn btn button-secondary cancel_button">Cancel</button>
       <button type="button" class="btn save_button">Update Comments</button>
     </div>
   </div>
-  <div class="displaying">Additional Comments:<div class="criterion_comments" style="margin-top: 10px;"></div></div>
+  <div class="displaying"> Additional Comments: <div class="criterion_comments" style="margin-top: 10px;">
+    </div>
+  </div>
 </div>
 <div id="rubric_rating_dialog" style="display: none;">
-  <div class="description" style="border-bottom: 1px solid #ccc; padding: 5px 0; font-size: 1.2em; font-weight: bold; margin-bottom: 5px;"><span id="edit_rating_form_criterion_description"></span></div>
+  <div class="description" style="border-bottom: 1px solid #ccc; padding: 5px 0; font-size: 1.2em; font-weight: bold; margin-bottom: 5px;">
+    <span id="edit_rating_form_criterion_description"></span>
+  </div>
   <div class="editing">
     <form id="edit_rating_form" class="no-margin-bottom">
       <div class="toggle_for_hide_points">
         <div><label id='rating_form_score_label' class="rating_form_label">Rating Score</label></div>
         <span id='rating_form_max_score_label' hidden>Rating max score</span>
         <input id="points" aria-labelledby="rating_form_score_label" type="text" size="2" name="points" class="no-margin-bottom span1" />
-        <span class="range_rating">to > <input aria-label="Rating min score" type="text" size="2" name="min_points" class="no-margin-bottom span1 min_points" placeholder="min"/></span>pts
+        <span class="range_rating">to > <input aria-label="Rating min score" type="text" size="2" name="min_points" class="no-margin-bottom span1 min_points" placeholder="min"/>
+        </span>pts
       </div>
       <div>
         <label for="rating_form_title" class="rating_form_label">Rating Title</label>
         <input id="rating_form_title" type="text" class="rating_description" style="width: 90%;" name="description"/>
-        <i class="icon-warning icon-Solid description_error_message" aria-hidden="true" style="color: red; display: none">Please include a rating title</i>
+        <i class="icon-warning icon-Solid description_error_message" aria-hidden="true" style="color: red; display: none"> Please include a rating title </i>
       </div>
       <div>
         <label for="rating_form_description" class="rating_form_label">Rating Description</label>
@@ -2979,14 +3311,17 @@ fn rubric_assoc_as_json(
     assoc: &GradeSummaryRubricAssociationRow,
     rqd: bool,
 ) -> Result<Value, Fallback> {
-    let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(&assoc.row_json) else {
-        return Err(Fallback("grade_summary rubric_association row json"));
+    let mut m = match serde_json::from_str::<Value>(&assoc.row_json) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
     };
     for key in ["created_at", "updated_at"] {
         if let Some(Value::String(s)) = m.get(key) {
-            let t = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-                .map_err(|_| Fallback("grade_summary rubric_association timestamp"))?;
-            m.insert(key.into(), json!(crate::api::json::time(t.and_utc())));
+            if let Ok(t) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+                .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
+            {
+                m.insert(key.into(), json!(crate::api::json::time(t.and_utc())));
+            }
         }
     }
     if let Some(Value::String(s)) = m.get("summary_data") {
@@ -3052,4 +3387,252 @@ fn serialize_grade_summary_rubric(r: &GradeSummaryRubricRow) -> Result<Value, Fa
     m.insert("button_display".into(), json!(r.button_display));
     m.insert("criteria".into(), data);
     Ok(Value::Object(m))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_grade_summary_plagiarism_html(
+    cid: i64,
+    aid: i64,
+    sid: i64,
+    sub: &GradeSummarySubmissionRow,
+    orig_reports: &[canvas_db::speedgrader_rows::SgOriginalityRow],
+    presenter_turnitin_enabled: bool,
+    new_gb_plagiarism_icon: bool,
+    elevated: bool,
+) -> String {
+    let is_text_entry = sub.submission_type.as_deref() == Some("online_text_entry");
+    let is_online_upload = sub.submission_type.as_deref() == Some("online_upload");
+    let has_orig = !orig_reports.is_empty();
+
+    // Parse legacy turnitin_data YAML if present
+    let tii_yaml = sub
+        .turnitin_data
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| canvas_core::yaml::decode(s).ok());
+    let tii_map = match tii_yaml {
+        Some(Yaml::Hash(m) | Yaml::HashWithIndifferentAccess(m)) => Some(m),
+        _ => None,
+    };
+
+    let att_ids: Vec<i64> = sub
+        .attachment_ids
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|p| p.trim().parse::<i64>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let file_att_id: Option<i64> = att_ids.iter().copied().find(|att_id| {
+        orig_reports.iter().any(|o| o.attachment_id == Some(*att_id))
+            || tii_map.as_ref().is_some_and(|m| {
+                let key = format!("attachment_{att_id}");
+                m.iter().any(|(k, _)| matches!(k, Yaml::Str(ks) | Yaml::Symbol(ks) if ks == &key))
+            })
+    });
+
+    struct PlagEntry {
+        state: String,
+        status: String,
+        similarity_score: Option<f64>,
+        error_message: Option<String>,
+    }
+
+    let lookup_tii = |key: &str| -> Option<PlagEntry> {
+        let m = tii_map.as_ref()?;
+        let val = m.iter().find_map(|(k, v)| match k {
+            Yaml::Str(ks) | Yaml::Symbol(ks) if ks == key => Some(v),
+            _ => None,
+        })?;
+        let (Yaml::Hash(inner) | Yaml::HashWithIndifferentAccess(inner)) = val else {
+            return None;
+        };
+        let get_str = |name: &str| -> Option<String> {
+            inner.iter().find_map(|(k, v)| match (k, v) {
+                (Yaml::Str(ks) | Yaml::Symbol(ks), Yaml::Str(vs) | Yaml::Symbol(vs)) if ks == name => {
+                    Some(vs.clone())
+                }
+                _ => None,
+            })
+        };
+        let get_f64 = |name: &str| -> Option<f64> {
+            inner.iter().find_map(|(k, v)| match (k, v) {
+                (Yaml::Str(ks) | Yaml::Symbol(ks), Yaml::Float(f)) if ks == name => Some(*f),
+                (Yaml::Str(ks) | Yaml::Symbol(ks), Yaml::Int(n)) if ks == name => Some(*n as f64),
+                _ => None,
+            })
+        };
+        let state = get_str("state")?;
+        let status = get_str("status").unwrap_or_else(|| {
+            if state == "pending" {
+                "pending".into()
+            } else if state == "error" || state == "failure" {
+                "error".into()
+            } else {
+                "scored".into()
+            }
+        });
+        Some(PlagEntry {
+            state,
+            status,
+            similarity_score: get_f64("similarity_score"),
+            error_message: get_str("error_message"),
+        })
+    };
+
+    let orig_entry = |o: &canvas_db::speedgrader_rows::SgOriginalityRow| -> PlagEntry {
+        let (state, status) = if o.error_message.as_deref().is_some_and(|e| !e.is_empty())
+            || o.workflow_state == "error"
+        {
+            ("error".to_string(), "error".to_string())
+        } else if let Some(sc) = o.originality_score {
+            let st = if sc >= 75.0 {
+                "red"
+            } else if sc >= 50.0 {
+                "orange"
+            } else if sc >= 25.0 {
+                "yellow"
+            } else if sc > 0.0 {
+                "green"
+            } else {
+                "blue"
+            };
+            (st.to_string(), "scored".to_string())
+        } else {
+            ("pending".to_string(), "pending".to_string())
+        };
+        PlagEntry {
+            state,
+            status,
+            similarity_score: o.originality_score,
+            error_message: o.error_message.clone(),
+        }
+    };
+
+    let plag: Option<PlagEntry> = if is_text_entry {
+        orig_reports
+            .iter()
+            .find(|o| o.attachment_id.is_none())
+            .map(orig_entry)
+            .or_else(|| lookup_tii(&format!("submission_{}", sub.id)))
+    } else if is_online_upload {
+        if let Some(fid) = file_att_id {
+            orig_reports
+                .iter()
+                .find(|o| o.attachment_id == Some(fid))
+                .map(orig_entry)
+                .or_else(|| lookup_tii(&format!("attachment_{fid}")))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if !(presenter_turnitin_enabled || has_orig || plag.is_some()) {
+        return String::new();
+    }
+
+    let can_view = elevated || has_orig || plag.is_some();
+    if !can_view {
+        return String::new();
+    }
+
+    let mut anchor_title = "Similarity score -- more information".to_string();
+    let mut alt_text = "See Turnitin results".to_string();
+    let url = if is_text_entry && !has_orig {
+        Some(format!(
+            "/courses/{cid}/assignments/{aid}/submissions/{sid}/turnitin/submission_{}",
+            sub.id
+        ))
+    } else if has_orig && plag.is_some() {
+        let asset_string = file_att_id
+            .map(|id| format!("attachment_{id}"))
+            .unwrap_or_else(|| format!("submission_{}", sub.id));
+        let attempt_qs = sub.attempt.map(|a| format!("?attempt={a}")).unwrap_or_default();
+        if let Some(ref em) = plag.as_ref().and_then(|p| p.error_message.as_deref()).filter(|s| !s.is_empty()) {
+            anchor_title = (*em).to_string();
+            alt_text = (*em).to_string();
+        } else {
+            anchor_title = "Originality Report".to_string();
+            alt_text = "Originality Report".to_string();
+        }
+        Some(format!(
+            "/courses/{cid}/assignments/{aid}/submissions/{sid}/originality_report/{asset_string}{attempt_qs}"
+        ))
+    } else if is_online_upload {
+        file_att_id.map(|fid| {
+            format!("/courses/{cid}/assignments/{aid}/submissions/{sid}/turnitin/attachment_{fid}")
+        })
+    } else {
+        None
+    };
+
+    let Some(url) = url else {
+        return String::new();
+    };
+
+    if let Some(ref p) = plag {
+        if new_gb_plagiarism_icon {
+            let score = if p.status == "scored" {
+                p.similarity_score
+            } else {
+                None
+            };
+            let icon_class = match p.status.as_str() {
+                "error" => Some("icon-warning"),
+                "pending" => Some("icon-clock"),
+                "scored" => score.map(|sc| {
+                    if sc > 60.0 {
+                        "icon-empty icon-Solid"
+                    } else if sc > 20.0 {
+                        "icon-oval-half icon-Solid"
+                    } else {
+                        "icon-certified icon-Solid"
+                    }
+                }),
+                _ => None,
+            };
+            if let Some(ic) = icon_class {
+                let mut h = format!(
+                    "<a class=\"turnitin_score_container tooltip\" href=\"{}\" title=\"{}\">\n  <i class=\"{ic}\"></i>",
+                    html_escape(&url),
+                    html_escape(&anchor_title),
+                );
+                if let Some(sc) = score {
+                    h.push_str(&format!(
+                        "\n  <span class=\"turnitin_similarity_score\">{sc:.1}%</span>"
+                    ));
+                }
+                h.push_str("\n</a>\n");
+                return h;
+            }
+            return String::new();
+        }
+        let img_key = format!("images/turnitin_{}_score.png", p.state);
+        let img_src = page::assets::get()
+            .ok()
+            .and_then(|a| a.url_for(&img_key))
+            .unwrap_or_else(|| format!("/{img_key}"));
+        format!(
+            "<a title=\"{}\" href=\"{}\" style=\"\" target=\"_blank\" data-tooltip=\"left\">\n  <img alt=\"{}\" src=\"{}\" />\n</a>\n",
+            html_escape(&anchor_title),
+            html_escape(&url),
+            html_escape(&alt_text),
+            html_escape(&img_src),
+        )
+    } else {
+        let blank_src = page::assets::get()
+            .ok()
+            .and_then(|a| a.url_for("images/blank.png"))
+            .unwrap_or_else(|| "/images/blank.png".to_string());
+        format!(
+            "<a title=\"{}\" href=\"{}\" style=\"visibility: hidden;\" target=\"_blank\" data-tooltip=\"left\">\n  <img alt=\"\" src=\"{}\" />\n</a>\n",
+            html_escape(&anchor_title),
+            html_escape(&url),
+            html_escape(&blank_src),
+        )
+    }
 }

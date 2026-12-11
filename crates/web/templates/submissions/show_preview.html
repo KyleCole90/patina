@@ -234,6 +234,18 @@
     </div>
   </div>
   <div class="media_comment_id" style="display: none;">{{ media_comment_id }}</div>
+{% elif mode == "basic_lti_launch" -%}
+  <meta HTTP-EQUIV="REFRESH" content="0; url={{ lti_launch_url }}"/>
+{% elif mode == "student_annotation" -%}
+  <div class="ef-file-preview-stretch">
+    <iframe
+      allowfullscreen
+      title="Student Annotation submission"
+      src="{{ student_annotation_src }}"
+      class="ef-file-preview-frame annotated-document-submission"
+      style="height: 100vh; width: 100%;">
+    </iframe>
+  </div>
 {% elif mode == "no_preview_available" -%}
   <div style="margin: 20px auto; width: 400px; height: 50px; font-size: 1.5em;  font-weight: bold;">
     {{ t_no_preview | default("No Preview Available") }}

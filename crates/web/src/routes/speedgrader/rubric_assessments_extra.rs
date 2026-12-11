@@ -316,7 +316,11 @@ async fn upsert_non_course_action(
         }
     }
 
-    Err(Fallback("rubric_assessments#update non-course context"))
+    // Rails calls `@association_object.find_asset_for_assessment`, which only exists on `AbstractAssignment`.
+    Err(Fallback::raised(
+        "NoMethodError",
+        "undefined method 'find_asset_for_assessment' for association object".into(),
+    ))
 }
 
 // ============================================================================
@@ -406,7 +410,7 @@ async fn destroy_action(
         return ra_not_found_at(&call, Some(ctx.context_pair()));
     };
     let Some(rubric) = db::find_rubric(pool, assoc.rubric_id).await? else {
-        return Err(Fallback("rubric_assessments#destroy missing rubric"));
+        return Err(Fallback::nil_method("rubric_assessments"));
     };
     let Some(assessment_id) = parse_id_or_404(&id_raw) else {
         return ra_not_found_at(&call, Some(ctx.context_pair()));
@@ -431,26 +435,66 @@ async fn destroy_action(
 
     // Pre-write checks before any DB mutation
     let linked_ars = edb::linked_assessment_requests_for_destroy(pool, ra.id).await?;
-    if linked_ars
+    let pr_updates: Vec<(i64, i64)> = linked_ars
         .iter()
-        .any(|ar| ar.peer_review_sub_assignment_id.is_some() && ar.workflow_state == "completed")
-    {
-        return Err(Fallback("rubric_assessments#destroy peer_review_sub_assignment"));
-    }
+        .filter_map(|ar| {
+            if ar.workflow_state == "completed" {
+                ar.peer_review_sub_assignment_id.map(|pr_id| (pr_id, ar.assessor_id))
+            } else {
+                None
+            }
+        })
+        .collect();
 
     let active_lor_ids = edb::active_outcome_result_ids_for_assessment(pool, ra.id).await?;
-    if !active_lor_ids.is_empty() {
+    let rollup_enabled = if !active_lor_ids.is_empty() {
         let perm = SgPerm::load(&call, &GroupScope::default()).await?;
-        if perm.site_admin_flag("outcomes_rollup_propagation").await? {
-            return Err(Fallback("rubric_assessments#destroy outcomes_rollup_propagation"));
-        }
-    }
+        perm.site_admin_flag("outcomes_rollup_propagation").await?
+    } else {
+        false
+    };
 
     let ar_ids: Vec<i64> = linked_ars.iter().map(|ar| ar.id).collect();
     let now = call.ctx.clock.now_naive();
     edb::destroy_rubric_assessment(pool, &ra, &ar_ids, &active_lor_ids, now).await?;
 
+    for (pr_sub_id, assessor_id) in pr_updates {
+        db::update_peer_review_submission_after_destroy(pool, pr_sub_id, assessor_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    if rollup_enabled && ct == "Course" {
+        if let Some(student_id) = ra.user_id {
+            enqueue_student_outcome_rollup(pool, cid, student_id, now).await?;
+        }
+    }
+
     Ok(call.json(json!({ "rubric_assessment": rubric_assessment_full_json(&ra) })))
+}
+
+pub(super) async fn enqueue_student_outcome_rollup(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    student_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, RubyValue};
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_class("Outcomes::StudentOutcomeRollupCalculationService", "call")
+            .kwarg("course_id", RubyValue::Int(course_id))
+            .kwarg("student_id", RubyValue::Int(student_id)),
+    );
+    let opts = RubyOptions {
+        run_at: Some(now + chrono::Duration::minutes(1)),
+        singleton: Some(format!("calculate_for_student:{course_id}:{student_id}")),
+        on_conflict: Some(canvas_jobs::queue::OnConflict::Overwrite),
+        ..Default::default()
+    };
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(())
 }
 
 fn rubric_assessment_full_json(ra: &edb::RubricAssessmentFull) -> Value {
@@ -554,9 +598,6 @@ async fn remind_action(
         } else {
             "Peer Review Invitation"
         };
-        if notif_name != "Rubric Assessment Submission Reminder" {
-            return Err(Fallback("rubric_assessments#remind inactive association notification"));
-        }
         notifications::plan(pool, notif_name, &[ar.assessor_id], info.course_root_account_id)
             .await?
     } else {
@@ -595,16 +636,33 @@ async fn remind_action(
     .await?;
 
     if let (Some((notif, plan)), Some(info)) = (planned_notif, sub_info.as_ref()) {
-        let rendered = notifications::rubric_assessment_submission_reminder(
-            &call.origin,
-            info.course_id,
-            info.course_name.as_deref().unwrap_or(""),
-            info.assignment_id,
-            info.assignment_title.as_deref().unwrap_or(""),
-            info.user_id,
-            info.anonymous_peer_reviews.unwrap_or(false),
-            info.anonymous_id.as_deref(),
-        );
+        let rendered = if assoc.workflow_state == "active" {
+            notifications::rubric_assessment_submission_reminder(
+                &call.origin,
+                info.course_id,
+                info.course_name.as_deref().unwrap_or(""),
+                info.assignment_id,
+                info.assignment_title.as_deref().unwrap_or(""),
+                info.user_id,
+                info.anonymous_peer_reviews.unwrap_or(false),
+                info.anonymous_id.as_deref(),
+            )
+        } else {
+            let reviewee_name = user_rows
+                .first()
+                .and_then(|u| u.name.as_deref())
+                .unwrap_or("");
+            notifications::peer_review_invitation(
+                &call.origin,
+                info.course_id,
+                info.course_name.as_deref().unwrap_or(""),
+                info.assignment_id,
+                info.user_id,
+                reviewee_name,
+                info.anonymous_peer_reviews.unwrap_or(false),
+                info.anonymous_id.as_deref(),
+            )
+        };
         let msgs: Vec<_> = plan.deliveries.iter().map(|_| rendered.clone()).collect();
         ns::write(
             pool,
@@ -771,7 +829,7 @@ async fn export_action(call: Call, course_raw: String, assignment_raw: String) -
     }
 
     let Some(rubric) = db::find_rubric(pool, assoc.rubric_id).await? else {
-        return Err(Fallback("rubric_assessments#export missing rubric"));
+        return Err(Fallback::nil_method("criteria_object"));
     };
 
     let criteria = parse_export_criteria(rubric.data.as_deref())?;
@@ -874,9 +932,16 @@ fn parse_export_criteria(raw: Option<&str>) -> Result<Vec<ExportCriterion>, Fall
     };
     let parsed = crate::api::raised::yaml(s)?;
     let val = yaml_to_json(&parsed);
-    let arr = val
-        .as_array()
-        .ok_or(Fallback("rubric export data not array"))?;
+    let arr = match val {
+        Value::Array(arr) => arr,
+        Value::Null | Value::Bool(false) => return Ok(vec![]),
+        _ => {
+            return Err(Fallback::raised(
+                "ActiveRecord::SerializationTypeMismatch",
+                "Attribute was supposed to be a Array".into(),
+            ));
+        }
+    };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(m) = item.as_object() else { continue };

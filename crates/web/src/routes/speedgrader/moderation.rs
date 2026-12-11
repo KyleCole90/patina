@@ -517,7 +517,7 @@ async fn bulk_select_action(
             continue;
         };
         let Some(sel) = selections_by_student.get(&sub.user_id) else {
-            return Err(Fallback("bulk_select student missing moderation selection"));
+            return Err(Fallback::nil_method("selected_provisional_grade_id="));
         };
         if !chosen_by_student.contains_key(&sub.user_id) {
             ordered_students.push(sub.user_id);
@@ -684,30 +684,7 @@ async fn publish_action(
     let now = call.ctx.clock.now_naive();
 
     if !grades_to_publish.is_empty() {
-        // Pre-write guards before any DB mutation
-        if db::has_complex_grade_side_effects(pool, assignment.id).await?
-            || db::any_notifications_exist(pool).await?
-            || db::has_late_policy_for_course(pool, course.id).await?
-        {
-            return Err(Fallback("provisional_grades#publish complex side effects"));
-        }
-        let audit_part = canvas_db::auditors::partition("auditor_grade_change_records", now);
-        let mut conn = pool.acquire().await.map_err(canvas_db::Error::from)?;
-        let has_part = canvas_db::auditors::partition_exists(&mut conn, &audit_part)
-            .await
-            .map_err(canvas_db::Error::from)?;
-        drop(conn);
-        if !has_part {
-            return Err(Fallback("provisional_grades#publish missing audit partition"));
-        }
-        for sub in &graded_submissions {
-            if sub.quiz_submission_id.is_some()
-                || (sub.group_id.is_some()
-                    && !assignment.grade_group_students_individually.unwrap_or(false))
-            {
-                return Err(Fallback("provisional_grades#publish complex submission"));
-            }
-        }
+        db::ensure_grade_change_partition(pool, now).await?;
         // `track_outcomes` on each published assessment: plan before writing
         let mut outcome_plans: HashMap<i64, PublishedOutcomes> = HashMap::new();
         for (sub, pg) in graded_submissions.iter().zip(grades_to_publish.iter()) {
@@ -727,7 +704,10 @@ async fn publish_action(
                     continue;
                 };
                 if assoc.association_type != "Assignment" {
-                    return Err(Fallback("provisional_grades#publish rubric outcome tracking"));
+                    return Err(Fallback::raised(
+                        "NoMethodError",
+                        "undefined method 'learning_outcome_alignments'".into(),
+                    ));
                 }
                 let Some(rubric) = db::find_rubric(pool, assoc.rubric_id).await? else {
                     continue;
@@ -943,7 +923,7 @@ async fn moderation_index_action(
     student_ids.sort_unstable();
 
     let page = Page::from_params(&call.params, student_ids.len())
-        .ok_or(Fallback("invalid pagination page"))?;
+        .ok_or(Fallback::INVALID_PAGE)?;
     let slice: Vec<i64> = page.slice(&student_ids).to_vec();
 
     let users_json = serialize_users(&call, course.id, me, &slice).await?;
@@ -1059,16 +1039,14 @@ async fn serialize_users(
                 if !rows.users.contains_key(&uid) {
                     continue;
                 }
-                match v.user_json(&canvas_serializers::user::UserArgs {
+                let obj = v.user_json(&canvas_serializers::user::UserArgs {
                     user: uid,
                     includes: &[],
                     course: Some(course_id),
                     enrollments: None,
                     excludes: &[],
-                }) {
-                    Ok(obj) => out.push(Value::Object(obj)),
-                    Err(e) => return Err(Fallback(e.0)),
-                }
+                })?;
+                out.push(Value::Object(obj));
             }
             Ok(out)
         })

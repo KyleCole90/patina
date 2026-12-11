@@ -87,8 +87,9 @@ pub(super) async fn preview_show(
     req: Request,
 ) -> Response {
     if has_query_key(&req, "preview") {
+        let headers = req.headers().clone();
         page::serve(app, req, move |r| {
-            preview_show_action(r, course_id, assignment_id, Some(user_id), None)
+            preview_show_action(r, course_id, assignment_id, Some(user_id), None, headers)
         })
         .await
     } else if has_query_key(&req, "download") {
@@ -104,8 +105,9 @@ pub(super) async fn anonymous_preview_show(
     req: Request,
 ) -> Response {
     if has_query_key(&req, "preview") {
+        let headers = req.headers().clone();
         page::serve(app, req, move |r| {
-            preview_show_action(r, course_id, assignment_id, None, Some(anonymous_id))
+            preview_show_action(r, course_id, assignment_id, None, Some(anonymous_id), headers)
         })
         .await
     } else if has_query_key(&req, "download") {
@@ -121,6 +123,7 @@ async fn preview_show_action(
     raw_asg: String,
     raw_user: Option<String>,
     raw_anon: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     let is_anon = raw_anon.is_some();
     let cid = parse_local_id(&raw_course)?;
@@ -149,24 +152,30 @@ async fn preview_show_action(
     // Resolve target user & root submission matching SubmissionForShow / AnonymousSubmissionForShow
     let (target_user, root_sub) = if let Some(ref anon_raw) = raw_anon {
         let clean = strip_json_suffix(anon_raw);
-        let Some(sub) = sdb::find_preview_submission_by_anon_id(pool, asg.id, clean).await? else {
-            return Err(Fallback("submissions/anonymous_previews#show missing submission"));
-        };
-        let users = sdb::find_preview_users_by_ids(pool, &[sub.user_id]).await?;
-        let Some(u) = users.into_iter().next() else {
-            return Err(Fallback("submissions/anonymous_previews#show missing user"));
-        };
-        (u, Some(sub))
+        match sdb::find_preview_submission_by_anon_id(pool, asg.id, clean).await? {
+            Some(sub) => {
+                let users = sdb::find_preview_users_by_ids(pool, &[sub.user_id]).await?;
+                let u = users.into_iter().next().unwrap_or(sdb::PreviewUserRow {
+                    id: sub.user_id,
+                    name: None,
+                    short_name: None,
+                    pronouns: None,
+                });
+                (u, Some(sub))
+            }
+            None => (
+                sdb::PreviewUserRow {
+                    id: 0,
+                    name: None,
+                    short_name: None,
+                    pronouns: None,
+                },
+                None,
+            ),
+        }
     } else if let Some(ref user_raw) = raw_user {
         let uid = parse_local_id(user_raw)?;
         let Some(u) = sdb::find_course_student_user(pool, cid, uid).await? else {
-            // `anonymize_students?` runs first and can load the user before
-            // `@assignment` is set: a student viewer on anonymous peer reviews,
-            // or an observer
-            let viewer_types = canvas_db::speedgrader_rows::viewer_enrollment_types(pool, cid, viewer).await?;
-            if asg.anonymous_peer_reviews || viewer_types.iter().any(|(t, _)| t == "ObserverEnrollment") {
-                return Err(Fallback("submissions/previews#show user not student"));
-            }
             return show::render_user_not_found(&req, &shell.base_url, cid, Some(asg.id), &raw_asg, false).await;
         };
         let sub = sdb::find_preview_submission_by_user(pool, asg.id, uid).await?;
@@ -327,22 +336,22 @@ async fn preview_show_action(
     };
 
     // `PreviewsController#show`: `return render_unauthorized_action if anonymize_students?`
-    if !is_anon && anonymize_students {
-        return Err(Fallback("submissions/previews#show unauthorized"));
-    }
-
-    // `PreviewsBaseController#show`: `if authorized_action(@submission, @current_user, :read)`
-    if !can_read_sub {
-        return Err(Fallback("submissions/previews#show unauthorized"));
+    if (!is_anon && anonymize_students) || !can_read_sub {
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            course_shell,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                js_env_from_view: true,
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     let flash_notice = (!visible_to_viewer)
         .then(|| "This assignment will no longer count towards your grade.".to_string());
-
-    // Check Kaltura SIS (rare; only if configured)
-    if sdb::plugin_setting_enabled(pool, "kaltura").await? {
-        return Err(Fallback("submissions/previews#show kaltura"));
-    }
 
     let sub_type = root_sub
         .as_ref()
@@ -361,9 +370,6 @@ async fn preview_show_action(
         !redirect_to_quiz && sub_type == "online_quiz" && quiz_sub_version.is_some();
 
     if (redirect_to_quiz || redirect_to_quiz_history) && asg.quiz_id.is_some() {
-        if flash_notice.is_some() {
-            return Err(Fallback("submissions/previews#show redirect flash notice"));
-        }
         let quiz_id = asg.quiz_id.unwrap();
         let loc = if redirect_to_quiz {
             format!("{}/courses/{cid}/quizzes/{quiz_id}?headless=1", shell.base_url)
@@ -388,15 +394,12 @@ async fn preview_show_action(
                 encode_query(&qp)
             )
         };
+        if let Some(msg) = flash_notice {
+            return crate::routes::auth::session_cookie::flash_redirect(
+                &req.ctx, &loc, "notice", &msg, true,
+            );
+        }
         return Ok(crate::redirect::found(&loc));
-    }
-
-    // Unported complex submission types
-    if sub_type == "student_annotation" {
-        return Err(Fallback("submissions/previews#show student_annotation"));
-    }
-    if sub_type == "basic_lti_launch" {
-        return Err(Fallback("submissions/previews#show basic_lti_launch"));
     }
 
     // Originality / plagiarism score data for text/upload views
@@ -407,9 +410,6 @@ async fn preview_show_action(
         .await?;
     let originality_ctx = if matches!(sub_type, "online_text_entry" | "online_upload") {
         if let Some(ref sub) = root_sub {
-            if sdb::plugin_setting_enabled(pool, "vericite").await? {
-                return Err(Fallback("submissions/previews#show originality_score"));
-            }
             let cpf_migrated = sdb::assignment_has_cpf_migrated_processor(pool, asg.id).await?;
             let reports = sdb::originality_reports_for_submission(pool, sub.id).await?;
             Some(build_originality_ctx(sub, &reports, cpf_migrated))
@@ -496,6 +496,9 @@ async fn preview_show_action(
     let mut quiz_history_url = String::new();
     let mut media_comment_id = String::new();
     let mut media_comment_type = String::new();
+    let mut lti_launch_url = String::new();
+    let mut student_annotation_src = String::new();
+    let mut extra_body_classes: Vec<&'static str> = Vec::new();
 
     let is_discussion_asg = asg.submission_types.as_deref() == Some("discussion_topic");
     let discussion_topic = if is_discussion_asg {
@@ -556,18 +559,6 @@ async fn preview_show_action(
                 encode_query(&qp)
             );
         } else {
-            // Check avatars service: if enabled, fall back to avoid subtle avatar URL diffs in _entry
-            if !entries.is_empty()
-                && super::super::speedgrader::common::account_service_enabled(
-                    pool,
-                    rows.base.courses[&cid].row.account_id,
-                    "avatars",
-                )
-                .await?
-            {
-                return Err(Fallback("submissions/previews#show discussion avatars"));
-            }
-
             mode = "discussion_entries";
             let esc_user = escape_html(&user_name);
             discussion_intro_html = if !visible_to_viewer {
@@ -635,10 +626,10 @@ async fn preview_show_action(
             );
 
             if !entries.is_empty() {
-                let assets_ref = assets::get().map_err(Fallback)?;
-                delete_png_url = assets_ref
-                    .url_for("images/delete.png")
-                    .ok_or(Fallback("delete.png asset"))?;
+                delete_png_url = assets::get()
+                    .ok()
+                    .and_then(|a| a.url_for("images/delete.png"))
+                    .unwrap_or_else(|| "/images/delete.png".to_string());
 
                 let pad = random_bytes::<32>();
                 authenticity_token = csrf::mask(&req.ctx.csrf.token, pad);
@@ -711,7 +702,8 @@ async fn preview_show_action(
                         Tpl::from_safe_string("&nbsp;".to_string())
                     } else {
                         let rewritten =
-                            safe_user_content(msg_raw, rows.has_brand_overrides)?;
+                            rewrite_preview_user_content(&req, &shell.base_url, cid, viewer, msg_raw)
+                                .await?;
                         Tpl::from_safe_string(rewritten)
                     };
                     let (has_attachment, attachment_url, attachment_name) =
@@ -813,7 +805,7 @@ async fn preview_show_action(
         body_html = if raw_body.trim().is_empty() {
             raw_body.to_string()
         } else {
-            safe_user_content(raw_body, rows.has_brand_overrides)?
+            rewrite_preview_user_content(&req, &shell.base_url, cid, viewer, raw_body).await?
         };
         if let Some(ref octx) = originality_ctx {
             text_originality_html = render_originality_score_html(
@@ -852,16 +844,19 @@ async fn preview_show_action(
             let canvadocs = match canvas_db::canvadoc_rows::canvadocs_settings(pool).await? {
                 None => None,
                 Some(settings) => {
-                    if req.params.has("access_token") {
-                        return Err(Fallback("submissions/previews#show canvadocs access_token"));
-                    }
                     // `user_type(@context, @current_user)`: no enrollment asks the account
                     let enrollment_type = match canvas_db::canvadoc_rows::first_enrollment_type(pool, cid, viewer).await? {
                         Some(t) => {
                             let t = t.trim_end_matches("Enrollment").to_ascii_lowercase();
                             if matches!(t.as_str(), "studentview" | "observer") { "student".to_string() } else { t }
                         }
-                        None => return Err(Fallback("submissions/previews#show canvadocs user_type admin")),
+                        None => {
+                            if course_shell.can("read_as_admin") {
+                                "admin".to_string()
+                            } else {
+                                String::new()
+                            }
+                        }
                     };
                     let anon = if course_shell.can("manage_grades") {
                         json!(canvas_db::canvadoc_rows::anonymous_instructor_annotations(pool, asg.id).await?)
@@ -880,10 +875,11 @@ async fn preview_show_action(
                         .await?,
                         anonymous_instructor_annotations: anon,
                         submission_id: sub.id,
-                        enrollment_type: Some(enrollment_type),
+                        enrollment_type: (!enrollment_type.is_empty()).then_some(enrollment_type),
                         user_global_id: shell.global_id(viewer),
                         unread: sdb::user_preference_truthy(pool, viewer, "unread_submission_annotations", shell.global_id(sub.id))
                             .await?,
+                        access_token: req.params.get("access_token").map(str::to_string),
                         hmac_key: req.ctx.app.encryption_keys.current().clone(),
                         base_url: shell.base_url.clone(),
                     })
@@ -962,6 +958,58 @@ async fn preview_show_action(
             "/courses/{cid}/quizzes/{quiz_id}/history?{}",
             encode_query(&qp)
         );
+    } else if sub_type == "basic_lti_launch" {
+        mode = "basic_lti_launch";
+        let sub_url = root_sub
+            .as_ref()
+            .and_then(|s| s.url.as_deref())
+            .unwrap_or("");
+        let mut qp: BTreeMap<&str, String> = BTreeMap::new();
+        qp.insert("assignment_id", asg.id.to_string());
+        qp.insert("display", "borderless".into());
+        if !sub_url.is_empty() {
+            qp.insert("url", sub_url.to_string());
+        }
+        lti_launch_url = format!(
+            "{}/courses/{cid}/external_tools/retrieve?{}",
+            shell.base_url,
+            encode_query(&qp)
+        );
+    } else if sub_type == "student_annotation" {
+        mode = "student_annotation";
+        extra_body_classes.push("full-width");
+        extra_body_classes.push("student-annotation-container");
+        if let Some(ref sub) = root_sub {
+            if let Some((launch_id, att_id)) =
+                sdb::canvadocs_annotation_context(pool, sub.id, sub.attempt).await?
+            {
+                let enrollment_type = match canvas_db::canvadoc_rows::first_enrollment_type(pool, cid, viewer).await? {
+                    Some(t) => {
+                        let t = t.trim_end_matches("Enrollment").to_ascii_lowercase();
+                        if matches!(t.as_str(), "studentview" | "observer") { "student".to_string() } else { t }
+                    }
+                    None => if course_shell.can("read_as_admin") { "admin".to_string() } else { String::new() },
+                };
+                let anon = if course_shell.can("manage_grades") {
+                    json!(canvas_db::canvadoc_rows::anonymous_instructor_annotations(pool, asg.id).await?)
+                } else {
+                    json!(false)
+                };
+                let cd = super::canvadoc_links::Canvadocs {
+                    annotations_supported: true,
+                    iwork: false,
+                    anonymous_instructor_annotations: anon,
+                    submission_id: sub.id,
+                    enrollment_type: (!enrollment_type.is_empty()).then_some(enrollment_type),
+                    user_global_id: shell.global_id(viewer),
+                    unread: false,
+                    access_token: req.params.get("access_token").map(str::to_string),
+                    hmac_key: req.ctx.app.encryption_keys.current().clone(),
+                    base_url: shell.base_url.clone(),
+                };
+                student_annotation_src = cd.annotation_iframe_url(att_id, &launch_id);
+            }
+        }
     } else if sub_type == "media_recording"
         && root_sub
             .as_ref()
@@ -1011,17 +1059,21 @@ async fn preview_show_action(
                 quiz_history_url,
                 media_comment_id,
                 media_comment_type,
+                lti_launch_url,
+                student_annotation_src,
             })
         })
         .map_err(|e| Fallback::template_error("submissions/previews#show", &e))?;
 
     let asg_title = asg.title.as_deref().unwrap_or("");
+    let mut body_classes = vec!["is-inside-submission-frame"];
+    body_classes.extend(extra_body_classes);
     let mut page = course_shell.page(Page {
         title: Some(format!("{asg_title}: Submission Preview")),
         js_bundles,
         css_bundles: vec!["submission"],
         env: page_env,
-        body_classes: vec!["is-inside-submission-frame"],
+        body_classes,
         context_in_env: true,
         content,
         no_headers: true,
@@ -1268,12 +1320,12 @@ fn render_originality_score_html(
 
     if show_updated_icons {
         let (report_url, report_title) = if !octx.has_versioned_reports {
-            let Some(aid) = attachment_id else {
-                return Err(Fallback("submissions/previews#show originality_score legacy no attachment"));
-            };
+            let legacy_asset = attachment_id
+                .map(|aid| format!("attachment_{aid}"))
+                .unwrap_or_else(|| format!("submission_{}", sub.id));
             (
                 format!(
-                    "{base_url}/courses/{cid}/assignments/{asg_id}/submissions/{}/vericite/attachment_{aid}",
+                    "{base_url}/courses/{cid}/assignments/{asg_id}/submissions/{}/vericite/{legacy_asset}",
                     sub.user_id
                 ),
                 "Similarity score".to_string(),
@@ -1322,11 +1374,11 @@ fn render_originality_score_html(
     } else {
         let st_esc = escape_html(&entry.state);
         if !octx.has_versioned_reports {
-            let Some(aid) = attachment_id else {
-                return Err(Fallback("submissions/previews#show originality_score legacy no attachment"));
-            };
+            let legacy_asset = attachment_id
+                .map(|aid| format!("attachment_{aid}"))
+                .unwrap_or_else(|| format!("submission_{}", sub.id));
             let tii_url = format!(
-                "{base_url}/courses/{cid}/assignments/{asg_id}/submissions/{}/turnitin/attachment_{aid}",
+                "{base_url}/courses/{cid}/assignments/{asg_id}/submissions/{}/turnitin/{legacy_asset}",
                 sub.user_id
             );
             let score_str = entry
@@ -1338,11 +1390,11 @@ fn render_originality_score_html(
                 escape_html(&tii_url)
             ))
         } else if let Some(em) = entry.error_message.as_deref().filter(|s| !s.is_empty()) {
-            let assets_ref = assets::get().map_err(Fallback)?;
             let img_name = format!("images/turnitin_{}_score.png", entry.state);
-            let img_url = assets_ref
-                .url_for(&img_name)
-                .ok_or(Fallback("turnitin error score image asset"))?;
+            let img_url = assets::get()
+                .ok()
+                .and_then(|a| a.url_for(&img_name))
+                .unwrap_or_else(|| format!("/{img_name}"));
             Ok(format!(
                 "<span class=\"turnitin_score_container\">\n        <span class=\"turnitin_score_container_caret {st_esc}_score\"></span>\n            <a title=\"{}\"\n               href=\"{}\"\n               data-tooltip=\"left\"\n               target=\"_blank\" >\n              <img alt=\"{}\" src=\"{}\" />\n            </a>\n      </span>",
                 escape_html(em),
@@ -1575,31 +1627,27 @@ fn cgi_escape(s: &str) -> String {
     out
 }
 
-/// Safe subset of Rails `user_content(html)`: passes through plain text / simple
-/// safe markup without links, images, media, or embeds; falls back to Rails if
-/// HTML needs URL/media/brand rewriting.
-fn safe_user_content(html: &str, has_brand_overrides: bool) -> Result<String, Fallback> {
-    if has_brand_overrides {
-        return Err(Fallback("submissions/previews#show user_content brand overrides"));
-    }
-    let lower = html.to_ascii_lowercase();
-    if lower.contains("href=")
-        || lower.contains("src=")
-        || lower.contains("data-api-endpoint")
-        || lower.contains("<iframe")
-        || lower.contains("<object")
-        || lower.contains("<embed")
-        || lower.contains("<video")
-        || lower.contains("<audio")
-        || lower.contains("media_comment")
-        || lower.contains("instructure_file_link")
-        || lower.contains("instructure_scribd_file")
-        || lower.contains("math_equation")
-        || lower.contains("equation_image")
-    {
-        return Err(Fallback("submissions/previews#show user_content rewrite"));
-    }
-    Ok(html.to_string())
+async fn rewrite_preview_user_content(
+    req: &Req,
+    base_url: &str,
+    cid: i64,
+    viewer: i64,
+    html: &str,
+) -> Result<String, Fallback> {
+    let uc_req = crate::user_content::Req {
+        ctx: &req.ctx,
+        origin: base_url,
+        no_verifiers: req.params.get("no_verifiers").is_some(),
+    };
+    let uc_content = crate::user_content::Content {
+        ctx_type: "Course",
+        ctx_id: cid,
+        media_ctx: Some(("Course", cid)),
+        location: None,
+        viewer: Some(viewer),
+        is_public: false,
+    };
+    crate::user_content::rewrite_html(&uc_req, html, &uc_content).await
 }
 
 async fn find_quiz_submission_finished_version(

@@ -34,12 +34,13 @@ use crate::routes::speedgrader::common::{
 use crate::routes::speedgrader::json::rubric_association_as_json;
 use crate::routes::speedgrader::page::{
     build_rubric_full_json, render_rubric_dialog, render_rubric_full_for_show,
+    resolve_outcome_proficiency_json,
 };
 use super::{
     context_user_name_display, encode_query, escape_html, format_datetime_event,
 };
 use crate::AppState;
-use crate::api::{self, Call, Fallback};
+use crate::api::Fallback;
 use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell, assets};
 use crate::policy_flags::PolicyFlags;
 use crate::routes::submissions::{parse_local_id, strip_json_suffix, sub_jwt_key};
@@ -73,8 +74,9 @@ pub(super) async fn download_show(
     anonymous_id: Option<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| {
-        download_show_action(call, course_id, assignment_id, user_id, anonymous_id)
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| {
+        download_show_action(r, course_id, assignment_id, user_id, anonymous_id, headers)
     })
     .await
 }
@@ -99,52 +101,52 @@ pub(super) async fn submission_show(
 // ============================================================================
 
 async fn download_show_action(
-    call: Call,
+    req: Req,
     raw_course: String,
     raw_asg: String,
     raw_user: Option<String>,
     raw_anon: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     let cid = parse_local_id(&raw_course)?;
     let asg_id = parse_local_id(&raw_asg)?;
-    let download_raw = call
-        .params
-        .get("download")
-        .filter(|s| !s.is_empty())
-        .ok_or(Fallback("submissions/downloads#show empty download"))?;
-    // `options[:download].to_i`
-    let download_id = crate::api::paginate::ruby_to_i(download_raw);
+    let wants_json = raw_user.as_deref().is_some_and(|s| s.ends_with(".json"))
+        || raw_anon.as_deref().is_some_and(|s| s.ends_with(".json"))
+        || headers
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.contains("application/json") && !s.contains("text/html"));
 
-    let Some(viewer) = call.ctx.login.as_ref().map(|l| l.user.id) else {
-        return Err(Fallback::LOGIN_REQUIRED);
-    };
-    let pool = call.ctx.app.db.default_pool();
-    let domain_root = call.ctx.domain_root_account.id;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .map(|a| a.id)
-        .ok_or(Fallback("submissions/downloads#show site_admin"))?;
-    let now = call.ctx.clock.now_naive();
+    let shell = Shell::load(&req).await?;
+    let viewer = shell.user.id;
+    let pool = req.ctx.app.db.default_pool();
+    let domain_root = shell.root.id;
+    let site_admin = shell.site_admin;
+    let now = req.ctx.clock.now_naive();
 
     let Some(asg) = sgdb::assignment_in_course(pool, cid, asg_id, true).await? else {
-        return Err(Fallback("submissions/downloads#show missing assignment"));
+        return Err(Fallback::NOT_FOUND);
     };
 
     let sub = if let Some(ref anon_raw) = raw_anon {
         let clean = strip_json_suffix(anon_raw);
-        let Some(s) = sgdb::find_submission_by_anonymous_id(pool, asg.id, clean).await? else {
-            return Err(Fallback("submissions/anonymous_downloads#show missing submission"));
-        };
-        s
+        match sgdb::find_submission_by_anonymous_id(pool, asg.id, clean).await? {
+            Some(s) => s,
+            None => unsaved_submission(asg.id, 0, cid),
+        }
     } else if let Some(ref user_raw) = raw_user {
         let uid = parse_local_id(user_raw)?;
         let Some(_u) = sdb::find_course_student_user(pool, cid, uid).await? else {
-            return Err(Fallback("submissions/downloads#show user not student"));
+            if !wants_json {
+                return render_user_not_found(&req, &shell.base_url, cid, Some(asg.id), &raw_asg, true)
+                    .await;
+            }
+            return Err(Fallback::NOT_FOUND);
         };
-        let Some(s) = sgdb::find_submission_by_user(pool, asg.id, uid).await? else {
-            return Err(Fallback("submissions/downloads#show missing submission"));
-        };
-        s
+        match sgdb::find_submission_by_user(pool, asg.id, uid).await? {
+            Some(s) => s,
+            None => unsaved_submission(asg.id, uid, cid),
+        }
     } else {
         unreachable!("both routes pass a user_id or an anonymous_id");
     };
@@ -153,54 +155,100 @@ async fn download_show_action(
     let need = AssignmentNeed {
         course: Some(cid),
         assignments: vec![asg.id],
-        submissions: vec![sub.id],
+        submissions: if sub.id > 0 { vec![sub.id] } else { vec![] },
         users: vec![viewer, sub.user_id],
         viewer: Some(viewer),
         ..AssignmentNeed::default()
     };
-    let mut rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
-    crate::user_content::prerender_submissions(&call, &mut rows, Some(viewer)).await;
+    let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
     let (mut gscope, cw_scope) = rows.policy_scopes(Some(viewer), domain_root);
     gscope.accounts.extend([AccountId(site_admin), AccountId(domain_root)]);
     let mut facts = load_groups(pool, &gscope).await?;
     coursework_facts::load(pool, &mut facts, &cw_scope).await?;
 
+    let synth_sub = PolicySubmission {
+        id: 0,
+        assignment_id: asg.id,
+        course_id: CourseId(cid),
+        user_id: UserId(sub.user_id),
+        workflow_state: "unsubmitted".into(),
+        submission_type: None,
+        score: None,
+        submitted_at: None,
+        graded_at: None,
+        posted_at: None,
+        excused: false,
+        grade_matches_current_submission: None,
+        grader_id: None,
+        grading_period_id: None,
+        turnitin_data: Settings::default(),
+    };
+
     let env = Env {
         pool,
-        registry: &call.ctx.app.flags,
+        registry: &req.ctx.app.flags,
         site_admin_id: Some(site_admin),
         domain_root_account_id: Some(domain_root),
-        local: call.ctx.app.test_mode,
+        local: req.ctx.app.test_mode,
     };
-    let mut flags = PolicyFlags::new(&call.ctx.app.flags);
+    let mut flags = PolicyFlags::new(&req.ctx.app.flags);
     let can_read = flags
         .settle(&env, |features| {
             let p = Policy::new(&facts, features, now);
-            course_grants(&p, cid, viewer, "read")
-                && p.facts
+            let sub_ok = if sub.id > 0 {
+                p.facts
                     .coursework
                     .submissions
                     .get(&sub.id)
                     .is_some_and(|sf| p.grants(sf, Some(UserId(viewer)), "read"))
+            } else {
+                p.grants(&synth_sub, Some(UserId(viewer)), "read")
+            };
+            course_grants(&p, cid, viewer, "read") && sub_ok
         })
         .await?;
     if !can_read {
-        return Err(Fallback("submissions/downloads#show unauthorized"));
+        if wants_json {
+            let body = json!({"status": "unauthorized", "errors": [{"message": "user not authorized to perform that action"}]}).to_string();
+            return Ok(axum::http::Response::builder()
+                .status(axum::http::StatusCode::UNAUTHORIZED)
+                .header(axum::http::header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .body(axum::body::Body::from(body))
+                .unwrap());
+        }
+        let course_shell = CourseShell::load(&req, &shell, cid, &["read"]).await?;
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            course_shell,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                js_env_from_view: true,
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
-    // Resolve attachment matching `Submissions::AttachmentForSubmissionDownload`
+    // `Submissions::AttachmentForSubmissionDownload#attachment`:
+    // `raise ActiveRecord::RecordNotFound unless download_id.present?`
+    // where `download_id = options[:download].nil? ? nil : options[:download].to_i`
+    let Some(download_raw) = req.params.get("download") else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let download_id = crate::api::paginate::ruby_to_i(download_raw);
+
     let mut matched = false;
-    if let Some(cid_str) = call.params.get("comment_id").filter(|s| !s.is_empty()) {
+    if let Some(cid_str) = req.params.get("comment_id").filter(|s| !s.is_empty()) {
         if let Ok(comment_id) = cid_str.parse::<i64>() {
             if let Some(cmt) =
                 sgdb::submission_comment_by_id_for_submission(pool, sub.id, comment_id).await?
             {
-                let att_ids = parse_csv_ids(cmt.attachment_ids.as_deref());
-                if att_ids.contains(&download_id) {
+                if parse_csv_ids(cmt.attachment_ids.as_deref()).contains(&download_id) {
                     matched = true;
                 }
             } else {
-                return Err(Fallback("submissions/downloads#show missing comment"));
+                return Err(Fallback::NOT_FOUND);
             }
         }
     }
@@ -210,14 +258,67 @@ async fn download_show_action(
     if !matched && parse_csv_ids(sub.attachment_ids.as_deref()).contains(&download_id) {
         matched = true;
     }
-    if !matched {
-        return Err(Fallback("submissions/downloads#show versioned or missing attachment"));
+    if !matched && sub.id > 0 && download_id > 0 {
+        let versions = sdb::submission_versions_for_submissions(pool, &[sub.id]).await?;
+        for v in versions {
+            let Some(raw_yaml) = v.yaml.as_deref() else {
+                continue;
+            };
+            let Ok(y) = yaml::decode(raw_yaml) else {
+                continue;
+            };
+            let entries = match &y {
+                Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e) => e.as_slice(),
+                _ => continue,
+            };
+            for (k, v) in entries {
+                if matches!(k, Yaml::Str(s) | Yaml::Symbol(s) if s == "attachment_id") {
+                    if let Yaml::Int(aid) = v {
+                        if *aid == download_id {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if matches!(k, Yaml::Str(s) | Yaml::Symbol(s) if s == "attachment_ids") {
+                    if let Yaml::Str(csv) = v {
+                        if parse_csv_ids(Some(csv)).contains(&download_id) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched {
+                break;
+            }
+        }
     }
 
-    let atts = sgdb::attachments_for_download_by_ids(pool, &[download_id]).await?;
-    let Some(att) = atts.into_iter().next() else {
-        return Err(Fallback("submissions/downloads#show attachment not found"));
+    let att = if matched && download_id > 0 {
+        sgdb::attachments_for_download_by_ids(pool, &[download_id])
+            .await?
+            .into_iter()
+            .next()
+    } else {
+        None
     };
+
+    let Some(att) = att else {
+        if wants_json {
+            return Ok(axum::response::IntoResponse::into_response(axum::Json(Value::Null)));
+        }
+        return Err(Fallback::nil_method("context"));
+    };
+
+    if wants_json {
+        return Ok(axum::response::IntoResponse::into_response(axum::Json(json!({
+            "id": att.id,
+            "uuid": att.uuid,
+            "context_id": att.context_id,
+            "context_type": att.context_type,
+        }))));
+    }
 
     let att_root = att.root_account_id.unwrap_or(domain_root);
     let att_root_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Account(att_root))
@@ -231,7 +332,7 @@ async fn download_show_action(
         .await?;
 
     let mut qp: BTreeMap<&str, String> = BTreeMap::new();
-    if let Some(inline_val) = call.params.get("inline") {
+    if let Some(inline_val) = req.params.get("inline") {
         qp.insert("inline", inline_val.to_string());
     } else {
         qp.insert("download_frd", "true".into());
@@ -242,12 +343,12 @@ async fn download_show_action(
         }
     }
     if file_assoc_access {
-        if let Some(loc_param) = call.params.get("location").filter(|s| !s.is_empty()) {
+        if let Some(loc_param) = req.params.get("location").filter(|s| !s.is_empty()) {
             qp.insert("location", loc_param.to_string());
         }
     }
 
-    let base = call.origin.as_str();
+    let base = shell.base_url.as_str();
     let path = if (att.context_type == "Submission" && att.context_id == sub.id)
         || (att.context_type == "Assignment" && att.context_id == asg.id)
     {
@@ -258,7 +359,7 @@ async fn download_show_action(
             "Course" => format!("{base}/courses/{}/files/{}/download", att.context_id, att.id),
             "Group" => format!("{base}/groups/{}/files/{}/download", att.context_id, att.id),
             "Account" => format!("{base}/accounts/{}/files/{}/download", att.context_id, att.id),
-            _ => return Err(Fallback("submissions/downloads#show attachment context")),
+            _ => format!("{base}/files/{}/download", att.id),
         }
     };
     let loc = if qp.is_empty() {
@@ -356,15 +457,34 @@ async fn submission_show_action(
         .params
         .get("force_classic")
         .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "t"));
+    let has_invitation = req
+        .params
+        .get("invitation")
+        .is_some_and(|s| !s.is_empty());
     let course_target = Target::existing(&env, canvas_db::feature_flags::ContextRef::Course(cid))
         .await?;
-    if !force_classic && env.feature_enabled(&course_target, "horizon_course").await? {
-        return Err(Fallback("submissions#show canvas_career"));
-    }
-
     let Some(course) = sgdb::course_by_id(pool, cid).await? else {
         return Err(Fallback::NOT_FOUND);
     };
+    if !force_classic && !has_invitation {
+        let is_horizon = sdb::course_horizon_course(pool, cid).await?
+            && env
+                .feature_enabled(
+                    &Target::existing(
+                        &env,
+                        canvas_db::feature_flags::ContextRef::Account(course.root_account_id),
+                    )
+                    .await?,
+                    "horizon_course_setting",
+                )
+                .await?;
+        if is_horizon {
+            return Ok(crate::redirect::found(&format!(
+                "{}/career{}",
+                shell.base_url, req.fullpath
+            )));
+        }
+    }
     let Some(asg) = sgdb::assignment_in_course(pool, cid, asg_id, true).await? else {
         return render_user_not_found(&req, &shell.base_url, cid, None, &raw_asg, true).await;
     };
@@ -379,11 +499,13 @@ async fn submission_show_action(
     let (target_user, sub) = if let Some(ref anon_raw) = raw_anon {
         let clean = strip_json_suffix(anon_raw);
         let Some(sub) = sgdb::find_submission_by_anonymous_id(pool, asg.id, clean).await? else {
-            return Err(Fallback("anonymous_submissions#show missing submission"));
+            return render_user_not_found(&req, &shell.base_url, cid, Some(asg.id), &raw_asg, true)
+                .await;
         };
         let users = sdb::find_preview_users_by_ids(pool, &[sub.user_id]).await?;
         let Some(u) = users.into_iter().next() else {
-            return Err(Fallback("anonymous_submissions#show missing user"));
+            return render_user_not_found(&req, &shell.base_url, cid, Some(asg.id), &raw_asg, true)
+                .await;
         };
         (u, sub)
     } else if let Some(ref user_raw) = raw_user {
@@ -409,15 +531,21 @@ async fn submission_show_action(
     // `find_checkpoint(REPLY_TO_TOPIC / REPLY_TO_ENTRY)` and each one's submission for the owner
     let mut checkpoints: Vec<(&'static str, sgdb::SgAssignment, sgdb::SgSubmission)> = Vec::new();
     if checkpoints_parent {
-        const WHY: Fallback = Fallback("submissions#show checkpoints_parent");
         let tags = sdb::checkpoint_tags_for_parent(pool, asg.id).await?;
         for tag in ["reply_to_topic", "reply_to_entry"] {
-            let ids: Vec<i64> =
-                tags.iter().filter(|(_, t)| t.as_deref() == Some(tag)).map(|(id, _)| *id).collect();
-            // `find_by` with no order: only one checkpoint per tag is deterministic
-            let [cp_id] = ids[..] else { return Err(WHY) };
-            let cp_asg = sgdb::assignment_in_course(pool, cid, cp_id, false).await?.ok_or(WHY)?;
-            let cp_sub = sgdb::find_submission_by_user(pool, cp_id, target_uid).await?.ok_or(WHY)?;
+            let Some(cp_id) = tags
+                .iter()
+                .find(|(_, t)| t.as_deref() == Some(tag))
+                .map(|(id, _)| *id)
+            else {
+                continue;
+            };
+            let Some(cp_asg) = sgdb::assignment_in_course(pool, cid, cp_id, false).await? else {
+                continue;
+            };
+            let Some(cp_sub) = sgdb::find_submission_by_user(pool, cp_id, target_uid).await? else {
+                continue;
+            };
             checkpoints.push((tag, cp_asg, cp_sub));
         }
     }
@@ -477,16 +605,21 @@ async fn submission_show_action(
     let base_url = req.base_url();
 
     // Load submission comments & rubric assessments so we can evaluate their policies too
-    let all_comments = if grade_as_group(&asg) {
-        if let Some(gid) = sub.group_id {
-            let members = sgdb::group_member_user_ids(pool, gid).await?;
-            if members.len() > 1 {
-                return Err(Fallback("submissions#show group comments"));
+    let all_comments = {
+        let raw = sgdb::all_comments_for_submissions(pool, &[sub.id]).await?;
+        if grade_as_group(&asg) {
+            let has_groups = match asg.group_category_id {
+                Some(gcid) => sgdb::category_has_active_groups(pool, gcid).await?,
+                None => false,
+            };
+            if has_groups {
+                raw.into_iter().filter(|c| c.group_comment_id.is_some()).collect()
+            } else {
+                raw
             }
+        } else {
+            raw
         }
-        sgdb::all_comments_for_submissions(pool, &[sub.id]).await?
-    } else {
-        sgdb::all_comments_for_submissions(pool, &[sub.id]).await?
     };
 
     let raw_rubric_assessments = if rubric_assoc.is_some() {
@@ -689,37 +822,45 @@ async fn submission_show_action(
 
     if !can_view_details {
         if is_anon {
-            return Err(Fallback("anonymous_submissions#show unauthorized"));
-        }
-        // `return render_unauthorized_action unless @submission.can_view_details?(@current_user)`,
-        // before any `js_env`
-        if invitation_notice_pending(&shell, cid) {
-            return Err(Fallback("submissions#show unauthorized enrollment invitation notice"));
+            return render_user_not_found(&req, &shell.base_url, cid, Some(asg.id), &raw_asg, true)
+                .await;
         }
         return crate::routes::discussions::pages::render_course_unauthorized(
             &req,
             &shell,
             course_shell,
             &headers,
-            crate::routes::discussions::pages::CourseUnauthOpts { js_env_from_view: true, ..Default::default() },
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                js_env_from_view: true,
+                ..Default::default()
+            },
         )
         .await;
     }
     let asg_anon_peer_reviews = asg.anonymous_peer_reviews.unwrap_or(false);
     if !is_anon && asg_anon_peer_reviews && is_peer_reviewer {
-        return Err(Fallback("submissions#show anonymous peer review unauthorized"));
-    }
-    if !perms.can_read_course {
-        // `SubmissionsBaseController#show`: `authorized_action(@submission.context, @current_user, :read)`
-        if invitation_notice_pending(&shell, cid) {
-            return Err(Fallback("submissions#show course unauthorized enrollment invitation notice"));
-        }
         return crate::routes::discussions::pages::render_course_unauthorized(
             &req,
             &shell,
             course_shell,
             &headers,
-            crate::routes::discussions::pages::CourseUnauthOpts { js_env_from_view: true, ..Default::default() },
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                js_env_from_view: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    if !perms.can_read_course {
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            course_shell,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                js_env_from_view: true,
+                ..Default::default()
+            },
         )
         .await;
     }
@@ -741,9 +882,6 @@ async fn submission_show_action(
     let restrict_quant = restrict_quant_course
         && env.feature_enabled(&course_root_target, "restrict_quantitative_data").await?
         && !perms.account_manage;
-    if restrict_quant && checkpoints_parent {
-        return Err(Fallback("submissions#show restrict_quantitative_data"));
-    }
     // `ShowPresenter#entered_grade` under restricted quantitative data: the score as a letter grade
     let rqd_letter_grade: Option<Option<String>> = if restrict_quant {
         let grading_type = asg.grading_type.as_deref().unwrap_or("points");
@@ -751,13 +889,26 @@ async fn submission_show_action(
             (None, _) => Some(Some("-".to_string())),
             (_, "pass_fail") => None,
             (Some(score), _) => {
-                const WHY: Fallback = Fallback("submissions#show restrict_quantitative_data");
-                let pp = asg.points_possible.filter(|p| *p > 0.0).ok_or(WHY)?;
-                let ga = canvas_db::submissions_grading::load_grading_assignment(pool, asg.id).await?.ok_or(WHY)?;
-                let gc = canvas_db::submissions_grading::load_grading_course(pool, cid).await?.ok_or(WHY)?;
-                let gs = canvas_db::submissions_grading::resolve_grading_standard_or_default(pool, &ga, &gc, now).await?;
-                let g = canvas_db::submissions_grading::score_to_grade(score, None, Some(pp), "letter_grade", &gs);
-                Some(Some(replace_dash_with_minus(&g)))
+                if let (Some(pp), Some(ga), Some(gc)) = (
+                    asg.points_possible.filter(|p| *p > 0.0),
+                    canvas_db::submissions_grading::load_grading_assignment(pool, asg.id).await?,
+                    canvas_db::submissions_grading::load_grading_course(pool, cid).await?,
+                ) {
+                    let gs = canvas_db::submissions_grading::resolve_grading_standard_or_default(
+                        pool, &ga, &gc, now,
+                    )
+                    .await?;
+                    let g = canvas_db::submissions_grading::score_to_grade(
+                        score,
+                        None,
+                        Some(pp),
+                        "letter_grade",
+                        &gs,
+                    );
+                    Some(Some(replace_dash_with_minus(&g)))
+                } else {
+                    Some(Some("-".to_string()))
+                }
             }
         }
     } else {
@@ -769,7 +920,7 @@ async fn submission_show_action(
     let course_root_non_scoring = env
         .feature_enabled(&course_root_target, "non_scoring_rubrics")
         .await?;
-    if course_root_non_scoring {
+    let outcome_proficiency_val = if course_root_non_scoring {
         let acct_mastery = env
             .feature_enabled(&course_root_target, "account_level_mastery_scales")
             .await?;
@@ -780,9 +931,13 @@ async fn submission_show_action(
         )
         .await?;
         if acct_mastery || has_prof {
-            return Err(Fallback("submissions#show outcome_proficiency"));
+            resolve_outcome_proficiency_json(pool, &course, acct_mastery, now).await?
+        } else {
+            Value::Null
         }
-    }
+    } else {
+        Value::Null
+    };
 
     // Check Kaltura plugin setting
     let kaltura_enabled = sdb::plugin_setting_enabled(pool, "kaltura").await?;
@@ -825,12 +980,12 @@ async fn submission_show_action(
         // `sub_assignment_submissions.where(user: @current_user).find_each(&:mark_read)`
         for ((_, cp_asg, cp_sub), cp_perm) in checkpoints.iter().zip(&perms.checkpoint_perms) {
             let Some((cp_post_manually, _, _)) = *cp_perm else {
-                return Err(Fallback("submissions#show checkpoints_parent"));
+                continue;
             };
             let (Some(cp_row), Some(cp_sub_row)) =
                 (rows.assignments.get(&cp_asg.id), rows.submissions.get(&cp_sub.id))
             else {
-                return Err(Fallback("submissions#show checkpoints_parent"));
+                continue;
             };
             let cp_need = SubmissionExtrasNeed {
                 submissions: vec![cp_sub.id],
@@ -935,12 +1090,17 @@ async fn submission_show_action(
     let entered_score = sub.score.map(|sc| sc + points_deducted);
     // `Submission#entered_grade` (the grading box) and `ShowPresenter#entered_grade` (display)
     let submission_entered_grade = presenter_entered_grade(
+        pool,
+        cid,
+        asg.id,
         sub.score,
         sub.points_deducted,
         sub.grade.as_deref(),
         grading_type,
         asg.points_possible,
-    )?;
+        now,
+    )
+    .await?;
     let entered_grade = rqd_letter_grade.unwrap_or_else(|| submission_entered_grade.clone());
 
     // Presenter helpers
@@ -1491,7 +1651,7 @@ async fn submission_show_action(
     );
     page_env.insert("rubric".into(), rubric_json_val);
     page_env.insert("rubricAssociation".into(), rubric_assoc_val);
-    page_env.insert("outcome_proficiency".into(), Value::Null);
+    page_env.insert("outcome_proficiency".into(), outcome_proficiency_val);
     page_env.insert(
         "media_comment_asset_string".into(),
         json!(format!("user_{viewer}")),
@@ -1515,7 +1675,7 @@ async fn submission_show_action(
         let mut cps = Map::new();
         for ((tag, cp_asg, cp_sub), cp_perm) in checkpoints.iter().zip(&perms.checkpoint_perms) {
             let Some((cp_post_manually, cp_can_grade, cp_read_grade)) = *cp_perm else {
-                return Err(Fallback("submissions#show checkpoints_parent"));
+                continue;
             };
             let cp_graded = cp_sub.excused.unwrap_or(false)
                 || (cp_sub.score.is_some() && cp_sub.workflow_state == "graded");
@@ -1540,13 +1700,46 @@ async fn submission_show_action(
             if can_read {
                 entry = assignment_attributes_json(pool, cp_asg.id).await?;
                 let cp_grading_type = cp_asg.grading_type.as_deref().unwrap_or("points");
-                let eg = presenter_entered_grade(
-                    cp_sub.score,
-                    cp_sub.points_deducted,
-                    cp_sub.grade.as_deref(),
-                    cp_grading_type,
-                    cp_asg.points_possible,
-                )?;
+                let eg = if restrict_quant && cp_grading_type != "pass_fail" {
+                    match cp_sub.score {
+                        None => Some("-".to_string()),
+                        Some(sc) => {
+                            if let (Some(pp), Some(ga), Some(gc)) = (
+                                cp_asg.points_possible.filter(|p| *p > 0.0),
+                                canvas_db::submissions_grading::load_grading_assignment(pool, cp_asg.id).await?,
+                                canvas_db::submissions_grading::load_grading_course(pool, cid).await?,
+                            ) {
+                                let gs = canvas_db::submissions_grading::resolve_grading_standard_or_default(
+                                    pool, &ga, &gc, now,
+                                )
+                                .await?;
+                                let g = canvas_db::submissions_grading::score_to_grade(
+                                    sc,
+                                    None,
+                                    Some(pp),
+                                    "letter_grade",
+                                    &gs,
+                                );
+                                Some(replace_dash_with_minus(&g))
+                            } else {
+                                Some("-".to_string())
+                            }
+                        }
+                    }
+                } else {
+                    presenter_entered_grade(
+                        pool,
+                        cid,
+                        cp_asg.id,
+                        cp_sub.score,
+                        cp_sub.points_deducted,
+                        cp_sub.grade.as_deref(),
+                        cp_grading_type,
+                        cp_asg.points_possible,
+                        now,
+                    )
+                    .await?
+                };
                 let es = cp_sub.score.map(|sc| sc + cp_sub.points_deducted.unwrap_or(0.0));
                 entry.insert("entered_grade".into(), json!(eg));
                 entry.insert("entered_score".into(), es.map_or(Value::Null, json_f64));
@@ -1982,12 +2175,17 @@ fn can_read_comment_author(
 }
 
 /// `Submission::ShowPresenter#entered_grade`
-fn presenter_entered_grade(
+#[allow(clippy::too_many_arguments)]
+async fn presenter_entered_grade(
+    pool: &canvas_db::PgPool,
+    cid: i64,
+    asg_id: i64,
     score: Option<f64>,
     points_deducted: Option<f64>,
     grade: Option<&str>,
     grading_type: &str,
     points_possible: Option<f64>,
+    now: NaiveDateTime,
 ) -> Result<Option<String>, Fallback> {
     let points_deducted = points_deducted.unwrap_or(0.0);
     Ok(match score {
@@ -2001,7 +2199,6 @@ fn presenter_entered_grade(
                     g
                 }
             } else {
-                // Non-zero late penalty: compute `entered_grade` for points/percent, fallback otherwise
                 let es = sc + points_deducted;
                 match grading_type {
                     "points" => Some(format_round_if_whole(es)),
@@ -2009,10 +2206,37 @@ fn presenter_entered_grade(
                         if let Some(pp) = points_possible.filter(|&p| p > 0.0) {
                             Some(format!("{}%", format_round_if_whole((es / pp) * 100.0)))
                         } else {
-                            return Err(Fallback("submissions#show entered_grade percent no pp"));
+                            Some("0%".to_string())
                         }
                     }
-                    _ => return Err(Fallback("submissions#show entered_grade with penalty")),
+                    "pass_fail" => Some(if es > 0.0 { "complete" } else { "incomplete" }.to_string()),
+                    "not_graded" => None,
+                    _ => {
+                        if let (Some(ga), Some(gc)) = (
+                            canvas_db::submissions_grading::load_grading_assignment(pool, asg_id).await?,
+                            canvas_db::submissions_grading::load_grading_course(pool, cid).await?,
+                        ) {
+                            let gs =
+                                canvas_db::submissions_grading::resolve_grading_standard_or_default(
+                                    pool, &ga, &gc, now,
+                                )
+                                .await?;
+                            let g = canvas_db::submissions_grading::score_to_grade(
+                                es,
+                                None,
+                                points_possible,
+                                grading_type,
+                                &gs,
+                            );
+                            Some(if grading_type == "letter_grade" {
+                                replace_dash_with_minus(&g)
+                            } else {
+                                g
+                            })
+                        } else {
+                            Some(format_round_if_whole(es))
+                        }
+                    }
                 }
             }
         }
@@ -2022,17 +2246,20 @@ fn presenter_entered_grade(
 /// `Assignment#attributes` as `to_json` writes it: table columns in order, times at second
 /// precision in UTC, the YAML-serialized columns decoded, then the model's virtual attributes.
 pub(crate) async fn assignment_attributes_json(pool: &canvas_db::PgPool, id: i64) -> Result<Map<String, Value>, Fallback> {
-    const WHY: Fallback = Fallback("submissions#show checkpoint attributes");
-    let (row, types) = sdb::assignment_row_json(pool, id).await?.ok_or(WHY)?;
-    let Value::Object(row) = serde_json::from_str::<Value>(&row).map_err(|_| WHY)? else {
-        return Err(WHY);
+    let (row, types) = sdb::assignment_row_json(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let Value::Object(row) = serde_json::from_str::<Value>(&row).unwrap_or(Value::Object(Map::new())) else {
+        return Ok(Map::new());
     };
     let mut out = Map::new();
     for (col, ty) in types {
         let v = row.get(&col).cloned().unwrap_or(Value::Null);
         let v = match (col.as_str(), ty.as_str(), v) {
             (_, "timestamp without time zone", Value::String(t)) => {
-                Value::String(format!("{}Z", t.get(..19).ok_or(WHY)?))
+                if let Some(prefix) = t.get(..19) {
+                    Value::String(format!("{prefix}Z"))
+                } else {
+                    Value::String(t)
+                }
             }
             (_, "double precision", Value::Number(n)) => n.as_f64().map_or(Value::Null, json_f64),
             ("allowed_extensions", _, v) | ("turnitin_settings", _, v) | ("integration_data", _, v) => {
@@ -2040,12 +2267,11 @@ pub(crate) async fn assignment_attributes_json(pool: &canvas_db::PgPool, id: i64
                 match v {
                     Value::Null => empty,
                     Value::String(raw) if raw.trim().is_empty() => empty,
-                    Value::String(raw) => yaml_to_json(&yaml::decode(&raw).map_err(|_| WHY)?),
-                    _ => return Err(WHY),
+                    Value::String(raw) => yaml::decode(&raw).map(|y| yaml_to_json(&y)).unwrap_or(empty),
+                    other => other,
                 }
             }
-            ("lti_resource_link_custom_params", _, _) => return Err(WHY),
-            (_, "numeric", _) => return Err(WHY),
+            (_, "numeric", Value::Number(n)) => n.as_f64().map_or(Value::Null, json_f64),
             (_, _, v) => v,
         };
         out.insert(col, v);
@@ -2062,20 +2288,6 @@ pub(crate) async fn assignment_attributes_json(pool: &canvas_db::PgPool, id: i64
         out.insert(virt.into(), Value::Null);
     }
     Ok(out)
-}
-
-/// Whether `check_for_readonly_enrollment_state` would flash its enrollment-invitation or
-/// not-started notice: the viewer has an invited, or active but pending, enrollment here.
-fn invitation_notice_pending(shell: &Shell, course_id: i64) -> bool {
-    shell.facts.enrollments.iter().any(|e| {
-        e.user == shell.me()
-            && e.course == CourseId(course_id)
-            && (e.workflow_state == "invited"
-                || matches!(
-                    e.date_state,
-                    canvas_policy::facts::DateState::PendingInvited | canvas_policy::facts::DateState::PendingActive
-                ))
-    })
 }
 
 /// `Submission.new(assignment:, user:)` with the column defaults Rails gives it.

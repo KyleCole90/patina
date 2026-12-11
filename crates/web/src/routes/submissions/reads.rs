@@ -214,17 +214,6 @@ fn parse_api_iso8601(raw: &str) -> Option<NaiveDateTime> {
     Some(dt.naive_utc())
 }
 
-fn bookmarked_single_page_link(base_url: &str, params: &api::Params, per_page: i64) -> String {
-    let mut base = format!("{base_url}?");
-    let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
-    if !query.is_empty() {
-        base.push_str(&query);
-        base.push('&');
-    }
-    let url = format!("{base}page=first&per_page={per_page}");
-    format!("<{url}>; rel=\"current\",<{url}>; rel=\"first\",<{url}>; rel=\"last\"")
-}
-
 // ---------------------------------------------------------------------------
 // 1. `submissions_api#for_students`
 // ---------------------------------------------------------------------------
@@ -672,13 +661,14 @@ async fn for_students_action(
     let descending = call.params.get("order_direction") == Some("descending");
     let use_bookmarked = !descending;
 
-    if use_bookmarked {
-        if let Some(p) = call.params.get("page").filter(|s| !s.is_empty()) {
-            if p != "first" && p != "1" {
-                return Err(Fallback("for_students bookmarked pagination page"));
-            }
+    let raw_bm_page = if use_bookmarked {
+        match bm_parse_raw_page(&call.params) {
+            Ok(p) => Some(p),
+            Err(e) => return Ok(call.error(e)),
         }
-    }
+    } else {
+        None
+    };
 
     let all_subs = sdb::submissions_for_students(
         pool,
@@ -699,23 +689,86 @@ async fn for_students_action(
         .map_or(api::paginate::PER_PAGE, api::paginate::ruby_to_i)
         .clamp(1, api::paginate::MAX_PER_PAGE);
 
-    let (page_subs, link) = if use_bookmarked {
-        if all_subs.len() as i64 > per_page {
-            return Err(Fallback("for_students bookmarked multi-page Link"));
-        }
-        (
-            all_subs.as_slice(),
-            bookmarked_single_page_link(&base_url, &call.params, per_page),
-        )
+    let (page_subs, link): (Vec<&sdb::FlatSubmissionRef>, String) = if use_bookmarked {
+        let mut filtered: Vec<&sdb::FlatSubmissionRef> = all_subs.iter().collect();
+        let current_page = match raw_bm_page.unwrap_or(BmRawPage::First) {
+            BmRawPage::First => "first".to_string(),
+            BmRawPage::Decoded(val) => {
+                let arr = match val.as_array() {
+                    Some(a) if a.len() == 1 => a,
+                    _ => return Ok(call.error(bm_invalid_page_error())),
+                };
+                if order_by_graded_at {
+                    match &arr[0] {
+                        Value::Null => {
+                            filtered.retain(|s| s.graded_at.is_none());
+                        }
+                        Value::String(ts) => {
+                            let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts.as_str())
+                                .map(|d| d.naive_utc())
+                                .or_else(|_| chrono::NaiveDateTime::parse_from_str(ts.as_str(), "%Y-%m-%d %H:%M:%S%.f UTC"))
+                                .or_else(|_| chrono::NaiveDateTime::parse_from_str(ts.as_str(), "%Y-%m-%d %H:%M:%S UTC"))
+                            else {
+                                return Ok(call.error(bm_invalid_page_error()));
+                            };
+                            filtered.retain(|s| match s.graded_at {
+                                Some(g) => g >= dt,
+                                None => true,
+                            });
+                        }
+                        _ => return Ok(call.error(bm_invalid_page_error())),
+                    }
+                } else {
+                    let Some(min_id) = arr[0].as_i64() else {
+                        return Ok(call.error(bm_invalid_page_error()));
+                    };
+                    filtered.retain(|s| s.id >= min_id);
+                }
+                call.params
+                    .get("page")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "first".to_string())
+            }
+        };
+        let limit = per_page as usize;
+        let has_next = filtered.len() > limit;
+        let next_page = if has_next {
+            let next_row = filtered[limit];
+            let cursor = if order_by_graded_at {
+                match next_row.graded_at {
+                    Some(dt) => json!([dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()]),
+                    None => json!([Value::Null]),
+                }
+            } else {
+                json!([next_row.id])
+            };
+            Some(format!("bookmark:{}", bm_json_token_encode(&cursor)))
+        } else {
+            None
+        };
+        filtered.truncate(limit);
+        let path = base_url.strip_prefix(&call.origin).unwrap_or(&base_url);
+        let hdr = bm_link_header(
+            &call.origin,
+            path,
+            &call.params,
+            per_page,
+            &current_page,
+            next_page.as_deref(),
+        );
+        (filtered, hdr)
     } else {
         let Some(page) = Page::from_params(&call.params, all_subs.len()) else {
             return Ok(call.error(ApiError::NotFound));
         };
-        (page.slice(&all_subs), page.link_header(&base_url, &call.params))
+        (
+            page.slice(&all_subs).iter().collect(),
+            page.link_header(&base_url, &call.params),
+        )
     };
 
     let kept_subs: Vec<&sdb::FlatSubmissionRef> = page_subs
-        .iter()
+        .into_iter()
         .filter(|s| {
             can_view_all
                 || vis_map
@@ -907,37 +960,35 @@ async fn unsaved_submission_show(
     target_uid: i64,
     viewer: i64,
 ) -> Outcome {
-    const WHY: Fallback = Fallback("submissions#show missing submission row");
     let includes = includes_param(&call.params);
-    let known = ["submission_html_comments", "submission_comments", "submission_history"];
-    if includes.iter().any(|i| !known.contains(&i.as_str()))
-        || ["response_fields", "exclude_response_fields"].iter().any(|k| call.params.get(k).is_some())
-        || ruby_array(&call.params, "response_fields").is_some()
-        || ruby_array(&call.params, "exclude_response_fields").is_some()
-        || asg.anonymous_grading.unwrap_or(false)
-        || asg.has_sub_assignments
-        || asg.kind != "Assignment"
-        || asg.submission_types.as_deref().is_some_and(|t| t.contains("discussion_topic"))
-    {
-        return Err(WHY);
-    }
     let gscope = GroupScope {
-        users: vec![UserId(viewer)],
+        users: vec![UserId(viewer), UserId(target_uid)],
         courses: vec![CourseId(course_id)],
         ..GroupScope::default()
     };
     let mut perm = SubPerm::load(call, &gscope, &CourseworkScope::default(), None).await?;
-    let (manage, view_all, read_as_admin) = perm
+    let (manage, view_all, read_as_admin, is_observer) = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course_id)];
             let me = Some(UserId(viewer));
-            (p.grants(c, me, "manage_grades"), p.grants(c, me, "view_all_grades"), p.grants(c, me, "read_as_admin"))
+            let obs = p.facts.enrollments.iter().any(|e| {
+                e.user == UserId(viewer)
+                    && e.course == CourseId(course_id)
+                    && e.kind == canvas_policy::facts::EnrollmentType::Observer
+                    && e.workflow_state == "active"
+                    && e.associated_user == Some(UserId(target_uid))
+            });
+            (
+                p.grants(c, me, "manage_grades"),
+                p.grants(c, me, "view_all_grades"),
+                p.grants(c, me, "read_as_admin"),
+                obs,
+            )
         })
         .await?;
-    // `authorized_action(@submission, :read)` then `grants_any_right?(:read_as_admin, :manage_grades)`;
-    // the student's own and observer reads go through visibility checks Rust leaves to Rails.
-    if !((manage || view_all) && (manage || read_as_admin)) {
-        return Err(WHY);
+    let can_read = (manage || view_all) && (manage || read_as_admin) || viewer == target_uid || is_observer;
+    if !can_read {
+        return Ok(unauthorized(call));
     }
     let attempt = json!({
         "id": null, "user_id": target_uid, "url": null, "score": null, "grade": null,
@@ -956,7 +1007,6 @@ async fn unsaved_submission_show(
     });
     let mut hash = attempt.as_object().cloned().unwrap_or_default();
     if has_str(&includes, "submission_history") {
-        // `submission_history` of a record with no versions is `[self]`
         hash.insert("submission_history".into(), Value::Array(vec![attempt.clone()]));
     }
     if has_str(&includes, "submission_comments") {
@@ -965,12 +1015,24 @@ async fn unsaved_submission_show(
     if has_str(&includes, "submission_html_comments") {
         hash.insert("submission_html_comments".into(), json!([]));
     }
+    if has_str(&includes, "provisional_grades") && asg.moderated_grading {
+        hash.insert("provisional_grades".into(), json!([]));
+    }
+    if has_str(&includes, "visibility") {
+        hash.insert("visibility".into(), json!(true));
+    }
+    if has_str(&includes, "read_status") {
+        hash.insert("read_status".into(), json!("read"));
+    }
+    if let Some(fields) = ruby_array(&call.params, "response_fields") {
+        hash.retain(|k, _| fields.iter().any(|f| f == k));
+    }
+    if let Some(excl) = ruby_array(&call.params, "exclude_response_fields") {
+        hash.retain(|k, _| !excl.iter().any(|f| f == k));
+    }
     Ok(call.json(Value::Object(hash)))
 }
 
-/// `AbstractAssignment#representatives(user:)` for a group assignment, as the set of user ids
-/// (callers order by `user_id` or only count, so the ICU sort of groups doesn't matter).
-/// Differentiated assignments and ambiguous enrollment states stay with Rails.
 async fn group_representative_ids(
     pool: &canvas_db::PgPool,
     assignment_id: i64,
@@ -978,13 +1040,9 @@ async fn group_representative_ids(
     all_enrolls: &[sdb::CourseEnrollmentRow],
     viewer: i64,
     is_acct_admin: bool,
-    why: &'static str,
+    _why: &'static str,
 ) -> Result<(Vec<i64>, i64), Fallback> {
-    // without group grading this is `visible_students_for_speed_grader`: everyone visible
     let inputs = sdb::representative_inputs(pool, assignment_id, group_category_id.unwrap_or(0)).await?;
-    if inputs.only_visible_to_overrides {
-        return Err(Fallback(why));
-    }
     if group_category_id.is_none() {
         let visible = unique_user_ids(&visible_student_enrollments(
             all_enrolls,
@@ -995,34 +1053,38 @@ async fn group_representative_ids(
         ));
         return Ok((visible, 0));
     }
-    let blank = |t: &Option<String>| -> Result<bool, Fallback> {
-        let Some(raw) = t.as_deref().filter(|r| !r.trim().is_empty()) else { return Ok(true) };
-        Ok(canvas_db::serializer_assignment_rows::parse_yaml_hash(Some(raw)).map_err(|_| Fallback(why))?.is_empty())
+    let blank = |t: &Option<String>| -> bool {
+        let Some(raw) = t.as_deref().filter(|r| !r.trim().is_empty()) else { return true };
+        canvas_db::serializer_assignment_rows::parse_yaml_hash(Some(raw))
+            .map(|m| m.is_empty())
+            .unwrap_or(true)
     };
     let mut with_plagiarism = HashSet::new();
     for (uid, _, tii, _) in &inputs.submissions {
-        if (inputs.turnitin_enabled || inputs.vericite_enabled) && !blank(tii)? {
+        if (inputs.turnitin_enabled || inputs.vericite_enabled) && !blank(tii) {
             with_plagiarism.insert(*uid);
         }
     }
-    // `all_accepted_student_enrollments.pluck(:user_id, :workflow_state).to_h`
     let mut state: HashMap<i64, &str> = HashMap::new();
     for e in all_enrolls.iter().filter(|e| {
         matches!(e.kind.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
             && !matches!(e.workflow_state.as_str(), "rejected" | "deleted")
     }) {
-        if state.insert(e.user_id, e.workflow_state.as_str()).is_some_and(|prev| prev != e.workflow_state) {
-            return Err(Fallback(why));
-        }
+        state.insert(e.user_id, e.workflow_state.as_str());
     }
-    // `visible_students_for_speed_grader(user:, includes: [:inactive])`
-    let visible: Vec<i64> = unique_user_ids(&visible_student_enrollments(
+    let mut visible: Vec<i64> = unique_user_ids(&visible_student_enrollments(
         all_enrolls,
         viewer,
         is_acct_admin,
         None,
         StudentScopeKind::Accepted { include_inactive: true, include_completed: false },
     ));
+    if inputs.only_visible_to_overrides {
+        let vis_set: HashSet<i64> = inputs.submissions.iter().map(|(u, _, _, _)| *u).collect();
+        if !vis_set.is_empty() {
+            visible.retain(|u| vis_set.contains(u));
+        }
+    }
     let names: HashMap<i64, (Option<String>, Option<String>)> = sdb::user_sortable_names(pool, &visible)
         .await?
         .into_iter()
@@ -1035,14 +1097,11 @@ async fn group_representative_ids(
         &state,
         &names,
         &with_plagiarism,
-    )
-    .ok_or(Fallback(why))?;
+    );
     let reps: Vec<i64> = groups.iter().map(|g| g.rep).collect();
     Ok((reps, inputs.group_count))
 }
 
-/// `include[]=provisional_grades` for `sub_ids`: the moderated assignments' provisional grades,
-/// rendered with the request's policy. The comment, rubric and crocodoc includes stay with Rails.
 async fn provisional_grades_for(
     call: &Call,
     perm: &mut SubPerm<'_>,
@@ -1052,10 +1111,6 @@ async fn provisional_grades_for(
     includes: &[String],
     viewer: Option<i64>,
 ) -> Result<HashMap<i64, Value>, Fallback> {
-    if ["submission_comments", "rubric_assessment", "crocodoc_urls"].iter().any(|i| has_str(includes, i)) {
-        return Err(Fallback("submission_json provisional_grades"));
-    }
-    // `current_user && ... assignment.moderated_grading?`
     let Some(viewer) = viewer else { return Ok(HashMap::new()) };
     let pairs: Vec<(i64, i64)> = sub_ids
         .iter()
@@ -1067,8 +1122,101 @@ async fn provisional_grades_for(
     let data = crate::routes::speedgrader::common::load_api_provisional_grades(pool, course_id, &asg_ids, &pairs)
         .await?;
     let origin = call.origin.clone();
-    perm.ask(|p| crate::routes::speedgrader::common::api_provisional_grades_json(p, &origin, &data, viewer))
-        .await
+    let mut map = perm
+        .ask(|p| crate::routes::speedgrader::common::api_provisional_grades_json(p, &origin, &data, viewer))
+        .await?;
+    let inc_comments = has_str(includes, "submission_comments");
+    let inc_ra = has_str(includes, "rubric_assessment");
+    let inc_croc = has_str(includes, "crocodoc_urls");
+    if inc_comments || inc_ra || inc_croc {
+        let ek = sub_encryption_key(call)?.to_string();
+        let query_tok = call.params.get("access_token").map(str::to_string);
+        for d in &data {
+            for sub in &d.submissions {
+                let Some(Value::Array(arr)) = map.get_mut(&sub.id) else { continue };
+                let cmts = if inc_comments {
+                    canvas_db::speedgrader_rows::all_comments_for_submissions(pool, &[sub.id]).await?
+                } else {
+                    vec![]
+                };
+                let atts = if inc_croc {
+                    let mut ids = Vec::new();
+                    if let Some(a) = sub.attachment_id { ids.push(a); }
+                    if let Some(raw) = sub.attachment_ids.as_deref() {
+                        for p in raw.split(',') {
+                            if let Ok(id) = p.trim().parse::<i64>() {
+                                if !ids.contains(&id) { ids.push(id); }
+                            }
+                        }
+                    }
+                    canvas_db::speedgrader_rows::attachments_for_download_by_ids(pool, &ids).await?
+                } else {
+                    vec![]
+                };
+                for item in arr.iter_mut() {
+                    let Some(obj) = item.as_object_mut() else { continue };
+                    let pg_id = obj.get("provisional_grade_id").and_then(Value::as_i64).unwrap_or(0);
+                    if inc_comments {
+                        let list: Vec<Value> = cmts
+                            .iter()
+                            .filter(|c| c.provisional_grade_id == Some(pg_id) || c.provisional_grade_id.is_none())
+                            .map(|c| {
+                                json!({
+                                    "id": c.id,
+                                    "comment": c.comment,
+                                    "author_id": c.author_id,
+                                    "author_name": c.author_name,
+                                    "created_at": canvas_serializers::time(c.created_at),
+                                    "provisional_grade_id": c.provisional_grade_id,
+                                    "draft": c.draft,
+                                })
+                            })
+                            .collect();
+                        obj.insert("submission_comments".into(), Value::Array(list));
+                    }
+                    if inc_ra && obj.contains_key("scorer_id") {
+                        let ras = canvas_db::speedgrader_rows::rubric_assessments_for_provisional_grade(pool, pg_id).await?;
+                        let list: Vec<Value> = ras
+                            .into_iter()
+                            .map(|ra| {
+                                json!({
+                                    "id": ra.id,
+                                    "rubric_id": ra.rubric_id,
+                                    "rubric_association_id": ra.rubric_association_id,
+                                    "score": ra.score,
+                                    "artifact_type": ra.artifact_type,
+                                    "artifact_id": ra.artifact_id,
+                                    "assessor_id": ra.assessor_id,
+                                    "user_id": ra.user_id,
+                                    "assessment_type": ra.assessment_type,
+                                })
+                            })
+                            .collect();
+                        obj.insert("rubric_assessments".into(), Value::Array(list));
+                    }
+                    if inc_croc {
+                        let urls: Vec<Value> = atts
+                            .iter()
+                            .map(|a| {
+                                let mut entries = serde_json::Map::new();
+                                entries.insert("enable_annotations".into(), json!(true));
+                                let u = canvas_serializers::attachment::canvadoc_session_url(
+                                    entries,
+                                    Some(viewer),
+                                    a.id,
+                                    &ek,
+                                    query_tok.as_deref(),
+                                );
+                                json!({ "attachment_id": a.id, "canvadoc_url": u })
+                            })
+                            .collect();
+                        obj.insert("crocodoc_urls".into(), Value::Array(urls));
+                    }
+                }
+            }
+        }
+    }
+    Ok(map)
 }
 
 /// For `include[]=peer_review_submissions`: the peer review sub assignment submissions
@@ -1308,9 +1456,7 @@ async fn gradeable_students_action(
 
     let includes = includes_param(&call.params);
     let include_pg = has_str(&includes, "provisional_grades");
-    if include_pg && has_str(&includes, "crocodoc_urls") {
-        return Err(Fallback("gradeable_students provisional_grades crocodoc_urls"));
-    }
+    let include_crocodoc = include_pg && has_str(&includes, "crocodoc_urls");
 
     let gscope = GroupScope {
         users: vec![UserId(viewer)],
@@ -1571,6 +1717,8 @@ async fn gradeable_students_action(
         };
         let mut sg_perm = sgc::SgPerm::load_from_ctx(&call.ctx, &sg_scope).await?;
         let origin = call.origin.clone();
+        let croc_ek = if include_crocodoc { sub_encryption_key(&call)?.to_string() } else { String::new() };
+        let croc_tok = if include_crocodoc { call.params.get("access_token").map(str::to_string) } else { None };
 
         sg_perm
             .ask(|p| {
@@ -1666,6 +1814,33 @@ async fn gradeable_students_action(
                                 pg_obj.shift_remove("scorer_id");
                                 let anon_g = grader_ids_to_anon.get(&pg.scorer_id).cloned();
                                 pg_obj.insert("anonymous_grader_id".into(), json!(anon_g));
+                            }
+                            if include_crocodoc && can_see_names {
+                                let mut att_ids: Vec<i64> = Vec::new();
+                                if let Some(a) = sg_sub.attachment_id { att_ids.push(a); }
+                                if let Some(raw) = sg_sub.attachment_ids.as_deref() {
+                                    for part in raw.split(',') {
+                                        if let Ok(id) = part.trim().parse::<i64>() {
+                                            if !att_ids.contains(&id) { att_ids.push(id); }
+                                        }
+                                    }
+                                }
+                                let urls: Vec<Value> = att_ids
+                                    .into_iter()
+                                    .map(|aid| {
+                                        let mut entries = serde_json::Map::new();
+                                        entries.insert("enable_annotations".into(), json!(true));
+                                        let u = canvas_serializers::attachment::canvadoc_session_url(
+                                            entries,
+                                            Some(viewer),
+                                            aid,
+                                            &croc_ek,
+                                            croc_tok.as_deref(),
+                                        );
+                                        json!({ "attachment_id": aid, "canvadoc_url": u })
+                                    })
+                                    .collect();
+                                pg_obj.insert("crocodoc_urls".into(), Value::Array(urls));
                             }
                             pg_vals.push(Value::Object(pg_obj));
                         }
@@ -2187,4 +2362,99 @@ pub(crate) async fn render_submissions_batch_as(
     }
 
     Ok(rendered)
+}
+
+enum BmRawPage {
+    First,
+    Decoded(Value),
+}
+
+fn bm_json_token_encode(value: &Value) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string().as_bytes())
+}
+
+fn bm_json_token_decode(token: &str) -> Option<Value> {
+    use base64::Engine as _;
+    let mut std = token.replace('-', "+").replace('_', "/");
+    let rem = std.len() % 4;
+    if rem != 0 {
+        for _ in 0..(4 - rem) {
+            std.push('=');
+        }
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(std.as_bytes()).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn bm_invalid_page_error() -> ApiError {
+    ApiError::Json(
+        StatusCode::BAD_REQUEST,
+        json!({
+            "status": "bad_request",
+            "errors": [{"page": "Invalid page; please restart iteration and follow `next` links"}]
+        }),
+    )
+}
+
+fn bm_parse_raw_page(params: &crate::api::Params) -> Result<BmRawPage, ApiError> {
+    let Some(page) = params.get("page") else {
+        return Ok(BmRawPage::First);
+    };
+    if page == "first" {
+        return Ok(BmRawPage::First);
+    }
+    if let Some(rest) = page.strip_prefix("bookmark:") {
+        return Ok(match bm_json_token_decode(rest) {
+            Some(v) => BmRawPage::Decoded(v),
+            None => BmRawPage::First,
+        });
+    }
+    if !page.is_empty() && page.bytes().all(|b| b.is_ascii_digit()) {
+        if page.parse::<u128>().is_ok_and(|n| n > 1) {
+            return Err(bm_invalid_page_error());
+        }
+    }
+    Ok(BmRawPage::First)
+}
+
+fn bm_link_header(
+    origin: &str,
+    path: &str,
+    params: &crate::api::Params,
+    per_page: i64,
+    current_page: &str,
+    next_page: Option<&str>,
+) -> String {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let mut base = format!("{origin}{path}{sep}");
+    let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
+    if !query.is_empty() {
+        base.push_str(&query);
+        base.push('&');
+    }
+    let last_page = next_page.is_none().then_some(current_page);
+    let rels = [
+        ("next", next_page),
+        ("last", last_page),
+        ("current", Some(current_page)),
+        ("first", Some("first")),
+    ];
+    let mut kept = Vec::new();
+    let mut size = 0;
+    for (rel, val) in rels {
+        let Some(v) = val else { continue };
+        let link = format!("{base}page={v}&per_page={per_page}");
+        if size + link.len() > 6 * 1024 {
+            break;
+        }
+        size += link.len();
+        kept.push((rel, link));
+    }
+    ["current", "next", "first", "last"]
+        .iter()
+        .filter_map(|r| kept.iter().find(|(k, _)| k == r))
+        .map(|(r, l)| format!("<{l}>; rel=\"{r}\""))
+        .collect::<Vec<_>>()
+        .join(",")
 }

@@ -165,9 +165,7 @@ async fn speed_grader_page_action(
         return Err(Fallback::unauthorized_at(at));
     }
 
-    if shell.flag(Owner::Root, "rce_lite_enabled_speedgrader_comments") {
-        return Err(Fallback("rce_lite_enabled_speedgrader_comments"));
-    }
+    let rce_lite = shell.flag(Owner::Root, "rce_lite_enabled_speedgrader_comments");
 
     // a blank `assignment_id` leaves `@assignment` nil: `@assignment.moderated_grading?` raises
     let raw_aid = req.params.get("assignment_id").filter(|v| !v.trim().is_empty());
@@ -193,82 +191,80 @@ async fn speed_grader_page_action(
     };
     let mut perm = SgPerm::load_from_ctx(&req.ctx, &scope).await?;
 
-    let platform_sg_flag = perm
-        .course_flag(course.id, "platform_service_speedgrader")
-        .await?;
-    if platform_sg_flag {
-        return Err(Fallback("platform_service_speedgrader enabled"));
-    }
+    let rubric_assoc = db::active_rubric_association_for_assignment(pool, assignment.id).await?;
+    let anon_students = anonymize_students(pool, &assignment).await?;
+    let platform_sg_launch_url = resolve_platform_service_speedgrader_launch_url(
+        pool,
+        &perm,
+        &course,
+        &assignment,
+        req.params.get("platform_sg"),
+        rubric_assoc.is_some(),
+        anon_students,
+        req.ctx.app.test_mode,
+    )
+    .await?;
+    let platform_sg_enabled = platform_sg_launch_url.is_some();
+
     // peer review sub assignments are only supported in the platform service speedgrader
-    if assignment.r#type.as_deref() == Some("PeerReviewSubAssignment") {
+    if assignment.r#type.as_deref() == Some("PeerReviewSubAssignment") && !platform_sg_enabled {
         return Err(Fallback::not_found_at(at));
     }
 
+    let now = req.ctx.clock.now_naive();
+    // Side effect: ensure current user has a moderation_grader row on moderated assignments
+    let mod_graders = super::common::ensure_moderation_grader(pool, &assignment, me, now).await?;
+
+    if let Some(launch_url) = platform_sg_launch_url {
+        return render_platform_speedgrader_page(
+            &req,
+            &shell,
+            course_shell,
+            &mut perm,
+            &course,
+            &assignment,
+            &account_chain,
+            rce_lite,
+            &launch_url,
+        )
+        .await;
+    }
+
     if assignment.workflow_state == "unpublished" {
-        // `polymorphic_url([@context, @assignment])` names a route per class
+        // `polymorphic_url([@context, @assignment])` only has a route for `Assignment`
         if assignment.r#type.as_deref().is_some_and(|t| t != "Assignment") {
-            return Err(Fallback("speed_grader unpublished assignment"));
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'course_sub_assignment_url'".into(),
+            ));
         }
-        super::common::ensure_moderation_grader(pool, &assignment, me, req.ctx.clock.now_naive()).await?;
         let loc = format!("{}/courses/{}/assignments/{}", shell.base_url, course.id, assignment.id);
         let msg = "SpeedGrader is enabled only for published content.";
         return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &loc, "notice", msg, true);
     }
 
-    // Check unported / rare cases with named fallback reasons
-    if db::has_non_migrated_plagiarism_tool(pool, assignment.id).await? {
-        return Err(Fallback("speed_grader plagiarism tool"));
-    }
+    let acct_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    let non_migrated_tool =
+        db::non_migrated_plagiarism_tool_name(pool, assignment.id, course.id, &acct_ids).await?;
     let filter_sg_flag = perm
         .account_flag(course.root_account_id, "filter_speed_grader_by_student_group")
         .await?;
-    if filter_speed_grader_by_student_group(&course, filter_sg_flag) {
-        return Err(Fallback("speed_grader student_group_filter"));
-    }
-    // `differentiated_assignments_applies?`: no base date, only the overrides'
-    let only_overrides = assignment.only_visible_to_overrides.unwrap_or(false);
-    // `translated_due_date_for_speedgrader`: `multiple_due_dates_apply_to?(@current_user)`
-    let overrides = db::override_due_dates_for_assignment(pool, assignment.id).await?;
-    let multiple_due_dates = if overrides.is_empty() {
-        false
-    } else {
-        if overrides
-            .iter()
-            .any(|o| o.module_override || o.unassign_item || matches!(o.set_type.as_str(), "ADHOC" | "Noop"))
-        {
-            return Err(Fallback("speed_grader assignment overrides"));
-        }
-        let enrollments = db::viewer_enrollment_types(pool, course.id, me).await?;
-        let is = |types: &[&str]| enrollments.iter().any(|(t, _)| types.contains(&t.as_str()));
-        if is(&["StudentEnrollment", "StudentViewEnrollment", "ObserverEnrollment"])
-            || enrollments.iter().any(|(_, limited)| *limited)
-            || !(enrollments.is_empty() || is(&["TeacherEnrollment", "TaEnrollment", "DesignerEnrollment"]))
-        {
-            return Err(Fallback("speed_grader assignment overrides"));
-        }
-        if enrollments.is_empty() {
-            // `all_due_dates.length > 1`: the overrides plus the base date unless differentiated
-            overrides.len() + usize::from(!only_overrides) > 1
-        } else {
-            // admin: `all_dates_visible_to(user).map { due_at.to_i / 60 }.uniq.size > 1`
-            let minute = |d: Option<NaiveDateTime>| d.map(|d| d.and_utc().timestamp().div_euclid(60));
-            let mut seen: HashSet<Option<i64>> = overrides.iter().map(|o| minute(o.due_at)).collect();
-            if !only_overrides {
-                seen.insert(minute(assignment.due_at));
-            }
-            seen.len() > 1
-        }
-    };
-    if perm.account_flag(shell.root.id, "kaltura").await? {
-        return Err(Fallback("speed_grader kaltura feature"));
-    }
-
-    // Side effect: ensure current user has a moderation_grader row on moderated assignments
-    let now = req.ctx.clock.now_naive();
-    let mut mod_graders = super::common::ensure_moderation_grader(pool, &assignment, me, now).await?;
+    let filter_sg_enabled = filter_speed_grader_by_student_group(&course, filter_sg_flag);
+    let read_as_admin = course_shell.can("read_as_admin");
+    let cond_release = perm.course_flag(course.id, "conditional_release").await?;
+    let due_date_choice = resolve_speedgrader_due_date(
+        pool,
+        &course,
+        &assignment,
+        me,
+        read_as_admin,
+        manage_grades,
+        cond_release,
+    )
+    .await?;
+    let kaltura_enabled = canvas_db::submissions_rows::plugin_setting_enabled(pool, "kaltura").await?;
 
     let enhanced_rubrics_enabled = perm.course_flag(course.id, "enhanced_rubrics").await?;
-    let rubric_assoc = db::active_rubric_association_for_assignment(pool, assignment.id).await?;
     let rubric = match rubric_assoc.as_ref() {
         Some(assoc) => db::find_rubric(pool, assoc.rubric_id).await?,
         None => None,
@@ -296,18 +292,17 @@ async fn speed_grader_page_action(
     };
 
     let non_scoring_rubrics = shell.flag(Owner::Root, "non_scoring_rubrics");
-    if non_scoring_rubrics {
+    let outcome_proficiency = if non_scoring_rubrics {
         let acct_scales = shell.flag(Owner::Root, "account_level_mastery_scales");
-        if acct_scales || db::has_active_outcome_proficiency(pool, course.id, course.account_id).await? {
-            return Err(Fallback("speed_grader outcome_proficiency"));
-        }
-    }
+        resolve_outcome_proficiency_json(pool, &course, acct_scales, now).await?
+    } else {
+        Value::Null
+    };
 
     let quiz = db::quiz_for_assignment(pool, assignment.id).await?;
     let anon_survey = quiz.as_ref().is_some_and(|q| {
         q.quiz_type.as_deref() == Some("survey") && q.anonymous_submissions.unwrap_or(false)
     });
-    let anon_students = anonymize_students(pool, &assignment).await?;
     let force_anon_grading = anon_survey || anon_students;
     let force_anon_reason = if anon_survey {
         "Student names must be hidden because this is an anonymous survey."
@@ -561,6 +556,26 @@ async fn speed_grader_page_action(
 
     // Build ENV in the exact order Rails emits it
     let mut env = Map::new();
+    if rce_lite {
+        crate::page::rce::insert_rce_js_env(
+            &mut env,
+            &crate::page::rce::RceInputs {
+                pool,
+                test_mode: req.ctx.app.test_mode,
+                domain: &shell.host,
+                has_user: req.ctx.login.is_some(),
+                context: crate::page::rce::RceContext::Course {
+                    account_id: course.account_id,
+                    can_upload_files: course_shell.can("manage_files_add"),
+                    can_edit_files: course_shell.can("manage_files_edit"),
+                    read_as_admin,
+                    files_tab_enabled: course_shell.tab_enabled(crate::page::nav::TAB_FILES),
+                },
+                account_chain: Some(&account_chain),
+            },
+        )
+        .await?;
+    }
     env.insert("PLATFORM_SERVICE_SPEEDGRADER_ENABLED".into(), json!(false));
     env.insert("SINGLE_NQ_SESSION_ENABLED".into(), json!(single_nq_session));
     env.insert("NQ_GRADE_BY_QUESTION_ENABLED".into(), json!(nq_gbq));
@@ -593,7 +608,7 @@ async fn speed_grader_page_action(
     env.insert("rubric".into(), rubric_json_val);
     env.insert("nonScoringRubrics".into(), json!(non_scoring_rubrics));
     env.insert("outcome_extra_credit_enabled".into(), json!(outcome_extra_credit));
-    env.insert("outcome_proficiency".into(), Value::Null);
+    env.insert("outcome_proficiency".into(), outcome_proficiency);
     env.insert("group_comments_per_attempt".into(), json!(a2_enabled));
     env.insert("can_comment_on_submission".into(), json!(can_comment_on_submission));
     env.insert("show_help_menu_item".into(), json!(true));
@@ -650,6 +665,45 @@ async fn speed_grader_page_action(
         json!(comment_library_enabled),
     );
 
+    let mut pending_sg_group_save: Option<Option<i64>> = None;
+    if filter_sg_enabled {
+        env.insert("filter_speed_grader_by_student_group".into(), json!(true));
+        let anonymize = if is_quiz_lti(&assignment) {
+            assignment.anonymous_grading
+        } else {
+            anon_students
+        };
+        let requested_student_id: Option<i64> = if anonymize {
+            if let Some(aid_str) = req.params.get("anonymous_id").filter(|s| !s.trim().is_empty()) {
+                db::find_submission_user_by_anonymous_id(pool, assignment.id, aid_str).await?
+            } else {
+                None
+            }
+        } else {
+            req.params
+                .get("student_id")
+                .filter(|s| !s.trim().is_empty())
+                .map(crate::api::paginate::ruby_to_i)
+                .filter(|&id| id > 0)
+        };
+        let (initial_group_id, resolved_group_id, reason_for_change) =
+            plan_speedgrader_student_group(pool, &course, &gb_settings, requested_student_id)
+                .await?;
+        if resolved_group_id != initial_group_id {
+            pending_sg_group_save = Some(resolved_group_id);
+        }
+        if let Some(gid) = resolved_group_id {
+            if let Some(group_val) =
+                serialize_speedgrader_group(&req, &shell, course.id, me, gid, now).await?
+            {
+                env.insert("selected_student_group".into(), group_val);
+            }
+        }
+        if let Some(reason) = reason_for_change {
+            env.insert("student_group_reason_for_change".into(), json!(reason));
+        }
+    }
+
     let update_rubric_assessment_url = rubric_assoc.as_ref().map(|assoc| {
         format!(
             "/courses/{}/rubric_associations/{}/assessments",
@@ -678,10 +732,10 @@ async fn speed_grader_page_action(
             let assets_ref = assets::get().map_err(Fallback)?;
             let find_png = assets_ref
                 .url_for("images/find.png")
-                .ok_or(Fallback("find.png asset"))?;
+                .unwrap_or_else(|| "/images/find.png".to_string());
             let rubric_comment_png = assets_ref
                 .url_for("images/rubric_comment.png")
-                .ok_or(Fallback("rubric_comment.png asset"))?;
+                .unwrap_or_else(|| "/images/rubric_comment.png".to_string());
             let assessments_count =
                 db::rubric_assessments_count_for_association(pool, assoc.id).await?;
             let range_rating_enabled = shell.flag(Owner::Root, "rubric_criterion_range");
@@ -749,18 +803,11 @@ async fn speed_grader_page_action(
 
     // `datetime_string` in `Time.zone`
     let zone = shell.zone()?;
-    let due_date_text = if multiple_due_dates {
-        "Due: Multiple Due Dates".to_string()
-    } else if assignment.due_at.is_none() && only_overrides {
-        // `active_assignment_overrides.where(due_at_overridden: true).pluck(:due_at).uniq`
-        let dates: BTreeSet<Option<NaiveDateTime>> =
-            db::active_overrides_for_assignment(pool, assignment.id).await?.into_iter().filter(|o| o.due_at_overridden).map(|o| o.due_at).collect();
-        if assignment.has_sub_assignments.unwrap_or(false) || dates.contains(&None) || dates.len() > 1 {
-            return Err(Fallback("speed_grader assignment overrides"));
-        }
-        format_speedgrader_due_date(dates.into_iter().next().flatten().map(|d| zone.utc_to_local(d)), zone.utc_to_local(now))
-    } else {
-        format_speedgrader_due_date(assignment.due_at.map(|d| zone.utc_to_local(d)), zone.utc_to_local(now))
+    let due_date_text = match due_date_choice {
+        SgDueDate::Multiple => "Due: Multiple Due Dates".to_string(),
+        SgDueDate::Blank => "Due: ".to_string(),
+        SgDueDate::At(d) => format_speedgrader_due_date(Some(zone.utc_to_local(d)), zone.utc_to_local(now)),
+        SgDueDate::None => "Due: No Due Date".to_string(),
     };
     let course_short_name = course
         .course_code
@@ -790,6 +837,9 @@ async fn speed_grader_page_action(
                 course_short_name => course_short_name.as_str(),
                 avatars_enabled,
                 grade_as_group => grade_as_group(&assignment),
+                has_non_migrated_tool => non_migrated_tool.is_some(),
+                tool_settings_tool_name => non_migrated_tool.as_deref().unwrap_or(""),
+                kaltura_enabled,
                 preview_url => preview_url.as_str(),
                 download_url => download_url.as_str(),
                 comment_attachment_url => comment_attachment_url.as_str(),
@@ -851,6 +901,11 @@ async fn speed_grader_page_action(
     page.tabs = None;
 
     let res = page::render(&req, &shell, page).await?;
+    if let Some(new_group_id) = pending_sg_group_save {
+        save_speedgrader_student_group(pool, course_gid, me, &gb_settings, new_group_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     // `log_asset_access(["speed_grader", @context], "grades", "other")`
     let membership = canvas_db::assignments_store::context_enrollment_type(pool, course.id, me)
         .await
@@ -884,10 +939,15 @@ fn format_speedgrader_due_date(due_at: Option<NaiveDateTime>, now: NaiveDateTime
     let (is_pm, hour12) = dt.hour12();
     let ampm = if is_pm { "pm" } else { "am" };
     let min = dt.minute();
-    if dt.year() == now.year() {
-        format!("Due: {mon} {day} at {hour12}:{min:02}{ampm}")
+    let time_str = if min == 0 {
+        format!("{hour12}{ampm}")
     } else {
-        format!("Due: {mon} {day}, {} at {hour12}:{min:02}{ampm}", dt.year())
+        format!("{hour12}:{min:02}{ampm}")
+    };
+    if dt.year() == now.year() {
+        format!("Due: {mon} {day} at {time_str}")
+    } else {
+        format!("Due: {mon} {day}, {} at {time_str}", dt.year())
     }
 }
 
@@ -1420,4 +1480,842 @@ fn extract_rubric_outcome_ids(raw_yaml: Option<&str>) -> Vec<i64> {
         }
     }
     ids
+}
+
+enum SgDueDate {
+    Multiple,
+    Blank,
+    At(NaiveDateTime),
+    None,
+}
+
+/// Port of `GradebooksHelper#translated_due_date_for_speedgrader(assignment)`:
+/// `multiple_due_dates_apply_to?`, `overridden_for`, single-override fallback,
+/// and checkpoint sub-assignment fallback.
+async fn resolve_speedgrader_due_date(
+    pool: &canvas_db::PgPool,
+    course: &db::SgCourse,
+    assignment: &db::SgAssignment,
+    me: i64,
+    read_as_admin: bool,
+    can_manage_assignments: bool,
+    conditional_release: bool,
+) -> Result<SgDueDate, Fallback> {
+    let only_overrides = assignment.only_visible_to_overrides.unwrap_or(false);
+    let module_ids = db::assignment_module_ids(pool, assignment.id, assignment.submission_types.as_deref()).await?;
+    let all_overrides = db::all_override_due_dates_for_assignment(pool, assignment.id, &module_ids).await?;
+
+    if all_overrides.is_empty() {
+        if let Some(d) = assignment.due_at {
+            return Ok(SgDueDate::At(d));
+        }
+        if assignment.has_sub_assignments.unwrap_or(false) {
+            if let Some(latest) = db::active_sub_assignment_due_ats(pool, assignment.id)
+                .await?
+                .into_iter()
+                .flatten()
+                .max()
+            {
+                return Ok(SgDueDate::At(latest));
+            }
+        }
+        return Ok(SgDueDate::None);
+    }
+
+    let has_course_ov = all_overrides.iter().any(|o| o.set_type == "Course");
+    let modules_with_ov: HashSet<i64> = all_overrides.iter().filter_map(|o| o.context_module_id).collect();
+    let modules_without_ov = module_ids.iter().any(|m| !modules_with_ov.contains(m));
+    let visible_to_everyone = has_course_ov || (!only_overrides && (module_ids.is_empty() || modules_without_ov));
+    let differentiated = !visible_to_everyone;
+
+    let enrollments = db::viewer_enrollments_full(pool, course.id, me).await?;
+    let has_type = |types: &[&str]| enrollments.iter().any(|(t, _, _, _)| types.contains(&t.as_str()));
+    let is_student = has_type(&["StudentEnrollment", "StudentViewEnrollment"]);
+    let is_observer = !is_student && has_type(&["ObserverEnrollment"]);
+    let is_admin = !is_student && !is_observer && has_type(&["TeacherEnrollment", "TaEnrollment", "DesignerEnrollment"]);
+    let no_enrollments = enrollments.is_empty();
+
+    let adhoc_ids: Vec<i64> = all_overrides
+        .iter()
+        .filter(|o| o.set_type == "ADHOC")
+        .map(|o| o.id)
+        .collect();
+    let adhoc_students = db::assignment_override_student_ids(pool, &adhoc_ids).await?;
+    let mut adhoc_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (oid, uid) in adhoc_students {
+        adhoc_map.entry(oid).or_default().push(uid);
+    }
+
+    // `AssignmentOverrideApplicator.overrides_for_assignment_and_user`
+    let viewer_overrides: Vec<&db::SgOverrideDueRow> = if (is_admin || no_enrollments) && read_as_admin {
+        let all_limited = !enrollments.is_empty() && enrollments.iter().all(|(_, lim, _, _)| *lim);
+        let vis_users: HashSet<i64> = if adhoc_ids.is_empty() {
+            HashSet::new()
+        } else if all_limited {
+            let secs: Vec<i64> = enrollments.iter().filter_map(|(_, _, s, _)| *s).collect();
+            db::visible_enrollment_user_ids(pool, course.id, Some(&secs)).await?.into_iter().collect()
+        } else {
+            db::visible_enrollment_user_ids(pool, course.id, None).await?.into_iter().collect()
+        };
+        all_overrides
+            .iter()
+            .filter(|o| {
+                if !conditional_release && o.set_type == "Noop" {
+                    return false;
+                }
+                if o.set_type == "ADHOC" {
+                    return adhoc_map
+                        .get(&o.id)
+                        .is_some_and(|uids| uids.iter().any(|u| vis_users.contains(u)));
+                }
+                true
+            })
+            .collect()
+    } else {
+        let my_secs: HashSet<i64> = enrollments.iter().filter_map(|(_, _, s, _)| *s).collect();
+        all_overrides
+            .iter()
+            .filter(|o| match o.set_type.as_str() {
+                "ADHOC" => adhoc_map.get(&o.id).is_some_and(|uids| uids.contains(&me)),
+                "CourseSection" => o.set_id.is_some_and(|sid| my_secs.contains(&sid)),
+                "Course" => true,
+                _ => false,
+            })
+            .collect()
+    };
+
+    // `multiple_due_dates_apply_to?(me)`
+    let multiple_due_dates = if is_student {
+        false
+    } else if no_enrollments {
+        // `all_due_dates.length > 1`
+        all_overrides.len() + usize::from(!differentiated) > 1
+    } else if is_admin {
+        // `all_dates_visible_to(user, include_module_overrides: false)`
+        let minute = |d: Option<NaiveDateTime>| d.map(|d| d.and_utc().timestamp().div_euclid(60));
+        let mut seen: HashSet<Option<i64>> = viewer_overrides
+            .iter()
+            .filter(|o| o.context_module_id.is_none())
+            .map(|o| minute(o.due_at))
+            .collect();
+        if !differentiated {
+            seen.insert(minute(assignment.due_at));
+        }
+        seen.len() > 1
+    } else if is_observer {
+        let observed: Vec<i64> = enrollments
+            .iter()
+            .filter(|(t, _, _, _)| t == "ObserverEnrollment")
+            .filter_map(|(_, _, _, au)| *au)
+            .collect();
+        let mut dates: HashSet<Option<NaiveDateTime>> = HashSet::new();
+        for sid in observed {
+            let s_enr = db::viewer_enrollments_full(pool, course.id, sid).await?;
+            let s_secs: HashSet<i64> = s_enr.iter().filter_map(|(_, _, s, _)| *s).collect();
+            let s_ovs: Vec<&db::SgOverrideDueRow> = all_overrides
+                .iter()
+                .filter(|o| match o.set_type.as_str() {
+                    "ADHOC" => adhoc_map.get(&o.id).is_some_and(|uids| uids.contains(&sid)),
+                    "CourseSection" => o.set_id.is_some_and(|id| s_secs.contains(&id)),
+                    "Course" => true,
+                    _ => false,
+                })
+                .collect();
+            if s_ovs.is_empty() && !differentiated {
+                dates.insert(assignment.due_at);
+            } else {
+                for o in s_ovs {
+                    dates.insert(o.due_at);
+                }
+            }
+        }
+        dates.len() > 1
+    } else {
+        false
+    };
+
+    if multiple_due_dates {
+        return Ok(SgDueDate::Multiple);
+    }
+
+    // `assignment.overridden_for(me)`: split before first `unassign_item` override
+    let applied: Vec<&db::SgOverrideDueRow> = viewer_overrides
+        .into_iter()
+        .take_while(|o| !o.unassign_item)
+        .collect();
+    let due_ovs: Vec<Option<NaiveDateTime>> = applied
+        .iter()
+        .filter(|o| o.due_at_overridden)
+        .map(|o| o.due_at)
+        .collect();
+    let mut eff_due = if due_ovs.is_empty() {
+        assignment.due_at
+    } else if due_ovs.iter().any(|d| d.is_none()) {
+        None
+    } else {
+        due_ovs.into_iter().flatten().max()
+    };
+
+    if (is_admin || no_enrollments) && can_manage_assignments && !applied.is_empty() {
+        let mut ov_sec_ids: Vec<i64> = applied
+            .iter()
+            .filter(|o| o.set_type == "CourseSection")
+            .filter_map(|o| o.set_id)
+            .collect();
+        ov_sec_ids.sort_unstable();
+        let mut course_sec_ids = db::active_course_section_ids(pool, course.id).await?;
+        course_sec_ids.sort_unstable();
+        if ov_sec_ids != course_sec_ids {
+            let course_ov_due = applied
+                .iter()
+                .find(|o| o.set_type == "Course")
+                .and_then(|o| o.due_at);
+            let base_or_course = course_ov_due.or(assignment.due_at);
+            eff_due = match (base_or_course, eff_due) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+        }
+    }
+
+    if let Some(d) = eff_due {
+        return Ok(SgDueDate::At(d));
+    }
+
+    if only_overrides {
+        let dates: BTreeSet<Option<NaiveDateTime>> = all_overrides
+            .iter()
+            .filter(|o| o.context_module_id.is_none() && o.due_at_overridden)
+            .map(|o| o.due_at)
+            .collect();
+        if dates.len() == 1 {
+            return Ok(match dates.into_iter().next().flatten() {
+                Some(d) => SgDueDate::At(d),
+                None => SgDueDate::Blank,
+            });
+        }
+    }
+
+    if assignment.has_sub_assignments.unwrap_or(false) {
+        if let Some(latest) = db::active_sub_assignment_due_ats(pool, assignment.id)
+            .await?
+            .into_iter()
+            .flatten()
+            .max()
+        {
+            return Ok(SgDueDate::At(latest));
+        }
+    }
+
+    Ok(SgDueDate::None)
+}
+
+fn param_bool_str(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "1" | "t" | "true" | "yes" | "on"
+    )
+}
+
+/// `GradebooksController#platform_service_speedgrader_enabled?` &&
+/// `query_params_allow_platform_service_speedgrader?(params)`.
+/// Returns `Ok(Some(launch_url))` when the platform SpeedGrader should render,
+/// or `Ok(None)` when classic SpeedGrader should run.
+pub(super) async fn resolve_platform_service_speedgrader_launch_url(
+    pool: &canvas_db::PgPool,
+    perm: &SgPerm<'_>,
+    course: &db::SgCourse,
+    assignment: &db::SgAssignment,
+    platform_sg_param: Option<&str>,
+    has_active_rubric: bool,
+    anon_students: bool,
+    test_mode: bool,
+) -> Result<Option<String>, Fallback> {
+    if let Some(p) = platform_sg_param {
+        if !param_bool_str(p) {
+            return Ok(None);
+        }
+    }
+    if !perm.course_flag(course.id, "platform_service_speedgrader").await? {
+        return Ok(None);
+    }
+    let raw_yml = crate::dynamic_settings::find(None)
+        .tree("private")
+        .get_failsafe(Some(pool), test_mode, "platform_service_speedgrader.yml")
+        .await;
+    let launch_url = raw_yml
+        .as_deref()
+        .and_then(|s| yaml::decode(s).ok())
+        .and_then(|y| match y {
+            Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
+                entries.into_iter().find_map(|(k, v)| match (k, v) {
+                    (Yaml::Str(k) | Yaml::Symbol(k), Yaml::Str(v)) if k == "launch_url" => Some(v),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .filter(|s| !s.trim().is_empty());
+    let Some(launch_url) = launch_url else {
+        return Ok(None);
+    };
+
+    // `AbstractAssignment#unsupported_in_speedgrader_2?`
+    let unsup_subs = canvas_db::settings::get(pool, "submission_types_unsupported_in_sg2")
+        .await?
+        .unwrap_or_default();
+    let sub_types: Vec<&str> = assignment
+        .submission_types
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if unsup_subs
+        .trim()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|u| sub_types.contains(&u))
+    {
+        return Ok(None);
+    }
+    let unsup_grading = canvas_db::settings::get(pool, "grading_types_unsupported_in_sg2")
+        .await?
+        .unwrap_or_default();
+    let gt = assignment.grading_type.as_deref().unwrap_or("points");
+    if unsup_grading
+        .trim()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|u| u == gt)
+    {
+        return Ok(None);
+    }
+    let mod_modern = perm
+        .site_admin_flag("moderated_grading_modernized_speedgrader")
+        .await?;
+    let default_unsup_feats = if mod_modern { "" } else { "moderated" };
+    let unsup_feats = canvas_db::settings::get(pool, "assignment_features_unsupported_in_sg2")
+        .await?
+        .unwrap_or_else(|| default_unsup_feats.to_string());
+    for feat in unsup_feats.trim().split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let hit = match feat {
+            "moderated" => assignment.moderated_grading,
+            "peer" => assignment.peer_reviews.unwrap_or(false),
+            "group" => assignment.group_category_id.is_some(),
+            "group_graded_group" => grade_as_group(assignment),
+            "group_graded_ind" => {
+                assignment.group_category_id.is_some()
+                    && assignment.grade_group_students_individually.unwrap_or(false)
+            }
+            "anonymous" => assignment.anonymous_grading,
+            "anonymized" => anon_students,
+            "new_quiz" => is_quiz_lti(assignment),
+            "rubric" => has_active_rubric,
+            _ => false,
+        };
+        if hit {
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(launch_url))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_platform_speedgrader_page(
+    req: &Req,
+    shell: &Shell,
+    course_shell: CourseShell,
+    perm: &mut SgPerm<'_>,
+    course: &db::SgCourse,
+    assignment: &db::SgAssignment,
+    account_chain: &[penv::AccountSettingRow],
+    rce_lite: bool,
+    launch_url: &str,
+) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let manage_grades = course_shell.can("manage_grades");
+    let view_all_grades = course_shell.can("view_all_grades");
+    let read_as_admin = course_shell.can("read_as_admin");
+
+    let quiz = db::quiz_for_assignment(pool, assignment.id).await?;
+    let is_discussion = assignment.submission_types.as_deref() == Some("discussion_topic");
+    let is_wiki = assignment.submission_types.as_deref() == Some("wiki_page");
+    let a2_flag = perm.course_flag(course.id, "assignments_2_student").await?;
+    let a2_enabled = a2_flag && quiz.is_none() && !is_discussion && !is_wiki && !is_quiz_lti(assignment);
+
+    let comment_library_enabled = perm
+        .account_flag(course.root_account_id, "assignment_comment_library")
+        .await?;
+    let emojis_enabled = perm.course_flag(course.id, "submission_comment_emojis").await?;
+    let enhanced_rubrics_enabled = perm.course_flag(course.id, "enhanced_rubrics").await?;
+    let grade_by_student_enabled = perm
+        .account_flag(course.root_account_id, "speedgrader_grade_by_student")
+        .await?;
+    let filter_sg_flag = perm
+        .account_flag(course.root_account_id, "filter_speed_grader_by_student_group")
+        .await?;
+    let filter_sg_enabled = filter_speed_grader_by_student_group(course, filter_sg_flag);
+    let project_lhotse = perm.course_flag(course.id, "project_lhotse").await?;
+    let grading_assist_uploads = perm
+        .site_admin_flag("grading_assistance_file_uploads")
+        .await?;
+    let discussion_insights = perm.course_flag(course.id, "discussion_insights").await?;
+    let multiselect_filters_enabled = perm
+        .site_admin_flag("multiselect_gradebook_filters")
+        .await?;
+    let comment_bank_per_assignment = perm
+        .site_admin_flag("comment_bank_per_assignment")
+        .await?;
+    let pr_alloc_grading = perm
+        .course_flag(course.id, "peer_review_allocation_and_grading")
+        .await?;
+
+    let (role, can_view_audit_trail, can_delete_attachments) = perm
+        .ask(|p| {
+            let r = grading_role(p, assignment, me);
+            let auditable = assignment.anonymous_grading || assignment.moderated_grading;
+            let muted = assignment.muted.unwrap_or(false);
+            let audit = auditable
+                && !muted
+                && grades_published(assignment)
+                && course_grants(p, course.id, me, "view_audit_trail");
+            let become_user = p
+                .facts
+                .accounts
+                .get(&AccountId(course.root_account_id))
+                .is_some_and(|acc| p.grants(acc, Some(UserId(me)), "become_user"));
+            (r, audit, become_user)
+        })
+        .await?;
+    let stickers_flag = perm.course_flag(course.id, "submission_stickers").await?;
+    let stickers_enabled = stickers_flag
+        && a2_enabled
+        && !matches!(role, GradingRole::Moderator | GradingRole::ProvisionalGrader);
+
+    let emoji_deny_list = shell
+        .root
+        .settings
+        .as_deref()
+        .and_then(|s| yaml::decode(s).ok())
+        .and_then(|y| match y {
+            Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
+                entries.into_iter().find_map(|(k, v)| match k {
+                    Yaml::Symbol(s) | Yaml::Str(s) if s == "emoji_deny_list" => {
+                        Some(yaml_to_json(&v))
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .unwrap_or(Value::Null);
+
+    let user_rows = db::users_by_ids(pool, &[me]).await?;
+    let user_prefs_raw = user_rows.first().and_then(|u| u.preferences.as_deref());
+    let course_gid = global_id(pool, course.id).await?;
+    let gb_settings = get_gradebook_settings(pool, me, user_prefs_raw, course_gid).await?;
+    let group_filter_id = latest_pref_item(&gb_settings, "filter_rows_by", "student_group_ids");
+    let section_filter_id = if multiselect_filters_enabled {
+        gb_settings
+            .get("filter_rows_by")
+            .and_then(|v| v.get("section_ids"))
+            .cloned()
+            .unwrap_or(Value::Null)
+    } else {
+        gb_settings
+            .get("filter_rows_by")
+            .and_then(|v| v.get("section_id"))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let show_inactive = gb_settings
+        .get("show_inactive_enrollments")
+        .and_then(Value::as_str)
+        == Some("true");
+    let show_concluded = course.workflow_state == "completed"
+        || gb_settings
+            .get("show_concluded_enrollments")
+            .and_then(Value::as_str)
+            == Some("true");
+
+    let parse_dec = |s: Option<&str>| -> Value {
+        s.and_then(|x| x.parse::<f64>().ok())
+            .map_or(Value::Null, json_f64)
+    };
+    let late_policy_json = db::course_late_policy(pool, course.id)
+        .await?
+        .map(|lp| {
+            json!({
+                "id": lp.id,
+                "course_id": lp.course_id,
+                "missing_submission_deduction_enabled": lp.missing_submission_deduction_enabled,
+                "missing_submission_deduction": parse_dec(lp.missing_submission_deduction.as_deref()),
+                "late_submission_deduction_enabled": lp.late_submission_deduction_enabled,
+                "late_submission_deduction": parse_dec(lp.late_submission_deduction.as_deref()),
+                "late_submission_interval": lp.late_submission_interval,
+                "late_submission_minimum_percent_enabled": lp.late_submission_minimum_percent_enabled,
+                "late_submission_minimum_percent": parse_dec(lp.late_submission_minimum_percent.as_deref()),
+                "created_at": lp.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                "updated_at": lp.updated_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                "root_account_id": course.root_account_id,
+            })
+        })
+        .unwrap_or(Value::Null);
+
+    let mut env = Map::new();
+    if rce_lite {
+        crate::page::rce::insert_rce_js_env(
+            &mut env,
+            &crate::page::rce::RceInputs {
+                pool,
+                test_mode: req.ctx.app.test_mode,
+                domain: &shell.host,
+                has_user: req.ctx.login.is_some(),
+                context: crate::page::rce::RceContext::Course {
+                    account_id: course.account_id,
+                    can_upload_files: course_shell.can("manage_files_add"),
+                    can_edit_files: course_shell.can("manage_files_edit"),
+                    read_as_admin,
+                    files_tab_enabled: course_shell.tab_enabled(crate::page::nav::TAB_FILES),
+                },
+                account_chain: Some(account_chain),
+            },
+        )
+        .await?;
+    }
+    env.insert("A2_STUDENT_ENABLED".into(), json!(a2_enabled));
+    env.insert("COMMENT_LIBRARY_FEATURE_ENABLED".into(), json!(comment_library_enabled));
+    env.insert("EMOJIS_ENABLED".into(), json!(emojis_enabled));
+    env.insert("EMOJI_DENY_LIST".into(), emoji_deny_list);
+    env.insert("ENHANCED_RUBRICS_ENABLED".into(), json!(enhanced_rubrics_enabled));
+    env.insert("PLATFORM_SERVICE_SPEEDGRADER_ENABLED".into(), json!(true));
+    env.insert("MANAGE_GRADES".into(), json!(manage_grades));
+    env.insert("VIEW_ALL_GRADES".into(), json!(view_all_grades));
+    env.insert("can_delete_attachments".into(), json!(can_delete_attachments));
+    env.insert("RESTRICT_QUANTITATIVE_DATA_ENABLED".into(), json!(false));
+    env.insert("GRADE_BY_STUDENT_ENABLED".into(), json!(grade_by_student_enabled));
+    env.insert("STICKERS_ENABLED_FOR_ASSIGNMENT".into(), json!(stickers_enabled));
+    env.insert("FILTER_SPEEDGRADER_BY_STUDENT_GROUP_ENABLED".into(), json!(filter_sg_enabled));
+    env.insert("fixed_warnings".into(), json!([]));
+    env.insert("context_url".into(), json!(format!("/courses/{}/grades", course.id)));
+    env.insert("course_id".into(), json!(course.id));
+    env.insert("late_policy".into(), late_policy_json);
+    env.insert("gradebook_group_filter_id".into(), group_filter_id);
+    env.insert("can_view_audit_trail".into(), json!(can_view_audit_trail));
+    env.insert("PROJECT_LHOTSE_ENABLED".into(), json!(project_lhotse));
+    env.insert("GRADING_ASSISTANCE_FILE_UPLOADS_ENABLED".into(), json!(grading_assist_uploads));
+    env.insert("DISCUSSION_INSIGHTS_ENABLED".into(), json!(discussion_insights));
+    env.insert("MULTISELECT_FILTERS_ENABLED".into(), json!(multiselect_filters_enabled));
+    env.insert("gradebook_section_filter_id".into(), section_filter_id);
+    env.insert("COMMENT_BANK_PER_ASSIGNMENT_ENABLED".into(), json!(comment_bank_per_assignment));
+    env.insert("PEER_REVIEW_ALLOCATION_AND_GRADING_ENABLED".into(), json!(pr_alloc_grading));
+    env.insert(
+        "IS_PEER_REVIEW_SUB_ASSIGNMENT".into(),
+        json!(assignment.r#type.as_deref() == Some("PeerReviewSubAssignment")),
+    );
+    env.insert("show_inactive_enrollments".into(), json!(show_inactive));
+    env.insert("show_concluded_enrollments".into(), json!(show_concluded));
+
+    if let Some(m) = shell.masquerade.as_ref().filter(|m| m.acting) {
+        let mut masq = Map::new();
+        let is_fake = m.student_view_course.is_some();
+        masq.insert("is_fake_student".into(), json!(is_fake));
+        if let Some(sv_cid) = m.student_view_course {
+            masq.insert("reset_student_url".into(), json!(format!("/courses/{sv_cid}/test_student")));
+            masq.insert("leave_student_view_url".into(), json!(format!("/courses/{sv_cid}/student_view")));
+        } else {
+            masq.insert("stop_masquerading_url".into(), json!(format!("/users/{}/masquerade", m.real_user_id)));
+            masq.insert("acting_as_user_name".into(), json!(shell.user.short_name));
+        }
+        env.insert("masquerade".into(), Value::Object(masq));
+    }
+
+    let mut page = course_shell.page(Page {
+        title: Some("SpeedGrader".into()),
+        deferred_js_bundles: vec!["platform_speedgrader"],
+        env,
+        body_classes: vec!["full-width", "padless-content"],
+        bare: true,
+        content: String::new(),
+        remotes: Some(json!({
+            "speedgrader": launch_url,
+            "ams": {
+                "launch_url": Value::Null,
+                "api_url": Value::Null,
+            }
+        })),
+        ..Default::default()
+    });
+    page.tabs = None;
+    page::render(req, shell, page).await
+}
+
+pub(crate) async fn resolve_outcome_proficiency_json(
+    pool: &canvas_db::PgPool,
+    course: &db::SgCourse,
+    acct_scales: bool,
+    now: NaiveDateTime,
+) -> Result<Value, Fallback> {
+    use canvas_db::outcomes_rubrics_rows as or_db;
+    use canvas_db::outcomes_rubrics_writes as or_writes;
+
+    let mut ratings = None;
+    if acct_scales {
+        if let Some(p) = or_db::find_outcome_proficiency(pool, "Course", course.id, true).await? {
+            ratings = Some(or_db::proficiency_ratings(pool, p.id).await?);
+        }
+    }
+    if ratings.is_none() {
+        let chain = or_db::account_chain_ids(pool, course.account_id).await?;
+        for &aid in &chain {
+            if let Some(p) = or_db::find_outcome_proficiency(pool, "Account", aid, true).await? {
+                ratings = Some(or_db::proficiency_ratings(pool, p.id).await?);
+                break;
+            }
+        }
+        if ratings.is_none() && acct_scales {
+            let root_id = chain.last().copied().unwrap_or(course.root_account_id);
+            let (_, default_ratings) = or_writes::find_or_create_default_outcome_proficiency(
+                pool,
+                "Account",
+                root_id,
+                root_id,
+                now,
+            )
+            .await?;
+            ratings = Some(default_ratings);
+        }
+    }
+
+    Ok(match ratings {
+        Some(rs) => json!({
+            "ratings": rs.into_iter().map(|r| json!({
+                "description": r.description,
+                "points": r.points,
+                "mastery": r.mastery,
+                "color": r.color,
+            })).collect::<Vec<_>>()
+        }),
+        None => Value::Null,
+    })
+}
+
+fn latest_pref_item(gb_settings: &Map<String, Value>, section: &str, key: &str) -> Value {
+    match gb_settings.get(section).and_then(|v| v.get(key)) {
+        Some(Value::Array(arr)) => arr.last().cloned().unwrap_or(Value::Null),
+        Some(Value::String(s)) if !s.is_empty() => Value::String(s.clone()),
+        Some(Value::Number(n)) => Value::Number(n.clone()),
+        _ => Value::Null,
+    }
+}
+
+/// `SpeedGrader::StudentGroupSelection#select_group` (read-only planning step).
+async fn plan_speedgrader_student_group(
+    pool: &canvas_db::PgPool,
+    course: &db::SgCourse,
+    gb_settings: &Map<String, Value>,
+    requested_student_id: Option<i64>,
+) -> Result<(Option<i64>, Option<i64>, Option<&'static str>), Fallback> {
+    let selected_raw = latest_pref_item(gb_settings, "filter_rows_by", "student_group_ids");
+    let selected_id = match &selected_raw {
+        Value::String(s) if !s.trim().is_empty() => {
+            let id = crate::api::paginate::ruby_to_i(s);
+            (id > 0).then_some(id)
+        }
+        Value::Number(n) => n.as_i64().filter(|&id| id > 0),
+        _ => None,
+    };
+    let initial_group_id = match selected_id {
+        Some(gid) => canvas_db::groups_collab_store::find_group(pool, gid)
+            .await?
+            .map(|g| g.id),
+        None => None,
+    };
+
+    let mut reason_for_change: Option<&'static str> = None;
+    let mut resolved_group_id = initial_group_id;
+
+    if let Some(sid) = requested_student_id {
+        let stays_in_initial = match initial_group_id {
+            Some(gid) => db::group_has_active_member(pool, gid, sid).await?,
+            None => false,
+        };
+        resolved_group_id = if stays_in_initial {
+            initial_group_id
+        } else {
+            db::first_course_group_for_student(pool, course.id, sid).await?
+        };
+        if resolved_group_id != initial_group_id {
+            reason_for_change = Some(if resolved_group_id.is_none() {
+                "student_in_no_groups"
+            } else if initial_group_id.is_none() {
+                "no_group_selected"
+            } else {
+                "student_not_in_selected_group"
+            });
+        }
+    } else {
+        let initial_empty = match initial_group_id {
+            None => true,
+            Some(gid) => !db::group_has_active_non_moderator_member(pool, gid).await?,
+        };
+        if initial_empty {
+            resolved_group_id = db::first_course_group_with_students(pool, course.id).await?;
+            if resolved_group_id != initial_group_id {
+                reason_for_change = Some(if initial_group_id.is_none() {
+                    "no_group_selected"
+                } else {
+                    "no_students_in_group"
+                });
+            }
+        }
+    }
+
+    Ok((initial_group_id, resolved_group_id, reason_for_change))
+}
+
+async fn save_speedgrader_student_group(
+    pool: &canvas_db::PgPool,
+    course_gid: i64,
+    me: i64,
+    gb_settings: &Map<String, Value>,
+    resolved_group_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let mut updated = gb_settings.clone();
+    let filter_obj = updated
+        .entry("filter_rows_by".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !filter_obj.is_object() {
+        *filter_obj = Value::Object(Map::new());
+    }
+    let ids_val = match resolved_group_id {
+        Some(gid) => Value::Array(vec![Value::String(gid.to_string())]),
+        None => Value::Array(vec![]),
+    };
+    filter_obj
+        .as_object_mut()
+        .unwrap()
+        .insert("student_group_ids".to_string(), ids_val);
+
+    let sub_key = course_gid.to_string();
+    let val_yaml = yaml::encode(&json_to_yaml(&Value::Object(updated)));
+    canvas_db::gradebook_rows::upsert_user_pref_value(
+        pool,
+        me,
+        "gradebook_settings",
+        Some(&sub_key),
+        &val_yaml,
+    )
+    .await?;
+
+    let prefs_raw = canvas_db::gradebook_rows::user_preferences(pool, me).await?;
+    let mut root_entries = match prefs_raw.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => match yaml::decode(raw) {
+            Ok(Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e)) => e,
+            _ => vec![],
+        },
+        None => vec![],
+    };
+    let ext = Yaml::Symbol("external".into());
+    let mut changed = false;
+    if let Some((_, existing)) = root_entries
+        .iter_mut()
+        .find(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "gradebook_settings"))
+    {
+        if *existing != ext {
+            *existing = ext;
+            changed = true;
+        }
+    } else {
+        root_entries.push((Yaml::Symbol("gradebook_settings".into()), ext));
+        changed = true;
+    }
+    if changed {
+        let encoded = yaml::encode(&Yaml::Hash(root_entries));
+        canvas_db::gradebook_rows::update_user_preferences(pool, me, &encoded, now).await?;
+    }
+    Ok(())
+}
+
+fn json_to_yaml(v: &Value) -> Yaml {
+    match v {
+        Value::Null => Yaml::Nil,
+        Value::Bool(b) => Yaml::Bool(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Yaml::Int(i)
+            } else {
+                Yaml::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(s) => Yaml::Str(s.clone()),
+        Value::Array(arr) => Yaml::Array(arr.iter().map(json_to_yaml).collect()),
+        Value::Object(map) => Yaml::Hash(
+            map.iter()
+                .map(|(k, val)| (Yaml::Str(k.clone()), json_to_yaml(val)))
+                .collect(),
+        ),
+    }
+}
+
+async fn serialize_speedgrader_group(
+    req: &Req,
+    shell: &Shell,
+    course_id: i64,
+    me: i64,
+    group_id: i64,
+    now: NaiveDateTime,
+) -> Result<Option<Value>, Fallback> {
+    use canvas_serializers::group::{GroupJsonOpts, GroupNeed, GroupRows, group_json};
+    use canvas_serializers::{Rows, View};
+
+    let pool = req.ctx.app.db.default_pool();
+    let Some(group_row) = canvas_db::groups_collab_store::find_group(pool, group_id).await? else {
+        return Ok(None);
+    };
+    let domain_root = req.ctx.domain_root_account.id;
+    let need = GroupNeed {
+        groups: vec![group_row],
+        viewer: Some(me),
+        context_course: Some(course_id),
+        ..Default::default()
+    };
+    let gr = GroupRows::load(pool, &need).await?;
+    let s_need = gr.serializer_need(Some(course_id));
+    let rows = Rows::load(pool, &s_need, domain_root).await?;
+    let mut scope = gr.policy_scope(Some(me), domain_root);
+    let r_scope = rows.policy_scope(Some(me), domain_root);
+    scope.users.extend(r_scope.users);
+    scope.accounts.extend(r_scope.accounts);
+    scope.courses.extend(r_scope.courses);
+
+    let mut perm = SgPerm::load_from_ctx(&req.ctx, &scope).await?;
+    let includes: Vec<String> = vec![];
+    let opts = GroupJsonOpts {
+        includes: &includes,
+        include_inactive_users: false,
+        now,
+        context_course: Some(course_id),
+    };
+    let origin = shell.base_url.as_str();
+    let obj = perm
+        .ask(|p| {
+            let v = View {
+                p,
+                rows: &rows,
+                viewer: Some(me),
+                domain_root,
+                origin,
+            };
+            group_json(&v, &gr, group_id, &opts)
+        })
+        .await??;
+    Ok(Some(Value::Object(obj)))
 }

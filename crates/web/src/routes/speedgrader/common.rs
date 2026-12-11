@@ -639,7 +639,10 @@ pub(crate) fn decode_user_prefs(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, 
     match crate::api::raised::yaml(s)? {
         Yaml::Nil => Ok(vec![]),
         Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
-        _ => Err(Fallback("non-hash user preferences")),
+        _ => Err(Fallback::raised(
+            "ActiveRecord::SerializationTypeMismatch",
+            "Attribute was supposed to be a Hash".into(),
+        )),
     }
 }
 
@@ -748,8 +751,8 @@ pub(crate) async fn get_gradebook_settings(
             let parsed = crate::api::raised::yaml(&raw)?;
             match yaml_to_json(&parsed) {
                 Value::Object(m) => Ok(m),
-                Value::Null => Ok(Map::new()),
-                _ => Err(Fallback("non-hash gradebook_settings")),
+                Value::Null | Value::Bool(false) => Ok(Map::new()),
+                _ => Err(Fallback::raised("NoMethodError", "undefined method `dig'".into())),
             }
         }
         Some(Yaml::Hash(entries)) | Some(Yaml::HashWithIndifferentAccess(entries)) => {
@@ -1170,7 +1173,7 @@ pub(crate) fn pick_representatives(
     state: &HashMap<i64, String>,
     users: &HashMap<i64, (Option<String>, Option<String>)>,
     plagiarism_users: &std::collections::HashSet<i64>,
-) -> Option<Vec<RepGroup>> {
+) -> Vec<RepGroup> {
     use std::collections::HashSet;
     let mut with_submission = HashSet::new();
     let mut unexcused = HashSet::new();
@@ -1213,7 +1216,7 @@ pub(crate) fn pick_representatives(
         }
         let mut keyed = Vec::with_capacity(candidates.len());
         for u in candidates {
-            let (n, sn) = users.get(&u)?;
+            let (n, sn) = users.get(&u).cloned().unwrap_or((None, None));
             let sn = sortable_name_or_derived(n.as_deref(), sn.as_deref());
             keyed.push(((priority(u), sn, u), u));
         }
@@ -1230,7 +1233,7 @@ pub(crate) fn pick_representatives(
             out.push(RepGroup { rep, others, name, sortable_name });
         }
     }
-    Some(out)
+    out
 }
 
 /// `User::SUFFIXES`
@@ -1292,7 +1295,7 @@ pub(crate) struct ApiProvisionalGrades {
     assignment: SgAssignment,
     anonymize_students: bool,
     graders: Vec<ModerationGraderRow>,
-    submissions: Vec<SgSubmission>,
+    pub(crate) submissions: Vec<SgSubmission>,
     grades: Vec<ProvisionalGradeRow>,
 }
 

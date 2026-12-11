@@ -172,6 +172,7 @@ pub struct LinkedAssessmentRequestRow {
     pub id: i64,
     pub workflow_state: String,
     pub peer_review_sub_assignment_id: Option<i64>,
+    pub assessor_id: i64,
 }
 
 pub async fn linked_assessment_requests_for_destroy(
@@ -179,7 +180,7 @@ pub async fn linked_assessment_requests_for_destroy(
     rubric_assessment_id: i64,
 ) -> Result<Vec<LinkedAssessmentRequestRow>, sqlx::Error> {
     sqlx::query_as::<_, LinkedAssessmentRequestRow>(
-        "SELECT id, workflow_state, peer_review_sub_assignment_id
+        "SELECT id, workflow_state, peer_review_sub_assignment_id, assessor_id
          FROM public.assessment_requests
          WHERE rubric_assessment_id = $1
          ORDER BY id ASC",

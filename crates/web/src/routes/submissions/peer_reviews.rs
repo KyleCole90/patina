@@ -5,7 +5,8 @@
 //! - `DELETE /api/v1/{courses,sections}/:id/assignments/:assignment_id/submissions/:submission_id/peer_reviews`
 //! - `POST /api/v1/courses/:course_id/assignments/:assignment_id/allocate`
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use chrono::NaiveDateTime;
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
@@ -564,17 +565,20 @@ async fn destroy_action(
         )));
     };
 
-    // If completed and linked to a peer_review_sub_assignment, after_destroy updates the peer review submission.
-    if ar.peer_review_sub_assignment_id.is_some() && ar.workflow_state == "completed" {
-        return Err(Fallback(
-            "peer_reviews#destroy completed peer_review_sub_assignment update",
-        ));
-    }
-
     let rendered =
         render_assessment_requests(&call, ctx.course.id, asg.id, &[ar.clone()], &[], domain_root, now)
             .await?;
     sdb::delete_assessment_request(pool, ar.id).await?;
+    if let Some(pr_sub_id) = ar.peer_review_sub_assignment_id.filter(|_| ar.workflow_state == "completed") {
+        canvas_db::speedgrader_rows::update_peer_review_submission_after_destroy(
+            pool,
+            pr_sub_id,
+            ar.assessor_id,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
 
     Ok(call.json(rendered.into_iter().next().unwrap_or(Value::Null)))
 }
@@ -694,47 +698,66 @@ async fn allocate_action(
         Some((None, Some(t))) => Some(("This assignment is no longer available as of", t)),
         _ => None,
     };
-    if let Some((prefix, t)) = lock_message {
-        // The TimeWithZone interpolates as `to_s` in `Time.zone`.
-        let (user_tz, root_tz) =
-            canvas_db::gradebook_rows::user_and_root_time_zones(pool, viewer, ctx.course.root_account_id).await?;
-        // `TimeWithZone#to_s`: local time, then `formatted_offset(false, "UTC")`
-        let chosen = user_tz.as_deref().filter(|z| !z.trim().is_empty()).or(root_tz.as_deref());
-        if chosen.is_some_and(|z| z.contains("GMT")) {
-            // `utc?` is false for a GMT zone, which `CalTz` treats as UTC
-            return Err(Fallback("peer_reviews#allocate assignment locked date formatting"));
-        }
-        let tz = crate::routes::calendar::tz::CalTz::for_request(user_tz.as_deref(), root_tz.as_deref())?;
-        let shown = if tz.is_utc() {
-            format!("{} UTC", t.format("%Y-%m-%d %H:%M:%S"))
+    let fmt_twz = |t: NaiveDateTime, chosen: Option<&str>, tz: &crate::routes::calendar::tz::CalTz| -> String {
+        if tz.is_utc() {
+            if chosen.is_some_and(|z| z.contains("GMT")) {
+                format!("{} +0000", t.format("%Y-%m-%d %H:%M:%S"))
+            } else {
+                format!("{} UTC", t.format("%Y-%m-%d %H:%M:%S"))
+            }
         } else {
             let off = tz.offset_at_utc(t);
             let local = t + chrono::Duration::seconds(i64::from(off));
             let (sign, a) = if off < 0 { ('-', -off) } else { ('+', off) };
             format!("{} {sign}{:02}{:02}", local.format("%Y-%m-%d %H:%M:%S"), a / 3600, (a % 3600) / 60)
-        };
+        }
+    };
+    if let Some((prefix, t)) = lock_message {
+        let (user_tz, root_tz) =
+            canvas_db::gradebook_rows::user_and_root_time_zones(pool, viewer, ctx.course.root_account_id).await?;
+        let chosen = user_tz.as_deref().filter(|z| !z.trim().is_empty()).or(root_tz.as_deref());
+        let tz = crate::routes::calendar::tz::CalTz::for_request(user_tz.as_deref(), root_tz.as_deref())?;
+        let shown = fmt_twz(t, chosen, &tz);
         return Ok(call.error(ApiError::Json(
             StatusCode::FORBIDDEN,
             json!({ "errors": { "base": format!("{prefix} {shown}") } }),
         )));
     }
 
-    // If a PeerReviewSubAssignment exists, validate its unlock/lock dates (falling back only
-    // when active overrides exist or when dates block allocation and need I18n formatting).
+    // If a PeerReviewSubAssignment exists, validate its unlock/lock dates
     if let Some(pr_sub) = sdb::peer_review_sub_assignment_dates(pool, asg.id).await? {
         let parent_a = &arows.assignments[&asg.id];
-        if parent_a.only_visible_to_overrides
-            || sdb::assignment_has_active_overrides(pool, asg.id).await?
-            || sdb::assignment_has_active_overrides(pool, pr_sub.id).await?
-        {
-            return Err(Fallback("peer_reviews#allocate peer_review_sub_assignment overrides"));
+        let eff_parent_due = arows
+            .overrides
+            .iter()
+            .filter(|o| o.assignment_id == Some(asg.id))
+            .find_map(|o| o.due_at)
+            .or(parent_a.due_at);
+        let pr_ovs = canvas_db::assignments_store::all_active_overrides_for_assignment(pool, pr_sub.id).await?;
+        let eff_pr_unlock = pr_ovs.iter().find_map(|o| o.unlock_at).or(pr_sub.unlock_at);
+        let eff_pr_lock = pr_ovs.iter().find_map(|o| o.lock_at).or(pr_sub.lock_at);
+        let start_date = eff_pr_unlock.or(eff_parent_due);
+        if let Some(d) = start_date.filter(|&d| d > now) {
+            let (user_tz, root_tz) =
+                canvas_db::gradebook_rows::user_and_root_time_zones(pool, viewer, ctx.course.root_account_id).await?;
+            let chosen = user_tz.as_deref().filter(|z| !z.trim().is_empty()).or(root_tz.as_deref());
+            let tz = crate::routes::calendar::tz::CalTz::for_request(user_tz.as_deref(), root_tz.as_deref())?;
+            let shown = fmt_twz(d, chosen, &tz);
+            return Ok(call.error(ApiError::Json(
+                StatusCode::FORBIDDEN,
+                json!({ "errors": { "base": format!("Peer reviews are not available until {shown}") } }),
+            )));
         }
-        let start_date = pr_sub.unlock_at.or(parent_a.due_at);
-        if start_date.is_some_and(|d| d > now) {
-            return Err(Fallback("peer_reviews#allocate peer_review_sub_assignment not started"));
-        }
-        if pr_sub.lock_at.is_some_and(|d| d < now) {
-            return Err(Fallback("peer_reviews#allocate peer_review_sub_assignment locked"));
+        if let Some(d) = eff_pr_lock.filter(|&d| d < now) {
+            let (user_tz, root_tz) =
+                canvas_db::gradebook_rows::user_and_root_time_zones(pool, viewer, ctx.course.root_account_id).await?;
+            let chosen = user_tz.as_deref().filter(|z| !z.trim().is_empty()).or(root_tz.as_deref());
+            let tz = crate::routes::calendar::tz::CalTz::for_request(user_tz.as_deref(), root_tz.as_deref())?;
+            let shown = fmt_twz(d, chosen, &tz);
+            return Ok(call.error(ApiError::Json(
+                StatusCode::FORBIDDEN,
+                json!({ "errors": { "base": format!("This assignment is no longer available as of {shown}") } }),
+            )));
         }
     }
 
@@ -748,7 +771,7 @@ async fn allocate_action(
     }
 
     let Some(assessor_sub) = assessor_sub else {
-        return Err(Fallback("peer_reviews#allocate missing assessor submission"));
+        return Err(Fallback::nil_method("with_lock"));
     };
 
     let ongoing_reviews: Vec<sdb::AssessmentRequestRow> = existing
@@ -882,23 +905,38 @@ async fn allocate_action(
             )));
         }
 
-        if available.iter().any(|s| s.submitted_at.is_none()) {
-            return Err(Fallback("peer_reviews#allocate submission missing submitted_at"));
-        }
-
         let avail_ids: Vec<i64> = available.iter().map(|s| s.id).collect();
         let review_counts = sdb::review_counts_for_submissions(pool, &avail_ids).await?;
         let must_set: BTreeSet<i64> = must_review.iter().copied().collect();
-        available.sort_by_key(|s| {
-            let prio: u8 = if must_set.contains(&s.user_id) {
+        let prio_of = |uid: i64| -> u8 {
+            if must_set.contains(&uid) {
                 1
-            } else if should_review.contains(&s.user_id) {
+            } else if should_review.contains(&uid) {
                 2
-            } else if should_not_review.contains(&s.user_id) {
+            } else if should_not_review.contains(&uid) {
                 4
             } else {
                 3
-            };
+            }
+        };
+        // Ruby `sort_by { [prio, rc, submitted_at] }` raises `ArgumentError` if two tied
+        // items compare `nil <=> Time`.
+        if available.len() > 1 {
+            let mut by_key: HashMap<(u8, i64), (bool, bool)> = HashMap::new();
+            for s in &available {
+                let k = (prio_of(s.user_id), review_counts.get(&s.id).copied().unwrap_or(0));
+                let entry = by_key.entry(k).or_insert((false, false));
+                if s.submitted_at.is_some() { entry.0 = true; } else { entry.1 = true; }
+            }
+            if by_key.values().any(|&(has_some, has_none)| has_some && has_none) {
+                return Err(Fallback::raised(
+                    "ArgumentError",
+                    "comparison of Array with Array failed".into(),
+                ));
+            }
+        }
+        available.sort_by_key(|s| {
+            let prio = prio_of(s.user_id);
             let rc = review_counts.get(&s.id).copied().unwrap_or(0);
             (prio, rc, s.submitted_at)
         });

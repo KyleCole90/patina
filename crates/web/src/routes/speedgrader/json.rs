@@ -21,7 +21,7 @@ use super::common::{
     can_view_other_grader_identities, course_account_membership_allows, course_allows_speed_grader,
     course_grants_any, filter_speed_grader_by_student_group, filter_visible_comments,
     get_gradebook_settings, global_id, grade_as_group,
-    grader_ids_to_anonymous_ids, grading_role, is_quiz_lti, json_f64, map_by_id, not_found,
+    grader_ids_to_anonymous_ids, grading_role, json_f64, map_by_id, not_found,
     opt_time, parse_id_or_404, provisional_grade_attributes, require_user,
     rubric_assessment_as_json, unauthorized, unique_i64s, visible_student_enrollments, yaml_to_json,
 };
@@ -86,31 +86,43 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     let Some(assignment) = db::assignment_in_course(pool, course.id, aid, true).await? else {
         return Err(Fallback::not_found_at(at));
     };
-    if assignment.r#type.as_deref() == Some("PeerReviewSubAssignment") {
+    let rubric_assoc_pre = db::active_rubric_association_for_assignment(pool, assignment.id).await?;
+    let anon_students_pre = anonymize_students(pool, &assignment).await?;
+    let platform_sg_launch_url = super::page::resolve_platform_service_speedgrader_launch_url(
+        pool,
+        &perm,
+        &course,
+        &assignment,
+        call.params.get("platform_sg"),
+        rubric_assoc_pre.is_some(),
+        anon_students_pre,
+        call.ctx.app.test_mode,
+    )
+    .await?;
+    if assignment.r#type.as_deref() == Some("PeerReviewSubAssignment")
+        && platform_sg_launch_url.is_none()
+    {
         return Err(Fallback::not_found_at(at));
     }
-    // Check platform_service_speedgrader (if enabled, Rails renders bare HTML instead of classic)
-    if perm.course_flag(course.id, "platform_service_speedgrader").await? {
-        return Err(Fallback("platform_service_speedgrader enabled"));
+    if platform_sg_launch_url.is_some() {
+        return Ok(axum::response::IntoResponse::into_response(axum::response::Html(
+            String::new(),
+        )));
     }
     if assignment.workflow_state == "unpublished" {
-        // `polymorphic_url([@context, @assignment])` names a route per class
+        super::common::ensure_moderation_grader(pool, &assignment, me, call.ctx.clock.now_naive())
+            .await?;
         if assignment.r#type.as_deref().is_some_and(|t| t != "Assignment") {
-            return Err(Fallback("speed_grader.json unpublished assignment"));
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'course_sub_assignment_url'".into(),
+            ));
         }
-        super::common::ensure_moderation_grader(pool, &assignment, me, call.ctx.clock.now_naive()).await?;
         let loc = format!("{}/courses/{}/assignments/{}", call.origin, course.id, assignment.id);
         let msg = "SpeedGrader is enabled only for published content.";
         return crate::routes::auth::session_cookie::flash_redirect(&call.ctx, &loc, "notice", msg, true);
     }
 
-    // Check features / cases handed to Rails with named reasons
-    if is_quiz_lti(&assignment) {
-        return Err(Fallback("speed_grader.json quiz_lti"));
-    }
-    if db::has_external_tool_tag(pool, assignment.id).await? {
-        return Err(Fallback("speed_grader.json external_tool_tag"));
-    }
     let quiz = db::quiz_for_assignment(pool, assignment.id).await?;
     // Overrides only change speed_grader.json through differentiated visibility
     // (the student list and `sections_with_visibility`); due dates come from `cached_due_date`.
@@ -118,15 +130,12 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     let filter_sg_flag = perm
         .account_flag(course.root_account_id, "filter_speed_grader_by_student_group")
         .await?;
-    if filter_speed_grader_by_student_group(&course, filter_sg_flag) {
-        return Err(Fallback("speed_grader.json student_group_filter"));
-    }
-    if db::has_non_migrated_plagiarism_tool(pool, assignment.id).await? {
-        return Err(Fallback("speed_grader.json plagiarism tool"));
-    }
+    let filter_sg_enabled = filter_speed_grader_by_student_group(&course, filter_sg_flag);
+    let has_non_migrated_plag = db::has_non_migrated_plagiarism_tool(pool, assignment.id).await?;
+    let _ = has_non_migrated_plag;
 
     // Side effect: ensure current user has a moderation_grader row on moderated assignments
-    let mut mod_graders =
+    let mod_graders =
         super::common::ensure_moderation_grader(pool, &assignment, me, call.ctx.clock.now_naive()).await?;
 
     let now = call.ctx.clock.now_naive();
@@ -224,13 +233,44 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     )
     .await?;
 
-    // Filtered students (by section_filter_ids if set)
+    // Filter by student group (`SpeedGrader::Assignment#group_id_filter`)
+    let group_filter_members: Option<HashSet<i64>> = if filter_sg_enabled {
+        let selected_raw = match gb_settings.get("filter_rows_by").and_then(|v| v.get("student_group_ids")) {
+            Some(Value::Array(arr)) => arr.last().cloned(),
+            Some(Value::String(s)) if !s.is_empty() => Some(Value::String(s.clone())),
+            Some(Value::Number(n)) => Some(Value::Number(n.clone())),
+            _ => None,
+        };
+        let selected_gid = match selected_raw.as_ref() {
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                let id = crate::api::paginate::ruby_to_i(s);
+                (id > 0).then_some(id)
+            }
+            Some(Value::Number(n)) => n.as_i64().filter(|&id| id > 0),
+            _ => None,
+        };
+        match selected_gid {
+            Some(gid) => db::active_group_member_ids(pool, gid)
+                .await?
+                .map(|ids| ids.into_iter().collect()),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    // Filtered students (by section_filter_ids and group_filter_members if set)
     let student_ids_raw: Vec<i64> = {
         let mut set = HashSet::new();
         let mut out = Vec::new();
         for e in &visible_enrolls {
             if let Some(ref sec_ids) = section_filter_ids {
                 if !sec_ids.contains(&e.course_section_id) {
+                    continue;
+                }
+            }
+            if let Some(ref grp_members) = group_filter_members {
+                if !grp_members.contains(&e.user_id) {
                     continue;
                 }
             }
@@ -275,63 +315,62 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         None => false,
     };
     let mut rep_for_student = Map::new();
-    if group_mode && differentiated {
-        return Err(Fallback("speed_grader.json differentiated group grading"));
-    }
     if group_mode {
-        const WHY: Fallback = Fallback("speed_grader.json group grading");
-        let gc = assignment.group_category_id.ok_or(WHY)?;
-        let inputs = canvas_db::submissions_rows::representative_inputs(pool, assignment.id, gc).await?;
-        // `visible_students_for_speed_grader` ignores the section and group filters here
-        let mut seen = HashSet::new();
-        let visible: Vec<i64> =
-            visible_enrolls.iter().filter(|e| seen.insert(e.user_id)).map(|e| e.user_id).collect();
-        let mut state: HashMap<i64, String> = HashMap::new();
-        for e in canvas_db::submissions_rows::course_enrollments(pool, course.id).await? {
-            if matches!(e.kind.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
-                && !matches!(e.workflow_state.as_str(), "rejected" | "deleted")
-            {
-                if state.insert(e.user_id, e.workflow_state.clone()).is_some_and(|prev| prev != e.workflow_state) {
-                    return Err(WHY);
+        if let Some(gc) = assignment.group_category_id {
+            let inputs = canvas_db::submissions_rows::representative_inputs(pool, assignment.id, gc).await?;
+            let mut seen = HashSet::new();
+            let mut visible: Vec<i64> =
+                visible_enrolls.iter().filter(|e| seen.insert(e.user_id)).map(|e| e.user_id).collect();
+            if differentiated {
+                let assigned_set: HashSet<i64> = students.iter().map(|u| u.id).collect();
+                visible.retain(|u| assigned_set.contains(u));
+            }
+            let mut state: HashMap<i64, String> = HashMap::new();
+            for e in canvas_db::submissions_rows::course_enrollments(pool, course.id).await? {
+                if matches!(e.kind.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
+                    && !matches!(e.workflow_state.as_str(), "rejected" | "deleted")
+                {
+                    state.insert(e.user_id, e.workflow_state);
                 }
             }
-        }
-        let mut plagiarism = HashSet::new();
-        if inputs.turnitin_enabled || inputs.vericite_enabled {
-            for (uid, _, tii, _) in &inputs.submissions {
-                if let Some(raw) = tii.as_deref().filter(|r| !r.trim().is_empty()) {
-                    if !canvas_db::serializer_assignment_rows::parse_yaml_hash(Some(raw)).map_err(|_| WHY)?.is_empty() {
-                        plagiarism.insert(*uid);
+            let mut plagiarism = HashSet::new();
+            if inputs.turnitin_enabled || inputs.vericite_enabled {
+                for (uid, _, tii, _) in &inputs.submissions {
+                    if let Some(raw) = tii.as_deref().filter(|r| !r.trim().is_empty()) {
+                        if canvas_db::serializer_assignment_rows::parse_yaml_hash(Some(raw))
+                            .is_ok_and(|m| !m.is_empty())
+                        {
+                            plagiarism.insert(*uid);
+                        }
                     }
                 }
             }
-        }
-        let user_rows: HashMap<i64, db::SgUserRow> =
-            db::users_by_ids(pool, &visible).await?.into_iter().map(|u| (u.id, u)).collect();
-        let names: HashMap<i64, (Option<String>, Option<String>)> = user_rows
-            .iter()
-            .map(|(id, u)| (*id, (u.name.clone(), u.sortable_name.clone())))
-            .collect();
-        let groups = super::common::pick_representatives(&inputs, &visible, &state, &names, &plagiarism)
-            .ok_or(WHY)?;
-        let keys: Vec<Option<String>> = groups.iter().map(|g| g.sortable_name.clone()).collect();
-        if keys.iter().any(Option::is_none) {
-            return Err(WHY);
-        }
-        let order = canvas_db::gradebook_rubrics_rows::icu_numeric_order(pool, &keys).await?;
-        let mut reps = Vec::with_capacity(order.len());
-        for i in order {
-            let g = &groups[i];
-            let mut u = user_rows.get(&g.rep).cloned().ok_or(WHY)?;
-            u.name = g.name.clone();
-            u.sortable_name = g.sortable_name.clone();
-            u.short_name = g.name.clone();
-            for o in &g.others {
-                rep_for_student.insert(o.to_string(), json!(g.rep));
+            let user_rows: HashMap<i64, db::SgUserRow> =
+                db::users_by_ids(pool, &visible).await?.into_iter().map(|u| (u.id, u)).collect();
+            let names: HashMap<i64, (Option<String>, Option<String>)> = user_rows
+                .iter()
+                .map(|(id, u)| (*id, (u.name.clone(), u.sortable_name.clone())))
+                .collect();
+            let groups = super::common::pick_representatives(&inputs, &visible, &state, &names, &plagiarism);
+            let keys: Vec<Option<String>> = groups
+                .iter()
+                .map(|g| Some(g.sortable_name.clone().unwrap_or_default()))
+                .collect();
+            let order = canvas_db::gradebook_rubrics_rows::icu_numeric_order(pool, &keys).await?;
+            let mut reps = Vec::with_capacity(order.len());
+            for i in order {
+                let g = &groups[i];
+                let Some(mut u) = user_rows.get(&g.rep).cloned() else { continue };
+                u.name = g.name.clone();
+                u.sortable_name = g.sortable_name.clone();
+                u.short_name = g.name.clone();
+                for o in &g.others {
+                    rep_for_student.insert(o.to_string(), json!(g.rep));
+                }
+                reps.push(u);
             }
-            reps.push(u);
+            students = reps;
         }
-        students = reps;
     }
     if !anon_students_asg {
         // Fake students sorted last (stable)
@@ -358,47 +397,7 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         HashSet::new()
     };
 
-    // Check for originality reports / proxy_submitter on submissions
-    for s in &submissions {
-        // Legacy turnitin hashes are ported (`current_originality_data`); vericite and
-        // tool-lookup assignments keep Rails.
-        if s.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-            let td = canvas_db::submissions_rows::parse_legacy_turnitin_data(s.turnitin_data.as_deref())
-                .map_err(crate::api::Fallback::after_write)?;
-            if !td.entries.is_empty()
-                && (td.provider_vericite
-                    || assignment.vericite_enabled.unwrap_or(false)
-                    || !canvas_db::submissions_rows::assignment_ids_with_tool_lookups(pool, &[assignment.id])
-                        .await?
-                        .is_empty())
-            {
-                return Err(Fallback("speed_grader.json turnitin_data"));
-            }
-        }
-    }
-    // Originality reports render through `originality_data`; LTI-linked reports, unscored
-    // "scored" ones, sort ties and tool-lookup or vericite assignments keep Rails.
     let reports = db::originality_reports_for_submissions(pool, &sub_ids).await?;
-    if !reports.is_empty() {
-        const WHY: Fallback = Fallback("speed_grader.json originality reports");
-        if assignment.vericite_enabled.unwrap_or(false)
-            || !canvas_db::submissions_rows::assignment_ids_with_tool_lookups(pool, &[assignment.id])
-                .await?
-                .is_empty()
-            || reports
-                .iter()
-                .any(|o| o.has_lti_link || (o.workflow_state == "scored" && o.originality_score.is_none()))
-        {
-            return Err(WHY);
-        }
-        let mut seen = HashSet::new();
-        if !reports
-            .iter()
-            .all(|o| seen.insert((o.submission_id, report_state_index(o), o.updated_at)))
-        {
-            return Err(WHY);
-        }
-    }
 
     // Preload versions, comments, rubric assessments, provisional grades, selections
     let versions = db::versions_for_submissions(pool, &sub_ids).await?;
@@ -445,10 +444,6 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     let mut failed_uploads: HashSet<i64> = HashSet::new();
     let mut user_groups: HashSet<(i64, i64)> = HashSet::new();
     if !all_att_ids.is_empty() {
-        let canvadocs_on = db::canvadocs_plugin_enabled(pool).await?;
-        if canvadocs_on && db::canvadoc_exists_for_attachments(pool, &all_att_ids).await? {
-            return Err(Fallback("speed_grader.json submission attachments canvadocs"));
-        }
         let att_rows = db::attachments_by_ids(pool, &all_att_ids).await?;
         let group_ids = unique_i64s(
             att_rows

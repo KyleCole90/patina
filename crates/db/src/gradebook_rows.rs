@@ -2702,6 +2702,7 @@ pub struct GradeSummarySubmissionRow {
     pub attachment_ids: Option<String>,
     pub grader_id: Option<i64>,
     pub turnitin_data: Option<String>,
+    pub attempt: Option<i32>,
     /// The assignment's own `post_policies.post_manually`, if it has one.
     pub assignment_post_manually: Option<bool>,
 }
@@ -2723,7 +2724,7 @@ pub async fn grade_summary_submissions(
                 s.custom_grade_status_id,
                 COALESCE(s.cached_quiz_lti, FALSE) AS cached_quiz_lti,
                 s.student_entered_score::float8 AS student_entered_score,
-                s.attachment_ids, s.grader_id, s.turnitin_data,
+                s.attachment_ids, s.grader_id, s.turnitin_data, s.attempt,
                 pp.post_manually AS assignment_post_manually
          FROM public.submissions s
          INNER JOIN public.assignments a ON a.id = s.assignment_id
@@ -2756,6 +2757,7 @@ pub struct GradeSummaryCommentRow {
     pub media_comment_id: Option<String>,
     pub media_comment_type: Option<String>,
     pub viewed_by_me: bool,
+    pub anonymous: bool,
     /// Rails may print "Anonymous User" (`SubmissionComment#can_read_author?`).
     pub author_maybe_anonymous: bool,
 }
@@ -2777,6 +2779,7 @@ pub async fn grade_summary_comments(
                     SELECT 1 FROM public.viewed_submission_comments v
                     WHERE v.submission_comment_id = sc.id AND v.user_id = $2
                 ) AS viewed_by_me,
+                COALESCE(sc.anonymous, FALSE) AS anonymous,
                 (COALESCE(sc.anonymous, FALSE) OR a.anonymous_peer_reviews
                  OR COALESCE(a.anonymous_grading, FALSE)) AS author_maybe_anonymous
          FROM public.submission_comments sc
@@ -3094,18 +3097,32 @@ pub async fn grade_summary_enrollment_score(
     .await
 }
 
-pub async fn grade_summary_user_has_nicknames(
+pub async fn grade_summary_user_nicknames(
     pool: &PgPool,
     user_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM public.user_preference_values
-            WHERE user_id = $1 AND key = 'course_nicknames'
-         )",
+) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT sub_key, value FROM public.user_preference_values
+         WHERE user_id = $1 AND key = 'course_nicknames'",
     )
     .bind(user_id)
-    .fetch_one(pool)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn grade_summary_attachments_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, display_name FROM public.attachments
+         WHERE id = ANY($1) AND workflow_state <> 'deleted'",
+    )
+    .bind(ids)
+    .fetch_all(pool)
     .await
 }
 
@@ -3477,5 +3494,55 @@ pub async fn any_assignment_in_closed_grading_period(
     .bind(course_id)
     .bind(now)
     .fetch_one(pool)
+    .await
+}
+
+pub async fn fail_progress(
+    conn: &mut sqlx::PgConnection,
+    progress_id: i64,
+    message: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.progresses
+         SET workflow_state = 'failed', message = $2, updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(progress_id)
+    .bind(message)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn grade_summary_peer_review_sub_assignments(
+    pool: &PgPool,
+    parent_assignment_ids: &[i64],
+) -> Result<Vec<GradeSummaryAssignmentRow>, sqlx::Error> {
+    if parent_assignment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT a.id, a.title, a.assignment_group_id, a.position, a.due_at,
+                a.points_possible::float8 AS points_possible,
+                a.grading_type, a.grading_standard_id, a.submission_types,
+                a.omit_from_final_grade, a.muted,
+                COALESCE(a.only_visible_to_overrides, FALSE) AS only_visible_to_overrides,
+                COALESCE(a.has_sub_assignments, FALSE) AS has_sub_assignments,
+                a.peer_reviews, a.anonymous_peer_reviews, a.anonymous_grading,
+                a.moderated_grading, a.grades_published_at,
+                COALESCE(a.grader_names_visible_to_final_grader, TRUE) AS grader_names_visible_to_final_grader,
+                a.turnitin_enabled, a.vericite_enabled, a.suppress_assignment,
+                pp.post_manually
+         FROM public.assignments a
+         LEFT JOIN public.post_policies pp ON pp.assignment_id = a.id
+         WHERE a.type = 'PeerReviewSubAssignment'
+           AND a.parent_assignment_id = ANY($1)
+           AND a.workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate')
+         ORDER BY a.id ASC",
+    )
+    .bind(parent_assignment_ids)
+    .fetch_all(pool)
     .await
 }

@@ -145,6 +145,13 @@
                   </a>
                 </div>
               </div>
+{%- if has_non_migrated_tool %}
+                <div id='plagiarism_platform_info_container'>
+                  <a href="#" id="plagiarism_resubmit_button" class="btn btn-small" title="Resubmit to the associated tool for plagiarism analysis.">
+                    Resubmit to {{ tool_settings_tool_name }}
+                  </a>
+                </div>
+{%- endif %}
               <div class="turnitin_info_container"></div>
             </div>
           </div>
@@ -355,6 +362,17 @@
                           </span>
                         </a>
                       </div>
+{%- if kaltura_enabled %}
+                        <div id="new-studio-media-indicator-wrapper" title="New&excl;  Record videos and screen capture with auto captioning.">
+                          <button id="media_comment_button" class="Button Button--small media_comment_link transparent-bg borderless r-margin-0" type="button">
+                            <i id="screen-capture-icon-mount-point" aria-hidden="true"></i>
+                            <span class="screenreader-only">
+                              Media Comment
+                            </span>
+                          </button>
+                          <p id="new-studio-media-indicator">NEW</p>
+                        </div>
+{%- endif %}
                       <div style="display:flex; align-items: center; justify-content: center; flex: 0 0;">
                         <button class="Button Button--small transparent-bg borderless" id="add_attachment" title="File Attachment" type="button">
                           <i class="icon-paperclip" aria-hidden="true"></i>
@@ -380,6 +398,14 @@
                             File Attachment
                           </span>
                         </button>
+{%- if kaltura_enabled %}
+                          <button id="media_comment_button" class="Button Button--small media_comment_link" title="Media Comment " type="button">
+                            <i class="icon-media" aria-hidden="true"></i>
+                            <span class="screenreader-only">
+                              Media Comment
+                            </span>
+                          </button>
+{%- endif %}
                         <div class="speech-recognition" style="display:none">
                           <a id="speech_recognition_button" title="Speech Recognition" href="#" class="Button Button--small speech_recognition_link">
                             <i class="icon-audio"></i>

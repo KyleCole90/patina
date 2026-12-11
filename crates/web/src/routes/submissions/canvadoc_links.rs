@@ -62,6 +62,7 @@ pub(super) struct Canvadocs {
     pub user_global_id: i64,
     /// `@current_user.unread_submission_annotations?(@submission)`
     pub unread: bool,
+    pub access_token: Option<String>,
     pub hmac_key: String,
     pub base_url: String,
 }
@@ -135,19 +136,29 @@ impl Canvadocs {
             a.id
         );
         let hmac = crate::routes::lti::crypto::hmac_sha1_hex(&blob, &self.hmac_key);
-        let session_url = format!("/api/v1/canvadoc_session?blob={}&hmac={}", uri_escape(&blob), uri_escape(&hmac));
+        let mut session_url = format!("/api/v1/canvadoc_session?blob={}&hmac={}", uri_escape(&blob), uri_escape(&hmac));
+        if let Some(ref tok) = self.access_token {
+            session_url.push_str("&access_token=");
+            session_url.push_str(&uri_escape(tok));
+        }
         let context = match (a.context_type.as_deref(), a.context_id) {
             (Some("User"), Some(id)) => format!("users/{id}"),
             (Some("Course"), Some(id)) => format!("courses/{id}"),
             (Some("Group"), Some(id)) => format!("groups/{id}"),
-            _ => return Err(Fallback("canvadoc attachment context")),
+            (Some("Account"), Some(id)) => format!("accounts/{id}"),
+            _ => String::new(),
+        };
+        let ping_url = if context.is_empty() {
+            format!("{}/files/{}/inline_view", self.base_url, a.id)
+        } else {
+            format!("{}/{context}/files/{}/inline_view", self.base_url, a.id)
         };
         let mut attrs = vec![
             ("canvadoc_session_url", session_url),
             ("attachment_name", display_name.to_string()),
             ("attachment_id", a.id.to_string()),
             ("mimetype", crate::file_store::mimetype(a.filename.as_deref().unwrap_or("")).to_string()),
-            ("attachment_view_inline_ping_url", format!("{}/{context}/files/{}/inline_view", self.base_url, a.id)),
+            ("attachment_view_inline_ping_url", ping_url),
         ];
         if matches!(a.workflow_state.as_deref(), Some("pending_upload" | "processing")) {
             attrs.push(("attachment_preview_processing", "true".into()));
@@ -159,5 +170,29 @@ impl Canvadocs {
             unread => self.unread,
             attributes => Tpl::from_safe_string(attributes),
         }))
+    }
+
+    /// `annotation_context.attachment.canvadoc_url(@current_user, preview_url_opts)`
+    pub(super) fn annotation_iframe_url(&self, attachment_id: i64, launch_id: &str) -> String {
+        let blob = format!(
+            "{{\"anonymous_instructor_annotations\":{},\"enable_annotations\":true,\"submission_id\":{},\"enrollment_type\":{},\"annotation_context\":{},\"user_id\":{},\"attachment_id\":{},\"type\":\"canvadoc\"}}",
+            self.anonymous_instructor_annotations,
+            self.submission_id,
+            json!(self.enrollment_type),
+            json!(launch_id),
+            self.user_global_id,
+            attachment_id
+        );
+        let hmac = crate::routes::lti::crypto::hmac_sha1_hex(&blob, &self.hmac_key);
+        let mut session_url = format!(
+            "/api/v1/canvadoc_session?blob={}&hmac={}",
+            uri_escape(&blob),
+            uri_escape(&hmac)
+        );
+        if let Some(ref tok) = self.access_token {
+            session_url.push_str("&access_token=");
+            session_url.push_str(&uri_escape(tok));
+        }
+        session_url
     }
 }
