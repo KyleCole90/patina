@@ -65,7 +65,7 @@ pub fn parse_api_id(raw: &str) -> Result<ApiId, Fallback> {
                     let b = u8::from_str_radix(hex_str, 16).unwrap();
                     bytes.push(b);
                 }
-                let val = String::from_utf8(bytes).map_err(|_| Fallback("non-utf8 hex sis id"))?;
+                let val = String::from_utf8(bytes).map_err(|_| crate::api::find::binary_hex_error())?;
                 return Ok(ApiId::Sis { kind: kind.to_string(), value: val });
             }
         }

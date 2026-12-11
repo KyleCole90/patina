@@ -34,7 +34,9 @@ async fn cancel_action(call: Call, raw_id: String) -> Outcome {
     let id = parse_id(&raw_id)?;
     let message = match call.params.value("message") {
         None | Some(api::Param::Null) => None,
-        Some(p) => Some(p.text().ok_or(Fallback("progress cancel non-string message"))?.to_string()),
+        // `ActiveModel::Type::String#cast`: `true`/`false` store "t"/"f"
+        Some(api::Param::Bool(b)) => Some(if *b { "t" } else { "f" }.to_string()),
+        Some(p) => Some(p.ruby_to_s()),
     };
     let pool = call.ctx.app.db.default_pool();
     let mut conn = pool.acquire().await?;
@@ -71,6 +73,18 @@ async fn context_grants_any(
     context_id: i64,
     rights: &[&'static str],
 ) -> Result<bool, Fallback> {
+    context_grants(call, context_type, context_id, rights, "grants_any_right?").await
+}
+
+/// Whether the context grants any of `rights`; a missing context raises
+/// `nil_method` on nil, as the policy calling it does.
+async fn context_grants(
+    call: &Call,
+    context_type: &str,
+    context_id: i64,
+    rights: &[&'static str],
+    nil_method: &str,
+) -> Result<bool, Fallback> {
     let me = call.ctx.login.as_ref().map(|l| l.user.id).map(UserId);
     let mut scope = GroupScope {
         users: me.into_iter().collect(),
@@ -80,13 +94,14 @@ async fn context_grants_any(
         "Account" => scope.accounts.push(AccountId(context_id)),
         "Course" => scope.courses.push(CourseId(context_id)),
         "User" => scope.users.push(UserId(context_id)),
+        "Group" => scope.groups.push(context_id),
         _ => return Err(Fallback("progress nested context_type not ported")),
     }
     let mut perm = Perm::load(call, &scope).await?;
     match context_type {
         "Account" => {
             if !perm.facts.accounts.contains_key(&AccountId(context_id)) {
-                return Err(nil_context());
+                return Err(Fallback::nil_method(nil_method));
             }
             perm.ask(|p| {
                 let a = p.account(AccountId(context_id));
@@ -96,7 +111,7 @@ async fn context_grants_any(
         }
         "Course" => {
             if !perm.facts.courses.contains_key(&CourseId(context_id)) {
-                return Err(nil_context());
+                return Err(Fallback::nil_method(nil_method));
             }
             perm.ask(|p| {
                 let c = &p.facts.courses[&CourseId(context_id)];
@@ -106,11 +121,21 @@ async fn context_grants_any(
         }
         "User" => {
             if !perm.facts.users.contains_key(&UserId(context_id)) {
-                return Err(nil_context());
+                return Err(Fallback::nil_method(nil_method));
             }
             perm.ask(|p| {
                 let u = &p.facts.users[&UserId(context_id)];
                 rights.iter().any(|r| p.grants(u, me, r))
+            })
+            .await
+        }
+        "Group" => {
+            if !perm.facts.group_facts.groups.contains_key(&context_id) {
+                return Err(Fallback::nil_method(nil_method));
+            }
+            perm.ask(|p| {
+                let g = &p.facts.group_facts.groups[&context_id];
+                rights.iter().any(|r| p.grants(g, me, r))
             })
             .await
         }
@@ -206,7 +231,7 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
                 return Err(nil_context());
             };
             let (Some(ct), Some(cid)) = (ctx.context_type.as_deref(), ctx.context_id) else {
-                return Err(Fallback("progress ContentMigration without context"));
+                return Err(nil_context());
             };
             context_grants_any(call, ct, cid, GRANULAR_FILE_PERMS).await
         }
@@ -215,10 +240,11 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
                 return Err(nil_context());
             };
             let (Some(ct), Some(cid)) = (row.context_type.as_deref(), row.context_id) else {
-                return Err(Fallback("progress ContentExport without context"));
+                return Err(nil_context());
             };
             let is_zip_or_user = matches!(row.export_type.as_deref(), Some("zip" | "user_data"));
-            if !is_zip_or_user && context_grants_any(call, ct, cid, GRANULAR_FILE_PERMS).await? {
+            // the first `given` asks the context before the export type
+            if context_grants_any(call, ct, cid, GRANULAR_FILE_PERMS).await? && !is_zip_or_user {
                 return Ok(true);
             }
             let same_user = me_id.is_some() && me_id == row.user_id;
@@ -246,12 +272,12 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
                 return Err(nil_context());
             };
             let (Some(ct), Some(cid)) = (row.context_type.as_deref(), row.context_id) else {
-                return Err(Fallback("progress GroupCategory without context"));
+                return Err(Fallback::nil_method(if row.non_collaborative { "grants_any_right?" } else { "grants_right?" }));
             };
             if row.non_collaborative && !context_grants_any(call, ct, cid, GRANULAR_TAG_PERMS).await? {
                 return Ok(false);
             }
-            context_grants_any(call, ct, cid, &["read"]).await
+            context_grants(call, ct, cid, &["read"], "grants_right?").await
         }
         "CourseReport" => {
             let Some(uid) = db::course_report_user_id(pool, context_id).await? else {
@@ -276,9 +302,9 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
                 return Err(nil_context());
             };
             let (Some(ct), Some(cid)) = (ctx.context_type.as_deref(), ctx.context_id) else {
-                return Err(Fallback("progress ContextExternalTool without context"));
+                return Err(Fallback::nil_method("grants_right?"));
             };
-            context_grants_any(call, ct, cid, &["manage_lti_edit", "manage_lti_delete"]).await
+            context_grants(call, ct, cid, &["manage_lti_edit", "manage_lti_delete"], "grants_right?").await
         }
         _ => Err(Fallback("progress context_type not ported")),
     }
