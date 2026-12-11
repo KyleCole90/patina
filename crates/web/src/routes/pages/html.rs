@@ -707,8 +707,17 @@ async fn course_show_inner(
         local: req.ctx.app.test_mode,
     };
     let perm_links = flag_on(&fenv, ContextRef::Account(site_admin), "permanent_page_links").await?;
-    let Some(pg) = find_wiki_page(pool, wid, &raw_id, perm_links).await? else {
-        return handle_missing_page_redirect(&req, &headers, &course, &wiki, &raw_id, now).await;
+    // a raise in `get_wiki_page` renders the 500 page in the course, with
+    // `wiki_pages#show`'s student view button (`STUDENT_VIEW_PAGES`, no tab)
+    let in_course = |e: Fallback| {
+        if e.0 == Fallback::RAISED.0 {
+            let at = crate::page::error_pages::ErrorAt { student_view: true, ..crate::page::error_pages::ErrorAt::default() };
+            crate::after_write::note_error_at(crate::page::error_pages::ErrorAt { ctx: Some(("Course", cid)), ..at });
+        }
+        e
+    };
+    let Some(pg) = find_wiki_page(pool, wid, &raw_id, perm_links).await.map_err(in_course)? else {
+        return handle_missing_page_redirect(&req, &headers, &course, &wiki, &raw_id, now).await.map_err(in_course);
     };
     let canonical = resolve_effective_url(pool, &pg, perm_links)
         .await?
@@ -2653,7 +2662,11 @@ async fn page_comment_create_inner(
     // EportfolioEntry#set_policy: `given { |user| user && allow_comments } can :comment`
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     if me.is_none() || !entry.allow_comments.unwrap_or(false) {
-        return Err(Fallback::UNAUTHORIZED);
+        // no `@context`: the 401 page has none either
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+            no_context: true,
+            ..crate::page::error_pages::ErrorAt::default()
+        }));
     }
     if !call.params.has("page_comment") {
         // `params.require(:page_comment)`
@@ -2788,7 +2801,11 @@ async fn page_comment_destroy_inner(
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     if me != Some(ep.user_id) {
         if !strict_json {
-            return Err(Fallback::UNAUTHORIZED);
+            // no `@context`: the 401 page has none either
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+                no_context: true,
+                ..crate::page::error_pages::ErrorAt::default()
+            }));
         }
         let mut res = call.error(ApiError::Unauthorized);
         if !xhr {

@@ -40,7 +40,15 @@ pub fn routes() -> Router<AppState> {
             ported(get(extra::course_roster_user_usage)),
         )
         .route(
+            "/courses/{course_id}/users/{user_id}/usage.json",
+            ported(get(extra::course_roster_user_usage)),
+        )
+        .route(
             "/groups/{group_id}/users/{user_id}/usage",
+            ported(get(extra::group_roster_user_usage)),
+        )
+        .route(
+            "/groups/{group_id}/users/{user_id}/usage.json",
             ported(get(extra::group_roster_user_usage)),
         )
 }
