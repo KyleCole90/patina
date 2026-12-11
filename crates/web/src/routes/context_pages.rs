@@ -45,7 +45,7 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-async fn developer_keys(State(app): State<AppState>, Path(account): Path<String>, req: Request) -> Response {
+pub(super) async fn developer_keys(State(app): State<AppState>, Path(account): Path<String>, req: Request) -> Response {
     page::serve(app, req, move |req| developer_keys_page(req, account)).await
 }
 

@@ -41,6 +41,15 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/v1/developer_keys/{id}", ported(put(update).delete(destroy)))
         .route(&format!("{accounts}/scopes"), ported(get(scopes_index)))
+        .route("/accounts/{account_id}/developer_keys/{key_id}", ported(get(developer_keys_html)))
+}
+
+async fn developer_keys_html(
+    State(app): State<AppState>,
+    Path((account_id, _key_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    super::context_pages::developer_keys(State(app), Path(account_id), req).await
 }
 
 type Outcome = Result<Response, Fallback>;
