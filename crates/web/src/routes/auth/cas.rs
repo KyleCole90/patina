@@ -11,9 +11,12 @@
 
 use std::time::Duration;
 
+use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Uri};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
 
+use crate::AppState;
 use crate::api::{Fallback, Params};
 use crate::ctx::Ctx;
 use crate::redirect;
@@ -39,7 +42,84 @@ fn header<'a>(h: &'a HeaderMap, n: &str) -> Option<&'a str> {
     h.get(n).and_then(|v| v.to_str().ok())
 }
 
+pub async fn new_with_id(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    super::login::run_web(app, req, move |ctx, parts, params, origin| {
+        new_action_inner(ctx, parts, params, origin, Some(id))
+    })
+    .await
+}
+
+pub async fn destroy_with_id(
+    State(app): State<AppState>,
+    Path(_id): Path<String>,
+    req: Request,
+) -> Response {
+    super::login::run_web(app, req, destroy_action).await
+}
+
+async fn destroy_action(ctx: Ctx, parts: Parts, params: Params, _origin: String) -> Outcome {
+    let host = header(&parts.headers, "host").unwrap_or("localhost");
+    if header(&parts.headers, "x-canvas-test-host").is_some_and(|th| !th.is_empty() && th != host) {
+        return Err(Fallback("forbid_on_files_domain"));
+    }
+    let Ok(mut redis) = RedisClient::connect(ctx.app.test_mode) else {
+        let mut res = (StatusCode::METHOD_NOT_ALLOWED, "NOT SUPPORTED").into_response();
+        res.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        return Ok(super::login_redirect::cache_buster(false, res));
+    };
+    if let Some(xml) = params.get("logoutRequest")
+        && let Ok(doc) = roxmltree::Document::parse(xml)
+    {
+        let root = doc.root_element();
+        let schema_ok = root.tag_name().name() == "LogoutRequest"
+            && root.attribute("ID").is_some_and(|s| !s.is_empty())
+            && root.attribute("Version") == Some("2.0")
+            && root.attribute("IssueInstant").is_some_and(|s| !s.is_empty())
+            && root
+                .children()
+                .any(|n| n.is_element() && matches!(n.tag_name().name(), "NameID" | "BaseID" | "EncryptedID"));
+        if schema_ok {
+            let indices: Vec<&str> = root
+                .descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "SessionIndex")
+                .filter_map(|n| n.text().map(str::trim).filter(|t| !t.is_empty()))
+                .collect();
+            if indices.len() == 1 {
+                let ticket = indices[0];
+                let key = format!("cas_session_slo:{ticket}");
+                if redis.set_ex(&key, 86_400, "true").is_ok() {
+                    let mut res = (StatusCode::OK, "OK").into_response();
+                    res.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    );
+                    return Ok(super::login_redirect::cache_buster(false, res));
+                }
+            }
+        }
+    }
+    let mut res = (StatusCode::NOT_FOUND, "NO SESSION FOUND").into_response();
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    Ok(super::login_redirect::cache_buster(false, res))
+}
+
 pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String) -> Outcome {
+    new_action_inner(ctx, parts, params, origin, None).await
+}
+
+async fn new_action_inner(
+    ctx: Ctx,
+    parts: Parts,
+    params: Params,
+    origin: String,
+    path_id: Option<String>,
+) -> Outcome {
     // `forbid_on_files_domain`
     let host = header(&parts.headers, "host").unwrap_or("localhost");
     if header(&parts.headers, "x-canvas-test-host").is_some_and(|th| !th.is_empty() && th != host) {
@@ -49,12 +129,23 @@ pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String) 
     if header(&parts.headers, "user-agent").is_some_and(|ua| ua.contains("ms-office") || ua.contains("Microsoft Office")) {
         return Err(Fallback("cas ms office"));
     }
-    if params.get("id").is_some() {
-        return Err(Fallback("cas provider id"));
-    }
     let pool = ctx.app.db.default_pool();
-    let Some(aac) = db::find_active_auth_provider_by_type(pool, ctx.domain_root_account.id, "cas").await? else {
-        return Err(Fallback("cas without a provider (404)"));
+    let explicit_id = path_id.as_deref().or_else(|| params.get("id"));
+    let aac = if let Some(raw_id) = explicit_id {
+        let Some(pid) = crate::api::find::find_id(raw_id)? else {
+            return super::login::not_found_page(ctx, &parts).await;
+        };
+        db::find_active_auth_provider_by_id(pool, ctx.domain_root_account.id, pid)
+            .await
+            .map_err(crate::api::raised::db_err)?
+            .filter(|ap| ap.auth_type.as_deref() == Some("cas"))
+    } else {
+        db::find_active_auth_provider_by_type(pool, ctx.domain_root_account.id, "cas")
+            .await
+            .map_err(crate::api::raised::db_err)?
+    };
+    let Some(aac) = aac else {
+        return super::login::not_found_page(ctx, &parts).await;
     };
     let base = aac.auth_base.clone().unwrap_or_default();
     let Ok(base_uri) = base.parse::<Uri>() else {
@@ -63,7 +154,11 @@ pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String) 
     if base_uri.query().is_some() || !matches!(base_uri.scheme_str(), Some("http" | "https")) || base_uri.host().is_none() {
         return Err(Fallback("cas auth_base shape"));
     }
-    let service = cgi_escape(&format!("{origin}/login/cas"));
+    let service_raw = match explicit_id {
+        Some(_) => format!("{origin}/login/cas/{}", aac.id),
+        None => format!("{origin}/login/cas"),
+    };
+    let service = cgi_escape(&service_raw);
     let Some(ticket) = params.get("ticket") else {
         let key = &ctx.app.cookie_key;
         let sess = SessionHash::from_headers_with_expiry(key, &parts.headers, ctx.clock.now().timestamp(), ctx.session_expire_after);
@@ -74,7 +169,7 @@ pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String) 
         if params.get("force_login").is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes" | "TRUE" | "True")) {
             url.push_str("&renew=true");
         }
-        return Ok(redirect::found(&url));
+        return Ok(super::login_redirect::cache_buster(false, redirect::found(&url)));
     };
 
     // the flash is translated: English only

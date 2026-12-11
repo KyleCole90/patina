@@ -2001,3 +2001,124 @@ pub async fn user_merged_into(pool: &PgPool, user_id: i64) -> Result<Option<i64>
         .await
         .map(Option::flatten)
 }
+
+#[derive(Clone, Debug, FromRow)]
+pub struct OneTimePasswordRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub code: String,
+    pub used: bool,
+}
+
+pub async fn list_one_time_passwords(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<OneTimePasswordRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, code, used FROM public.one_time_passwords WHERE user_id = $1 ORDER BY id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn delete_one_time_passwords(pool: &PgPool, user_id: i64) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query("DELETE FROM public.one_time_passwords WHERE user_id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(r.rows_affected())
+}
+
+pub async fn insert_one_time_password(
+    pool: &PgPool,
+    user_id: i64,
+    code: &str,
+    now: NaiveDateTime,
+) -> Result<OneTimePasswordRow, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO public.one_time_passwords (user_id, code, used, created_at, updated_at)
+         VALUES ($1, $2, false, $3, $3)
+         RETURNING id, user_id, code, used",
+    )
+    .bind(user_id)
+    .bind(code)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// `user.otp_secret_key = nil; user.otp_communication_channel = nil; user.save!`
+pub async fn clear_user_mfa(
+    pool: &PgPool,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let r = sqlx::query(
+        "UPDATE public.users
+         SET otp_secret_key_enc = NULL, otp_secret_key_salt = NULL,
+             otp_communication_channel_id = NULL,
+             preferences = COALESCE(preferences, E'--- {}\n'),
+             updated_at = $2
+         WHERE id = $1
+           AND (otp_secret_key_enc IS NOT NULL OR otp_secret_key_salt IS NOT NULL OR otp_communication_channel_id IS NOT NULL)",
+    )
+    .bind(user_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() > 0)
+}
+
+pub async fn find_comm_channel_by_confirmation_code(
+    pool: &PgPool,
+    user_id: i64,
+    code: &str,
+) -> Result<Option<AuthCommChannelRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {CC_COLS} FROM public.communication_channels
+         WHERE user_id = $1 AND confirmation_code = $2
+         ORDER BY id ASC LIMIT 1"
+    ))
+    .bind(user_id)
+    .bind(code)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn exists_active_pseudonym_by_unique_id(
+    pool: &PgPool,
+    account_id: i64,
+    unique_id_normalized: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.pseudonyms
+                       WHERE account_id = $1 AND workflow_state = 'active'
+                         AND unique_id_normalized = $2)",
+    )
+    .bind(account_id)
+    .bind(unique_id_normalized)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn find_active_auth_provider_by_entity_and_issuer(
+    pool: &PgPool,
+    account_id: i64,
+    auth_type: &str,
+    entity_id: &str,
+    idp_entity_id: &str,
+) -> Result<Option<AuthProviderRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {AP_COLS} FROM public.authentication_providers
+         WHERE account_id = $1 AND workflow_state <> 'deleted' AND auth_type = $2
+           AND entity_id = $3 AND idp_entity_id = $4
+         ORDER BY position ASC NULLS LAST, id ASC LIMIT 1"
+    ))
+    .bind(account_id)
+    .bind(auth_type)
+    .bind(entity_id)
+    .bind(idp_entity_id)
+    .fetch_optional(pool)
+    .await
+}

@@ -456,3 +456,62 @@ pub async fn observee_validation(State(app): State<AppState>, req: Request) -> R
     })
     .await
 }
+
+/// `GET /login/saml_idp_discovery/{id}` (`Login::SamlIdpDiscoveryController#new`)
+pub async fn idp_discovery_with_id(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    run_web(app, req, move |ctx, parts, _params, origin| async move {
+        forbid_on_files_domain(&parts.headers)?;
+        if header_str(&parts.headers, "user-agent")
+            .is_some_and(|ua| ua.contains("ms-office") || ua.contains("Microsoft Office"))
+        {
+            return Err(Fallback("saml_idp_discovery ms office"));
+        }
+        let pool = ctx.app.db.default_pool();
+        let Some(pid) = crate::api::find::find_id(&id)? else {
+            return super::login::not_found_page(ctx, &parts).await;
+        };
+        let Some(ap) = db::find_active_auth_provider_by_id(pool, ctx.domain_root_account.id, pid)
+            .await
+            .map_err(crate::api::raised::db_err)?
+            .filter(|ap| ap.auth_type.as_deref() == Some("saml_idp_discovery"))
+        else {
+            return super::login::not_found_page(ctx, &parts).await;
+        };
+        let Some(base_url) = ap.log_in_url.as_deref().filter(|u| !u.is_empty()) else {
+            return Err(Fallback::raised("URI::InvalidURIError", "bad URI(is not URI?): nil".into()));
+        };
+        let (entity_id, _, _) = resolve_entity_id_and_hosts(&ctx, &parts.headers, false).await?;
+        let return_url = format!("{origin}/login/saml");
+        let (before_frag, frag) = match base_url.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (base_url, None),
+        };
+        let (path_part, existing_q) = match before_frag.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (before_frag, None),
+        };
+        let mut pairs: Vec<(String, String)> = match existing_q {
+            Some(q) if !q.is_empty() => form_urlencoded::parse(q.as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        pairs.push(("entityID".into(), entity_id));
+        pairs.push(("return".into(), return_url));
+        let qs: String = pairs
+            .iter()
+            .map(|(k, v)| format!("{}={}", cgi_escape(k), cgi_escape(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let target = match frag {
+            Some(f) => format!("{path_part}?{qs}#{f}"),
+            None => format!("{path_part}?{qs}"),
+        };
+        Ok(super::login_redirect::cache_buster(false, redirect::found(&target)))
+    })
+    .await
+}

@@ -1652,3 +1652,381 @@ async fn destroy_web_inner(
     .await
 }
 
+// ============================================================================
+// Unregistered PseudonymsController web routes:
+// - GET /profile/pseudonyms/{new, {id}, {id}/edit}
+// - GET /users/{user_id}/pseudonyms/{new, {id}, {id}/edit}
+// - GET /pseudonyms/{pseudonym_id}/change_password/{nonce}
+// ============================================================================
+
+pub async fn new_web(State(app): State<AppState>, req: Request) -> Response {
+    super::login::run_web(app, req, |ctx, parts, _params, origin| {
+        no_template_web_action(ctx, parts, origin, false)
+    })
+    .await
+}
+
+pub async fn show_or_edit_web(State(app): State<AppState>, req: Request) -> Response {
+    super::login::run_web(app, req, |ctx, parts, _params, origin| {
+        no_template_web_action(ctx, parts, origin, true)
+    })
+    .await
+}
+
+async fn no_template_web_action(
+    ctx: crate::ctx::Ctx,
+    parts: axum::http::request::Parts,
+    origin: String,
+    reject_student_view: bool,
+) -> Outcome {
+    use axum::http::{HeaderValue, header};
+    use axum::response::IntoResponse;
+    let xhr = parts
+        .headers
+        .get("x-requested-with")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+    let wants_json = parts.uri.path().ends_with(".json")
+        || xhr
+        || parts
+            .headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/json") && !a.contains("text/html"));
+    let Some(login) = ctx.login.as_ref() else {
+        if wants_json {
+            let mut res = ApiError::Unauthenticated.render(crate::api::Encoding::default());
+            if !parts.uri.path().starts_with("/api/") {
+                res.headers_mut().remove(header::WWW_AUTHENTICATE);
+            }
+            return Ok(res);
+        }
+        let mut res = redirect::found(&format!("{origin}/login"));
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        let key = &ctx.app.cookie_key;
+        let now_ts = ctx.clock.now().timestamp();
+        let mut sess = super::session_cookie::SessionHash::from_headers_with_expiry(
+            key,
+            &parts.headers,
+            now_ts,
+            ctx.session_expire_after,
+        );
+        let fullpath = parts
+            .uri
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or_else(|| parts.uri.path());
+        sess.set_str("return_to", &format!("{origin}{fullpath}"));
+        sess.flash_keep_set("warning", "You must be logged in to access this page");
+        let sid = sess.ensure_session_id();
+        if let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
+            rc.load_session_id(&sid);
+        }
+        let (_, csrf) = super::session_cookie::fresh_csrf_cookie();
+        res.headers_mut().append(header::SET_COOKIE, csrf);
+        res.headers_mut()
+            .append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+        return Ok(res);
+    };
+    if reject_student_view {
+        let pool = ctx.app.db.default_pool();
+        let is_fake = db::user_is_fake_student(pool, login.user.id)
+            .await
+            .map_err(crate::api::raised::db_err)?;
+        if is_fake {
+            if wants_json {
+                let locale = crate::api::locale::infer(&ctx, crate::api::locale::Context::None).await?;
+                let msg = crate::i18n::t(
+                    locale.as_str(),
+                    "application.errors.student_view_unauthorized",
+                    "You cannot access this functionality in student view.",
+                    &[],
+                );
+                let mut res = crate::api::Encoding::default().render(
+                    StatusCode::UNAUTHORIZED,
+                    json!({ "status": "unauthorized", "errors": [{ "message": msg }] }),
+                );
+                res.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                return Ok(res);
+            }
+            let page_req = crate::page::Req::from_parts(ctx.clone(), &parts);
+            let shell = crate::page::Shell::load(&page_req).await?;
+            let msg = crate::i18n::t(
+                shell.locale.as_str(),
+                "application.errors.student_view_unauthorized",
+                "You cannot access this functionality in student view.",
+                &[],
+            );
+            let mut res = crate::routes::groups_collab::pages::render_unauthorized_message(
+                &page_req,
+                &shell,
+                &parts.headers,
+                &msg,
+            )
+            .await?;
+            res.headers_mut().remove(header::PRAGMA);
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            return Ok(res);
+        }
+    }
+    if wants_json {
+        let mut res = StatusCode::NO_CONTENT.into_response();
+        res.headers_mut().remove(header::CONTENT_TYPE);
+        return Ok(super::login_redirect::cache_buster(xhr, res));
+    }
+    // No HTML template exists for pseudonyms#{show,edit,new}: Rails answers 406 Page Error
+    let mut page_req = crate::page::Req::from_parts(ctx.clone(), &parts);
+    let shell = crate::page::Shell::load(&page_req).await?;
+    crate::page::error_pages::render_not_acceptable(
+        &mut page_req,
+        Some(&shell),
+        &parts.headers,
+        crate::page::error_pages::NotFound::default(),
+    )
+    .await
+}
+
+pub async fn confirm_change_password(
+    State(app): State<AppState>,
+    Path((pseudonym_id, nonce)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    super::login::run_web(app, req, move |ctx, parts, _params, origin| {
+        confirm_change_password_action(ctx, parts, origin, pseudonym_id, nonce)
+    })
+    .await
+}
+
+fn account_password_policy_json(settings: Option<&str>) -> Value {
+    let mut map = Map::new();
+    map.insert("minimum_character_length".into(), json!("8"));
+    map.insert("maximum_login_attempts".into(), json!("10"));
+    if let Some(raw) = settings
+        && let Ok(Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries)) = yaml::decode(raw)
+    {
+        for (k, v) in entries {
+            if matches!(&k, Yaml::Symbol(s) | Yaml::Str(s) if s == "password_policy")
+                && let Ok(Value::Object(extra)) = v.as_json()
+            {
+                map.extend(extra);
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+async fn confirm_change_password_action(
+    ctx: crate::ctx::Ctx,
+    parts: axum::http::request::Parts,
+    origin: String,
+    pseudonym_id_raw: String,
+    nonce: String,
+) -> Outcome {
+    use axum::http::header;
+    let pool = ctx.app.db.default_pool();
+    let Some(pid) = crate::api::find::find_id(&pseudonym_id_raw)? else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let Some(ps) = db::find_pseudonym_by_id(pool, pid)
+        .await
+        .map_err(crate::api::raised::db_err)?
+    else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let Some(user) = db::find_user(pool, ps.user_id)
+        .await
+        .map_err(crate::api::raised::db_err)?
+    else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let managed = if let Some(ap_id) = ps.authentication_provider_id {
+        match db::find_auth_provider_by_id_any(pool, ap_id)
+            .await
+            .map_err(crate::api::raised::db_err)?
+        {
+            Some(ap) => ap.auth_type.as_deref() != Some("canvas"),
+            None => false,
+        }
+    } else if ps.sis_user_id.as_deref().is_some_and(|s| !s.is_empty()) {
+        db::account_has_non_canvas_auth(pool, ps.account_id)
+            .await
+            .map_err(crate::api::raised::db_err)?
+    } else {
+        false
+    };
+    let cc = if managed {
+        None
+    } else {
+        db::find_comm_channel_by_confirmation_code(pool, ps.user_id, &nonce)
+            .await
+            .map_err(crate::api::raised::db_err)?
+    };
+    let now = ctx.clock.now_naive();
+    let redirect_flash = |msg: &str| {
+        let key = &ctx.app.cookie_key;
+        let now_ts = ctx.clock.now().timestamp();
+        let mut sess = super::session_cookie::SessionHash::from_headers_with_expiry(
+            key,
+            &parts.headers,
+            now_ts,
+            ctx.session_expire_after,
+        );
+        let flash = super::session_cookie::marshal_hash(vec![
+            ("discard", super::session_cookie::SessionVal::Array(Vec::new())),
+            (
+                "flashes",
+                super::session_cookie::marshal_hash(vec![(
+                    "error",
+                    super::session_cookie::SessionVal::str_utf8(msg),
+                )]),
+            ),
+        ]);
+        sess.set("flash", flash);
+        let sid = sess.ensure_session_id();
+        if let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
+            rc.load_session_id(&sid);
+        }
+        let mut res = redirect::found(&format!("{origin}/login/canvas"));
+        let (_, csrf) = super::session_cookie::fresh_csrf_cookie();
+        res.headers_mut().append(header::SET_COOKIE, csrf);
+        res.headers_mut()
+            .append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+        let xhr = parts
+            .headers
+            .get("x-requested-with")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+        Ok(super::login_redirect::cache_buster(xhr, res))
+    };
+
+    let Some(cc) = cc.filter(|c| c.path_type == "email") else {
+        let locale = crate::api::locale::infer(&ctx, crate::api::locale::Context::None).await?;
+        let msg = crate::i18n::t(
+            locale.as_str(),
+            "pseudonyms.errors.cant_change_password",
+            "Cannot change the password for that login, or login does not exist",
+            &[],
+        );
+        return redirect_flash(&msg);
+    };
+    if cc.confirmation_code_expires_at.is_some_and(|exp| exp <= now) {
+        let locale = crate::api::locale::infer(&ctx, crate::api::locale::Context::None).await?;
+        let msg = crate::i18n::t_inferred(
+            &locale,
+            "The link you used has expired. Click \"Forgot Password?\" to get a new reset-password link.",
+            &[],
+        );
+        return redirect_flash(&msg);
+    }
+
+    let root_row = db::find_account(pool, ctx.domain_root_account.id)
+        .await
+        .map_err(crate::api::raised::db_err)?;
+    let root_policy = account_password_policy_json(root_row.as_ref().and_then(|a| a.settings.as_deref()));
+
+    // `@password_pseudonyms`: active pseudonyms whose account allows canvas auth
+    let user_pseudonyms = db::list_pseudonyms_for_user(pool, user.id)
+        .await
+        .map_err(crate::api::raised::db_err)?;
+    let mut password_policies = Map::new();
+    for up in &user_pseudonyms {
+        if up.workflow_state != "active" {
+            continue;
+        }
+        let acct = db::find_account(pool, up.account_id)
+            .await
+            .map_err(crate::api::raised::db_err)?;
+        let has_canvas = db::find_active_auth_provider_by_type(pool, up.account_id, "canvas")
+            .await
+            .map_err(crate::api::raised::db_err)?
+            .is_some();
+        let has_any_other = db::account_has_non_canvas_auth(pool, up.account_id)
+            .await
+            .map_err(crate::api::raised::db_err)?;
+        if !has_canvas && has_any_other {
+            continue;
+        }
+        let disp = acct
+            .as_ref()
+            .and_then(|a| a.name.as_deref())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("Canvas");
+        let pol = account_password_policy_json(acct.as_ref().and_then(|a| a.settings.as_deref()));
+        password_policies.insert(
+            up.id.to_string(),
+            json!({
+                "pseudonym": {
+                    "unique_id": up.unique_id,
+                    "account_display_name": disp,
+                },
+                "policy": pol,
+            }),
+        );
+    }
+
+    let page_req = crate::page::Req::from_parts(ctx.clone(), &parts);
+    let shell = match ctx.login {
+        Some(_) => crate::page::Shell::load(&page_req).await?,
+        None => crate::page::Shell::load_anonymous(&page_req).await?,
+    };
+    let l = shell.locale.as_str();
+    let title = crate::i18n::t(l, "pseudonyms.confirm_change_password.page_title", "Change Password", &[]);
+    let loading = crate::page::nav::esc(&crate::i18n::t(
+        l,
+        "pseudonyms.confirm_change_password.confirm_change_password.loading",
+        "Loading...",
+        &[],
+    ));
+    let mut env = Map::new();
+    env.insert("PASSWORD_POLICY".into(), root_policy);
+    env.insert("PASSWORD_POLICIES".into(), Value::Object(password_policies));
+    env.insert(
+        "CC".into(),
+        json!({
+            "confirmation_code": cc.confirmation_code,
+            "path": cc.path,
+        }),
+    );
+    env.insert(
+        "PSEUDONYM".into(),
+        json!({
+            "id": ps.id,
+            "user_name": user.name,
+        }),
+    );
+    let content = format!(
+        "<div id=\"confirm_change_password_mount_point\" style=\"position: fixed; inset:0; display: grid; place-items: center;\">\n  <span>{loading}</span>\n</div>"
+    );
+    let page = crate::page::Page {
+        title: Some(title),
+        js_bundles: vec!["change_password"],
+        no_headers: true,
+        env,
+        content,
+        ..crate::page::Page::default()
+    };
+    let mut res = crate::page::render(&page_req, &shell, page).await?;
+    let key = &ctx.app.cookie_key;
+    let now_ts = ctx.clock.now().timestamp();
+    let mut sess = super::session_cookie::SessionHash::from_headers_with_expiry(
+        key,
+        &parts.headers,
+        now_ts,
+        ctx.session_expire_after,
+    );
+    let sid = sess.ensure_session_id();
+    if let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
+        rc.load_session_id(&sid);
+    }
+    let (_, csrf) = super::session_cookie::fresh_csrf_cookie();
+    res.headers_mut().append(header::SET_COOKIE, csrf);
+    res.headers_mut()
+        .append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    let xhr = parts
+        .headers
+        .get("x-requested-with")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+    Ok(super::login_redirect::cache_buster(xhr, res))
+}
+

@@ -19,6 +19,30 @@ pub async fn find(pool: &PgPool, id: i64) -> Result<Option<DeveloperKey>, sqlx::
     .await
 }
 
+pub async fn allowed_audiences(pool: &PgPool, id: i64) -> Result<Vec<String>, sqlx::Error> {
+    let row: Option<Vec<String>> = sqlx::query_scalar(
+        "SELECT allowed_audiences FROM public.developer_keys WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.unwrap_or_default())
+}
+
+pub async fn find_context_id_by_uuid(
+    pool: &PgPool,
+    context_type: &str,
+    uuid: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    let sql = match context_type {
+        "Course" => "SELECT id FROM public.courses WHERE uuid = $1 ORDER BY id LIMIT 1",
+        "User" => "SELECT id FROM public.users WHERE uuid = $1 ORDER BY id LIMIT 1",
+        "Account" => "SELECT id FROM public.accounts WHERE uuid = $1 ORDER BY id LIMIT 1",
+        _ => return Ok(None),
+    };
+    sqlx::query_scalar(sql).bind(uuid).fetch_optional(pool).await
+}
+
 #[derive(Clone, Debug, FromRow, PartialEq, Eq)]
 pub struct InstAccessKey {
     pub id: i64,

@@ -5,7 +5,8 @@
 use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use sha1::{Digest, Sha1};
+pub use sha1::Sha1;
+use sha1::Digest;
 
 fn cipher_key(key: &str, encryption_key: &str) -> [u8; 32] {
     let hex: String = Sha1::digest(format!("{key}_{encryption_key}").as_bytes())
@@ -82,6 +83,11 @@ pub fn decrypt_password(secret: &str, salt: &str, key: &str, encryption_keys: &[
             .ok()?;
         String::from_utf8(pt).ok()
     })
+}
+
+/// AES-128-CBC with PKCS#7 padding (used by JWE `A128CBC-HS256`).
+pub fn aes128_cbc_pkcs7_encrypt(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
+    cbc::Encryptor::<aes::Aes128>::new(key.into(), iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plaintext)
 }
 
 #[cfg(test)]

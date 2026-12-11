@@ -33,7 +33,13 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/register/{nonce}", ported(get(confirm_get).post(confirm_post)))
         .route("/pseudonyms/{id}/register/{nonce}", ported(get(confirm_pseudonym_get)))
-        .route("/pseudonyms/{id}/change_password/{nonce}", ported(axum::routing::post(password_reset::change_password)))
+        .route(
+            "/pseudonyms/{id}/change_password/{nonce}",
+            ported(
+                get(super::auth::confirm_change_password)
+                    .post(password_reset::change_password),
+            ),
+        )
         .route("/simple_response.json", ported(get(public::simple_response)))
         .route("/graphiql", ported(get(public::graphiql)))
         .route("/feeds/announcements/{feed_code}", ported(get(feeds::announcements_feed)))

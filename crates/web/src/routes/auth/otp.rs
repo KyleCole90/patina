@@ -230,9 +230,26 @@ pub(crate) async fn pending_otp(ctx: &crate::ctx::Ctx, parts: &axum::http::reque
         local: ctx.app.test_mode,
     };
     let root = canvas_flags::Target::account(&env, ctx.domain_root_account.id).await?;
-    // a JSON request's answer under the new login UI
-    if env.feature_enabled(&root, "login_registration_ui_identity").await? {
-        return Err(Fallback("check_pending_otp with login_registration_ui_identity"));
+    let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok());
+    let is_json = parts.uri.path().starts_with("/api/")
+        || parts.uri.path().ends_with(".json")
+        || h("accept").is_some_and(|a| a.contains("application/json") && !a.contains("text/html"));
+    // `if request.format.json? && @domain_root_account.feature_enabled?(:login_registration_ui_identity)`
+    if is_json && env.feature_enabled(&root, "login_registration_ui_identity").await? {
+        if let Some(pv) = &ctx.page_view {
+            pv.disable();
+        }
+        let locale = crate::api::locale::infer(ctx, crate::api::locale::Context::None).await?;
+        let msg = crate::i18n::t_inferred(
+            &locale,
+            "Verification required. Please complete multi-factor authentication by entering the code sent to your device.",
+            &[],
+        );
+        let mut res = crate::api::Encoding::default()
+            .render(StatusCode::FORBIDDEN, serde_json::json!({ "message": msg }));
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+        return Ok(res);
     }
     // the flash sweep needs the action's after_actions
     if ctx.session.as_ref().is_some_and(|s| s.flash.is_some()) {
@@ -241,7 +258,6 @@ pub(crate) async fn pending_otp(ctx: &crate::ctx::Ctx, parts: &axum::http::reque
     if let Some(pv) = &ctx.page_view {
         pv.disable();
     }
-    let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok());
     let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
     let mut res = if xhr {
         let locale = crate::api::locale::infer(ctx, crate::api::locale::Context::None).await?;

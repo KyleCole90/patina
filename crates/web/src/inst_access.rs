@@ -38,8 +38,31 @@ enum ServiceKey {
 #[derive(Clone, Debug)]
 struct InstAccessConfig {
     signing_key: RsaPublicKey,
+    signing_private_key: Option<RsaPrivateKey>,
+    encryption_key: Option<RsaPublicKey>,
     issuers: Vec<String>,
     service_jwks: HashMap<String, ServiceKey>,
+}
+
+/// Parameters for `InstAccess::Token.for_user` (`InstAccessTokensController#create`).
+pub struct MintParams<'a> {
+    pub user_uuid: &'a str,
+    pub account_uuid: &'a str,
+    pub canvas_domain: &'a str,
+    pub real_user_uuid: Option<&'a str>,
+    pub real_user_shard_id: Option<i64>,
+    pub user_global_id: i64,
+    pub real_user_global_id: Option<i64>,
+    pub region: Option<&'a str>,
+    pub now: i64,
+    pub unencrypted: bool,
+}
+
+/// Errors raised by `InstAccess::Token.for_user` / `#to_token_string`.
+#[derive(Debug)]
+pub enum MintError {
+    Config(&'static str),
+    Argument(&'static str),
 }
 
 /// Verified InstAccess token claims (`InstAccess::Token`).
@@ -161,7 +184,16 @@ async fn build_config(pool: Option<&PgPool>, test_mode: bool) -> Option<InstAcce
     let raw_key_b64 = conf["private_key"].as_str()?;
     let decoded_pem = decode_base64_relaxed(raw_key_b64)?;
     let pem_str = std::str::from_utf8(&decoded_pem).ok()?;
-    let signing_key = parse_rsa_public_from_pem(pem_str)?;
+    let signing_private_key = parse_rsa_private_from_pem(pem_str);
+    let signing_key = signing_private_key
+        .as_ref()
+        .map(RsaPrivateKey::to_public_key)
+        .or_else(|| parse_rsa_public_from_pem(pem_str))?;
+    let encryption_key = conf["encryption_public_key"]
+        .as_str()
+        .and_then(decode_base64_relaxed)
+        .and_then(|b| std::str::from_utf8(&b).ok().map(str::to_string))
+        .and_then(|s| parse_rsa_public_from_pem(&s));
 
     let mut merged_keys: Vec<(String, Yaml)> = Vec::new();
     if let Some(dyn_yml) = dynamic_settings::find(None)
@@ -220,9 +252,154 @@ async fn build_config(pool: Option<&PgPool>, test_mode: bool) -> Option<InstAcce
 
     Some(InstAccessConfig {
         signing_key,
+        signing_private_key,
+        encryption_key,
         issuers,
         service_jwks,
     })
+}
+
+fn parse_rsa_private_from_pem(pem: &str) -> Option<RsaPrivateKey> {
+    let mut b64 = String::new();
+    let mut in_body = false;
+    let mut header_kind = "";
+    for line in pem.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("-----BEGIN ") {
+            in_body = true;
+            header_kind = rest.trim_end_matches('-').trim();
+        } else if t.starts_with("-----END ") {
+            break;
+        } else if in_body {
+            b64.push_str(t);
+        }
+    }
+    let der = base64::engine::general_purpose::STANDARD.decode(&b64).ok()?;
+    match header_kind {
+        "RSA PRIVATE KEY" => RsaPrivateKey::from_pkcs1_der(&der).ok(),
+        "PRIVATE KEY" => RsaPrivateKey::from_pkcs8_der(&der).ok(),
+        _ => RsaPrivateKey::from_pkcs1_der(&der)
+            .or_else(|_| RsaPrivateKey::from_pkcs8_der(&der))
+            .ok(),
+    }
+}
+
+/// `InstAccess::Token.for_user(...).to_token_string` (or `to_unencrypted_token_string`).
+pub(crate) async fn mint_token(
+    pool: Option<&PgPool>,
+    test_mode: bool,
+    p: &MintParams<'_>,
+) -> Result<String, MintError> {
+    if p.user_uuid.trim().is_empty() || p.account_uuid.trim().is_empty() {
+        return Err(MintError::Argument("Must provide user uuid and account uuid"));
+    }
+    let Some(cfg) = load_config(pool, test_mode).await else {
+        return Err(MintError::Config("InstAccess is not configured!"));
+    };
+    let Some(priv_key) = cfg.signing_private_key.as_ref() else {
+        return Err(MintError::Config("Private signing key needed to produce tokens"));
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("iss".into(), json!(DEFAULT_ISSUER));
+    payload.insert("jti".into(), json!(crate::page::services_jwt::random_uuid_v4()));
+    payload.insert("iat".into(), json!(p.now));
+    payload.insert("exp".into(), json!(p.now + 3600));
+    payload.insert("sub".into(), json!(p.user_uuid));
+    payload.insert("acct".into(), json!(p.account_uuid));
+    payload.insert("canvas_domain".into(), json!(p.canvas_domain));
+    if let Some(masq) = p.real_user_uuid {
+        payload.insert("masq_sub".into(), json!(masq));
+    }
+    if let Some(shard) = p.real_user_shard_id {
+        payload.insert("masq_shard".into(), json!(shard));
+    }
+    payload.insert("debug_user_global_id".into(), json!(p.user_global_id.to_string()));
+    if let Some(rgid) = p.real_user_global_id {
+        payload.insert("debug_masq_global_id".into(), json!(rgid.to_string()));
+    }
+    if let Some(region) = p.region {
+        payload.insert("region".into(), json!(region));
+    }
+    let jws = sign_rs256_jws(&Value::Object(payload), priv_key, None)
+        .map_err(|_| MintError::Config("Private signing key needed to produce tokens"))?;
+    if p.unencrypted {
+        return Ok(jws);
+    }
+    let Some(enc_key) = cfg.encryption_key.as_ref() else {
+        return Err(MintError::Config("Encryption key is not configured"));
+    };
+    encrypt_rsa_oaep_a128cbc_hs256(enc_key, jws.as_bytes())
+        .map_err(|_| MintError::Config("Encryption key is not configured"))
+}
+
+struct OsRng;
+
+impl rsa::rand_core::RngCore for OsRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        self.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        getrandom::fill(dest).expect("OS randomness");
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rsa::rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl rsa::rand_core::CryptoRng for OsRng {}
+
+pub(crate) fn sign_rs256_jws(
+    payload: &Value,
+    priv_key: &RsaPrivateKey,
+    kid: Option<&str>,
+) -> Result<String, rsa::Error> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let hdr = match kid {
+        Some(k) => json!({ "typ": "JWT", "alg": "RS256", "kid": k }),
+        None => json!({ "typ": "JWT", "alg": "RS256" }),
+    };
+    let head = URL_SAFE_NO_PAD.encode(hdr.to_string().as_bytes());
+    let body = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
+    let signing_input = format!("{head}.{body}");
+    let digest = Sha256::digest(signing_input.as_bytes());
+    let sig = priv_key.sign(Pkcs1v15Sign::new::<Sha256>(), &digest)?;
+    Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig)))
+}
+
+fn encrypt_rsa_oaep_a128cbc_hs256(enc_key: &RsaPublicKey, plaintext: &[u8]) -> Result<String, rsa::Error> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let protected = URL_SAFE_NO_PAD.encode(br#"{"alg":"RSA-OAEP","enc":"A128CBC-HS256"}"#);
+    let mut cek = [0u8; 32];
+    let mut iv = [0u8; 16];
+    getrandom::fill(&mut cek).expect("OS randomness");
+    getrandom::fill(&mut iv).expect("OS randomness");
+    let encrypted_key = enc_key.encrypt(&mut OsRng, rsa::Oaep::new::<canvas_core::security::Sha1>(), &cek)?;
+    let enc_key_16: [u8; 16] = cek[16..32].try_into().expect("16 bytes");
+    let mac_key_16: [u8; 16] = cek[0..16].try_into().expect("16 bytes");
+    let ciphertext = canvas_core::security::aes128_cbc_pkcs7_encrypt(&enc_key_16, &iv, plaintext);
+    let al = ((protected.len() as u64) * 8).to_be_bytes();
+    let mut mac = Hmac::<Sha256>::new_from_slice(&mac_key_16).expect("any key length");
+    mac.update(protected.as_bytes());
+    mac.update(&iv);
+    mac.update(&ciphertext);
+    mac.update(&al);
+    let tag_full = mac.finalize().into_bytes();
+    let tag = &tag_full[..16];
+    Ok(format!(
+        "{protected}.{}.{}.{}.{}",
+        URL_SAFE_NO_PAD.encode(encrypted_key),
+        URL_SAFE_NO_PAD.encode(iv),
+        URL_SAFE_NO_PAD.encode(ciphertext),
+        URL_SAFE_NO_PAD.encode(tag),
+    ))
 }
 
 fn decode_base64_relaxed(s: &str) -> Option<Vec<u8>> {
@@ -637,6 +814,8 @@ mod tests {
         );
         let cfg = InstAccessConfig {
             signing_key: pub_key,
+            signing_private_key: Some(priv_key.clone()),
+            encryption_key: None,
             issuers: vec!["quiz-api.instructure.com".into()],
             service_jwks,
         };

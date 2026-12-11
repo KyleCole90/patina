@@ -14,6 +14,7 @@ mod cc_extra;
 mod communication_channels;
 mod sns;
 pub mod crypto;
+mod jwts;
 mod ldap_wire;
 mod login;
 pub(crate) use login::{LoginError, audit_login_registry, check_require_acceptance_of_terms};
@@ -22,10 +23,11 @@ mod login_pages;
 mod oauth2;
 mod oidc;
 pub(crate) mod otp;
+mod otp_extra;
 mod provider_debugging;
 mod providers;
 mod pseudonyms;
-pub(crate) use pseudonyms::validate_password_policy;
+pub(crate) use pseudonyms::{confirm_change_password, validate_password_policy};
 pub mod redis_client;
 mod saml;
 pub mod session_cookie;
@@ -190,21 +192,33 @@ pub fn routes() -> Router<AppState> {
             ported(get(pseudonyms::forgot_password_web).post(pseudonyms::forgot_password_web)),
         )
         .route("/profile/pseudonyms", ported(post(pseudonyms::create_profile_web)))
+        .route("/profile/pseudonyms/new", ported(get(pseudonyms::new_web)))
         .route(
             "/profile/pseudonyms/{id}",
             ported(
-                put(pseudonyms::update_profile_web)
+                get(pseudonyms::show_or_edit_web)
+                    .put(pseudonyms::update_profile_web)
                     .patch(pseudonyms::update_profile_web)
                     .delete(pseudonyms::destroy_profile_web),
             ),
         )
         .route(
+            "/profile/pseudonyms/{id}/edit",
+            ported(get(pseudonyms::show_or_edit_web)),
+        )
+        .route("/users/{user_id}/pseudonyms/new", ported(get(pseudonyms::new_web)))
+        .route(
             "/users/{user_id}/pseudonyms/{id}",
             ported(
-                put(pseudonyms::update_user_web)
+                get(pseudonyms::show_or_edit_web)
+                    .put(pseudonyms::update_user_web)
                     .patch(pseudonyms::update_user_web)
                     .delete(pseudonyms::destroy_user_web),
             ),
+        )
+        .route(
+            "/users/{user_id}/pseudonyms/{id}/edit",
+            ported(get(pseudonyms::show_or_edit_web)),
         )
         // ---- LoginController & Login::CanvasController ----
         .route("/accounts/{account_id}/test_ldap_connections", ported(get(providers::test_ldap_connections)))
@@ -322,6 +336,54 @@ pub fn routes() -> Router<AppState> {
                 post(providers::web_post_sso_settings)
                     .put(providers::web_update_sso_settings),
             ),
+        )
+        // ---- LoginController#session_token (API alias), JwtsController#create, InstAccessTokensController#create ----
+        .route(
+            "/api/v1/login/session_token",
+            ported(get(session_token::session_token)),
+        )
+        .route(
+            "/api/v1/login/session_token.json",
+            ported(get(session_token::session_token)),
+        )
+        .route("/api/v1/jwts", ported(post(jwts::create)))
+        .route("/api/v1/jwts.json", ported(post(jwts::create)))
+        .route(
+            "/api/v1/inst_access_tokens",
+            ported(post(jwts::inst_access_token_create)),
+        )
+        .route(
+            "/api/v1/inst_access_tokens.json",
+            ported(post(jwts::inst_access_token_create)),
+        )
+        // ---- Medium-tier unregistered auth routes (OTP, CAS, OIDC/OAuth2, SAML IdP discovery, external observers) ----
+        .route("/login/otp/cancel", ported(delete(otp_extra::cancel_otp)))
+        .route("/login/otp/sms", ported(post(otp_extra::send_via_sms)))
+        .route("/users/{user_id}/mfa", ported(delete(otp_extra::destroy_mfa)))
+        .route(
+            "/users/self/otps",
+            ported(get(otp_extra::otps_index).delete(otp_extra::otps_destroy_all)),
+        )
+        .route(
+            "/login/cas/{id}",
+            ported(get(cas::new_with_id).post(cas::destroy_with_id)),
+        )
+        .route("/login/google/{id}", ported(get(oidc::google_new_with_id)))
+        .route("/login/microsoft/{id}", ported(get(oidc::microsoft_new_with_id)))
+        .route("/login/clever/{id}", ported(get(oidc::clever_new_with_id)))
+        .route("/login/clever/callback", ported(get(oidc::clever_callback)))
+        .route("/login/oauth/callback", ported(get(otp_extra::oauth1_callback)))
+        .route(
+            "/login/openid_connect/logout",
+            ported(post(oidc::backchannel_logout)),
+        )
+        .route(
+            "/login/saml_idp_discovery/{id}",
+            ported(get(saml::idp_discovery_with_id)),
+        )
+        .route(
+            "/external_auth_observers/redirect_login",
+            ported(post(otp_extra::external_auth_observer_redirect_login)),
         )
 }
 

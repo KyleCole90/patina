@@ -634,7 +634,8 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     }
     let cost = used.user * s.cpu_cost_weight
         + used.db * s.db_cost_weight
-        + if used.http > 0.0 { used.http * s.canvas_http_cost_weight } else { 0.0 };
+        + if used.http > 0.0 { used.http * s.canvas_http_cost_weight } else { 0.0 }
+        + used.extra;
     if let Some(r) = reservation
         && r.take()
         && let Some(c) = increment(&app, &r.0.key, cost - up_front, now_f(&clock), &l).await
@@ -693,6 +694,15 @@ impl Reservation {
     }
 }
 
+tokio::task_local! {
+    static EXTRA_COST: std::cell::Cell<f64>;
+}
+
+/// `ApplicationController#increment_request_cost(amount)`.
+pub(crate) fn increment_request_cost(amount: f64) {
+    let _ = EXTRA_COST.try_with(|c| c.set(c.get() + amount));
+}
+
 /// What a request used: its task's user and system CPU seconds, and the
 /// seconds its SQL and outbound HTTP calls took.
 #[derive(Default, Clone, Copy)]
@@ -701,17 +711,23 @@ struct Used {
     system: f64,
     db: f64,
     http: f64,
+    extra: f64,
 }
 
 impl Used {
     async fn measure(f: impl std::future::Future<Output = Response> + Send + 'static) -> (Response, Used) {
         let mut timed = CpuTimed { inner: Box::pin(f), user: 0.0, system: 0.0 };
-        let ((res, (user, system)), t) = canvas_db::query_time::scope(async move {
-            let res = (&mut timed).await;
-            (res, (timed.user, timed.system))
+        let (((res, (user, system)), extra), t) = canvas_db::query_time::scope(async move {
+            EXTRA_COST
+                .scope(std::cell::Cell::new(0.0), async move {
+                    let res = (&mut timed).await;
+                    let extra = EXTRA_COST.with(|c| c.get());
+                    ((res, (timed.user, timed.system)), extra)
+                })
+                .await
         })
         .await;
-        (res, Used { user, system, db: t.db, http: t.http })
+        (res, Used { user, system, db: t.db, http: t.http, extra })
     }
 }
 

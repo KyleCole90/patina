@@ -21,6 +21,54 @@ pub fn encode_services_jwt(
     encode_services_jwt_with_iv(payload, signing_secret, encryption_secret, environment, &iv)
 }
 
+/// HS256 compact JWS (`{"typ":"JWT","alg":"HS256"}`).
+pub fn sign_hs256_jws(payload: &Value, signing_secret: &[u8]) -> String {
+    let jws_head = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
+    let jws_body = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
+    let signing_input = format!("{jws_head}.{jws_body}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(signing_secret).expect("any key length");
+    mac.update(signing_input.as_bytes());
+    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("{signing_input}.{sig}")
+}
+
+/// Wraps a signed JWS in Canvas's direct AES-256-GCM compact JWE and
+/// standard-base64 encodes it (`CanvasSecurity.base64_encode`).
+pub fn encrypt_jws_to_services_jwt(
+    jws: &str,
+    encryption_secret: &[u8; 32],
+    environment: Option<&str>,
+) -> String {
+    let mut iv = [0u8; 12];
+    getrandom::fill(&mut iv).expect("OS randomness");
+    encrypt_jws_with_iv(jws, encryption_secret, environment, &iv)
+}
+
+/// Standard-base64 encodes an unencrypted JWS (`CanvasSecurity.base64_encode`).
+pub fn encode_unencrypted_jws(jws: &str) -> String {
+    STANDARD.encode(jws.as_bytes())
+}
+
+/// Parses an RSA private JWK stored in `services-jwt/jwk-present.json`.
+pub fn parse_private_rsa_jwk(jwk: &Map<String, Value>) -> Option<(rsa::RsaPrivateKey, Option<String>)> {
+    if jwk.get("kty").and_then(Value::as_str) != Some("RSA") {
+        return None;
+    }
+    let dec = |k: &str| {
+        let s = jwk.get(k)?.as_str()?;
+        let bytes = urlsafe_decode64(s.as_bytes())?;
+        Some(rsa::BigUint::from_bytes_be(&bytes))
+    };
+    let n = dec("n")?;
+    let e = dec("e")?;
+    let d = dec("d")?;
+    let p = dec("p")?;
+    let q = dec("q")?;
+    let key = rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q]).ok()?;
+    let kid = jwk.get("kid").and_then(Value::as_str).map(str::to_string);
+    Some((key, kid))
+}
+
 fn encode_services_jwt_with_iv(
     payload: &Value,
     signing_secret: &[u8],
@@ -28,15 +76,16 @@ fn encode_services_jwt_with_iv(
     environment: Option<&str>,
     iv: &[u8; 12],
 ) -> String {
-    // 1. JWS: HS256 over payload
-    let jws_head = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
-    let jws_body = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
-    let signing_input = format!("{jws_head}.{jws_body}");
-    let mut mac = Hmac::<Sha256>::new_from_slice(signing_secret).expect("any key length");
-    mac.update(signing_input.as_bytes());
-    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    let jws = format!("{signing_input}.{sig}");
+    let jws = sign_hs256_jws(payload, signing_secret);
+    encrypt_jws_with_iv(&jws, encryption_secret, environment, iv)
+}
 
+fn encrypt_jws_with_iv(
+    jws: &str,
+    encryption_secret: &[u8; 32],
+    environment: Option<&str>,
+    iv: &[u8; 12],
+) -> String {
     // 2. JWE: alg=dir, enc=A256GCM (+ environment when present)
     let jwe_header = match environment {
         Some(env) => json!({ "alg": "dir", "enc": "A256GCM", "environment": env }),

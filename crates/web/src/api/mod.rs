@@ -365,21 +365,19 @@ where
                             slot.note_interaction(params.get("page_view_token"), params.get("interaction_seconds"));
                         }
                         let anonymous = ctx.login.is_none().then(|| ctx.clone());
-                        // `check_pending_otp`; a write meets
-                        // `verify_authenticity_token` first
-                        if ctx.session.as_ref().is_some_and(|s| s.pending_otp) && parts.method == axum::http::Method::GET {
-                            return match crate::routes::auth::otp::pending_otp(&ctx, &parts).await {
-                                Ok(res) => res,
-                                Err(Fallback(why)) => {
-                                    proxy::forward_parts(&app, parts, Body::from(original.unwrap_or(bytes)), why).await
-                                }
-                            };
-                        }
                         match call(ctx, &parts, params, check_csrf) {
-                            Ok(Ok(c)) => match (handler(c).await, anonymous) {
-                                (Ok(res), Some(ctx)) => locale::anonymous_401(&ctx, parts.uri.path(), res).await,
-                                (other, _) => other,
-                            },
+                            Ok(Ok(c)) => {
+                                // `check_pending_otp` runs right after `verify_authenticity_token`
+                                // on every HTTP method (GET, POST, PUT, PATCH, DELETE).
+                                if c.ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
+                                    crate::routes::auth::otp::pending_otp(&c.ctx, &parts).await
+                                } else {
+                                    match (handler(c).await, anonymous) {
+                                        (Ok(res), Some(ctx)) => locale::anonymous_401(&ctx, parts.uri.path(), res).await,
+                                        (other, _) => other,
+                                    }
+                                }
+                            }
                             Ok(Err(resp)) => Ok(resp),
                             Err(f) => Err(f),
                         }
@@ -433,10 +431,6 @@ fn parse_params(parts: &Parts, body: &[u8], json: BodyKind) -> Result<Params, Fa
 }
 
 fn call(ctx: Ctx, parts: &Parts, params: Params, check_csrf: bool) -> Result<Result<Call, Response>, Fallback> {
-    // before_actions every API action runs that the port doesn't
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
-        return Err(Fallback("check_pending_otp"));
-    }
     let enc = Encoding::from_headers(&parts.headers);
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     // `verify_authenticity_token`: either token may match; for `/api/*`, Rails'

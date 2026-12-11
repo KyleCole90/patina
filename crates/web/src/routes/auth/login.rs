@@ -251,9 +251,6 @@ where
         }
         Err(e) => return e.into_response(),
     };
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
-        return proxy::forward_parts(&app, parts, Body::from(bytes), "check_pending_otp").await;
-    }
     let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
     if params.get("session_token").is_some() {
         return proxy::forward_parts(
@@ -286,6 +283,20 @@ where
     }
     if params.malformed() {
         return proxy::forward_parts(&app, parts, Body::from(bytes), "malformed params").await;
+    }
+    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
+        let csrf_ok = !ctx.csrf.checked
+            || matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD)
+            || [params.get("authenticity_token"), header_str(&parts.headers, "x-csrf-token")]
+                .iter()
+                .any(|t| ctx.csrf.accepts(*t));
+        if csrf_ok {
+            return match super::otp::pending_otp(&ctx, &parts).await {
+                Ok(res) => res,
+                Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
+            };
+        }
+        return crate::page::error_pages::invalid_authenticity(app, parts, bytes).await;
     }
 
     let scheme = parts
@@ -403,7 +414,54 @@ async fn login_new_action(
     }
 
     if params.get("needs_cookies") == Some("1") {
-        return Err(Fallback("login needs_cookies unauthorized page"));
+        let page_req = crate::page::Req::from_parts(ctx.clone(), &parts);
+        let shell = match ctx.login {
+            Some(_) => crate::page::Shell::load(&page_req).await?,
+            None => crate::page::Shell::load_anonymous(&page_req).await?,
+        };
+        let l = shell.locale.as_str();
+        let title = crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[]);
+        let heading = crate::page::nav::esc(&crate::i18n::t(
+            l,
+            "shared.unauthorized.headings.needs_cookies",
+            "Cookies Required",
+            &[],
+        ));
+        let body_msg = crate::page::nav::esc(&crate::i18n::t_inferred(
+            l,
+            "Please adjust your security preferences before continuing.",
+            &[],
+        ));
+        let content = format!(
+            "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/500_pageerror.svg\">\n      <h1>{heading}</h1>\n      <p>{body_msg}</p>\n</div>\n"
+        );
+        let mut body_classes = Vec::with_capacity(2);
+        if params.get("embedded").is_some() {
+            body_classes.push("embedded");
+        }
+        body_classes.push("full-width");
+        let page = crate::page::Page {
+            title: Some(format!("  {title}\n")),
+            body_classes,
+            content,
+            js_env_from_view: true,
+            ..crate::page::Page::default()
+        };
+        let mut res = crate::page::render(&page_req, &shell, page).await?;
+        *res.status_mut() = StatusCode::UNAUTHORIZED;
+        let key = &ctx.app.cookie_key;
+        let now_ts = ctx.clock.now().timestamp();
+        let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now_ts, ctx.session_expire_after);
+        let sid = sess.ensure_session_id();
+        if let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
+            rc.load_session_id(&sid);
+        }
+        let (_, csrf) = fresh_csrf_cookie();
+        res.headers_mut().append(header::SET_COOKIE, csrf);
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+        let is_xhr = header_str(&parts.headers, "x-requested-with")
+            .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+        return Ok(super::login_redirect::cache_buster(is_xhr, res));
     }
 
     let cookie_key = &ctx.app.cookie_key;

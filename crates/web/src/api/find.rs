@@ -24,10 +24,24 @@ enum Parsed {
     Column(String, String),
     /// `[nil, nil]`: the relation is `none`.
     Nothing,
-    /// A `hex:` value that isn't UTF-8: Rails binds raw bytes Rust can't.
+    /// A `hex:` value that isn't UTF-8: Rails binds raw bytes and Postgres raises `PG::Error`.
     Binary,
     /// 19 digits past i64: Rails raises `ActiveModel::RangeError` (a 500).
-    Overflow,
+    Overflow(String),
+}
+
+fn range_error(val: &str) -> Fallback {
+    Fallback::raised(
+        "ActiveModel::RangeError",
+        format!("{val} is out of range for ActiveModel::Type::Integer with limit 8 bytes"),
+    )
+}
+
+fn binary_hex_error() -> Fallback {
+    Fallback::raised(
+        "ActiveRecord::StatementInvalid",
+        "PG::Error: invalid multibyte character\n caused by invalid multibyte character\n".into(),
+    )
 }
 
 /// `String#strip`: ASCII whitespace and NUL.
@@ -70,7 +84,7 @@ fn sis_parse_id(raw: &str) -> Parsed {
     if !id.is_empty() && id.len() <= 19 && id.bytes().all(|b| b.is_ascii_digit()) {
         return match id.parse::<i64>() {
             Ok(n) => Parsed::Id((n < IDS_PER_SHARD).then_some(n)),
-            Err(_) => Parsed::Overflow,
+            Err(_) => Parsed::Overflow(id.to_string()),
         };
     }
     // UUID_REGEX = /\Auuid:([\w|-]{36,})\z/
@@ -98,8 +112,8 @@ pub async fn course_id_in(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64
     let (name, value) = match sis_parse_id(raw) {
         Parsed::Id(id) => return Ok(id),
         Parsed::Nothing => return Ok(None),
-        Parsed::Binary => return Err(Fallback("api_find with a binary hex id")),
-        Parsed::Overflow => return Err(Fallback("api_find id past i64")),
+        Parsed::Binary => return Err(binary_hex_error()),
+        Parsed::Overflow(v) => return Err(range_error(&v)),
         Parsed::Column(n, v) => (n, v),
     };
     let column = match name.as_str() {
@@ -143,8 +157,8 @@ pub async fn user_id(
     let (name, value) = match sis_parse_id(raw) {
         Parsed::Id(id) => return Ok(id),
         Parsed::Nothing => return Ok(None),
-        Parsed::Binary => return Err(UserFindError::Unported("api_find with a binary hex id")),
-        Parsed::Overflow => return Err(UserFindError::Unported("api_find id past i64")),
+        Parsed::Binary => return Err(UserFindError::BinaryHex),
+        Parsed::Overflow(v) => return Err(UserFindError::RangeError(v)),
         Parsed::Column(n, v) => (n, v),
     };
     let column = match name.as_str() {
@@ -164,14 +178,16 @@ pub async fn user_id(
 #[derive(Debug)]
 pub enum UserFindError {
     Db(canvas_db::Error),
-    Unported(&'static str),
+    BinaryHex,
+    RangeError(String),
 }
 
 impl From<UserFindError> for Fallback {
     fn from(e: UserFindError) -> Self {
         match e {
             UserFindError::Db(e) => db_err(e),
-            UserFindError::Unported(why) => Fallback(why),
+            UserFindError::BinaryHex => binary_hex_error(),
+            UserFindError::RangeError(v) => range_error(&v),
         }
     }
 }
@@ -180,13 +196,13 @@ impl From<UserFindError> for crate::ctx::CtxError {
     fn from(e: UserFindError) -> Self {
         match e {
             UserFindError::Db(db) => crate::ctx::CtxError::Db(db),
-            UserFindError::Unported(why) => crate::ctx::CtxError::Unsupported(why),
+            UserFindError::BinaryHex => crate::ctx::CtxError::Unsupported("api_find with a binary hex id"),
+            UserFindError::RangeError(_) => crate::ctx::CtxError::Unsupported("api_find id past i64"),
         }
     }
 }
 
-/// `api_find(Account, raw)`'s id (`Ok(None)`: `RecordNotFound`). `self` is
-/// the domain root account; `default` and `site_admin` still go to Rails.
+/// `api_find(Account, raw)`'s id (`Ok(None)`: `RecordNotFound`).
 pub async fn account_id(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64>, Fallback> {
     match raw {
         "self" => return Ok(Some(ctx.domain_root_account.id)),
@@ -206,8 +222,8 @@ async fn sis_table_id(ctx: &crate::ctx::Ctx, table: SisTable, raw: &str) -> Resu
     let (name, value) = match sis_parse_id(raw) {
         Parsed::Id(id) => return Ok(id),
         Parsed::Nothing => return Ok(None),
-        Parsed::Binary => return Err(Fallback("api_find with a binary hex id")),
-        Parsed::Overflow => return Err(Fallback("api_find id past i64")),
+        Parsed::Binary => return Err(binary_hex_error()),
+        Parsed::Overflow(v) => return Err(range_error(&v)),
         Parsed::Column(n, v) => (n, v),
     };
     let pool = ctx.app.db.default_pool();
@@ -221,8 +237,9 @@ async fn sis_table_id(ctx: &crate::ctx::Ctx, table: SisTable, raw: &str) -> Resu
 pub fn plain_id(raw: &str) -> Result<Option<i64>, Fallback> {
     match sis_parse_id(raw) {
         Parsed::Id(id) => Ok(id),
-        Parsed::Column(..) | Parsed::Binary => Err(Fallback("api_find with a sis id")),
-        Parsed::Overflow => Err(Fallback("api_find id past i64")),
+        Parsed::Column(..) => Err(Fallback("api_find with a sis id")),
+        Parsed::Binary => Err(binary_hex_error()),
+        Parsed::Overflow(v) => Err(range_error(&v)),
         Parsed::Nothing => Ok(None),
     }
 }
@@ -232,9 +249,11 @@ pub fn plain_id(raw: &str) -> Result<Option<i64>, Fallback> {
 /// and `"sis_course_id:x"` are all `RecordNotFound`). `Ok(None)` is the
 /// `RecordNotFound` no query can avoid; an id on another shard comes back
 /// whole and matches no row on a single shard, as in Rails. An id past i64
-/// is Rails' `ActiveModel::RangeError` 500, which goes to Rails.
+/// raises `ActiveModel::RangeError`.
 pub fn find_id(raw: &str) -> Result<Option<i64>, Fallback> {
-    integral_id(raw).map(|id| id.filter(|n| *n > 0))
+    integral_id(raw)
+        .map(|id| id.filter(|n| *n > 0))
+        .map_err(|v| range_error(&v))
 }
 
 /// `where(id: raw)`'s id (also `find_by(id: raw)` on a column that isn't
@@ -291,24 +310,23 @@ pub fn no_row(raw: &str) -> Option<i64> {
 }
 
 /// Switchman `integral_id_for` on a string (`\Z` allows one final newline).
-fn integral_id(raw: &str) -> Result<Option<i64>, Fallback> {
+fn integral_id(raw: &str) -> Result<Option<i64>, String> {
     let s = raw.strip_suffix('\n').unwrap_or(raw);
     let signed = |p: &str| {
         let d = p.strip_prefix('-').unwrap_or(p);
         !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
     };
-    let overflow = || Fallback("find id past i64");
     match s.split_once('~') {
-        None if signed(s) => s.parse::<i64>().map(Some).map_err(|_| overflow()),
+        None if signed(s) => s.parse::<i64>().map(Some).map_err(|_| s.to_string()),
         Some((shard, local)) if signed(shard) && !shard.starts_with('-') && signed(local) => {
-            let local: i128 = local.parse().map_err(|_| overflow())?;
+            let local: i128 = local.parse().map_err(|_| s.to_string())?;
             if local.abs() > i128::from(IDS_PER_SHARD) {
                 return Ok(None);
             }
-            let shard: i128 = shard.parse().map_err(|_| overflow())?;
+            let shard: i128 = shard.parse().map_err(|_| s.to_string())?;
             let id = shard * i128::from(IDS_PER_SHARD) + local.abs();
             let id = if local < 0 { -id } else { id };
-            i64::try_from(id).map(Some).map_err(|_| overflow())
+            i64::try_from(id).map(Some).map_err(|_| id.to_string())
         }
         _ => Ok(None),
     }
@@ -328,7 +346,7 @@ mod tests {
         assert_eq!(sis_parse_id("1~4"), Parsed::Nothing);
         assert_eq!(sis_parse_id("10000000000004"), Parsed::Id(None));
         assert_eq!(sis_parse_id("40000000000000000000"), Parsed::Nothing);
-        assert_eq!(sis_parse_id("9999999999999999999"), Parsed::Overflow);
+        assert_eq!(sis_parse_id("9999999999999999999"), Parsed::Overflow("9999999999999999999".into()));
         assert_eq!(sis_parse_id("9223372036854775807"), Parsed::Id(None));
         assert_eq!(sis_parse_id("-1"), Parsed::Nothing);
         assert_eq!(sis_parse_id("+1"), Parsed::Nothing);

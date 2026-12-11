@@ -15,12 +15,15 @@
 
 use std::time::Duration;
 
+use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use canvas_core::yaml::Value as Y;
 use canvas_db::auth_rows::{self as db, AuthProviderRow};
 use serde_json::{Map, Value};
 
+use crate::AppState;
 use crate::api::{Fallback, Params};
 use crate::ctx::Ctx;
 use crate::routes::auth::Outcome;
@@ -543,6 +546,393 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
     crate::api::error_report::capture(&ctx, &parts, "OAuth2::ConnectionError", &message, extra, Some(account_id)).await?;
     let name = root.and_then(|r| r.name).unwrap_or_default();
     flash_redirect(&ctx, sess, &origin, &format!("There was a problem logging in at {name}")).map_err(Fallback::after_write)
+}
+
+/// `GET /login/google/{id}` (`Login::GoogleController#new`).
+pub async fn google_new_with_id(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    super::login::run_web(app, req, move |ctx, parts, params, origin| {
+        oauth2_provider_new(ctx, parts, params, origin, "google", Some(id))
+    })
+    .await
+}
+
+/// `GET /login/microsoft/{id}` (`Login::MicrosoftController#new`).
+pub async fn microsoft_new_with_id(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    super::login::run_web(app, req, move |ctx, parts, params, origin| {
+        oauth2_provider_new(ctx, parts, params, origin, "microsoft", Some(id))
+    })
+    .await
+}
+
+/// `GET /login/clever/{id}` (`Login::CleverController#new`).
+pub async fn clever_new_with_id(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    super::login::run_web(app, req, move |ctx, parts, params, origin| {
+        oauth2_provider_new(ctx, parts, params, origin, "clever", Some(id))
+    })
+    .await
+}
+
+/// `GET /login/clever/callback` (`Login::CleverController#create`).
+pub async fn clever_callback(State(app): State<AppState>, req: Request) -> Response {
+    super::login::run_web(app, req, |ctx, parts, params, origin| async move {
+        forbid_on_files_domain(&parts)?;
+        if params.get("state").is_none() {
+            return Ok(super::login_redirect::cache_buster(
+                false,
+                crate::redirect::found(&format!("{origin}/login/clever")),
+            ));
+        }
+        callback_action(ctx, parts, params, origin).await
+    })
+    .await
+}
+
+async fn oauth2_provider_new(
+    ctx: Ctx,
+    parts: Parts,
+    params: Params,
+    origin: String,
+    auth_type: &'static str,
+    path_id: Option<String>,
+) -> Outcome {
+    forbid_on_files_domain(&parts)?;
+    if header(&parts.headers, "user-agent")
+        .is_some_and(|ua| ua.contains("ms-office") || ua.contains("Microsoft Office"))
+    {
+        return Err(Fallback("oauth2 ms office"));
+    }
+    let pool = ctx.app.db.default_pool();
+    let root_id = ctx.domain_root_account.id;
+    let aac = if let Some(raw_id) = path_id.as_deref().or_else(|| params.get("id")) {
+        let Some(pid) = crate::api::find::find_id(raw_id)? else {
+            return super::login::not_found_page(ctx, &parts).await;
+        };
+        db::find_active_auth_provider_by_id(pool, root_id, pid)
+            .await
+            .map_err(crate::api::raised::db_err)?
+            .filter(|ap| ap.auth_type.as_deref() == Some(auth_type))
+    } else {
+        db::find_active_auth_provider_by_type(pool, root_id, auth_type)
+            .await
+            .map_err(crate::api::raised::db_err)?
+    };
+    let Some(aac) = aac else {
+        return super::login::not_found_page(ctx, &parts).await;
+    };
+    let gid = crate::session_sync::global_base(pool)
+        .await
+        .map_err(crate::api::raised::db_err)?
+        + aac.id;
+    if debugging(&ctx, gid) {
+        return Err(Fallback("oauth2 provider debugging"));
+    }
+    let Some(client_id) = aac.entity_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(Fallback("oauth2 provider without client_id"));
+    };
+    let key = &ctx.app.cookie_key;
+    let now = ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now, ctx.session_expire_after);
+    if sess.get("just_logged_out").is_some() {
+        return Err(Fallback("oauth2 force_login_after_logout"));
+    }
+    let (_, host_port) = host_with_port(&parts);
+    let nonce = random_hex(24);
+    let mut nonces = match sess.get("oauth2_nonce") {
+        None | Some(SessionVal::Nil) => Vec::new(),
+        Some(SessionVal::Array(items)) => {
+            let mut out = Vec::new();
+            for v in items {
+                out.push(v.as_str().ok_or(Fallback("oidc stored nonce shape"))?);
+            }
+            out
+        }
+        Some(_) => return Err(Fallback("oidc stored nonce shape")),
+    };
+    nonces.push(nonce.clone());
+    sess.set("oauth2_nonce", marshal_str_array(&nonces));
+
+    let mut claims = Map::new();
+    claims.insert("aac_id".into(), Value::from(gid));
+    claims.insert("nonce".into(), Value::from(nonce.clone()));
+    claims.insert("host".into(), Value::from(host_port));
+    claims.insert("exp".into(), Value::from(now + 600));
+    let state = sign_jwt_hs256(&Value::Object(claims), crate::security_yml::jwt_encryption_key()?);
+
+    let settings: Value = serde_json::from_str(&aac.settings).unwrap_or(Value::Null);
+    let (authorize_url, redirect_uri, scope, extra_params) = match auth_type {
+        "google" => {
+            let login_attr = aac.login_attribute.as_deref().unwrap_or("");
+            let hd = aac.auth_filter.as_deref().filter(|s| !s.is_empty());
+            let mut scopes = vec!["openid"];
+            let has_email_fed = settings
+                .get("federated_attributes")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.values().any(|v| v.get("attribute").and_then(Value::as_str) == Some("email")));
+            let has_name_fed = settings
+                .get("federated_attributes")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.values().any(|v| v.get("attribute").and_then(Value::as_str) == Some("name")));
+            if login_attr == "email" || hd.is_some() || has_email_fed {
+                scopes.push("email");
+            }
+            if has_name_fed {
+                scopes.push("profile");
+            }
+            let mut extra = vec![("nonce", nonce)];
+            if let Some(h) = hd {
+                let hd_val = if h.contains(',') { "*" } else { h };
+                extra.push(("hd", hd_val.to_string()));
+            }
+            (
+                "https://accounts.google.com/o/oauth2/auth".to_string(),
+                format!("{origin}/login/oauth2/callback"),
+                scopes.join(" "),
+                extra,
+            )
+        }
+        "microsoft" => {
+            let tenant = aac.auth_filter.as_deref().filter(|s| !s.is_empty()).unwrap_or("common");
+            let allowed = settings
+                .get("allowed_tenants")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let tenant_val = if allowed > 0 || tenant == "common" {
+                "common"
+            } else if tenant == "microsoft" {
+                "9188040d-6c67-4c5b-b112-36a304b66dad"
+            } else {
+                tenant
+            };
+            let login_attr = aac.login_attribute.as_deref().unwrap_or("tid+oid");
+            let mut scopes = vec!["openid"];
+            let mut req_attrs = vec![login_attr];
+            if let Some(m) = settings.get("federated_attributes").and_then(Value::as_object) {
+                for v in m.values() {
+                    if let Some(a) = v.get("attribute").and_then(Value::as_str) {
+                        req_attrs.push(a);
+                    }
+                }
+            }
+            if req_attrs.iter().any(|a| matches!(*a, "name" | "oid" | "preferred_username" | "tid+oid" | "upn")) {
+                scopes.push("profile");
+            }
+            if req_attrs.contains(&"email") {
+                scopes.push("email");
+            }
+            (
+                format!("https://login.microsoftonline.com/{tenant_val}/oauth2/v2.0/authorize"),
+                format!("{origin}/login/oauth2/callback"),
+                scopes.join(" "),
+                vec![("nonce", nonce)],
+            )
+        }
+        "clever" => {
+            let mut extra = Vec::new();
+            if let Some(d) = aac.auth_filter.as_deref().filter(|s| !s.is_empty()) {
+                extra.push(("district_id", d.to_string()));
+            }
+            (
+                "https://clever.com/oauth/authorize".to_string(),
+                format!("{origin}/login/clever/callback"),
+                "read:user_id read:users".to_string(),
+                extra,
+            )
+        }
+        _ => return Err(Fallback("unknown oauth2 provider")),
+    };
+
+    let mut query: Vec<(&str, String)> = vec![
+        ("response_type", "code".into()),
+        ("client_id", client_id.to_string()),
+        ("redirect_uri", redirect_uri),
+        ("state", state),
+        ("scope", scope),
+    ];
+    query.extend(extra_params);
+    if let Some(hint) = params.value("login_hint").and_then(|v| v.text()) {
+        query.push(("login_hint", hint.to_string()));
+    }
+    if params.get("force_login").is_some_and(truthy) && auth_type != "clever" {
+        query.push(("prompt", "login".into()));
+    }
+    query.sort_by(|a, b| a.0.cmp(b.0));
+    let qs: Vec<String> = query.iter().map(|(k, v)| format!("{k}={}", faraday_escape(v))).collect();
+    rails_redirect(&ctx, &format!("{authorize_url}?{}", qs.join("&")), sess.to_set_cookie(key, now))
+}
+
+/// `POST /login/openid_connect/logout` (`Login::OpenidConnectController#destroy`).
+pub async fn backchannel_logout(State(app): State<AppState>, req: Request) -> Response {
+    super::login::run_web(app, req, |ctx, parts, params, _origin| async move {
+        forbid_on_files_domain(&parts)?;
+        let plain = |status: StatusCode, body: &str| {
+            let mut res = (status, body.to_string()).into_response();
+            res.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+            Ok(super::login_redirect::cache_buster(false, res))
+        };
+        let Ok(mut redis) = RedisClient::connect(ctx.app.test_mode) else {
+            return plain(StatusCode::METHOD_NOT_ALLOWED, "NOT SUPPORTED");
+        };
+        let Some(jwt_str) = params.get("logout_token") else {
+            return plain(StatusCode::BAD_REQUEST, "Invalid logout token");
+        };
+        // `Canvas::Security.decode_jwt(jwt_string, [:skip_verification])`
+        let segs: Vec<&str> = jwt_str.split('.').collect();
+        if segs.len() != 3 {
+            return plain(StatusCode::BAD_REQUEST, "Invalid logout token");
+        }
+        let Ok(payload_bytes) = base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            segs[1].trim_end_matches('='),
+        ) else {
+            return plain(StatusCode::BAD_REQUEST, "Invalid logout token");
+        };
+        let Ok(Value::Object(claims)) = serde_json::from_slice::<Value>(&payload_bytes) else {
+            return plain(StatusCode::BAD_REQUEST, "Invalid logout token");
+        };
+        let now = ctx.clock.now().timestamp();
+        if let Some(exp) = claims.get("exp").and_then(Value::as_i64)
+            && exp < now
+        {
+            return plain(StatusCode::UNAUTHORIZED, "An error occurred.");
+        }
+        let required = ["aud", "iss", "iat", "exp", "events", "jti"];
+        let missing: Vec<&str> = required
+            .iter()
+            .copied()
+            .filter(|k| !claims.contains_key(*k))
+            .collect();
+        if !missing.is_empty() {
+            let plural = if missing.len() > 1 { "s" } else { "" };
+            return plain(
+                StatusCode::BAD_REQUEST,
+                &format!("Missing claim{plural} {}", missing.join(", ")),
+            );
+        }
+        let valid_events = claims
+            .get("events")
+            .and_then(Value::as_object)
+            .and_then(|e| e.get("http://schemas.openid.net/event/backchannel-logout"))
+            .is_some_and(Value::is_object);
+        if !valid_events {
+            return plain(StatusCode::BAD_REQUEST, "Invalid events");
+        }
+        let has_sid = claims.get("sid").is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+        let has_sub = claims.get("sub").is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+        if !has_sid && !has_sub {
+            return plain(StatusCode::BAD_REQUEST, "Missing session information");
+        }
+        if claims.get("nonce").is_some_and(|v| !v.is_null() && v != &Value::Bool(false)) {
+            return plain(StatusCode::BAD_REQUEST, "Nonce must not be provided");
+        }
+        let jti_str = match claims.get("jti") {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) => v.to_string(),
+            None => String::new(),
+        };
+        let exp_str = claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .unwrap_or(now + 60)
+            .to_string();
+        let dup_key = format!("oidc_slo_jti_{}", md5_hex(jti_str.as_bytes()));
+        if redis.get(&dup_key).ok().flatten().is_some() {
+            return plain(StatusCode::BAD_REQUEST, "Received duplicate logout token");
+        }
+        let aud = claims.get("aud").and_then(Value::as_str).unwrap_or("");
+        let iss = claims.get("iss").and_then(Value::as_str).unwrap_or("");
+        let pool = ctx.app.db.default_pool();
+        let ap = db::find_active_auth_provider_by_entity_and_issuer(
+            pool,
+            ctx.domain_root_account.id,
+            "openid_connect",
+            aud,
+            iss,
+        )
+        .await
+        .map_err(crate::api::raised::db_err)?;
+        if ap.is_some() {
+            return Err(Fallback("oidc backchannel logout signature validation"));
+        }
+        let set_res = redis.cmd(&["SET", &dup_key, "true", "NX", "EXAT", &exp_str]);
+        match set_res {
+            Ok(super::redis_client::Resp::Simple(_)) => {}
+            _ => return plain(StatusCode::BAD_REQUEST, "Received duplicate logout token"),
+        }
+        plain(StatusCode::NOT_FOUND, "Invalid audience/issuer pair")
+    })
+    .await
+}
+
+/// Minimal RFC 1321 MD5 hex digest for `oidc_slo_jti_#{Digest::MD5.hexdigest(jti)}`.
+fn md5_hex(data: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in m.iter_mut().enumerate() {
+            *w = u32::from_le_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut digest = [0u8; 16];
+    digest[0..4].copy_from_slice(&a0.to_le_bytes());
+    digest[4..8].copy_from_slice(&b0.to_le_bytes());
+    digest[8..12].copy_from_slice(&c0.to_le_bytes());
+    digest[12..16].copy_from_slice(&d0.to_le_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
