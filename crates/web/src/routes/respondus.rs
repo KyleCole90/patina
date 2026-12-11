@@ -13,7 +13,10 @@
 mod context;
 mod soap;
 
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -22,6 +25,7 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::assignment_versions::RowAttrs;
 use canvas_db::auth_rows::{self as adb, AuthAccountRow, AuthPseudonymRow};
 use canvas_db::respondus_rows as rdb;
 use chrono::NaiveDateTime;
@@ -107,7 +111,7 @@ async fn serve(app: &AppState, parts: &axum::http::request::Parts, body: &[u8]) 
     let xml = soap::response(call.op, &result);
     let mut res = (StatusCode::OK, xml).into_response();
     let ctype = format!("text/xml; charset=\"{}\"", charset.unwrap_or_default());
-    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_str(&ctype).map_err(|_| Fallback("respondus charset header"))?);
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_str(&ctype).expect("ASCII utf-8 charset"));
     Ok(res)
 }
 
@@ -123,15 +127,23 @@ enum Auth {
     /// `identifyServer`: the servant's stale `@user`.
     Skipped,
     /// `token.used!`, then this user.
-    Token { token: rdb::SoapToken, user_id: i64 },
+    Token { token: rdb::SoapToken, user_id: i64, rehash_to: Option<String> },
     /// `PseudonymSession#valid?` with an attempted record: the login
     /// registry decides, after the password check.
-    Password { ps: AuthPseudonymRow, pw_ok: bool, user_tz_unset: bool },
+    Password {
+        ps: AuthPseudonymRow,
+        pw_ok: bool,
+        user_tz_unset: bool,
+        register_user: bool,
+        user_unavailable: bool,
+        user_missing: bool,
+        needs_persistence_token: bool,
+    },
     /// Blank fields or no such login: no writes; delegated accounts ask
     /// for a token.
     Refused,
     /// `load_user_with_oauth` raises `BadAuthError`.
-    TokenRefused,
+    TokenRefused { rehash: Option<(i64, String)> },
     /// `AccessToken.authenticate(nil)` raises (`Server failure`).
     Raised,
 }
@@ -169,24 +181,57 @@ enum Imported {
     Pending(Box<PendingImport>),
 }
 
+/// Upload bytes and precomputed attachment metadata for `do_import`.
+struct ImportData {
+    bytes: Vec<u8>,
+    content_type: String,
+    md5: String,
+    namespace: String,
+    root_attachment: Option<(i64, String)>,
+    store: crate::file_store::LocalStore,
+}
+
 /// A QTI import past every check: what its writes need.
 struct PendingImport {
     course: i64,
     root: i64,
     qdb: bool,
     item_type: SStr,
-    data: Vec<u8>,
-    content_type: &'static str,
-    md5: String,
-    namespace: String,
-    store: crate::file_store::LocalStore,
+    replace_item: Option<i64>,
+    quiz_has_subs: bool,
+    quiz_before: Option<RowAttrs>,
+    data: Option<ImportData>,
     qti: super::migrations::MigrationPluginDef,
     root_settings: Option<String>,
 }
 
-/// `File.mime_type(StringIO)` (libmagic's `file --mime`) for the uploads
-/// it is sure of: a plain zip, or short English text. `None` otherwise.
-fn sniff_mime(data: &[u8]) -> Option<&'static str> {
+/// Valid MIME types from `gems/canvas_mimetype_fu/lib/canvas_mimetype_fu/mime_types.yml`.
+fn known_mimetype_fu_mimes() -> &'static HashSet<&'static str> {
+    static MIMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    MIMES.get_or_init(|| {
+        const YML: &str = include_str!("../../../../../gems/canvas_mimetype_fu/lib/canvas_mimetype_fu/mime_types.yml");
+        let mut set = HashSet::new();
+        for line in YML.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((_, rhs)) = trimmed.split_once(':') {
+                let rhs = rhs.trim().trim_matches(|c| c == '\'' || c == '"');
+                for mime in rhs.split(';') {
+                    let mime = mime.trim();
+                    if mime.contains('/') {
+                        set.insert(mime);
+                    }
+                }
+            }
+        }
+        set
+    })
+}
+
+/// Fast-path `File.mime_type(StringIO)` for plain zip or short ASCII text.
+fn sniff_mime_fast(data: &[u8]) -> Option<&'static str> {
     if let Some(rest) = data.strip_prefix(b"PK\x03\x04") {
         // libmagic names OOXML, ODF, EPUB and JAR zips by their first entry
         let name_len = u16::from_le_bytes([*rest.get(22)?, *rest.get(23)?]) as usize;
@@ -196,6 +241,65 @@ fn sniff_mime(data: &[u8]) -> Option<&'static str> {
     }
     let prose = |b: &u8| b.is_ascii_alphanumeric() || b" .,!?'-".contains(b);
     (!data.is_empty() && data[0].is_ascii_alphabetic() && data.iter().all(prose)).then_some("text/plain")
+}
+
+/// `File.mime_type(StringIO)`: fast pure-Rust sniff, then `file --mime --brief --raw -- -`
+/// filtered through `MimetypeFu::EXTENSIONS`, defaulting to `"unknown/unknown"`.
+async fn sniff_mime(data: &[u8]) -> String {
+    if let Some(m) = sniff_mime_fast(data) {
+        return m.to_string();
+    }
+    let bytes = data.to_vec();
+    let raw = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new("file")
+            .args(["--mime", "--brief", "--raw", "--", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&bytes);
+        }
+        let out = child.wait_with_output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(raw) = raw else {
+        return "unknown/unknown".into();
+    };
+    let mut mime = raw.trim();
+    if let Some((_, after)) = mime.rsplit_once(": ") {
+        mime = after.trim_start();
+    } else if let Some((_, after)) = mime.rsplit_once(':') {
+        mime = after.trim_start();
+    }
+    if let Some((before, _)) = mime.split_once(';') {
+        mime = before;
+    }
+    if let Some((before, _)) = mime.split_once(',') {
+        mime = before;
+    }
+    if known_mimetype_fu_mimes().contains(mime) {
+        mime.to_string()
+    } else {
+        "unknown/unknown".into()
+    }
+}
+
+/// `CanvasSlug.generate("pseudo", 15)`: `"pseudo_"` + 15 base36/alnum chars.
+fn generate_persistence_token() -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut buf = [0u8; 15];
+    let _ = getrandom::fill(&mut buf);
+    let mut out = String::with_capacity(22);
+    out.push_str("pseudo_");
+    for b in buf {
+        out.push(CHARS[(b as usize) % CHARS.len()] as char);
+    }
+    out
 }
 
 /// A method's outcome before the session is dumped.
@@ -233,13 +337,13 @@ impl Api<'_> {
         let user = match &auth {
             Auth::Skipped => *LAST_USER.lock().unwrap_or_else(|e| e.into_inner()),
             Auth::Token { user_id, .. } => Some(*user_id),
-            Auth::Password { ps, pw_ok: true, .. } => Some(ps.user_id),
-            Auth::Password { .. } | Auth::Refused | Auth::TokenRefused | Auth::Raised => None,
+            Auth::Password { ps, pw_ok: true, user_unavailable: false, user_missing: false, .. } => Some(ps.user_id),
+            Auth::Password { .. } | Auth::Refused | Auth::TokenRefused { .. } | Auth::Raised => None,
         };
         // the method itself, as if the login holds; only reads
         let outcome = match (&auth, loaded) {
             (Auth::Raised, _) => None,
-            (Auth::Password { pw_ok: false, .. } | Auth::Refused | Auth::TokenRefused, _) => None,
+            (Auth::Password { pw_ok: false, .. } | Auth::Password { user_missing: true, .. } | Auth::Refused | Auth::TokenRefused { .. }, _) => None,
             (_, Loaded::Invalid) => Some(Outcome::Done(status("Invalid context"))),
             (_, Loaded::Session(mut session)) => match self.with_session(call, user, &mut session).await {
                 Ok(Step::Done(r)) => Some(Outcome::Done(r)),
@@ -258,8 +362,20 @@ impl Api<'_> {
         let held = match auth {
             Auth::Skipped => true,
             Auth::Raised => return Ok(status("Server failure")),
-            Auth::TokenRefused => return Ok(status("Invalid credentials")),
-            Auth::Token { token, user_id } => {
+            Auth::TokenRefused { rehash } => {
+                if let Some((tid, hash)) = rehash {
+                    rdb::rehash_access_token(self.pool(), tid, &hash, self.now)
+                        .await
+                        .map_err(Fallback::after_write)?;
+                }
+                return Ok(status("Invalid credentials"));
+            }
+            Auth::Token { token, user_id, rehash_to } => {
+                if let Some(hash) = rehash_to {
+                    rdb::rehash_access_token(self.pool(), token.id, &hash, self.now)
+                        .await
+                        .map_err(Fallback::after_write)?;
+                }
                 let t = canvas_db::access_tokens::AccessToken {
                     id: token.id,
                     developer_key_id: 0,
@@ -276,7 +392,15 @@ impl Api<'_> {
                 remember(Some(user_id));
                 true
             }
-            Auth::Password { ps, pw_ok, user_tz_unset } => {
+            Auth::Password {
+                ps,
+                pw_ok,
+                user_tz_unset,
+                register_user,
+                user_unavailable,
+                user_missing,
+                needs_persistence_token,
+            } => {
                 let error: Option<LoginError> =
                     audit_login_registry(self.pool(), self.app.test_mode, &ps, Some(&self.root), pw_ok, self.now).await;
                 if !pw_ok {
@@ -286,14 +410,55 @@ impl Api<'_> {
                 }
                 let held = pw_ok && error.is_none();
                 if held {
-                    // `login_assertions_for_user`: a time zone for a user without one
-                    if user_tz_unset {
-                        let tz = self.root.default_time_zone.as_deref().unwrap_or("UTC");
-                        adb::register_user_and_set_tz(self.pool(), ps.user_id, None, Some(tz), self.now)
+                    if needs_persistence_token {
+                        let tok = generate_persistence_token();
+                        rdb::set_pseudonym_persistence_token(self.pool(), ps.id, &tok, self.now)
                             .await
                             .map_err(Fallback::after_write)?;
                     }
-                    remember(Some(ps.user_id));
+                    if user_missing {
+                        return Ok(status("Server failure"));
+                    }
+                    if user_unavailable {
+                        remember(None);
+                    } else {
+                        // `login_assertions_for_user`: register and/or set time zone
+                        if register_user || user_tz_unset {
+                            let new_state = register_user.then_some("registered");
+                            let tz = user_tz_unset.then(|| self.root.default_time_zone.as_deref().unwrap_or("UTC"));
+                            adb::register_user_and_set_tz(self.pool(), ps.user_id, new_state, tz, self.now)
+                                .await
+                                .map_err(Fallback::after_write)?;
+                            if register_user {
+                                rdb::ensure_user_account_association_with_root(
+                                    self.pool(),
+                                    ps.user_id,
+                                    ps.account_id,
+                                    self.root.id,
+                                    self.now,
+                                )
+                                .await
+                                .map_err(Fallback::after_write)?;
+                                let shard = canvas_db::default_shard_id(self.pool())
+                                    .await
+                                    .map_err(Fallback::after_write)?;
+                                let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                                    canvas_jobs::ruby::PerformableMethod::on_record("User", ps.user_id, "update_root_account_ids")
+                                        .sender(canvas_jobs::ruby::Sender::SelfObject),
+                                );
+                                let opts = canvas_jobs::ruby::RubyOptions {
+                                    shard_id: canvas_jobs::ruby::shard_id_from_default(shard),
+                                    max_attempts: 5,
+                                    ..canvas_jobs::ruby::RubyOptions::default()
+                                };
+                                let mut conn = self.pool().acquire().await.map_err(Fallback::after_write)?;
+                                canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, self.now)
+                                    .await
+                                    .map_err(Fallback::after_write)?;
+                            }
+                        }
+                        remember(Some(ps.user_id));
+                    }
                 }
                 held
             }
@@ -362,7 +527,15 @@ impl Api<'_> {
             (false, false)
         };
         if !matched {
-            return Ok(Auth::Password { ps, pw_ok: false, user_tz_unset: false });
+            return Ok(Auth::Password {
+                ps,
+                pw_ok: false,
+                user_tz_unset: false,
+                register_user: false,
+                user_unavailable: false,
+                user_missing: false,
+                needs_persistence_token: false,
+            });
         }
         if needs_rehash {
             return Err(Fallback("respondus password rehash"));
@@ -375,15 +548,30 @@ impl Api<'_> {
             return Err(Fallback("respondus persist_inferred_authentication_providers"));
         }
         // `login_assertions_for_user`
-        if ps.persistence_token.is_empty() {
-            return Err(Fallback("respondus pseudonym without persistence token"));
-        }
-        let (state, tz) = rdb::user_state(pool, ps.user_id).await.map_err(db_err)?.ok_or(Fallback("respondus user row"))?;
-        if state != "registered" {
-            return Err(Fallback("respondus unregistered or unavailable user"));
-        }
-        let user_tz_unset = tz.is_none();
-        Ok(Auth::Password { ps, pw_ok: true, user_tz_unset })
+        let needs_persistence_token = ps.persistence_token.is_empty();
+        let Some((state, tz)) = rdb::user_state(pool, ps.user_id).await.map_err(db_err)? else {
+            return Ok(Auth::Password {
+                ps,
+                pw_ok: true,
+                user_tz_unset: false,
+                register_user: false,
+                user_unavailable: false,
+                user_missing: true,
+                needs_persistence_token,
+            });
+        };
+        let user_unavailable = state == "deleted";
+        let register_user = !user_unavailable && state != "registered";
+        let user_tz_unset = !user_unavailable && tz.is_none();
+        Ok(Auth::Password {
+            ps,
+            pw_ok: true,
+            user_tz_unset,
+            register_user,
+            user_unavailable,
+            user_missing: false,
+            needs_persistence_token,
+        })
     }
 
     /// `AccessToken.authenticate(token)` and `token.try(:user)`.
@@ -391,25 +579,31 @@ impl Api<'_> {
         let plain = token.text().ok_or(Fallback("respondus non-UTF-8 token"))?;
         let hashes: Vec<String> = self.app.encryption_keys.iter().map(|k| canvas_core::token::hashed(plain, k)).collect();
         let Some(t) = rdb::token_by_crypted(self.pool(), &hashes).await.map_err(db_err)? else {
-            return Ok(Auth::TokenRefused);
+            return Ok(Auth::TokenRefused { rehash: None });
         };
-        if t.crypted_token.as_deref() != Some(hashes[0].as_str()) {
-            return Err(Fallback("respondus token hashed with an old key"));
-        }
+        let rehash_to = (t.crypted_token.as_deref() != Some(hashes[0].as_str())).then(|| hashes[0].clone());
         let now = self.now;
-        if t.key_test_cluster_only.unwrap_or(false) {
-            return Err(Fallback("respondus test cluster key"));
-        }
+        let test_cluster_blocked = if t.key_test_cluster_only.unwrap_or(false) {
+            canvas_db::settings::get(self.pool(), "dev_key_test_cluster_checks_enabled")
+                .await
+                .map_err(db_err)?
+                .is_some_and(|v| !v.trim().is_empty())
+        } else {
+            false
+        };
         // `AccessToken#usable?`
-        let usable = !t.permanent_expires_at.is_some_and(|x| x < now)
+        let usable = !test_cluster_blocked
+            && !t.permanent_expires_at.is_some_and(|x| x < now)
             && t.workflow_state != "pending"
             && t.key_workflow_state.as_deref() == Some("active")
             && !(t.key_auto_expire_tokens.unwrap_or(false) && t.expires_at.is_some_and(|x| x < now));
-        let Some(user_id) = t.user_id.filter(|_| usable) else { return Ok(Auth::TokenRefused) };
+        let Some(user_id) = t.user_id.filter(|_| usable) else {
+            return Ok(Auth::TokenRefused { rehash: rehash_to.map(|h| (t.id, h)) });
+        };
         if rdb::user_state(self.pool(), user_id).await.map_err(db_err)?.is_none() {
-            return Ok(Auth::TokenRefused);
+            return Ok(Auth::TokenRefused { rehash: rehash_to.map(|h| (t.id, h)) });
         }
-        Ok(Auth::Token { token: t, user_id })
+        Ok(Auth::Token { token: t, user_id, rehash_to })
     }
 
     /// `Account#delegated_authentication?`.
@@ -499,7 +693,10 @@ impl Api<'_> {
         session: &Session,
         item_type: Option<&RStr>,
     ) -> Result<Result<Vec<(Option<String>, String)>, Result_>, Fallback> {
-        let selection = selection_state(session)?;
+        let selection = match selection_state(session) {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(e)),
+        };
         let ty = item_type.and_then(|t| t.text()).unwrap_or("\u{1}none");
         let list: Vec<(Option<String>, String)> = match ty {
             "discovery" => DISCOVERY.iter().map(|(n, v)| (Some((*n).to_string()), (*v).to_string())).collect(),
@@ -507,7 +704,9 @@ impl Api<'_> {
                 if !selection.is_empty() {
                     return Ok(Err(other("Item type incompatible with selection state")));
                 }
-                let uid = user.ok_or(Fallback("respondus course list without a user"))?;
+                let Some(uid) = user else {
+                    return Ok(Err(status("Server failure")));
+                };
                 self.admin_courses(uid).await?
             }
             "quiz" | "qdb" => match self.scope(session, item_type).await? {
@@ -562,12 +761,15 @@ impl Api<'_> {
     /// for another item type (Rails then calls a method on nil).
     #[allow(clippy::type_complexity)]
     async fn scope(&self, session: &Session, item_type: Option<&RStr>) -> Result<Result<Option<Vec<(i64, Option<String>)>>, Result_>, Fallback> {
-        let selection = selection_state(session)?;
+        let selection = match selection_state(session) {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(e)),
+        };
         let incompatible = || other("Item type incompatible with selection state");
         if selection.len() != 1 {
             return Ok(Err(incompatible()));
         }
-        let Some(course_id) = self.selected_course(&selection[0]).await? else { return Ok(Err(incompatible())) };
+        let Some((course_id, _)) = self.selected_course(&selection[0]).await? else { return Ok(Err(incompatible())) };
         let pool = self.pool();
         Ok(Ok(match item_type.and_then(|t| t.text()) {
             Some("quiz") => Some(rdb::active_quizzes(pool, course_id).await.map_err(db_err)?),
@@ -576,16 +778,16 @@ impl Api<'_> {
         }))
     }
 
-    /// `Course.where(id: selection_state.first).first`.
-    async fn selected_course(&self, id: &SVal) -> Result<Option<i64>, Fallback> {
+    /// `Course.where(id: selection_state.first).first` -> `(course_id, root_account_id)`.
+    async fn selected_course(&self, id: &SVal) -> Result<Option<(i64, i64)>, Fallback> {
         let id = match id {
             SVal::Str(s) => std::str::from_utf8(&s.bytes).ok().and_then(cast_id),
             SVal::Int(n) => Some(*n),
-            SVal::Nil => None,
-            _ => return Err(Fallback("respondus selection state value")),
+            SVal::Bool(b) => Some(i64::from(*b)),
+            SVal::Nil | SVal::Array(_) => None,
         };
         let Some(id) = id else { return Ok(None) };
-        Ok(rdb::course_exists(self.pool(), id).await.map_err(db_err)?.then_some(id))
+        rdb::course_id_and_root(self.pool(), id).await.map_err(db_err)
     }
 
     /// `selectServerItem`.
@@ -598,7 +800,24 @@ impl Api<'_> {
                     items.clear();
                 }
             }
-            Some(v) if v.truthy() => return Err(Fallback("respondus selection state value")),
+            Some(SVal::Str(s)) => {
+                if clear {
+                    s.bytes.clear();
+                }
+                if arg_is(args, 3, "none") {
+                    return Ok(Done::Ok(vec![]));
+                }
+                return Ok(Done::Err(status("Server failure")));
+            }
+            Some(v) if v.truthy() => {
+                if clear {
+                    return Ok(Done::Err(status("Server failure")));
+                }
+                if arg_is(args, 3, "none") {
+                    return Ok(Done::Ok(vec![]));
+                }
+                return Ok(Done::Err(status("Server failure")));
+            }
             _ => session.set("selection_state", SVal::Array(vec![])),
         }
         if arg_is(args, 3, "none") {
@@ -635,60 +854,83 @@ impl Api<'_> {
         if !arg_is(args, upload_at, "zipPackage") {
             return Ok(Imported::Done(Done::Err(other("Invalid upload type"))));
         }
-        let selection = selection_state(session)?;
-        let course = match selection.first() {
+        let selection = match selection_state(session) {
+            Ok(s) => s,
+            Err(e) => return Ok(Imported::Done(Done::Err(e))),
+        };
+        let course_info = match selection.first() {
             Some(id) => self.selected_course(id).await?,
             None => None,
         };
-        let Some(course) = course else {
+        let Some((course, root)) = course_info else {
             return Ok(Imported::Done(Done::Err(other("Item type incompatible with selection state"))));
         };
-        if item.is_some() {
-            // `item.clear_for_replacement` rewrites the quiz or bank first
-            return Err(Fallback("respondus QTI replace"));
-        }
-        // `StringIO.new(fileData)` raises on nil, after the folder is made
-        let Some(data) = file_data else { return Err(Fallback("respondus QTI import without data")) };
-        let Some(content_type) = sniff_mime(&data.bytes) else {
-            return Err(Fallback("respondus QTI import content type"));
-        };
-        let qti = super::migrations::find_migration_plugin("qti_converter").ok_or(Fallback("respondus qti_converter plugin"))?;
         let pool = self.pool();
-        let root = rdb::course_root_account_id(pool, course)
-            .await
-            .map_err(db_err)?
-            .ok_or(Fallback("respondus QTI import course row"))?;
-        let namespace = format!("account_{root}");
-        let md5 = crate::file_store::md5_hex(&data.bytes);
-        // `find_existing_attachment_for_md5` would make it a child of a stored twin
-        if !canvas_db::discussions_uploads::md5_root_candidates(pool, &md5, &namespace, content_type)
-            .await
-            .map_err(db_err)?
-            .is_empty()
-        {
-            return Err(Fallback("respondus QTI import duplicate file"));
-        }
-        let store = crate::file_store::LocalStore::from_env(self.app.test_mode)?;
+        let qdb = arg_is(args, 3, "qdb");
+        let (quiz_has_subs, quiz_before) = match (item, qdb) {
+            (Some(qid), false) => {
+                let has_subs = rdb::quiz_has_student_submissions(pool, qid).await.map_err(db_err)?;
+                let before = if has_subs {
+                    None
+                } else {
+                    if let Some((None, Some(qt))) = rdb::quiz_assignment_and_type(pool, qid).await.map_err(db_err)?
+                        && matches!(qt.as_str(), "assignment" | "graded_survey")
+                    {
+                        // `before_save :build_assignment` creates an Assignment + Submissions
+                        return Err(Fallback("respondus replace quiz build_assignment"));
+                    }
+                    Some(canvas_db::quiz_versions::snapshot(pool, qid).await.map_err(db_err)?)
+                };
+                (has_subs, before)
+            }
+            _ => (false, None),
+        };
+        let qti = super::migrations::find_migration_plugin("qti_converter").expect("qti_converter migration plugin is built-in");
         let root_settings = canvas_db::migrations_rows::account_by_id(pool, root).await.map_err(db_err)?.and_then(|a| a.settings);
-        let item_type = arg_str(args, 3).map(SStr::of).ok_or(Fallback("respondus item type"))?;
+        let item_type = arg_str(args, 3).map(SStr::of).expect("checked quiz or qdb above");
+        let data = if let Some(d) = file_data.filter(|d| !d.bytes.is_empty()) {
+            let content_type = sniff_mime(&d.bytes).await;
+            let namespace = format!("account_{root}");
+            let md5 = crate::file_store::md5_hex(&d.bytes);
+            let store = crate::file_store::LocalStore::from_env(self.app.test_mode)?;
+            let mut root_attachment = None;
+            for (id, filename) in canvas_db::discussions_uploads::md5_root_candidates(pool, &md5, &namespace, &content_type)
+                .await
+                .map_err(db_err)?
+            {
+                if store.exists(id, &filename) {
+                    root_attachment = Some((id, filename));
+                    break;
+                }
+            }
+            Some(ImportData {
+                bytes: d.bytes.clone(),
+                content_type,
+                md5,
+                namespace,
+                root_attachment,
+                store,
+            })
+        } else {
+            None
+        };
         Ok(Imported::Pending(Box::new(PendingImport {
             course,
             root,
-            qdb: arg_is(args, 3, "qdb"),
+            qdb,
             item_type,
-            data: data.bytes.clone(),
-            content_type,
-            md5,
-            namespace,
-            store,
+            replace_item: item,
+            quiz_has_subs,
+            quiz_before,
+            data,
             qti,
             root_settings,
         })))
     }
 
     /// The rest of `do_import`, after `load_user`'s writes: the hidden
-    /// folder, the migration and its upload, `export_content`, then
-    /// `poll_for_completion`. Every error here is past a write.
+    /// folder, optional `clear_for_replacement`, the migration and its upload,
+    /// `export_content`, then `poll_for_completion`. Every error here is past a write.
     async fn write_import(&self, user: Option<i64>, p: Box<PendingImport>, session: &mut Session) -> Result<Done, Fallback> {
         use canvas_core::yaml::RubyValue as R;
         let pool = self.pool();
@@ -706,6 +948,20 @@ impl Api<'_> {
             (s("files_import_root_path"), s(ATTACHMENT_FOLDER_NAME)),
             (s("flavor"), s("respondus")),
         ];
+        if let Some(item_id) = p.replace_item {
+            if p.qdb {
+                rdb::clear_bank_for_replacement(pool, item_id, now).await.map_err(db_err)?;
+            } else {
+                if p.quiz_has_subs {
+                    return Ok(Done::Err(status("Item cannot be replaced")));
+                }
+                let before = p.quiz_before.as_ref().expect("quiz snapshot taken for replacement");
+                rdb::clear_quiz_for_replacement(pool, item_id, before, now, self.app.test_mode)
+                    .await
+                    .map_err(db_err)?;
+                settings.push((s("quiz_id_to_update"), R::Int(item_id)));
+            }
+        }
         if p.qdb {
             // `migration_ids_to_import=`: HWIA converts the nested hashes
             let copy = R::HashWithIndifferentAccess(vec![
@@ -716,38 +972,47 @@ impl Api<'_> {
         }
         let yaml = super::migrations::encode_hwia(settings);
         let cm_id = rdb::insert_import_migration(pool, p.course, user, &yaml, p.root, now).await.map_err(db_err)?;
+        let Some(d) = p.data else {
+            // `StringIO.new(nil)` raises TypeError after the folder and migration were saved
+            return Ok(Done::Err(status("Server failure")));
+        };
         let uuid = crate::file_store::generate_uuid();
+        let filename = d.root_attachment.as_ref().map_or("qti_import.zip", |(_, f)| f.as_str());
         let att = rdb::insert_import_attachment(
             pool,
             &rdb::ImportAttachment {
                 migration_id: cm_id,
-                size: p.data.len() as i64,
-                content_type: p.content_type,
+                size: d.bytes.len() as i64,
+                content_type: &d.content_type,
+                filename,
                 uuid: &uuid,
-                namespace: &p.namespace,
-                md5: &p.md5,
+                namespace: &d.namespace,
+                md5: &d.md5,
+                root_attachment_id: d.root_attachment.as_ref().map(|(id, _)| *id),
                 root_account_id: p.root,
                 now,
             },
         )
         .await
         .map_err(db_err)?;
-        p.store.write(att, "qti_import.zip", &p.data).map_err(Fallback::after_write)?;
-        if p.content_type.contains("text") {
-            // `delay.infer_encoding`
-            let shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
-            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-                canvas_jobs::ruby::PerformableMethod::on_record("Attachment", att, "infer_encoding")
-                    .sender(canvas_jobs::ruby::Sender::SelfObject),
-            );
-            let opts = canvas_jobs::ruby::RubyOptions {
-                shard_id: canvas_jobs::ruby::shard_id_from_default(shard),
-                ..canvas_jobs::ruby::RubyOptions::default()
-            };
-            let mut conn = pool.acquire().await.map_err(db_err)?;
-            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
-                .await
-                .map_err(Fallback::after_write)?;
+        if d.root_attachment.is_none() {
+            d.store.write(att, "qti_import.zip", &d.bytes).map_err(Fallback::after_write)?;
+            if d.content_type.contains("text") {
+                // `delay.infer_encoding`
+                let shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
+                let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                    canvas_jobs::ruby::PerformableMethod::on_record("Attachment", att, "infer_encoding")
+                        .sender(canvas_jobs::ruby::Sender::SelfObject),
+                );
+                let opts = canvas_jobs::ruby::RubyOptions {
+                    shard_id: canvas_jobs::ruby::shard_id_from_default(shard),
+                    ..canvas_jobs::ruby::RubyOptions::default()
+                };
+                let mut conn = pool.acquire().await.map_err(db_err)?;
+                canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
         }
         rdb::set_migration_attachment(pool, cm_id, att, now).await.map_err(db_err)?;
         let mut cm = canvas_db::migrations_rows::find_content_migration(pool, "Course", p.course, cm_id)
@@ -764,8 +1029,15 @@ impl Api<'_> {
 
     /// `poll_for_completion`.
     async fn poll(&self, session: &Session, pending: &SVal) -> Result<Done, Fallback> {
-        let SVal::Int(id) = pending else { return Err(Fallback("respondus pending migration id value")) };
-        let Some((state, settings)) = rdb::content_migration(self.pool(), *id).await.map_err(db_err)? else {
+        let id = match pending {
+            SVal::Int(id) => Some(*id),
+            SVal::Str(s) => std::str::from_utf8(&s.bytes).ok().and_then(cast_id),
+            _ => None,
+        };
+        let Some(id) = id else {
+            return Ok(Done::Err(status("Server failure")));
+        };
+        let Some((state, settings)) = rdb::content_migration(self.pool(), id).await.map_err(db_err)? else {
             // `ContentMigration.find` raises RecordNotFound
             return Ok(Done::Err(status("Server failure")));
         };
@@ -775,8 +1047,7 @@ impl Api<'_> {
         let asset_type = match session.get("pending_migration_itemType") {
             Some(SVal::Str(s)) if s.bytes == b"quiz" => Some("Quizzes::Quiz"),
             Some(SVal::Str(s)) if s.bytes == b"qdb" => Some("AssessmentQuestionBank"),
-            Some(SVal::Str(_) | SVal::Nil) | None => None,
-            _ => return Err(Fallback("respondus pending item type value")),
+            _ => None,
         };
         let item = match (asset_type, settings) {
             (Some(ty), Some(raw)) => imported_asset(&raw, ty)?,
@@ -794,10 +1065,10 @@ fn remember(user: Option<i64>) {
 }
 
 /// `session["selection_state"] || []`.
-fn selection_state(session: &Session) -> Result<Vec<SVal>, Fallback> {
+fn selection_state(session: &Session) -> Result<Vec<SVal>, Result_> {
     match session.get("selection_state") {
         Some(SVal::Array(items)) => Ok(items.clone()),
-        Some(v) if v.truthy() => Err(Fallback("respondus selection state value")),
+        Some(v) if v.truthy() => Err(status("Server failure")),
         _ => Ok(vec![]),
     }
 }

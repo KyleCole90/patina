@@ -38,6 +38,36 @@ pub async fn token_by_crypted(pool: &PgPool, hashes: &[String]) -> Result<Option
     .await
 }
 
+pub async fn rehash_access_token(
+    pool: &PgPool,
+    id: i64,
+    crypted_token: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.access_tokens SET crypted_token = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(crypted_token)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
+pub async fn set_pseudonym_persistence_token(
+    pool: &PgPool,
+    id: i64,
+    token: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.pseudonyms SET persistence_token = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(token)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
 /// `token.user`: any workflow state.
 pub async fn user_state(pool: &PgPool, id: i64) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
     sqlx::query_as("SELECT workflow_state, time_zone FROM public.users WHERE id = $1")
@@ -138,11 +168,242 @@ pub async fn course_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option
         .await
 }
 
-pub async fn course_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.courses WHERE id = $1)")
+pub async fn course_id_and_root(pool: &PgPool, id: i64) -> Result<Option<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, root_account_id FROM public.courses WHERE id = $1")
         .bind(id)
-        .fetch_one(pool)
+        .fetch_optional(pool)
         .await
+}
+
+pub async fn ensure_user_account_association_with_root(
+    pool: &PgPool,
+    user_id: i64,
+    account_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.user_account_associations
+            (user_id, account_id, depth, created_at, updated_at, root_account_id)
+         VALUES ($1, $2, 0, $3, $3, $4)
+         ON CONFLICT (user_id, account_id) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .bind(now)
+    .bind(root_account_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+pub async fn quiz_assignment_and_type(pool: &PgPool, quiz_id: i64) -> Result<Option<(Option<i64>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT assignment_id, quiz_type FROM public.quizzes WHERE id = $1")
+        .bind(quiz_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `Quizzes::Quiz#has_student_submissions?`:
+/// `quiz_submissions.not_settings_only.where.not(user_id: nil).exists?`.
+pub async fn quiz_has_student_submissions(pool: &PgPool, quiz_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.quiz_submissions
+           WHERE quiz_id = $1 AND workflow_state <> 'settings_only' AND user_id IS NOT NULL
+         )",
+    )
+    .bind(quiz_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Quizzes::Quiz#clear_for_replacement` + `quiz.save!`, after
+/// `has_student_submissions?` returned false.
+pub async fn clear_quiz_for_replacement(
+    pool: &PgPool,
+    quiz_id: i64,
+    before: &crate::assignment_versions::RowAttrs,
+    now: NaiveDateTime,
+    test_mode: bool,
+) -> Result<(), sqlx::Error> {
+    let row: Option<(Option<i32>, bool, Option<i64>, Option<i64>, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT question_count, quiz_data IS NULL, assignment_id, last_assignment_id, quiz_type,
+                CASE WHEN context_type = 'Course' THEN context_id ELSE NULL END
+         FROM public.quizzes WHERE id = $1",
+    )
+    .bind(quiz_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((question_count, quiz_data_is_null, assignment_id, last_assignment_id, quiz_type, course_id)) = row else {
+        return Ok(());
+    };
+    let qq_rows = sqlx::query(
+        "UPDATE public.quiz_questions SET workflow_state = 'deleted', updated_at = $2
+         WHERE quiz_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(quiz_id)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let qg_rows = sqlx::query("DELETE FROM public.quiz_groups WHERE quiz_id = $1")
+        .bind(quiz_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    let edited = qq_rows > 0 || qg_rows > 0;
+    if edited {
+        sqlx::query("UPDATE public.quizzes SET last_edited_at = $2, updated_at = $2 WHERE id = $1")
+            .bind(quiz_id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    let new_last_aid = assignment_id.or(last_assignment_id);
+    let attrs_changed = question_count != Some(0) || !quiz_data_is_null || new_last_aid != last_assignment_id;
+    // `after_save :touch_context` on `Quizzes::Quiz`
+    if let Some(cid) = course_id {
+        sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
+            .bind(cid)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    if attrs_changed {
+        sqlx::query(
+            "UPDATE public.quizzes
+             SET question_count = 0, quiz_data = NULL, last_assignment_id = $2, updated_at = $3
+             WHERE id = $1",
+        )
+        .bind(quiz_id)
+        .bind(new_last_aid)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    if test_mode {
+        sqlx::query("UPDATE public.quizzes SET unpublished_question_count = 0 WHERE id = $1")
+            .bind(quiz_id)
+            .execute(pool)
+            .await?;
+    }
+    if let Some(aid) = assignment_id
+        && matches!(quiz_type.as_deref(), Some("assignment" | "graded_survey"))
+    {
+        sqlx::query(
+            "UPDATE public.quizzes SET workflow_state = 'deleted', assignment_id = NULL, updated_at = $2
+             WHERE assignment_id = $1 AND id <> $3",
+        )
+        .bind(aid)
+        .bind(now)
+        .bind(quiz_id)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "UPDATE public.assignment_groups SET updated_at = $2
+             WHERE id = (SELECT assignment_group_id FROM public.assignments WHERE id = $1)",
+        )
+        .bind(aid)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    // `after_save :touch_context` on `Quizzes::Quiz`
+    if let Some(cid) = course_id {
+        sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
+            .bind(cid)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    if attrs_changed {
+        let mut after = crate::quiz_versions::snapshot(pool, quiz_id).await?;
+        // Rails does not reload `item` after `mark_quiz_edited`, so the
+        // versioned YAML keeps the pre-replacement `last_edited_at`.
+        if edited && let Some(v) = before.get("last_edited_at") {
+            after.set("last_edited_at", v.clone());
+        }
+        if !before.same_except_updated_at(&after) {
+            const QUIZ_VERSION_LEADING: &[&str] = &[
+                "context_id",
+                "question_count",
+                "quiz_data",
+                "workflow_state",
+                "quiz_type",
+                "ip_filter",
+                "time_limit",
+                "hide_results",
+                "show_correct_answers_at",
+                "hide_correct_answers_at",
+                "context_type",
+                "title",
+                "points_possible",
+                "description",
+                "cant_go_back",
+                "show_correct_answers_last_attempt",
+                "assignment_id",
+                "last_assignment_id",
+                "require_lockdown_browser_for_results",
+                "due_at",
+                "lock_at",
+                "unlock_at",
+            ];
+            let yaml = after.version_yaml(QUIZ_VERSION_LEADING);
+            crate::quizzes_store::insert_quiz_version(pool, quiz_id, &yaml, now).await?;
+        }
+    }
+    Ok(())
+}
+
+/// `AssessmentQuestionBank#clear_for_replacement` + `bank.save!`.
+pub async fn clear_bank_for_replacement(pool: &PgPool, bank_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let aq_rows = sqlx::query(
+        "UPDATE public.assessment_questions
+         SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2
+         WHERE assessment_question_bank_id = $1",
+    )
+    .bind(bank_id)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if aq_rows > 0 {
+        sqlx::query("UPDATE public.assessment_question_banks SET updated_at = $2 WHERE id = $1")
+            .bind(bank_id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    let groups: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT id, quiz_id FROM public.quiz_groups WHERE assessment_question_bank_id = $1")
+            .bind(bank_id)
+            .fetch_all(pool)
+            .await?;
+    if !groups.is_empty() {
+        let gids: Vec<i64> = groups.iter().map(|(g, _)| *g).collect();
+        let mut qids: Vec<i64> = groups.iter().map(|(_, q)| *q).collect();
+        qids.sort_unstable();
+        qids.dedup();
+        sqlx::query(
+            "UPDATE public.quiz_questions SET workflow_state = 'deleted', updated_at = $2
+             WHERE quiz_group_id = ANY($1) AND workflow_state <> 'deleted'",
+        )
+        .bind(&gids)
+        .bind(now)
+        .execute(pool)
+        .await?;
+        sqlx::query("UPDATE public.quizzes SET last_edited_at = $2, updated_at = $2 WHERE id = ANY($1)")
+            .bind(&qids)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        sqlx::query("DELETE FROM public.quiz_groups WHERE assessment_question_bank_id = $1")
+            .bind(bank_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
 }
 
 /// `course.quizzes.active` (the association orders by lock_at, title, id).
@@ -172,14 +433,6 @@ pub async fn active_banks(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, Opt
 /// `ContentMigration.find(id)`: its workflow state and YAML settings.
 pub async fn content_migration(pool: &PgPool, id: i64) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
     sqlx::query_as("SELECT workflow_state, migration_settings FROM public.content_migrations WHERE id = $1")
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-}
-
-/// `Course.where(id:).first`'s `root_account_id`, for `do_import`.
-pub async fn course_root_account_id(pool: &PgPool, id: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -217,9 +470,11 @@ pub struct ImportAttachment<'a> {
     pub migration_id: i64,
     pub size: i64,
     pub content_type: &'a str,
+    pub filename: &'a str,
     pub uuid: &'a str,
     pub namespace: &'a str,
     pub md5: &'a str,
+    pub root_attachment_id: Option<i64>,
     pub root_account_id: i64,
     pub now: NaiveDateTime,
 }
@@ -228,17 +483,19 @@ pub async fn insert_import_attachment(pool: &PgPool, a: &ImportAttachment<'_>) -
     sqlx::query_scalar(
         "INSERT INTO public.attachments
             (context_id, context_type, size, content_type, filename, uuid, display_name, created_at, updated_at,
-             workflow_state, locked, file_state, namespace, md5, modified_at, root_account_id, category,
-             visibility_level, only_visible_to_overrides)
-         VALUES ($1, 'ContentMigration', $2, $3, 'qti_import.zip', $4, 'qti_import.zip', $5, $5,
-                 'processed', false, 'available', $6, $7, $5, $8, 'uncategorized', 'inherit', false)
+             workflow_state, locked, file_state, root_attachment_id, namespace, md5, modified_at, root_account_id,
+             category, visibility_level, only_visible_to_overrides)
+         VALUES ($1, 'ContentMigration', $2, $3, $4, $5, 'qti_import.zip', $6, $6,
+                 'processed', false, 'available', $7, $8, $9, $6, $10, 'uncategorized', 'inherit', false)
          RETURNING id",
     )
     .bind(a.migration_id)
     .bind(a.size)
     .bind(a.content_type)
+    .bind(a.filename)
     .bind(a.uuid)
     .bind(a.now)
+    .bind(a.root_attachment_id)
     .bind(a.namespace)
     .bind(a.md5)
     .bind(a.root_account_id)

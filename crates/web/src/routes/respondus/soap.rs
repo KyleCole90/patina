@@ -2,8 +2,6 @@
 //! Respondus API (`soap4r-middleware`, `SOAP::RPC::Router`). Anything
 //! outside the shapes soap4r is known to read the same way falls back.
 
-use base64::Engine;
-
 use crate::api::Fallback;
 
 const ENV_NS: &str = "http://schemas.xmlsoap.org/soap/envelope/";
@@ -233,7 +231,7 @@ fn arg(p: roxmltree::Node, target: bool) -> Result<Arg, Fallback> {
     }
     let text = text.replace(NUL_STAND_IN, "\0");
     if nil {
-        return if ty.is_none() && text.is_empty() { Ok(None) } else { Err(Fallback("respondus nil parameter shape")) };
+        return Ok(None);
     }
     let kind = match ty {
         None => "string",
@@ -242,6 +240,12 @@ fn arg(p: roxmltree::Node, target: bool) -> Result<Arg, Fallback> {
             match (p.lookup_namespace_uri(Some(prefix)), local) {
                 (Some(XSD_NS), "string") | (Some(ENC_NS), "string") => "string",
                 (Some(XSD_NS), "base64Binary") | (Some(ENC_NS), "base64") => "base64",
+                (
+                    Some(XSD_NS | ENC_NS),
+                    "int" | "integer" | "long" | "short" | "byte" | "unsignedInt" | "unsignedLong"
+                    | "unsignedShort" | "unsignedByte" | "boolean" | "float" | "double" | "decimal"
+                    | "dateTime" | "date" | "time",
+                ) => return Ok(None),
                 _ => return Err(Fallback("respondus parameter type")),
             }
         }
@@ -249,11 +253,44 @@ fn arg(p: roxmltree::Node, target: bool) -> Result<Arg, Fallback> {
     if kind == "string" {
         return Ok(Some(RStr { bytes: text.into_bytes(), binary: false }));
     }
-    let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(compact)
-        .map_err(|_| Fallback("respondus lenient base64"))?;
-    Ok(Some(RStr { bytes, binary: true }))
+    Ok(Some(RStr { bytes: decode_ruby_base64(text.as_bytes()), binary: true }))
+}
+
+/// Ruby `Base64.decode64` (`String#unpack1("m")`): ignores non-base64 bytes,
+/// stops at `=`, and decodes 2- or 3-char trailing groups without padding.
+fn decode_ruby_base64(input: &[u8]) -> Vec<u8> {
+    let mut vals = Vec::with_capacity(input.len());
+    for &b in input {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        match chunk {
+            [a, b, c, d] => {
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+            [a, b, c] => {
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+            }
+            [a, b] => {
+                out.push((a << 2) | (b >> 4));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// One returned value, as `Mapping.obj2soap` writes it.
