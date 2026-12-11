@@ -5143,14 +5143,31 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
         let missing = if var_id(&req.variables, "courseId").is_none() { "courseId" } else { "rubricId" };
         return required_variable(req, missing);
     };
-    let rid = parse_relay_or_legacy_id(&raw_rid, "Rubric")
-        .map_err(|_| Fallback("graphql: SharedCourseRubricQuery invalid rubricId"))?;
     let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course") {
         Ok(id) => id,
         Err(out) => return out,
     };
     let Some(course) = load_course_if_readable(req, cid).await? else {
         return null_field(req, "course");
+    };
+    let Ok(rid) = parse_relay_or_legacy_id(&raw_rid, "Rubric") else {
+        let mut course_obj = Map::new();
+        course_obj.insert("rubricsConnection".into(), Value::Null);
+        if apollo {
+            course_obj.insert("__typename".into(), Value::String("Course".into()));
+        }
+        let mut data = Map::new();
+        data.insert("course".into(), Value::Object(course_obj));
+        let mut body = Map::new();
+        if let Some(err) = super::helpers::invalid_input_error(
+            &req.raw_query,
+            &["course", "rubricsConnection"],
+            &raw_rid,
+        ) {
+            body.insert("errors".into(), Value::Array(vec![err]));
+        }
+        body.insert("data".into(), Value::Object(data));
+        return Ok(req.call.json(Value::Object(body)));
     };
     let pool = req.call.ctx.app.db.default_pool();
 

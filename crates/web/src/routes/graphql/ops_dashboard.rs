@@ -723,14 +723,6 @@ fn observed_user_find_by(vars: &Map<String, Value>) -> Option<i64> {
         .map(|s| crate::api::find::where_id(&s).unwrap_or(crate::api::find::NO_ROW))
 }
 
-fn parse_legacy_id(raw: &str) -> Option<i64> {
-    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-        raw.parse::<i64>().ok()
-    } else {
-        None
-    }
-}
-
 fn parse_iso8601_utc(raw: &str) -> Option<NaiveDateTime> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
         return Some(dt.naive_utc());
@@ -2685,15 +2677,36 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
 
     let mut nodes_json = Vec::with_capacity(slice.edges.len());
     for (_, r) in &slice.edges {
-        if r.locked == Some(true) {
-            return Err(Fallback("graphql: GetUserAnnouncements locked topic"));
-        }
-        if r.anonymous_state.is_some() {
-            return Err(Fallback("graphql: GetUserAnnouncements anonymous topic"));
-        }
+        // `DiscussionTopic#low_level_locked_for?`: `locked == true` sets `can_view: true`,
+        // so the announcement message is still shown.
         let msg_val = safe_announcement_message(req, r.message.as_deref(), r.context_id, r.topic_id).await?;
 
-        let author_val = if let Some(aid) = r.author_id {
+        // `DiscussionType#author`: if `anonymous_state` is non-nil, only show author if
+        // they hold Teacher/TA/Designer enrollment in the course.
+        let show_author = match (r.anonymous_state.as_deref(), r.author_id) {
+            (Some(_), Some(aid)) => {
+                let roles = canvas_db::graphql_discussions::course_roles_for_users(
+                    pool,
+                    r.context_id,
+                    &[aid],
+                    false,
+                )
+                .await
+                .map_err(db_err)?;
+                roles.get(&aid).is_some_and(|rs| {
+                    rs.iter().any(|t| {
+                        matches!(
+                            t.as_str(),
+                            "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
+                        )
+                    })
+                })
+            }
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+
+        let author_val = if show_author && let Some(aid) = r.author_id {
             let avatar_url = avatar_url_no_fallback(
                 req,
                 aid,
@@ -3583,6 +3596,7 @@ async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typenam
     Ok(req.call.json(data_response(data)))
 }
 
+#[cfg(test)]
 fn validate_widget_filters(widget_id: &str, filters: &Map<String, Value>) -> bool {
     validate_widget_filters_err(widget_id, filters).is_ok()
 }

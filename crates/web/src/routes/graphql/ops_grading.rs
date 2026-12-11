@@ -2770,17 +2770,12 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
     let Some(course_id) = parse_legacy_id(&raw_course_id) else {
         return null_field(req, "legacyNode");
     };
-    let Some(student_id) = parse_legacy_id(&raw_student_id) else {
-        return Err(Fallback("graphql: invalid studentId"));
-    };
-    // an `ID`, already coerced
+    let student_id_opt = parse_legacy_id(&raw_student_id);
+    // an `ID`, already coerced; non-numeric casts to 0 in SQL (`where(grading_period_id:)`)
     let grading_period_id = match var_id(&req.variables, "gradingPeriodID") {
         None => None,
         Some(s) if s.is_empty() => None,
-        Some(s) => match parse_legacy_id(&s) {
-            Some(id) => Some(id),
-            None => return Err(Fallback("graphql: invalid gradingPeriodID")),
-        },
+        Some(s) => Some(parse_legacy_id(&s).unwrap_or(0)),
     };
     let after = var_str(&req.variables, "after");
 
@@ -2793,8 +2788,10 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
     };
 
     let mut users = vec![UserId(req.user_id)];
-    if student_id != req.user_id {
-        users.push(UserId(student_id));
+    if let Some(sid) = student_id_opt
+        && sid != req.user_id
+    {
+        users.push(UserId(sid));
     }
     let scope = GroupScope {
         users,
@@ -2824,7 +2821,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
                 return (false, false, false, false, false, false, false, false);
             };
             let cur = Some(UserId(req.user_id));
-            let stu = Some(UserId(student_id));
+            let stu = student_id_opt.map(UserId);
             let r = p.grants(c, cur, "read");
             let rr = p.grants(c, cur, "read_roster");
             let adm = grants_any(
@@ -2877,12 +2874,15 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
         return null_field(req, "legacyNode");
     }
 
+    let Some(student_id) = student_id_opt else {
+        return Ok(req.call.error(crate::api::ApiError::NotFound));
+    };
     if student_id != req.user_id
         && !ggdb::user_exists(pool, student_id)
             .await
             .map_err(super::raised::db_err)?
     {
-        return Err(Fallback("graphql: missing scoped user"));
+        return Ok(req.call.error(crate::api::ApiError::NotFound));
     }
 
     let is_observer_of_student = if student_id != req.user_id && !can_admin_or_manage_grades {
@@ -4272,21 +4272,18 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     )
     .await?;
 
-    // `EnrollmentType#grades` defaults to the current grading period's score.
+    // `EnrollmentType#grades` defaults to the current grading period's score,
+    // or `course_score: true` (`None`) when outside any grading period.
     let current_gp: Option<i64> = if ggdb::course_has_active_grading_periods(pool, course.id)
         .await
         .map_err(super::raised::db_err)?
     {
-        match canvas_db::dashboard_rows::current_grading_period_ids_for_courses(pool, &[course.id], now)
+        canvas_db::dashboard_rows::current_grading_period_ids_for_courses(pool, &[course.id], now)
             .await
             .map_err(super::raised::db_err)?
             .get(&course.id)
             .copied()
             .flatten()
-        {
-            Some(gp) => Some(gp),
-            None => return Err(Fallback("graphql: gradebook student outside grading periods")),
-        }
     } else {
         None
     };
@@ -4557,12 +4554,81 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
             }
         }
     }
-    if page
-        .edges
-        .iter()
-        .any(|(_, s)| s.points_deducted.is_some_and(|d| d != 0.0))
-    {
-        return Err(Fallback("graphql: gradebook student enteredGrade with points_deducted"));
+    // Precompute `Submission#entered_grade` for rows with late policy deductions.
+    let mut entered_grade_map: HashMap<i64, Option<String>> = HashMap::new();
+    let mut asgn_gs_cache: HashMap<i64, canvas_db::submissions_grading::GradingStandardData> =
+        HashMap::new();
+    let course_gs_data: Option<canvas_db::submissions_grading::GradingStandardData> =
+        if page
+            .edges
+            .iter()
+            .any(|(_, s)| s.points_deducted.is_some_and(|d| d != 0.0))
+        {
+            if let Some(gsid) = effective_gs_id.filter(|&id| id > 0) {
+                grading_config_rows::standard(pool, gsid)
+                    .await
+                    .map_err(super::raised::db_err)?
+                    .and_then(|r| {
+                        canvas_db::submissions_grading::GradingStandardData::from_yaml(
+                            r.data.as_deref(),
+                            r.version,
+                            r.points_based,
+                            r.scaling_factor,
+                        )
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let default_gs_data = canvas_db::submissions_grading::GradingStandardData::default_scheme();
+    for (_, s) in &page.edges {
+        let entered_score = s.score.map(|sc| sc + s.points_deducted.unwrap_or(0.0));
+        if s.points_deducted.is_some_and(|d| d != 0.0) && s.score != entered_score {
+            let gt = s.asgn_grading_type.as_deref().unwrap_or("");
+            if matches!(gt, "points" | "percent" | "letter_grade" | "gpa_scale") {
+                let eg = match entered_score {
+                    None => None,
+                    Some(es) => {
+                        let gs_ref = if matches!(gt, "letter_grade" | "gpa_scale") {
+                            if let Some(ags_id) = s.asgn_grading_standard_id.filter(|&id| id > 0) {
+                                if !asgn_gs_cache.contains_key(&ags_id) {
+                                    if let Some(r) = grading_config_rows::standard(pool, ags_id)
+                                        .await
+                                        .map_err(super::raised::db_err)?
+                                        && let Some(d) = canvas_db::submissions_grading::GradingStandardData::from_yaml(
+                                            r.data.as_deref(),
+                                            r.version,
+                                            r.points_based,
+                                            r.scaling_factor,
+                                        )
+                                    {
+                                        asgn_gs_cache.insert(ags_id, d);
+                                    }
+                                }
+                                asgn_gs_cache
+                                    .get(&ags_id)
+                                    .or(course_gs_data.as_ref())
+                                    .unwrap_or(&default_gs_data)
+                            } else {
+                                course_gs_data.as_ref().unwrap_or(&default_gs_data)
+                            }
+                        } else {
+                            &default_gs_data
+                        };
+                        Some(canvas_db::submissions_grading::score_to_grade(
+                            es,
+                            s.grade.as_deref(),
+                            s.asgn_points_possible,
+                            gt,
+                            gs_ref,
+                        ))
+                    }
+                };
+                entered_grade_map.insert(s.id, eg);
+            }
+        }
     }
 
     let honor_anon = if let Some(sa_id) = env.site_admin_id {
@@ -4729,7 +4795,12 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
             m.insert(
                 "enteredGrade".into(),
                 if can_read_grade {
-                    s.grade.clone().map(Value::String).unwrap_or(Value::Null)
+                    entered_grade_map
+                        .get(&s.id)
+                        .cloned()
+                        .unwrap_or_else(|| s.grade.clone())
+                        .map(Value::String)
+                        .unwrap_or(Value::Null)
                 } else {
                     Value::Null
                 },
@@ -4791,9 +4862,7 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
     let Some(raw_sub_id) = var_id(&req.variables, "submissionId") else {
         return super::variables::required_variable(req, "submissionId");
     };
-    let Ok(course_id_var) = parse_relay_or_legacy_id(&raw_course_id, "Course") else {
-        return Err(Fallback("graphql: invalid courseId"));
-    };
+    let course_id_var = parse_relay_or_legacy_id(&raw_course_id, "Course").ok();
     let sub_id = match super::helpers::root_id_arg(req, &raw_sub_id, "Submission", "submission") {
         Ok(id) => id,
         Err(answer) => return answer,
@@ -4977,7 +5046,8 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
 
     let origin = &req.call.origin;
     let mut nodes: Vec<Value> = Vec::with_capacity(page.edges.len());
-    for (_, c) in page.edges {
+    let mut comment_errors: Vec<Value> = Vec::new();
+    for (idx, (_, c)) in page.edges.into_iter().enumerate() {
         // `SubmissionCommentType#author`: hidden on moderated assignments
         // unless the viewer owns the submission.
         let moderated_hidden = sub.moderated_grading && req.user_id != sub.submission_user_id;
@@ -5017,10 +5087,25 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
                 "avatarUrl".into(),
                 avatar_url.map(Value::String).unwrap_or(Value::Null),
             );
-            au.insert(
-                "htmlUrl".into(),
-                Value::String(format!("{origin}/courses/{course_id_var}/users/{aid}")),
-            );
+            let html_url_val = match course_id_var {
+                Some(cid_v) => Value::String(format!("{origin}/courses/{cid_v}/users/{aid}")),
+                None => {
+                    if let Some((line, column)) = super::helpers::field_path_pos(
+                        &req.raw_query,
+                        &["submission", "commentsConnection", "nodes", "author", "htmlUrl"],
+                    ) {
+                        if let Some(msg) = super::helpers::invalid_input_message(&raw_course_id) {
+                            comment_errors.push(json!({
+                                "message": msg,
+                                "locations": [{"line": line, "column": column}],
+                                "path": ["submission", "commentsConnection", "nodes", idx, "author", "htmlUrl"],
+                            }));
+                        }
+                    }
+                    Value::Null
+                }
+            };
+            au.insert("htmlUrl".into(), html_url_val);
             Value::Object(au)
         } else {
             Value::Null
@@ -5097,7 +5182,14 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
     sub_obj.insert("commentsConnection".into(), Value::Object(conn));
     let mut data = Map::new();
     data.insert("submission".into(), Value::Object(sub_obj));
-    Ok(req.call.json(data_response(data)))
+    if comment_errors.is_empty() {
+        Ok(req.call.json(data_response(data)))
+    } else {
+        let mut body = Map::new();
+        body.insert("errors".into(), Value::Array(comment_errors));
+        body.insert("data".into(), Value::Object(data));
+        Ok(req.call.json(Value::Object(body)))
+    }
 }
 
 // ============================================================================
@@ -5254,11 +5346,7 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let after = var_str(&req.variables, "after");
     let search_term = var_str(&req.variables, "searchTerm").filter(|s| !s.is_empty());
-    if let Some(term) = search_term {
-        if term.chars().count() < 3 {
-            return Err(Fallback("graphql: short allocation rules searchTerm"));
-        }
-    }
+    let short_search_term = search_term.is_some_and(|t| t.chars().count() < 2);
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = ggdb::find_assignment_for_peer_review_config(pool, asgn_id)
@@ -5318,7 +5406,41 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
         pr_obj.insert("__typename".into(), Value::String("PeerReviews".into()));
     }
 
+    let mut alloc_errors: Vec<Value> = Vec::new();
     let alloc_rules_val = if can_grade && pr_alloc_enabled && asgn.peer_reviews == Some(true) {
+        if short_search_term {
+            for field in ["rulesConnection", "count"] {
+                let mut err = Map::new();
+                err.insert(
+                    "message".into(),
+                    Value::String("search term must be at least 2 characters".into()),
+                );
+                if let Some((line, column)) = super::helpers::field_path_pos(
+                    &req.raw_query,
+                    &["assignment", "allocationRules", field],
+                ) {
+                    err.insert(
+                        "locations".into(),
+                        json!([{ "line": line, "column": column }]),
+                    );
+                }
+                err.insert(
+                    "path".into(),
+                    json!(["assignment", "allocationRules", field]),
+                );
+                alloc_errors.push(Value::Object(err));
+            }
+            let mut ar_obj = Map::new();
+            ar_obj.insert("rulesConnection".into(), Value::Null);
+            ar_obj.insert("count".into(), Value::Null);
+            if with_typename {
+                ar_obj.insert(
+                    "__typename".into(),
+                    Value::String("AssignmentAllocationRules".into()),
+                );
+            }
+            Value::Object(ar_obj)
+        } else {
         let rules = ggdb::active_allocation_rules(pool, asgn.id, search_term)
             .await
             .map_err(super::raised::db_err)?;
@@ -5435,6 +5557,7 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
             );
         }
         Value::Object(ar_obj)
+        }
     } else {
         Value::Null
     };
@@ -5448,7 +5571,14 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
 
     let mut data = Map::new();
     data.insert("assignment".into(), Value::Object(a_obj));
-    Ok(req.call.json(data_response(data)))
+    if alloc_errors.is_empty() {
+        Ok(req.call.json(data_response(data)))
+    } else {
+        let mut body = Map::new();
+        body.insert("errors".into(), Value::Array(alloc_errors));
+        body.insert("data".into(), Value::Object(data));
+        Ok(req.call.json(Value::Object(body)))
+    }
 }
 
 // ============================================================================
@@ -6248,11 +6378,22 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         {
             return Err(Fallback("graphql: peer review submission media or attachments"));
         }
-        if let Some(ref b) = ar.sub_body {
-            if html_needs_user_content_rewrite(b) {
-                return Err(Fallback("graphql: peer review submission body rewrite"));
+        let rewritten_body = match ar.sub_body.as_deref() {
+            Some(b) if html_needs_user_content_rewrite(b) => {
+                let loc = format!("assignment_{}", asgn.id);
+                let c = crate::user_content::Content {
+                    ctx_type: "Course",
+                    ctx_id: asgn.context_id,
+                    media_ctx: Some(("courses", asgn.context_id)),
+                    location: Some(&loc),
+                    viewer: Some(req.user_id),
+                    is_public: false,
+                };
+                Some(crate::user_content::rewrite(&req.call, b, &c).await?)
             }
-        }
+            Some(b) => Some(b.to_string()),
+            None => None,
+        };
         let asset_submitted = non_dig || ar.sub_submission_type.is_some();
         let available = if !asset_submitted {
             false
@@ -6327,7 +6468,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         sm.insert("attempt".into(), json!(ar.sub_attempt.unwrap_or(0)));
         sm.insert(
             "body".into(),
-            ar.sub_body.clone().map(Value::String).unwrap_or(Value::Null),
+            rewritten_body.map(Value::String).unwrap_or(Value::Null),
         );
         sm.insert(
             "submissionType".into(),
@@ -6469,11 +6610,13 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return super::variables::required_variable(req, "userId");
     };
-    let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
-        return Err(Fallback("graphql: invalid assignmentId"));
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "submission") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
-    let Ok(target_uid) = parse_relay_or_legacy_id(&raw_uid, "User") else {
-        return Err(Fallback("graphql: invalid userId"));
+    let target_uid = match super::helpers::root_id_arg(req, &raw_uid, "User", "submission") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -7952,12 +8095,8 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     // `assignment: legacyNode(...)` is null for an id `IDLoader` loads nil for
     let asgn_id = super::helpers::loader_id(&raw_aid)?;
-    let Ok(sub_id) = parse_relay_or_legacy_id(&raw_sid, "Submission") else {
-        return Err(Fallback("graphql: invalid submissionID"));
-    };
-    let Ok(course_id_var) = parse_relay_or_legacy_id(&raw_cid, "Course") else {
-        return Err(Fallback("graphql: invalid courseID"));
-    };
+    let sub_id_opt = parse_relay_or_legacy_id(&raw_sid, "Submission").ok();
+    let course_id_var = parse_relay_or_legacy_id(&raw_cid, "Course").ok();
 
     let pool = req.call.ctx.app.db.default_pool();
     let asgn = match asgn_id {
@@ -7966,9 +8105,12 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
             .map_err(super::raised::db_err)?,
         None => None,
     };
-    let sub = ggdb::find_submission_for_comments(pool, sub_id)
-        .await
-        .map_err(super::raised::db_err)?;
+    let sub = match sub_id_opt {
+        Some(sid) => ggdb::find_submission_for_comments(pool, sid)
+            .await
+            .map_err(super::raised::db_err)?,
+        None => None,
+    };
 
     let mut course_ids = Vec::new();
     if let Some(ref a) = asgn {
@@ -8200,7 +8342,7 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
         Value::Null
     };
 
-    let sub_val = if let (true, Some(s)) = (can_read_sub, sub.as_ref()) {
+    let (sub_val, sub_errors) = if let (true, Some(s)) = (can_read_sub, sub.as_ref()) {
         if s.moderated_grading {
             return Err(Fallback("graphql: moderated submission get_rubric"));
         }
@@ -8252,17 +8394,20 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let enr_types_rows =
-            ggdb::user_course_enrollment_types(pool, course_id_var, &assessor_ids)
+        let enr_types_rows = match course_id_var {
+            Some(cid_v) => ggdb::user_course_enrollment_types(pool, cid_v, &assessor_ids)
                 .await
-                .map_err(super::raised::db_err)?;
+                .map_err(super::raised::db_err)?,
+            None => Vec::new(),
+        };
         let mut enr_by_user: HashMap<i64, Vec<String>> = HashMap::new();
         for (uid, ty) in enr_types_rows {
             enr_by_user.entry(uid).or_default().push(ty);
         }
 
         let mut ra_nodes = Vec::with_capacity(page.edges.len());
-        for (_, ra) in page.edges {
+        let mut ra_errors: Vec<Value> = Vec::new();
+        for (ra_idx, (_, ra)) in page.edges.into_iter().enumerate() {
             let can_read_assessor = ra.assessor_id == Some(req.user_id)
                 || ra.assessment_type.as_deref() == Some("grading")
                 || !(active_rubric_assoc.is_some() && s.anonymous_peer_reviews)
@@ -8271,6 +8416,22 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
             let assessor_val = if can_read_assessor {
                 match ra.assessor_id {
                     Some(aid) => {
+                        if course_id_var.is_none() {
+                            // `enrollments` is non-null, so invalid `courseID` bubbles `assessor` to null
+                            if let Some((line, column)) = super::helpers::field_path_pos(
+                                &req.raw_query,
+                                &["submission", "rubricAssessmentsConnection", "nodes", "assessor", "enrollments"],
+                            ) {
+                                if let Some(msg) = super::helpers::invalid_input_message(&raw_cid) {
+                                    ra_errors.push(json!({
+                                        "message": msg,
+                                        "locations": [{"line": line, "column": column}],
+                                        "path": ["submission", "rubricAssessmentsConnection", "nodes", ra_idx, "assessor", "enrollments"],
+                                    }));
+                                }
+                            }
+                            Value::Null
+                        } else {
                         let enrs: Vec<Value> = enr_by_user
                             .get(&aid)
                             .map(|v| v.as_slice())
@@ -8309,6 +8470,7 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
                             um.insert("__typename".into(), Value::String("User".into()));
                         }
                         Value::Object(um)
+                        }
                     }
                     None => Value::Null,
                 }
@@ -8380,15 +8542,29 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
         if with_typename {
             sm.insert("__typename".into(), Value::String("Submission".into()));
         }
-        Value::Object(sm)
+        (Value::Object(sm), ra_errors)
     } else {
-        Value::Null
+        let mut errs = Vec::new();
+        if sub_id_opt.is_none()
+            && let Some(err) =
+                super::helpers::invalid_input_error(&req.raw_query, &["submission"], &raw_sid)
+        {
+            errs.push(err);
+        }
+        (Value::Null, errs)
     };
 
     let mut data = Map::new();
     data.insert("assignment".into(), asgn_val);
     data.insert("submission".into(), sub_val);
-    Ok(req.call.json(data_response(data)))
+    if sub_errors.is_empty() {
+        Ok(req.call.json(data_response(data)))
+    } else {
+        let mut body = Map::new();
+        body.insert("errors".into(), Value::Array(sub_errors));
+        body.insert("data".into(), Value::Object(data));
+        Ok(req.call.json(Value::Object(body)))
+    }
 }
 
 // ============================================================================

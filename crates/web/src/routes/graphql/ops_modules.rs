@@ -3084,6 +3084,8 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
         can_manage_wiki_update,
         can_moderate_forum,
         can_manage_or_view_grades,
+        can_read_roster,
+        can_read_grades,
     ) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
@@ -3101,7 +3103,9 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 p.grants(c, viewer_uid, "manage_grades")
                     || p.grants(c, viewer_uid, "view_all_grades")
             });
-            (r, a, mae, mwu, mf, mg)
+            let rr = c.is_some_and(|c| p.grants(c, viewer_uid, "read_roster"));
+            let rg = c.is_some_and(|c| p.grants(c, viewer_uid, "read_grades"));
+            (r, a, mae, mwu, mf, mg, rr, rg)
         })
         .await
         .map_err(db_err)?;
@@ -3264,21 +3268,38 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     let mut has_conditional_release = false;
 
     if need_overrides_or_subs {
-        if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
-            .await
-            .map_err(db_err)?
-        {
-            return Err(Fallback("graphql: GetModuleItemsQuery section-limited admin"));
-        }
+        let vis = super::helpers::EnrollmentVisibility::load(
+            pool,
+            course.id,
+            req.user_id,
+            can_read_roster,
+            true,
+        )
+        .await?;
         if !sub_asgn_ids.is_empty() {
-            if !can_manage_or_view_grades {
-                return Err(Fallback(
-                    "graphql: GetModuleItemsQuery admin without grade view right",
-                ));
-            }
-            let sub_rows = gmdb::teacher_submissions_for_assignments(pool, course.id, &sub_asgn_ids)
+            let sub_rows = if can_manage_or_view_grades {
+                gmdb::teacher_submissions_for_assignments(
+                    pool,
+                    course.id,
+                    &sub_asgn_ids,
+                    vis.student_sections(),
+                    None,
+                )
                 .await
-                .map_err(db_err)?;
+                .map_err(db_err)?
+            } else if can_read_grades {
+                gmdb::teacher_submissions_for_assignments(
+                    pool,
+                    course.id,
+                    &sub_asgn_ids,
+                    None,
+                    Some(req.user_id),
+                )
+                .await
+                .map_err(db_err)?
+            } else {
+                Vec::new()
+            };
             for s in sub_rows {
                 subs_by_asgn.entry(s.assignment_id).or_default().push(s);
             }
@@ -3312,9 +3333,14 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
             .map(|ov| ov.id)
             .collect();
         if !adhoc_ids.is_empty() {
-            for (ov_id, uid) in gmdb::visible_adhoc_override_students(pool, course.id, &adhoc_ids)
-                .await
-                .map_err(db_err)?
+            for (ov_id, uid) in gmdb::visible_adhoc_override_students(
+                pool,
+                course.id,
+                &adhoc_ids,
+                vis.student_sections(),
+            )
+            .await
+            .map_err(db_err)?
             {
                 visible_adhoc_students.entry(ov_id).or_default().push(uid);
             }

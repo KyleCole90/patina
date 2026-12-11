@@ -353,9 +353,32 @@ pub async fn visible_adhoc_override_students(
     pool: &PgPool,
     course_id: i64,
     override_ids: &[i64],
+    section_ids: Option<&[i64]>,
 ) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     if override_ids.is_empty() {
         return Ok(vec![]);
+    }
+    if let Some(secs) = section_ids {
+        if secs.is_empty() {
+            return Ok(vec![]);
+        }
+        return sqlx::query_as(
+            "SELECT DISTINCT aos.assignment_override_id, aos.user_id
+             FROM assignment_override_students aos
+             INNER JOIN enrollments e
+               ON e.user_id = aos.user_id
+              AND e.course_id = $1
+              AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+              AND e.course_section_id = ANY($3)
+             WHERE aos.assignment_override_id = ANY($2)
+               AND aos.workflow_state = 'active'
+             ORDER BY aos.assignment_override_id ASC, aos.user_id ASC",
+        )
+        .bind(course_id)
+        .bind(override_ids)
+        .bind(secs)
+        .fetch_all(pool)
+        .await;
     }
     sqlx::query_as(
         "SELECT DISTINCT aos.assignment_override_id, aos.user_id
@@ -424,9 +447,73 @@ pub async fn teacher_submissions_for_assignments(
     pool: &PgPool,
     course_id: i64,
     assignment_ids: &[i64],
+    section_ids: Option<&[i64]>,
+    only_user_id: Option<i64>,
 ) -> Result<Vec<TeacherModuleSubmissionRow>, sqlx::Error> {
     if assignment_ids.is_empty() {
         return Ok(vec![]);
+    }
+    if let Some(uid) = only_user_id {
+        return sqlx::query_as(
+            "SELECT s.id, s.assignment_id, s.cached_due_date, s.excused,
+                    s.custom_grade_status_id, s.grader_id, s.late_policy_status,
+                    s.submitted_at,
+                    a.submission_types AS assignment_submission_types,
+                    (COALESCE(a.submission_types = 'external_tool', false) AND EXISTS (
+                      SELECT 1 FROM content_tags ct_ext
+                      INNER JOIN context_external_tools cet ON cet.id = ct_ext.content_id
+                      WHERE ct_ext.context_type = 'Assignment'
+                        AND ct_ext.context_id = a.id
+                        AND ct_ext.content_type = 'ContextExternalTool'
+                        AND cet.tool_id = 'Quizzes 2'
+                    )) AS assignment_quiz_lti
+             FROM submissions s
+             INNER JOIN assignments a ON a.id = s.assignment_id
+             WHERE s.assignment_id = ANY($1)
+               AND s.user_id = $2
+               AND s.workflow_state IN ('submitted', 'pending_review', 'graded', 'unsubmitted')
+             ORDER BY s.user_id ASC, s.id ASC",
+        )
+        .bind(assignment_ids)
+        .bind(uid)
+        .fetch_all(pool)
+        .await;
+    }
+    if let Some(secs) = section_ids {
+        if secs.is_empty() {
+            return Ok(vec![]);
+        }
+        return sqlx::query_as(
+            "SELECT s.id, s.assignment_id, s.cached_due_date, s.excused,
+                    s.custom_grade_status_id, s.grader_id, s.late_policy_status,
+                    s.submitted_at,
+                    a.submission_types AS assignment_submission_types,
+                    (COALESCE(a.submission_types = 'external_tool', false) AND EXISTS (
+                      SELECT 1 FROM content_tags ct_ext
+                      INNER JOIN context_external_tools cet ON cet.id = ct_ext.content_id
+                      WHERE ct_ext.context_type = 'Assignment'
+                        AND ct_ext.context_id = a.id
+                        AND ct_ext.content_type = 'ContextExternalTool'
+                        AND cet.tool_id = 'Quizzes 2'
+                    )) AS assignment_quiz_lti
+             FROM submissions s
+             INNER JOIN assignments a ON a.id = s.assignment_id
+             WHERE s.assignment_id = ANY($1)
+               AND s.workflow_state IN ('submitted', 'pending_review', 'graded', 'unsubmitted')
+               AND s.user_id IN (
+                 SELECT DISTINCT e.user_id
+                 FROM enrollments e
+                 WHERE e.course_id = $2
+                   AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+                   AND e.course_section_id = ANY($3)
+               )
+             ORDER BY s.user_id ASC, s.id ASC",
+        )
+        .bind(assignment_ids)
+        .bind(course_id)
+        .bind(secs)
+        .fetch_all(pool)
+        .await;
     }
     sqlx::query_as(
         "SELECT s.id, s.assignment_id, s.cached_due_date, s.excused,

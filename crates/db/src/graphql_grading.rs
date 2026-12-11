@@ -1238,7 +1238,7 @@ pub async fn assessment_requests_for_assessor_and_assignment(
                 ar.workflow_state,
                 ar.created_at,
                 ar.user_id,
-                u.short_name AS user_short_name,
+                COALESCE(u.short_name, u.name) AS user_short_name,
                 ar.rubric_assessment_id,
                 ar.asset_id,
                 s.attempt AS sub_attempt,

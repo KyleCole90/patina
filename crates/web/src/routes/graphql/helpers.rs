@@ -69,14 +69,22 @@ pub fn root_field_pos(doc: &str, name: &str) -> Option<(usize, usize)> {
 /// looking through inline fragments) in `doc`.
 pub fn field_path_pos(doc: &str, path: &[&str]) -> Option<(usize, usize)> {
     use async_graphql_parser::Positioned;
-    use async_graphql_parser::types::{DocumentOperations, Field, Selection};
-    fn find<'a>(items: &'a [Positioned<Selection>], name: &str) -> Option<&'a Positioned<Field>> {
+    use async_graphql_parser::types::{DocumentOperations, Field, FragmentDefinition, Selection};
+    use std::collections::HashMap;
+    fn find<'a>(
+        items: &'a [Positioned<Selection>],
+        frags: &'a HashMap<async_graphql_value::Name, Positioned<FragmentDefinition>>,
+        name: &str,
+    ) -> Option<&'a Positioned<Field>> {
         items.iter().find_map(|i| match &i.node {
             Selection::Field(f) if f.node.name.node.as_str() == name || f.node.response_key().node.as_str() == name => {
                 Some(f)
             }
-            Selection::InlineFragment(fr) => find(&fr.node.selection_set.node.items, name),
-            _ => None,
+            Selection::Field(_) => None,
+            Selection::InlineFragment(fr) => find(&fr.node.selection_set.node.items, frags, name),
+            Selection::FragmentSpread(sp) => frags
+                .get(&sp.node.fragment_name.node)
+                .and_then(|fd| find(&fd.node.selection_set.node.items, frags, name)),
         })
     }
     let d = async_graphql_parser::parse_query(doc).ok()?;
@@ -87,7 +95,7 @@ pub fn field_path_pos(doc: &str, path: &[&str]) -> Option<(usize, usize)> {
     let mut items = &op.node.selection_set.node.items;
     let mut pos = None;
     for name in path {
-        let f = find(items, name)?;
+        let f = find(items, &d.fragments, name)?;
         pos = Some((f.pos.line, f.pos.column));
         items = &f.node.selection_set.node.items;
     }

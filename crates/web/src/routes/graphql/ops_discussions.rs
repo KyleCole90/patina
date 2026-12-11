@@ -4543,12 +4543,9 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     let before = var_str(&req.variables, "before");
     let first = var_i64(&req.variables, "first");
     let last = var_i64(&req.variables, "last");
-    let relative_entry_id = match var_id(&req.variables, "relativeEntryId") {
-        Some(s) if !s.is_empty() => {
-            Some(parse_legacy_id(&s).ok_or(Fallback("graphql: non-integer relativeEntryId"))?)
-        }
-        _ => None,
-    };
+    let relative_entry_id = var_id(&req.variables, "relativeEntryId")
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_legacy_id(&s).unwrap_or(-1));
     let include_relative = var_bool(&req.variables, "includeRelativeEntry").unwrap_or(true);
     let before_relative = var_bool(&req.variables, "beforeRelativeEntry").unwrap_or(true);
 
@@ -4582,17 +4579,20 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
             .map_err(db_err)?
     };
 
+    let mut relative_not_found = false;
     if let Some(rel_id) = relative_entry_id {
-        let Some(rel_entry) = subentries.iter().find(|e| e.id == rel_id).cloned() else {
-            return Err(Fallback("graphql: relative entry not found"));
-        };
-        let target_ts = rel_entry.created_at;
-        subentries.retain(|e| match (before_relative, include_relative) {
-            (true, true) => e.created_at <= target_ts,
-            (true, false) => e.created_at < target_ts,
-            (false, true) => e.created_at >= target_ts,
-            (false, false) => e.created_at > target_ts,
-        });
+        if let Some(rel_entry) = subentries.iter().find(|e| e.id == rel_id).cloned() {
+            let target_ts = rel_entry.created_at;
+            subentries.retain(|e| match (before_relative, include_relative) {
+                (true, true) => e.created_at <= target_ts,
+                (true, false) => e.created_at < target_ts,
+                (false, true) => e.created_at >= target_ts,
+                (false, false) => e.created_at > target_ts,
+            });
+        } else {
+            relative_not_found = true;
+            subentries.clear();
+        }
     }
 
     let page = paginate_connection(
@@ -4799,21 +4799,52 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     );
     add_typename(&mut pi_m, with_typename, "PageInfo");
 
-    let mut sub_conn = Map::new();
-    sub_conn.insert("nodes".into(), Value::Array(sub_nodes));
-    sub_conn.insert("pageInfo".into(), Value::Object(pi_m));
-    add_typename(&mut sub_conn, with_typename, "DiscussionEntryConnection");
-
-    if let Value::Object(ref mut m) = parent_val {
-        m.insert(
-            "discussionSubentriesConnection".into(),
-            Value::Object(sub_conn),
+    let mut resp_errors: Vec<Value> = Vec::new();
+    if relative_not_found {
+        if let Value::Object(ref mut m) = parent_val {
+            m.insert("discussionSubentriesConnection".into(), Value::Null);
+        }
+        let mut err = Map::new();
+        err.insert(
+            "message".into(),
+            Value::String("relative entry not found".into()),
         );
+        if let Some((line, column)) = super::helpers::field_path_pos(
+            &req.raw_query,
+            &["legacyNode", "discussionSubentriesConnection"],
+        ) {
+            err.insert(
+                "locations".into(),
+                json!([{ "line": line, "column": column }]),
+            );
+        }
+        err.insert(
+            "path".into(),
+            json!(["legacyNode", "discussionSubentriesConnection"]),
+        );
+        resp_errors.push(Value::Object(err));
+    } else {
+        let mut sub_conn = Map::new();
+        sub_conn.insert("nodes".into(), Value::Array(sub_nodes));
+        sub_conn.insert("pageInfo".into(), Value::Object(pi_m));
+        add_typename(&mut sub_conn, with_typename, "DiscussionEntryConnection");
+
+        if let Value::Object(ref mut m) = parent_val {
+            m.insert(
+                "discussionSubentriesConnection".into(),
+                Value::Object(sub_conn),
+            );
+        }
     }
 
     let mut data = Map::new();
     data.insert("legacyNode".into(), parent_val);
-    Ok(req.call.json(data_response(data)))
+    let mut body = Map::new();
+    if !resp_errors.is_empty() {
+        body.insert("errors".into(), Value::Array(resp_errors));
+    }
+    body.insert("data".into(), Value::Object(data));
+    Ok(req.call.json(Value::Object(body)))
 }
 
 /// Loads `topic`'s context and serializes `entries` with the `DiscussionEntry`
