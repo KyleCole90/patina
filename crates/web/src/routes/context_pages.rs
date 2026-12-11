@@ -89,19 +89,32 @@ async fn developer_keys_page(mut req: Req, account: String) -> Result<Response, 
         let msg = crate::i18n::t(&shell.locale, "application.errors.permission_denied", "You don't have permission to access that page", &[]);
         crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &format!("{}/", req.base_url()), "error", &msg, false)
     };
-    if account != shell.root.id && !site_admin {
-        let admin = AccountShell::load_site_admin(&req, &shell, &[]).await?;
+    // another account: `account_context` is site admin, whose right decides,
+    // and `@context` (the param's account) must be a root account
+    let other = account != shell.root.id && !site_admin;
+    let admin = if other {
+        let admin = AccountShell::load_site_admin(&req, &shell, &["modify_site_admin_developer_keys"]).await?;
         if !admin.can("manage_developer_keys") {
             return permission_denied();
         }
-        return Err(Fallback("developer keys of another account"));
-    }
-    let ctx = if site_admin {
+        let pool = req.ctx.app.db.default_pool();
+        let row = canvas_db::nav_tabs::account(pool, account).await?.ok_or(Fallback::NOT_FOUND)?;
+        if row.root_account_id.is_some_and(|r| r != 0) {
+            // `require_root_account`
+            return Err(Fallback::not_found_at(page::error_pages::ErrorAt::new("Account", account, None)));
+        }
+        Some(admin)
+    } else {
+        None
+    };
+    let ctx = if other {
+        AccountShell::load_any_root(&req, &shell, account, &[]).await?
+    } else if site_admin {
         AccountShell::load_site_admin(&req, &shell, &["modify_site_admin_developer_keys"]).await?
     } else {
         AccountShell::load(&req, &shell, account, &[]).await?
     };
-    if !ctx.can("manage_developer_keys") {
+    if !other && !ctx.can("manage_developer_keys") {
         return permission_denied();
     }
     let pool = req.ctx.app.db.default_pool();
@@ -122,7 +135,7 @@ async fn developer_keys_page(mut req: Req, account: String) -> Result<Response, 
     env.insert("showApiGetWithBodyNotice".into(), json!(shell.root_settings.truthy("show_api_get_with_body_notice")));
     env.insert("validLtiScopes".into(), Value::Object(scopes));
     // `read_only_mode?`: site admin keys, the permission flag on, the right missing
-    let read_only = site_admin && {
+    let read_only = (site_admin || other) && {
         let fenv = canvas_flags::Env {
             pool,
             registry: &req.ctx.app.flags,
@@ -134,7 +147,7 @@ async fn developer_keys_page(mut req: Req, account: String) -> Result<Response, 
         fenv.feature_enabled(&target, "modify_site_admin_developer_keys_permission")
             .await
             .map_err(crate::api::raised::db_err)?
-            && !ctx.can("modify_site_admin_developer_keys")
+            && !admin.as_ref().unwrap_or(&ctx).can("modify_site_admin_developer_keys")
     };
     env.insert("devKeysReadOnly".into(), json!(read_only));
     let l = shell.locale.as_str();

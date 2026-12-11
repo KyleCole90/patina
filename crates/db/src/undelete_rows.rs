@@ -147,28 +147,8 @@ pub async fn course_deleted_items(
         });
     }
 
-    // Enrollments (mark as enrollment so caller can fall back for complex rendering)
-    let enrs: Vec<(i64, NaiveDateTime, NaiveDateTime)> = sqlx::query_as(
-        "SELECT id, created_at, updated_at FROM public.enrollments
-         WHERE course_id = $1 AND workflow_state = 'deleted'
-         ORDER BY updated_at DESC LIMIT 50",
-    )
-    .bind(course_id)
-    .fetch_all(pool)
-    .await?;
-    for (id, c, u) in enrs {
-        items.push(DeletedItemRow {
-            id,
-            kind: "enrollment".into(),
-            class_name: "Enrollment".into(),
-            asset_prefix: "enrollment".into(),
-            display_name: None,
-            details: None,
-            created_at: c,
-            updated_at: u,
-            sort_at: u,
-        });
-    }
+    // `Course#enrollments` excludes deleted rows, so `undelete_index`'s
+    // `where(workflow_state: "deleted")` on it never lists one
 
     // Group
     let grps: Vec<(i64, Option<String>, Option<String>, NaiveDateTime, NaiveDateTime, Option<NaiveDateTime>)> =

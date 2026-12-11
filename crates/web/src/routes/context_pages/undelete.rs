@@ -58,17 +58,43 @@ pub async fn group_undelete_index(
     .await
 }
 
+/// `HtmlTextHelper.strip_and_truncate(text, max_length: 200)`: `strip_tags`
+/// (tags out, `&#NN;` decoded, other entities dropped), then
+/// `CanvasTextHelper.truncate_text`.
+fn strip_and_truncate(l: &str, text: &str) -> String {
+    use std::sync::LazyLock;
+    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"</?[^<>\n]*>?").expect("tag regex"));
+    static NUM: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"&#[0-9]+;").expect("numeric entity regex"));
+    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"&[A-Za-z0-9_]+;").expect("entity regex"));
+    let text = TAG.replace_all(text, "");
+    // `m[2..].to_i.chr(text.encoding)`, "" on a `RangeError`
+    let text = NUM.replace_all(&text, |c: &regex::Captures| {
+        let n = &c[0][2..c[0].len() - 1];
+        n.parse::<u32>().ok().and_then(char::from_u32).map(String::from).unwrap_or_default()
+    });
+    let text = NAMED.replace_all(&text, "");
+    const MAX: usize = 200;
+    if text.chars().count() <= MAX {
+        return text.into_owned();
+    }
+    let ellipsis = crate::i18n::t(l, "lib.text_helper.ellipsis", "...", &[]);
+    let keep = MAX.saturating_sub(ellipsis.chars().count());
+    if keep == 0 {
+        return ellipsis;
+    }
+    text.chars().take(keep).collect::<String>() + &ellipsis
+}
+
 fn render_undelete_html(
     l: &str,
     _base_url: &str,
     ctx_prefix: &str,
     items: &[DeletedItemRow],
-    tz: &str,
+    zone: &crate::routes::calendar::tz::CalTz,
     now: NaiveDateTime,
 ) -> Result<String, Fallback> {
-    if !items.is_empty() && !matches!(tz, "UTC" | "Etc/UTC" | "") {
-        return Err(Fallback("undelete_index non-UTC timestamps"));
-    }
+    // `datetime_string` in `Time.zone`, its year against `Time.zone.today`
+    let now = zone.utc_to_local(now);
     let left = crate::i18n::direction(l, "left");
     let right = crate::i18n::direction(l, "right");
     let heading = html_escape(&crate::i18n::t(
@@ -131,25 +157,15 @@ fn render_undelete_html(
     let created_lbl = html_escape(&crate::i18n::t(l, "context.deleted_item.created", "created", &[]));
     let updated_lbl = html_escape(&crate::i18n::t(l, "context.deleted_item.last_updated", "last updated", &[]));
     for item in items {
-        if item.kind == "enrollment" {
-            return Err(Fallback("undelete_index enrollment item"));
-        }
-        if item
-            .details
-            .as_deref()
-            .is_some_and(|d| !d.is_empty() && (d.contains('<') || d.contains('&') || d.chars().count() > 200))
-        {
-            return Err(Fallback("undelete_index html/long details"));
-        }
         let asset_str = format!("{}_{}", item.asset_prefix, item.id);
         let href = format!("{ctx_prefix}/undelete/{asset_str}");
         let name = match item.display_name.as_deref() {
             Some(n) => html_escape(n),
             None => format!("{}:{}", item.class_name, item.id),
         };
-        let details = item.details.as_deref().map(html_escape).unwrap_or_default();
-        let created_s = html_escape(&crate::i18n::datetime_string_event(l, item.created_at, now));
-        let updated_s = html_escape(&crate::i18n::datetime_string_event(l, item.updated_at, now));
+        let details = item.details.as_deref().map(|d| html_escape(&strip_and_truncate(l, d))).unwrap_or_default();
+        let created_s = html_escape(&crate::i18n::datetime_string_event(l, zone.utc_to_local(item.created_at), now));
+        let updated_s = html_escape(&crate::i18n::datetime_string_event(l, zone.utc_to_local(item.updated_at), now));
         out.push_str(&format!(
             "<li class=\"item\">\n  <div class=\"links\">\n    <a class=\"restore_link btn\" href=\"{href}\">{restore_lbl}</a>\n  </div>\n  <div class=\"name\">\n      {name}\n  </div>\n  <div class=\"type\">\n    {}\n  </div>\n  <div class=\"details\">\n      {details}\n  </div>\n  <table class=\"dates\">\n    <tr>\n      <td>{created_lbl}</td>\n      <td>{created_s}</td>\n    </tr><tr>\n      <td>{updated_lbl}</td>\n      <td>{updated_s}</td>\n    </tr>\n  </table>\n</li>\n",
             item.class_name
@@ -205,7 +221,7 @@ async fn course_undelete_page(
         &shell.base_url,
         &format!("/courses/{cid}"),
         &items,
-        &shell.time_zone,
+        &shell.zone()?,
         req.ctx.clock.now_naive(),
     )?;
     let page = Page {
@@ -268,7 +284,7 @@ async fn group_undelete_page(
         &shell.base_url,
         &format!("/groups/{gid}"),
         &items,
-        &shell.time_zone,
+        &shell.zone()?,
         req.ctx.clock.now_naive(),
     )?;
     let page = Page {

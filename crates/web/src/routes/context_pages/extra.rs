@@ -7,7 +7,6 @@
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use base64::Engine;
 use canvas_db::courses_rows as cdb;
 use canvas_db::undelete_rows::{self as udb, AssetUserAccessRow};
 use canvas_flags::Env as FlagEnv;
@@ -62,16 +61,91 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // ============================================================================
 
 pub async fn object_snippet(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, object_snippet_action).await
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let https = req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
+    api::serve(app, req, move |call| object_snippet_action(call, host, https)).await
 }
 
-async fn object_snippet_action(call: Call) -> Result<Response, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    if canvas_db::settings::get(pool, "file_host")
-        .await?
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        return Err(Fallback("object_snippet custom file_host"));
+/// `config/domain.yml`'s section for the Rails env (`ConfigFile.load("domain")`):
+/// its `domain` and `files_domain`, read once.
+fn domain_config(test_mode: bool) -> &'static (Option<String>, Option<String>) {
+    static CFG: std::sync::OnceLock<(Option<String>, Option<String>)> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
+        let text = std::fs::read_to_string(std::path::Path::new(&root).join("config/domain.yml")).unwrap_or_default();
+        let doc = yaml_rust2::YamlLoader::load_from_str(&text).ok().and_then(|d| d.into_iter().next());
+        let env = crate::dynamic_settings::rails_env(test_mode);
+        let get = |k: &str| {
+            let v = &doc.as_ref()?[env.as_str()][k];
+            match v {
+                yaml_rust2::Yaml::String(s) => Some(s.clone()),
+                yaml_rust2::Yaml::Integer(i) => Some(i.to_string()),
+                yaml_rust2::Yaml::Real(r) => Some(r.clone()),
+                _ => None,
+            }
+        };
+        (get("domain"), get("files_domain"))
+    })
+}
+
+/// `HostUrl.has_file_host? && !HostUrl.is_file_host?(host_with_port)`.
+fn off_the_file_host(test_mode: bool, host_with_port: &str) -> bool {
+    let (domain, files_domain) = domain_config(test_mode);
+    // `default_host`: domain.yml's domain, else `RAILS_HOST_WITH_PORT`
+    let default_host = domain.clone().or_else(|| std::env::var("RAILS_HOST_WITH_PORT").ok());
+    let file_host = files_domain.clone().or_else(|| default_host.clone());
+    default_host != file_host && file_host.as_deref() != Some(host_with_port)
+}
+
+/// Ruby's `Base64.decode64` (`unpack1("m")`): skips any byte outside the
+/// alphabet, stops at a `=` in a group's third or fourth slot, and keeps a
+/// trailing partial group's whole bytes.
+fn decode64(s: &str) -> Vec<u8> {
+    let val = |b: u8| match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut n) = (0u32, 0);
+    for &b in s.as_bytes() {
+        if b == b'=' && n >= 2 {
+            break;
+        }
+        let Some(v) = val(b) else { continue };
+        acc = (acc << 6) | u32::from(v);
+        n += 1;
+        if n == 4 {
+            out.extend_from_slice(&[(acc >> 16) as u8, (acc >> 8) as u8, acc as u8]);
+            acc = 0;
+            n = 0;
+        }
+    }
+    match n {
+        2 => out.push((acc >> 4) as u8),
+        3 => out.extend_from_slice(&[(acc >> 10) as u8, (acc >> 2) as u8]),
+        _ => {}
+    }
+    out
+}
+
+async fn object_snippet_action(call: Call, host: String, https: bool) -> Result<Response, Fallback> {
+    // nothing writes a session nobody brought, so Rails logs no session id
+    if call.ctx.login.is_none() && call.ctx.session_cookie.is_none() {
+        if let Some(rc) = &call.ctx.request_context {
+            rc.forget_session_id();
+        }
+    }
+    let default_port = if https { ":443" } else { ":80" };
+    let host_with_port = host.strip_suffix(default_port).unwrap_or(&host);
+    if off_the_file_host(call.ctx.app.test_mode, host_with_port) {
+        // `head :bad_request`
+        let mut res = (StatusCode::BAD_REQUEST, "").into_response();
+        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        return Ok(no_cache(res));
     }
     let snippet_raw = call.params.get("object_data").unwrap_or("");
     let sig = call.params.get("s").unwrap_or("");
@@ -86,18 +160,10 @@ async fn object_snippet_action(call: Call) -> Result<Response, Fallback> {
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
         return Ok(no_cache(res));
     }
-    let compact: String = snippet_raw
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    let decoded_bytes = base64::engine::general_purpose::STANDARD
-        .decode(compact.as_bytes())
-        .map_err(|_| Fallback("object_snippet non-standard base64"))?;
-    let decoded =
-        String::from_utf8(decoded_bytes).map_err(|_| Fallback("object_snippet non-utf8 payload"))?;
-    let body = format!(
-        "\n<!DOCTYPE html>\n<html>\n<head>\n</head>\n<body style=\"margin:0;padding:0;\">\n{decoded}\n</body>\n</html>\n"
-    );
+    // the view writes the decoded bytes as they are (an ASCII-8BIT string)
+    let mut body = b"\n<!DOCTYPE html>\n<html>\n<head>\n</head>\n<body style=\"margin:0;padding:0;\">\n".to_vec();
+    body.extend_from_slice(&decode64(snippet_raw));
+    body.extend_from_slice(b"\n</body>\n</html>\n");
     let mut res = (StatusCode::OK, body).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -206,9 +272,6 @@ async fn group_roster_user_page(
     if root_settings.truthy("enable_profiles") {
         return Err(Fallback("group roster_user enable_profiles"));
     }
-    if !shell.time_zone.is_empty() && !matches!(shell.time_zone.as_str(), "Etc/UTC" | "UTC") {
-        return Err(Fallback("group roster_user viewer time zone"));
-    }
 
     let l = shell.locale.as_str();
     let Some(_membership_id) = udb::group_active_membership_id(pool, gid, target).await? else {
@@ -239,9 +302,8 @@ async fn group_roster_user_page(
     } else {
         user.pronouns = None;
     }
-    if user.time_zone.as_deref().is_some_and(|z| !z.is_empty()) {
-        return Err(Fallback("group roster_user target time zone"));
-    }
+    // a group's page shows no enrollment dates; with no messages (above)
+    // neither time zone shows
 
     // Target user rights
     let p_facts = load(
@@ -469,16 +531,35 @@ fn aua_class_name(asset_code: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// `AssetUserAccess#readable_name` (`view`: rendered by the HTML view,
+/// whose errors raise as `ActionView::Template::Error`).
 async fn aua_readable_name(
     pool: &canvas_db::PgPool,
     row: &AssetUserAccessRow,
     locale: &str,
+    view: bool,
 ) -> Result<String, Fallback> {
+    use std::sync::LazyLock;
+    static COURSE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"course_[0-9]+").expect("course regex"));
+    static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"group_([0-9]+)").expect("group regex"));
+    static USER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"user_[0-9]+").expect("user regex"));
+    let raise = |class: &'static str, message: String| {
+        if view { Fallback::raised("ActionView::Template::Error", message) } else { Fallback::raised(class, message) }
+    };
     let Some(code) = row.asset_code.as_deref() else {
         return Ok(row.display_name.clone().unwrap_or_default());
     };
-    if let Some((left, right)) = code.split_once(':') {
-        if right.starts_with("course_") {
+    if code.contains(':') {
+        // `split(":")` drops trailing empty fields
+        let mut split: Vec<&str> = code.split(':').collect();
+        while split.last() == Some(&"") {
+            split.pop();
+        }
+        let left = split.first().copied().unwrap_or("");
+        let Some(&right) = split.get(1) else {
+            return Err(raise("NoMethodError", "undefined method 'match?' for nil".into()));
+        };
+        if COURSE.is_match(right) {
             let s = match left {
                 "announcements" => "Course Announcements",
                 "assignments" => "Course Assignments",
@@ -496,27 +577,36 @@ async fn aua_readable_name(
                 "speed_grader" => "SpeedGrader",
                 "syllabus" => "Course Syllabus",
                 "topics" => "Course Discussions",
-                _ => return Err(Fallback("aua titleize unknown course code")),
+                _ => return Ok(format!("Course {}", crate::inflector::titleize(left))),
             };
             return Ok(crate::i18n::t_inferred(locale, s, &[]));
-        } else if let Some(rest) = right.strip_prefix("group_")
-            && let Ok(gid) = rest.parse::<i64>()
-            && let Some(gname) = udb::group_name_by_id(pool, gid).await?
-        {
-            let tmpl = match left {
-                "announcements" => "%{group_name} - Group Announcements",
-                "calendar_feed" => "%{group_name} - Group Calendar",
-                "collaborations" => "%{group_name} - Group Collaborations",
-                "conferences" => "%{group_name} - Group Conferences",
-                "files" => "%{group_name} - Group Files",
-                "home" => "%{group_name} - Group Home",
-                "pages" => "%{group_name} - Group Pages",
-                "roster" => "%{group_name} - Group People",
-                "topics" => "%{group_name} - Group Discussions",
-                _ => return Err(Fallback("aua titleize unknown group code")),
-            };
-            return Ok(crate::i18n::t_inferred(locale, tmpl, &[("group_name", &gname)]));
-        } else if right.starts_with("user_") && left == "files" {
+        }
+        if let Some(m) = GROUP.captures(right) {
+            // `Group.where(id: match[1]).first`
+            let digits = &m[1];
+            let gid = digits.parse::<i64>().map_err(|_| {
+                raise(
+                    "ActiveModel::RangeError",
+                    format!("{} is out of range for ActiveModel::Type::Integer with limit 8 bytes", digits.trim_start_matches('0')),
+                )
+            })?;
+            if let Some(gname) = udb::group_name_by_id(pool, gid).await? {
+                let tmpl = match left {
+                    "announcements" => "%{group_name} - Group Announcements",
+                    "calendar_feed" => "%{group_name} - Group Calendar",
+                    "collaborations" => "%{group_name} - Group Collaborations",
+                    "conferences" => "%{group_name} - Group Conferences",
+                    "files" => "%{group_name} - Group Files",
+                    "home" => "%{group_name} - Group Home",
+                    "pages" => "%{group_name} - Group Pages",
+                    "roster" => "%{group_name} - Group People",
+                    "topics" => "%{group_name} - Group Discussions",
+                    _ => return Ok(format!("{gname} - Group {}", crate::inflector::titleize(left))),
+                };
+                return Ok(crate::i18n::t_inferred(locale, tmpl, &[("group_name", &gname)]));
+            }
+        }
+        if USER.is_match(right) && left == "files" {
             return Ok(crate::i18n::t_inferred(locale, "User Files", &[]));
         }
         return Ok(row.display_name.clone().unwrap_or_default());
@@ -619,7 +709,7 @@ async fn usage_json(call: &Call, all: &[udb::AssetUserAccessRow], base_url: &str
     let slice = page.slice(all);
     let mut out = Vec::with_capacity(slice.len());
     for r in slice {
-        let readable = aua_readable_name(pool, r, "en").await?;
+        let readable = aua_readable_name(pool, r, "en", false).await?;
         let cls = match aua_class_name(r.asset_code.as_deref()) {
             Some("") => None,
             Some(c) => Some(c),
@@ -684,9 +774,8 @@ async fn course_usage_html(
         )
         .await;
     }
-    if !shell.time_zone.is_empty() && !matches!(shell.time_zone.as_str(), "Etc/UTC" | "UTC") {
-        return Err(Fallback("course usage non-UTC time zone"));
-    }
+    // the view's times are in `Time.zone`
+    let zone = shell.zone()?;
     let pool = req.ctx.app.db.default_pool();
     let Some(uid) = uid else {
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
@@ -701,7 +790,7 @@ async fn course_usage_html(
     }
     let l = shell.locale.as_str();
     let last_activity = udb::course_user_last_activity_at(pool, cid, uid).await?;
-    let now = req.ctx.clock.now_naive();
+    let now = zone.utc_to_local(req.ctx.clock.now_naive());
     let exp_date = now
         .date()
         .with_year(now.date().year() - 2)
@@ -725,7 +814,7 @@ async fn course_usage_html(
     ));
     let mut content = format!("<h1>{report_hdr}</h1>\n");
     if let Some(la) = last_activity {
-        let dt_s = crate::i18n::datetime_string_event(l, la, now);
+        let dt_s = crate::i18n::datetime_string_event(l, zone.utc_to_local(la), now);
         let la_msg = html_escape(&crate::i18n::t_inferred(
             l,
             "This user's last activity in the course was %{datetime}",
@@ -772,7 +861,7 @@ async fn course_usage_html(
          <th>{th_last}</th>\n    </tr>\n  </thead>\n  <tbody>\n"
     ));
     for r in &all {
-        let readable = aua_readable_name(pool, r, l).await?;
+        let readable = aua_readable_name(pool, r, l, true).await?;
         let cls = match aua_class_name(r.asset_code.as_deref()) {
             Some(c) => c,
             None if r.asset_code.is_some() => return Err(Fallback("course usage html unknown asset_class_name")),
@@ -787,10 +876,10 @@ async fn course_usage_html(
             .participate_score
             .map(|p| format!("{p}"))
             .unwrap_or_default();
-        let last_iso = r.last_access.map(fmt_ts).unwrap_or_default();
+        let last_iso = r.last_access.map(|t| crate::page::env_helpers::iso8601_in(&zone, t)).unwrap_or_default();
         let last_str = r
             .last_access
-            .map(|t| crate::i18n::datetime_string_event(l, t, now))
+            .map(|t| crate::i18n::datetime_string_event(l, zone.utc_to_local(t), now))
             .unwrap_or_default();
         content.push_str(&format!(
             "    <tr class=\"access {cls}\">\n      <td class=\"name_holder\">\n        <i class=\"icon {icon}\" aria-hidden=\"true\"></i>\n        <span class=\"readable_name\">{}</span>\n      </td>\n      <td class=\"view_score\">{}</td>\n      <td class=\"participate_score\">{part}</td>\n      <td class=\"last_viewed time_ago_date\" data-timestamp=\"{last_iso}\">{}</td>\n    </tr>\n",
