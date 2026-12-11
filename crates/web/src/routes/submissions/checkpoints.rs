@@ -35,7 +35,10 @@ pub(crate) async fn preload(
             let Some(row) = active else {
                 if !any {
                     // Rails raises MissingSubAssignmentSubmissionError.
-                    return Err(Fallback("submission_json missing sub_assignment submission"));
+                    return Err(Fallback::raised(
+                        "Checkpoints::SubAssignmentSubmissionSerializer::MissingSubAssignmentSubmissionError",
+                        format!("Submission is missing for SubAssignment {sa_id} and user {user_id}"),
+                    ));
                 }
                 continue;
             };

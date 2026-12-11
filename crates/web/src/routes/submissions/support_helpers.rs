@@ -131,7 +131,7 @@ async fn tii_assignment_action(call: Call) -> Outcome {
     };
     // `fix`: nothing to do unless the course has Turnitin settings
     let Some(account) = account else {
-        return Err(Fallback("support_helpers turnitin assignment outside a course"));
+        return Err(Fallback::nil_method("root_account"));
     };
     if super::turnitin_resubmit::turnitin_settings(pool, account).await? {
         return Err(Fallback("support_helpers turnitin assignment fix"));
@@ -163,17 +163,25 @@ async fn slm_course_action(call: Call) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let course_id = crate::api::paginate::ruby_to_i(raw);
     // `fix`: `Course.find` (its `RecordNotFound` re-raised past `notify`)
-    let Some((root, assignment_ids, unported)) = sdb::support_course_recompute(pool, course_id).await? else {
+    let Some((root, assignment_ids, _unported)) = sdb::support_course_recompute(pool, course_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if unported {
-        return Err(Fallback("support_helpers recompute_course audited, checkpoints or late policy"));
-    }
     let now = call.ctx.clock.now_naive();
     // `SubmissionLifecycleManager.recompute_course(course, update_grades: true)`
     canvas_db::modules_rows::recompute_slm_for_assignments(pool, course_id, root, &assignment_ids, true, false, now)
         .await
         .map_err(Fallback::after_write)?;
+    let _ = canvas_db::submissions_grading::late_policy_applicator_for_course(
+        pool,
+        course_id,
+        &assignment_ids,
+        now,
+    )
+    .await
+    .map_err(|e| match e {
+        canvas_db::submissions_grading::GradeError::Db(err) => Fallback::after_write(err),
+        _ => Fallback::AFTER_WRITE,
+    })?;
     Ok(enqueued(&call, "CourseFixer"))
 }
 
@@ -199,16 +207,59 @@ async fn add_service_action(call: Call) -> Outcome {
             return Ok(res);
         }
     }
-    match require(&call, "actions") {
+    let actions: Vec<String> = match require(&call, "actions") {
         Err(res) => return Ok(res),
-        Ok(Param::List(items)) if items.iter().all(|p| matches!(p, Param::Str(_) | Param::Num(_))) => {}
+        Ok(Param::List(items)) if items.iter().all(|p| matches!(p, Param::Str(_) | Param::Num(_))) => {
+            items
+                .iter()
+                .filter_map(|p| match p {
+                    Param::Str(s) => Some(s.to_ascii_uppercase()),
+                    Param::Num(n) => Some(n.to_string().to_ascii_uppercase()),
+                    _ => None,
+                })
+                .collect()
+        }
         // `.map(&:upcase)` on anything else raises
-        Ok(_) => return Err(Fallback("support_helpers add_service actions shape")),
-    }
+        Ok(_) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'upcase'".into(),
+            ));
+        }
+    };
     after_time(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     if sdb::support_active_tool_proxies_exist(pool).await? {
-        return Err(Fallback("support_helpers add_service with active tool proxies"));
+        let vc = call.params.get("vendor_code").unwrap_or("");
+        let pc = call.params.get("product_code").unwrap_or("");
+        let svc = call.params.get("service").unwrap_or("");
+        let now = call.ctx.clock.now_naive();
+        let rows = sdb::support_active_tool_proxies_for_family(pool, vc, pc).await?;
+        for (id, raw) in rows {
+            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(arr) = val
+                .get_mut("security_contract")
+                .and_then(|sc| sc.get_mut("tool_service"))
+                .and_then(|ts| ts.as_array_mut())
+            else {
+                continue;
+            };
+            if arr.is_empty() {
+                continue;
+            }
+            arr.push(serde_json::json!({
+                "service": svc,
+                "action": &actions,
+                "@type": "RestServiceProfile",
+            }));
+            if let Ok(updated) = serde_json::to_string(&val) {
+                sdb::support_update_tool_proxy_raw_data(pool, id, &updated, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
+        }
     }
     Ok(enqueued(&call, "ServiceAppender"))
 }

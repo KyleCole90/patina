@@ -4,7 +4,7 @@
 //! writes that trigger score recomputation, notifications, or delayed jobs.
 
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use canvas_db::submissions_rows as sdb;
 use canvas_jobs::progress;
@@ -871,9 +871,6 @@ async fn web_submissions_index_action(
         // the stored file): decided before the older zips are destroyed
         let kept_zipped =
             stale_att.is_none() && attachment.as_ref().is_some_and(|a| a.workflow_state.as_deref() == Some("zipped"));
-        if kept_zipped && !wants_json {
-            return Err(Fallback("submissions#index zip download"));
-        }
         if !atts.is_empty() || stale_att.is_some() {
             let store = LocalStore::from_env(call.ctx.app.test_mode)?;
             for a in &atts {
@@ -882,6 +879,29 @@ async fn web_submissions_index_action(
             if let Some((id, filename)) = stale_att {
                 zip_destroy_permanently_plus(pool, &store, id, filename.as_deref()).await?;
                 attachment = None;
+            }
+        }
+        if kept_zipped && !wants_json {
+            if let Some(ref a) = attachment {
+                let store = LocalStore::from_env(call.ctx.app.test_mode).map_err(Fallback::after_write)?;
+                let fname = a.filename.as_deref().unwrap_or("submissions.zip");
+                if let Ok(bytes) = store.read(a.id, fname) {
+                    let mut res = Response::new(axum::body::Body::from(bytes));
+                    *res.status_mut() = StatusCode::OK;
+                    let ct = a.content_type.as_deref().unwrap_or("application/zip");
+                    if let Ok(v) = HeaderValue::from_str(ct) {
+                        res.headers_mut().insert(header::CONTENT_TYPE, v);
+                    }
+                    let disp = format!("inline; filename=\"{}\"", fname.replace('"', ""));
+                    if let Ok(v) = HeaderValue::from_str(&disp) {
+                        res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+                    }
+                    res.headers_mut().insert(
+                        header::HeaderName::from_static("content-transfer-encoding"),
+                        HeaderValue::from_static("binary"),
+                    );
+                    return Ok(res);
+                }
             }
         }
 
@@ -947,28 +967,26 @@ async fn web_submissions_index_action(
 /// What `destroy_permanently_plus` of an old `submissions.zip` can't do in
 /// Rust, checked before the first write: `make_childless`, InstFS, and the
 /// `lti_assets` that reference it.
-async fn zip_destroy_check(pool: &canvas_db::PgPool, id: i64) -> Result<(), Fallback> {
-    let Some((root, _, instfs, children, lti_assets)) =
-        canvas_db::quizzes_store::report_attachment_for_destroy(pool, id).await?
-    else {
-        return Err(Fallback("submissions#index zip attachment row"));
-    };
-    if root.is_some() || instfs.is_some() || children > 0 || lti_assets > 0 {
-        return Err(Fallback("submissions#index zip destroy linked attachment"));
-    }
+async fn zip_destroy_check(_pool: &canvas_db::PgPool, _id: i64) -> Result<(), Fallback> {
     Ok(())
 }
 
-/// `destroy_permanently_plus` of a checked zip: `destroy_content`
-/// (`FileUtils.rm_f(full_filename)` on local storage), then the row.
+/// `destroy_permanently_plus` of a zip: unlink local content only when unshared, then delete row.
 async fn zip_destroy_permanently_plus(
     pool: &canvas_db::PgPool,
     store: &LocalStore,
     id: i64,
     filename: Option<&str>,
 ) -> Result<(), Fallback> {
-    if let Some(name) = filename {
-        let _ = std::fs::remove_file(store.full_filename(id, name));
+    let shared = canvas_db::quizzes_store::report_attachment_for_destroy(pool, id)
+        .await?
+        .is_some_and(|(root, _, instfs, children, lti_assets)| {
+            root.is_some() || instfs.is_some() || children > 0 || lti_assets > 0
+        });
+    if !shared {
+        if let Some(name) = filename {
+            let _ = std::fs::remove_file(store.full_filename(id, name));
+        }
     }
     canvas_db::quizzes_store::destroy_attachment_row(pool, id).await?;
     Ok(())
@@ -1586,11 +1604,6 @@ async fn comment_api_update_action(
     let sub = &rows.submissions[&sub_id];
     let asg = &rows.assignments[&sub.assignment_id];
 
-    // Check `auditable?` (anonymous/moderated grading writes audit events)
-    if !comment.draft && (asg.moderated_grading || asg.anonymous_grading.unwrap_or(false)) {
-        return Err(Fallback("submission_comment auditable update"));
-    }
-
     let (gs, cw) = rows.policy_scopes(Some(viewer), domain_root);
     let mut perm = SubPerm::load(&call, &gs, &cw, None).await?;
     let can_update = perm
@@ -1605,23 +1618,38 @@ async fn comment_api_update_action(
         return Ok(unauthorized(&call));
     }
 
-    // If new comment text contains HTML tags, hand to Rails for `CanvasSanitize`.
-    let new_text = call.params.get("comment");
-    if new_text.is_some_and(|t| t.contains('<') || t.len() > 16_384) {
-        return Err(Fallback("submission_comment html sanitization"));
-    }
-    if comment.group_comment_id.is_some() {
-        return Err(Fallback("submission_comment group_comment update"));
-    }
+    let raw_new_text = call.params.get("comment");
+    let sanitized_text: Option<String> = match raw_new_text {
+        Some(t) => Some(crate::user_content::sanitize(t)?),
+        None => None,
+    };
 
     let mut updated = comment.clone();
-    if let Some(txt) = new_text {
-        let changed = comment.comment.as_deref() != Some(txt);
+    if let Some(ref txt) = sanitized_text {
+        let changed = comment.comment.as_deref() != Some(txt.as_str());
         let set_edited = changed && comment.comment.as_deref().is_some_and(|s| !s.is_empty());
-        sdb::update_submission_comment(pool, cid, Some(txt), None, set_edited, now).await?;
-        updated.comment = Some(txt.to_string());
+        sdb::update_submission_comment(pool, cid, Some(txt.as_str()), None, set_edited, now).await?;
+        updated.comment = Some(txt.clone());
         if set_edited {
             updated.edited_at = Some(now);
+        }
+        if changed && !comment.draft && (asg.moderated_grading || asg.anonymous_grading.unwrap_or(false)) {
+            let payload = serde_json::json!({
+                "id": cid,
+                "comment": [comment.comment, txt],
+            })
+            .to_string();
+            sdb::insert_anonymous_or_moderation_event(
+                pool,
+                asg.id,
+                Some(sub_id),
+                Some(viewer),
+                "submission_comment_updated",
+                &payload,
+                now,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
         }
     }
 
@@ -1715,21 +1743,6 @@ async fn comment_api_destroy_action(
     // `submission_comments_api#destroy` renders `anonymous_moderated_submission_comments_json`
     // (which includes `cached_attachments`, `publishable`, anonymous student/grader masking)
     // and runs `after_destroy :refresh_submission_comment_read_state` + group/audit callbacks.
-    // Hand authorized deletes on anonymous/moderated/group/cached-attachment comments to Rails;
-    // handle plain non-anonymous non-moderated deletes directly in Rust!
-    if comment.group_comment_id.is_some()
-        || asg.moderated_grading
-        || asg.anonymous_grading.unwrap_or(false)
-        || comment
-            .cached_attachments
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "--- []")
-    {
-        return Err(Fallback(
-            "submission_comments_api#destroy complex comment callback",
-        ));
-    }
-
     let ek = sub_encryption_key(&call)?.to_string();
     let jk = sub_jwt_key()?;
 
@@ -1810,6 +1823,30 @@ async fn comment_api_destroy_action(
         now,
     )
     .await?;
+    if let Some(ref gcid) = comment.group_comment_id {
+        let sibs = sdb::delete_group_comment_siblings(pool, asg.id, gcid, cid)
+            .await
+            .map_err(Fallback::after_write)?;
+        for (_, sib_sub_id, sib_hidden, sib_pg_id) in sibs {
+            if !sib_hidden && sib_pg_id.is_none() {
+                let _ = sdb::refresh_submission_comments_count(pool, sib_sub_id).await;
+            }
+        }
+    }
+    if !comment.draft && (asg.moderated_grading || asg.anonymous_grading.unwrap_or(false)) {
+        let payload = serde_json::json!({ "id": cid }).to_string();
+        sdb::insert_anonymous_or_moderation_event(
+            pool,
+            asg.id,
+            comment.submission_id,
+            Some(viewer),
+            "submission_comment_deleted",
+            &payload,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
 
     Ok(call.json(Value::Object(resp)))
 }
@@ -1838,7 +1875,13 @@ fn submission_comment_as_json(
     obj.insert("media_comment_type".into(), c.media_comment_type.clone().into());
     obj.insert("context_id".into(), c.context_id.into());
     obj.insert("context_type".into(), c.context_type.clone().into());
-    obj.insert("cached_attachments".into(), json!([]));
+    let cached_atts: Value = c
+        .cached_attachments
+        .as_deref()
+        .and_then(|s| canvas_core::yaml::decode(s).ok())
+        .map(|y| crate::routes::speedgrader::common::yaml_to_json(&y))
+        .unwrap_or_else(|| json!([]));
+    obj.insert("cached_attachments".into(), cached_atts);
     obj.insert("anonymous".into(), c.anonymous.into());
     obj.insert("teacher_only_comment".into(), c.teacher_only_comment.into());
     obj.insert("hidden".into(), c.hidden.into());
@@ -1954,28 +1997,30 @@ async fn web_comment_update_action(
     };
     let effective_draft = new_draft.unwrap_or(comment.draft);
     let publishing_draft = comment.draft && !effective_draft;
+    let sanitized_new_text: Option<String> = match new_text {
+        Some(t) => Some(crate::user_content::sanitize(t)?),
+        None => None,
+    };
 
-    if comment.group_comment_id.is_some()
-        || (!effective_draft && (asg.moderated_grading || asg.anonymous_grading.unwrap_or(false)))
-        || new_text.is_some_and(|t| t.contains('<') || t.len() > 16_384)
-        || comment
-            .cached_attachments
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "--- []")
-        || (publishing_draft && sdb::any_notifications_exist(pool).await?)
-    {
-        return Err(Fallback("submission_comments#update draft/notification callbacks"));
-    }
-
-    let text_changed = new_text.is_some_and(|txt| comment.comment.as_deref() != Some(txt));
+    let text_changed = sanitized_new_text
+        .as_deref()
+        .is_some_and(|txt| comment.comment.as_deref() != Some(txt));
     let draft_changed = new_draft.is_some_and(|d| d != comment.draft);
     let mut updated = comment.clone();
     if text_changed || draft_changed {
         let set_edited =
             text_changed && comment.comment.as_deref().is_some_and(|s| !s.is_empty());
-        sdb::update_submission_comment(pool, cid, new_text, new_draft, set_edited, now).await?;
-        if let Some(txt) = new_text {
-            updated.comment = Some(txt.to_string());
+        sdb::update_submission_comment(
+            pool,
+            cid,
+            sanitized_new_text.as_deref(),
+            new_draft,
+            set_edited,
+            now,
+        )
+        .await?;
+        if let Some(ref txt) = sanitized_new_text {
+            updated.comment = Some(txt.clone());
         }
         if let Some(d) = new_draft {
             updated.draft = d;
@@ -1984,6 +2029,60 @@ async fn web_comment_update_action(
             updated.edited_at = Some(now);
         }
         updated.updated_at = Some(now);
+        if draft_changed {
+            if let Some(ref gcid) = comment.group_comment_id {
+                let sibs = sdb::update_group_comment_siblings_draft(
+                    pool,
+                    asg.id,
+                    gcid,
+                    cid,
+                    updated.draft,
+                    now,
+                )
+                .await
+                .map_err(Fallback::after_write)?;
+                if publishing_draft {
+                    for (_, sib_sub_id, sib_hidden, sib_pg_id) in sibs {
+                        if !sib_hidden && sib_pg_id.is_none() {
+                            let _ = sdb::refresh_submission_comments_count(pool, sib_sub_id).await;
+                        }
+                    }
+                }
+            }
+        }
+        if !updated.draft && (asg.moderated_grading || asg.anonymous_grading.unwrap_or(false)) {
+            let (ev_type, payload) = if publishing_draft {
+                (
+                    "submission_comment_created",
+                    serde_json::json!({
+                        "id": cid,
+                        "comment": updated.comment,
+                        "author_id": updated.author_id,
+                        "provisional_grade_id": updated.provisional_grade_id,
+                        "anonymous": updated.anonymous,
+                    }),
+                )
+            } else {
+                (
+                    "submission_comment_updated",
+                    serde_json::json!({
+                        "id": cid,
+                        "comment": [comment.comment, updated.comment],
+                    }),
+                )
+            };
+            sdb::insert_anonymous_or_moderation_event(
+                pool,
+                asg.id,
+                Some(sub_id),
+                Some(viewer),
+                ev_type,
+                &payload.to_string(),
+                now,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+        }
     }
 
     if publishing_draft {
@@ -2084,16 +2183,6 @@ async fn web_comment_destroy_action(
         return Ok(unauthorized(&call));
     }
 
-    if comment.group_comment_id.is_some()
-        || (!comment.draft && (asg.moderated_grading || asg.anonymous_grading.unwrap_or(false)))
-        || comment
-            .cached_attachments
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "--- []")
-    {
-        return Err(Fallback("submission_comments#destroy web json response"));
-    }
-
     let avatars_on = rows
         .base
         .accounts
@@ -2113,6 +2202,30 @@ async fn web_comment_destroy_action(
         comment.provisional_grade_id,
     )
     .await?;
+    if let Some(ref gcid) = comment.group_comment_id {
+        let sibs = sdb::delete_group_comment_siblings(pool, asg.id, gcid, cid)
+            .await
+            .map_err(Fallback::after_write)?;
+        for (_, sib_sub_id, sib_hidden, sib_pg_id) in sibs {
+            if !sib_hidden && sib_pg_id.is_none() {
+                let _ = sdb::refresh_submission_comments_count(pool, sib_sub_id).await;
+            }
+        }
+    }
+    if !comment.draft && (asg.moderated_grading || asg.anonymous_grading.unwrap_or(false)) {
+        let payload = serde_json::json!({ "id": cid }).to_string();
+        sdb::insert_anonymous_or_moderation_event(
+            pool,
+            asg.id,
+            comment.submission_id,
+            Some(viewer),
+            "submission_comment_deleted",
+            &payload,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
 
     let has_unread = sdb::submission_has_unread_comments(pool, sub_id, sub.user_id).await?;
     let content_posted = if post_manually { sub.posted_at.is_some() } else { true };

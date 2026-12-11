@@ -40,37 +40,47 @@ fn page_dimensions(page_size: &str) -> Option<(f64, f64)> {
         "LETTER" => Some((612.0, 792.0)),
         "A4" => Some((595.28, 841.89)),
         "LEGAL" => Some((612.0, 1008.0)),
+        "TABLOID" => Some((792.0, 1224.0)),
+        "EXECUTIVE" => Some((521.86, 756.0)),
+        "A3" => Some((841.89, 1190.55)),
+        "A5" => Some((419.53, 595.28)),
         _ => None,
     }
 }
 
-fn is_printable_ascii(s: &str) -> bool {
-    s.bytes().all(|b| (0x20..=0x7e).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t')
-}
-
-/// Strip simple HTML tags to plain text (matches Canvas `html_to_text` for plain comments).
-fn simple_html_to_text(s: &str) -> Option<String> {
-    if s.contains('<') || s.contains('&') {
-        // Delegate HTML entity/Nokogiri conversion to Rails for exact parity
-        return None;
+fn fmt_score(score: Option<f64>) -> String {
+    match score {
+        None => "Score: N/A".into(),
+        Some(v) => {
+            if (v - v.round()).abs() < 1e-9 {
+                format!("Score: {:.1}", v)
+            } else {
+                format!("Score: {v}")
+            }
+        }
     }
-    Some(s.to_string())
 }
 
-fn format_full_timestamp_utc(dt: NaiveDateTime) -> String {
-    // Matches Canvas `datetime_string(dt, :full)` in UTC, e.g. "Jan 15, 2025 at 12pm" or "12:05pm"
+fn format_full_timestamp_utc(dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    use chrono::Datelike;
+    // Matches Canvas `datetime_string(dt, :full)` in UTC, omitting year when same as `now.year()`
     let month = dt.format("%b");
     let day = dt.format("%-d");
-    let year = dt.format("%Y");
     let hour12 = dt.format("%-I");
     let ampm = dt.format("%P");
+    let date_part = if dt.year() == now.year() {
+        format!("{month} {day}")
+    } else {
+        format!("{month} {day}, {}", dt.format("%Y"))
+    };
     if dt.format("%M").to_string() == "00" {
-        format!("{month} {day}, {year} at {hour12}{ampm}")
+        format!("{date_part} at {hour12}{ampm}")
     } else {
         let min = dt.format("%M");
-        format!("{month} {day}, {year} at {hour12}:{min}{ampm}")
+        format!("{date_part} at {hour12}:{min}{ampm}")
     }
 }
+
 
 const HELV_WIDTHS: [u16; 95] = [
     278, 278, 355, 556, 556, 889, 667, 222, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
@@ -223,80 +233,230 @@ fn fmt_pdf_f(v: f64) -> String {
     }
 }
 
-fn fmt_score(score: Option<f64>) -> String {
-    match score {
-        None => "Score: N/A".into(),
-        Some(v) => {
-            if (v - v.round()).abs() < 1e-9 {
-                format!("Score: {:.1}", v)
-            } else {
-                format!("Score: {v}")
+fn html_to_text_simple(raw: &str) -> String {
+    // Strip tags & decode common HTML entities, matching Canvas `html_to_text`
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Preserve `<` followed by whitespace (index.pdf.prawn placeholder)
+            if i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace() {
+                out.push('<');
+                i += 1;
+                continue;
+            }
+            if let Some(rel_end) = raw[i + 1..].find('>') {
+                let tag = raw[i + 1..i + 1 + rel_end].trim().to_ascii_lowercase();
+                if tag == "br" || tag == "br/" || tag == "br /" || tag == "/p" || tag == "/div" || tag == "/li" {
+                    if !out.ends_with('\n') && !out.is_empty() {
+                        out.push('\n');
+                    }
+                }
+                i += 1 + rel_end + 1;
+                continue;
             }
         }
+        if bytes[i] == b'&' {
+            if let Some(rel_semi) = raw[i + 1..].find(';') {
+                if rel_semi <= 10 {
+                    let ent = &raw[i + 1..i + 1 + rel_semi];
+                    let decoded = match ent {
+                        "amp" => Some("&"),
+                        "lt" => Some("<"),
+                        "gt" => Some(">"),
+                        "quot" => Some("\""),
+                        "apos" | "#39" | "#x27" => Some("'"),
+                        "nbsp" => Some(" "),
+                        _ => None,
+                    };
+                    if let Some(d) = decoded {
+                        out.push_str(d);
+                        i += 1 + rel_semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
+    out.trim_end_matches('\n').to_string()
 }
 
+#[derive(Clone, Debug)]
+struct PdfSpan {
+    text: String,
+    bold: bool,
+    red: bool,
+}
+
+#[derive(Clone, Debug)]
 struct PdfLine {
     x: f64,
     y: f64,
     size: f64,
-    bold_prefix: Option<String>,
-    text: String,
-    draft: Option<String>,
+    spans: Vec<PdfSpan>,
 }
 
-fn build_prawn_pdf(page_w: f64, page_h: f64, lines: &[PdfLine]) -> Vec<u8> {
-    let mut stream = String::from("q\n\n");
-    let mut uses_bold = false;
-    for (idx, l) in lines.iter().enumerate() {
-        let ys = fmt_pdf_f(l.y);
-        let tail = if idx + 1 == lines.len() && l.draft.is_none() {
-            "\n\n"
-        } else {
-            "\n\n\n"
-        };
-        if let Some(ref bp) = l.bold_prefix {
-            uses_bold = true;
-            let _ = write!(
-                stream,
-                "BT\n{} {ys} Td\n/F2.0 {} Tf\n{} TJ\nET\n\n\n",
-                fmt_pdf_f(l.x),
-                l.size,
-                format_tj(bp, true)
-            );
-            let adv = measure_afm_width(bp, l.size, true);
-            let _ = write!(
-                stream,
-                "BT\n{} {ys} Td\n/F1.0 {} Tf\n{} TJ\nET{tail}",
-                fmt_pdf_f(l.x + adv),
-                l.size,
-                format_tj(&l.text, false)
-            );
-        } else {
-            let _ = write!(
-                stream,
-                "BT\n{} {ys} Td\n/F1.0 {} Tf\n{} TJ\nET{tail}",
-                fmt_pdf_f(l.x),
-                l.size,
-                format_tj(&l.text, false)
-            );
-        }
-        if let Some(ref dr) = l.draft {
-            let _ = write!(
-                stream,
-                "1 0 0 rg\nBT\n{} {ys} Td\n/F1.0 {} Tf\n{} TJ\nET\n0 0 0 rg\n\n",
-                fmt_pdf_f(l.x + 12.0),
-                l.size,
-                format_tj(dr, false)
-            );
+const HELV_LINE_HEIGHT_PER_PT: f64 = 1.156;
+const HELV_ASCENDER_PER_PT: f64 = 0.718;
+
+fn layout_wrapped_spans(
+    spans: &[PdfSpan],
+    x: f64,
+    max_width: f64,
+    size: f64,
+    page_h: f64,
+    y: &mut f64,
+    pages: &mut Vec<Vec<PdfLine>>,
+) {
+    let line_h = size * HELV_LINE_HEIGHT_PER_PT;
+    let margin_bottom = 36.0;
+    let top_baseline = page_h - 36.0 - size * HELV_ASCENDER_PER_PT;
+
+    // Flatten spans into words/newlines keeping style
+    let mut tokens: Vec<(String, bool, bool)> = Vec::new();
+    for sp in spans {
+        for (pi, para) in sp.text.split('\n').enumerate() {
+            if pi > 0 {
+                tokens.push(("\n".into(), sp.bold, sp.red));
+            }
+            let mut cur = String::new();
+            for ch in para.chars() {
+                if ch == ' ' {
+                    if !cur.is_empty() {
+                        tokens.push((std::mem::take(&mut cur), sp.bold, sp.red));
+                    }
+                    tokens.push((" ".into(), sp.bold, sp.red));
+                } else {
+                    cur.push(ch);
+                }
+            }
+            if !cur.is_empty() {
+                tokens.push((cur, sp.bold, sp.red));
+            }
         }
     }
-    stream.push_str("Q\n");
+
+    let mut cur_spans: Vec<PdfSpan> = Vec::new();
+    let mut cur_w: f64 = 0.0;
+
+    let flush_line = |cur_spans: &mut Vec<PdfSpan>,
+                      cur_w: &mut f64,
+                      y: &mut f64,
+                      pages: &mut Vec<Vec<PdfLine>>| {
+        // Trim trailing spaces on the last span
+        while let Some(last) = cur_spans.last_mut() {
+            let trimmed = last.text.trim_end_matches(' ');
+            if trimmed.is_empty() {
+                cur_spans.pop();
+            } else {
+                if trimmed.len() != last.text.len() {
+                    last.text = trimmed.to_string();
+                }
+                break;
+            }
+        }
+        if *y < margin_bottom {
+            pages.push(Vec::new());
+            *y = top_baseline;
+        }
+        if !cur_spans.is_empty() {
+            pages.last_mut().unwrap().push(PdfLine {
+                x,
+                y: *y,
+                size,
+                spans: std::mem::take(cur_spans),
+            });
+        }
+        *y -= line_h;
+        *cur_w = 0.0;
+    };
+
+    for (tok, bold, red) in tokens {
+        if tok == "\n" {
+            flush_line(&mut cur_spans, &mut cur_w, y, pages);
+            continue;
+        }
+        if tok == " " && cur_spans.is_empty() {
+            continue;
+        }
+        let add_w = if let Some(last) = cur_spans.last() {
+            if last.bold == bold && last.red == red {
+                let mut combined = last.text.clone();
+                combined.push_str(&tok);
+                measure_afm_width(&combined, size, bold) - measure_afm_width(&last.text, size, bold)
+            } else {
+                measure_afm_width(&tok, size, bold)
+            }
+        } else {
+            measure_afm_width(&tok, size, bold)
+        };
+
+        if cur_w + add_w > max_width + 1e-6 && !cur_spans.is_empty() && tok != " " {
+            flush_line(&mut cur_spans, &mut cur_w, y, pages);
+        }
+        if tok == " " && cur_spans.is_empty() {
+            continue;
+        }
+        if let Some(last) = cur_spans.last_mut() {
+            if last.bold == bold && last.red == red {
+                let prev_w = measure_afm_width(&last.text, size, bold);
+                last.text.push_str(&tok);
+                let new_w = measure_afm_width(&last.text, size, bold);
+                cur_w += new_w - prev_w;
+                continue;
+            }
+        }
+        cur_w += measure_afm_width(&tok, size, bold);
+        cur_spans.push(PdfSpan { text: tok, bold, red });
+    }
+    if !cur_spans.is_empty() {
+        flush_line(&mut cur_spans, &mut cur_w, y, pages);
+    }
+}
+
+fn build_prawn_pdf_pages(page_w: f64, page_h: f64, pages: &[Vec<PdfLine>]) -> Vec<u8> {
+    let mut uses_bold = false;
+    let mut streams: Vec<String> = Vec::with_capacity(pages.len());
+    for page_lines in pages {
+        let mut stream = String::from("q\n\n");
+        for (idx, l) in page_lines.iter().enumerate() {
+            let ys = fmt_pdf_f(l.y);
+            let mut x_cur = l.x;
+            for (sidx, sp) in l.spans.iter().enumerate() {
+                if sp.bold {
+                    uses_bold = true;
+                }
+                let is_very_last = idx + 1 == page_lines.len() && sidx + 1 == l.spans.len();
+                let tail = if is_very_last { "\n\n" } else { "\n\n\n" };
+                let font = if sp.bold { "/F2.0" } else { "/F1.0" };
+                if sp.red {
+                    stream.push_str("1 0 0 rg\n");
+                }
+                let _ = write!(
+                    stream,
+                    "BT\n{} {ys} Td\n{font} {} Tf\n{} TJ\nET",
+                    fmt_pdf_f(x_cur),
+                    l.size,
+                    format_tj(&sp.text, sp.bold)
+                );
+                if sp.red {
+                    stream.push_str("\n0 0 0 rg");
+                }
+                stream.push_str(tail);
+                x_cur += measure_afm_width(&sp.text, l.size, sp.bold);
+            }
+        }
+        stream.push_str("Q\n");
+        streams.push(stream);
+    }
 
     let mut pdf = Vec::new();
     pdf.extend_from_slice(b"%PDF-1.3\n%\xff\xff\xff\xff\n");
     let mut offsets: Vec<usize> = Vec::new();
-
     let push_obj = |buf: &mut Vec<u8>, offs: &mut Vec<usize>, num: usize, body: &str| {
         offs.push(buf.len());
         let _ = write!(buf, "{num} 0 obj\n{body}\nendobj\n");
@@ -309,33 +469,50 @@ fn build_prawn_pdf(page_w: f64, page_h: f64, lines: &[PdfLine]) -> Vec<u8> {
         "<< /Creator <feff0050007200610077006e>\n/Producer <feff0050007200610077006e>\n>>",
     );
     push_obj(&mut pdf, &mut offsets, 2, "<< /Pages 3 0 R\n/Type /Catalog\n>>");
-    push_obj(&mut pdf, &mut offsets, 3, "<< /Count 1\n/Kids [5 0 R]\n/Type /Pages\n>>");
-    let obj4 = format!("<< /Length {}\n>>\nstream\n{stream}\nendstream", stream.len());
-    push_obj(&mut pdf, &mut offsets, 4, &obj4);
 
-    let font_res = if uses_bold {
-        "/F1.0 6 0 R\n/F2.0 7 0 R\n"
-    } else {
-        "/F1.0 6 0 R\n"
-    };
-    let box_str = format!("[0 0 {} {}]", page_w as i64, page_h as i64);
-    let obj5 = format!(
-        "<< /ArtBox {box_str}\n/BleedBox {box_str}\n/Contents 4 0 R\n/CropBox {box_str}\n\
-         /MediaBox {box_str}\n/Parent 3 0 R\n/Resources << /Font << {font_res}>>\n\
-         /ProcSet [/PDF /Text /ImageB /ImageC /ImageI]\n>>\n/TrimBox {box_str}\n/Type /Page\n>>"
-    );
-    push_obj(&mut pdf, &mut offsets, 5, &obj5);
+    // Layout: for 1 page, match exact object numbering 4=content, 5=page, 6=F1, 7=F2
+    let n_pages = pages.len();
+    let f1_num = 4 + 2 * n_pages;
+    let f2_num = f1_num + 1;
+    let kids: Vec<String> = (0..n_pages).map(|i| format!("{} 0 R", 4 + 2 * i + 1)).collect();
     push_obj(
         &mut pdf,
         &mut offsets,
-        6,
+        3,
+        &format!("<< /Count {n_pages}\n/Kids [{}]\n/Type /Pages\n>>", kids.join(" ")),
+    );
+
+    let font_res = if uses_bold {
+        format!("/F1.0 {f1_num} 0 R\n/F2.0 {f2_num} 0 R\n")
+    } else {
+        format!("/F1.0 {f1_num} 0 R\n")
+    };
+    let box_str = format!("[0 0 {} {}]", page_w as i64, page_h as i64);
+
+    for (i, stream) in streams.iter().enumerate() {
+        let content_num = 4 + 2 * i;
+        let page_num = content_num + 1;
+        let cobj = format!("<< /Length {}\n>>\nstream\n{stream}\nendstream", stream.len());
+        push_obj(&mut pdf, &mut offsets, content_num, &cobj);
+        let pobj = format!(
+            "<< /ArtBox {box_str}\n/BleedBox {box_str}\n/Contents {content_num} 0 R\n/CropBox {box_str}\n\
+             /MediaBox {box_str}\n/Parent 3 0 R\n/Resources << /Font << {font_res}>>\n\
+             /ProcSet [/PDF /Text /ImageB /ImageC /ImageI]\n>>\n/TrimBox {box_str}\n/Type /Page\n>>"
+        );
+        push_obj(&mut pdf, &mut offsets, page_num, &pobj);
+    }
+
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        f1_num,
         "<< /BaseFont /Helvetica\n/Encoding /WinAnsiEncoding\n/Subtype /Type1\n/Type /Font\n>>",
     );
     if uses_bold {
         push_obj(
             &mut pdf,
             &mut offsets,
-            7,
+            f2_num,
             "<< /BaseFont /Helvetica-Bold\n/Encoding /WinAnsiEncoding\n/Subtype /Type1\n/Type /Font\n>>",
         );
     }
@@ -353,18 +530,25 @@ fn build_prawn_pdf(page_w: f64, page_h: f64, lines: &[PdfLine]) -> Vec<u8> {
     pdf
 }
 
-async fn index_pdf_action(
-    call: Call,
-    raw_sub_id: String,
-    lang: Option<String>,
-) -> Outcome {
+
+
+fn is_winansi(s: &str) -> bool {
+    s.chars().all(|c| {
+        c == '\n' || c == '\r' || c == '\t' || (c as u32 >= 0x20 && c as u32 <= 0x7e)
+    })
+}
+
+async fn index_pdf_action(call: Call, raw_sub_id: String, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let Some(viewer) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Err(Fallback::LOGIN_REQUIRED);
+    };
     let pool = call.ctx.app.db.default_pool();
     let sub_id = parse_local_id(&raw_sub_id)?;
     let Some(info) = sdb::find_submission_comments_pdf_info(pool, sub_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+
     if info.anonymize_students {
         return Ok(unauthorized(&call));
     }
@@ -388,14 +572,13 @@ async fn index_pdf_action(
 
     let page_size = call.params.get("page_size").filter(|s| !s.is_empty()).unwrap_or("LETTER");
     let Some((page_w, page_h)) = page_dimensions(page_size) else {
-        return Err(Fallback("submission_comments#index unknown page_size"));
+        return Err(Fallback::raised(
+            "PDF::Core::Errors::UnknownPageSize",
+            format!("Unknown page size: {page_size}"),
+        ));
     };
 
     let comments = sdb::list_submission_comments_for_pdf(pool, sub_id).await?;
-    // For multi-page or non-ASCII/HTML comments, let Prawn render with fallback fonts/wrapping
-    if comments.len() > 40 {
-        return Err(Fallback("submission_comments#index multi-page pdf"));
-    }
 
     let assignment_line = format!("Assignment: {}", info.assignment_title.as_deref().unwrap_or(""));
     let course_line = format!("Course: {}", info.course_name.as_deref().unwrap_or(""));
@@ -406,68 +589,72 @@ async fn index_pdf_action(
     let score_line = fmt_score(info.score);
     let account_line = format!("Account: {}", info.account_name.as_deref().unwrap_or(""));
 
-    for s in [&assignment_line, &course_line, &student_line, &score_line, &account_line] {
-        if !is_printable_ascii(s) || s.len() > 90 {
-            return Err(Fallback("submission_comments#index non-ascii or wrapped header"));
-        }
-    }
-
-    let mut lines = vec![
-        PdfLine { x: 36.0, y: page_h - 49.642, size: 19.0, bold_prefix: None, text: assignment_line, draft: None },
-        PdfLine { x: 36.0, y: page_h - 63.708, size: 8.0, bold_prefix: None, text: course_line, draft: None },
-        PdfLine { x: 36.0, y: page_h - 72.956, size: 8.0, bold_prefix: None, text: student_line, draft: None },
-        PdfLine { x: 36.0, y: page_h - 82.204, size: 8.0, bold_prefix: None, text: score_line, draft: None },
-        PdfLine { x: 36.0, y: page_h - 91.452, size: 8.0, bold_prefix: None, text: account_line, draft: None },
-    ];
-
-    let mut y = page_h - 105.7;
-    let mut current_author: Option<i64> = None;
+    let mut prepared: Vec<(Option<i64>, String, String, bool, NaiveDateTime)> = Vec::with_capacity(comments.len());
+    let mut non_winansi = [&assignment_line, &course_line, &student_line, &score_line, &account_line]
+        .iter()
+        .any(|s| !is_winansi(s));
     for cm in &comments {
-        let body_raw = cm.comment.as_deref().unwrap_or("");
-        let Some(body_txt) = simple_html_to_text(body_raw) else {
-            return Err(Fallback("submission_comments#index html comment"));
-        };
-        let author_name = cm.author_name.as_deref().unwrap_or("");
-        if !is_printable_ascii(&body_txt)
-            || !is_printable_ascii(author_name)
-            || body_txt.contains('\n')
-            || body_txt.len() + author_name.len() > 80
-        {
-            return Err(Fallback("submission_comments#index wrapped or non-ascii comment"));
+        let body_txt = html_to_text_simple(cm.comment.as_deref().unwrap_or(""));
+        let author_name = cm.author_name.as_deref().unwrap_or("").to_string();
+        if !is_winansi(&body_txt) || !is_winansi(&author_name) {
+            non_winansi = true;
         }
-        let ts = format!("({})", format_full_timestamp_utc(cm.created_at));
-        let full_body = if cm.draft {
-            format!("{body_txt} (draft) {ts}")
-        } else {
-            format!("{body_txt} {ts}")
-        };
-        if cm.author_id.is_none() || cm.author_id != current_author {
-            lines.push(PdfLine {
-                x: 36.0,
-                y,
-                size: 8.0,
-                bold_prefix: Some(author_name.to_string()),
-                text: format!(": {full_body}"),
-                draft: None,
-            });
-            current_author = cm.author_id;
-        } else {
-            lines.push(PdfLine {
-                x: 46.0,
-                y,
-                size: 8.0,
-                bold_prefix: None,
-                text: full_body,
-                draft: None,
-            });
-        }
-        y -= 9.52;
-        if y < 40.0 {
-            return Err(Fallback("submission_comments#index page overflow"));
-        }
+        prepared.push((cm.author_id, author_name, body_txt, cm.draft, cm.created_at));
+    }
+    if non_winansi {
+        return Err(Fallback("submission_comments#index non-winansi ttf font subsetting"));
     }
 
-    let bytes = build_prawn_pdf(page_w, page_h, &lines);
+    let max_w = page_w - 72.0;
+    let mut pages: Vec<Vec<PdfLine>> = vec![Vec::new()];
+    let mut y = page_h - 36.0 - 19.0 * HELV_ASCENDER_PER_PT;
+    layout_wrapped_spans(
+        &[PdfSpan { text: assignment_line, bold: false, red: false }],
+        36.0,
+        max_w,
+        19.0,
+        page_h,
+        &mut y,
+        &mut pages,
+    );
+    // Match Prawn cursor transition from 19pt heading line to 8pt metadata block
+    // (`layout_wrapped_spans` already advanced `y` down by `19.0 * HELV_LINE_HEIGHT_PER_PT`).
+    y = y + (19.0 * HELV_ASCENDER_PER_PT) - (8.0 * HELV_ASCENDER_PER_PT);
+    for hdr in [course_line, student_line, score_line, account_line] {
+        layout_wrapped_spans(
+            &[PdfSpan { text: hdr, bold: false, red: false }],
+            36.0,
+            max_w,
+            8.0,
+            page_h,
+            &mut y,
+            &mut pages,
+        );
+    }
+    y -= 5.0;
+
+    let now_pdf = call.ctx.clock.now_naive();
+    let mut current_author: Option<i64> = None;
+    for (author_id, author_name, body_txt, draft, created_at) in prepared {
+        let ts = format!("({})", format_full_timestamp_utc(created_at, now_pdf));
+        let mut spans = Vec::new();
+        let x = if author_id.is_none() || author_id != current_author {
+            current_author = author_id;
+            spans.push(PdfSpan { text: author_name, bold: true, red: false });
+            spans.push(PdfSpan { text: format!(": {body_txt}"), bold: false, red: false });
+            36.0
+        } else {
+            spans.push(PdfSpan { text: body_txt, bold: false, red: false });
+            46.0
+        };
+        if draft {
+            spans.push(PdfSpan { text: " (draft)".into(), bold: false, red: true });
+        }
+        spans.push(PdfSpan { text: format!(" {ts}"), bold: false, red: false });
+        layout_wrapped_spans(&spans, x, page_w - 36.0 - x, 8.0, page_h, &mut y, &mut pages);
+    }
+
+    let bytes = build_prawn_pdf_pages(page_w, page_h, &pages);
     let mut res = Response::new(axum::body::Body::from(bytes));
     *res.status_mut() = StatusCode::OK;
     let h = res.headers_mut();

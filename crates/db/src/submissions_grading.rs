@@ -5855,19 +5855,6 @@ pub async fn clear_unread_submissions(
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
-    let count_row: Option<(i64, Option<i32>)> = sqlx::query_as(
-        "SELECT id, unread_count FROM public.content_participation_counts
-         WHERE user_id = $1 AND context_type = 'Course' AND context_id = $2
-         ORDER BY id LIMIT 1",
-    )
-    .bind(user_id)
-    .bind(course_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((count_id, unread)) = count_row else {
-        return Ok(false);
-    };
-
     let [grades, comments, assessments] = potential_submissions_by_type(pool, course_id, user_id).await?;
     let mut all: Vec<i64> = grades.iter().chain(&comments).chain(&assessments).copied().collect();
     all.sort_unstable();
@@ -5912,6 +5899,20 @@ pub async fn clear_unread_submissions(
     .bind(course_id)
     .execute(pool)
     .await?;
+
+    let count_row: Option<(i64, Option<i32>)> = sqlx::query_as(
+        "SELECT id, unread_count FROM public.content_participation_counts
+         WHERE user_id = $1 AND context_type = 'Course' AND context_id = $2
+         ORDER BY id LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((count_id, unread)) = count_row else {
+        return Ok(false);
+    };
+
     let fresh = crate::submissions_rows::compute_unread_submission_count(pool, course_id, user_id).await?;
     if Some(fresh) != unread {
         sqlx::query("UPDATE public.content_participation_counts SET unread_count = $2, updated_at = $3 WHERE id = $1")
@@ -6050,5 +6051,199 @@ pub async fn ags_resave_submission(
         now,
     )
     .await?;
+    Ok(())
+}
+
+/// `LatePolicyApplicator.for_course(course, assignment_ids)` (inline execution).
+pub async fn late_policy_applicator_for_course(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let Some(course) = load_grading_course(pool, course_id).await? else {
+        return Ok(());
+    };
+    if !matches!(course.workflow_state.as_str(), "available" | "completed") {
+        return Ok(());
+    }
+    let Some(lp) = load_late_policy(pool, course_id).await? else {
+        return Ok(());
+    };
+    if !lp.missing_submission_deduction_enabled && !lp.late_submission_deduction_enabled {
+        return Ok(());
+    }
+    let asg_ids: Vec<i64> = if assignment_ids.is_empty() {
+        sqlx::query_scalar(
+            "SELECT id FROM public.assignments \
+             WHERE context_type = 'Course' AND context_id = $1 \
+               AND workflow_state = 'published' AND COALESCE(has_sub_assignments, FALSE) = FALSE \
+             ORDER BY id",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT id FROM public.assignments \
+             WHERE context_type = 'Course' AND context_id = $1 \
+               AND id = ANY($2) \
+               AND workflow_state = 'published' AND COALESCE(has_sub_assignments, FALSE) = FALSE \
+             ORDER BY id",
+        )
+        .bind(course_id)
+        .bind(assignment_ids)
+        .fetch_all(pool)
+        .await?
+    };
+    if asg_ids.is_empty() {
+        return Ok(());
+    }
+    let student_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 \
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND workflow_state IN ('active', 'completed', 'inactive')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    if student_ids.is_empty() {
+        return Ok(());
+    }
+    let mut changed_users: Vec<i64> = Vec::new();
+    for aid in asg_ids {
+        let Some(asg) = load_grading_assignment(pool, aid).await? else {
+            continue;
+        };
+        let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
+        let post_manually = sqlx::query_scalar::<_, Option<bool>>(
+            "SELECT post_manually FROM public.post_policies \
+             WHERE assignment_id = $1 ORDER BY id LIMIT 1",
+        )
+        .bind(aid)
+        .fetch_optional(pool)
+        .await?
+        .flatten()
+        .unwrap_or(false);
+        let sub_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT s.id FROM public.submissions s \
+             LEFT JOIN public.grading_periods gp ON gp.id = s.grading_period_id \
+             WHERE s.assignment_id = $1 AND s.user_id = ANY($2) \
+               AND (gp.close_date IS NULL OR gp.close_date >= $3) \
+             ORDER BY s.id",
+        )
+        .bind(aid)
+        .bind(&student_ids)
+        .bind(now)
+        .fetch_all(pool)
+        .await?;
+        for sid in sub_ids {
+            let Some(before) = load_submission_by_id(pool, sid).await? else {
+                continue;
+            };
+            let is_late = before.late(now, None);
+            let is_missing = before.missing(&asg, now, None);
+            let relevant = (lp.late_submission_deduction_enabled
+                && ((is_late && before.score.is_some())
+                    || (!is_late && before.points_deducted.unwrap_or(0.0) > 0.0)))
+                || (lp.missing_submission_deduction_enabled
+                    && is_missing
+                    && before.score.is_none()
+                    && before.grade.is_none());
+            if !relevant {
+                continue;
+            }
+            let mut sub = before.clone();
+            if is_missing {
+                if sub.points_deducted.is_some() {
+                    sub.score = sub.entered_score();
+                    sub.points_deducted = None;
+                }
+                if lp.missing_submission_deduction_enabled {
+                    if sub.score.is_none() {
+                        sub.grade_matches_current_submission = Some(true);
+                        sub.score = Some(late_policy_points_for_missing(
+                            lp.missing_submission_deduction,
+                            asg.points_possible.unwrap_or(0.0),
+                            asg.grading_type_str(),
+                        ));
+                        sub.workflow_state = "graded".to_string();
+                    }
+                    if !post_manually && sub.posted_at.is_none() {
+                        sub.posted_at = Some(now);
+                    }
+                }
+            } else {
+                let raw_score = sub.entered_score();
+                let deducted = if lp.late_submission_deduction_enabled && is_late {
+                    ruby_round(
+                        late_policy_points_deducted(
+                            lp.late_submission_deduction_enabled,
+                            lp.late_submission_deduction,
+                            &lp.late_submission_interval,
+                            lp.late_submission_minimum_percent_enabled,
+                            lp.late_submission_minimum_percent,
+                            raw_score,
+                            asg.points_possible.unwrap_or(0.0),
+                            sub.seconds_late(now, None) as f64,
+                            asg.grading_type_str(),
+                        ),
+                        2,
+                    )
+                } else {
+                    0.0
+                };
+                sub.score = raw_score.map(|rs| if deducted > rs { rs.min(0.0) } else { rs - deducted });
+                sub.points_deducted = if is_late { Some(deducted) } else { None };
+            }
+            let changed = sub.score != before.score
+                || sub.points_deducted != before.points_deducted
+                || sub.workflow_state != before.workflow_state
+                || sub.posted_at != before.posted_at;
+            if !changed {
+                continue;
+            }
+            let opts = SaveOpts {
+                regraded: false,
+                audit_grade_changes: false,
+                versioning: Versioning::Save,
+                graded_anonymously_set: false,
+                post_manually,
+                discussion_checkpoints_enabled: false,
+                ignore_unposted_anonymous: false,
+                suspend_delete_submission_drafts: false,
+                request_id: "",
+                loaded_version_leading: None,
+                already_sent_to_stream: true,
+                suspend_assignment_callbacks: true,
+            };
+            save_submission_with_callbacks(
+                pool,
+                &course,
+                &asg,
+                &gs,
+                Some(&lp),
+                &before,
+                &mut sub,
+                &opts,
+                now,
+            )
+            .await?;
+            changed_users.push(sub.user_id);
+        }
+    }
+    if !changed_users.is_empty() {
+        changed_users.sort_unstable();
+        changed_users.dedup();
+        crate::grade_calculator::recompute_final_score(
+            pool,
+            &changed_users,
+            course_id,
+            now,
+            crate::grade_calculator::RecomputeOptions::default(),
+        )
+        .await?;
+    }
     Ok(())
 }

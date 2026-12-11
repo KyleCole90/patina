@@ -104,11 +104,8 @@ async fn audit_events_action(
     let Some(meta) = sdb::find_audit_submission_meta(pool, sub_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if html {
+    if html || !wants_json {
         return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("Course", ctx.course.id, None)));
-    }
-    if !wants_json {
-        return Err(Fallback("submissions#audit_events non-json Accept"));
     }
 
     let events = sdb::audit_events_for_submission(pool, meta.assignment_id, meta.id).await?;

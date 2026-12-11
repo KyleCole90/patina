@@ -519,7 +519,11 @@ async fn mark_item_read_action(
         Err(r) => return Ok(r),
     };
     let Some(sub_id) = sdb::submission_id_for_assignment_and_user(pool, asg.id, uid).await? else {
-        return Err(Fallback("mark_submission_item_read missing submission row"));
+        // Unsaved `Submission.new`: `ContentParticipation#save!` fails `content_id` presence validation -> 422
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "errors": [{ "field": "content_id", "message": "can't be blank", "error_code": "blank" }] }),
+        )));
     };
 
     let need = AssignmentNeed {
@@ -696,7 +700,7 @@ async fn clear_unread_action(
     let now = call.ctx.clock.now_naive();
     // `Canvas::Errors.capture(..., :warn)` only logs: the error_report reporter runs at `:error`
     if !canvas_db::submissions_grading::clear_unread_submissions(pool, course_id, user_id, now).await? {
-        return Err(Fallback("submissions_clear_unread without a participation count"));
+        return Err(Fallback::nil_method("refresh_unread_count"));
     }
     Ok(no_content())
 }
@@ -733,7 +737,7 @@ async fn pref_read_state_action(
         Err(r) => return Ok(r),
     };
     let Some(sub_id) = sdb::submission_id_for_assignment_and_user(pool, asg.id, uid).await? else {
-        return Err(Fallback("read_state missing submission row"));
+        return Ok(call.json(json!({ "read": true })));
     };
 
     let gscope = GroupScope {
@@ -796,7 +800,10 @@ async fn mark_pref_read_action(
         Err(r) => return Ok(r),
     };
     let Some(sub_id) = sdb::submission_id_for_assignment_and_user(pool, asg.id, uid).await? else {
-        return Err(Fallback("mark_read missing submission row"));
+        if uid != viewer {
+            return Ok(unauthorized(&call));
+        }
+        return Ok(call.json(json!({ "read": true })));
     };
 
     if uid != viewer {

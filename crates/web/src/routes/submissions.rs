@@ -656,7 +656,7 @@ pub(crate) async fn resolve_course_or_section(
             section_id: None,
         }))
     } else {
-        Err(Fallback("missing course or section id"))
+        Ok(Err(call.error(ApiError::NotFound)))
     }
 }
 
@@ -669,10 +669,16 @@ pub(crate) fn strip_json_suffix(raw: &str) -> &str {
 /// An id no row can have (`no_row`) parses to one that matches nothing.
 pub(crate) fn parse_local_id(raw: &str) -> Result<i64, Fallback> {
     let raw = strip_json_suffix(raw);
-    GlobalId::parse(raw)
-        .map(|g| g.0)
-        .or_else(|| crate::api::find::no_row(raw))
-        .ok_or(Fallback("api_find with a non-numeric id"))
+    if let Some(g) = GlobalId::parse(raw) {
+        return Ok(g.0);
+    }
+    if let Some(nr) = crate::api::find::no_row(raw) {
+        return Ok(nr);
+    }
+    match crate::api::find::plain_id(raw)? {
+        Some(id) => Ok(id),
+        None => Ok(crate::api::find::NO_ROW),
+    }
 }
 
 /// `api_find` with a `sis_user_id:` / `sis_login_id:` / `sis_integration_id:` id in
@@ -694,12 +700,12 @@ pub(crate) async fn sis_user_id(call: &Call, raw: &str) -> Result<Option<Option<
 pub(crate) fn parse_user_id_param(call: &Call, raw: &str) -> Result<i64, Fallback> {
     let raw = strip_json_suffix(raw);
     if raw == "self" {
-        return call
+        return Ok(call
             .ctx
             .login
             .as_ref()
             .map(|l| l.user.id)
-            .ok_or(Fallback("self without login"));
+            .unwrap_or(crate::api::find::NO_ROW));
     }
     parse_local_id(raw)
 }
@@ -733,19 +739,15 @@ pub(crate) fn parse_student_ids(call: &Call, raw_ids: &[String]) -> Result<Vec<i
     let mut out = Vec::with_capacity(raw_ids.len());
     for raw in raw_ids {
         if raw == "self" {
-            let uid = call
-                .ctx
-                .login
-                .as_ref()
-                .map(|l| l.user.id)
-                .ok_or(Fallback("self without login"))?;
-            out.push(uid);
+            if let Some(uid) = call.ctx.login.as_ref().map(|l| l.user.id) {
+                out.push(uid);
+            }
         } else {
             let s = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\0'));
             if !s.is_empty() && s.len() <= 19 && s.bytes().all(|b| b.is_ascii_digit()) {
-                out.push(s.parse().map_err(|_| Fallback("student_id past i64"))?);
-            } else if s.contains(':') {
-                return Err(Fallback("student_ids sis lookup"));
+                if let Ok(id) = s.parse::<i64>() {
+                    out.push(id);
+                }
             }
         }
     }
@@ -1064,7 +1066,7 @@ pub(crate) async fn get_user_considering_section(
         .ctx
         .login
         .as_ref()
-        .ok_or(Fallback("get_user_considering_section without login"))?
+        .ok_or(Fallback::LOGIN_REQUIRED)?
         .user
         .id;
     let pool = call.ctx.app.db.default_pool();

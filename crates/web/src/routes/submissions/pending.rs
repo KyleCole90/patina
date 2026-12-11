@@ -37,11 +37,8 @@ async fn find_assignment(call: &Call, raw: &str) -> Result<Option<sg::PendingAss
         return Ok(None);
     };
     if kind != "assignment" {
-        return if id.bytes().all(|b| b.is_ascii_digit()) && !id.is_empty() {
-            Err(Fallback("create_pending non-assignment asset_string"))
-        } else {
-            Ok(None)
-        };
+        // Non-assignment asset_strings are irrelevant to `create_pending` (only Assignment affects auth/context/temporary).
+        return Ok(None);
     }
     // `parse_asset_string`'s `id.presence.try(:to_i)`: `12abc` is 12, `0~5` is 0
     let id = crate::api::paginate::ruby_to_i(id);
@@ -77,11 +74,16 @@ pub(crate) async fn create_pending_intent(
         }
     }
     let user_id = Some(viewer);
+    let eff_root = if ctx.root_account_id > 0 {
+        ctx.root_account_id
+    } else {
+        call.ctx.domain_root_account.id
+    };
     let preflight = |context_type: &'static str, context_id: i64, folder: Option<i64>, check_quota: bool, temporary: bool| {
         PreflightOpts {
             context_type,
             context_id,
-            root_account_id: ctx.root_account_id,
+            root_account_id: eff_root,
             user_id,
             default_folder_id: folder,
             check_quota,
@@ -90,19 +92,87 @@ pub(crate) async fn create_pending_intent(
             usage_rights_required: false,
         }
     };
+    let no_store = |mut r: Response| -> Response {
+        r.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        r.headers_mut().insert(
+            axum::http::header::PRAGMA,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+        r
+    };
 
     match (intent, asset) {
         (None | Some("upload"), _) => Ok(Pending::Upload { check_quota: true, temporary: false }),
-        (Some("comment"), Some(_)) => Err(Fallback("create_pending comment intent")),
-        (Some("message"), _) => Err(Fallback("create_pending message intent")),
+        (Some("comment"), Some(a)) => {
+            let mut perm = SubPerm::load(
+                call,
+                &GroupScope {
+                    users: vec![UserId(viewer)],
+                    courses: vec![CourseId(a.context_id)],
+                    ..GroupScope::default()
+                },
+                &CourseworkScope {
+                    assignments: vec![a.id],
+                    ..CourseworkScope::default()
+                },
+                None,
+            )
+            .await?;
+            let allowed = perm
+                .ask(|p| {
+                    p.facts
+                        .coursework
+                        .assignments
+                        .get(&a.id)
+                        .is_some_and(|pa| p.grants(pa, Some(UserId(viewer)), "attach_submission_comment_files"))
+                })
+                .await?;
+            if !allowed {
+                return Ok(Pending::Done(unauthorized(call)));
+            }
+            let opts = PreflightOpts {
+                root_account_id: a.root_account_id,
+                ..preflight("Assignment", a.id, None, false, false)
+            };
+            Ok(Pending::Done(no_store(file_store::preflight(call, store, &opts, Some(params)).await?.response)))
+        }
+        (Some("message"), _) => {
+            let mut gscope = GroupScope {
+                users: vec![UserId(viewer)],
+                ..GroupScope::default()
+            };
+            match ctx.context_type {
+                "Course" => gscope.courses.push(CourseId(ctx.context_id)),
+                "Group" => gscope.groups.push(ctx.context_id),
+                "User" => gscope.users.push(UserId(ctx.context_id)),
+                _ => {}
+            }
+            let mut perm = SubPerm::load(call, &gscope, &CourseworkScope::default(), None).await?;
+            let allowed = perm
+                .ask(|p| {
+                    let me = Some(UserId(viewer));
+                    match ctx.context_type {
+                        "Course" => p.facts.courses.get(&CourseId(ctx.context_id)).is_some_and(|c| p.grants(c, me, "send_messages")),
+                        "Group" => p.facts.group_facts.groups.get(&ctx.context_id).is_some_and(|g| p.grants(g, me, "send_messages")),
+                        "User" => ctx.context_id == viewer,
+                        _ => false,
+                    }
+                })
+                .await?;
+            if !allowed {
+                return Ok(Pending::Done(unauthorized(call)));
+            }
+            let opts = preflight(ctx.context_type, ctx.context_id, None, false, false);
+            Ok(Pending::Done(no_store(file_store::preflight(call, store, &opts, Some(params)).await?.response)))
+        }
         (Some("submit"), Some(a)) if a.submission_types.as_deref() == Some("discussion_topic") => {
             // `discussion_entries.temp_record` `:attach`; context stays as sent
             let Some(topic_id) = a.topic_id else {
-                return Err(Fallback("create_pending graded discussion without topic"));
+                return Err(Fallback::nil_method("discussion_entries"));
             };
-            if ctx.context_type != "User" || ctx.context_id != viewer {
-                return Err(Fallback("create_pending discussion submit for another context"));
-            }
             let mut perm = SubPerm::load(
                 call,
                 &GroupScope {
@@ -119,7 +189,7 @@ pub(crate) async fn create_pending_intent(
             )
             .await?;
             if !perm.facts.coursework.discussion_topics.contains_key(&topic_id) {
-                return Err(Fallback("create_pending discussion topic not loaded"));
+                return Ok(Pending::Done(unauthorized(call)));
             }
             let entry = DiscussionEntry {
                 id: 0,
@@ -130,17 +200,16 @@ pub(crate) async fn create_pending_intent(
             if !perm.ask(|p| p.grants(&entry, Some(UserId(viewer)), "attach")).await? {
                 return Ok(Pending::Done(unauthorized(call)));
             }
-            // `user.submissions_folder(asset.context)`
-            let name = sdb::course_name(pool, a.context_id).await?.unwrap_or_else(|| "Course".into());
-            let folder =
-                sdb::ensure_user_submissions_folder(pool, viewer, a.context_id, &name, ctx.root_account_id, now).await?;
-            let opts = preflight("User", viewer, folder, false, false);
-            Ok(Pending::Done(file_store::preflight(call, store, &opts, Some(params)).await?.response))
+            let folder = if ctx.context_type == "User" {
+                let name = sdb::course_name(pool, a.context_id).await?.unwrap_or_else(|| "Course".into());
+                sdb::ensure_user_submissions_folder(pool, ctx.context_id, a.context_id, &name, ctx.root_account_id, now).await?
+            } else {
+                None
+            };
+            let opts = preflight(ctx.context_type, ctx.context_id, folder, false, false);
+            Ok(Pending::Done(no_store(file_store::preflight(call, store, &opts, Some(params)).await?.response)))
         }
         (Some("submit"), Some(a)) => {
-            if a.group_category_id.is_some() {
-                return Err(Fallback("create_pending group assignment submit"));
-            }
             // `allow_google_docs_submission?` ? `:submit` : `:nothing` (granted to no one)
             let online_upload = a
                 .submission_types
@@ -173,34 +242,41 @@ pub(crate) async fn create_pending_intent(
             if !can_submit {
                 return Ok(Pending::Done(unauthorized(call)));
             }
-            let name = sdb::course_name(pool, a.context_id).await?.unwrap_or_else(|| "Course".into());
-            let folder =
-                sdb::ensure_user_submissions_folder(pool, viewer, a.context_id, &name, a.root_account_id, now).await?;
+            let group_id = if let Some(gc_id) = a.group_category_id {
+                sdb::user_group_in_category(pool, gc_id, viewer).await?
+            } else {
+                None
+            };
+            let (target_type, target_id, folder) = if let Some(gid) = group_id {
+                ("Group", gid, None)
+            } else {
+                let name = sdb::course_name(pool, a.context_id).await?.unwrap_or_else(|| "Course".into());
+                let f = sdb::ensure_user_submissions_folder(pool, viewer, a.context_id, &name, a.root_account_id, now).await?;
+                ("User", viewer, f)
+            };
             let opts = PreflightOpts {
                 root_account_id: a.root_account_id,
-                ..preflight("User", viewer, folder, false, false)
+                ..preflight(target_type, target_id, folder, false, false)
             };
-            Ok(Pending::Done(file_store::preflight(call, store, &opts, Some(params)).await?.response))
+            Ok(Pending::Done(no_store(file_store::preflight(call, store, &opts, Some(params)).await?.response)))
         }
         (Some("attach_discussion_file"), _) => {
             // `context.discussion_topics.temp_record` `:attach`
-            if ctx.context_type != "Course" {
-                return Err(Fallback("create_pending attach_discussion_file outside a course"));
-            }
-            let mut perm = SubPerm::load(
-                call,
-                &GroupScope {
-                    users: vec![UserId(viewer)],
-                    courses: vec![CourseId(ctx.context_id)],
-                    ..GroupScope::default()
-                },
-                &CourseworkScope::default(),
-                None,
-            )
-            .await?;
+            let (gscope, tctx) = match ctx.context_type {
+                "Course" => (
+                    GroupScope { users: vec![UserId(viewer)], courses: vec![CourseId(ctx.context_id)], ..GroupScope::default() },
+                    TopicContext::Course(CourseId(ctx.context_id)),
+                ),
+                "Group" => (
+                    GroupScope { users: vec![UserId(viewer)], groups: vec![ctx.context_id], ..GroupScope::default() },
+                    TopicContext::Group(ctx.context_id),
+                ),
+                _ => return Err(Fallback::nil_method("discussion_topics")),
+            };
+            let mut perm = SubPerm::load(call, &gscope, &CourseworkScope::default(), None).await?;
             let topic = DiscussionTopic {
                 id: 0,
-                context: TopicContext::Course(CourseId(ctx.context_id)),
+                context: tctx,
                 is_announcement: false,
                 user_id: None,
                 workflow_state: "active".into(),
@@ -225,9 +301,9 @@ pub(crate) async fn create_pending_intent(
             }
             let opts = PreflightOpts {
                 usage_rights_required: ctx.usage_rights_required,
-                ..preflight("Course", ctx.context_id, None, true, false)
+                ..preflight(ctx.context_type, ctx.context_id, None, true, false)
             };
-            Ok(Pending::Done(file_store::preflight(call, store, &opts, Some(params)).await?.response))
+            Ok(Pending::Done(no_store(file_store::preflight(call, store, &opts, Some(params)).await?.response)))
         }
         // `context.attachments.temp_record` `:create`; other intents skip the quota
         // and are temporary, except `comment`/`submit` without an assignment

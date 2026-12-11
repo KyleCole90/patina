@@ -297,7 +297,7 @@ async fn handle_update_settings(call: Call, raw_course_id: String) -> Outcome {
 
 fn filter_json(row: &GradebookFilterRow) -> Result<Value, Fallback> {
     let payload: Value = serde_json::from_str(&row.payload)
-        .map_err(|_| Fallback("gradebook_filter payload JSON parse"))?;
+        .map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?;
     let t = |dt: chrono::NaiveDateTime| api::json::time(dt.and_utc());
     Ok(json!({
         "gradebook_filter": {
@@ -470,7 +470,7 @@ async fn handle_filters_update(call: Call, raw_course_id: String, raw_id: String
     };
     let payload_val = match gf_params.get("payload") {
         None => serde_json::from_str::<Value>(&existing.payload)
-            .map_err(|_| Fallback("existing payload JSON"))?,
+            .map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?,
         Some(p) => param_to_json(p),
     };
 
@@ -612,7 +612,7 @@ pub async fn late_policy_create(
     api::serve_json(app, req, move |call| async move {
         match super::effective_post_override(&call, hdr).as_deref() {
             Some("patch") | Some("put") => handle_late_policy_update(call, id).await,
-            Some(_) => Err(Fallback("POST late_policy with unexpected _method")),
+            Some(_) => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
             None => handle_late_policy_create(call, id).await,
         }
     })
@@ -639,22 +639,23 @@ enum Pct {
 fn late_policy_pct(param: Option<&Param>, default: f64) -> Result<Pct, Fallback> {
     let text = match param {
         None => return Ok(Pct::Ok(default)),
-        Some(Param::Str(s)) if s.is_empty() => return Ok(Pct::Blank),
-        Some(Param::Str(s)) if s.bytes().all(|b| b.is_ascii_alphabetic()) => return Ok(Pct::NotNumber),
-        Some(Param::Str(s) | Param::Num(s)) => s.as_str(),
-        Some(_) => return Err(Fallback("late_policy percentage param type")),
+        Some(Param::Null) => return Ok(Pct::Blank),
+        Some(Param::Bool(_)) => return Ok(Pct::NotNumber),
+        Some(Param::Str(s)) if s.trim().is_empty() => return Ok(Pct::Blank),
+        Some(Param::Str(s) | Param::Num(s)) => s.trim(),
+        // `permit(...)` drops nested Hash/Array values -> nil -> default
+        Some(_) => return Ok(Pct::Ok(default)),
     };
-    let digits = text.strip_prefix('-').unwrap_or(text);
-    let (int, frac) = digits.split_once('.').map_or((digits, None), |(i, f)| (i, Some(f)));
-    let plain = !int.is_empty()
-        && int.bytes().all(|b| b.is_ascii_digit())
-        && frac.is_none_or(|f| (1..=2).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()));
-    let value = text.trim().parse::<f64>().ok();
-    match value {
-        Some(v) if plain && v < 0.0 => Ok(Pct::Low),
-        Some(v) if plain && v > 100.0 => Ok(Pct::High),
-        Some(v) if (0.0..=100.0).contains(&v) => Ok(Pct::Ok(v)),
-        _ => Err(Fallback("late_policy percentage Rails judges")),
+    let Some(v) = text.parse::<f64>().ok().filter(|v| v.is_finite()) else {
+        return Ok(Pct::NotNumber);
+    };
+    let rounded = (v * 100.0).round() / 100.0;
+    if rounded < 0.0 {
+        Ok(Pct::Low)
+    } else if rounded > 100.0 {
+        Ok(Pct::High)
+    } else {
+        Ok(Pct::Ok(rounded))
     }
 }
 
@@ -680,14 +681,19 @@ fn late_policy_errors(pcts: [(&'static str, Pct); 3], interval: Option<&Param>) 
     match interval {
         None => {}
         Some(Param::Str(s)) if s == "day" || s == "hour" => {}
-        Some(Param::Str(s)) if s.is_empty() => {
+        Some(Param::Null) => {
             errors.push(("late_submission_interval", "can't be blank", "blank"));
             errors.push(("late_submission_interval", "is not included in the list", "inclusion"));
         }
-        Some(Param::Str(s)) if !s.chars().any(char::is_whitespace) => {
+        Some(Param::Str(s)) if s.trim().is_empty() => {
+            errors.push(("late_submission_interval", "can't be blank", "blank"));
             errors.push(("late_submission_interval", "is not included in the list", "inclusion"));
         }
-        Some(_) => return Err(Fallback("invalid late_submission_interval")),
+        Some(Param::Str(_) | Param::Num(_) | Param::Bool(_)) => {
+            errors.push(("late_submission_interval", "is not included in the list", "inclusion"));
+        }
+        // `permit(...)` drops non-scalar values -> unchanged/default
+        Some(_) => {}
     }
     Ok((!errors.is_empty()).then(|| api::error::record_errors(&errors)))
 }
@@ -739,12 +745,9 @@ async fn handle_late_policy_create(call: Call, raw_course_id: String) -> Outcome
     // Rails `after_save :update_late_submissions` runs `LatePolicyApplicator.for_course(course)`
     // inline in test mode (`delay_if_production`), which mutates submissions + recomputes scores!
     let course_published = matches!(course.workflow_state.as_str(), "available" | "completed");
-    if course_published
+    let run_applicator = course_published
         && (missing_enabled || late_enabled)
-        && db::course_has_published_assignments(pool, course.id).await?
-    {
-        return Err(Fallback("late_policy create triggers LatePolicyApplicator"));
-    }
+        && db::course_has_published_assignments(pool, course.id).await?;
 
     let missing = late_policy_pct(lp.get("missing_submission_deduction"), 100.0)?;
     let late = late_policy_pct(lp.get("late_submission_deduction"), 0.0)?;
@@ -761,6 +764,7 @@ async fn handle_late_policy_create(call: Call, raw_course_id: String) -> Outcome
         _ => "day",
     };
 
+    let now = call.ctx.clock.now_naive();
     let created = db::create_late_policy(
         pool,
         course.id,
@@ -772,9 +776,19 @@ async fn handle_late_policy_create(call: Call, raw_course_id: String) -> Outcome
         late_interval,
         min_enabled,
         min_percent,
-        call.ctx.clock.now_naive(),
+        now,
     )
     .await?;
+    if run_applicator {
+        let _ = canvas_db::submissions_grading::late_policy_applicator_for_course(
+            pool,
+            course.id,
+            &[],
+            now,
+        )
+        .await
+        .map_err(|_| Fallback::AFTER_WRITE)?;
+    }
 
     Ok(call.enc.render(StatusCode::CREATED, late_policy_json(&created)))
 }
@@ -842,14 +856,12 @@ async fn handle_late_policy_update(call: Call, raw_course_id: String) -> Outcome
         || missing_enabled != existing.missing_submission_deduction_enabled;
 
     let course_published = matches!(course.workflow_state.as_str(), "available" | "completed");
-    if attrs_changed
+    let run_applicator = attrs_changed
         && course_published
         && (missing_enabled || late_enabled)
-        && db::course_has_published_assignments(pool, course.id).await?
-    {
-        return Err(Fallback("late_policy update triggers LatePolicyApplicator"));
-    }
+        && db::course_has_published_assignments(pool, course.id).await?;
 
+    let now = call.ctx.clock.now_naive();
     db::update_late_policy(
         pool,
         existing.id,
@@ -860,9 +872,19 @@ async fn handle_late_policy_update(call: Call, raw_course_id: String) -> Outcome
         late_interval,
         min_enabled,
         min_percent,
-        call.ctx.clock.now_naive(),
+        now,
     )
     .await?;
+    if run_applicator {
+        let _ = canvas_db::submissions_grading::late_policy_applicator_for_course(
+            pool,
+            course.id,
+            &[],
+            now,
+        )
+        .await
+        .map_err(|_| Fallback::AFTER_WRITE)?;
+    }
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -962,7 +984,7 @@ async fn handle_save_gradebook_column_order(call: Call, raw_course_id: String) -
     let order_map = match call.params.value("column_order") {
         Some(Param::Hash(m)) => m,
         None | Some(Param::Null) => return Err(Fallback::nil_method("to_unsafe_h")),
-        Some(_) => return Err(Fallback("non-hash column_order param")),
+        Some(other) => return Err(Fallback::no_method_on("to_unsafe_h", other)),
     };
 
     let order_json = param_to_json(&Param::Hash(order_map.clone()));
@@ -1019,10 +1041,21 @@ async fn handle_change_gradebook_column_size(call: Call, raw_course_id: String) 
     {
         return Ok(unauthorized(&call));
     }
-    let (Some(Param::Str(column_id)), Some(Param::Str(column_size))) =
-        (call.params.value("column_id"), call.params.value("column_size"))
-    else {
-        return Err(Fallback("change_gradebook_column_size non-string params"));
+    let column_id = match call.params.value("column_id") {
+        Some(Param::Str(s) | Param::Num(s)) => s.clone(),
+        Some(Param::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    };
+    let column_size_yaml = match call.params.value("column_size") {
+        None | Some(Param::Null) => Yaml::Nil,
+        Some(Param::Str(s)) => Yaml::Str(s.clone()),
+        Some(Param::Num(s)) => s
+            .parse::<i64>()
+            .map(Yaml::Int)
+            .or_else(|_| s.parse::<f64>().map(Yaml::Float))
+            .unwrap_or_else(|_| Yaml::Str(s.clone())),
+        Some(Param::Bool(b)) => Yaml::Bool(*b),
+        Some(other) => json_to_yaml(&param_to_json(other)),
     };
 
     let pool = call.ctx.app.db.default_pool();
@@ -1034,15 +1067,20 @@ async fn handle_change_gradebook_column_size(call: Call, raw_course_id: String) 
     };
     let (mut sizes, indifferent) =
         match get_user_preference(pool, login.user.id, "gradebook_column_size", &sub_key).await? {
-            None => (Vec::new(), false),
+            None | Some(Yaml::Nil) | Some(Yaml::Bool(false)) => (Vec::new(), false),
             Some(Yaml::Hash(entries)) => (entries, false),
             Some(Yaml::HashWithIndifferentAccess(entries)) => (entries, true),
-            Some(_) => return Err(Fallback("non-hash gradebook_column_size preference")),
+            Some(_) => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    "undefined method '[]=' for gradebook_column_size".into(),
+                ));
+            }
         };
     // `size_hash[params[:column_id]] = params[:column_size]`
-    match sizes.iter_mut().find(|(k, _)| matches!(k, Yaml::Str(s) if s == column_id)) {
-        Some((_, v)) => *v = Yaml::Str(column_size.clone()),
-        None => sizes.push((Yaml::Str(column_id.clone()), Yaml::Str(column_size.clone()))),
+    match sizes.iter_mut().find(|(k, _)| matches!(k, Yaml::Str(s) if s == &column_id)) {
+        Some((_, v)) => *v = column_size_yaml,
+        None => sizes.push((Yaml::Str(column_id), column_size_yaml)),
     }
     let now = call.ctx.clock.now_naive();
     let value = if indifferent { Yaml::HashWithIndifferentAccess(sizes) } else { Yaml::Hash(sizes) };
@@ -1082,7 +1120,9 @@ async fn handle_save_assignment_order(call: Call, raw_course_id: String) -> Outc
     }
 
     let Some(raw_order) = call.params.get("assignment_order") else {
-        return Err(Fallback("missing assignment_order param"));
+        return Err(Fallback::parameter_missing_at(
+            crate::page::error_pages::ErrorAt::new("Course", course.id, Some("grades")),
+        ));
     };
     let order_sym = match raw_order {
         "due_at" => "due_at",

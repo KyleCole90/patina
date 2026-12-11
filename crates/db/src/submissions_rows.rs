@@ -4445,3 +4445,298 @@ pub async fn docviewer_insert_audit_event(
     .fetch_one(pool)
     .await
 }
+
+pub async fn update_group_comment_siblings_draft(
+    pool: &PgPool,
+    assignment_id: i64,
+    group_comment_id: &str,
+    exclude_id: i64,
+    draft: bool,
+    now: NaiveDateTime,
+) -> Result<Vec<(i64, i64, bool, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE public.submission_comments sc \
+         SET draft = $4, updated_at = $5 \
+         FROM public.submissions s \
+         WHERE sc.submission_id = s.id AND s.assignment_id = $1 \
+           AND sc.group_comment_id = $2 AND sc.id <> $3 \
+         RETURNING sc.id, sc.submission_id, COALESCE(sc.hidden, FALSE), sc.provisional_grade_id",
+    )
+    .bind(assignment_id)
+    .bind(group_comment_id)
+    .bind(exclude_id)
+    .bind(draft)
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn delete_group_comment_siblings(
+    pool: &PgPool,
+    assignment_id: i64,
+    group_comment_id: &str,
+    exclude_id: i64,
+) -> Result<Vec<(i64, i64, bool, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "DELETE FROM public.submission_comments sc \
+         USING public.submissions s \
+         WHERE sc.submission_id = s.id AND s.assignment_id = $1 \
+           AND sc.group_comment_id = $2 AND sc.id <> $3 \
+         RETURNING sc.id, sc.submission_id, COALESCE(sc.hidden, FALSE), sc.provisional_grade_id",
+    )
+    .bind(assignment_id)
+    .bind(group_comment_id)
+    .bind(exclude_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn insert_anonymous_or_moderation_event(
+    pool: &PgPool,
+    assignment_id: i64,
+    submission_id: Option<i64>,
+    user_id: Option<i64>,
+    event_type: &str,
+    payload_json: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.anonymous_or_moderation_events \
+           (assignment_id, submission_id, user_id, event_type, payload, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $6)",
+    )
+    .bind(assignment_id)
+    .bind(submission_id)
+    .bind(user_id)
+    .bind(event_type)
+    .bind(payload_json)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn support_active_tool_proxies_for_family(
+    pool: &PgPool,
+    vendor_code: &str,
+    product_code: &str,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    let pf_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.lti_product_families \
+         WHERE vendor_code = $1 AND product_code = $2 \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(vendor_code)
+    .bind(product_code)
+    .fetch_optional(pool)
+    .await?;
+    let Some(pf_id) = pf_id else {
+        return Ok(vec![]);
+    };
+    sqlx::query_as(
+        "SELECT id, raw_data FROM public.lti_tool_proxies \
+         WHERE product_family_id = $1 AND workflow_state = 'active' \
+         ORDER BY id",
+    )
+    .bind(pf_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn support_update_tool_proxy_raw_data(
+    pool: &PgPool,
+    id: i64,
+    raw_data: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.lti_tool_proxies SET raw_data = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(raw_data)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn instructor_enrollments_in_charge_of(
+    pool: &PgPool,
+    course_id: i64,
+    student_user_id: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    let mut section_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT course_section_id FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 \
+           AND workflow_state IN ('active', 'invited', 'creation_pending') \
+           AND course_section_id IS NOT NULL",
+    )
+    .bind(course_id)
+    .bind(student_user_id)
+    .fetch_all(pool)
+    .await?;
+    if section_ids.is_empty() {
+        section_ids = sqlx::query_scalar(
+            "SELECT DISTINCT course_section_id FROM public.enrollments \
+             WHERE course_id = $1 AND user_id = $2 \
+               AND workflow_state = 'completed' \
+               AND course_section_id IS NOT NULL",
+        )
+        .bind(course_id)
+        .bind(student_user_id)
+        .fetch_all(pool)
+        .await?;
+    }
+    let rows: Vec<(i64, i64, Option<bool>, Option<i64>)> = sqlx::query_as(
+        "SELECT e.role_id, e.user_id, e.limit_privileges_to_course_section, e.course_section_id \
+         FROM public.enrollments e \
+         LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id \
+         LEFT JOIN public.courses c ON c.id = e.course_id \
+         LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id \
+         WHERE e.course_id = $1 \
+           AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
+           AND e.workflow_state = 'active' \
+           AND (e.start_at IS NULL OR e.start_at <= $2) \
+           AND (e.end_at IS NULL OR e.end_at >= $2) \
+           AND (COALESCE(cs.restrict_enrollments_to_section_dates, FALSE) = FALSE \
+                OR ((cs.start_at IS NULL OR cs.start_at <= $2) AND (cs.end_at IS NULL OR cs.end_at >= $2))) \
+           AND (COALESCE(c.restrict_enrollments_to_course_dates, FALSE) = FALSE \
+                OR ((c.start_at IS NULL OR c.start_at <= $2) AND (c.end_at IS NULL OR c.end_at >= $2)))",
+    )
+    .bind(course_id)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::new();
+    for (role_id, user_id, limit_sec, sec_id) in rows {
+        if !section_ids.is_empty()
+            && limit_sec == Some(true)
+            && !sec_id.is_some_and(|sid| section_ids.contains(&sid))
+        {
+            continue;
+        }
+        out.push((role_id, user_id));
+    }
+    Ok(out)
+}
+
+pub async fn student_active_by_date_in_course(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM public.enrollments e
+             LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
+             LEFT JOIN public.courses c ON c.id = e.course_id
+             WHERE e.course_id = $1 AND e.user_id = $2
+               AND e.workflow_state = 'active'
+               AND (e.start_at IS NULL OR e.start_at <= $3)
+               AND (e.end_at IS NULL OR e.end_at >= $3)
+               AND (COALESCE(cs.restrict_enrollments_to_section_dates, FALSE) = FALSE
+                    OR ((cs.start_at IS NULL OR cs.start_at <= $3) AND (cs.end_at IS NULL OR cs.end_at >= $3)))
+               AND (COALESCE(c.restrict_enrollments_to_course_dates, FALSE) = FALSE
+                    OR ((c.start_at IS NULL OR c.start_at <= $3) AND (c.end_at IS NULL OR c.end_at >= $3)))
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn canvadocs_annotation_context(
+    pool: &PgPool,
+    submission_id: i64,
+    attempt: Option<i32>,
+) -> Result<Option<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COALESCE(launch_id, ''), attachment_id \
+         FROM public.canvadocs_annotation_contexts \
+         WHERE submission_id = $1 AND submission_attempt IS NOT DISTINCT FROM $2 \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(submission_id)
+    .bind(attempt)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn turnitin_account_creds(
+    pool: &PgPool,
+    mut account_id: i64,
+) -> Result<Option<(String, String, String, Option<String>)>, sqlx::Error> {
+    for _ in 0..32 {
+        let row: Option<(Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>)> =
+            sqlx::query_as(
+                "SELECT turnitin_account_id, turnitin_crypted_secret, turnitin_salt, settings, parent_account_id \
+                 FROM public.accounts WHERE id = $1",
+            )
+            .bind(account_id)
+            .fetch_optional(pool)
+            .await?;
+        let Some((tii_id, crypted, salt, settings, parent)) = row else {
+            return Ok(None);
+        };
+        if let (Some(aid), Some(cs), Some(sl)) = (
+            tii_id.filter(|s| !s.trim().is_empty()),
+            crypted.filter(|s| !s.trim().is_empty()),
+            salt.filter(|s| !s.trim().is_empty()),
+        ) {
+            return Ok(Some((aid, cs, sl, settings)));
+        }
+        let Some(p) = parent else {
+            return Ok(None);
+        };
+        account_id = p;
+    }
+    Ok(None)
+}
+
+pub async fn course_horizon_course(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<bool>>(
+        "SELECT horizon_course FROM public.courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten()
+    .unwrap_or(false))
+}
+
+pub async fn user_group_in_category(
+    pool: &PgPool,
+    group_category_id: i64,
+    user_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT g.id FROM public.groups g \
+         INNER JOIN public.group_memberships gm ON gm.group_id = g.id \
+         WHERE g.group_category_id = $1 AND g.workflow_state <> 'deleted' \
+           AND gm.user_id = $2 AND gm.workflow_state = 'accepted' \
+         ORDER BY g.id LIMIT 1",
+    )
+    .bind(group_category_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn observers_for_student_in_course(
+    pool: &PgPool,
+    course_id: i64,
+    student_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 AND associated_user_id = $2 \
+           AND type = 'ObserverEnrollment' AND workflow_state = 'active' \
+         ORDER BY user_id ASC",
+    )
+    .bind(course_id)
+    .bind(student_id)
+    .fetch_all(pool)
+    .await
+}

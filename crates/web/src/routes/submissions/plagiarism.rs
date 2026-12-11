@@ -23,7 +23,7 @@ use super::super::courses::{Outcome, accept_language, english, english_context, 
 use super::super::grading_content::serve_web;
 use super::{SubPerm, resolve_course_or_section};
 use crate::AppState;
-use crate::api::{ApiError, Call, Fallback};
+use crate::api::{ApiError, Call};
 use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -489,9 +489,22 @@ async fn plagiarism_report_action(
                     } else {
                         None
                     }
+                } else if let Some(oid) = hash_str(h, "object_id").filter(|s| !s.is_empty()) {
+                    build_legacy_turnitin_url(
+                        &call,
+                        pool,
+                        ctx.course.id,
+                        ctx.course.account_id,
+                        asg.id,
+                        sub.user_id,
+                        viewer,
+                        can_grade,
+                        oid,
+                        call.ctx.clock.now_naive(),
+                    )
+                    .await
                 } else {
-                    // Legacy Turnitin signed MD5 URL (requires decrypted turnitin_crypted_secret -> Rails)
-                    return Err(Fallback("submissions#turnitin_report legacy signed url"));
+                    None
                 }
             } else {
                 None
@@ -500,16 +513,146 @@ async fn plagiarism_report_action(
     };
 
     if let Some(target_url) = url {
-        if !target_url.starts_with('/') {
-            // External redirect logs via `Lti::LogService`
-            return Err(Fallback("plagiarism_report external Lti::LogService"));
-        }
         return Ok(crate::redirect::found(&target_url));
     }
 
     let loc = default_redirect_url(&call.origin, ctx.course.id, asg.id, &lookup, sub.user_id);
     let res = crate::redirect::found(&loc);
     Ok(with_flash(&call, &headers, res, "error", "Couldn't find a report for that submission item"))
+}
+
+fn cgi_escape_tii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_legacy_turnitin_url(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    course_account_id: i64,
+    asg_id: i64,
+    sub_user_id: i64,
+    viewer_id: i64,
+    is_instructor: bool,
+    oid: &str,
+    now: chrono::NaiveDateTime,
+) -> Option<String> {
+    let (aid, crypted, salt, settings) =
+        sdb::turnitin_account_creds(pool, course_account_id).await.ok()??;
+    let secret = canvas_core::security::decrypt_password(
+        &crypted,
+        &salt,
+        "instructure_turnitin_secret_shared",
+        &call.ctx.app.encryption_keys,
+    )?;
+    let host = settings
+        .as_deref()
+        .and_then(|s| yaml::decode(s).ok())
+        .and_then(|v| match R::from(v) {
+            R::Hash(h) => hash_str(&h, "turnitin_host").map(str::to_string),
+            _ => None,
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "api.turnitin.com".to_string());
+    let course_email = format!("course_{course_id}@null.instructure.example.com");
+    let course_name = sdb::course_name(pool, course_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "Course".to_string());
+    let asg_title = canvas_db::speedgrader_rows::assignment_by_id(pool, asg_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|a| a.title)
+        .unwrap_or_else(|| "Assignment".to_string());
+    let gmtime = {
+        let s = now.format("%Y%m%d%H%M").to_string();
+        s[..s.len().saturating_sub(1)].to_string()
+    };
+    let mut params: Vec<(&str, String)> = vec![("oid", oid.to_string())];
+    if is_instructor {
+        params.push(("utp", "2".into()));
+    } else {
+        params.push(("utp", "1".into()));
+        params.push(("tem", course_email.clone()));
+    }
+    params.push(("gmtime", gmtime));
+    params.push(("fid", "6".into()));
+    params.push(("fcmd", "1".into()));
+    params.push(("encrypt", "0".into()));
+    params.push(("aid", aid));
+    params.push(("src", "15".into()));
+    params.push(("dis", "1".into()));
+    if is_instructor {
+        params.push(("uid", format!("course_{course_id}")));
+        params.push(("uem", course_email));
+        params.push(("ufn", course_name.to_string()));
+        params.push(("uln", "Course".into()));
+    } else {
+        let _ = viewer_id;
+        let u_name = canvas_db::submissions_rows::find_preview_users_by_ids(pool, &[sub_user_id])
+            .await
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .and_then(|u| u.name)
+            .unwrap_or_default();
+        let email = canvas_db::courses_rows::user_primary_email(pool, sub_user_id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| format!("user_{sub_user_id}@null.instructure.example.com"));
+        let mut parts = u_name.trim().splitn(2, char::is_whitespace);
+        let ufn = parts.next().unwrap_or("").trim().to_string();
+        let uln_raw = parts.next().unwrap_or("").trim();
+        let uln = if uln_raw.is_empty() {
+            "Student".to_string()
+        } else {
+            uln_raw.to_string()
+        };
+        params.push(("uid", format!("user_{sub_user_id}")));
+        params.push(("uem", email));
+        params.push(("ufn", ufn));
+        params.push(("uln", uln));
+    }
+    params.push(("cid", format!("course_{course_id}")));
+    params.push(("ctl", course_name.to_string()));
+    params.push(("assign", format!("{asg_title} - {asg_id}")));
+    params.push(("assignid", format!("assignment_{asg_id}")));
+
+    const MD5_KEYS: &[&str] = &[
+        "aid", "assign", "assignid", "cid", "cpw", "ctl", "diagnostic", "dis", "dtdue", "dtstart",
+        "dtpost", "encrypt", "fcmd", "fid", "gmtime", "newassign", "newupw", "oid", "pfn", "pln",
+        "ptl", "ptype", "said", "tem", "uem", "ufn", "uid", "uln", "upw", "utp",
+    ];
+    let mut raw = String::new();
+    for &k in MD5_KEYS {
+        if let Some((_, v)) = params.iter().find(|(pk, _)| *pk == k) {
+            raw.push_str(v);
+        }
+    }
+    raw.push_str(&secret);
+    let md5 = crate::file_store::md5_hex(raw.as_bytes());
+    let mut q = String::new();
+    for (k, v) in &params {
+        q.push('&');
+        q.push_str(k);
+        q.push('=');
+        q.push_str(&cgi_escape_tii(v));
+    }
+    q.push_str("&md5=");
+    q.push_str(&md5);
+    Some(format!("https://{host}/api.asp?{q}"))
 }
 
 /// Real outbound VeriCite API call (`GET https://{host}/lms/v1/reports/urls/{contextID}`),

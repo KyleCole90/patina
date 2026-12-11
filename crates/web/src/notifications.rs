@@ -8,6 +8,7 @@
 
 use canvas_db::notify_store::{self as ns, Notification, Plan, Rendered};
 
+use crate::api::Fallback;
 use crate::redirect::html_escape;
 use crate::routes::calendar::tz::CalTz;
 
@@ -2111,4 +2112,332 @@ fn render_grade_notification_message(
         reply_to_name: None,
     };
     (r, summary, summary_url)
+}
+
+pub(crate) struct SubmissionCommentNotif<'a> {
+    pub comment_id: i64,
+    #[allow(dead_code)]
+    pub submission_id: i64,
+    pub assignment_id: i64,
+    pub assignment_title: &'a str,
+    pub course_id: i64,
+    pub course_name: &'a str,
+    pub course_code: &'a str,
+    pub root_account_id: i64,
+    pub student_id: i64,
+    pub student_short_name: &'a str,
+    pub anonymous_id: Option<&'a str>,
+    pub author_id: i64,
+    pub author_name: &'a str,
+    pub author_short_name: &'a str,
+    pub author_email: &'a str,
+    pub author_is_instructor: bool,
+    pub author_anonymous_id: Option<&'a str>,
+    pub anonymize_students: bool,
+    pub anonymize_author: bool,
+    pub comment_text: &'a str,
+    pub media_comment: bool,
+    pub assignment_published: bool,
+    pub course_available: bool,
+    pub comments_posted: bool,
+    pub student_can_read_course: bool,
+}
+
+pub(crate) async fn send_submission_comment_notifications(
+    app: &crate::AppState,
+    domain_root_account_id: i64,
+    base: &str,
+    ev: &SubmissionCommentNotif<'_>,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = app.db.default_pool();
+    if !canvas_db::submissions_rows::any_notifications_exist(pool).await? {
+        return Ok(());
+    }
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &app.flags,
+        site_admin_id: crate::site_admin::id_at(app, now).await.ok(),
+        domain_root_account_id: Some(domain_root_account_id),
+        local: app.test_mode,
+    };
+    let a2_student = notif_flag_on(
+        &fenv,
+        canvas_db::feature_flags::ContextRef::Course(ev.course_id),
+        "assignments_2_student",
+    )
+    .await;
+    let stream = ns::StreamCtx {
+        context_type: "Course",
+        context_id: ev.course_id,
+        short_name: ev.course_code,
+    };
+
+    // 1. `Submission Comment` (to student + observers, excluding author)
+    let want_student = ev.course_available
+        && ev.comments_posted
+        && ev.student_can_read_course
+        && (!ev.author_is_instructor || ev.assignment_published);
+    if want_student {
+        let active_participant = canvas_db::submissions_rows::student_active_by_date_in_course(
+            pool,
+            ev.course_id,
+            ev.student_id,
+            now,
+        )
+        .await?;
+        if active_participant {
+            let mut recips: Vec<i64> = vec![ev.student_id];
+            let obs = canvas_db::submissions_rows::observers_for_student_in_course(
+                pool,
+                ev.course_id,
+                ev.student_id,
+            )
+            .await?;
+            for o in obs {
+                if !recips.contains(&o) {
+                    recips.push(o);
+                }
+            }
+            recips.retain(|&u| u != ev.author_id);
+            if !recips.is_empty() {
+                if let Some((notif, plan)) =
+                    plan(pool, "Submission Comment", &recips, ev.root_account_id).await?
+                {
+                    let link = if a2_student {
+                        format!("{base}/courses/{}/assignments/{}", ev.course_id, ev.assignment_id)
+                    } else {
+                        format!(
+                            "{base}/courses/{}/assignments/{}/submissions/{}",
+                            ev.course_id, ev.assignment_id, ev.student_id
+                        )
+                    };
+                    let summary_link = format!(
+                        "{base}/courses/{}/assignments/{}/submissions/{}",
+                        ev.course_id, ev.assignment_id, ev.student_id
+                    );
+                    let author_label = if ev.anonymize_author { "Anonymous User" } else { ev.author_name };
+                    let subject = format!(
+                        "Submission Comment: {}, {}, {}",
+                        ev.student_short_name, ev.assignment_title, ev.course_name
+                    );
+                    let intro = format!(
+                        "{author_label} just made a new comment on the submission for {} for {}",
+                        ev.student_short_name, ev.assignment_title
+                    );
+                    let tail = if ev.media_comment {
+                        format!("This message includes media comments. To listen or reply, click this link: {link}.  When allowed, if you need to include an attachment, please log in to Canvas and reply to the submission.")
+                    } else {
+                        format!("You can review the submission details by clicking this link: {link}.")
+                    };
+                    let body = format!("{intro}\n\n{}\n\n{tail}\n", ev.comment_text);
+                    let mut inner = format!(
+                        "<p>{}</p>\n\n{}\n",
+                        html_escape(&intro),
+                        simple_comment_html(ev.comment_text)
+                    );
+                    if !ev.anonymize_author {
+                        inner.push_str(&format!(
+                            "\n    <p height=\"30px\"></p>\n    <p>\n      <b>{}</b>\n      <br/>\n      <a href=\"mailto:{}\">\n        {}\n      </a>\n    </p>\n",
+                            html_escape(ev.author_short_name),
+                            html_escape(ev.author_email),
+                            html_escape(ev.author_email),
+                        ));
+                    }
+                    let html_tail = if ev.media_comment {
+                        "This message includes media comments. To listen or reply, click the link below:"
+                    } else {
+                        "You can review the submission details using the link below."
+                    };
+                    inner.push_str(&format!("\n<p>{html_tail}</p>\n"));
+                    let footer = format!(
+                        "<a href=\"{}\">\n    Click here to view the comment\n  </a>",
+                        html_escape(&link)
+                    );
+                    let rendered = Rendered {
+                        subject: subject.clone(),
+                        body: with_footer(base, &body),
+                        html_body: layout(base, &inner, Some(&footer)),
+                        url: Some(link.clone()),
+                        from_name: Some(author_label.to_string()),
+                        reply_to_name: Some(format!("{author_label} via Canvas Notifications")),
+                    };
+                    let email: Vec<Rendered> = plan.deliveries.iter().map(|_| rendered.clone()).collect();
+                    let summary_body = format!("{intro}.\n");
+                    let mut summaries = Vec::with_capacity(plan.summaries.len());
+                    for s in &plan.summaries {
+                        summaries.push(ns::SummaryText {
+                            subject: subject.clone(),
+                            url: Some(summary_link.clone()),
+                            body: summary_body.clone(),
+                            send_at: summary_send_at(s, default_shard, now)?,
+                        });
+                    }
+                    ns::write_full(
+                        pool,
+                        &notif,
+                        &plan,
+                        "SubmissionComment",
+                        ev.comment_id,
+                        Some(ev.root_account_id),
+                        &email,
+                        &summaries,
+                        &[],
+                        &stream,
+                        now,
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    // 2. `Submission Comment For Teacher` (only when student authored the comment)
+    if ev.student_id == ev.author_id {
+        let candidates = canvas_db::submissions_rows::instructor_enrollments_in_charge_of(
+            pool,
+            ev.course_id,
+            ev.author_id,
+            now,
+        )
+        .await?;
+        let mut recips: Vec<i64> = candidates
+            .into_iter()
+            .map(|(_, uid)| uid)
+            .filter(|&uid| uid != ev.author_id)
+            .collect();
+        recips.sort_unstable();
+        recips.dedup();
+        if !recips.is_empty() {
+            if let Some((notif, plan)) =
+                plan(pool, "Submission Comment For Teacher", &recips, ev.root_account_id)
+                    .await
+                    .map_err(Fallback::after_write)?
+            {
+                let link = if ev.anonymize_students {
+                    format!(
+                        "{base}/courses/{}/gradebook/speed_grader?anonymous_id={}&assignment_id={}",
+                        ev.course_id,
+                        ev.anonymous_id.unwrap_or(""),
+                        ev.assignment_id
+                    )
+                } else {
+                    format!(
+                        "{base}/courses/{}/assignments/{}/submissions/{}",
+                        ev.course_id, ev.assignment_id, ev.student_id
+                    )
+                };
+                let subject = if ev.anonymize_students {
+                    format!(
+                        "Anonymous Submission Comment: Student ({}), {}, {}",
+                        ev.anonymous_id.unwrap_or(""),
+                        ev.assignment_title,
+                        ev.course_name
+                    )
+                } else {
+                    format!(
+                        "Submission Comment: {}, {}, {}",
+                        ev.student_short_name, ev.assignment_title, ev.course_name
+                    )
+                };
+                let intro = if ev.anonymize_students {
+                    if let Some(aid) = ev.author_anonymous_id.filter(|s| !s.is_empty()) {
+                        format!(
+                            "Student ({aid}) just made a new comment on the anonymous submission for Student ({}) for {}",
+                            ev.anonymous_id.unwrap_or(""),
+                            ev.assignment_title
+                        )
+                    } else {
+                        format!(
+                            "Someone just made a new comment on the anonymous submission for Student ({}) for {}",
+                            ev.anonymous_id.unwrap_or(""),
+                            ev.assignment_title
+                        )
+                    }
+                } else {
+                    format!(
+                        "{} just made a new comment on the submission for {} for {}",
+                        ev.author_name, ev.student_short_name, ev.assignment_title
+                    )
+                };
+                let tail = if ev.media_comment {
+                    format!("This message includes media comments. To listen or reply, click this link: {link}.")
+                } else {
+                    format!("You can review the submission details using this link: {link}.")
+                };
+                let body = format!("{intro}\n\n{}\n\n{tail}\n", ev.comment_text);
+                let mut inner = format!(
+                    "<p>\n  {}\n</p>\n\n{}\n",
+                    html_escape(&intro),
+                    simple_comment_html(ev.comment_text)
+                );
+                if !ev.anonymize_students {
+                    inner.push_str(&format!(
+                        "\n    <p height=\"30px\"></p>\n    <p>\n      <b>{}</b>\n      <br/>\n      <a href=\"mailto:{}\">\n        {}\n      </a>\n    </p>\n",
+                        html_escape(ev.author_short_name),
+                        html_escape(ev.author_email),
+                        html_escape(ev.author_email),
+                    ));
+                }
+                let html_tail = if ev.media_comment {
+                    "This message includes media comments. To listen or reply, click the link below:"
+                } else {
+                    "You can review the submission details by clicking the link below:"
+                };
+                inner.push_str(&format!("\n<p>{html_tail}</p>\n"));
+                let footer = format!(
+                    "<a href=\"{}\">\n    Click here to review the submission\n  </a>",
+                    html_escape(&link)
+                );
+                let author_label = if ev.anonymize_students { "Anonymous User" } else { ev.author_name };
+                let rendered = Rendered {
+                    subject: subject.clone(),
+                    body: with_footer(base, &body),
+                    html_body: layout(base, &inner, Some(&footer)),
+                    url: Some(link.clone()),
+                    from_name: Some(author_label.to_string()),
+                    reply_to_name: Some(format!("{author_label} via Canvas Notifications")),
+                };
+                let email: Vec<Rendered> = plan.deliveries.iter().map(|_| rendered.clone()).collect();
+                let summary_body = if ev.anonymize_students && ev.author_anonymous_id.is_some() {
+                    format!("{intro}\n")
+                } else {
+                    format!("{intro}.\n")
+                };
+                let mut summaries = Vec::with_capacity(plan.summaries.len());
+                for s in &plan.summaries {
+                    summaries.push(ns::SummaryText {
+                        subject: subject.clone(),
+                        url: Some(link.clone()),
+                        body: summary_body.clone(),
+                        send_at: summary_send_at(s, default_shard, now).map_err(Fallback::after_write)?,
+                    });
+                }
+                ns::write_full(
+                    pool,
+                    &notif,
+                    &plan,
+                    "SubmissionComment",
+                    ev.comment_id,
+                    Some(ev.root_account_id),
+                    &email,
+                    &summaries,
+                    &[],
+                    &stream,
+                    now,
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn simple_comment_html(text: &str) -> String {
+    if text.contains('<') {
+        text.to_string()
+    } else {
+        format!("<p>{}</p>", html_escape(text).replace('\n', "<br/>"))
+    }
 }
