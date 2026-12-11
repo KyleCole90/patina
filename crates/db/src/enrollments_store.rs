@@ -682,7 +682,9 @@ pub async fn section_has_delete_side_effects(pool: &PgPool, section_id: i64) -> 
            EXISTS (SELECT 1 FROM public.enrollments WHERE course_section_id = $1 AND workflow_state <> 'deleted' AND type <> 'StudentViewEnrollment')
            OR EXISTS (SELECT 1 FROM public.assignment_overrides WHERE set_type = 'CourseSection' AND set_id = $1 AND workflow_state <> 'deleted')
            OR EXISTS (SELECT 1 FROM public.discussion_topic_section_visibilities WHERE course_section_id = $1 AND workflow_state <> 'deleted')
-           OR EXISTS (SELECT 1 FROM public.gradebook_filters WHERE course_id = (SELECT course_id FROM public.course_sections WHERE id = $1))",
+           -- `remove_from_gradebook_filters` clears a gradebook setting filtering by the section
+           OR EXISTS (SELECT 1 FROM public.user_preference_values
+                      WHERE key = 'gradebook_settings' AND value LIKE '%' || $1::text || '%')",
     )
     .bind(section_id)
     .fetch_one(pool)

@@ -564,9 +564,9 @@ async fn single_user_action(
     } else if let Some(sis) = clean_uid.strip_prefix("sis_user_id:") {
         let pool = call.ctx.app.db.default_pool();
         match cdb::user_ids_by_sis_user_id(pool, call.ctx.domain_root_account.id, sis).await?.as_slice() {
-            [id] => *id,
+            // the unique `(sis_user_id, account_id)` index allows one user
+            [id, ..] => *id,
             [] => return Ok(call.error(ApiError::NotFound)),
-            _ => return Err(Fallback("courses#user ambiguous sis_user_id")),
         }
     } else {
         let pool = call.ctx.app.db.default_pool();

@@ -486,6 +486,16 @@ pub async fn load_ar_enrollment(
     .await
 }
 
+/// `course_sections.active.each`: no ORDER BY, so the scan's physical order.
+pub async fn active_section_ids_scan_order(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.course_sections WHERE course_id = $1 AND workflow_state = 'active' ORDER BY ctid",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_test_student_for_course(
     pool: &PgPool,
@@ -505,16 +515,19 @@ pub async fn create_test_student_for_course(
 ) -> Result<i64, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let new_fake_id: i64 = sqlx::query_scalar(
+        // `User.new(name:)` outside `process_as_sis` sticks the changed
+        // sticky fields; the pseudonym's save adds its root account
         "INSERT INTO public.users (
-            name, short_name, sortable_name, workflow_state, uuid, lti_context_id,
-            preferences, root_account_ids, created_at, updated_at
-         ) VALUES ('Test Student', 'Test Student', 'Student, Test', 'registered', $1, $2,
-            E'---\\n:fake_student: true\\n', '{}'::bigint[], $3, $3)
+            name, sortable_name, workflow_state, uuid, lti_context_id,
+            preferences, root_account_ids, stuck_sis_fields, created_at, updated_at
+         ) VALUES ('Test Student', 'Student, Test', 'registered', $1, $2,
+            E'---\\n:fake_student: true\\n', ARRAY[$4]::bigint[], 'name,sortable_name', $3, $3)
          RETURNING id",
     )
     .bind(u_uuid)
     .bind(lti_id)
     .bind(now)
+    .bind(root_account_id)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -523,8 +536,8 @@ pub async fn create_test_student_for_course(
         "INSERT INTO public.pseudonyms (
             user_id, account_id, workflow_state, unique_id, unique_id_normalized,
             crypted_password, password_salt, persistence_token, single_access_token,
-            perishable_token, position, password_auto_generated, created_at, updated_at
-         ) VALUES ($1, $2, 'active', $3, $3, '', '', $4, $5, $6, 1, true, $7, $7)",
+            perishable_token, position, password_auto_generated, stuck_sis_fields, created_at, updated_at
+         ) VALUES ($1, $2, 'active', $3, $3, '', '', $4, $5, $6, 1, true, 'unique_id,workflow_state', $7, $7)",
     )
     .bind(new_fake_id)
     .bind(root_account_id)

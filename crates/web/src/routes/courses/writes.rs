@@ -4352,6 +4352,7 @@ pub async fn web_reset_content(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve_json(app, req, move |call| async move {
         english(&call, lang.as_deref()).await?;
         if call.ctx.login.is_none() {
@@ -4382,7 +4383,10 @@ pub async fn web_reset_content(
             return Ok(bad_request_msg(&call, "cannot reset_content on a blueprint or template course"));
         }
         match reset_course(&call, &course, me, "manual").await? {
-            Ok(new_id) => Ok(crate::redirect::found(&format!("{}/courses/{new_id}/settings", call.origin))),
+            Ok(new_id) => Ok(crate::routes::auth::login_redirect::cache_buster(
+                xhr,
+                crate::redirect::found(&format!("{}/courses/{new_id}/settings", call.origin)),
+            )),
             Err(res) => Ok(res),
         }
     })
@@ -4414,7 +4418,8 @@ async fn reset_course(
     if src.has_profile {
         return Err(Fallback("reset_content course profile"));
     }
-    if src.self_enrollment.unwrap_or(false) {
+    // the new course keeps the old code; only a missing one is generated
+    if src.self_enrollment.unwrap_or(false) && !src.has_self_enrollment_code {
         return Err(Fallback("reset_content set_self_enrollment_code"));
     }
     if src.group_weighting_scheme.as_deref() == Some("percent") {
@@ -4432,10 +4437,6 @@ async fn reset_course(
     }
     if src.settings.as_deref().is_some_and(|y| y.contains("course_format")) {
         return Err(Fallback("reset_content course_format"));
-    }
-    // the deleted save outside `process_as_sis` sticks `workflow_state`
-    if !src.stuck_sis_fields.as_deref().unwrap_or("").split(',').any(|f| f == "workflow_state") {
-        return Err(Fallback("reset_content stuck_sis_fields"));
     }
     let root = ContextRef::Account(course.root_account_id);
     for f in ["restrict_quantitative_data", "default_discussion_options", "horizon_course_setting", "horizon_learning_library_ms2"] {
@@ -4485,7 +4486,17 @@ async fn reset_course(
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
     // after commit: `User.touch_and_clear_cache_keys(user_ids, :enrollments)`
     let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
-    cdb::touch_users(&mut conn, &user_ids, now).await?;
+    cdb::touch_users(&mut conn, &user_ids, now).await.map_err(Fallback::after_write)?;
+    // the new course's `after_commit :update_cached_due_dates` (its
+    // `enrollment_term_id` changed from nil): `recompute_student_scores`,
+    // inline outside production. Its assignments stayed behind, so
+    // `SubmissionLifecycleManager.recompute_course` has nothing to do.
+    let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, new_id)
+        .await
+        .map_err(Fallback::after_write)?;
+    canvas_db::grade_calculator::recompute_final_score(pool, &students, new_id, now, Default::default())
+        .await
+        .map_err(Fallback::after_write)?;
     Ok(Ok(new_id))
 }
 

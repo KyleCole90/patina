@@ -100,5 +100,11 @@ pub(super) async fn transition(ctx: &Ctx, course: &CourseFull, enrollment_id: i6
     estore::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, &state, start, until, false, now).await?;
     estore::touch_user(&mut *tx, e.user_id, now).await?;
     tx.commit().await?;
+    // `accept`: `Enrollment.recompute_final_score_in_singleton` (inline outside production)
+    if to == "active" && e.kind == "StudentEnrollment" {
+        canvas_db::grade_calculator::recompute_final_score(pool, &[e.user_id], course.id, now, Default::default())
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     Ok(())
 }

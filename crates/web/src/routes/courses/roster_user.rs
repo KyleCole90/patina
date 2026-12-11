@@ -110,14 +110,20 @@ struct UserRights {
     root_subset: bool,
 }
 
-async fn user_rights(req: &Req, shell: &Shell, cid: i64, target: i64) -> Result<UserRights, Fallback> {
+async fn user_rights(req: &Req, shell: &Shell, ctx: &CourseShell, target: i64) -> Result<UserRights, Fallback> {
+    let cid = ctx.course.id;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let facts = load(
         pool,
         &Scope {
             users: vec![UserId(me), UserId(target)],
-            accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
+            accounts: vec![
+                AccountId(shell.root.id),
+                AccountId(shell.site_admin),
+                AccountId(ctx.course.root_account_id),
+                AccountId(ctx.course.account_id),
+            ],
             courses: vec![CourseId(cid)],
         },
     )
@@ -259,7 +265,7 @@ pub(super) async fn page(
     if facts.any_user_services {
         return Err(Fallback("roster_user user services"));
     }
-    let rights = user_rights(&req, &shell, cid, target).await?;
+    let rights = user_rights(&req, &shell, &ctx, target).await?;
     if rights.read_profile && facts.target_has_entries {
         return Err(Fallback("roster_user recent messages"));
     }
@@ -729,7 +735,7 @@ async fn memberships(
                     e.id,
                 ));
             }
-            out.push_str("<div>");
+            out.push_str("<div>\n");
             if e.sis_batch_id.is_some() && !sis_admin {
                 out.push_str("<a href=\"#\" title=\"This enrollment was defined by the university, and can&#39;t be deleted\">Can&#39;t Delete</a>\n");
             } else {
@@ -978,7 +984,7 @@ async fn classic_view(
         ));
     } else if facts.target_has_been_student && facts.viewer_is_instructor && reports {
         right.push_str(&format!(
-            "<a href=\"{base}/users/{me}/teacher_activity/student/{target}\">\n<i class=\"icon-chat\" aria-hidden=\"true\"></i>\nInteractions Report\n</a>"
+            "<a href=\"{base}/users/{me}/teacher_activity/student/{target}\">\n<i class=\"icon-chat\" aria-hidden=\"true\"></i>\nInteractions Report\n</a>\n"
         ));
     }
     if ctx.can("read_reports") {

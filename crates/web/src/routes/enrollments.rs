@@ -636,7 +636,10 @@ pub(self) async fn local_id(call: &Call, raw: &str) -> Result<i64, Fallback> {
         return Ok(none);
     }
     let Some(id) = GlobalId::parse(raw) else {
-        return Err(Fallback("api_find with a non-numeric id"));
+        // `Api.sis_parse_id`: stripped digits are the id, anything else
+        // (`12abc`) the `none` relation; a SIS form the caller didn't read
+        // still falls back
+        return Ok(crate::api::find::plain_id(raw)?.unwrap_or(crate::api::find::NO_ROW));
     };
     let shard = canvas_db::default_shard_id(call.ctx.app.db.default_pool()).await?;
     if id.shard() != 0 && id.shard() != shard {

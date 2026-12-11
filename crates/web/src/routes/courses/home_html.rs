@@ -2545,7 +2545,7 @@ fn sortable_th(
     qp.insert("focus".to_string(), table.to_string());
     let qs = qp
         .into_iter()
-        .map(|(k, v)| format!("{k}={}", html_escape(&v)))
+        .map(|(k, v)| format!("{k}={}", html_escape(&crate::api::params::cgi_escape(&v))))
         .collect::<Vec<_>>()
         .join("&amp;");
     let aria_attr = aria_sort
@@ -2557,17 +2557,8 @@ fn sortable_th(
 }
 
 async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
-    if let Some((_, qs)) = req.fullpath.split_once('?') {
-        for pair in qs.split('&').filter(|s| !s.is_empty()) {
-            let key = pair.split('=').next().unwrap_or("");
-            if !matches!(
-                key,
-                "cc_sort" | "cc_order" | "pc_sort" | "pc_order" | "fc_sort" | "fc_order" | "focus"
-            ) {
-                return Err(Fallback("courses#index sort query params"));
-            }
-        }
-    }
+    // the HTML index reads only the sort params; the header links keep the
+    // permitted ones (`get_courses_params`), so any other param changes nothing
     for k in ["cc_sort", "pc_sort", "fc_sort"] {
         if req.params.get(k) == Some("accessibility") {
             return Err(Fallback("courses#index sort accessibility"));
@@ -3183,13 +3174,15 @@ async fn confirm_action_page(mut req: Req, raw_course: String, headers: axum::ht
         "conclude"
     };
     let event = req.params.get("event").filter(|s| !s.is_empty()).unwrap_or(default_ev);
-    let perm_name = match event {
-        "offer" | "claim" => "manage_courses_publish",
-        "conclude" | "complete" => "manage_courses_conclude",
-        "delete" | "undelete" => "delete",
-        _ => return Err(Fallback("confirm_action unknown event")),
+    // `permission_for_event`: any other event asks for `:nothing`, which no
+    // policy grants
+    let allowed = match event {
+        "offer" | "claim" => ctx.can("manage_courses_publish"),
+        "conclude" | "complete" => ctx.can("manage_courses_conclude"),
+        "delete" | "undelete" => ctx.can("delete"),
+        _ => false,
     };
-    if !ctx.can(perm_name) {
+    if !allowed {
         // `render_unauthorized_action`
         let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
         return crate::routes::groups_collab::pages::render_unauthorized_page(
@@ -3289,14 +3282,22 @@ async fn prior_users_page(mut req: Req, raw_course: String, headers: axum::http:
         .await;
     }
     let pool = req.ctx.app.db.default_pool();
-    if req.params.has("page") {
-        return Err(Fallback("prior_users page param"));
-    }
-    // more than one page would render `will_paginate` links
-    let users = cdb::course_prior_users(pool, cid, 21).await?;
-    if users.len() > 20 {
-        return Err(Fallback("prior_users more than one page"));
-    }
+    // `.paginate(page: params[:page], per_page: 20)`: a page that isn't a
+    // positive number, or one past the last, is `Folio::InvalidPage`
+    let total = cdb::course_prior_users_count(pool, cid).await?;
+    let pg = crate::api::paginate::Page::from_params(&req.params, 0)
+        .map(|p| crate::api::paginate::Page { per_page: 20, total, ..p })
+        .filter(|p| p.current == 1 || p.current <= p.last())
+        .ok_or_else(|| Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)))?;
+    let current = i64::try_from(pg.current).unwrap_or(i64::MAX);
+    let users = cdb::course_prior_users(pool, cid, 20, (current - 1) * 20).await?;
+    let defaults = [("context_id", cid.to_string()), ("context_type", "Course".to_string())];
+    let pagination = crate::page::will_paginate::render(
+        current,
+        i64::try_from(pg.last()).unwrap_or(i64::MAX),
+        |p| crate::page::will_paginate::href(&format!("/courses/{cid}/users/prior"), &req.params, &defaults, p),
+        None,
+    );
     let mut rows = String::new();
     for u in &users {
         let esc = crate::redirect::html_escape;
@@ -3328,7 +3329,8 @@ async fn prior_users_page(mut req: Req, raw_course: String, headers: axum::http:
     let th_total = html_escape(&crate::i18n::t(l, "table_headings.total", "Total", &[]));
     let back_lbl = html_escape(&crate::i18n::t(l, "context.prior_users.links.back_to_people", "Back to People", &[]));
     let content = format!(
-        "<h1>{h1}</h1>\n<table id=\"users\">\n  <thead>\n    <tr>\n      <th scope=\"col\">{th_name}</th>\n      <th scope=\"col\">{th_type}</th>\n      <th scope=\"col\">{th_total}</th>\n    </tr>\n  </thead>\n  <tbody>\n{rows}  </tbody>\n</table>"
+        "<h1>{h1}</h1>\n<table id=\"users\">\n  <thead>\n    <tr>\n      <th scope=\"col\">{th_name}</th>\n      <th scope=\"col\">{th_type}</th>\n      <th scope=\"col\">{th_total}</th>\n    </tr>\n  </thead>\n  <tbody>\n{rows}  </tbody>\n</table>{tail}",
+        tail = if pagination.is_empty() { String::new() } else { format!("\n{pagination}") },
     );
     let right = format!(
         "<a href=\"/courses/{cid}/users\" class=\"btn button-sidebar-wide\">\n  <i class=\"icon-arrow-left\"></i>\n  {back_lbl}\n</a>"
@@ -3369,7 +3371,7 @@ async fn course_user_services_page(mut req: Req, raw_course: String, headers: ax
     };
     let ctx = CourseShell::load(&req, &shell, cid, &["read_roster"]).await?;
     if !ctx.can("read_roster") {
-        return Err(Fallback("roster_user_services not authorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
     }
     let pool = req.ctx.app.db.default_pool();
     if cdb::course_has_user_services(pool, cid, shell.user.id).await? {

@@ -425,10 +425,10 @@ pub async fn api_users(call: Call, raw_id: String, lang: Option<String>) -> Outc
     };
 
     let page = Page::from_params(params, 0).ok_or(Fallback::INVALID_PAGE)?;
-    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page))
-        .map_err(|_| Fallback("sections#users page past i64"))?;
-    let mut ids = if search_empty {
-        Vec::new()
+    // a page past i64 rows is past the end: Postgres' largest OFFSET reads none
+    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page)).unwrap_or(i64::MAX);
+    let (ids, total) = if search_empty {
+        (Vec::new(), 0)
     } else {
         canvas_db::courses_rows::section_users_page(
             pool,
@@ -444,15 +444,13 @@ pub async fn api_users(call: Call, raw_id: String, lang: Option<String>) -> Outc
                 search_sis: false,
                 search_email: false,
                 collation: crate::api::locale::collation("en"),
-                limit: page.per_page + 1,
+                limit: page.per_page,
                 offset,
             },
         )
         .await?
     };
-    let has_next = ids.len() as i64 > page.per_page;
-    ids.truncate(page.per_page as usize);
-    let link = crate::routes::courses::links(&call, &format!("/api/v1/sections/{raw_id}/users"), &page, has_next);
+    let link = crate::routes::courses::links_total(&call, &format!("/api/v1/sections/{raw_id}/users"), &page, total);
 
     let includes = ruby_array(params, "include").unwrap_or_default();
     let excludes = ruby_array(params, "exclude").unwrap_or_default();
@@ -1139,7 +1137,11 @@ pub async fn destroy(
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
     let deleted = store::soft_delete_section(&mut *tx, section.id, now).await?;
-    store::touch_course(&mut *tx, course.id, now).await?;
+    // `@context.touch`: the course under `/courses/:course_id`; on
+    // `/api/v1/sections/:id` the context is the section, already touched
+    if raw_course.is_some() {
+        store::touch_course(&mut *tx, course.id, now).await?;
+    }
     tx.commit().await?;
 
     let mut res = if html {
@@ -1880,11 +1882,6 @@ pub async fn web_show_html(
     let Some(section_id) = crate::api::find::plain_id(&raw_id)? else {
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     };
-    // the page itself is only checked against Rails for plain ids (` 1` renders differently)
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(&raw_course) || !digits(&raw_id) {
-        return Err(Fallback("sections#show non-plain id"));
-    }
     let ctx = CourseShell::load(&req, &shell, course_id, SECTION_SHOW_RIGHTS).await?;
     ctx.utc_only(&shell)?;
     // `sections/show` in the page's locale (scope `sections.show`)

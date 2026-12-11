@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     api_find_account, api_find_term, check_english, format_iso8601_opt, is_root_account,
-    strip_json_suffix, unauthorized_with_no_cache,
+    unauthorized_with_no_cache,
 };
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::page::{self, AccountShell, Crumb, Page as HtmlPage, Req, Shell};
@@ -288,12 +288,26 @@ pub async fn api_index(call: Call, raw_account: String, lang: Option<String>) ->
     Ok(api::with_link(call.json(json!({"enrollment_terms": items})), &link))
 }
 
+/// The term id in the route's last segment: an `/api/v1` route keeps every
+/// dot but a final `.json`; the web route splits off `(.:format)`, and only
+/// `.json` (or none) is ported there.
+fn term_id(raw: &str, is_api: bool) -> Result<&str, Fallback> {
+    if is_api {
+        return api::format::api_id(raw);
+    }
+    match api::format::split(raw)? {
+        (id, api::format::Format::None) => Ok(id),
+        (id, api::format::Format::Other("json")) => Ok(id),
+        _ => Err(Fallback("terms web format suffix")),
+    }
+}
+
 pub async fn api_show(call: Call, raw_account: String, raw_id: String, lang: Option<String>) -> Outcome {
     let (account, read_sis, manage_sis) = match load_account_for_terms_api(&call, &raw_account, lang.as_deref()).await? {
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    let term = match api_find_term(&call, account.id, strip_json_suffix(&raw_id)?).await? {
+    let term = match api_find_term(&call, account.id, term_id(&raw_id, true)?).await? {
         Ok(t) => t,
         Err(res) => return Ok(res),
     };
@@ -539,7 +553,7 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
             Ok(v) => v,
             Err(res) => return Ok(res),
         };
-    let term = match api_find_term(&call, account.id, strip_json_suffix(&raw_id)?).await? {
+    let term = match api_find_term(&call, account.id, term_id(&raw_id, is_api)?).await? {
         Ok(t) if t.workflow_state != "deleted" => t,
         Ok(_) => return Ok(call.error(ApiError::NotFound)),
         Err(res) => return Ok(res),
@@ -745,7 +759,7 @@ pub async fn destroy(call: Call, raw_account: String, raw_id: String, is_api: bo
             Ok(v) => v,
             Err(res) => return Ok(res),
         };
-    let term = match api_find_term(&call, account.id, strip_json_suffix(&raw_id)?).await? {
+    let term = match api_find_term(&call, account.id, term_id(&raw_id, is_api)?).await? {
         Ok(t) => t,
         Err(res) => return Ok(res),
     };
@@ -1230,11 +1244,6 @@ pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Respons
     let Some(account_id) = crate::api::find::account_id(&req.ctx, &raw_account).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    if let Some(p) = req.params.get("page") {
-        if !p.is_empty() && p != "1" {
-            return Err(Fallback("terms_api#index paginated HTML"));
-        }
-    }
 
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
@@ -1261,13 +1270,15 @@ pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Respons
 
     let pool = req.ctx.app.db.default_pool();
     let term_name = req.params.get("term_name").filter(|s| !s.trim().is_empty());
-    let terms = store::list_active_terms_for_html(pool, account_id, term_name).await?;
-    if terms.len() > TERMS_HTML_PER_PAGE {
-        return Err(Fallback("terms_api#index multi-page HTML"));
-    }
+    let mut terms = store::list_active_terms_for_html(pool, account_id, term_name).await?;
+    // `@terms.paginate(per_page: PER_PAGE, page: params[:page])`: a page that
+    // isn't a positive number, or one past the last, is `Folio::InvalidPage`
+    let page = crate::api::paginate::Page::from_params(&req.params, terms.len())
+        .map(|p| crate::api::paginate::Page { per_page: TERMS_HTML_PER_PAGE as i64, ..p })
+        .filter(|p| p.current == 1 || p.current <= p.last())
+        .ok_or_else(|| Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Account", account_id, None)))?;
 
     // Look up default_enrollment_term (Rails' `default_enrollment_term` creates it if missing).
-    let mut terms = terms;
     let default_term_id = match terms
         .iter()
         .find(|t| t.name.as_deref() == Some("Default Term"))
@@ -1282,6 +1293,17 @@ pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Respons
             id
         }
     };
+    let page = crate::api::paginate::Page { total: terms.len() as i64, ..page };
+    let total_pages = i64::try_from(page.last()).unwrap_or(i64::MAX);
+    let current = i64::try_from(page.current).unwrap_or(i64::MAX);
+    let terms: Vec<_> = terms.drain(page.range()).collect();
+    let defaults = [("context_id", account_id.to_string()), ("context_type", "Account".to_string())];
+    let pagination = crate::page::will_paginate::render(
+        current,
+        total_pages,
+        |p| crate::page::will_paginate::href(&format!("/accounts/{account_id}/terms"), &req.params, &defaults, p),
+        None,
+    );
 
     let term_ids: Vec<i64> = terms.iter().map(|t| t.id).collect();
     let overrides_all = store::term_overrides(pool, &term_ids).await?;
@@ -1410,13 +1432,15 @@ pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Respons
             style=\"display: none\"\n\
          >&nbsp;</a>\n"
     ));
+    if !pagination.is_empty() {
+        content.push_str(&format!("\n\n    {pagination}\n"));
+    }
 
     let page_spec = ctx.page(HtmlPage {
-        title: Some(crate::i18n::t(
-            l,
-            "terms_api.index.page_title",
-            "%{account} Terms",
-            &[("account", &account_name)],
+        // `provide :page_title do %>\n  <%= t ... %>\n<% end %>`
+        title: Some(format!(
+            "  {}\n",
+            crate::i18n::t(l, "terms_api.index.page_title", "%{account} Terms", &[("account", &account_name)])
         )),
         js_bundles: vec!["terms_index"],
         css_bundles: vec!["terms"],

@@ -36,6 +36,7 @@ use crate::page::error_pages::ErrorAt;
 use crate::page::nav::Crumb;
 use crate::page::{self, CourseShell, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
+use crate::routes::auth::login_redirect::cache_buster_after_action;
 use crate::routes::auth::session_cookie::{SessionHash, clean_return_to};
 use crate::routes::courses::settings::random_uuid;
 use crate::routes::courses::{
@@ -217,6 +218,8 @@ pub async fn student_view(
     req: Request,
 ) -> Response {
     let is_get = req.method() == axum::http::Method::GET;
+    // `request.xhr?` skips the `cache_buster` after_action
+    let xhr = crate::routes::inbox::is_xhr(&req);
     let lang = accept_language(&req);
     let headers = req.headers().clone();
     let (parts, body) = req.into_parts();
@@ -225,6 +228,7 @@ pub async fn student_view(
         student_view_action(call, course_id, None, headers, lang, is_get)
     })
     .await;
+    let res = cache_buster_after_action(xhr, res);
     crate::routes::files::render_unauthorized_marker(app, again, res).await
 }
 
@@ -234,6 +238,8 @@ pub async fn student_view_with_redirect(
     req: Request,
 ) -> Response {
     let is_get = req.method() == axum::http::Method::GET;
+    // `request.xhr?` skips the `cache_buster` after_action
+    let xhr = crate::routes::inbox::is_xhr(&req);
     let lang = accept_language(&req);
     let headers = req.headers().clone();
     let (parts, body) = req.into_parts();
@@ -242,6 +248,7 @@ pub async fn student_view_with_redirect(
         student_view_action(call, course_id, Some(redir), headers, lang, is_get)
     })
     .await;
+    let res = cache_buster_after_action(xhr, res);
     crate::routes::files::render_unauthorized_marker(app, again, res).await
 }
 
@@ -251,10 +258,9 @@ pub async fn leave_student_view(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    api::serve_json(app, req, move |call| {
-        leave_student_view_action(call, headers)
-    })
-    .await
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let res = api::serve_json(app, req, move |call| leave_student_view_action(call, headers)).await;
+    cache_buster_after_action(xhr, res)
 }
 
 pub async fn reset_test_student(
@@ -264,10 +270,9 @@ pub async fn reset_test_student(
 ) -> Response {
     let lang = accept_language(&req);
     let headers = req.headers().clone();
-    api::serve_json(app, req, move |call| {
-        reset_test_student_action(call, course_id, lang, headers)
-    })
-    .await
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let res = api::serve_json(app, req, move |call| reset_test_student_action(call, course_id, lang, headers)).await;
+    cache_buster_after_action(xhr, res)
 }
 
 /// `POST /courses/:id/test_student` with `_method=delete` (Rack::MethodOverride).
@@ -278,7 +283,8 @@ pub async fn post_reset_test_student(
 ) -> Response {
     let lang = accept_language(&req);
     let headers = req.headers().clone();
-    api::serve_json(app, req, move |call| async move {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let res = api::serve_json(app, req, move |call| async move {
         if call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("delete")) {
             reset_test_student_action(call, course_id, lang, headers).await
         } else {
@@ -286,7 +292,8 @@ pub async fn post_reset_test_student(
             Err(Fallback::method_override_or_no_route(call.params.get("_method")))
         }
     })
-    .await
+    .await;
+    cache_buster_after_action(xhr, res)
 }
 
 pub async fn enrollment_invitation(
@@ -296,10 +303,9 @@ pub async fn enrollment_invitation(
 ) -> Response {
     let lang = accept_language(&req);
     let headers = req.headers().clone();
-    api::serve_json(app, req, move |call| {
-        enrollment_invitation_action(call, course_id, headers, lang)
-    })
-    .await
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let res = api::serve_json(app, req, move |call| enrollment_invitation_action(call, course_id, headers, lang)).await;
+    cache_buster_after_action(xhr, res)
 }
 
 pub async fn group_roster(
@@ -1303,7 +1309,9 @@ async fn roster_user_page(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let ctx = CourseShell::load(&req, &shell, cid, super::roster_user::RIGHTS).await?;
+    // `get_context` finds the course under any root account; the page reads
+    // `@domain_root_account` and the course's own root only where Rails does.
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, super::roster_user::RIGHTS).await?;
     if !ctx.can("read_roster") {
         // `authorized_action(@context, @current_user, :read_roster)`, before any `js_env`
         return crate::routes::discussions::pages::render_course_unauthorized(
@@ -1333,7 +1341,12 @@ async fn roster_user_page(
         )
         .await;
     }
-    let uid: i64 = raw_id.parse().map_err(|_| Fallback("roster_user id past i64"))?;
+    // `where(user_id:)`: an id on another shard matches no enrollment, and
+    // one past i64 raises `ActiveModel::RangeError`
+    // (after `get_context`: the 500 page is in the course)
+    crate::after_write::note_error_at(ErrorAt { student_view: true, ..ErrorAt::new("Course", cid, None) });
+    let uid = crate::api::find::plain_id(&raw_id)?.unwrap_or(crate::api::find::NO_ROW);
+    crate::after_write::take_error_at();
     super::roster_user::page(req, shell, ctx, uid, &headers).await
 }
 
@@ -1854,11 +1867,7 @@ pub(crate) async fn ensure_test_student(
             else {
                 return Err(Fallback("create test student role missing"));
             };
-            let active_secs: Vec<i64> = estore::active_sections_for_course(pool, course.id)
-                .await?
-                .into_iter()
-                .map(|s| s.id)
-                .collect();
+            let active_secs = sdb::active_section_ids_scan_order(pool, course.id).await?;
             let u_uuid = random_uuid();
             let lti_id = random_uuid();
             let p_tok = random_uuid();
@@ -1899,17 +1908,19 @@ async fn student_view_action(
     redirect_to_referer_path: Option<String>,
     headers: HeaderMap,
     lang: Option<String>,
-    is_get: bool,
+    mut is_get: bool,
 ) -> Outcome {
-    // Rack::MethodOverride: the masquerade bar's "Leave Student View" link
-    // posts `_method=delete`, which Rails routes to leave_student_view,
-    // while "View as Student" posts `_method=post`.
-    if let Some(m) = call.params.get("_method") {
-        if m.eq_ignore_ascii_case("delete") {
-            return leave_student_view_action(call, headers).await;
-        }
-        if !m.eq_ignore_ascii_case("post") {
-            return Err(Fallback("courses#student_view _method override"));
+    // Rack::MethodOverride on a POST: the masquerade bar's "Leave Student
+    // View" link posts `_method=delete`, which Rails routes to
+    // leave_student_view (only without `/:redirect_to_referer`), while "View
+    // as Student" posts `_method=post`. GET and HEAD reach the GET route; the
+    // other verbs match no route, and an unknown one stays a POST.
+    if !is_get && let Some(m) = call.params.get("_method") {
+        match m.to_ascii_uppercase().as_str() {
+            "DELETE" if redirect_to_referer_path.is_none() => return leave_student_view_action(call, headers).await,
+            "GET" | "HEAD" => is_get = true,
+            "DELETE" | "PUT" | "PATCH" | "OPTIONS" | "LINK" | "UNLINK" => return Err(Fallback::NO_ROUTE),
+            _ => {}
         }
     }
     english(&call, lang.as_deref()).await?;
@@ -1982,16 +1993,6 @@ async fn student_view_action(
     };
     let mut res = crate::redirect::found(&target);
     res.headers_mut().append(header::SET_COOKIE, sess_cookie);
-    if is_get {
-        res.headers_mut().insert(
-            header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("no-store"),
-        );
-        res.headers_mut().insert(
-            header::PRAGMA,
-            axum::http::HeaderValue::from_static("no-cache"),
-        );
-    }
     Ok(res)
 }
 
@@ -1999,6 +2000,8 @@ async fn leave_student_view_action(call: Call, headers: HeaderMap) -> Outcome {
     if call.ctx.login.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);
     }
+    // no `get_context`: no `@context_enrollment` activity
+    call.ctx.skip_context_enrollment();
     let cookie_key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(cookie_key, &headers, now_ts);
@@ -2038,11 +2041,17 @@ async fn reset_test_student_action(
     let login = call.ctx.login.as_ref().expect("require_user");
     // `@current_user.fake_student?`, as this course's test student
     // (`@context.student_view_student` is the one destroyed)
+    // not a fake student: the action does nothing, and the implicit render
+    // of a non-GET request with no template is `head :no_content`
+    if !crate::auth::is_fake_student(pool, login.user.id).await? {
+        return Ok(axum::response::IntoResponse::into_response(StatusCode::NO_CONTENT));
+    }
     let Some(real) = login.real.as_ref().map(|r| r.user.id) else {
         return Err(Fallback("courses#reset_test_student not in student view"));
     };
     let fake = login.user.id;
     if cdb::existing_test_student_id(pool, course.id).await? != Some(fake) {
+        // another course's test student: Rails resets (and makes) this one's
         return Err(Fallback("courses#reset_test_student not in student view"));
     }
     // `authorized_action(@context, @real_current_user, :use_student_view)`
@@ -2168,11 +2177,12 @@ async fn enrollment_invitation_action(
         // `redirect_back_or_to`: a same-host referer, else the course
         // (read before the transition writes)
         let course_url = format!("{}/courses/{}", call.origin, course.id);
-        let target = match headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
-            None => course_url,
-            Some(r) if r == call.origin || r.starts_with(&format!("{}/", call.origin)) => r.to_string(),
+        let target = match crate::redirect::back_or(&headers, &call.origin, course_url) {
+            Some(t) => t,
+            // `redirect_to ""` is the request's own origin
+            None if headers.get(header::REFERER).is_some_and(|v| v.is_empty()) => call.origin.clone(),
             // write-safety: the reject branch's transition never reaches here
-            Some(_) => return Err(Fallback("enrollment_invitation cross-host referer")),
+            None => return Err(Fallback("enrollment_invitation non-text referer")),
         };
         // write-safety: the reject branch's transition never reaches here
         super::invitation::transition(&call.ctx, &course, p.enrollment.id, "active").await?;
@@ -2272,9 +2282,9 @@ pub(super) fn user_services_page_in(l: &str, prefix: &str) -> Page {
 </style>\n\
 <h1>{h1}</h1>\n\
 <a href=\"/profile/settings\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n\
-<p>{p1}</p>\n\
-<p>{p2}</p>\n\
-<p><a href=\"/profile/settings#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> {link_btn}</a></p>"
+<p>\n  {p1}\n</p>\n\
+  <p>\n    {p2}\n  </p>\n\
+  <p>\n    <a href=\"/profile/settings#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> {link_btn}</a>\n  </p>\n"
     );
     Page {
         title: Some(crate::i18n::t(

@@ -5717,6 +5717,7 @@ pub struct ResetSource {
     pub name: Option<String>,
     pub course_code: Option<String>,
     pub self_enrollment: Option<bool>,
+    pub has_self_enrollment_code: bool,
     pub group_weighting_scheme: Option<String>,
     pub license: Option<String>,
     pub settings: Option<String>,
@@ -5733,8 +5734,8 @@ pub struct ResetSource {
 
 pub async fn reset_source(pool: &PgPool, course_id: i64, chain_ids: &[i64]) -> Result<Option<ResetSource>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT c.name, c.course_code, c.self_enrollment, c.group_weighting_scheme, c.license,
-                c.settings, c.stuck_sis_fields, c.default_wiki_editing_roles,
+        "SELECT c.name, c.course_code, c.self_enrollment, c.self_enrollment_code IS NOT NULL AS has_self_enrollment_code,
+                c.group_weighting_scheme, c.license, c.settings, c.stuck_sis_fields, c.default_wiki_editing_roles,
                 EXISTS (SELECT 1 FROM public.enrollments e WHERE e.course_id = c.id
                           AND e.workflow_state <> 'deleted'
                           AND e.type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment')) AS has_admins,
@@ -5858,7 +5859,18 @@ pub async fn reset_course_content(
     .bind(&user_ids)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("UPDATE public.courses SET replacement_course_id = $2, workflow_state = 'deleted', updated_at = $3 WHERE id = $1")
+    // the last `save!` runs outside `process_as_sis`: `set_sis_stickiness`
+    // sticks the changed `workflow_state`, rewriting the list sorted
+    sqlx::query(
+        "UPDATE public.courses SET replacement_course_id = $2, workflow_state = 'deleted', updated_at = $3,
+           stuck_sis_fields = CASE
+             WHEN 'workflow_state' = ANY(string_to_array(COALESCE(stuck_sis_fields, ''), ',')) THEN stuck_sis_fields
+             ELSE (SELECT string_agg(f, ',' ORDER BY f COLLATE \"C\")
+                   FROM (SELECT DISTINCT f FROM unnest(string_to_array(COALESCE(stuck_sis_fields, ''), ',')
+                         || ARRAY['workflow_state']) f WHERE f <> '') s)
+           END
+         WHERE id = $1",
+    )
         .bind(old_id)
         .bind(new_id)
         .bind(now)
@@ -5883,7 +5895,7 @@ const STUDENT_TYPE_RANK: &str = "CASE e.type WHEN 'StudentEnrollment' THEN 0 WHE
      WHEN 'TaEnrollment' THEN 2 WHEN 'DesignerEnrollment' THEN 3 WHEN 'StudentViewEnrollment' THEN 4 \
      WHEN 'ObserverEnrollment' THEN 5 ELSE 6 END";
 
-pub async fn course_prior_users(pool: &PgPool, course_id: i64, limit: i64) -> Result<Vec<PriorUserRow>, sqlx::Error> {
+pub async fn course_prior_users(pool: &PgPool, course_id: i64, limit: i64, offset: i64) -> Result<Vec<PriorUserRow>, sqlx::Error> {
     let sql = format!(
         "WITH top AS (
            SELECT DISTINCT ON (e.user_id) e.user_id, e.id, e.type, {STUDENT_TYPE_RANK} AS rank
@@ -5896,9 +5908,9 @@ pub async fn course_prior_users(pool: &PgPool, course_id: i64, limit: i64) -> Re
                   WHERE s.enrollment_id = top.id AND s.course_score AND s.workflow_state <> 'deleted' LIMIT 1) AS final_score
          FROM top JOIN public.users u ON u.id = top.user_id
          ORDER BY top.rank, u.sortable_name COLLATE \"public\".\"und-u-kn-true\", u.id
-         LIMIT $2"
+         LIMIT $2 OFFSET $3"
     );
-    sqlx::query_as(&sql).bind(course_id).bind(limit).fetch_all(pool).await
+    sqlx::query_as(&sql).bind(course_id).bind(limit).bind(offset).fetch_all(pool).await
 }
 
 /// `Course#set_concluded_assignments_grading_standard`: letter grade and GPA
@@ -6595,11 +6607,12 @@ pub struct SectionUsersQuery<'a> {
     pub offset: i64,
 }
 
-/// `UserSearch.scope_for` / `UserSearch.for_user_in_context` for a `CourseSection`.
+/// `UserSearch.scope_for` / `UserSearch.for_user_in_context` for a `CourseSection`:
+/// one page of user ids and the total count `Api.paginate` reads.
 pub async fn section_users_page(
     pool: &PgPool,
     q: &SectionUsersQuery<'_>,
-) -> Result<Vec<i64>, sqlx::Error> {
+) -> Result<(Vec<i64>, i64), sqlx::Error> {
     let inactive_clause = if q.include_inactive {
         ""
     } else {
@@ -6612,7 +6625,7 @@ pub async fn section_users_page(
     };
     let coll = q.collation;
     let sql = format!(
-        "SELECT u.id FROM public.users u
+        "WITH m AS (SELECT u.id, u.sortable_name FROM public.users u
          WHERE EXISTS (
            SELECT 1 FROM public.enrollments e
            WHERE e.user_id = u.id
@@ -6639,11 +6652,12 @@ pub async fn section_users_page(
              WHERE cc.user_id = u.id AND cc.workflow_state IN ('active', 'unconfirmed')
                AND cc.path_type = 'email' AND LOWER(cc.path) LIKE $3
            ))
-         ))
-         ORDER BY (u.sortable_name COLLATE public.\"{coll}\") ASC, u.id ASC
-         LIMIT $9 OFFSET $10"
+         )))
+         SELECT (SELECT COUNT(*) FROM m),
+                ARRAY(SELECT id FROM m ORDER BY (sortable_name COLLATE public.\"{coll}\") ASC, id ASC
+                      LIMIT $9 OFFSET $10)"
     );
-    sqlx::query_scalar(&sql)
+    let (total, ids): (i64, Vec<i64>) = sqlx::query_as(&sql)
         .bind(q.section_id)
         .bind(q.types)
         .bind(q.search_pattern)
@@ -6654,6 +6668,7 @@ pub async fn section_users_page(
         .bind(q.root_account_id)
         .bind(q.limit)
         .bind(q.offset)
-        .fetch_all(pool)
-        .await
+        .fetch_one(pool)
+        .await?;
+    Ok((ids, total))
 }

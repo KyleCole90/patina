@@ -426,11 +426,19 @@ async fn users(State(app): State<AppState>, Path(course): Path<String>, req: Req
         // `User#pronouns` translates the three built-in pronouns
         let (parts, body) = res.into_parts();
         let bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(|_| Fallback("users body"))?;
-        let text = String::from_utf8_lossy(&bytes);
-        if ["She/Her", "He/Him", "They/Them"].iter().any(|p| text.contains(&format!("\"pronouns\":\"{p}\""))) {
-            return Err(Fallback("course locale pronouns"));
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        let l = locale.as_deref().unwrap_or("en");
+        for p in ["She/Her", "He/Him", "They/Them"] {
+            let from = format!("\"pronouns\":\"{p}\"");
+            if text.contains(&from) {
+                // a name holding this text serializes its quotes escaped, so only the key matches
+                let to = crate::api::json::escape_html_entities(&Value::from(crate::i18n::t_inferred(l, p, &[])).to_string());
+                text = text.replace(&from, &format!("\"pronouns\":{to}"));
+            }
         }
-        Ok(Response::from_parts(parts, axum::body::Body::from(bytes)))
+        let (mut parts, body) = (parts, axum::body::Body::from(text));
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        Ok(Response::from_parts(parts, body))
     })
     .await
 }
@@ -1066,8 +1074,8 @@ async fn users_action(call: Call, raw: String, lang: Option<String>, wins: bool)
         }
     }
 
-    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page))
-        .map_err(|_| Fallback("users page past i64"))?;
+    // a page past i64 rows is past the end: Postgres' largest OFFSET reads none
+    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page)).unwrap_or(i64::MAX);
     let mut ids = if search_empty_result {
         vec![]
     } else {
@@ -1269,6 +1277,18 @@ async fn log_roster_access(call: &Call, course: &db::Course) -> Result<(), Fallb
 /// The `Link` header for an ordinal page with no total (`total_entries:
 /// nil`): folio knows the last page only once there is no next one.
 pub(crate) fn links(call: &Call, path: &str, page: &Page, has_next: bool) -> String {
+    let next = has_next.then(|| page.current + 1);
+    links_with(call, path, page, next, next.is_none().then_some(page.current))
+}
+
+/// `Api.paginate` with the total counted: `last` is the last page (at least
+/// 1), and `next` only before it.
+pub(crate) fn links_total(call: &Call, path: &str, page: &Page, total: i64) -> String {
+    let pages = i128::from(total.max(1) + page.per_page - 1) / i128::from(page.per_page);
+    links_with(call, path, page, (page.current < pages).then(|| page.current + 1), Some(pages))
+}
+
+fn links_with(call: &Call, path: &str, page: &Page, next: Option<i128>, last: Option<i128>) -> String {
     let mut base = format!("{}{path}?", call.origin);
     let query = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
     if !query.is_empty() {
@@ -1276,8 +1296,8 @@ pub(crate) fn links(call: &Call, path: &str, page: &Page, has_next: bool) -> Str
         base.push('&');
     }
     let rels = [
-        ("next", has_next.then(|| page.current + 1)),
-        ("last", (!has_next).then_some(page.current)),
+        ("next", next),
+        ("last", last),
         ("prev", (page.current > 1).then(|| page.current - 1)),
         ("current", Some(page.current)),
         ("first", Some(1)),
