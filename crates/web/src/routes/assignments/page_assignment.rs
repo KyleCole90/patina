@@ -86,9 +86,6 @@ pub(super) async fn prepare(call: &Call, course: &canvas_db::serializer_rows::Co
         return fb("learning_object_dates page mastery paths course state");
     }
     let has_students = canvas_db::assignments_store::course_has_student_enrollments(pool, course.id).await?;
-    if has_students && (!call.ctx.app.test_mode || canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[-1]).await?) {
-        return fb("learning_object_dates page mastery paths SLM");
-    }
     Ok(Prep { title: page.title.clone().unwrap_or_default(), wiki_id, page_id, has_students, deprioritize })
 }
 
@@ -110,9 +107,26 @@ pub(super) async fn create(call: &Call, course: &canvas_db::serializer_rows::Cou
     super::api_crud::write_create_versions(pool, super::api_crud::CreateCaller::Rest, asg_id, now).await?;
     canvas_db::assignments_store::create_default_post_policy(pool, course.id, asg_id, course.root_account_id, now).await?;
     canvas_db::assignments_store::mark_course_progressions_outdated(pool, course.id).await?;
-    if prep.has_students {
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(pool, course.id, course.root_account_id, &[asg_id], prep.deprioritize, now)
-            .await?;
+    // `update_cached_due_dates` on a new record: inline in test mode
+    // (`delay_if_production`), queued otherwise
+    if prep.has_students && call.ctx.app.test_mode {
+        super::slm::recompute(
+            pool,
+            &super::slm::SlmRun {
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                assignment_ids: &[asg_id],
+                update_grades: true,
+                deprioritize_nonactive: prep.deprioritize,
+                checkpoints: false,
+                executing_user: None,
+                late_policy: true,
+            },
+            now,
+        )
+        .await?;
+    } else if prep.has_students {
+        super::enqueue_slm_recompute(pool, course.id, vec![asg_id], true, None, "rust:learning_object_dates#page_assignment", now).await?;
     }
     Ok(asg_id)
 }

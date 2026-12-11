@@ -61,9 +61,6 @@ pub(crate) async fn duplicate_assignment_in(
     }
     let has_students = canvas_db::assignments_store::course_has_student_enrollments(pool, course_id).await?;
     let deprioritize = if has_students && call.ctx.app.test_mode {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &[-1]).await? {
-            return Err(Fallback("assignment duplicate test_mode sync SLM edge case"));
-        }
         let gscope = canvas_policy::enrollment_facts::GroupScope {
             courses: vec![canvas_policy::ids::CourseId(course_id)],
             ..Default::default()
@@ -179,7 +176,23 @@ pub(crate) async fn duplicate_assignment_in(
     }
     // `update_cached_due_dates` on a new record
     if has_students && call.ctx.app.test_mode {
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(pool, course_id, root_account_id, &recompute, deprioritize, now).await?;
+        for aid in &recompute {
+            super::slm::recompute(
+                pool,
+                &super::slm::SlmRun {
+                    course_id,
+                    root_account_id,
+                    assignment_ids: std::slice::from_ref(aid),
+                    update_grades: true,
+                    deprioritize_nonactive: deprioritize,
+                    checkpoints: false,
+                    executing_user: None,
+                    late_policy: true,
+                },
+                now,
+            )
+            .await?;
+        }
     } else if has_students {
         super::enqueue_slm_recompute(pool, course_id, recompute, false, call.ctx.login.as_ref().map(|l| l.user.id), "rust:assignment#duplicate", now).await?;
     }

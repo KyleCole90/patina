@@ -1314,6 +1314,10 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         return Ok(res);
     }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
+    // the inline recompute's `LatePolicyApplicator` on a new record isn't ported
+    if has_students && call.ctx.app.test_mode && canvas_db::assignment_slm::late_policy_enabled(pool, course.id).await? {
+        return Err(Fallback("assignment create late policy"));
+    }
 
     // Account settings that enforce due_date / name_length.
     let (sis_require_due_date, sis_max_name_len) =
@@ -1946,9 +1950,6 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         None
     };
     let create_deprioritize_nonactive = if has_students && call.ctx.app.test_mode {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[-1]).await? {
-            return Err(Fallback("assignment create test_mode sync SLM edge case"));
-        }
         let gscope = GroupScope { courses: vec![CourseId(course.id)], ..GroupScope::default() };
         let mut perm = CwPerm::load(&call, &gscope, &CourseworkScope::default()).await?;
         perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
@@ -2235,18 +2236,28 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     if bare {
         // the topic's sync save doesn't recompute submissions
     } else if has_students && call.ctx.app.test_mode {
-        // `delay_if_production` runs inline in test mode
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(
-            pool,
-            course.id,
-            course.root_account_id,
-            &slm_ids,
-            create_deprioritize_nonactive,
-            now,
-        )
-        .await?;
-        if moderation_create.is_some() {
-            super::moderation::create_selections(pool, new_id, now).await?;
+        // `delay_if_production` runs inline in test mode. The REST create runs
+        // `SubmissionLifecycleManager.recompute(assignment, update_grades:
+        // calc_grades, executing_user: user)` for the assignment and its peer
+        // review sub assignment; a topic's assignment, its `after_save` recompute.
+        let rest = matches!(caller, CreateCaller::Rest);
+        let calc_grades = !rest || call.params.value("calculate_grades").is_none_or(super::param_to_bool);
+        for aid in &slm_ids {
+            super::slm::recompute(
+                pool,
+                &super::slm::SlmRun {
+                    course_id: course.id,
+                    root_account_id: course.root_account_id,
+                    assignment_ids: std::slice::from_ref(aid),
+                    update_grades: calc_grades,
+                    deprioritize_nonactive: create_deprioritize_nonactive,
+                    checkpoints: false,
+                    executing_user: if rest { me } else { None },
+                    late_policy: true,
+                },
+                now,
+            )
+            .await?;
         }
     } else if has_students {
         super::enqueue_slm_recompute(
@@ -2550,8 +2561,41 @@ async fn update_action_as(
     if other_submittables {
         return Err(Fallback("assignment update linked submittable or module tag"));
     }
-    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("assignment update grading periods"));
+    // `grading_periods_allow_submittable_update?`: `update_api_assignment`'s first check
+    let grading_periods = store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?;
+    // `constrained_by_grading_periods?`
+    let mut gp_constrained = false;
+    if grading_periods {
+        let admin = perm
+            .ask(|p| {
+                p.facts.courses.get(&CourseId(course.id)).is_some_and(|c| {
+                    me.is_some_and(|u| {
+                        crate::routes::speedgrader::common::course_account_membership_allows(p, c, UserId(u), None)
+                    })
+                })
+            })
+            .await?;
+        let was = super::grading_periods::Was {
+            submission_types: existing.submission_types.as_deref(),
+            due_at: existing.due_at,
+            only_visible_to_overrides: existing.only_visible_to_overrides,
+        };
+        if let Some(res) = super::grading_periods::allow_update(
+            &call,
+            course.id,
+            super::grading_periods::UpdateParams {
+                only_visible_to_overrides: ap.get("only_visible_to_overrides"),
+                due_at: ap.contains_key("due_at").then(|| ap.get("due_at")),
+            },
+            &was,
+            true,
+            admin,
+            &zone,
+            now,
+        ).await? {
+            return Ok(res);
+        }
+        gp_constrained = !admin;
     }
     // planned with the new values, before the save
     let notifications_exist = store::any_notifications_exist(pool).await?;
@@ -2658,11 +2702,14 @@ async fn update_action_as(
         }
         _ => existing.grading_standard_id,
     };
-    // `needs_to_update_submissions?` regrades graded submissions when the standard changes
-    if new_grading_standard_id != existing.grading_standard_id
-        && store::course_has_graded_submissions(pool, course.id).await?
+    // `needs_to_update_submissions?`: `update_student_submissions` regrades graded
+    // submissions when the points, grading type or standard change
+    if (new_grading_standard_id != existing.grading_standard_id
+        || new_points != existing.points_possible
+        || new_grading_type != existing.grading_type.as_deref().unwrap_or("points"))
+        && store::assignment_has_graded_submissions(pool, asg_id).await?
     {
-        return Err(Fallback("assignment update grading_standard graded submissions"));
+        return Err(Fallback("assignment update regrades graded submissions"));
     }
 
     // `update_api_assignment` skips the key when `group_category_deleted_with_submissions?`
@@ -2957,14 +3004,6 @@ async fn update_action_as(
 
     // Lifecycle check: recompute SubmissionLifecycleManager + Course#recompute_student_scores
     // (inline in test_mode, Ruby jobs otherwise).
-    if (moderation.is_some() || existing.moderated_grading || new_anonymous_grading)
-        && (new_due != existing.due_at || overrides_affected > 0 || new_only_visible != existing.only_visible_to_overrides)
-        && (has_students || has_subs)
-        && call.ctx.app.test_mode
-    {
-        // SLM records per-submission `due_at` audit events on auditable assignments
-        return Err(Fallback("assignment moderated grading with date changes"));
-    }
     let lifecycle_changed = moderation.is_some()
         || new_due != existing.due_at
         || new_unlock != existing.unlock_at
@@ -2990,9 +3029,6 @@ async fn update_action_as(
     // `delay_if_production` work: inline in test mode, as a job otherwise.
     let inline_slm = call.ctx.app.test_mode && needs_slm;
     let (deprioritize_nonactive, checkpoints_enabled) = if inline_slm {
-        if canvas_db::modules_rows::slm_blockers_with_checkpoints(pool, course.id, &[asg_id]).await? {
-            return Err(Fallback("assignment update test_mode sync SLM edge case"));
-        }
         let dep = perm
             .ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?;
@@ -3256,9 +3292,6 @@ async fn update_action_as(
         if inline_slm {
             deprioritize_nonactive
         } else {
-            if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[-1]).await? {
-                return Err(Fallback("assignment update test_mode sync SLM edge case"));
-            }
             perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
                 .await?
         }
@@ -3273,6 +3306,7 @@ async fn update_action_as(
     let new_hide = ap.get("hide_in_gradebook").map(param_to_bool).unwrap_or(existing.hide_in_gradebook);
     // `before_validation` clears an ungradeable assignment's points
     let gradeable = !matches!(new_sub_types.as_str(), "not_graded" | "wiki_page");
+    let assigned_points = new_points;
     let new_points = new_points.filter(|_| gradeable);
     invalid.points(new_points, existing.points_possible, true);
     invalid.hide_in_gradebook(new_hide, new_omit, new_points);
@@ -3462,7 +3496,8 @@ async fn update_action_as(
         ),
         None => None,
     };
-    let auditable_update = moderation.is_some() || became_anonymous || existing.anonymous_grading || anon_changed;
+    let auditable_update =
+        moderation.is_some() || became_anonymous || existing.anonymous_grading || existing.moderated_grading || anon_changed;
     let audited_before = if auditable_update {
         Some(super::moderation::audited(pool, asg_id).await?)
     } else {
@@ -3525,6 +3560,72 @@ async fn update_action_as(
     if new_workflow_state != existing.workflow_state {
         mc_changed.push("workflow_state");
     }
+    // `assignment_editable_fields_valid?`: a constrained user's changes to a
+    // gradeable assignment due in a closed grading period, before the save's validations
+    // `in_closed_grading_period?` is asked (and memoized) before the gradeable check
+    let pre_in_closed = if gp_constrained {
+        Some(
+            !canvas_db::serializer_assignment_rows::assignments_in_closed_grading_period(pool, course.id, &[asg_id], now)
+                .await?
+                .is_empty(),
+        )
+    } else {
+        None
+    };
+    let was_gradeable = !matches!(existing.submission_types.as_deref().unwrap_or("none"), "not_graded" | "wiki_page");
+    if pre_in_closed == Some(true) && (gradeable || was_gradeable) {
+        let changed: [(&str, bool); 30] = [
+            ("title", new_title != existing.title.as_deref().unwrap_or("")),
+            ("description", new_description != existing.description),
+            ("assignment_group_id", new_group_id != existing.assignment_group_id),
+            ("position", new_position != existing.position),
+            ("points_possible", assigned_points != existing.points_possible),
+            ("grading_type", new_grading_type != existing.grading_type.as_deref().unwrap_or("points")),
+            ("grading_standard_id", new_grading_standard_id != existing.grading_standard_id),
+            ("submission_types", new_sub_types != existing.submission_types.as_deref().unwrap_or("none")),
+            ("workflow_state", new_workflow_state != existing.workflow_state),
+            ("due_at", new_due != existing.due_at),
+            ("unlock_at", new_unlock != existing.unlock_at),
+            ("lock_at", new_lock != existing.lock_at),
+            ("only_visible_to_overrides", new_only_visible != existing.only_visible_to_overrides),
+            ("omit_from_final_grade", new_omit != existing.omit_from_final_grade),
+            ("hide_in_gradebook", new_hide != existing.hide_in_gradebook),
+            ("post_to_sis", new_post_to_sis != existing.post_to_sis),
+            ("peer_reviews", new_peer_reviews != existing.peer_reviews),
+            ("automatic_peer_reviews", new_automatic_peer_reviews != existing.automatic_peer_reviews),
+            ("peer_review_count", new_peer_review_count != existing.peer_review_count),
+            ("peer_reviews_due_at", new_peer_reviews_due_at != existing.peer_reviews_due_at),
+            ("intra_group_peer_reviews", new_intra_group_peer_reviews != existing.intra_group_peer_reviews),
+            ("anonymous_peer_reviews", new_anonymous_peer_reviews != existing.anonymous_peer_reviews),
+            ("group_category_id", new_group_category_id != existing.group_category_id),
+            ("grade_group_students_individually", new_grade_group_indiv != existing.grade_group_students_individually),
+            ("allowed_attempts", effective_allowed_attempts != existing.allowed_attempts),
+            ("allowed_extensions", new_allowed_extensions != existing.allowed_extensions),
+            ("important_dates", new_important_dates != existing.important_dates),
+            ("sis_source_id", new_sis_source_id != existing.sis_source_id),
+            ("integration_id", new_integration_id != existing.integration_id),
+            ("anonymous_grading", anon_changed),
+        ];
+        // columns whose change isn't modeled here
+        if moderation.is_some()
+            || ldb_settings.is_some()
+            || new_ab_guid.is_some()
+            || new_integration_data != existing.integration_data
+            || new_anon_instr_ann.is_some()
+            || new_freeze_on_copy.is_some()
+            || new_suppress_from_gradebook.is_some()
+            || tool_tag_write.is_some()
+        {
+            return Err(Fallback("assignment update in a closed grading period"));
+        }
+        let changed: Vec<&str> = changed.iter().filter(|c| c.1).map(|c| c.0).collect();
+        if let Some(body) = super::grading_periods::closed_period_field_errors(pool, &changed).await? {
+            if !api_update || !matches!(caller, UpdateCaller::Rest) {
+                return Err(Fallback("discussions topic assignment update in a closed grading period"));
+            }
+            return Ok(call.enc.render(StatusCode::BAD_REQUEST, body));
+        }
+    }
     let restricted = crate::master_courses::check_child_write_restrictions(
         pool,
         asg_mid.as_deref(),
@@ -3541,6 +3642,15 @@ async fn update_action_as(
             return Err(Fallback("discussions topic assignment update validation errors"));
         }
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, invalid.render(true)));
+    }
+    // `update_api_assignment_with_overrides`: `grading_periods_allow_assignment_overrides_batch_update?`
+    if gp_constrained {
+        if let Some(plan) = &ov_plan {
+            let periods = canvas_db::quizzes_store::course_grading_periods(pool, course.id).await?;
+            if let Some(msg) = plan.closed_grading_period_error(pool, &periods, now).await? {
+                return Ok(super::grading_periods::forbidden(&call, "due_at", msg));
+            }
+        }
     }
     if let Some(err) = pr_err {
         match err {
@@ -3937,15 +4047,34 @@ async fn update_action_as(
         || new_hide != existing.hide_in_gradebook
         || new_only_visible != existing.only_visible_to_overrides
         || overrides_affected > 0;
+    // `update_grading_period_grades` (an `after_save`, so before the recompute below)
+    if grading_periods && new_due != existing.due_at {
+        let recomputes_anyway = new_points != existing.points_possible
+            || new_workflow_state != existing.workflow_state
+            || new_group_id != existing.assignment_group_id
+            || new_only_visible != existing.only_visible_to_overrides
+            || new_omit != existing.omit_from_final_grade
+            || ((new_grading_type != existing.grading_type.as_deref().unwrap_or("points")
+                || new_grading_standard_id != existing.grading_standard_id)
+                && store::assignment_has_graded_submissions(pool, asg_id).await.map_err(Fallback::after_write)?);
+        super::grading_periods::update_grading_period_grades(&call, course.id, existing.due_at, new_due, recomputes_anyway, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     if inline_slm {
-        canvas_db::modules_rows::recompute_slm_with_checkpoints(
+        // `SubmissionLifecycleManager.recompute(assignment, update_grades: true, executing_user: user)`
+        super::slm::recompute(
             pool,
-            course.id,
-            course.root_account_id,
-            &[asg_id],
-            true,
-            deprioritize_nonactive,
-            checkpoints_enabled,
+            &super::slm::SlmRun {
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                assignment_ids: &[asg_id],
+                update_grades: true,
+                deprioritize_nonactive,
+                checkpoints: checkpoints_enabled,
+                executing_user: me,
+                late_policy: true,
+            },
             now,
         )
         .await?;
@@ -3964,7 +4093,8 @@ async fn update_action_as(
     if needs_slm && grade_affecting && has_students {
         super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::AfterSave, now).await?;
     }
-    if moderation.is_some() && call.ctx.app.test_mode {
+    // the inline recompute made the selections
+    if moderation.is_some() && call.ctx.app.test_mode && !inline_slm {
         super::moderation::create_selections(pool, asg_id, now).await?;
     }
     // `update_submissions_later`: a points change saves every submission
@@ -3984,16 +4114,21 @@ async fn update_action_as(
     if let Some(sub_id) = pr_slm_id {
         if has_students {
             if call.ctx.app.test_mode {
-                canvas_db::modules_rows::recompute_slm_for_module_assignments(
+                super::slm::recompute(
                     pool,
-                    course.id,
-                    course.root_account_id,
-                    &[sub_id],
-                    pr_deprioritize_nonactive,
+                    &super::slm::SlmRun {
+                        course_id: course.id,
+                        root_account_id: course.root_account_id,
+                        assignment_ids: &[sub_id],
+                        update_grades: true,
+                        deprioritize_nonactive: pr_deprioritize_nonactive,
+                        checkpoints: false,
+                        executing_user: me,
+                        late_policy: true,
+                    },
                     now,
                 )
-                .await
-                .map_err(Fallback::after_write)?;
+                .await?;
             } else {
                 super::enqueue_slm_recompute(
                     pool,
@@ -4013,6 +4148,12 @@ async fn update_action_as(
     schedule_auto_peer_review(&call, course.id, asg_id, now).await?;
     let mut body = serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await.map_err(Fallback::after_write)?;
     echo_blank_external_data(&mut body, ap);
+    if let Some(closed) = pre_in_closed {
+        // `assignment_editable_fields_valid?` memoized `in_closed_grading_period?` before the save
+        if let Some(obj) = body.as_object_mut().filter(|o| o.contains_key("in_closed_grading_period")) {
+            obj.insert("in_closed_grading_period".into(), json!(closed));
+        }
+    }
     Ok(call.json(body))
 }
 
@@ -4868,9 +5009,6 @@ pub(crate) async fn prepare_quizzes2_assignment(call: &Call, course_id: i64, acc
     }
     let has_students = store::course_has_student_enrollments(pool, course_id).await?;
     let deprioritize = if has_students && call.ctx.app.test_mode {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &[-1]).await? {
-            return Err(Fallback("quizzes2 assignment SLM edge case"));
-        }
         let gscope = GroupScope { courses: vec![CourseId(course_id)], ..GroupScope::default() };
         let mut perm = CwPerm::load(call, &gscope, &CourseworkScope::default()).await?;
         perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
@@ -4940,12 +5078,19 @@ pub(crate) async fn create_quizzes2_assignment(call: &Call, prep: &Quizzes2Prep,
     store::create_default_post_policy(pool, a.course_id, new_id, a.root_account_id, now).await?;
     // `workflow_change_refresh_content_partication_counts` skips "migrating"
     if prep.has_students && call.ctx.app.test_mode {
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+        // `update_cached_due_dates`, outside `with_executing_user`
+        super::slm::recompute(
             pool,
-            a.course_id,
-            a.root_account_id,
-            &[new_id],
-            prep.deprioritize,
+            &super::slm::SlmRun {
+                course_id: a.course_id,
+                root_account_id: a.root_account_id,
+                assignment_ids: &[new_id],
+                update_grades: true,
+                deprioritize_nonactive: prep.deprioritize,
+                checkpoints: false,
+                executing_user: None,
+                late_policy: true,
+            },
             now,
         )
         .await?;

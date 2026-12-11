@@ -47,13 +47,10 @@ pub(crate) struct CheckpointOverride {
 }
 
 /// What would make the creator service do something the port doesn't:
-/// broadcasts (`checkpoints_created`), and the lifecycle manager's edge cases.
-pub(crate) async fn check_checkpoints_supported(pool: &canvas_db::PgPool, course_id: i64) -> Result<(), Fallback> {
+/// broadcasts (`checkpoints_created`).
+pub(crate) async fn check_checkpoints_supported(pool: &canvas_db::PgPool, _course_id: i64) -> Result<(), Fallback> {
     if canvas_db::graphql_wave7::has_any_notification(pool, &["Checkpoints Created"]).await? {
         return Err(Fallback("checkpoints created notification"));
-    }
-    if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &[-1]).await? {
-        return Err(Fallback("checkpoints SLM edge case"));
     }
     Ok(())
 }
@@ -333,6 +330,18 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
         tx.commit().await?;
         store::touch_assignment_group_of(pool, c.id, now).await?;
     }
+    // `update_grading_period_grades`
+    if due_changed {
+        let cmeta = store::course_write_meta(pool, course_id).await?;
+        if store::course_has_grading_periods(pool, course_id, cmeta.enrollment_term_id).await? {
+            let recomputes_anyway = points_changed
+                || ch.workflow_state.is_some()
+                || ch.only_visible_to_overrides.is_some();
+            super::grading_periods::update_grading_period_grades(call, course_id, c.due_at, due_at, recomputes_anyway, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+    }
     // `update_submissions_later`
     if points_changed && call.ctx.app.test_mode {
         let post_manually = store::assignment_post_manually(pool, course_id, c.id).await?;
@@ -387,14 +396,19 @@ async fn recompute_slm_for_checkpoint_call(
         let deprioritize = perm
             .ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?;
-        canvas_db::modules_rows::recompute_slm_with_checkpoints(
+        // a single-assignment recompute runs `LatePolicyApplicator.for_assignment`
+        super::slm::recompute(
             pool,
-            course_id,
-            root_account_id,
-            assignment_ids,
-            update_grades,
-            deprioritize,
-            create_sub_assignment_submissions,
+            &super::slm::SlmRun {
+                course_id,
+                root_account_id,
+                assignment_ids,
+                update_grades,
+                deprioritize_nonactive: deprioritize,
+                checkpoints: create_sub_assignment_submissions,
+                executing_user: None,
+                late_policy: true,
+            },
             now,
         )
         .await?;

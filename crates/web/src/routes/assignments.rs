@@ -22,6 +22,7 @@ mod overrides;
 mod page_assignment;
 mod pages;
 mod relock;
+mod slm;
 mod peer_assign;
 mod peer_review_crud;
 mod resource_links;
@@ -1105,7 +1106,8 @@ impl NewAssignmentSave {
         let has_students = canvas_db::assignments_store::course_has_student_enrollments(pool, course_id).await?;
         let mut deprioritize_nonactive = false;
         if has_students && call.ctx.app.test_mode {
-            if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &[-1]).await? {
+            // the inline recompute's `LatePolicyApplicator` on a new record isn't ported
+            if canvas_db::assignment_slm::late_policy_enabled(pool, course_id).await? {
                 return Err(Fallback(caller));
             }
             let scope = GroupScope { courses: vec![CourseId(course_id)], ..GroupScope::default() };
@@ -1138,12 +1140,19 @@ impl NewAssignmentSave {
             return Ok(());
         }
         if call.ctx.app.test_mode {
-            canvas_db::modules_rows::recompute_slm_for_module_assignments(
+            // `update_cached_due_dates`: `SubmissionLifecycleManager.recompute(self, update_grades: true)`
+            slm::recompute(
                 pool,
-                course_id,
-                root_account_id,
-                &[assignment_id],
-                self.deprioritize_nonactive,
+                &slm::SlmRun {
+                    course_id,
+                    root_account_id,
+                    assignment_ids: &[assignment_id],
+                    update_grades: true,
+                    deprioritize_nonactive: self.deprioritize_nonactive,
+                    checkpoints: false,
+                    executing_user: executing_user_id,
+                    late_policy: true,
+                },
                 now,
             )
             .await?;

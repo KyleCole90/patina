@@ -948,6 +948,99 @@ fn parse_sis_lookup(raw: &str, prefixes: &[(&str, &'static str)]) -> Option<(&'s
     None
 }
 
+/// `Assignment.due_dates_equal?`: the same up to the minute.
+fn due_dates_equal(a: Option<NaiveDateTime>, b: Option<NaiveDateTime>) -> bool {
+    a.map(|d| d.and_utc().timestamp().div_euclid(60)) == b.map(|d| d.and_utc().timestamp().div_euclid(60))
+}
+
+/// `AssignmentOverride`'s broadcast policy when `notify_change?`:
+/// `assignment_due_date_changed` to `applies_to_students`, each with the
+/// assignment `overridden_for` them, and `assignment_due_date_override_changed`
+/// to `applies_to_admins`. Planned before the save.
+pub(super) struct OverrideBroadcast {
+    students: Vec<i64>,
+    to_students: Option<crate::notifications::AssignmentBroadcast>,
+    to_admins: Option<crate::notifications::AssignmentBroadcast>,
+}
+
+/// `None` when no notification exists. `adhoc_students` is an ADHOC set after the save.
+pub(super) async fn plan_override_broadcast(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    set_type: &str,
+    set_id: Option<i64>,
+    adhoc_students: &[i64],
+    now: NaiveDateTime,
+) -> Result<Option<OverrideBroadcast>, Fallback> {
+    use canvas_db::assignment_slm as rcp;
+    use crate::notifications::{AssignmentNote, plan_assignment_override};
+    if !store::any_notifications_exist(pool).await? {
+        return Ok(None);
+    }
+    let students = match (set_type, set_id) {
+        ("ADHOC", _) => adhoc_students.to_vec(),
+        ("CourseSection", Some(id)) => rcp::participating_student_ids(pool, course_id, Some(id)).await?,
+        ("Course", _) => rcp::participating_student_ids(pool, course_id, None).await?,
+        ("Group", Some(id)) => canvas_db::notify_store::group_participants_with_observers(pool, id, None).await?,
+        _ => Vec::new(),
+    };
+    let admins = match (set_type, set_id) {
+        ("CourseSection", Some(id)) => rcp::section_participating_admin_ids(pool, course_id, id).await?,
+        _ => canvas_db::notify_store::course_participating_admin_ids(pool, course_id).await?,
+    };
+    let to_students =
+        plan_assignment_override(pool, AssignmentNote::DueDateChanged, course_id, root_account_id, &students, now).await?;
+    let to_admins =
+        plan_assignment_override(pool, AssignmentNote::OverrideDueDateChanged, course_id, root_account_id, &admins, now).await?;
+    Ok(Some(OverrideBroadcast { students, to_students, to_admins }))
+}
+
+/// The saved override a broadcast is about.
+pub(super) struct SavedOverride<'a> {
+    pub id: i64,
+    pub title: &'a str,
+    pub due_at: Option<NaiveDateTime>,
+}
+
+impl OverrideBroadcast {
+    /// After the save; errors answer Rails' 500.
+    pub(super) async fn send(
+        self,
+        call: &Call,
+        course_id: i64,
+        asg_id: i64,
+        asg_title: &str,
+        ov: &SavedOverride<'_>,
+        deprioritize: bool,
+        now: NaiveDateTime,
+    ) -> Result<(), Fallback> {
+        let pool = call.ctx.app.db.default_pool();
+        let base = crate::notifications::base_url(&call.ctx);
+        let msg = crate::notifications::AssignmentMsg {
+            course_id,
+            assignment_id: asg_id,
+            title: asg_title.to_string(),
+            due_at: ov.due_at,
+        };
+        if let Some(b) = self.to_students {
+            // `overridden_for(user).due_at`
+            let due: HashMap<i64, Option<NaiveDateTime>> =
+                canvas_db::modules_rows::effective_due_date_rows(pool, course_id, &[asg_id], &self.students, deprioritize)
+                    .await
+                    .map_err(Fallback::after_write)?
+                    .into_iter()
+                    .map(|r| (r.student_id, r.due_at))
+                    .collect();
+            b.with_due_by_user(due).from_override(ov.id).send(pool, &base, &msg, now).await.map_err(Fallback::after_write)?;
+        }
+        if let Some(b) = self.to_admins {
+            b.for_override(ov.id, ov.title.to_string()).send(pool, &base, &msg, now).await.map_err(Fallback::after_write)?;
+        }
+        Ok(())
+    }
+}
+
 fn override_may_notify(
     asg: &store::AssignmentWriteMeta,
     cmeta: &store::CourseWriteMeta,
@@ -1362,9 +1455,6 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     if asg.has_sub_assignments {
         return Err(Fallback("override create sub-assignments"));
     }
-    if override_may_notify(&asg, &cmeta, now) && store::any_notifications_exist(pool).await? {
-        return Err(Fallback("override create broadcast notifications"));
-    }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
     let only_vis_slm = asg.only_visible_to_overrides && has_students;
 
@@ -1408,14 +1498,24 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     if !model_errs.is_empty() {
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": model_errs })));
     }
+    // a new override's `notify_change?` (its workflow_state changed)
+    let broadcast = if override_may_notify(&asg, &cmeta, now) {
+        let adhoc = parsed.student_ids.clone().unwrap_or_default();
+        plan_override_broadcast(pool, course.id, course.root_account_id, &parsed.set_type, parsed.set_id, &adhoc, now).await?
+    } else {
+        None
+    };
+    let broadcast_deprioritize = if broadcast.is_some() {
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
+    } else {
+        false
+    };
 
     let relock_mods = super::relock::plan(&call, asg_id).await?;
     let due_subs_slm =
         parsed.due_at_overridden && store::assignment_has_any_submissions(pool, asg_id).await?;
     let test_inline = if call.ctx.app.test_mode && (only_vis_slm || due_subs_slm) {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await? {
-            return Err(Fallback("override create test_mode sync SLM edge case"));
-        }
         Some(
             perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
                 .await?,
@@ -1459,6 +1559,11 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     )
     .await?;
     version_override(pool, ov.id, None, &tz.zone, &parsed.precise(), now).await?;
+    if let Some(b) = broadcast {
+        let saved = SavedOverride { id: ov.id, title: &parsed.title, due_at };
+        let asg_title = asg.title.as_deref().unwrap_or("");
+        b.send(&call, course.id, asg_id, asg_title, &saved, broadcast_deprioritize, now).await?;
+    }
     if asg.workflow_state == "published" {
         if let Some(d) = due_at.filter(|d| *d > now) {
             canvas_db::checkpoint_writes::upsert_override_smart_alert(
@@ -1478,17 +1583,21 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     }
 
     if let Some(deprioritize) = test_inline {
-        canvas_db::modules_rows::recompute_slm_for_assignments(
+        super::slm::recompute(
             pool,
-            course.id,
-            course.root_account_id,
-            &[asg_id],
-            only_vis_slm,
-            deprioritize,
+            &super::slm::SlmRun {
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                assignment_ids: &[asg_id],
+                update_grades: only_vis_slm,
+                deprioritize_nonactive: deprioritize,
+                checkpoints: false,
+                executing_user: Some(me),
+                late_policy: true,
+            },
             now,
         )
-        .await
-        .map_err(Fallback::after_write)?;
+        .await?;
     } else if only_vis_slm || due_subs_slm {
         super::enqueue_slm_recompute(
             pool,
@@ -1637,19 +1746,24 @@ async fn update_action(
     let lock_at = parsed.lock_at_fm();
     let due_changed = parsed.due_at_overridden != existing_ov.due_at_overridden
         || (parsed.due_at_overridden && due_at != existing_ov.due_at);
-    if due_changed && override_may_notify(&asg, &cmeta, now) && store::any_notifications_exist(pool).await? {
-        return Err(Fallback("override update broadcast notifications"));
-    }
+    // `notify_change?`
+    let notify_change = parsed.due_at_overridden != existing_ov.due_at_overridden
+        || (parsed.due_at_overridden && !due_dates_equal(due_at, existing_ov.due_at));
+    let broadcast = if notify_change && override_may_notify(&asg, &cmeta, now) {
+        let adhoc = match &parsed.student_ids {
+            Some(ids) => ids.clone(),
+            None if existing_st == "ADHOC" => canvas_db::assignment_slm::override_student_ids(pool, ov_id).await?,
+            None => Vec::new(),
+        };
+        plan_override_broadcast(pool, course.id, course.root_account_id, existing_st, existing_ov.set_id, &adhoc, now).await?
+    } else {
+        None
+    };
     let relock_mods = super::relock::plan(&call, asg_id).await?;
     let needs_slm = (due_changed || parsed.student_ids.is_some())
         && store::assignment_has_any_submissions(pool, asg_id).await?;
     // test mode: `run_if_overrides_changed_later!` runs inline (`delay_if_production`)
     let test_inline = if call.ctx.app.test_mode {
-        if store::course_has_student_enrollments(pool, course.id).await?
-            && canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await?
-        {
-            return Err(Fallback("override update test_mode sync SLM edge case"));
-        }
         Some(
             perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
                 .await?,
@@ -1708,6 +1822,14 @@ async fn update_action(
     }
     upd_lead.extend(&DATES_LEAD[2..]);
     version_override(pool, ov_id, Some((&before, &upd_lead)), &tz.zone, &parsed.precise(), now).await?;
+    if let Some(b) = broadcast {
+        let deprioritize = perm
+            .ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await
+            .map_err(Fallback::after_write)?;
+        let saved = SavedOverride { id: ov_id, title: &parsed.title, due_at };
+        b.send(&call, course.id, asg_id, asg.title.as_deref().unwrap_or(""), &saved, deprioritize, now).await?;
+    }
     if asg.workflow_state == "published" {
         match due_at.filter(|d| *d > now) {
             Some(d) => {
@@ -1747,13 +1869,18 @@ async fn update_action(
     if let Some(deprioritize) = test_inline {
         if override_changed {
             // `SubmissionLifecycleManager.recompute(self, update_grades: only_visible_to_overrides?)`
-            canvas_db::modules_rows::recompute_slm_for_assignments(
+            super::slm::recompute(
                 pool,
-                course.id,
-                course.root_account_id,
-                &[asg_id],
-                asg.only_visible_to_overrides,
-                deprioritize,
+                &super::slm::SlmRun {
+                    course_id: course.id,
+                    root_account_id: course.root_account_id,
+                    assignment_ids: &[asg_id],
+                    update_grades: asg.only_visible_to_overrides,
+                    deprioritize_nonactive: deprioritize,
+                    checkpoints: false,
+                    executing_user: Some(me),
+                    late_policy: true,
+                },
                 now,
             )
             .await?;
@@ -1861,16 +1988,13 @@ async fn destroy_action(
     if !can_edit {
         return Ok(unauthorized(&call));
     }
-    let Some(mut body) = rendered_before else {
+    let Some(body) = rendered_before else {
         return Ok(call.error(ApiError::NotFound));
     };
 
     let relock_mods = super::relock::plan(&call, asg_id).await?;
     let has_subs = store::assignment_has_any_submissions(pool, asg_id).await?;
     let test_inline = if call.ctx.app.test_mode && has_subs {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await? {
-            return Err(Fallback("override destroy test_mode sync SLM edge case"));
-        }
         Some(
             perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
                 .await?,
@@ -1889,11 +2013,11 @@ async fn destroy_action(
     store::destroy_child_overrides(pool, ov_id, now).await?;
     const CHILD_DESTROY_LEAD: [&str; 5] = ["parent_override_id", "workflow_state", "assignment_version", "quiz_id", "title"];
     for (cid, cbefore) in &child_befores {
-        version_override(pool, *cid, Some((cbefore, &CHILD_DESTROY_LEAD)), &zone, &[], now).await?;
+        version_override(pool, *cid, Some((cbefore, destroy_lead(&CHILD_DESTROY_LEAD, cbefore))), &zone, &[], now).await?;
         canvas_db::checkpoint_writes::delete_override_smart_alert(pool, *cid).await?;
     }
     store::destroy_assignment_override(pool, ov_id, asg_id, now).await?;
-    version_override(pool, ov_id, Some((&before, &DESTROY_LEAD)), &zone, &[], now).await?;
+    version_override(pool, ov_id, Some((&before, destroy_lead(&DESTROY_LEAD, &before))), &zone, &[], now).await?;
     canvas_db::checkpoint_writes::delete_override_smart_alert(pool, ov_id).await?;
     if !relock_mods.is_empty() {
         super::relock::apply(&call, course.id, &relock_mods, None, now)
@@ -1901,17 +2025,22 @@ async fn destroy_action(
             .map_err(Fallback::after_write)?;
     }
     if let Some(deprioritize) = test_inline {
-        canvas_db::modules_rows::recompute_slm_for_assignments(
+        // `after_commit :update_cached_due_dates`, outside `with_executing_user`
+        super::slm::recompute(
             pool,
-            course.id,
-            course.root_account_id,
-            &[asg_id],
-            asg.only_visible_to_overrides,
-            deprioritize,
+            &super::slm::SlmRun {
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                assignment_ids: &[asg_id],
+                update_grades: asg.only_visible_to_overrides,
+                deprioritize_nonactive: deprioritize,
+                checkpoints: false,
+                executing_user: None,
+                late_policy: true,
+            },
             now,
         )
-        .await
-        .map_err(Fallback::after_write)?;
+        .await?;
     } else if has_subs {
         super::enqueue_slm_recompute(
             pool,
@@ -1924,13 +2053,7 @@ async fn destroy_action(
         )
         .await?;
     }
-    // After destroy in Rails, `assignment_override_students` are destroyed so
-    // `assignment_override_json(@override)` returns `student_ids: []` for ADHOC overrides.
-    if let Value::Object(ref mut m) = body {
-        if m.contains_key("student_ids") {
-            m.insert("student_ids".into(), Value::Array(vec![]));
-        }
-    }
+    // `find_assignment_override` preloaded the student ids before the destroy
     Ok(call.json(body))
 }
 
@@ -2147,9 +2270,12 @@ async fn batch_create_write(
         }
     }
     let may_notify = touched.iter().any(|aid| override_may_notify(&asgs[aid], &cmeta, now));
-    if may_notify && store::any_notifications_exist(pool).await? {
-        return Err(Fallback("override batch_create broadcast notifications"));
-    }
+    let broadcast_deprioritize = if may_notify {
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
+    } else {
+        false
+    };
     let mut slm: Vec<i64> = Vec::new();
     let mut relock_map: HashMap<i64, Vec<i64>> = HashMap::new();
     let has_students = store::course_has_student_enrollments(pool, course_id).await?;
@@ -2168,9 +2294,6 @@ async fn batch_create_write(
         }
     }
     let deprioritize = if call.ctx.app.test_mode && !slm.is_empty() {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &slm).await? {
-            return Err(Fallback("override batch_create test_mode sync SLM edge case"));
-        }
         perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?
     } else {
@@ -2214,6 +2337,18 @@ async fn batch_create_write(
         )
         .await?;
         version_override(pool, ov.id, None, &tz.zone, &parsed.precise(), now).await?;
+        // each save's broadcast, planned after the earlier saves' messages
+        if override_may_notify(asg, &cmeta, now) {
+            let adhoc = parsed.student_ids.clone().unwrap_or_default();
+            let planned_b =
+                plan_override_broadcast(pool, course_id, course_root_account_id, &parsed.set_type, parsed.set_id, &adhoc, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            if let Some(b) = planned_b {
+                let saved = SavedOverride { id: ov.id, title: &parsed.title, due_at };
+                b.send(call, course_id, *aid, asg.title.as_deref().unwrap_or(""), &saved, broadcast_deprioritize, now).await?;
+            }
+        }
         if asg.workflow_state == "published" {
             if let Some(d) = due_at.filter(|d| *d > now) {
                 canvas_db::checkpoint_writes::upsert_override_smart_alert(
@@ -2238,17 +2373,24 @@ async fn batch_create_write(
 
     for &aid in &slm {
         if call.ctx.app.test_mode {
-            canvas_db::modules_rows::recompute_slm_for_assignments(
+            // each override's `after_commit` recompute runs outside
+            // `with_executing_user`; `run_if_overrides_changed_later!` then finds
+            // nothing left to audit
+            super::slm::recompute(
                 pool,
-                course_id,
-                course_root_account_id,
-                &[aid],
-                asgs[&aid].only_visible_to_overrides,
-                deprioritize,
+                &super::slm::SlmRun {
+                    course_id,
+                    root_account_id: course_root_account_id,
+                    assignment_ids: &[aid],
+                    update_grades: asgs[&aid].only_visible_to_overrides,
+                    deprioritize_nonactive: deprioritize,
+                    checkpoints: false,
+                    executing_user: None,
+                    late_policy: true,
+                },
                 now,
             )
-            .await
-            .map_err(Fallback::after_write)?;
+            .await?;
         } else {
             super::enqueue_slm_recompute(
                 pool,
@@ -2440,9 +2582,12 @@ async fn batch_update_write(
     }
     let has_grading_periods = store::course_has_grading_periods(pool, course_id, cmeta.enrollment_term_id).await?;
     let may_notify = any_due_changed && touched.iter().any(|aid| override_may_notify(&asgs[aid], &cmeta, now));
-    if may_notify && store::any_notifications_exist(pool).await? {
-        return Err(Fallback("override batch_update broadcast notifications"));
-    }
+    let broadcast_deprioritize = if may_notify {
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
+    } else {
+        false
+    };
     let mut slm: Vec<i64> = Vec::new();
     let mut relock_map: HashMap<i64, Vec<i64>> = HashMap::new();
     for &aid in &touched {
@@ -2461,9 +2606,6 @@ async fn batch_update_write(
     // `run_if_overrides_changed!` (`delay_if_production`): inline in test mode.
     // Checked before the writes, so a fallback doesn't make Rails redo them.
     let deprioritize = if call.ctx.app.test_mode && !slm.is_empty() {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &slm).await? {
-            return Err(Fallback("override batch_update test_mode sync SLM edge case"));
-        }
         perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?
     } else {
@@ -2536,6 +2678,25 @@ async fn batch_update_write(
             },
         )
         .await?;
+        // `notify_change?`, each save's broadcast after the earlier saves' messages
+        let notify_change = parsed.due_at_overridden != existing_ov.due_at_overridden
+            || (parsed.due_at_overridden && !due_dates_equal(due_at, existing_ov.due_at));
+        if notify_change && override_may_notify(asg, &cmeta, now) {
+            let set_type = existing_ov.set_type.as_deref().unwrap_or("ADHOC");
+            let adhoc = if set_type == "ADHOC" {
+                canvas_db::assignment_slm::override_student_ids(pool, existing_ov.id).await.map_err(Fallback::after_write)?
+            } else {
+                Vec::new()
+            };
+            let planned_b =
+                plan_override_broadcast(pool, course_id, course_root_account_id, set_type, existing_ov.set_id, &adhoc, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            if let Some(b) = planned_b {
+                let saved = SavedOverride { id: existing_ov.id, title: &parsed.title, due_at };
+                b.send(call, course_id, *aid, asg.title.as_deref().unwrap_or(""), &saved, broadcast_deprioritize, now).await?;
+            }
+        }
         if asg.workflow_state == "published" {
             match due_at.filter(|d| *d > now) {
                 Some(d) => {
@@ -2565,17 +2726,24 @@ async fn batch_update_write(
 
     for &aid in &slm {
         if call.ctx.app.test_mode {
-            canvas_db::modules_rows::recompute_slm_for_assignments(
+            // each override's `after_commit` recompute runs outside
+            // `with_executing_user`; `run_if_overrides_changed_later!` then finds
+            // nothing left to audit
+            super::slm::recompute(
                 pool,
-                course_id,
-                course_root_account_id,
-                &[aid],
-                asgs[&aid].only_visible_to_overrides,
-                deprioritize,
+                &super::slm::SlmRun {
+                    course_id,
+                    root_account_id: course_root_account_id,
+                    assignment_ids: &[aid],
+                    update_grades: asgs[&aid].only_visible_to_overrides,
+                    deprioritize_nonactive: deprioritize,
+                    checkpoints: false,
+                    executing_user: None,
+                    late_policy: true,
+                },
                 now,
             )
-            .await
-            .map_err(Fallback::after_write)?;
+            .await?;
         } else {
             super::enqueue_slm_recompute(
                 pool,
@@ -2648,6 +2816,44 @@ impl PreparedOverrideSync {
 
     pub(crate) fn affected_count(&self) -> usize {
         self.to_delete.len() + self.to_update.len() + self.to_create.len()
+    }
+
+    /// `grading_periods_allow_assignment_overrides_batch_update?`'s refusal for
+    /// a user it constrains: the error message, or `None` when allowed.
+    pub(super) async fn closed_grading_period_error(
+        &self,
+        pool: &canvas_db::PgPool,
+        periods: &[canvas_db::quizzes_store::GradingPeriodRow],
+        now: NaiveDateTime,
+    ) -> Result<Option<&'static str>, Fallback> {
+        use crate::routes::quizzes::common::date_in_closed_grading_period as closed;
+        let assigned = |p: &ParsedOverrideInput| if p.due_at_overridden { p.due_at_fm() } else { None };
+        // `can_create_overrides?`
+        if self.to_create.iter().any(|p| closed(assigned(p), periods, now)) {
+            return Ok(Some("Cannot set override due date to a date within a closed grading period"));
+        }
+        // `can_update_overrides?`: those whose due date changes (`to_i`)
+        let secs = |d: Option<NaiveDateTime>| d.map_or(0, |d| d.and_utc().timestamp());
+        let changed: Vec<(Option<NaiveDateTime>, Option<NaiveDateTime>)> = self
+            .to_update
+            .iter()
+            .map(|(_, ex, p)| (ex.due_at, assigned(p)))
+            .filter(|(was, is)| secs(*was) != secs(*is))
+            .collect();
+        if changed.iter().any(|(was, _)| closed(*was, periods, now)) {
+            return Ok(Some("Cannot change the due date of an override in a closed grading period"));
+        }
+        if changed.iter().any(|(_, is)| closed(*is, periods, now)) {
+            return Ok(Some("Cannot change an override due date to a date within a closed grading period"));
+        }
+        // `can_delete_overrides?`
+        for id in &self.to_delete {
+            let due = canvas_db::assignment_slm::override_due_at(pool, *id).await?;
+            if closed(due, periods, now) {
+                return Ok(Some("Cannot delete an override with a due date within a closed grading period"));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) async fn planned_parent_overrides(
@@ -3057,7 +3263,8 @@ pub(super) async fn apply_sync_object_overrides(
         let before = override_attrs(pool, del_id).await?;
         store::destroy_child_overrides(pool, del_id, now).await?;
         store::destroy_override_and_peer_review_children(pool, del_id, now).await?;
-        saves.push(OverrideSave { id: del_id, before: Some((before, &DESTROY_LEAD[..])), zone: plan.zone.clone(), precise: vec![] });
+        let lead = destroy_lead(&DESTROY_LEAD, &before);
+        saves.push(OverrideSave { id: del_id, before: Some((before, lead)), zone: plan.zone.clone(), precise: vec![] });
     }
 
     for (ov_id, ex, parsed) in &plan.to_update {
@@ -3222,6 +3429,15 @@ pub(super) async fn write_override_versions(
 
 /// What `destroy` assigns before its save, in order.
 const DESTROY_LEAD: [&str; 6] = ["assignment_id", "set_type", "workflow_state", "assignment_version", "quiz_id", "title"];
+
+/// `default_values`' `set_title_if_needed` on a destroy assigns `title` unless
+/// an ADHOC override (its students already gone) keeps the title it has.
+fn destroy_lead<'a>(lead: &'a [&'static str], before: &av::RowAttrs) -> &'a [&'static str] {
+    use canvas_core::yaml::Value as Y;
+    let adhoc = matches!(before.get("set_type"), Some(Y::Str(t)) if t == "ADHOC");
+    let titled = matches!(before.get("title"), Some(Y::Str(_)));
+    if adhoc && titled { &lead[..lead.len() - 1] } else { lead }
+}
 
 /// What `interpret_assignment_override_data` assigns, in order.
 const DATES_LEAD: [&str; 10] = [

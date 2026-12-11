@@ -448,18 +448,12 @@ async fn duplicate_action(
     {
         return Err(Fallback("assignments_api#duplicate blueprint retry"));
     }
-    if old.moderated_grading || old.anonymous_grading {
-        return Err(Fallback("assignments_api#duplicate audit event"));
-    }
     let is_horizon = super::api_crud::course_feature_enabled(&call, course.id, "horizon_course").await?;
     if store::duplicate_unsupported(pool, asg_id).await?.is_some() {
         return Err(Fallback("assignments_api#duplicate unsupported side tables"));
     }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
     let deprioritize = if has_students && call.ctx.app.test_mode {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[-1]).await? {
-            return Err(Fallback("assignments_api#duplicate test_mode sync SLM edge case"));
-        }
         let gscope2 = GroupScope {
             courses: vec![CourseId(course.id)],
             ..Default::default()
@@ -516,29 +510,52 @@ async fn duplicate_action(
         )
         .await?;
     }
-    store::create_default_post_policy(pool, course.id, new_id, course.root_account_id, now).await?;
+    if old.moderated_grading || old.anonymous_grading {
+        // `updating_user` is set: `create_assignment_created_audit_event!`, then
+        // `ensure_manual_posting_if_anonymous` / `_if_moderated`
+        super::moderation::apply_audit_and_policy(pool, course.id, new_id, me, None, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    } else {
+        store::create_default_post_policy(pool, course.id, new_id, course.root_account_id, now).await?;
+    }
+    let auditable_copy = old.moderated_grading || old.anonymous_grading;
+    if !auditable_copy {
+        // `insert_at`'s save is the only one that changes anything
+        store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
+    }
     let attrs1 = av::load_attrs(pool, new_id)
         .await
         .map_err(crate::api::Fallback::after_write)?;
     let mut tx = pool.begin().await?;
     av::insert_version(&mut tx, new_id, &attrs1.new_record_version_yaml(), now).await?;
     tx.commit().await?;
-    // Rails' `new_assignment.save!` after `insert_at` populates `lti_context_id` and records v2.
-    store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
-    let attrs2 = av::load_attrs(pool, new_id)
-        .await
-        .map_err(crate::api::Fallback::after_write)?;
-    let mut tx = pool.begin().await?;
-    av::insert_version(&mut tx, new_id, &attrs2.version_yaml(&[]), now).await?;
-    tx.commit().await?;
+    if auditable_copy {
+        // the manual post policy leaves `new_assignment.save!` a change:
+        // it populates `lti_context_id` and records v2
+        store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
+        let attrs2 = av::load_attrs(pool, new_id)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
+        let mut tx = pool.begin().await?;
+        av::insert_version(&mut tx, new_id, &attrs2.version_yaml(&[]), now).await?;
+        tx.commit().await?;
+    }
     store::touch_assignment_group_of(pool, new_id, now).await?;
     if has_students && call.ctx.app.test_mode {
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+        // `update_cached_due_dates` on the new record
+        super::slm::recompute(
             pool,
-            course.id,
-            course.root_account_id,
-            &[new_id],
-            deprioritize,
+            &super::slm::SlmRun {
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                assignment_ids: &[new_id],
+                update_grades: true,
+                deprioritize_nonactive: deprioritize,
+                checkpoints: false,
+                executing_user: None,
+                late_policy: true,
+            },
             now,
         )
         .await?;
@@ -1884,10 +1901,6 @@ async fn publish_or_unpublish_quizzes_action(
         store::course_has_student_enrollments(pool, course.id).await?
     };
     let deprioritize = if has_students && call.ctx.app.test_mode {
-        let aids: Vec<i64> = matched.iter().map(|a| a.id).collect();
-        if canvas_db::modules_rows::slm_blockers_with_checkpoints(pool, course.id, &aids).await? {
-            return Err(Fallback("assignments quiz publish SLM edge case"));
-        }
         let gscope2 = GroupScope {
             courses: vec![CourseId(course.id)],
             ..Default::default()
@@ -1936,12 +1949,19 @@ async fn publish_or_unpublish_quizzes_action(
         tx.commit().await?;
         store::touch_assignment_group_of(pool, a.id, now).await?;
         if has_students && call.ctx.app.test_mode {
-            canvas_db::modules_rows::recompute_slm_for_module_assignments(
+            // `publish!`/`unpublish!`: `update_cached_due_dates`
+            super::slm::recompute(
                 pool,
-                course.id,
-                course.root_account_id,
-                &[a.id],
-                deprioritize,
+                &super::slm::SlmRun {
+                    course_id: course.id,
+                    root_account_id: course.root_account_id,
+                    assignment_ids: &[a.id],
+                    update_grades: true,
+                    deprioritize_nonactive: deprioritize,
+                    checkpoints: false,
+                    executing_user: None,
+                    late_policy: true,
+                },
                 now,
             )
             .await?;

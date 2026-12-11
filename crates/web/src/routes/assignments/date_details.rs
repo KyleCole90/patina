@@ -1417,9 +1417,7 @@ async fn update_assignment_inner(
         super::api_crud::course_feature_enabled(call, course.id, "peer_review_allocation_and_grading").await?;
     let allow_peer_review_param =
         existing.peer_reviews && peer_review_flag && has_non_null_param("peer_review");
-    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("learning_object_dates update assignment grading periods"));
-    }
+    let grading_periods = store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?;
     if lod_blueprint_date_lock_blocks(
         call,
         pool,
@@ -1435,6 +1433,32 @@ async fn update_assignment_inner(
     // `update_api_assignment`: `fancy_midnight`, `infer_all_day` and
     // `time_zone_edited` read `Time.zone`
     let (zone, zone_name) = super::assignment_zone(call).await?;
+    // `update_api_assignment`'s first check: `grading_periods_allow_submittable_update?`
+    let mut gp_constrained = false;
+    if grading_periods {
+        let admin = perm
+            .ask(|p| {
+                p.facts.courses.get(&CourseId(course.id)).is_some_and(|c| {
+                    me.is_some_and(|u| {
+                        crate::routes::speedgrader::common::course_account_membership_allows(p, c, UserId(u), None)
+                    })
+                })
+            })
+            .await?;
+        let was = super::grading_periods::Was {
+            submission_types: existing.submission_types.as_deref(),
+            due_at: existing.due_at,
+            only_visible_to_overrides: existing.only_visible_to_overrides,
+        };
+        let params = super::grading_periods::UpdateParams {
+            only_visible_to_overrides: call.params.value("only_visible_to_overrides"),
+            due_at: call.params.has("due_at").then(|| call.params.value("due_at")),
+        };
+        if let Some(res) = super::grading_periods::allow_update(call, course.id, params, &was, true, admin, &zone, now).await? {
+            return Ok((res, None, None));
+        }
+        gp_constrained = !admin;
+    }
     // `update_parameters_valid?`'s `assignment_dates_valid?` (the keys
     // `object_update_params` permits); `render json: assignment.errors`
     if let Some(errors) = super::invalid_assignment_dates(&call.params, &["due_at", "lock_at", "unlock_at"], &zone, now)? {
@@ -1467,6 +1491,24 @@ async fn update_assignment_inner(
     let unlock_mem = assigned(parse_dt("unlock_at", existing.unlock_at)?, existing.unlock_at, false);
     let lock_mem = assigned(parse_dt("lock_at", existing.lock_at)?, existing.lock_at, true);
     let (new_due, new_unlock, new_lock) = (due_mem.map(super::micros), unlock_mem.map(super::micros), lock_mem.map(super::micros));
+    // `assignment_editable_fields_valid?`: of the permitted dates, a constrained
+    // user can't move the availability of an assignment due in a closed grading period
+    let gradeable = !matches!(existing.submission_types.as_deref().unwrap_or("none"), "not_graded" | "wiki_page");
+    if gp_constrained
+        && gradeable
+        && !canvas_db::serializer_assignment_rows::assignments_in_closed_grading_period(pool, course.id, &[asg_id], now)
+            .await?
+            .is_empty()
+    {
+        let changed: Vec<&str> = [("unlock_at", new_unlock != existing.unlock_at), ("lock_at", new_lock != existing.lock_at)]
+            .into_iter()
+            .filter(|c| c.1)
+            .map(|c| c.0)
+            .collect();
+        if let Some(body) = super::grading_periods::closed_period_field_errors(pool, &changed).await? {
+            return Ok((call.enc.render(StatusCode::BAD_REQUEST, body), None, None));
+        }
+    }
     // `due_date_ok?` runs BEFORE `perform_batch_update_assignment_overrides` and is
     // skipped only when the assignment already has active overrides in DB.
     if super::api_crud::due_outside_availability(new_due, new_unlock, new_lock)
@@ -1524,6 +1566,15 @@ async fn update_assignment_inner(
         None
     };
     let overrides_affected = ov_plan.as_ref().map_or(0, |p| p.affected_count());
+    // `update_api_assignment_with_overrides`: `grading_periods_allow_assignment_overrides_batch_update?`
+    if gp_constrained {
+        if let Some(plan) = &ov_plan {
+            let periods = canvas_db::quizzes_store::course_grading_periods(pool, course.id).await?;
+            if let Some(msg) = plan.closed_grading_period_error(pool, &periods, now).await? {
+                return Ok((super::grading_periods::forbidden(call, "due_at", msg), None, None));
+            }
+        }
+    }
 
     let existing_pr_sub = if allow_peer_review_param {
         store::find_peer_review_sub_full(pool, asg_id).await?
@@ -1677,9 +1728,6 @@ async fn update_assignment_inner(
     let rails_slm = vis_changed || overrides_affected > 0 || new_due != existing.due_at;
     let inline_slm = needs_slm && call.ctx.app.test_mode && rails_slm;
     let deprioritize_nonactive = if inline_slm {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await? {
-            return Err(Fallback("date_details assignment test_mode sync SLM edge case"));
-        }
         perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?
     } else {
@@ -1695,6 +1743,12 @@ async fn update_assignment_inner(
         existing.all_day,
         existing.all_day_date,
     );
+    // `updating_user` is set: an auditable assignment's `create_assignment_updated_audit_event!`
+    let audited_before = if (existing.anonymous_grading || existing.moderated_grading) && me.is_some() {
+        Some(super::moderation::audited(pool, asg_id).await?)
+    } else {
+        None
+    };
     store::update_assignment_dates_only(
         pool,
         asg_id,
@@ -1709,6 +1763,15 @@ async fn update_assignment_inner(
     .await?;
     if due_given {
         store::set_assignment_time_zone_edited(pool, asg_id, &zone_name).await?;
+    }
+    if let Some(before) = &audited_before {
+        super::moderation::audit(pool, asg_id, me, Some(before), now).await.map_err(Fallback::after_write)?;
+    }
+    // `update_grading_period_grades`
+    if grading_periods && new_due != existing.due_at {
+        super::grading_periods::update_grading_period_grades(call, course.id, existing.due_at, new_due, vis_changed, now)
+            .await
+            .map_err(Fallback::after_write)?;
     }
     // `mark_module_progressions_outdated` when `update_cached_due_dates?`
     if new_due != existing.due_at || new_ov != existing.only_visible_to_overrides {
@@ -1828,12 +1891,19 @@ async fn update_assignment_inner(
     }
 
     if inline_slm {
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+        // `SubmissionLifecycleManager.recompute(assignment, update_grades: true, executing_user: user)`
+        super::slm::recompute(
             pool,
-            course.id,
-            course.root_account_id,
-            &[asg_id],
-            deprioritize_nonactive,
+            &super::slm::SlmRun {
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                assignment_ids: &[asg_id],
+                update_grades: true,
+                deprioritize_nonactive,
+                checkpoints: false,
+                executing_user: me,
+                late_policy: true,
+            },
             now,
         )
         .await?;
@@ -2435,11 +2505,6 @@ async fn update_quiz_action(
         None => false,
     };
     let quiz_deprioritize = if quiz_needs_slm && call.ctx.app.test_mode {
-        if let Some(aid) = quiz.assignment_id {
-            if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[aid]).await? {
-                return Err(Fallback("date_details quiz test_mode sync SLM edge case"));
-            }
-        }
         perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?
     } else {
@@ -2600,16 +2665,22 @@ async fn update_quiz_action(
         }
         if quiz_needs_slm {
             if call.ctx.app.test_mode {
-                canvas_db::modules_rows::recompute_slm_for_module_assignments(
+                // `SubmissionLifecycleManager.recompute(quiz.assignment, update_grades: true, executing_user: @current_user)`
+                super::slm::recompute(
                     pool,
-                    course.id,
-                    course.root_account_id,
-                    &[aid],
-                    quiz_deprioritize,
+                    &super::slm::SlmRun {
+                        course_id: course.id,
+                        root_account_id: course.root_account_id,
+                        assignment_ids: &[aid],
+                        update_grades: true,
+                        deprioritize_nonactive: quiz_deprioritize,
+                        checkpoints: false,
+                        executing_user: me,
+                        late_policy: true,
+                    },
                     now,
                 )
-                .await
-                .map_err(crate::api::Fallback::after_write)?;
+                .await?;
             } else {
                 super::enqueue_slm_recompute(
                     pool,
@@ -2652,9 +2723,6 @@ async fn run_convert_tag_overrides(
         && (store::course_has_student_enrollments(pool, course_id).await?
             || store::assignment_has_any_submissions(pool, object_id).await?);
     let deprioritize_nonactive = if needs_slm && call.ctx.app.test_mode {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &[object_id]).await? {
-            return Err(Fallback("convert_tag_overrides test_mode sync SLM edge case"));
-        }
         let gscope = GroupScope { courses: vec![CourseId(course_id)], ..Default::default() };
         let mut perm = CwPerm::load(call, &gscope, &CourseworkScope::default()).await?;
         perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
@@ -2714,12 +2782,20 @@ async fn run_convert_tag_overrides(
 
     if needs_slm {
         if call.ctx.app.test_mode {
-            canvas_db::modules_rows::recompute_slm_for_module_assignments(
+            // each converted override's `after_commit` recompute, outside `with_executing_user`
+            let checkpoints = super::slm::checkpoints(call, course_id, &[object_id]).await.map_err(Fallback::after_write)?;
+            super::slm::recompute(
                 pool,
-                course_id,
-                root_account_id,
-                &[object_id],
-                deprioritize_nonactive,
+                &super::slm::SlmRun {
+                    course_id,
+                    root_account_id,
+                    assignment_ids: &[object_id],
+                    update_grades: true,
+                    deprioritize_nonactive,
+                    checkpoints,
+                    executing_user: None,
+                    late_policy: true,
+                },
                 now,
             )
             .await?;

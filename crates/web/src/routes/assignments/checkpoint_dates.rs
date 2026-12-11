@@ -35,7 +35,6 @@ pub(super) async fn update_checkpointed_topic(
             "discussion_checkpoints feature flag must be enabled".to_string(),
         ));
     }
-    let cmeta = store::course_write_meta(pool, course.id).await?;
     let (zone, _) = super::assignment_zone(call).await?;
     if super::date_details::lod_blueprint_date_lock_blocks(
         call,
@@ -47,9 +46,6 @@ pub(super) async fn update_checkpointed_topic(
     .await?
     {
         return Ok(unauthorized(call));
-    }
-    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("learning_object_dates update assignment grading periods"));
     }
     if store::any_notifications_exist(pool).await? {
         return Err(Fallback("learning_object_dates update assignment notifications"));

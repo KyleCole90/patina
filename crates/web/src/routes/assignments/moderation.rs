@@ -202,12 +202,32 @@ pub(super) async fn apply_audit_and_policy(
     before: Option<&[(String, Value)]>,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    audit(pool, asg_id, user_id, before, now).await?;
+    canvas_db::assignments_store::ensure_assignment_post_policy(pool, course_id, asg_id, true, now).await?;
+    Ok(())
+}
+
+/// `create_assignment_created_audit_event!` (no `before`) or
+/// `create_assignment_updated_audit_event!` for an auditable assignment.
+pub(super) async fn audit(
+    pool: &canvas_db::PgPool,
+    asg_id: i64,
+    user_id: Option<i64>,
+    before: Option<&[(String, Value)]>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
     let after = audited(pool, asg_id).await.map_err(Fallback::after_write)?;
     let mut payload = Map::new();
     let event_type = match before {
         Some(before) => {
+            // `became_auditable?`: every set attribute, else `saved_changes.slice`
+            let flag = |list: &[(String, Value)], key: &str| {
+                list.iter().any(|(k, v)| k == key && v.as_bool() == Some(true))
+            };
+            let became = (!flag(before, "anonymous_grading") && flag(&after, "anonymous_grading"))
+                || (!flag(before, "moderated_grading") && flag(&after, "moderated_grading"));
             for ((k, old), (_, new)) in before.iter().zip(&after) {
-                if !new.is_null() {
+                if if became { !new.is_null() } else { old != new } {
                     payload.insert(k.clone(), json!([old, new]));
                 }
             }
@@ -233,7 +253,6 @@ pub(super) async fn apply_audit_and_policy(
         )
         .await?;
     }
-    canvas_db::assignments_store::ensure_assignment_post_policy(pool, course_id, asg_id, true, now).await?;
     Ok(())
 }
 
