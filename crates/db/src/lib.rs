@@ -87,6 +87,7 @@ pub mod tool_proxy_update;
 pub mod master_courses;
 pub mod module_course_paces;
 pub mod modules_rows;
+pub mod assignment_slm;
 pub mod modules_html_rows;
 pub mod nav_tabs;
 pub mod notifications;

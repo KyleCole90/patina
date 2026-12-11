@@ -1608,6 +1608,8 @@ pub(crate) enum AssignmentNote {
     Created,
     Changed,
     DueDateChanged,
+    /// `AssignmentOverride`'s `assignment_due_date_override_changed` to admins
+    OverrideDueDateChanged,
 }
 
 impl AssignmentNote {
@@ -1616,6 +1618,7 @@ impl AssignmentNote {
             Self::Created => "Assignment Created",
             Self::Changed => "Assignment Changed",
             Self::DueDateChanged => "Assignment Due Date Changed",
+            Self::OverrideDueDateChanged => "Assignment Due Date Override Changed",
         }
     }
 }
@@ -1633,6 +1636,12 @@ pub(crate) struct AssignmentBroadcast {
     course_locale: Option<String>,
     acct_locale: Option<String>,
     root_account_id: i64,
+    /// `filter_asset_by_recipient`'s `overridden_for(user)` due dates
+    due_by_user: std::collections::HashMap<i64, Option<chrono::NaiveDateTime>>,
+    /// the `AssignmentOverride` asset (id, title) of an override broadcast
+    override_asset: Option<(i64, String)>,
+    /// the `AssignmentOverride` that broadcast, when the asset is its assignment
+    origin_override: Option<i64>,
 }
 
 /// Plans `note` for an assignment with no overrides in an available course.
@@ -1658,13 +1667,47 @@ pub(crate) async fn plan_assignment(
     // `participants(include_observers: true, by_date: true)`: `context.participants`
     // without differentiated assignments
     let users = ns::course_participants_with_observers_by_date(pool, course_id).await?;
-    let plan = match ns::plan_full(pool, &n, &users, true, true, true, false).await? {
+    plan_assignment_to(pool, note, n, course_id, root_account_id, &users).await.map(Some)
+}
+
+/// Plans `note` to `users` (an `AssignmentOverride` broadcast's recipients);
+/// `None` when Rails sends nothing.
+pub(crate) async fn plan_assignment_override(
+    pool: &canvas_db::PgPool,
+    note: AssignmentNote,
+    course_id: i64,
+    root_account_id: i64,
+    users: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<Option<AssignmentBroadcast>, crate::api::Fallback> {
+    let Some(n) = ns::notification_by_name(pool, note.name()).await? else {
+        return Ok(None);
+    };
+    if suppressed(pool, root_account_id, n.category.as_deref().unwrap_or("")).await? {
+        return Ok(None);
+    }
+    if ns::course_concluded(pool, course_id, now).await? {
+        return Ok(None);
+    }
+    plan_assignment_to(pool, note, n, course_id, root_account_id, users).await.map(Some)
+}
+
+async fn plan_assignment_to(
+    pool: &canvas_db::PgPool,
+    note: AssignmentNote,
+    n: Notification,
+    course_id: i64,
+    root_account_id: i64,
+    users: &[i64],
+) -> Result<AssignmentBroadcast, crate::api::Fallback> {
+    use crate::api::Fallback;
+    let plan = match ns::plan_full(pool, &n, users, true, true, true, false).await? {
         Ok(p) => p,
         Err(why) => return Err(Fallback(why)),
     };
     let (course_locale, acct_locale) = ns::course_default_locale(pool, course_id).await?;
     let (course_name, course_code) = ns::course_names(pool, course_id).await?;
-    Ok(Some(AssignmentBroadcast {
+    Ok(AssignmentBroadcast {
         note,
         n,
         plan,
@@ -1673,7 +1716,10 @@ pub(crate) async fn plan_assignment(
         course_locale,
         acct_locale,
         root_account_id,
-    }))
+        due_by_user: std::collections::HashMap::new(),
+        override_asset: None,
+        origin_override: None,
+    })
 }
 
 /// `LocaleSelection#infer_locale(user:, context: course, ignore_browser_locale: true)`.
@@ -1690,6 +1736,25 @@ fn infer_course_locale<'a>(
 }
 
 impl AssignmentBroadcast {
+    /// Each recipient's `overridden_for(user).due_at`; others get the message's.
+    pub(crate) fn with_due_by_user(mut self, due: std::collections::HashMap<i64, Option<chrono::NaiveDateTime>>) -> Self {
+        self.due_by_user = due;
+        self
+    }
+
+    /// The `AssignmentOverride` the messages hang off, and its title.
+    pub(crate) fn for_override(mut self, override_id: i64, title: String) -> Self {
+        self.override_asset = Some((override_id, title));
+        self.origin_override = Some(override_id);
+        self
+    }
+
+    /// The `AssignmentOverride` whose policy broadcast this (its summaries hang off it).
+    pub(crate) fn from_override(mut self, override_id: i64) -> Self {
+        self.origin_override = Some(override_id);
+        self
+    }
+
     pub(crate) async fn send(
         self,
         pool: &canvas_db::PgPool,
@@ -1706,8 +1771,14 @@ impl AssignmentBroadcast {
         users.sort_unstable();
         users.dedup();
         let zones = Zones::load(pool, &users, self.root_account_id).await?;
-        let mut renders: std::collections::HashMap<(String, String), (Rendered, String, String)> =
-            std::collections::HashMap::new();
+        type RenderKey = (String, String, Option<chrono::NaiveDateTime>);
+        let mut renders: std::collections::HashMap<RenderKey, (Rendered, String, String)> = std::collections::HashMap::new();
+        let override_title = self.override_asset.as_ref().map(|o| o.1.as_str());
+        // without an asset `context`, `from_name` is the account's default
+        let default_from = match &self.override_asset {
+            Some(_) => Some(outgoing_email_default_name(pool, self.root_account_id).await?),
+            None => None,
+        };
         let mut render_for = |user_id: i64| -> (Rendered, String, String) {
             let zone = zones.of(user_id);
             let locale = infer_course_locale(
@@ -1715,9 +1786,17 @@ impl AssignmentBroadcast {
                 p.user_locales.get(&user_id).map(String::as_str),
                 self.acct_locale.as_deref(),
             );
+            let due_at = self.due_by_user.get(&user_id).copied().unwrap_or(a.due_at);
             renders
-                .entry((zone.iana.clone(), locale.to_string()))
-                .or_insert_with(|| assignment_message(base, self.note, &self.course_name, a, zone, locale, now))
+                .entry((zone.iana.clone(), locale.to_string(), due_at))
+                .or_insert_with(|| {
+                    let a = AssignmentMsg { course_id: a.course_id, assignment_id: a.assignment_id, title: a.title.clone(), due_at };
+                    let mut out = assignment_message(base, self.note, &self.course_name, &a, override_title, zone, locale, now);
+                    if let Some(name) = &default_from {
+                        out.0.from_name = Some(name.clone());
+                    }
+                    out
+                })
                 .clone()
         };
         let email: Vec<Rendered> = p.deliveries.iter().map(|d| render_for(d.user_id).0).collect();
@@ -1734,17 +1813,27 @@ impl AssignmentBroadcast {
         }
         let dashboard: Vec<Rendered> = p.dashboard.iter().map(|&u| render_for(u).0).collect();
         let stream = ns::StreamCtx { context_type: "Course", context_id: a.course_id, short_name: &self.course_code };
-        ns::write_full(
+        let (asset_type, asset_id) = match &self.override_asset {
+            Some((id, _)) => ("AssignmentOverride", *id),
+            None => ("Assignment", a.assignment_id),
+        };
+        let ctx = ns::WriteCtx {
+            delayed: self.origin_override.map_or((asset_type, asset_id), |id| ("AssignmentOverride", id)),
+            // an `AssignmentOverride` has no `context`
+            asset_has_context: self.override_asset.is_none(),
+        };
+        ns::write_full_ctx(
             pool,
             &self.n,
             p,
-            "Assignment",
-            a.assignment_id,
+            asset_type,
+            asset_id,
             Some(self.root_account_id),
             &email,
             &summaries,
             &dashboard,
             &stream,
+            &ctx,
             now,
         )
         .await?;
@@ -1757,11 +1846,13 @@ const ASSIGNMENT_HR: &str = "<hr style=\"border: 0;\n    height: 1px;\n    backg
 /// `assignment_<note>.email.erb`, `.email.html.erb` and `.summary.erb`
 /// for an assignment without overrides, with dates in `zone` and strings in `locale`.
 /// Returns `(email_and_dashboard_rendered, summary_subject, summary_body)`.
+#[allow(clippy::too_many_arguments)]
 fn assignment_message(
     base: &str,
     note: AssignmentNote,
     course: &str,
     a: &AssignmentMsg,
+    override_title: Option<&str>,
     zone: &crate::routes::calendar::tz::CalTz,
     locale: &str,
     now: chrono::NaiveDateTime,
@@ -1937,6 +2028,46 @@ fn assignment_message(
                 format!("      \n<p>{}</p>\n\n<p>\n  {}\n</p>\n", html_escape(&html_sentence), html_escape(&html_when)),
                 link_txt,
                 sum_body,
+            )
+        }
+        AssignmentNote::OverrideDueDateChanged => {
+            let ov = override_title.unwrap_or("");
+            let args = [("assignment_name", title.as_str()), ("course_name", course), ("override", ov)];
+            let key = |k: &str| format!("messages.assignment_due_date_override_changed.{k}");
+            let subj = crate::i18n::t(
+                locale,
+                &key("email.html.assignment_due_date_changed"),
+                "Assignment Due Date Changed: %{assignment_name}, %{course_name} (%{override})",
+                &args,
+            );
+            let sum_subj = crate::i18n::t(
+                locale,
+                &key("summary.assignment_due_date_changed"),
+                "Assignment Due Date Changed: %{assignment_name}, %{course_name} (%{override})",
+                &args,
+            );
+            let sentence_default =
+                "The due date for the assignment, %{assignment_name}, for the course, %{course_name} (%{override}), has changed to:";
+            let email_sentence = crate::i18n::t(locale, &key("email.assignment_due_date_changed_sentence"), sentence_default, &args);
+            let html_sentence = crate::i18n::t(locale, &key("email.html.assignment_due_date_changed_sentence"), sentence_default, &args);
+            let email_when = due.clone().unwrap_or_else(|| crate::i18n::t(locale, &key("email.no_due_date"), "No Due Date", &[]));
+            let html_when = due.clone().unwrap_or_else(|| crate::i18n::t(locale, &key("email.html.no_due_date"), "No Due Date", &[]));
+            let click_label = crate::i18n::before_label(
+                locale,
+                &crate::i18n::t(locale, &key("email.labels.click_to_see_assignment"), "Click here to view the assignment", &[]),
+            );
+            let link_txt = crate::i18n::t(locale, &key("email.html.link"), "Click here to view the assignment", &[]);
+            let sum_line = match &due {
+                Some(d) => crate::i18n::t(locale, &key("summary.due_at"), "due: %{assignment_due_date_time}", &[("assignment_due_date_time", d)]),
+                None => crate::i18n::t(locale, &key("summary.no_due_date"), "due: No Due Date", &[]),
+            };
+            (
+                subj,
+                sum_subj,
+                format!("      \n{email_sentence}\n\n  {email_when}\n\n\n{click_label} \n{link}\n"),
+                format!("      \n<p>{}</p>\n<p>\n  {}\n</p>\n", html_escape(&html_sentence), html_escape(&html_when)),
+                link_txt,
+                format!("      \n  {sum_line}\n"),
             )
         }
     };

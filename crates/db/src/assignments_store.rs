@@ -8658,3 +8658,13 @@ pub async fn assignment_is_frozen_copy(
     .await
     .map(|o| o.unwrap_or(false))
 }
+
+/// The `assignments` columns in table order: ActiveRecord's `changes.keys` order.
+pub async fn assignment_column_order(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'assignments' ORDER BY ordinal_position",
+    )
+    .fetch_all(pool)
+    .await
+}

@@ -6061,10 +6061,44 @@ pub async fn late_policy_applicator_for_course(
     assignment_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
+    late_policy_applicator(pool, course_id, assignment_ids, true, now).await
+}
+
+/// `LatePolicyApplicator.for_assignment(assignment)` (inline execution): a
+/// published assignment with points and no sub-assignments, in any course state.
+pub async fn late_policy_applicator_for_assignment(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.assignments \
+         WHERE id = $1 AND context_type = 'Course' AND context_id = $2 \
+           AND workflow_state = 'published' AND COALESCE(has_sub_assignments, FALSE) = FALSE \
+           AND points_possible > 0)",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    if !eligible {
+        return Ok(());
+    }
+    late_policy_applicator(pool, course_id, &[assignment_id], false, now).await
+}
+
+async fn late_policy_applicator(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+    require_published_course: bool,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
     let Some(course) = load_grading_course(pool, course_id).await? else {
         return Ok(());
     };
-    if !matches!(course.workflow_state.as_str(), "available" | "completed") {
+    if require_published_course && !matches!(course.workflow_state.as_str(), "available" | "completed") {
         return Ok(());
     }
     let Some(lp) = load_late_policy(pool, course_id).await? else {

@@ -429,11 +429,12 @@ fn dashboard_data(
     user_short_name: &str,
     r: &Rendered,
     stream: &StreamCtx<'_>,
+    with_context: bool,
 ) -> String {
     use canvas_core::yaml::Value as V;
     let s = |x: &str| V::Str(x.to_string());
     let opt = |x: &Option<String>| x.as_deref().map_or(V::Nil, s);
-    let pairs: Vec<(&str, V)> = vec![
+    let mut pairs: Vec<(&str, V)> = vec![
         ("id", V::Nil),
         ("to", s("dashboard")),
         ("from", V::Nil),
@@ -465,6 +466,9 @@ fn dashboard_data(
         ("type", s("Message")),
         ("user_short_name", s(user_short_name)),
     ];
+    if !with_context {
+        pairs.retain(|(k, _)| *k != "context_short_name");
+    }
     canvas_core::yaml::encode(&V::Hash(pairs.into_iter().map(|(k, v)| (s(k), v)).collect()))
 }
 
@@ -482,6 +486,37 @@ pub async fn write_full(
     summaries: &[SummaryText],
     dashboard: &[Rendered],
     stream: &StreamCtx<'_>,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let ctx = WriteCtx { delayed: (context_type, context_id), asset_has_context: true };
+    write_full_ctx(pool, n, plan, context_type, context_id, root_account_id, rendered, summaries, dashboard, stream, &ctx, now)
+        .await
+}
+
+/// Where [`write_full_ctx`] hangs the rows that don't follow the message's asset.
+pub struct WriteCtx<'a> {
+    /// The delayed messages' context: the broadcasting record, which
+    /// `filter_asset_by_recipient` doesn't swap.
+    pub delayed: (&'a str, i64),
+    /// False for an asset without a `context` (an `AssignmentOverride`): its stream
+    /// items and their instances have none, nor a `context_short_name`.
+    pub asset_has_context: bool,
+}
+
+/// [`write_full`] with the delayed messages' and stream instances' contexts given.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_full_ctx(
+    pool: &PgPool,
+    n: &Notification,
+    plan: &Plan,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: Option<i64>,
+    rendered: &[Rendered],
+    summaries: &[SummaryText],
+    dashboard: &[Rendered],
+    stream: &StreamCtx<'_>,
+    ctx: &WriteCtx<'_>,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
     // `effective_policy_for` creates the default policies, and in test
@@ -514,8 +549,8 @@ pub async fn write_full(
         )
         .bind(n.id)
         .bind(policy_id)
-        .bind(context_id)
-        .bind(context_type)
+        .bind(ctx.delayed.1)
+        .bind(ctx.delayed.0)
         .bind(sm.channel_id)
         .bind(sm.frequency)
         .bind(now)
@@ -539,7 +574,8 @@ pub async fn write_full(
         .fetch_one(pool)
         .await?
         .unwrap_or_default();
-        let data = dashboard_data(n, context_type, context_id, root_account_id, uid, &short, r, stream);
+        let data = dashboard_data(n, context_type, context_id, root_account_id, uid, &short, r, stream, ctx.asset_has_context);
+        let stream_ctx = ctx.asset_has_context.then_some((stream.context_type, stream.context_id));
         let category = n.category.as_deref().map(display_category);
         let si: i64 = sqlx::query_scalar(
             "INSERT INTO public.stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id, \
@@ -547,8 +583,8 @@ pub async fn write_full(
         )
         .bind(&data)
         .bind(now)
-        .bind(stream.context_type)
-        .bind(stream.context_id)
+        .bind(stream_ctx.map(|c| c.0))
+        .bind(stream_ctx.map(|c| c.1))
         .bind(category)
         .fetch_one(pool)
         .await?;
@@ -558,8 +594,8 @@ pub async fn write_full(
         )
         .bind(si)
         .bind(uid)
-        .bind(stream.context_type)
-        .bind(stream.context_id)
+        .bind(stream_ctx.map(|c| c.0))
+        .bind(stream_ctx.map(|c| c.1))
         .execute(pool)
         .await?;
         sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = $2").bind(now).bind(uid).execute(pool).await?;
