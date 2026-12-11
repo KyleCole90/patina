@@ -1653,7 +1653,19 @@ pub(crate) async fn plan_assignment(
     root_account_id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<Option<AssignmentBroadcast>, crate::api::Fallback> {
-    use crate::api::Fallback;
+    plan_assignment_excluding(pool, note, course_id, root_account_id, &[], now).await
+}
+
+/// [`plan_assignment`] with `excluded_user_ids`: `Assignment Due Date Changed`
+/// leaves out `participants_with_overridden_due_at`, whose overrides notify them.
+pub(crate) async fn plan_assignment_excluding(
+    pool: &canvas_db::PgPool,
+    note: AssignmentNote,
+    course_id: i64,
+    root_account_id: i64,
+    excluded: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<Option<AssignmentBroadcast>, crate::api::Fallback> {
     let Some(n) = ns::notification_by_name(pool, note.name()).await? else {
         return Ok(None);
     };
@@ -1666,7 +1678,7 @@ pub(crate) async fn plan_assignment(
     }
     // `participants(include_observers: true, by_date: true)`: `context.participants`
     // without differentiated assignments
-    let users = ns::course_participants_with_observers_by_date(pool, course_id).await?;
+    let users = ns::course_participants_with_observers_by_date_excluding(pool, course_id, excluded).await?;
     plan_assignment_to(pool, note, n, course_id, root_account_id, &users).await.map(Some)
 }
 

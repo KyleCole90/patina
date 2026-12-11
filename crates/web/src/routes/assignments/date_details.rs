@@ -1680,11 +1680,7 @@ async fn update_assignment_inner(
     // `Assignment`'s broadcast policy on the save. Only dates change here, so
     // only `Assignment Due Date Changed` can fire; overrides broadcast their own.
     let broadcast = if notifications_exist {
-        if ov_plan.is_some()
-            || existing.only_visible_to_overrides
-            || new_ov
-            || canvas_db::graphql_wave7::has_active_overrides_for_assignment(pool, asg_id).await?
-        {
+        if ov_plan.is_some() || existing.only_visible_to_overrides || new_ov {
             return Err(Fallback("learning_object_dates update assignment override notifications"));
         }
         // `context_sendable?`; `plan_assignment` skips a concluded course
@@ -1694,11 +1690,14 @@ async fn update_assignment_inner(
                 != new_due.map(|d| d.and_utc().timestamp().div_euclid(60))
             && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await?
         {
-            crate::notifications::plan_assignment(
+            // `participants_with_overridden_due_at` hear from their overrides
+            let excluded = canvas_db::assignment_slm::participants_with_overridden_due_at(pool, course.id, asg_id).await?;
+            crate::notifications::plan_assignment_excluding(
                 pool,
                 crate::notifications::AssignmentNote::DueDateChanged,
                 course.id,
                 course.root_account_id,
+                &excluded,
                 now,
             )
             .await?

@@ -137,6 +137,15 @@ n_a = nc.assignments.create!(title: "Notify Asg", submission_types: "online_text
 n_unpub = nc.assignments.create!(title: "Notify Unpub", submission_types: "online_text_entry", points_possible: 10, workflow_state: "unpublished",
                                  due_at: Time.utc(2026, 5, 10, 18))
 n_ov = n_a.assignment_overrides.create!(set: nsec, due_at: Time.utc(2026, 5, 12, 18), due_at_overridden: true)
+# a lock-only override doesn't exclude nstu3 from the assignment's due date broadcast
+n_lock = n_a.assignment_overrides.create!(lock_at: Time.utc(2026, 5, 30, 18), lock_at_overridden: true)
+n_stu3, = make_user(root, "nstu3")
+nc.enroll_student(n_stu3, enrollment_state: "active")
+n_lock.assignment_override_students.create!(user: n_stu3)
+n_obs, = make_user(root, "nobs")
+nc.enroll_user(n_obs, "ObserverEnrollment", enrollment_state: "active", associated_user_id: users["stu2"].id)
+n_obs2, = make_user(root, "nobs2")
+nc.enroll_user(n_obs2, "ObserverEnrollment", enrollment_state: "active", associated_user_id: n_stu3.id)
 [n_a, n_unpub].each { |a| a.update_columns(created_at: Time.utc(2026, 4, 1)) }
 CommunicationChannel.update_all(workflow_state: "active")
 out.merge!(nc: nc.id, nsec: nsec.id, n_a: n_a.id, n_unpub: n_unpub.id, n_ov: n_ov.id)

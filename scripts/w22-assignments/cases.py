@@ -122,6 +122,13 @@ def notify(s):
     out.append(W("batch update", f"/api/v1/courses/{c}/assignments/overrides", "teach", "PUT",
                  {"assignment_overrides[][id]": str(s["n_ov"]), "assignment_overrides[][assignment_id]": str(s["n_a"]),
                   "assignment_overrides[][due_at]": "2026-05-20T18:00:00Z"}))
+    out.append(W("asg update due with overrides", a("n_a"), "teach", "PUT", {"assignment[due_at]": "2026-05-21T18:00:00Z"}))
+    out.append(W("asg update notify with overrides", a("n_a"), "teach", "PUT",
+                 {"assignment[name]": "Notify Renamed", "assignment[notify_of_update]": "true"}))
+    out.append(W("lod due with overrides", a("n_a") + "/date_details", "teach", "PUT", {"due_at": "2026-05-22T18:00:00Z"}))
+    out.append(W("lod due with override params", a("n_a") + "/date_details", "teach", "PUT",
+                 {"due_at": "2026-05-22T18:00:00Z", "assignment_overrides[][id]": str(s["n_ov"]),
+                  "assignment_overrides[][course_section_id]": str(s["nsec"]), "assignment_overrides[][due_at]": "2026-05-23T18:00:00Z"}))
     out.append(W("ov update stu", a("n_a") + f"/overrides/{s['n_ov']}", "stu", "PUT",
                  {"assignment_override[due_at]": "2026-05-18T18:00:00Z"}))
     out.append(W("ov create logged out", a("n_a") + "/overrides", None, "POST",

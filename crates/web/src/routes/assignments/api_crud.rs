@@ -3689,13 +3689,18 @@ async fn update_action_as(
             && !new_only_visible
             && new_group_id == existing.assignment_group_id
             && new_grading_type == existing.grading_type.as_deref().unwrap_or("points")
-            && new_grading_standard_id == existing.grading_standard_id
-            && !canvas_db::graphql_wave7::has_active_overrides_for_assignment(pool, asg_id).await?;
+            && new_grading_standard_id == existing.grading_standard_id;
         if !plain {
             return Err(Fallback("assignment update broadcast notifications"));
         }
         let published = new_workflow_state == "published";
         let just_published = published && existing.workflow_state != "published";
+        let has_overrides = canvas_db::graphql_wave7::has_active_overrides_for_assignment(pool, asg_id).await?;
+        // `Assignment Created` filters its asset by `overridden_for(recipient)`,
+        // observers included
+        if has_overrides && just_published && cmeta.workflow_state == "available" {
+            return Err(Fallback("assignment update broadcast notifications"));
+        }
         // `context_sendable?`; `plan_assignment` skips a concluded course
         let sendable = cmeta.workflow_state == "available";
         let mut notes = Vec::new();
@@ -3721,7 +3726,16 @@ async fn update_action_as(
         }
         let mut out = Vec::new();
         for note in notes {
-            out.extend(crate::notifications::plan_assignment(pool, note, course.id, course.root_account_id, now).await?);
+            // `participants_with_overridden_due_at` hear from their overrides
+            let excluded = if has_overrides && matches!(note, crate::notifications::AssignmentNote::DueDateChanged) {
+                canvas_db::assignment_slm::participants_with_overridden_due_at(pool, course.id, asg_id).await?
+            } else {
+                Vec::new()
+            };
+            out.extend(
+                crate::notifications::plan_assignment_excluding(pool, note, course.id, course.root_account_id, &excluded, now)
+                    .await?,
+            );
         }
         out
     } else {

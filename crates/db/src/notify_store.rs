@@ -732,8 +732,22 @@ pub async fn course_participants_by_date(pool: &PgPool, course_id: i64) -> Resul
 /// `User.observing_full_course` (active or invited observers with no linked
 /// active or invited observer enrollment), each user once.
 pub async fn course_participants_with_observers_by_date(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    course_participants_with_observers_by_date_excluding(pool, course_id, &[]).await
+}
+
+/// [`course_participants_with_observers_by_date`] with `excluded_user_ids`:
+/// those students and the observers linked only through them are left out.
+pub async fn course_participants_with_observers_by_date_excluding(
+    pool: &PgPool,
+    course_id: i64,
+    excluded: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
     let mut out = course_participants_by_date(pool, course_id).await?;
-    let students: Vec<i64> = sqlx::query_scalar(
+    if !excluded.is_empty() {
+        let admins = course_participating_admin_ids(pool, course_id).await?;
+        out.retain(|u| admins.contains(u) || !excluded.contains(u));
+    }
+    let mut students: Vec<i64> = sqlx::query_scalar(
         "SELECT e.user_id FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id \
          WHERE e.course_id = $1 AND e.workflow_state = 'active' AND es.state = 'active' \
            AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') ORDER BY e.id",
@@ -741,6 +755,7 @@ pub async fn course_participants_with_observers_by_date(pool: &PgPool, course_id
     .bind(course_id)
     .fetch_all(pool)
     .await?;
+    students.retain(|u| !excluded.contains(u));
     let observers: Vec<i64> = sqlx::query_scalar(
         "SELECT e.user_id FROM public.enrollments e WHERE e.type = 'ObserverEnrollment' AND e.course_id = $1 \
            AND e.workflow_state = 'active' AND e.associated_user_id = ANY($2) ORDER BY e.id",

@@ -274,3 +274,24 @@ pub async fn late_policy_enabled(pool: &PgPool, course_id: i64) -> Result<bool, 
     .fetch_one(pool)
     .await
 }
+
+/// `Assignment#participants_with_overridden_due_at`: the students each active
+/// override of the assignment that overrides `due_at` `applies_to_students`.
+pub async fn participants_with_overridden_due_at(pool: &PgPool, course_id: i64, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT u.user_id FROM public.assignment_overrides o CROSS JOIN LATERAL ( \
+           SELECT s.user_id FROM public.assignment_override_students s \
+             WHERE o.set_type = 'ADHOC' AND s.assignment_override_id = o.id AND s.workflow_state = 'active' \
+           UNION SELECT e.user_id FROM public.enrollments e \
+             WHERE o.set_type IN ('CourseSection', 'Course') AND e.course_id = $1 AND e.workflow_state = 'active' \
+               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+               AND (o.set_type = 'Course' OR e.course_section_id = o.set_id) \
+           UNION SELECT m.user_id FROM public.group_memberships m \
+             WHERE o.set_type = 'Group' AND m.group_id = o.set_id AND m.workflow_state = 'accepted' \
+         ) u WHERE o.assignment_id = $2 AND o.workflow_state = 'active' AND o.due_at_overridden ORDER BY u.user_id",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
