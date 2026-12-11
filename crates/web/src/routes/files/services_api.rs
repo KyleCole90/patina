@@ -31,7 +31,7 @@ pub(super) async fn start_kaltura_session(State(app): State<AppState>, req: Requ
             return Ok(call.error(ApiError::Unauthenticated));
         }
         let pool = call.ctx.app.db.default_pool();
-        if canvas_db::media_services_rows::plugin_setting_exists(pool, "kaltura").await? {
+        if super::media_objects::kaltura_configured(pool).await? {
             return Err(Fallback("kaltura startSession"));
         }
         let act = crate::rescue::Action {
@@ -60,7 +60,7 @@ pub(super) async fn comment_session(State(app): State<AppState>, req: Request) -
             return Err(Fallback::LOGIN_REQUIRED);
         }
         let pool = call.ctx.app.db.default_pool();
-        if canvas_db::media_services_rows::plugin_setting_exists(pool, "kaltura").await? {
+        if super::media_objects::kaltura_configured(pool).await? {
             return Err(Fallback("kaltura startSession"));
         }
         // `CanvasKaltura::ClientV3.config` is nil without the plugin

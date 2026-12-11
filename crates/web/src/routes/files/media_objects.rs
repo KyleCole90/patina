@@ -148,6 +148,60 @@ pub(super) async fn media_object_grants_captions(
     Ok(false)
 }
 
+/// `CanvasKaltura::ClientV3.config`: an enabled `kaltura` plugin setting
+/// whose settings have a `partner_id` and a `subpartner_id`.
+pub(super) async fn kaltura_configured(pool: &canvas_db::PgPool) -> Result<bool, Fallback> {
+    Ok(kaltura_config(pool).await?.is_some())
+}
+
+/// [`kaltura_configured`]'s settings, `with_indifferent_access`.
+pub(super) struct KalturaConfig(Vec<(String, canvas_core::yaml::Value)>);
+
+impl KalturaConfig {
+    /// `"#{config[key]}"`: `to_s` of a string or a number, `""` for nil.
+    fn interp(&self, key: &str) -> Result<String, Fallback> {
+        use canvas_core::yaml::Value;
+        Ok(match self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
+            None | Some(Value::Nil) => String::new(),
+            Some(Value::Str(s)) => s.clone(),
+            Some(Value::Int(i)) => i.to_string(),
+            Some(Value::Bool(b)) => b.to_string(),
+            Some(_) => return Err(Fallback("Kaltura setting of another type")),
+        })
+    }
+}
+
+pub(super) async fn kaltura_config(pool: &canvas_db::PgPool) -> Result<Option<KalturaConfig>, Fallback> {
+    use canvas_core::yaml::Value;
+    let Some(raw) = canvas_db::graphql_w12_inbox::kaltura_plugin_settings(pool).await? else {
+        return Ok(None);
+    };
+    let Value::Hash(pairs) = crate::api::raised::yaml(&raw)? else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for (k, v) in pairs {
+        if let Value::Str(k) | Value::Symbol(k) = k {
+            out.push((k, v));
+        }
+    }
+    let has = |k: &str| out.iter().any(|(pk, pv)| pk == k && !matches!(pv, Value::Nil | Value::Bool(false)));
+    Ok((has("partner_id") && has("subpartner_id")).then_some(KalturaConfig(out)))
+}
+
+/// A call through `CanvasKaltura::ClientV3` (`MediaObject#media_sources`,
+/// a caption asset): with Kaltura
+/// configured, a call to Kaltura; without, `CanvasKaltura::ClientV3.new`
+/// reads `config["domain"]` off a nil config. An action that already wrote
+/// maps this with [`Fallback::after_write`], which keeps the noted error.
+pub(super) async fn media_sources_error(pool: &canvas_db::PgPool) -> Fallback {
+    match kaltura_configured(pool).await {
+        Ok(true) => Fallback("Kaltura API call"),
+        Ok(false) => Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()),
+        Err(f) => f,
+    }
+}
+
 /// `Api::V1::MediaObject#media_object_api_json`.
 /// When `"sources"` is NOT excluded and Kaltura is configured (or missing),
 /// callers must check Kaltura first.
@@ -160,7 +214,7 @@ pub(super) async fn media_object_api_json(
     let exclude_sources = exclude.iter().any(|s| s == "sources");
     let exclude_tracks = exclude.iter().any(|s| s == "tracks");
     if !exclude_sources {
-        return Err(Fallback("media_object_api_json media_sources Kaltura"));
+        return Err(media_sources_error(pool).await);
     }
     let can_add = media_object_grants_captions(call, mo, "add_captions").await?;
     let mut m = Map::new();
@@ -314,6 +368,8 @@ async fn index_action(
     let search = call.params.get("search_term");
     let exclude = params_str_list(&call.params, "exclude");
 
+    // `Folder.root_folders` creates a missing root folder
+    let mut wrote = false;
     let media_ids: Vec<String> = match scope {
         IndexScope::User => {
             let atts = mdb::list_context_media_attachments(pool, "User", me).await?;
@@ -321,8 +377,9 @@ async fn index_action(
         }
         IndexScope::Course | IndexScope::Group => {
             let atts = mdb::list_context_media_attachments(pool, ctx_type, ctx_id).await?;
-            if !atts.is_empty() && !exclude.iter().any(|s| s == "sources") {
-                return Err(Fallback("media_object_api_json media_sources Kaltura"));
+            // Kaltura's answer can't follow the root folder's creation
+            if !atts.is_empty() && !exclude.iter().any(|s| s == "sources") && kaltura_configured(pool).await? {
+                return Err(media_sources_error(pool).await);
             }
             let root_fid = match mdb::find_root_folder_id(pool, ctx_type, ctx_id).await? {
                 Some(id) => id,
@@ -331,6 +388,7 @@ async fn index_action(
                         "Course" => fdb::find_course(pool, ctx_id).await?.map_or(domain_root.0, |c| c.root_account_id),
                         _ => fdb::find_group(pool, ctx_id).await?.map_or(domain_root.0, |g| g.root_account_id),
                     };
+                    wrote = true;
                     fdb::get_or_create_root_folder(pool, ctx_type, ctx_id, root_acc, now).await?.id
                 }
             };
@@ -374,7 +432,8 @@ async fn index_action(
 
     let mut out = Vec::with_capacity(slice.len());
     for mo in slice {
-        out.push(media_object_api_json(&call, mo, &exclude).await?);
+        let json = media_object_api_json(&call, mo, &exclude).await;
+        out.push(if wrote { json.map_err(Fallback::after_write)? } else { json? });
     }
     let link = page.link_header(&link_base, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
@@ -746,13 +805,12 @@ async fn media_view_json_action(
         Some(m) if !m.is_empty() => mdb::find_media_object_by_media_id(pool, m).await?,
         _ => None,
     };
-    if mo.is_none() {
-        if mid.as_deref().is_some_and(|m| !m.is_empty()) {
-            return Err(Fallback("media_object not found in DB"));
-        }
+    if mo.is_none() && !mid.as_deref().is_some_and(|m| !m.is_empty()) {
         return Ok(unauthorized(&call));
     }
-    if canvas_db::media_services_rows::plugin_setting_exists(pool, "kaltura").await? {
+    // Found or not, Rails reaches `CanvasKaltura::ClientV3.new` (via `media_sources`
+    // or `MediaObject.create_if_id_exists`), which raises without a Kaltura config.
+    if kaltura_configured(pool).await? {
         return Err(Fallback("media view with Kaltura configured"));
     }
     let mid_s = mid.as_deref().unwrap_or("").to_string();
@@ -784,13 +842,13 @@ async fn media_view_action(
         Some(m) if !m.is_empty() => mdb::find_media_object_by_media_id(pool, m).await?,
         _ => None,
     };
-    let Some(mo) = mo else {
-        if mid.as_deref().is_some_and(|m| !m.is_empty()) {
-            // `load_media_object_from_service` tries `MediaObject.create_if_id_exists` -> RecordNotFound / Kaltura
-            return Err(Fallback("media_object not found in DB"));
-        }
+    let has_mid = mid.as_deref().is_some_and(|m| !m.is_empty());
+    if (mo.is_some() || has_mid) && kaltura_configured(pool).await? {
+        return Err(Fallback("media view with Kaltura configured"));
+    }
+    if mo.is_none() && !has_mid {
         if req.ctx.login.is_none() {
-            return Err(Fallback("media_objects_iframe unauthenticated HTML"));
+            return Err(media_unauthorized());
         }
         let shell = Shell::load(&req).await?;
         let mut res = crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await?;
@@ -799,20 +857,15 @@ async fn media_view_action(
         hd.remove("pragma");
         hd.insert("cache-control", HeaderValue::from_static("no-cache"));
         return Ok(res);
-    };
+    }
 
-    if canvas_db::media_services_rows::plugin_setting_exists(pool, "kaltura").await? {
-        return Err(Fallback("media view with Kaltura configured"));
-    }
-    if req.ctx.login.is_none() {
-        return Err(Fallback("media view error page logged out"));
-    }
-    let shell = Shell::load(&req).await?;
+    let shell = if req.ctx.login.is_none() { Shell::load_anonymous(&req).await? } else { Shell::load(&req).await? };
     let mut p = Page::default();
     if req.params.has("embedded") {
         p.body_classes.push("embedded");
     }
-    if kind != MediaViewKind::Info {
+    // A media_id missing from the DB raises in the before_action, before the title is set.
+    if let Some(mo) = mo.as_ref().filter(|_| kind != MediaViewKind::Info) {
         p.title = Some(format!("Video Player - {}", mo.title.as_deref().unwrap_or_default()));
     }
     let mid_s = mid.as_deref().unwrap_or("").to_string();
@@ -875,7 +928,7 @@ async fn inline_action(
                     return Ok(res);
                 }
                 if req.ctx.login.is_none() {
-                    return Err(Fallback("media_object_inline unauth logged out"));
+                    return Err(media_unauthorized());
                 }
                 let shell = Shell::load(&req).await?;
                 return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
@@ -898,7 +951,7 @@ async fn inline_action(
             return Ok(unauthorized(&call));
         }
         if req.ctx.login.is_none() {
-            return Err(Fallback("media_object_inline unauth logged out"));
+            return Err(media_unauthorized());
         }
         let shell = Shell::load(&req).await?;
         let mut res = crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await?;
@@ -909,10 +962,7 @@ async fn inline_action(
         return Ok(res);
     };
 
-    if req.ctx.login.is_none() {
-        return Err(Fallback("media_object_inline logged out page"));
-    }
-    let shell = Shell::load(&req).await?;
+    let shell = if req.ctx.login.is_none() { Shell::load_anonymous(&req).await? } else { Shell::load(&req).await? };
     let mut p = Page::default();
     p.env.insert("MEDIA_OBJECT_ID".into(), json!(id));
     p.env.insert("MEDIA_OBJECT_TYPE".into(), json!(mo.media_type.as_deref().unwrap_or("video")));
@@ -991,10 +1041,22 @@ async fn redirect_action(
             return Ok(unauthorized(&call));
         }
     }
-    if canvas_db::media_services_rows::plugin_setting_exists(pool, "kaltura").await? {
-        return Err(Fallback("media_object_redirect Kaltura configured"));
+    let Some(config) = kaltura_config(pool).await? else {
+        return Ok(plain_text_ok("Media Objects not configured"));
+    };
+    let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
+    if perm.ask(|p| p.feature_enabled(p.site_admin(), "authenticated_iframe_content")).await? {
+        // the media source's URL, fetched to follow its redirect
+        return Err(media_sources_error(pool).await);
     }
-    Ok(plain_text_ok("Media Objects not configured"))
+    // `CanvasKaltura::ClientV3#assetSwfUrl(params[:id])`: the route has no `:id`
+    let url = format!(
+        "https://{}/kwidget/wid/_{}/uiconf_id/{}/entry_id/",
+        config.interp("domain")?,
+        config.interp("partner_id")?,
+        config.interp("player_ui_conf")?,
+    );
+    Ok(crate::redirect::found(&url))
 }
 
 // ===========================================================================
@@ -1029,7 +1091,7 @@ async fn serve_thumbnail(
 
 async fn thumbnail_action(
     call: Call,
-    _media_object_id: Option<String>,
+    media_object_id: Option<String>,
     attachment_id: Option<String>,
     json_req: bool,
 ) -> Result<Response, Fallback> {
@@ -1051,10 +1113,45 @@ async fn thumbnail_action(
             return Ok(unauthorized(&call));
         }
     }
-    if canvas_db::media_services_rows::plugin_setting_exists(pool, "kaltura").await? {
-        return Err(Fallback("media_object_thumbnail Kaltura configured"));
-    }
-    Ok(plain_text_ok("Media Objects not configured"))
+    let Some(config) = kaltura_config(pool).await? else {
+        return Ok(plain_text_ok("Media Objects not configured"));
+    };
+    // `@media_object.try(:media_id) || @media_id`
+    let entry = match (&attachment_id, &media_object_id) {
+        (Some(raw_att), _) => {
+            let att = fdb::attachment_by_id(pool, parse_numeric_id(raw_att)?).await?;
+            let mid = att.and_then(|a| a.media_entry_id).unwrap_or_default();
+            match mdb::find_media_object_by_media_id(pool, &mid).await? {
+                Some(mo) => mo.media_id,
+                // `@media_id` is the missing object's id: `nil.gsub`
+                None => return Err(Fallback::nil_method("gsub")),
+            }
+        }
+        (None, Some(mid)) => mdb::find_media_object_by_media_id(pool, mid).await?.map_or_else(|| mid.clone(), |mo| mo.media_id),
+        (None, None) => return Err(Fallback::nil_method("gsub")),
+    };
+    let int = |k: &str| match call.params.value(k) {
+        Some(p) => crate::api::raised::param_to_i(p).map_err(|e| Fallback::raised(e.class, e.message)),
+        None => Ok(0),
+    };
+    let (width, height) = (int("width")?, int("height")?);
+    // `(params[:type].presence || 2).to_i`
+    let kind = match call.params.value("type") {
+        Some(p) if !matches!(p, Param::Null) && !p.text().is_some_and(|t| t.trim().is_empty()) => {
+            crate::api::raised::param_to_i(p).map_err(|e| Fallback::raised(e.class, e.message))?
+        }
+        _ => 2,
+    };
+    // `CanvasKaltura::ClientV3#thumbnail_url`
+    let clean: String = entry.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    let url = format!(
+        "https://{}/p/{}/thumbnail/entry_id/{clean}/width/{width}/height/{height}/bgcolor/ffffff/type/{kind}/vid_sec/5",
+        config.interp("resource_domain")?,
+        config.interp("partner_id")?,
+    );
+    let mut res = crate::redirect::found(&url);
+    *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
+    Ok(res)
 }
 
 fn plain_text_ok(body: &'static str) -> Response {
@@ -1102,7 +1199,7 @@ async fn immersive_view_action(
                 return Ok(res);
             }
             if req.ctx.login.is_none() {
-                return Err(Fallback("immersive_view unauth logged out"));
+                return Err(media_unauthorized());
             }
             req.ctx.localized = true;
             let shell = Shell::load(&req).await?;

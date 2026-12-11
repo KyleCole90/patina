@@ -52,15 +52,21 @@ async fn show_json(call: Call, raw_uid: String, raw_id: String) -> Result<Respon
         }));
     };
     if att.file_state.as_deref() == Some("deleted") {
-        return Err(Fallback("files#show JSON deleted file"));
+        if att.user_id != viewer {
+            // `404_message` in `formats: [:html]`
+            return Err(Fallback("files#show JSON deleted file"));
+        }
+        // the uploader: no flash for JSON
+        let mut res = call.json(serde_json::json!({ "deleted": true }));
+        let h = res.headers_mut();
+        h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+        h.insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        h.insert(axum::http::header::PRAGMA, HeaderValue::from_static("no-cache"));
+        return Ok(res);
     }
     let ct = att.content_type.as_deref().unwrap_or("").to_string();
-    // `ensure_media_object`
-    if ct.starts_with("video/") || ct.starts_with("audio/") || att.media_entry_id.is_some() {
-        return Err(Fallback("files#show JSON media"));
-    }
-    if matches!(att.workflow_state.as_deref(), Some("pending_upload" | "processing")) {
-        return Err(Fallback("files#show JSON preview processing"));
+    if super::show_html::needs_media_object(&att) {
+        return Err(Fallback("files#show JSON build_media_object"));
     }
     let verifier = call.params.get("verifier").filter(|v| !v.is_empty()).map(str::to_string);
     let domain_root = AccountId(call.ctx.domain_root_account.id);
@@ -70,7 +76,19 @@ async fn show_json(call: Call, raw_uid: String, raw_id: String) -> Result<Respon
         return Ok(super::unauthorized(&call));
     }
     if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), None, "download", domain_root, now).await? {
-        return Ok(super::unauthorized(&call));
+        // `access_allowed(..., no_error_on_failure: true)`: the bare attachment
+        let mut out = Map::new();
+        out.insert("workflow_state".into(), att.workflow_state.clone().map_or(Value::Null, Value::String));
+        out.insert("content_type".into(), Value::String(ct));
+        if let Some(m) = &att.media_entry_id {
+            out.insert("media_entry_id".into(), Value::String(m.clone()));
+        }
+        let mut res = call.json(serde_json::json!({ "attachment": out }));
+        let h = res.headers_mut();
+        h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+        h.insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        h.insert(axum::http::header::PRAGMA, HeaderValue::from_static("no-cache"));
+        return Ok(res);
     }
     let services = canvas_db::accounts::layout(pool, domain_root.0).await?.and_then(|a| a.allowed_services);
     let previewable = google_docs_previewable(services.as_deref(), &ct);
@@ -116,6 +134,9 @@ async fn show_json(call: Call, raw_uid: String, raw_id: String) -> Result<Respon
     let mut out = Map::new();
     out.insert("workflow_state".into(), att.workflow_state.clone().map_or(Value::Null, Value::String));
     out.insert("content_type".into(), Value::String(ct));
+    if let Some(m) = &att.media_entry_id {
+        out.insert("media_entry_id".into(), Value::String(m.clone()));
+    }
     if let Some(u) = public_url {
         out.insert("public_url".into(), Value::String(u));
     }

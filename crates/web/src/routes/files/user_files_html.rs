@@ -55,7 +55,8 @@ async fn other_user_files(app: AppState, req: Request, user_id: String) -> Respo
         let uid = super::parse_numeric_id(&user_id)?;
         let pool = r.ctx.app.db.default_pool();
         let Some(user) = canvas_db::users::profile(pool, uid).await? else {
-            return Err(Fallback("users#files missing user"));
+            // `require_context`'s `User.find` raises RecordNotFound
+            return Err(Fallback::NOT_FOUND);
         };
         let Some(me) = me else {
             return login_redirect::unauthorized_to_login(&r, cookie.as_deref()).map(login_redirect::no_cache);

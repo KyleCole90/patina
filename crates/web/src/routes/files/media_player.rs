@@ -82,17 +82,17 @@ async fn action(
     let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
     let allowed = check_attachment_access(pool, &mut perm, &att, viewer, None, None, "download", domain_root, now).await?;
     drop(perm);
-    if canvas_db::media_services_rows::plugin_setting_exists(pool, "kaltura").await? {
+    if super::media_objects::kaltura_configured(pool).await? {
         return Err(Fallback("media player with Kaltura configured"));
     }
     let Call { ctx, params, .. } = call;
     let asked_html = html_format;
     // `render_rescue_action` sets `request.format = :html` before rendering
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format: html_format || !headers.contains_key("x-requested-with") };
-    if req.ctx.login.is_none() {
-        return Err(Fallback("media player without a login"));
+    if !allowed && req.ctx.login.is_none() {
+        return Err(super::media_objects::media_unauthorized());
     }
-    let shell = Shell::load(&req).await?;
+    let shell = if req.ctx.login.is_none() { Shell::load_anonymous(&req).await? } else { Shell::load(&req).await? };
     if !allowed {
         if !asked_html {
             return Err(Fallback("media player unauthorized non-HTML"));

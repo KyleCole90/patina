@@ -337,6 +337,17 @@ pub(super) async fn web_folder_create(
     Ok(res)
 }
 
+/// `folders#update` when `@folder.update` fails one validation: JSON gets
+/// `@folder.errors` (400); HTML's `render :edit` has no template.
+fn folder_invalid(call: &Call, wants_json: bool, xhr: bool, attr: &str, message: &str) -> Result<Response, Fallback> {
+    if !wants_json {
+        return Err(Fallback("folders#update validation error"));
+    }
+    let mut res = crate::routes::groups_collab::validation_errors(call, &[(attr, message.to_string())]);
+    apply_cache_buster(&mut res, xhr);
+    Ok(res)
+}
+
 /// `PUT/PATCH /{courses,groups,users,accounts}/:id/folders/:id` (`folders#update`).
 pub(super) async fn web_folder_update(
     call: Call,
@@ -370,8 +381,13 @@ pub(super) async fn web_folder_update(
     let mut new_name = folder.name.clone().unwrap_or_default();
     if let Some(n) = ptext("name") {
         let trimmed = n.trim();
-        if trimmed.chars().count() > 255 || (folder.parent_folder_id.is_none() && trimmed != fdb::root_folder_name(&folder.context_type)) {
+        let moving = ptext("parent_folder_id").is_some_and(|s| !s.is_empty());
+        if trimmed.chars().count() > 255 || (moving && folder.parent_folder_id.is_none()) {
             return Err(Fallback("folders#update validation error"));
+        }
+        if folder.parent_folder_id.is_none() && trimmed != fdb::root_folder_name(&folder.context_type) {
+            // `protect_root_folder_name`
+            return folder_invalid(&call, wants_json, xhr, "name", "Root folder name cannot be changed");
         }
         new_name = if trimmed.is_empty() { "New Folder".into() } else { trimmed.replace('/', "_") };
     }
@@ -382,7 +398,8 @@ pub(super) async fn web_folder_update(
             return Err(in_context_nf(ctx_type, cid));
         };
         if fdb::would_recurse_folder(pool, folder.id, pf.id).await? {
-            return Err(Fallback("folders#update recurse"));
+            // `reject_recursive_folder_structures`
+            return folder_invalid(&call, wants_json, xhr, "parent_folder_id", "A folder cannot be the parent of itself");
         }
         new_parent_id = Some(pf.id);
     }

@@ -21,9 +21,7 @@
 //!   302 redirect to `create_success`); [`complete_upload`] handles `create_success`
 //!   (quota/exemption verification, `file_state = 'available'`, duplicate handling,
 //!   and `attachment_json` response).
-//! - **Download & verifiers**: [`access_allowed`] verifies UUID verifiers,
-//!   HS256/HS512 JWT verifiers (`Attachments::Verification`), submission
-//!   associations, and `Attachment` policy; [`send_local_file`] streams the
+//! - **Download**: [`send_local_file`] streams the
 //!   stored file with Canvas's headers (`Content-Disposition`, `Cache-Control`,
 //!   `Expires`, `X-Robots-Tag`).
 
@@ -1260,97 +1258,6 @@ pub(crate) fn doc_preview_canvadoc_url(
 // Verifiers (`Attachments::Verification`) & File Download
 // ---------------------------------------------------------------------------
 
-/// Checks `Attachments::Verification#valid_verifier_for_permission?`.
-pub async fn valid_verifier(
-    pool: &canvas_db::PgPool,
-    p: &Policy<'_>,
-    att: &AttachmentRow,
-    verifier: &str,
-    permission: &str,
-    root_account_id: AccountId,
-    now: NaiveDateTime,
-) -> Result<bool, Fallback> {
-    // 1. Legacy UUID verifier (exact match or related attachment with same root/cloned_item)
-    if !p.feature_enabled(root_account_id, "disable_file_verifier_access") {
-        if let Some(ref att_uuid) = att.uuid {
-            if constant_time_eq(verifier.as_bytes(), att_uuid.as_bytes()) {
-                return Ok(true);
-            }
-            if verifier.len() == att_uuid.len()
-                && fdb::related_attachment_has_uuid(pool, att, verifier).await?
-            {
-                return Ok(true);
-            }
-        }
-    }
-
-    // 2. Signed JWT verifier (`CanvasSecurity.decode_jwt`)
-    let keys = load_jwt_keys();
-    let Some(claims) = decode_jwt(verifier, &keys, now.and_utc().timestamp()) else {
-        return Ok(false);
-    };
-    if claims.get("id").and_then(|v| v.as_i64()) != Some(att.id) {
-        return Ok(false);
-    }
-    let user_id = claims.get("user_id").and_then(|v| v.as_i64());
-    let pm = claims.get("pm").and_then(|v| v.as_str());
-    if user_id.is_none() && pm.is_none() {
-        return Ok(true);
-    }
-    if pm.is_some() {
-        // Custom permission map (`r_rd` on `ctx` asset string): defer to Rails.
-        return Err(Fallback("jwt verifier with permission map"));
-    }
-    let Some(pa) = p.facts.files.attachments.get(&att.id) else {
-        return Err(Fallback("jwt verifier attachment not loaded"));
-    };
-    if let Some(uid) = user_id {
-        if !p.facts.users.contains_key(&UserId(uid)) {
-            return Err(Fallback("jwt verifier user not loaded"));
-        }
-    }
-    Ok(p.grants(pa, user_id.map(UserId), permission))
-}
-
-/// Checks `AttachmentHelper#access_allowed(attachment:, user:, access_type:)`.
-pub async fn access_allowed(
-    pool: &canvas_db::PgPool,
-    p: &Policy<'_>,
-    att: &AttachmentRow,
-    viewer: Option<i64>,
-    verifier: Option<&str>,
-    location: Option<&str>,
-    access_type: &str,
-    root_account_id: AccountId,
-    now: NaiveDateTime,
-) -> Result<bool, Fallback> {
-    if location.is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("attachment access via location"));
-    }
-    if let Some(v) = verifier.filter(|s| !s.is_empty()) {
-        if valid_verifier(pool, p, att, v, access_type, root_account_id, now).await? {
-            return Ok(true);
-        }
-    }
-    let sub_ids = fdb::submission_ids_for_attachment(pool, att.id).await?;
-    if !sub_ids.is_empty() {
-        // Check if any associated submission grants `access_type` (fallback if submission not in policy facts).
-        for sid in sub_ids {
-            if let Some(sub) = p.facts.coursework.submissions.get(&sid) {
-                if p.grants(sub, viewer.map(UserId), access_type) {
-                    return Ok(true);
-                }
-            } else {
-                return Err(Fallback("submission-associated attachment access"));
-            }
-        }
-    }
-    let Some(pa) = p.facts.files.attachments.get(&att.id) else {
-        return Err(Fallback("policy attachment missing"));
-    };
-    Ok(p.grants(pa, viewer.map(UserId), access_type))
-}
-
 /// Streams a locally stored file matching `AttachmentHelper#render_or_redirect_to_stored_file`.
 pub async fn send_local_file(
     pool: &canvas_db::PgPool,
@@ -1849,33 +1756,6 @@ pub fn decode_local_policy(
         return None;
     }
     val.get("attachment_id")?.as_i64()
-}
-
-fn load_jwt_keys() -> Vec<String> {
-    let root = PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
-    let Ok(text) = std::fs::read_to_string(root.join("config/security.yml")) else {
-        return vec![];
-    };
-    let mut keys = Vec::new();
-    let mut in_jwt = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("jwt_encryption_keys:") {
-            in_jwt = true;
-            continue;
-        }
-        if in_jwt {
-            if let Some(rest) = trimmed.strip_prefix('-') {
-                let k = rest.trim().trim_matches(|c| c == '\'' || c == '"');
-                if k.len() == 64 {
-                    keys.push(k.to_string());
-                }
-            } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                in_jwt = false;
-            }
-        }
-    }
-    keys
 }
 
 /// Verifies an HS256 / HS512 JWT (`CanvasSecurity.decode_jwt`) against `keys`.

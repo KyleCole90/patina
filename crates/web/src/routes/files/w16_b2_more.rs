@@ -94,7 +94,8 @@ pub(super) async fn web_files_images(
         })
         .await?;
     if !can_read {
-        return Err(Fallback("files#images unauthorized HTML"));
+        // `authorized_action`'s `render_unauthorized_action`
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(ctx_type, cid, Some("files"))));
     }
     let roots = fdb::root_folders_in_context(pool, ctx_type, cid).await?;
     let can_read_root = if let Some(root) = roots.first() {
@@ -353,14 +354,14 @@ pub(super) async fn web_file_update(
         if let Some(f) = fdb::active_folder_in_context(pool, ct, cid, fid).await? {
             let mut fperm = FilePerm::load(&call, FilesScope { folders: vec![f.id], ..FilesScope::default() }).await?;
             if !fperm.ask(|p| p.grants(&p.facts.files.folders[&f.id], Some(UserId(me)), "manage_contents")).await? {
-                return Err(Fallback("files#update folder unauthorized"));
+                return update_refused(&call, wants_json, ct, cid);
             }
             new_folder_id = Some(f.id);
         }
     }
     let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
     if !perm.ask(|p| p.grants(&p.facts.files.attachments[&att.id], Some(UserId(me)), "update")).await? {
-        return super::web_refuse(&call, wants_json, "files#update unauthorized HTML");
+        return update_refused(&call, wants_json, ct, cid);
     }
     let new_dn = ptext("display_name")
         .map(str::to_string)
@@ -443,4 +444,19 @@ pub(super) async fn web_file_update(
     };
     apply_cache_buster(&mut res, xhr);
     Ok(res)
+}
+
+/// `files#update`'s `authorized_action` refusal in the file's context.
+fn update_refused(call: &Call, wants_json: bool, ct: &str, cid: i64) -> Result<Response, Fallback> {
+    if wants_json {
+        return super::web_refuse(call, true, "");
+    }
+    let kind = match ct {
+        "Course" => "Course",
+        "Group" => "Group",
+        "User" => "User",
+        "Account" => "Account",
+        _ => return Err(Fallback::UNAUTHORIZED),
+    };
+    Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(kind, cid, Some("files"))))
 }

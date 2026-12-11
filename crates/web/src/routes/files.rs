@@ -5740,10 +5740,8 @@ async fn course_file_preview(
     Path((cid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if is_media(&app, &fid).await {
-        return crate::page::serve(app, req, move |r| media_preview_page(r, "Course", cid, fid)).await;
-    }
-    api::serve(app, req, |call| file_preview_action(call, "Course", cid, fid)).await
+    let headers = req.headers().clone();
+    crate::page::serve(app, req, move |r| file_preview_page(r, "Course", cid, fid, headers)).await
 }
 
 async fn user_file_preview(
@@ -5751,38 +5749,53 @@ async fn user_file_preview(
     Path((uid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if is_media(&app, &fid).await {
-        return crate::page::serve(app, req, move |r| media_preview_page(r, "User", uid, fid)).await;
-    }
-    api::serve(app, req, |call| file_preview_action(call, "User", uid, fid)).await
+    let headers = req.headers().clone();
+    crate::page::serve(app, req, move |r| file_preview_page(r, "User", uid, fid, headers)).await
 }
 
-/// `FilePreviewsController#show`: only the Google Docs and `text/html`
-/// redirects. Every rendered template falls back.
-/// `FilePreviewsController#show` up to the file's type: the login, the file
-/// in its context, and the read and download rights.
+/// What `FilePreviewsController#show` renders.
+enum Preview {
+    /// `shared/errors/404_message`: no such file in the context.
+    NotFound(ResolvedContext),
+    /// `file_previews/unauthorized_preview`: no `:read`.
+    Unauthorized(ResolvedContext),
+    /// `file_previews/lock_explanation`: `:read` but no `:download`.
+    Locked { att: AttachmentRow, rctx: ResolvedContext, msg: PreviewLock },
+    /// `file_previews/media_preview`.
+    Media { att: AttachmentRow, rctx: ResolvedContext, user: Option<i64> },
+    /// `file_previews/no_preview`, after the module read.
+    NoPreview { att: AttachmentRow, rctx: ResolvedContext },
+    /// A redirect or `img_preview`, its writes done.
+    Done(Response),
+}
+
+/// The lock `lock_explanation` explains.
+enum PreviewLock {
+    /// `@file.folder.locked?`: the folder's name.
+    Folder(String),
+    /// `@file.locked_for?(@current_user)`, if it gave a hash.
+    Item(Option<canvas_policy::files_facts::AttachmentLock>),
+}
+
+/// `FilePreviewsController#show` up to the file's type: the file in its
+/// context, and the read and download rights.
 async fn preview_checks<'a>(
     call: &'a Call,
     kind: &'static str,
     raw_cid: &str,
     raw_id: &str,
-) -> Result<(AttachmentRow, ResolvedContext, i64, FilePerm<'a>), Fallback> {
+) -> Result<Result<(AttachmentRow, ResolvedContext, Option<i64>, FilePerm<'a>), Preview>, Fallback> {
     if call.params.has("sf_verifier") || call.params.has("access_token") {
         return Err(Fallback("file_preview token or sf_verifier"));
     }
-    let Some(login) = &call.ctx.login else {
-        return Err(Fallback("file_preview anonymous"));
-    };
-    if login.pseudonym.is_none() {
+    if call.ctx.login.as_ref().is_some_and(|l| l.pseudonym.is_none()) {
         return Err(Fallback("file_preview login without a pseudonym"));
     }
-    let user_id = login.user.id;
+    let user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let pool = call.ctx.app.db.default_pool();
     let id = parse_numeric_id(raw_id)?;
-    let rctx = match resolve_context(call, kind, raw_cid).await? {
-        Ok(c) => c,
-        Err(_) => return Err(Fallback("file_preview context not found")),
-    };
+    // `get_context`'s `api_find` raises `RecordNotFound`
+    let rctx = resolve_context(call, kind, raw_cid).await?.map_err(|_| Fallback::NOT_FOUND)?;
     // `@context.attachments.not_deleted.find_by(id:)`
     let att = match fdb::attachment_by_id(pool, id).await? {
         Some(a)
@@ -5792,7 +5805,7 @@ async fn preview_checks<'a>(
         {
             a
         }
-        _ => return Err(Fallback("file_preview 404 template")),
+        _ => return Ok(Err(Preview::NotFound(rctx))),
     };
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let now = call.ctx.clock.now_naive();
@@ -5809,7 +5822,7 @@ async fn preview_checks<'a>(
             pool,
             &mut perm,
             &att,
-            Some(user_id),
+            user_id,
             call.params.get("verifier"),
             call.params.get("location"),
             access,
@@ -5817,24 +5830,36 @@ async fn preview_checks<'a>(
             now,
         )
         .await?;
-        if !ok {
-            return Err(Fallback("file_preview unauthorized or locked template"));
+        if ok {
+            continue;
         }
+        if access == "read" {
+            return Ok(Err(Preview::Unauthorized(rctx)));
+        }
+        // `@lock_info = @file.locked_for?(@current_user)`; the view checks the folder first
+        let folder_locked = match att.folder_id {
+            Some(fid) => perm.ask(|p| p.facts.files.folders.get(&fid).is_some_and(|f| p.folder_locked(f))).await?,
+            None => false,
+        };
+        let msg = if folder_locked {
+            let fid = att.folder_id.unwrap_or_default();
+            PreviewLock::Folder(fdb::folder_by_id(pool, fid).await?.and_then(|f| f.name).unwrap_or_default())
+        } else {
+            let me = user_id.map(UserId);
+            let lock = perm
+                .ask(|p| p.facts.files.attachments.get(&att.id).and_then(|pa| p.attachment_locked_for(pa, me, false)))
+                .await?;
+            if matches!(lock, Some(canvas_policy::files_facts::AttachmentLock::ContextModule { complex: true, .. })) {
+                return Err(Fallback("file_preview locked by module prerequisites"));
+            }
+            PreviewLock::Item(lock)
+        };
+        return Ok(Err(Preview::Locked { att, rctx, msg }));
     }
     if att.instfs_uuid.is_some() {
         return Err(Fallback("file_preview instfs"));
     }
-    Ok((att, rctx, user_id, perm))
-}
-
-/// Routing only: whether `file_id` names an audio or video file, whose
-/// preview is a page. The page handler checks everything again.
-async fn is_media(app: &AppState, raw_id: &str) -> bool {
-    let Ok(id) = raw_id.parse::<i64>() else { return false };
-    match fdb::attachment_by_id(app.db.default_pool(), id).await {
-        Ok(Some(a)) => a.content_type.as_deref().is_some_and(|c| c.starts_with("audio/") || c.starts_with("video/")),
-        _ => false,
-    }
+    Ok(Ok((att, rctx, user_id, perm)))
 }
 
 /// `log_asset_access(@file, "files", "files")`, logged by `log_participation`.
@@ -5872,26 +5897,242 @@ async fn log_preview_access(
     Ok(())
 }
 
-/// `file_previews/media_preview` (`layout: false`) for an audio or video
-/// file: `_head`, the view's own `<body>`, `_foot`. The module read and the
-/// access log run once the page has rendered.
-async fn media_preview_page(req: crate::page::Req, kind: &'static str, raw_cid: String, raw_id: String) -> Result<Response, Fallback> {
-    use crate::page::{self, Page, Req, Shell};
+/// `@file.context_module_action(@current_user, :read)`.
+async fn preview_module_read(ctx: &crate::ctx::Ctx, att: &AttachmentRow, user_id: Option<i64>) -> Result<(), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    if let (Some(uid), Some(cid)) = (user_id, att.context_id.filter(|_| att.context_type.as_deref() == Some("Course")))
+        && fdb::attachment_has_module_tags(pool, att.id).await?
+    {
+        crate::routes::discussions::module_action::context_module_action(
+            ctx,
+            cid,
+            uid,
+            &[("Attachment", att.id)],
+            crate::routes::discussions::module_action::ModuleAction::Read,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// `FilePreviewsController#show`. The checks run on a [`Call`]; the pages
+/// it renders (`layout: false` views of `_head` and `_foot`) on the
+/// [`crate::page::Req`].
+async fn file_preview_page(
+    req: crate::page::Req,
+    kind: &'static str,
+    raw_cid: String,
+    raw_id: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
+    use crate::page::{self, Page, Req};
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: api::Encoding::default() };
-    let checked = preview_checks(&call, kind, &raw_cid, &raw_id).await.map(|(att, rctx, user_id, _)| (att, rctx, user_id));
+    let preview = file_preview_action(&call, kind, &raw_cid, &raw_id).await;
     let Call { ctx, params, .. } = call;
     let mut req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     req.ctx.localized = true;
-    let (att, rctx, user_id) = checked?;
+    let preview = match preview? {
+        Preview::Done(res) => return Ok(res),
+        p => p,
+    };
+    let shell = load_preview_shell(&req).await?;
+    let l = shell.locale.as_str();
+    const PLAIN_BODY: &str = "<body style=\"margin:0; padding: 0; background: transparent;\">";
+    let mut js_bundles = vec![];
+    let (rctx, body, content, status, module_read) = match preview {
+        Preview::Done(res) => return Ok(res),
+        Preview::Media { att, rctx, user } => return media_preview_page(req, shell, kind, att, rctx, user).await,
+        Preview::NotFound(rctx) => {
+            // the action never calls `js_env`
+            let p = Page { css_bundles: vec!["react_files"], no_headers: true, js_env_from_view: true, ..Page::default() };
+            let mut p = preview_context_page(&req, &shell, kind, &rctx, p).await?;
+            // `@show_left_side = false`
+            p.tabs = None;
+            return crate::page::error_pages::render_404_message(&req, &shell, &headers, p).await;
+        }
+        Preview::Unauthorized(rctx) => {
+            let content = format!(
+                "  <div id=\"content\" class=\"file_preview_container\" style=\"{PREVIEW_BOX}\">\n    <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n    <h2>{}</h2>\n    <div>{}</div>\n  </div>",
+                h(&crate::i18n::t_inferred(l, "Access Denied", &[])),
+                h(&crate::i18n::t_inferred(l, "You don't have access to view this resource.", &[])),
+            );
+            (rctx, PLAIN_BODY, content, Some(StatusCode::UNAUTHORIZED), None)
+        }
+        Preview::Locked { att, rctx, msg } => {
+            let text = match msg {
+                PreviewLock::Folder(folder) => h(&crate::i18n::t(
+                    l,
+                    "file_previews.lock_explanation.messages.folder_locked",
+                    "The folder \"%{folder},\" which includes this file, has been locked.",
+                    &[("folder", &folder)],
+                )),
+                PreviewLock::Item(None) => {
+                    h(&crate::i18n::t(l, "file_previews.lock_explanation.messages.file_locked", "This file has not been unlocked yet.", &[]))
+                }
+                PreviewLock::Item(Some(lock)) => {
+                    let now = req.ctx.clock.now_naive();
+                    let (info, module) = show_html::lock_info(att.id, &lock, now);
+                    let course = (kind == "Course").then_some(rctx.context_id);
+                    let module = module.filter(|_| info.unlock_at.is_none());
+                    if module.as_ref().is_some_and(|m| m != "unpublished") && course.is_some() {
+                        // `lock_explanation` adds `js_bundle :prerequisites_lookup`
+                        js_bundles.push("prerequisites_lookup");
+                    }
+                    let zone = shell.zone()?;
+                    let text = canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
+                        canvas_serializers::locked_for::lock_explanation(&info, "file", course, &shell.base_url, now)
+                    })
+                    .map_err(|e| Fallback(e.0))?;
+                    // only the module explanation is html_safe
+                    if module.is_some() { text } else { h(&text) }
+                }
+            };
+            let content = format!(
+                "<div id=\"content\" class=\"file_preview_container\">\n  <h2>{}</h2>\n  <div>\n      {text}\n  </div>\n</div>",
+                h(att.display_name.as_deref().unwrap_or(""))
+            );
+            (rctx, "<body>", content, None, None)
+        }
+        Preview::NoPreview { att, rctx } => {
+            let prefix = if kind == "Course" { "courses" } else { "users" };
+            let size = att.size.map_or_else(|| "size unknown".to_string(), crate::file_store::number_to_human_size);
+            let content = format!(
+                "  <div id=\"content\" class=\"file_preview_container\" style=\"{PREVIEW_BOX}\">\n    <h2>{}</h2>\n    <div>{} {}</div>\n    <div style=\"margin-top: 1rem;\">\n      <a href=\"/{prefix}/{}/files/{}/download?download_frd=1\" class=\"btn\">\n        <i class=\"icon-download\" aria-hidden=\"true\"></i> {}\n      </a>\n    </div>\n  </div>",
+                h(&crate::i18n::t(l, "file_previews.no_preview_available", "No preview is available for this file.", &[])),
+                h(att.display_name.as_deref().unwrap_or("")),
+                h(&size),
+                rctx.context_id,
+                att.id,
+                h(&crate::i18n::t(l, "file_previews.download", "Download", &[])),
+            );
+            (rctx, PLAIN_BODY, content, None, Some(att))
+        }
+    };
+    let common = page::assets::get().map_err(Fallback)?.css_url("common", &shell.css_variant(false)).map_err(Fallback)?;
+    let p = Page {
+        js_bundles,
+        css_bundles: vec!["react_files"],
+        head_before_css: format!("<link rel=\"stylesheet\" href=\"{common}\" media=\"all\" />\n  "),
+        bare: true,
+        bare_body: Some(body.to_string()),
+        content,
+        // the action never calls `js_env`
+        js_env_from_view: true,
+        ..Page::default()
+    };
+    let p = preview_bare_context(&req, &shell, kind, &rctx, p).await?;
+    let mut res = page::render(&req, &shell, p).await?;
+    if let Some(s) = status {
+        *res.status_mut() = s;
+    }
+    // the page rendered: now its writes, so a fallback can't repeat them
+    if let Some(att) = &module_read {
+        let user = req.ctx.login.as_ref().map(|l| l.user.id);
+        preview_module_read(&req.ctx, att, user).await.map_err(Fallback::after_write)?;
+    }
+    Ok(res)
+}
+
+/// The inline style `no_preview` and `unauthorized_preview` center with.
+const PREVIEW_BOX: &str = "margin:0; padding: 0; position: absolute; top: 50%; left: 50%; -webkit-transform: translate(-50%, -50%); transform: translate(-50%, -50%); color: white; text-align: center;";
+
+fn h(s: &str) -> String {
+    crate::redirect::html_escape(s)
+}
+
+async fn load_preview_shell(req: &crate::page::Req) -> Result<crate::page::Shell, Fallback> {
+    match req.ctx.login {
+        Some(_) => crate::page::Shell::load(req).await,
+        None => crate::page::Shell::load_anonymous(req).await,
+    }
+}
+
+/// The page in `@context`'s layout (`get_context`'s crumb included).
+async fn preview_context_page(
+    req: &crate::page::Req,
+    shell: &crate::page::Shell,
+    kind: &'static str,
+    rctx: &ResolvedContext,
+    p: crate::page::Page,
+) -> Result<crate::page::Page, Fallback> {
+    if kind == "Course" {
+        let cshell = crate::page::CourseShell::load(req, shell, rctx.context_id, &[]).await?;
+        return Ok(cshell.page(crate::page::Page { context_in_env: true, ..p }));
+    }
+    let me = req.ctx.login.as_ref().map(|l| l.user.id);
+    if me != Some(rctx.context_id) {
+        return Err(Fallback("file_preview 404 in another user's files"));
+    }
+    let current = json!({
+        "id": rctx.context_id.to_string(),
+        "name": shell.user.name.clone(),
+        "type": "User",
+        "url": format!("{}/about/{}", shell.base_url, rctx.context_id),
+    });
+    Ok(crate::page::Page {
+        // `add_crumb(@context.short_name, user_url)`
+        crumbs: vec![crate::page::Crumb::link(shell.user.short_name().to_string(), format!("{}/about/{}", shell.base_url, rctx.context_id))],
+        user_current_context: Some(current),
+        context_asset: Some(format!("user_{}", rctx.context_id)),
+        context_in_env: true,
+        ..p
+    })
+}
+
+/// A `layout: false` page's `@context`: its ENV and time zone, no menu.
+async fn preview_bare_context(
+    req: &crate::page::Req,
+    shell: &crate::page::Shell,
+    kind: &'static str,
+    rctx: &ResolvedContext,
+    p: crate::page::Page,
+) -> Result<crate::page::Page, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    if kind == "Course" {
+        let cshell = crate::page::CourseShell::load(req, shell, rctx.context_id, &[]).await?;
+        let mut p = cshell.page(crate::page::Page { context_in_env: true, ..p });
+        p.tabs = None;
+        p.crumbs.clear();
+        p.crumb_ids.clear();
+        return Ok(p);
+    }
+    let me = req.ctx.login.as_ref().map(|l| l.user.id);
+    let name = if Some(rctx.context_id) == me {
+        shell.user.name.clone()
+    } else {
+        fdb::find_user(pool, rctx.context_id).await?.and_then(|u| u.name)
+    };
+    let current = json!({
+        "id": rctx.context_id.to_string(),
+        "name": name,
+        "type": "User",
+        "url": format!("{}/about/{}", shell.base_url, rctx.context_id),
+    });
+    Ok(crate::page::Page {
+        user_current_context: Some(current),
+        context_asset: Some(format!("user_{}", rctx.context_id)),
+        context_in_env: true,
+        ..p
+    })
+}
+
+/// `file_previews/media_preview` (`layout: false`) for an audio or video
+/// file: `_head`, the view's own `<body>`, `_foot`. The module read and the
+/// access log run once the page has rendered.
+async fn media_preview_page(
+    req: crate::page::Req,
+    shell: crate::page::Shell,
+    kind: &'static str,
+    att: AttachmentRow,
+    rctx: ResolvedContext,
+    user: Option<i64>,
+) -> Result<Response, Fallback> {
+    use crate::page::{self, Page};
     let pool = req.ctx.app.db.default_pool();
     let ct = att.content_type.as_deref().unwrap_or("");
-    if !(ct.starts_with("audio/") || ct.starts_with("video/")) {
-        return Err(Fallback("file_preview rendered template"));
-    }
     // `attachment_locked?`: a blueprint child's restricted file
     let bp_locked = canvas_db::master_courses::attachment_locked_for_preview(pool, att.id).await?;
-    let shell = Shell::load(&req).await?;
     let prefix = if kind == "Course" { "courses" } else { "users" };
     // `media_preview_attributes`: `data-#{attr}=#{val} `, unquoted
     let mut attrs = format!(
@@ -5920,59 +6161,23 @@ async fn media_preview_page(req: crate::page::Req, kind: &'static str, raw_cid: 
         ),
         ..Page::default()
     };
-    let p = if kind == "Course" {
-        // `@context` is the course: its ENV and time zone, no menu in a bare page
-        let cshell = page::CourseShell::load(&req, &shell, rctx.context_id, &[]).await?;
-        let mut p = cshell.page(Page { context_in_env: true, ..p });
-        p.tabs = None;
-        p.crumbs.clear();
-        p.crumb_ids.clear();
-        p
-    } else {
-        let name = if rctx.context_id == user_id {
-            shell.user.name.clone()
-        } else {
-            fdb::find_user(pool, rctx.context_id).await?.and_then(|u| u.name)
-        };
-        let current = json!({
-            "id": rctx.context_id.to_string(),
-            "name": name,
-            "type": "User",
-            "url": format!("{}/about/{}", shell.base_url, rctx.context_id),
-        });
-        Page {
-            user_current_context: Some(current),
-            context_asset: Some(format!("user_{}", rctx.context_id)),
-            context_in_env: true,
-            ..p
-        }
-    };
+    let p = preview_bare_context(&req, &shell, kind, &rctx, p).await?;
     let res = page::render(&req, &shell, p).await?;
     // the page rendered: now its writes, so a fallback can't repeat them
-    if kind == "Course" && fdb::attachment_has_module_tags(pool, att.id).await? {
-        crate::routes::discussions::module_action::context_module_action(
-            &req.ctx,
-            rctx.context_id,
-            user_id,
-            &[("Attachment", att.id)],
-            crate::routes::discussions::module_action::ModuleAction::Read,
-        )
-        .await?;
+    preview_module_read(&req.ctx, &att, user).await?;
+    if let Some(uid) = user {
+        log_preview_access(&req.ctx, kind, &rctx, &att, uid).await?;
     }
-    log_preview_access(&req.ctx, kind, &rctx, &att, user_id).await?;
     Ok(res)
 }
 
-async fn file_preview_action(
-    call: Call,
-    kind: &'static str,
-    raw_cid: String,
-    raw_id: String,
-) -> Outcome {
-    let (att, rctx, user_id, mut perm) = preview_checks(&call, kind, &raw_cid, &raw_id).await?;
+async fn file_preview_action(call: &Call, kind: &'static str, raw_cid: &str, raw_id: &str) -> Result<Preview, Fallback> {
+    let (att, rctx, user_id, mut perm) = match preview_checks(call, kind, raw_cid, raw_id).await? {
+        Ok(found) => found,
+        Err(page) => return Ok(page),
+    };
     let pool = call.ctx.app.db.default_pool();
     let domain_root = AccountId(call.ctx.domain_root_account.id);
-    let has_module_tags = fdb::attachment_has_module_tags(pool, att.id).await?;
     let canvadoc_url = if fdb::canvadocs_plugin_enabled(pool).await? {
         let for_sub = match att.folder_id {
             Some(fid) => !fdb::canvadoc_submission_folder_ids(pool, &[fid]).await?.is_empty(),
@@ -5984,7 +6189,7 @@ async fn file_preview_action(
         if canvas_serializers::attachment::is_canvadocable(att.content_type.as_deref(), for_sub, iwork) {
             let key = call.ctx.app.encryption_keys.current().as_str();
             let shard = canvas_db::default_shard_id(pool).await?;
-            let user_gid = Some(shard * 10_000_000_000_000 + user_id);
+            let user_gid = user_id.map(|u| shard * 10_000_000_000_000 + u);
             Some(canvas_serializers::attachment::canvadoc_session_url(
                 serde_json::Map::new(),
                 user_gid,
@@ -6030,8 +6235,11 @@ async fn file_preview_action(
             _ => "users",
         };
         format!("{}/{prefix}/{}/files/{}/preview", call.origin, rctx.context_id, att.id)
+    } else if ct.starts_with("audio/") || ct.starts_with("video/") {
+        return Ok(Preview::Media { att, rctx, user: user_id });
     } else {
-        return Err(Fallback("file_preview rendered template"));
+        // `@accessed_asset = nil`: no access log
+        return Ok(Preview::NoPreview { att, rctx });
     };
     // `file_previews/img_preview` (`layout: false`); `instfs_hosted?` is false here
     let img_html = ct.starts_with("image/").then(|| {
@@ -6042,26 +6250,12 @@ async fn file_preview_action(
         )
     });
 
-    if has_module_tags
-        && let Some(cid) = att.context_id.filter(|_| att.context_type.as_deref() == Some("Course"))
-    {
-        crate::routes::discussions::module_action::context_module_action(
-            &call.ctx,
-            cid,
-            user_id,
-            &[("Attachment", att.id)],
-            crate::routes::discussions::module_action::ModuleAction::Read,
-        )
-        .await?;
+    preview_module_read(&call.ctx, &att, user_id).await?;
+    if let Some(uid) = user_id {
+        log_preview_access(&call.ctx, kind, &rctx, &att, uid)
+            .await
+            .map_err(Fallback::after_write)?;
     }
-    log_preview_access(&call.ctx, kind, &rctx, &att, user_id)
-        .await
-        .map_err(Fallback::after_write)?;
-    let global_user = canvas_db::default_shard_id(pool)
-        .await
-        .map_err(crate::api::raised::db_err)?
-        * 10_000_000_000_000
-        + user_id;
     let mut res = match img_html {
         Some(body) => {
             let mut r = Response::new(Body::from(body));
@@ -6074,8 +6268,15 @@ async fn file_preview_action(
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    h.insert("x-canvas-user-id", HeaderValue::from(global_user));
-    Ok(res)
+    if let Some(uid) = user_id {
+        let global_user = canvas_db::default_shard_id(pool)
+            .await
+            .map_err(Fallback::after_write)?
+            * 10_000_000_000_000
+            + uid;
+        h.insert("x-canvas-user-id", HeaderValue::from(global_user));
+    }
+    Ok(Preview::Done(res))
 }
 
 /// `GoogleDocsPreview.previewable?` for a locally stored file.
