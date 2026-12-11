@@ -248,7 +248,44 @@ impl SessionHash {
     /// so that case loads as empty too.
     pub fn flash_keep_set(&mut self, key: &str, msg: &str) {
         let is = |v: &SessionVal, name: &str| matches!(v, SessionVal::Str(b, _) if b == name.as_bytes());
-        let (mut flashes, default) = match self.get("flash") {
+        let (mut flashes, default) = self.kept_flashes();
+        let val = SessionVal::str_utf8(msg);
+        match flashes.iter_mut().find(|(k, _)| is(k, key)) {
+            Some((_, v)) => *v = val,
+            None => flashes.push((SessionVal::str_utf8(key), val)),
+        }
+        self.store_flashes(flashes, default);
+    }
+
+    /// `redirect_to`'s `flash.keep` in an action that sets no flash: the
+    /// loaded flash (as [`Self::flash_keep_set`] reads it) is stored again,
+    /// and `commit_flash` deletes a `flash` key that keeps nothing.
+    pub fn flash_keep(&mut self) {
+        if self.get("flash").is_none() {
+            return;
+        }
+        let (flashes, default) = self.kept_flashes();
+        if flashes.is_empty() {
+            self.delete("flash");
+        } else {
+            self.store_flashes(flashes, default);
+        }
+    }
+
+    fn store_flashes(&mut self, flashes: Vec<(SessionVal, SessionVal)>, default: Option<Box<SessionVal>>) {
+        self.set(
+            "flash",
+            marshal_hash(vec![
+                ("discard", SessionVal::Array(Vec::new())),
+                ("flashes", SessionVal::Hash(flashes, default)),
+            ]),
+        );
+    }
+
+    /// `FlashHash.from_session_value`: the stored `flashes` minus `discard`.
+    #[allow(clippy::type_complexity)]
+    fn kept_flashes(&self) -> (Vec<(SessionVal, SessionVal)>, Option<Box<SessionVal>>) {
+        match self.get("flash") {
             Some(f @ SessionVal::Hash(..)) => match hash_get(f, "flashes") {
                 Some(SessionVal::Hash(entries, default)) => {
                     let discard = match hash_get(f, "discard") {
@@ -267,19 +304,7 @@ impl SessionHash {
                 _ => (vec![], None),
             },
             _ => (vec![], None),
-        };
-        let val = SessionVal::str_utf8(msg);
-        match flashes.iter_mut().find(|(k, _)| is(k, key)) {
-            Some((_, v)) => *v = val,
-            None => flashes.push((SessionVal::str_utf8(key), val)),
         }
-        self.set(
-            "flash",
-            marshal_hash(vec![
-                ("discard", SessionVal::Array(Vec::new())),
-                ("flashes", SessionVal::Hash(flashes, default)),
-            ]),
-        );
     }
 
     /// `flash[key] = msg` in an action that renders: the flash this
