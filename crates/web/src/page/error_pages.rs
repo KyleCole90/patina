@@ -547,17 +547,35 @@ pub async fn render_404_message(
     headers: &axum::http::HeaderMap,
     p: crate::page::Page,
 ) -> Result<Response, Fallback> {
+    render_404_message_with(req, shell, headers, p, None).await
+}
+
+/// [`render_404_message`] with the action's `@not_found_message`, shown
+/// under the heading.
+pub async fn render_404_message_with(
+    req: &crate::page::Req,
+    shell: &crate::page::Shell,
+    headers: &axum::http::HeaderMap,
+    p: crate::page::Page,
+    message: Option<&str>,
+) -> Result<Response, Fallback> {
     // `send_broken_content!` reads the referer
     if headers.contains_key(header::REFERER) {
         return Err(Fallback("404_message referer send_broken_content"));
     }
     let l = shell.locale.as_str();
     let heading = crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
+    // the view's bundles follow any the action added
+    let js_bundles = p.js_bundles.iter().copied().chain(["not_found_index"]).collect();
+    let css_bundles = p.css_bundles.iter().copied().chain(["not_found_index"]).collect();
     let p = crate::page::Page {
         title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
-        js_bundles: vec!["not_found_index"],
-        css_bundles: vec!["not_found_index"],
-        content: format!("<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{heading}</h1>\n</div>\n</div>"),
+        js_bundles,
+        css_bundles,
+        content: format!(
+            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{heading}</h1>\n{}</div>\n</div>",
+            message.map_or_else(String::new, |m| format!("    <p>{}</p>\n", crate::redirect::html_escape(m)))
+        ),
         ..p
     };
     let mut res = crate::page::render(req, shell, p).await?;
