@@ -37,7 +37,7 @@ fn range_error(val: &str) -> Fallback {
     )
 }
 
-fn binary_hex_error() -> Fallback {
+pub(crate) fn binary_hex_error() -> Fallback {
     Fallback::raised(
         "ActiveRecord::StatementInvalid",
         "PG::Error: invalid multibyte character\n caused by invalid multibyte character\n".into(),

@@ -1959,3 +1959,49 @@ pub async fn account_brand_md5(pool: &PgPool, account_id: i64) -> Result<Option<
         .await?
         .flatten())
 }
+
+/// `account.users_name_like(term).paginate(page:)`: `fast_all_users.name_like(term)`
+/// as Rails builds it (one `UNION` of the four `wildcard` matches, inside the
+/// account's `user_account_associations`), its `count(:all)`, and one page
+/// of `(id, name)` in `order_by_sortable_name` order.
+pub async fn users_name_like_page(
+    pool: &PgPool,
+    account_id: i64,
+    pattern: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<(i64, Option<String>)>), sqlx::Error> {
+    const BASE: &str = r#"SELECT DISTINCT "users".* FROM "public"."users" INNER JOIN "public"."user_account_associations" ON "users"."id" = "user_account_associations"."user_id""#;
+    const IN_ACCOUNT: &str = r#""user_account_associations"."account_id" = $1 AND "users"."workflow_state" != 'deleted'"#;
+    let pseudonyms = r#" INNER JOIN "public"."pseudonyms" ON "pseudonyms"."user_id" = "users"."id""#;
+    let from = format!(
+        "FROM ({BASE} WHERE {IN_ACCOUNT} AND ((LOWER(users.name) LIKE $2))
+UNION
+{BASE} WHERE {IN_ACCOUNT} AND ((LOWER(users.short_name) LIKE $2))
+UNION
+{BASE}{pseudonyms} WHERE {IN_ACCOUNT} AND ((LOWER(pseudonyms.sis_user_id) LIKE $2)) AND \"pseudonyms\".\"workflow_state\" = 'active'
+UNION
+{BASE}{pseudonyms} WHERE {IN_ACCOUNT} AND ((LOWER(pseudonyms.unique_id) LIKE $2)) AND \"pseudonyms\".\"workflow_state\" = 'active') users {} WHERE {IN_ACCOUNT}",
+        r#"INNER JOIN "public"."user_account_associations" ON "users"."id" = "user_account_associations"."user_id""#,
+    );
+    let cols = r#"users.id, users.updated_at, users.name, users.sortable_name, (sortable_name COLLATE "public"."und-u-kn-true")"#;
+    let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM (SELECT DISTINCT {cols} {from}) subquery_for_count"))
+        .bind(account_id)
+        .bind(pattern)
+        .fetch_one(pool)
+        .await?;
+    if count <= offset {
+        return Ok((count, Vec::new()));
+    }
+    type Row = (i64, Option<NaiveDateTime>, Option<String>, Option<String>, Option<String>);
+    let rows = sqlx::query_as::<_, Row>(&format!(
+        r#"SELECT DISTINCT {cols} {from} ORDER BY (sortable_name COLLATE "public"."und-u-kn-true") ASC, users.id ASC LIMIT $3 OFFSET $4"#
+    ))
+    .bind(account_id)
+    .bind(pattern)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok((count, rows.into_iter().map(|r| (r.0, r.2)).collect()))
+}

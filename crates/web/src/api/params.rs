@@ -39,6 +39,36 @@ impl Param {
         }
     }
 
+    /// Ruby's `value.to_s` for any param: a list or hash prints its
+    /// `inspect` (`Parameters#to_s` is its hash's), nil prints `""`.
+    pub fn ruby_to_s(&self) -> String {
+        match self {
+            Param::Str(s) => s.clone(),
+            Param::Num(n) => ruby_num_to_s(n),
+            Param::Bool(b) => b.to_string(),
+            Param::Null => String::new(),
+            Param::List(_) | Param::Hash(_) => self.ruby_inspect(),
+        }
+    }
+
+    /// Ruby 3.4's `value.inspect` (`{"a" => 1}`).
+    pub fn ruby_inspect(&self) -> String {
+        match self {
+            Param::Null => "nil".into(),
+            Param::Str(s) => ruby_str_inspect(s),
+            Param::Num(n) => ruby_num_to_s(n),
+            Param::Bool(b) => b.to_string(),
+            Param::List(items) => format!("[{}]", items.iter().map(Param::ruby_inspect).collect::<Vec<_>>().join(", ")),
+            Param::Hash(h) => format!(
+                "{{{}}}",
+                h.iter()
+                    .map(|(k, v)| format!("{} => {}", ruby_str_inspect(k), v.ruby_inspect()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
     /// `ActiveModel::Type::Boolean#cast`: nil and `""` are nil, the
     /// `FALSE_VALUES` (`false`, `0`, `"0"`, `"f"`, `"F"`, `"false"`,
     /// `"FALSE"`, `"off"`, `"OFF"`) false, anything else, a list or hash
@@ -623,4 +653,68 @@ mod tests {
         assert!(!nested(100).malformed());
         assert!(nested(101).malformed());
     }
+}
+
+/// `Integer#to_s` / `Float#to_s` of a JSON number's text: fixed notation
+/// from 1e-4 up to 1e16 (exclusive), else `1.0e+16`.
+pub fn ruby_num_to_s(n: &str) -> String {
+    if !n.contains(['.', 'e', 'E']) {
+        return n.to_string();
+    }
+    let Ok(v) = n.parse::<f64>() else { return n.to_string() };
+    if v.is_infinite() {
+        return if v > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+    }
+    // shortest round-trip digits, laid out as Ruby's `flo_to_s` does
+    let sci = format!("{:e}", v.abs());
+    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let digits: String = mant.chars().filter(char::is_ascii_digit).collect();
+    let sign = if v < 0.0 { "-" } else { "" };
+    if (-4..15).contains(&exp) {
+        let point = exp + 1;
+        let body = if point <= 0 {
+            format!("0.{}{}", "0".repeat(point.unsigned_abs() as usize), digits)
+        } else if point as usize >= digits.len() {
+            format!("{}{}.0", digits, "0".repeat(point as usize - digits.len()))
+        } else {
+            format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
+        };
+        format!("{sign}{body}")
+    } else {
+        let frac = if digits.len() > 1 { &digits[1..] } else { "0" };
+        let esign = if exp < 0 { '-' } else { '+' };
+        format!("{sign}{}.{frac}e{esign}{:02}", &digits[..1], exp.abs())
+    }
+}
+
+/// `String#inspect` for a UTF-8 string.
+pub fn ruby_str_inspect(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0c' => out.push_str("\\f"),
+            '\x0b' => out.push_str("\\v"),
+            '\x08' => out.push_str("\\b"),
+            '\x07' => out.push_str("\\a"),
+            '\x1b' => out.push_str("\\e"),
+            '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }

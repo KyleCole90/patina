@@ -475,7 +475,8 @@ pub async fn notification_categories(pool: &PgPool) -> Result<Vec<String>, sqlx:
         .await
 }
 
-/// Update mutable columns on `accounts`.
+/// Update mutable columns on `accounts` (`account.save`: a save that
+/// changes nothing issues no `UPDATE`).
 #[allow(clippy::too_many_arguments)]
 pub async fn update_account_row(
     pool: &PgPool,
@@ -503,7 +504,10 @@ pub async fn update_account_row(
              settings = $9,
              course_template_id = $10,
              updated_at = $11
-         WHERE id = $1",
+         WHERE id = $1
+           AND (name, sis_source_id, default_time_zone, default_storage_quota, default_user_storage_quota,
+                default_group_storage_quota, allowed_services, settings, course_template_id)
+               IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
     .bind(name)

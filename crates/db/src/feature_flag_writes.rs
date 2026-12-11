@@ -76,6 +76,18 @@ pub async fn account_settings(pool: &PgPool, account: i64) -> Result<Option<Stri
         .await
 }
 
+/// Whether any active root account other than `excluding` has settings
+/// naming `provision` (outcomes service credentials live there).
+pub async fn other_roots_provisioned(pool: &PgPool, excluding: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.accounts WHERE workflow_state <> 'deleted'
+           AND parent_account_id IS NULL AND id <> $1 AND settings LIKE '%provision%')",
+    )
+    .bind(excluding)
+    .fetch_one(pool)
+    .await
+}
+
 /// `account.save` after only `settings` changed.
 pub async fn set_account_settings(pool: &PgPool, account: i64, yaml: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.accounts SET settings = $2, updated_at = $3 WHERE id = $1")
