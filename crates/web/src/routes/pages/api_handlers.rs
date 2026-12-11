@@ -17,7 +17,7 @@ use super::json::{
 };
 use super::{
     ContextKind, PageContext, WikiPerm, ensure_wiki, errors_json, find_wiki_page,
-    is_pages_tab_enabled, iso8601, load_context, tab_disabled_response,
+    is_pages_tab_enabled, iso8601, load_context, load_context_for, tab_disabled_response,
     unauthorized, value_to_bool,
 };
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
@@ -139,7 +139,7 @@ pub(crate) async fn index(
     raw_id: String,
     lang: Option<String>,
 ) -> Outcome {
-    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+    let ctx = match load_context_for(&call, kind, &raw_id, lang.as_deref(), true).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
@@ -436,7 +436,8 @@ pub(crate) async fn show(
     url_or_id: Option<String>,
     lang: Option<String>,
 ) -> Outcome {
-    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+    // `show_front_page` isn't one of `allow_public_horizon_access`'s actions
+    let ctx = match load_context_for(&call, kind, &raw_id, lang.as_deref(), url_or_id.is_some()).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
@@ -985,10 +986,11 @@ async fn perform_save(
 
     // Block editor attributes
     let block_editor_input: Option<(Option<i64>, Option<String>, Value)> =
-        if allow_be && field_allowed("block_editor_attributes") && params.has("wiki_page[block_editor_attributes]") {
-            let Param::Hash(map) = params.value("wiki_page[block_editor_attributes]").unwrap() else {
-                return Err(Fallback("block_editor_attributes shape"));
-            };
+        // `permit(block_editor_attributes: [...])` drops anything but a hash
+        if let Some(Param::Hash(map)) = (allow_be && field_allowed("block_editor_attributes"))
+            .then(|| params.value("wiki_page[block_editor_attributes]"))
+            .flatten()
+        {
             let blocks_param = map.get("blocks").ok_or(Fallback("block_editor missing blocks"))?;
             let blocks_json = param_to_json(blocks_param);
             let time = map

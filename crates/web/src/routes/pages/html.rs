@@ -219,7 +219,19 @@ async fn redirect_inner(
             .await?
             .filter(|s| !s.is_empty())
             .unwrap_or(raw_id),
-        None if revisions => return Err(Fallback("revisions_redirect for a missing page")),
+        // `build_wiki_page`'s unsaved page carries `url_for` of the title
+        None if revisions => {
+            let title = match req.params.get("titleize") {
+                Some(t) if !t.is_empty() && !value_to_bool(t) => cgi_unescape(&raw_id)?,
+                _ => crate::inflector::titleize(&raw_id),
+            };
+            let url = crate::stringex::url_for(&title);
+            if url.is_empty() {
+                // `UrlGenerationError`, whose message inspects the whole context
+                return Err(Fallback("revisions_redirect for a page whose url is blank"));
+            }
+            url
+        }
         // `get_wiki_page` builds an unsaved page; its URL is the index.
         None => String::new(),
     };
@@ -457,16 +469,19 @@ async fn front_page_inner(mut req: Req, raw_course: String, headers: header::Hea
         js_bundles.push("prerequisites_lookup");
     }
     js_bundles.push("wiki_page_show");
+    let alignments = outcome_alignments(&req, l, &fenv, &course, pg.id, &mut env, &mut js_bundles).await?;
+    let immersive_reader_context_root = immersive_reader_context_root(&fenv, &shell, &course).await?;
     let page = ctx.page(Page {
         csp,
         immersive_reader_page: true,
+        immersive_reader_context_root,
         title: Some(title),
         js_bundles,
         css_bundles: vec!["wiki_page"],
         env,
         crumbs: vec![pages_crumb],
         active_tab: Some("pages".into()),
-        content: "<div id=\"wiki_page_show\"></div>\n<div id=\"module_navigation_target\"></div>".into(),
+        content: format!("<div id=\"wiki_page_show\"></div>\n{alignments}<div id=\"module_navigation_target\"></div>"),
         padless: true,
         student_view_button,
         ..Page::default()
@@ -887,9 +902,6 @@ async fn course_show_inner(
         )
         .await?
     };
-    let content = format!(
-        "{mark_done}<div id=\"wiki_page_show\"></div>\n<div id=\"module_navigation_target\"></div>"
-    );
 
     let student_view_button = ctx
         .can("use_student_view")
@@ -903,9 +915,15 @@ async fn course_show_inner(
         js_bundles.push("prerequisites_lookup");
     }
     js_bundles.push("wiki_page_show");
+    let alignments = outcome_alignments(&req, l, &fenv, &course, pg.id, &mut env, &mut js_bundles).await?;
+    let content = format!(
+        "{mark_done}<div id=\"wiki_page_show\"></div>\n{alignments}<div id=\"module_navigation_target\"></div>"
+    );
+    let immersive_reader_context_root = immersive_reader_context_root(&fenv, &shell, &course).await?;
     let page = ctx.page(Page {
         csp,
         immersive_reader_page: true,
+        immersive_reader_context_root,
         title: Some(title),
         js_bundles,
         css_bundles: vec!["wiki_page"],
@@ -1378,7 +1396,7 @@ async fn course_new_inner(
     }
     if !can_update_wiki {
         // Rails calls `render_unauthorized_action` twice here (DoubleRenderError + ErrorReport).
-        return Err(Fallback("wiki_pages#new unauthorized double render"));
+        return Err(super::double_render_error());
     }
 
     let l = shell.locale.as_str();
@@ -1996,7 +2014,7 @@ async fn check_page_da_visible(
 }
 
 /// `CGI.unescape`: `+` is a space and `%XX` a byte. Bytes that are not
-/// UTF-8 make Ruby's `WikiPage.url_for` raise, so those go to Rails.
+/// UTF-8 make Ruby's `WikiPage.url_for` raise.
 fn cgi_unescape(s: &str) -> Result<String, Fallback> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -2017,7 +2035,7 @@ fn cgi_unescape(s: &str) -> Result<String, Fallback> {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).map_err(|_| Fallback("CGI.unescape invalid UTF-8"))
+    String::from_utf8(out).map_err(|_| Fallback::raised("ArgumentError", "invalid byte sequence in UTF-8".into()))
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -2054,16 +2072,6 @@ async fn guard_show_flags(
     is_student: bool,
 ) -> Result<Option<crate::page::csp::Policy>, Fallback> {
     let csp = course_root_csp(fenv, shell, course).await?;
-    if flag_on(fenv, ContextRef::Account(course.root_account_id), "outcome_alignment_non_scoring_content").await? {
-        return Err(Fallback("outcome_alignment_non_scoring_content"));
-    }
-    // `show_immersive_reader?` reads `@context.root_account`; the layout's mount
-    // point (`Page.immersive_reader_page`) reads the shell's root
-    if course.root_account_id != shell.root.id
-        && flag_on(fenv, ContextRef::Account(course.root_account_id), "immersive_reader_wiki_pages").await?
-    {
-        return Err(Fallback("immersive_reader_wiki_pages"));
-    }
     if is_student {
         if flag_on(fenv, ContextRef::Course(course.id), "study_assist").await?
             || flag_on(fenv, ContextRef::Account(course.account_id), "notebook").await?
@@ -2072,6 +2080,154 @@ async fn guard_show_flags(
         }
     }
     Ok(csp)
+}
+
+/// `show_immersive_reader?` reads `@context.root_account`: for a course
+/// under another root than the domain's, its flag.
+async fn immersive_reader_context_root(fenv: &Env<'_>, shell: &Shell, course: &CourseRow) -> Result<Option<bool>, Fallback> {
+    if course.root_account_id == shell.root.id {
+        return Ok(None);
+    }
+    Ok(Some(flag_on(fenv, ContextRef::Account(course.root_account_id), "immersive_reader_wiki_pages").await?))
+}
+
+/// `show.html.erb`'s block under the root account's
+/// `outcome_alignment_non_scoring_content`: the `outcome_alignments` bundle
+/// and the widget mount, with `set_outcomes_alignment_js_env`'s
+/// `ENV.canvas_outcomes` once the course has outcome links and its root
+/// account has outcomes service credentials. Gives the mount's markup.
+async fn outcome_alignments(
+    req: &Req,
+    l: &str,
+    fenv: &Env<'_>,
+    course: &CourseRow,
+    page_id: i64,
+    env: &mut Map<String, Value>,
+    js_bundles: &mut Vec<&'static str>,
+) -> Result<&'static str, Fallback> {
+    if !flag_on(fenv, ContextRef::Account(course.root_account_id), "outcome_alignment_non_scoring_content").await? {
+        return Ok("");
+    }
+    js_bundles.push("outcome_alignments");
+    const MOUNT: &str = "<div id=\"canvas_outcomes_alignment_widget\"></div>\n\n";
+    let pool = fenv.pool;
+    if !db::course_has_outcome_links(pool, course.id).await? {
+        return Ok(MOUNT);
+    }
+    let settings = canvas_db::accounts::layout(pool, course.root_account_id).await?.and_then(|a| a.settings);
+    let now = req.ctx.clock.now().timestamp();
+    let Some((domain, jwt)) = outcomes_domain_jwt(settings.as_deref(), "outcome_alignment_sets.create", now)? else {
+        return Ok(MOUNT);
+    };
+    let protocol = std::env::var("OUTCOMES_SERVICE_PROTOCOL").unwrap_or_else(|_| {
+        if crate::dynamic_settings::rails_env(req.ctx.app.test_mode) == "production" { "https" } else { "http" }.into()
+    });
+    let host = (!domain.trim().is_empty()).then(|| format!("{protocol}://{domain}"));
+    env.insert(
+        "canvas_outcomes".into(),
+        json!({
+            "artifact_type": "canvas.page",
+            "artifact_id": page_id,
+            "context_uuid": course.uuid,
+            "host": host,
+            "jwt": jwt,
+            "empty_set_heading": crate::i18n::t_inferred(l, "Align outcomes to this page", &[]),
+        }),
+    );
+    Ok(MOUNT)
+}
+
+/// `CanvasOutcomesHelper#extract_domain_jwt(root_account, scope)`: the
+/// `settings[:provision]["outcomes"]` domain and an HS512 JWT for `scope`,
+/// when it has `:consumer_key`, `:jwt_secret` and `:domain`.
+fn outcomes_domain_jwt(settings: Option<&str>, scope: &str, now: i64) -> Result<Option<(String, String)>, Fallback> {
+    use canvas_core::yaml::Value as Y;
+    use hmac::{Hmac, Mac};
+    let template_error = |m: String| Fallback::raised("ActionView::Template::Error", m);
+    // `hash[key]`: a plain Hash tells a symbol key from a string one; an
+    // indifferent hash stores and looks up strings
+    let get = |hash: &Y, k: &str, sym: bool| -> Option<Y> {
+        let (pairs, indifferent) = match hash {
+            Y::Hash(p) => (p, false),
+            Y::HashWithIndifferentAccess(p) => (p, true),
+            _ => return None,
+        };
+        pairs
+            .iter()
+            .find(|(key, _)| match key {
+                Y::Symbol(s) => sym && !indifferent && s == k,
+                Y::Str(s) => (!sym || indifferent) && s == k,
+                _ => false,
+            })
+            .map(|(_, v)| v.clone())
+    };
+    let Some(top) = settings.and_then(|s| canvas_core::yaml::decode(s).ok()) else {
+        return Ok(None);
+    };
+    // `settings.dig(:provision, "outcomes") || {}`
+    let outcomes = match get(&top, "provision", true) {
+        None | Some(Y::Nil) => None,
+        Some(p @ (Y::Hash(_) | Y::HashWithIndifferentAccess(_))) => get(&p, "outcomes", false),
+        Some(other) => return Err(template_error(format!("{} does not have #dig method", ruby_class(&other)))),
+    };
+    // `key?(:consumer_key)` and the rest
+    let fields = match outcomes {
+        None | Some(Y::Nil | Y::Bool(false)) => return Ok(None),
+        Some(h @ (Y::Hash(_) | Y::HashWithIndifferentAccess(_))) => {
+            [get(&h, "consumer_key", true), get(&h, "jwt_secret", true), get(&h, "domain", true)]
+        }
+        Some(other) => {
+            return Err(template_error(format!(
+                "undefined method 'key?' for an instance of {}",
+                ruby_class(&other)
+            )));
+        }
+    };
+    let [Some(consumer_key), Some(secret), Some(domain)] = fields else {
+        return Ok(None);
+    };
+    let consumer_key = match consumer_key {
+        Y::Str(s) | Y::Symbol(s) => Some(json!(s)),
+        Y::Nil => Some(Value::Null),
+        Y::Int(i) => Some(json!(i)),
+        _ => None,
+    };
+    let (Y::Str(domain), Y::Str(secret), Some(consumer_key)) = (&domain, &secret, consumer_key) else {
+        return Err(Fallback("outcomes service credentials that aren't strings"));
+    };
+    // `JWT.encode(payload, jwt_secret, "HS512")`
+    let b64 = |b: &[u8]| {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+    };
+    let payload = json!({ "host": domain, "consumer_key": consumer_key, "scope": scope, "exp": now + 86_400 });
+    let input = format!("{}.{}", b64(br#"{"alg":"HS512"}"#), b64(payload.to_string().as_bytes()));
+    let mut mac = Hmac::<sha2::Sha512>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
+    mac.update(input.as_bytes());
+    let jwt = format!("{input}.{}", b64(&mac.finalize().into_bytes()));
+    Ok(Some((domain.clone(), jwt)))
+}
+
+/// The Ruby class name of a YAML value, for an error message.
+fn ruby_class(v: &canvas_core::yaml::Value) -> &'static str {
+    use canvas_core::yaml::Value as Y;
+    match v {
+        Y::Nil => "NilClass",
+        Y::Bool(true) => "TrueClass",
+        Y::Bool(false) => "FalseClass",
+        Y::Int(_) => "Integer",
+        Y::Float(_) => "Float",
+        Y::BigDecimal(_) => "BigDecimal",
+        Y::Str(_) | Y::Binary(_) => "String",
+        Y::Symbol(_) => "Symbol",
+        Y::Date(_) => "Date",
+        Y::Time(_) => "Time",
+        Y::DateTime(_) => "DateTime",
+        Y::Array(_) => "Array",
+        Y::Hash(_) => "Hash",
+        Y::HashWithIndifferentAccess(_) => "ActiveSupport::HashWithIndifferentAccess",
+        Y::Object { .. } => "Object",
+    }
 }
 
 pub(super) fn user_text_editor_pref(shell: &Shell) -> Option<String> {
@@ -2497,10 +2653,11 @@ async fn page_comment_create_inner(
     // EportfolioEntry#set_policy: `given { |user| user && allow_comments } can :comment`
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     if me.is_none() || !entry.allow_comments.unwrap_or(false) {
-        return Err(Fallback("page_comment unauthorized"));
+        return Err(Fallback::UNAUTHORIZED);
     }
     if !call.params.has("page_comment") {
-        return Err(Fallback("missing page_comment param"));
+        // `params.require(:page_comment)`
+        return Err(Fallback::PARAMETER_MISSING);
     }
     let wants_json = accept.contains("application/json") && !accept.contains("text/html");
     let cat_slug = entry.category_slug.as_deref().unwrap_or("");
@@ -2631,7 +2788,7 @@ async fn page_comment_destroy_inner(
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     if me != Some(ep.user_id) {
         if !strict_json {
-            return Err(Fallback("page_comment destroy html unauthorized"));
+            return Err(Fallback::UNAUTHORIZED);
         }
         let mut res = call.error(ApiError::Unauthorized);
         if !xhr {

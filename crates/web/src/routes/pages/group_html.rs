@@ -640,7 +640,7 @@ async fn group_new_inner(
     }
     if !can_update_wiki {
         // Rails calls `render_unauthorized_action` twice here (DoubleRenderError + ErrorReport).
-        return Err(Fallback("wiki_pages#new unauthorized double render"));
+        return Err(super::double_render_error());
     }
 
     let l = shell.locale.as_str();

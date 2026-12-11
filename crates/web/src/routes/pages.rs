@@ -23,7 +23,6 @@ use canvas_policy::wiki_page::{WikiScope, load_wiki};
 use canvas_policy::Policy;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use serde_json::{Value, json};
-use yaml_rust2::Yaml;
 
 use super::courses::{accept_language, english};
 use super::ported;
@@ -455,35 +454,52 @@ pub(crate) async fn load_context(
     raw_id: &str,
     lang: Option<&str>,
 ) -> Result<Result<PageContext, Response>, Fallback> {
+    load_context_for(call, kind, raw_id, lang, false).await
+}
+
+/// [`load_context`] for `index` and `show`, the actions
+/// `allow_public_horizon_access` names (`public_horizon_course?` runs
+/// `get_context` before `require_user`).
+pub(crate) async fn load_context_for(
+    call: &Call,
+    kind: ContextKind,
+    raw_id: &str,
+    lang: Option<&str>,
+    public_horizon_action: bool,
+) -> Result<Result<PageContext, Response>, Fallback> {
     english(call, lang).await?;
+    let pool = call.ctx.app.db.default_pool();
+    if call.ctx.login.is_none() && !public_horizon_action {
+        // `before_action :require_user` runs before `require_context`
+        return Ok(Err(call.error(ApiError::Unauthenticated)));
+    }
     // `get_context`: `api_find(Course.active | Group.active, ...)`
     let id = match kind {
         ContextKind::Course => crate::api::find::course_id(call, raw_id).await?,
         ContextKind::Group => crate::api::find::group_id(&call.ctx, raw_id).await?,
     };
-    let pool = call.ctx.app.db.default_pool();
     if call.ctx.login.is_none() {
-        // `before_action :require_user` runs before `require_context` and `require_wiki_page`
-        // (except `allow_public_horizon_access :index, :show` on horizon courses, whose
-        // `public_horizon_course?` runs `get_context` first: a 404 on index and show).
-        let horizon = match (kind, id) {
-            (ContextKind::Course, Some(id)) => db::find_course(pool, id).await?.map(|c| c.horizon_course),
-            (ContextKind::Group, Some(id)) => db::find_group(pool, id).await?.map(|_| false),
-            (_, None) => None,
+        // `public_horizon_course?`: a missing context is get_context's 404;
+        // a group or any other course leaves `require_user` to answer 401
+        let course = match (kind, id) {
+            (_, None) => return Ok(Err(call.error(ApiError::NotFound))),
+            (ContextKind::Group, Some(id)) => match db::find_group(pool, id).await? {
+                Some(g) if g.workflow_state != "deleted" => None,
+                _ => return Ok(Err(call.error(ApiError::NotFound))),
+            },
+            (ContextKind::Course, Some(id)) => match db::find_course(pool, id).await? {
+                Some(c) if c.workflow_state != "deleted" => Some(c),
+                _ => return Ok(Err(call.error(ApiError::NotFound))),
+            },
         };
-        return match horizon {
-            None => Err(Fallback("wiki pages api logged out with an unknown context")),
-            Some(true) => Err(Fallback("horizon course public access")),
-            Some(false) => Ok(Err(call.error(ApiError::Unauthenticated))),
-        };
+        if course.is_some_and(|c| c.horizon_course) {
+            return Err(Fallback("horizon course public access"));
+        }
+        return Ok(Err(call.error(ApiError::Unauthenticated)));
     }
     let Some(id) = id else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
-    if !raw_id.bytes().all(|b| b.is_ascii_digit()) {
-        // gate 1: Rails 404s ` 1` and SIS ids for a student, unexplained
-        return Err(Fallback("wiki pages api with a non-numeric context id"));
-    }
     match kind {
         ContextKind::Course => {
             let Some(c) = db::find_course(pool, id).await? else {
@@ -638,26 +654,11 @@ pub(crate) async fn is_pages_tab_enabled(
     Ok(course.allow_student_wiki_edits == Some(true) || db::course_has_active_pages(pool, course.id).await?)
 }
 
-/// Whether `tab_configuration` marks the Pages tab `hidden`.
+/// Whether `tab_configuration` marks the Pages tab `hidden` (`tab_hidden?`).
 fn pages_tab_hidden(tab_configuration: Option<&str>) -> Result<bool, Fallback> {
-    let Some(raw) = tab_configuration.filter(|t| !t.trim().is_empty()) else {
-        return Ok(false);
-    };
-    let doc = yaml_rust2::YamlLoader::load_from_str(raw).map_err(|_| Fallback("tab_configuration yaml"))?;
-    let Some(Yaml::Array(items)) = doc.into_iter().next() else {
-        return Err(Fallback("tab_configuration shape"));
-    };
-    for item in items {
-        let Yaml::Hash(h) = item else { continue };
-        let key = |k: &str| {
-            h.get(&Yaml::String(format!(":{k}")))
-                .or_else(|| h.get(&Yaml::String(k.into())))
-        };
-        if matches!(key("id"), Some(Yaml::Integer(2))) {
-            return Ok(!matches!(key("hidden"), None | Some(Yaml::Null) | Some(Yaml::Boolean(false))));
-        }
-    }
-    Ok(false)
+    use crate::page::nav::{TAB_PAGES, TabId};
+    let config = crate::page::context::tab_configuration(tab_configuration)?;
+    Ok(config.iter().find(|(id, _)| *id == TabId::Builtin(TAB_PAGES)).is_some_and(|(_, hidden)| *hidden))
 }
 
 pub(crate) fn tab_disabled_response(call: &Call, ctx: &PageContext) -> Response {
@@ -688,7 +689,14 @@ pub(crate) async fn find_wiki_page(
 ) -> Result<Option<WikiPageRow>, Fallback> {
     if let Some(rest) = param.strip_prefix("page_id:") {
         if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-            let id: i64 = rest.parse().map_err(|_| Fallback("page_id overflow"))?;
+            // `where(id: match[1].to_i)` past a bigint raises
+            let Ok(id) = rest.parse::<i64>() else {
+                let n = rest.trim_start_matches('0');
+                return Err(Fallback::raised(
+                    "ActiveModel::RangeError",
+                    format!("{n} is out of range for ActiveModel::Type::Integer with limit 8 bytes"),
+                ));
+            };
             return Ok(db::find_page_by_explicit_id(pool, wiki_id, id).await?);
         }
     }
@@ -773,3 +781,12 @@ pub(crate) fn errors_json(entries: &[(&str, &str)]) -> Value {
     json!({ "errors": Value::Object(map) })
 }
 
+
+/// `authorized_action` rendered the 401 and the action calls
+/// `render_unauthorized_action` again: `AbstractController::DoubleRenderError`.
+pub(crate) fn double_render_error() -> Fallback {
+    Fallback::raised(
+        "AbstractController::DoubleRenderError",
+        "Render and/or redirect were called multiple times in this action. Please note that you may only call render OR redirect, and at most once per action. Also note that neither redirect nor render terminate execution of the action, so if you want to exit an action after redirecting, you need to do something like \"redirect_to(...); return\".".into(),
+    )
+}

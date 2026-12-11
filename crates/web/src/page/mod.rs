@@ -186,6 +186,9 @@ pub struct Page {
     /// `assignments#syllabus`, ...): the layout adds `#immersive_reader_mount_point`
     /// when the root account or user turned immersive reader on.
     pub immersive_reader_page: bool,
+    /// `@context.root_account`'s `immersive_reader_wiki_pages` when the
+    /// context's root account isn't the domain's (`None`: the shell's root).
+    pub immersive_reader_context_root: Option<bool>,
     /// The action's first `js_env` call is in its view: the view copied a nil
     /// `@js_env`, so `_head` omits its cookie consent script and `_foot` its
     /// `Object.assign(ENV, ...)`.

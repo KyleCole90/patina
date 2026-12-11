@@ -402,7 +402,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let key = req.ctx.app.encryption_keys.current();
     let top_nav = shell.flag(Owner::Root, "top_navigation_placement");
     let immersive_reader = page.immersive_reader_page
-        && (shell.flag(Owner::Root, "immersive_reader_wiki_pages")
+        && (page.immersive_reader_context_root.unwrap_or_else(|| shell.flag(Owner::Root, "immersive_reader_wiki_pages"))
             || shell.flag(Owner::User, "user_immersive_reader_wiki_pages"));
     let tutorials_enabled =
         if !page.borderless_lti && !page.mobile_embed && !page.in_rce_lti && shell.flag(Owner::Root, "new_user_tutorial")

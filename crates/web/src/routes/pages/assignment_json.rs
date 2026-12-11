@@ -44,8 +44,9 @@ pub(super) async fn page_assignments_json(
     let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
     let mut kept = Vec::new();
     for &aid in assignment_ids {
+        // `for_assignment?`: a dangling `assignment_id` loads no assignment
         let Some(a) = rows.assignments.get(&aid) else {
-            return Err(Fallback("wiki_page assignment_json missing assignment"));
+            continue;
         };
         // `Submittable#for_assignment?`
         if !a.submission_types.as_deref().unwrap_or("").contains("wiki_page") {
@@ -127,8 +128,9 @@ pub(super) async fn page_assignments_json_for_req(
     let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
     let mut kept = Vec::new();
     for &aid in assignment_ids {
+        // `for_assignment?`: a dangling `assignment_id` loads no assignment
         let Some(a) = rows.assignments.get(&aid) else {
-            return Err(Fallback("wiki_page assignment_json missing assignment"));
+            continue;
         };
         if !a.submission_types.as_deref().unwrap_or("").contains("wiki_page") {
             continue;

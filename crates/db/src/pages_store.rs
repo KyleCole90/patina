@@ -2012,3 +2012,16 @@ pub async fn find_attachment_for_rewrite(
     }
     Ok(Some(row))
 }
+
+/// `course.learning_outcome_links.empty?` (`LearningOutcomeContext`'s
+/// association: alignment tags not deleted).
+pub async fn course_has_outcome_links(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.content_tags
+           WHERE context_type = 'Course' AND context_id = $1
+             AND tag_type = 'learning_outcome_association' AND workflow_state <> 'deleted')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
