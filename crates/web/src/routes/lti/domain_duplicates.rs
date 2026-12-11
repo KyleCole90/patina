@@ -13,14 +13,11 @@ use crate::api::{self, Fallback, Param};
 
 /// `domain.strip.downcase`, `None` when blank.
 fn normalized(raw: &str) -> Result<Option<String>, Fallback> {
-    if !raw.is_ascii() {
-        return Err(Fallback("lti domain duplicates outside ASCII"));
-    }
     let d = raw.trim_matches(|c: char| matches!(c, '\0' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | ' '));
     if d.contains('\0') {
         return Err(Fallback("lti domain duplicates with a NUL"));
     }
-    Ok((!d.is_empty()).then(|| d.to_ascii_lowercase()))
+    Ok((!d.is_empty()).then(|| d.to_lowercase()))
 }
 
 fn hits(out: &mut Vec<Value>, rows: Vec<DomainHit>) {
@@ -39,7 +36,7 @@ pub async fn check_domain_duplicates(State(app): State<AppState>, Path(p): Path<
     let raw = param(&p, "account_id").to_string();
     let json = gates::api_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let (e, acc) = gates::pass!(gates::account_checks(&call, json, &raw, Family::Registrations(None)).await?);
+        let (e, acc) = gates::pass!(gates::account_checks(&call, json, &raw, Family::RegistrationsAnyAccount(None)).await?);
         let domain = match e.call.params.value("domain") {
             None | Some(Param::Null) => None,
             Some(Param::Str(s)) => normalized(s)?,
@@ -47,7 +44,7 @@ pub async fn check_domain_duplicates(State(app): State<AppState>, Path(p): Path<
         };
         let mut out = Vec::new();
         if let Some(d) = domain {
-            let templates = e.account_flag(acc.id, "lti_registrations_templates").await?;
+            let templates = e.account_flag(acc.resolved_root_id(), "lti_registrations_templates").await?;
             hits(&mut out, rows::account_domain_hits(e.pool, acc.id, templates, &d).await?);
             if !templates {
                 hits(&mut out, rows::forced_on_domain_hits(e.pool, e.site_admin, &d).await?);

@@ -34,7 +34,7 @@ use super::deployments::{int_id, param};
 use super::gates;
 use super::hashdiff;
 use super::ims_services::{ServiceCall, serve_lti_service};
-use super::reg_services::{self, ALL_LTI_SCOPES, PreparedDevKey, ServiceError};
+use super::reg_services::{self, ALL_LTI_SCOPES, PreparedDevKey};
 use super::registrations::{apply_overlay_str, overlay_for, registration_json};
 use super::schema::{self, Schema};
 use super::update_requests;
@@ -487,7 +487,9 @@ pub async fn registration_view(
         let Some((ims, _ws, root_account_id)) = reg_rows::ims_by_id(e.pool, id).await? else {
             return e.render(ApiError::NotFound);
         };
-        let reg_id = ims.lti_registration_id.ok_or(Fallback("ims without lti_registration_id"))?;
+        let Some(reg_id) = ims.lti_registration_id else {
+            return e.render(ApiError::NotFound);
+        };
         let loc = format!("{}/accounts/{}/apps/manage/{}/configuration", e.call.origin, root_account_id, reg_id);
         let mut res = (StatusCode::FOUND, "").into_response();
         res.headers_mut()
@@ -584,7 +586,9 @@ pub async fn update_registration_overlay(
         let Some((ims, _ws, _root_id)) = reg_rows::ims_by_id(e.pool, id).await? else {
             return e.render(ApiError::NotFound);
         };
-        let reg_id = ims.lti_registration_id.ok_or(Fallback("ims overlay without lti_registration_id"))?;
+        let Some(reg_id) = ims.lti_registration_id else {
+            return e.render(ApiError::NotFound);
+        };
         let Some(reg) = reg_rows::registration_full_any_state(e.pool, reg_id).await? else {
             return e.render(ApiError::NotFound);
         };
@@ -880,13 +884,15 @@ pub async fn show_configuration(
                 "You are not authorized to access this registration",
             ));
         }
-        let dk = dk_store::find(&call.pool, ims.developer_key_id)
-            .await?
-            .ok_or(Fallback("show_configuration dk missing"))?;
-        let reg_id = ims.lti_registration_id.ok_or(Fallback("show_configuration reg missing"))?;
-        let reg = reg_rows::registration_full_any_state(&call.pool, reg_id)
-            .await?
-            .ok_or(Fallback("show_configuration reg missing"))?;
+        let Some(dk) = dk_store::find(&call.pool, ims.developer_key_id).await? else {
+            return Ok(advantage::not_found());
+        };
+        let Some(reg_id) = ims.lti_registration_id else {
+            return Ok(advantage::not_found());
+        };
+        let Some(reg) = reg_rows::registration_full_any_state(&call.pool, reg_id).await? else {
+            return Ok(advantage::not_found());
+        };
         let site_admin = canvas_db::accounts::special(&call.pool, "site_admin").await?.map(|a| a.id);
         let flags = FlagEnv {
             pool: &call.pool,
@@ -1059,7 +1065,7 @@ pub async fn create(State(app): State<AppState>, req: Request) -> Response {
                 if !reg_rows::newest_update_requests(&call.pool, reg.id).await?.is_empty() {
                     return Err(Fallback("dr update request not most recent"));
                 }
-                match reg_services::apply_unsaved_dr_update(
+                reg_services::apply_unsaved_dr_update(
                     &call.pool,
                     call.app.test_mode,
                     shard,
@@ -1072,19 +1078,7 @@ pub async fn create(State(app): State<AppState>, req: Request) -> Response {
                     &reg_attrs,
                     now,
                 )
-                .await
-                {
-                    Ok(()) => {}
-                    Err(ServiceError::Fallback(f)) => return Err(f),
-                    Err(ServiceError::RecordInvalid(errs)) => {
-                        let list: Vec<Value> = errs
-                            .iter()
-                            .map(|(f, m, c)| json!({ "field": f, "message": m, "error_code": c }))
-                            .collect();
-                        return Ok(json_status(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": list })));
-                    }
-                    Err(ServiceError::Argument(_)) => return Err(Fallback::AFTER_WRITE),
-                }
+                .await?;
             } else {
                 reg_rows::insert_update_request(
                     &call.pool,
@@ -1372,10 +1366,12 @@ pub async fn update(
         let Some((ims, _ws, root_account_id)) = reg_rows::ims_by_id(&call.pool, local_id).await? else {
             return Ok(advantage::not_found());
         };
-        let reg_id = ims.lti_registration_id.ok_or(Fallback("dr update reg missing"))?;
-        let reg = reg_rows::registration_full_any_state(&call.pool, reg_id)
-            .await?
-            .ok_or(Fallback("dr update reg missing"))?;
+        let Some(reg_id) = ims.lti_registration_id else {
+            return Ok(advantage::not_found());
+        };
+        let Some(reg) = reg_rows::registration_full_any_state(&call.pool, reg_id).await? else {
+            return Ok(advantage::not_found());
+        };
         let site_admin = canvas_db::accounts::special(&call.pool, "site_admin").await?.map(|a| a.id);
         let flags = FlagEnv {
             pool: &call.pool,
@@ -1425,7 +1421,7 @@ pub async fn update(
             if !reg_rows::newest_update_requests(&call.pool, reg.id).await?.is_empty() {
                 return Err(Fallback("dr update request not most recent"));
             }
-            match reg_services::apply_unsaved_dr_update(
+            reg_services::apply_unsaved_dr_update(
                 &call.pool,
                 call.app.test_mode,
                 shard,
@@ -1438,19 +1434,7 @@ pub async fn update(
                 &reg_attrs,
                 now,
             )
-            .await
-            {
-                Ok(()) => {}
-                Err(ServiceError::Fallback(f)) => return Err(f),
-                Err(ServiceError::RecordInvalid(errs)) => {
-                    let list: Vec<Value> = errs
-                        .iter()
-                        .map(|(f, m, c)| json!({ "field": f, "message": m, "error_code": c }))
-                        .collect();
-                    return Ok(json_status(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": list })));
-                }
-                Err(ServiceError::Argument(_)) => return Err(Fallback::AFTER_WRITE),
-            }
+            .await?;
         } else {
             reg_rows::insert_update_request(
                 &call.pool,

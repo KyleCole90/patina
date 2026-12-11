@@ -102,9 +102,6 @@ pub(super) async fn account_checks<'a>(
     match family {
         Family::Registrations(flag) | Family::RegistrationsAnyAccount(flag) => {
             if !root {
-                if matches!(family, Family::Registrations(_)) {
-                    return Err(Fallback("lti registrations in a sub-account"));
-                }
                 // `raise ActiveRecord::RecordNotFound`
                 if !e.account_flag(root_id, "canvas_apps_sub_account_access").await? {
                     return done(e.render(ApiError::NotFound));
@@ -123,6 +120,12 @@ pub(super) async fn account_checks<'a>(
                 return done(refuse(&e, json));
             }
             let ContextKind::Account(acc) = acc else { unreachable!() };
+            if !root && matches!(family, Family::Registrations(_)) {
+                return done(Ok(e.call.enc.render(
+                    StatusCode::FORBIDDEN,
+                    json!({"errors": "sub-accounts can only view registrations"}),
+                )));
+            }
             Ok(Gate::Pass(e, acc))
         }
         Family::Controls => {

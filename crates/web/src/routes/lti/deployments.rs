@@ -22,11 +22,10 @@ pub(crate) fn param<'p>(p: &'p [(String, String)], name: &str) -> &'p str {
 /// `None` for one AR can't cast to a row id.
 pub(crate) fn int_id(e: &Env<'_>, raw: &str) -> Result<Option<i64>, Fallback> {
     let raw = path_id(raw)?;
-    if raw.is_empty() || !raw.bytes().all(|c| c.is_ascii_digit()) {
-        return Err(Fallback("lti id that isn't a plain integer"));
-    }
-    let id = e.local_id(raw)?;
-    Ok(Some(id))
+    let Some(id) = api::find::find_id(raw)? else {
+        return Ok(None);
+    };
+    Ok(Some(e.local_id(&id.to_string())?))
 }
 
 /// `Lti::Registration.find(params[:registration_id])` (any state).

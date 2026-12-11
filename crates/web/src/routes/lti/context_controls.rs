@@ -194,16 +194,19 @@ pub(crate) async fn record_control_edit(e: &Env<'_>, t: &HistoryTarget, old: &Co
     Ok(())
 }
 
-/// `invalidate_navigation_cache_for_deployments`: deletes a `Rails.cache`
-/// key, a no-op under the test environment's `:null_store`. Checked before
-/// any write.
+/// `invalidate_navigation_cache_for_deployments`: deletes the `Rails.cache`
+/// `Lti::NavigationCache` key in Redis (a no-op in `test_mode`).
 pub(crate) async fn nav_cache_ok(e: &Env<'_>, deployment_ids: &[i64]) -> Result<(), Fallback> {
     if e.call.ctx.app.test_mode {
         return Ok(());
     }
     for id in deployment_ids {
         if rows::tool_uses_cached_placements(e.pool, *id).await? {
-            return Err(Fallback("lti navigation cache invalidation"));
+            if let Some(tool) = canvas_db::lti_rows::find_external_tool(e.pool, *id).await? {
+                if let Some(ts) = canvas_db::lti_reg_rows::account_updated_at(e.pool, tool.root_account_id).await? {
+                    super::reg_services::invalidate_navigation_cache(false, e.shard, tool.root_account_id, ts);
+                }
+            }
         }
     }
     Ok(())

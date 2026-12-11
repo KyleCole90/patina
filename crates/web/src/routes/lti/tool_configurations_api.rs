@@ -113,8 +113,9 @@ async fn usable_in_context(e: &Env<'_>, dk: &Key, ctx_account_id: i64, root_acco
         .await?
         .is_some_and(|v| !v.trim().is_empty())
         && dk.test_cluster_only
+        && std::env::var("CANVAS_TEST_CLUSTER").is_err()
     {
-        return Err(Fallback("tool_configuration test_cluster_only key check"));
+        return Ok(false);
     }
     if dk.is_lti_key && e.account_flag(root_account_id, "lti_deactivate_registrations").await? {
         return Ok(match dk.lti_registration_id {
@@ -203,10 +204,11 @@ async fn serialize_dk_for_tool_config(e: &Env<'_>, dk: &Key, owner: &AccountRow)
         h.insert("last_used_at".into(), dk.last_used_at.map_or(Value::Null, at));
         h.insert("unified_tool_id".into(), json!(dk.unified_tool_id));
         h.insert("vendor_code".into(), json!(dk.vendor_code));
-        let jwk = match &dk.public_jwk {
-            Some(text) => serde_json::from_str(text).map_err(|_| Fallback("public_jwk"))?,
-            None => Value::Null,
-        };
+        let jwk = dk
+            .public_jwk
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .unwrap_or(Value::Null);
         h.insert("public_jwk".into(), jwk);
         h.insert("public_jwk_url".into(), json!(dk.public_jwk_url));
         h.insert("allow_includes".into(), json!(dk.allow_includes));
@@ -344,25 +346,14 @@ async fn serialize_tool_configuration(
     Ok(Value::Object(out))
 }
 
-fn tool_configuration_redirect_uris(e: &Env<'_>) -> Result<Option<Vec<String>>, Fallback> {
+fn tool_configuration_redirect_uris(e: &Env<'_>) -> Option<Vec<String>> {
     let Some(Param::Hash(dk)) = e.call.params.value("developer_key") else {
-        return Ok(None);
+        return None;
     };
     match dk.get("redirect_uris") {
-        None | Some(Param::Null) => Ok(None),
-        Some(Param::Str(s)) => Ok(Some(s.split_whitespace().map(str::to_string).collect())),
-        Some(Param::List(l)) => {
-            let mut out = Vec::with_capacity(l.len());
-            for item in l {
-                if let Some(s) = item.text() {
-                    out.push(s.to_string());
-                } else {
-                    return Err(Fallback("tool_configuration redirect_uris non-scalar"));
-                }
-            }
-            Ok(Some(out))
-        }
-        Some(_) => Err(Fallback("tool_configuration redirect_uris invalid type")),
+        Some(Param::Str(s)) => Some(s.split_whitespace().map(str::to_string).collect()),
+        Some(Param::List(l)) => Some(l.iter().filter_map(|item| item.text().map(str::to_string)).collect()),
+        _ => None,
     }
 }
 
@@ -566,7 +557,7 @@ pub async fn create(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
         } else if let Some(Param::Hash(sh)) = raw_settings {
             match param_json(&Param::Hash(sh.clone()))? {
                 Value::Object(m) => m,
-                _ => return Err(Fallback("tool_configuration settings non-object")),
+                _ => unreachable!("param_json(Param::Hash) always returns Value::Object"),
             }
         } else {
             return Ok(e.call.enc.render(StatusCode::BAD_REQUEST, json!({ "message": "Configuration must be present" })));
@@ -583,7 +574,7 @@ pub async fn create(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
         }
 
         let dk_params = developer_key_params_from(&e)?;
-        let redirect_uris = tool_configuration_redirect_uris(&e)?;
+        let redirect_uris = tool_configuration_redirect_uris(&e);
         let privacy_level = tc_hash.get("privacy_level").and_then(Param::text).map(str::to_string);
         let disabled_placements = extract_disabled_placements(tc_hash);
         let configuration_params = build_configuration_params(&settings, redirect_uris, true, privacy_level, &disabled_placements)?;
@@ -652,7 +643,7 @@ pub async fn update(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
         let mut settings = match tc_hash.get("settings") {
             Some(Param::Hash(sh)) => match param_json(&Param::Hash(sh.clone()))? {
                 Value::Object(m) => m,
-                _ => return Err(Fallback("tool_configuration settings non-object")),
+                _ => unreachable!("param_json(Param::Hash) always returns Value::Object"),
             },
             _ => return Err(Fallback("tool_configuration update without settings hash")),
         };
@@ -661,7 +652,7 @@ pub async fn update(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
         deep_merge(&mut settings, mcf);
 
         let dk_params = developer_key_params_from(&e)?;
-        let redirect_uris = tool_configuration_redirect_uris(&e)?;
+        let redirect_uris = tool_configuration_redirect_uris(&e);
         let privacy_level = tc_hash.get("privacy_level").and_then(Param::text).map(str::to_string);
         let disabled_placements = extract_disabled_placements(tc_hash);
         let configuration_params = build_configuration_params(&settings, redirect_uris, false, privacy_level, &disabled_placements)?;

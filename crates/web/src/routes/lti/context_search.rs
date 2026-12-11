@@ -27,8 +27,8 @@ pub async fn context_search(State(app): State<AppState>, Path(p): Path<Vec<(Stri
         if unrouted {
             return Err(Fallback("POST context_search without a GET method override"));
         }
-        let (e, acc) = gates::pass!(gates::account_checks(&call, json, &raw, Family::Registrations(Some("lti_registrations_next"))).await?);
-        search(&e, acc.id, &p).await
+        let (e, acc) = gates::pass!(gates::account_checks(&call, json, &raw, Family::RegistrationsAnyAccount(Some("lti_registrations_next"))).await?);
+        search(&e, acc.resolved_root_id(), &p).await
     })
     .await
 }
@@ -69,12 +69,9 @@ async fn search(e: &Env<'_>, account_id: i64, p: &[(String, String)]) -> Outcome
     }
     let within = rows::sub_account_ids_recursive(e.pool, dep.context_id).await?;
     let only_children_of = match scalar(e, "only_children_of")? {
-        // `present?`
+        // `present?` -> `to_i`
         Some(s) if !s.trim().is_empty() => {
-            if !s.bytes().all(|c| c.is_ascii_digit()) || s.len() > 18 {
-                return Err(Fallback("lti context_search only_children_of that isn't a plain integer"));
-            }
-            let id: i64 = s.parse().expect("digits");
+            let id = api::paginate::ruby_to_i(s);
             if !within.contains(&id) && id != dep.context_id {
                 return Ok(e.call.enc.render(
                     StatusCode::UNPROCESSABLE_ENTITY,

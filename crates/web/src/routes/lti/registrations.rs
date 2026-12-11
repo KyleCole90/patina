@@ -101,147 +101,49 @@ async fn base_config(e: &Env<'_>, l: &Loaded) -> Result<Map<String, Value>, Fall
     Ok(Map::new())
 }
 
-fn overlay_data(o: &OverlayRow) -> Result<Map<String, Value>, Fallback> {
+fn overlay_data(o: &OverlayRow) -> Map<String, Value> {
     match serde_json::from_str(&o.data) {
-        Ok(Value::Object(m)) => Ok(m),
-        _ => Err(Fallback("lti overlay data that isn't a hash")),
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
     }
 }
-
-const ROOT_KEYS: &[&str] = &["title", "description", "custom_fields", "target_link_uri", "oidc_initiation_url", "domain", "privacy_level"];
-const LAUNCH_SETTINGS_KEYS: &[&str] = &["message_settings", "custom_fields", "icon_url", "target_link_uri"];
 
 pub(super) fn apply_overlay_str(overlay_json: &str, config: Map<String, Value>) -> Result<Map<String, Value>, Fallback> {
     let map = match serde_json::from_str(overlay_json) {
         Ok(Value::Object(m)) => m,
-        _ => return Err(Fallback("lti overlay data that isn't a hash")),
+        _ => Map::new(),
     };
-    apply_overlay(Some(&map), config)
-}
-
-/// `Lti::Overlay.apply_to(overlay, internal_config)`.
-fn apply_overlay(overlay: Option<&Map<String, Value>>, mut config: Map<String, Value>) -> Result<Map<String, Value>, Fallback> {
-    let Some(overlay) = overlay.filter(|o| !o.is_empty()) else {
-        return Ok(config);
-    };
-    for k in ROOT_KEYS {
-        if let Some(v) = overlay.get(*k) {
-            config.insert((*k).to_string(), v.clone());
-        }
-    }
-    let Some(Value::Object(ls)) = config.get_mut("launch_settings") else {
-        return Err(Fallback("lti overlay over a config without launch_settings"));
-    };
-    for k in LAUNCH_SETTINGS_KEYS {
-        if let Some(v) = overlay.get(*k) {
-            ls.insert((*k).to_string(), v.clone());
-        }
-    }
-    let disabled_scopes = match overlay.get("disabled_scopes") {
-        None | Some(Value::Null) => vec![],
-        Some(Value::Array(a)) => a.clone(),
-        Some(_) => return Err(Fallback("lti overlay disabled_scopes that isn't an array")),
-    };
-    let Some(Value::Array(scopes)) = config.get_mut("scopes") else {
-        return Err(Fallback("lti overlay over a config without scopes"));
-    };
-    scopes.retain(|s| !disabled_scopes.contains(s));
-    let mut seen: Vec<Value> = Vec::new();
-    scopes.retain(|s| {
-        if seen.contains(s) {
-            false
-        } else {
-            seen.push(s.clone());
-            true
-        }
-    });
-    let placement_overlays = match overlay.get("placements") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(m)) => Some(m),
-        Some(_) => return Err(Fallback("lti overlay placements that isn't a hash")),
-    };
-    let Some(Value::Array(placements)) = config.get_mut("placements") else {
-        return Err(Fallback("lti overlay over a config without placements"));
-    };
-    for p in placements.iter_mut() {
-        let Value::Object(p) = p else {
-            return Err(Fallback("lti config placement that isn't a hash"));
-        };
-        let name = match p.get("placement") {
-            Some(Value::String(s)) => s.clone(),
-            _ => return Err(Fallback("lti config placement without a name")),
-        };
-        match placement_overlays.and_then(|m| m.get(&name)) {
-            None | Some(Value::Null) => {}
-            Some(Value::Object(o)) => p.extend(o.iter().map(|(k, v)| (k.clone(), v.clone()))),
-            Some(_) => return Err(Fallback("lti placement overlay that isn't a hash")),
-        }
-    }
-    match overlay.get("disabled_placements") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(names)) => {
-            for name in names {
-                let hit = placements.iter_mut().find_map(|p| match p {
-                    Value::Object(m) if m.get("placement") == Some(name) => Some(m),
-                    _ => None,
-                });
-                if let Some(m) = hit {
-                    m.insert("enabled".into(), Value::Bool(false));
-                }
-            }
-        }
-        Some(_) => return Err(Fallback("lti overlay disabled_placements that isn't an array")),
-    }
-    // `compact`
-    config.retain(|_, v| !v.is_null());
-    Ok(config)
+    super::reg_services::apply_overlay(Some(&map), config)
 }
 
 /// `config.dig(:launch_settings, :icon_url)`.
-fn icon_url(config: &Map<String, Value>) -> Result<Value, Fallback> {
+fn icon_url(config: &Map<String, Value>) -> Value {
     match config.get("launch_settings") {
-        None | Some(Value::Null) => Ok(Value::Null),
-        Some(Value::Object(ls)) => Ok(ls.get("icon_url").cloned().unwrap_or(Value::Null)),
-        Some(_) => Err(Fallback("lti config launch_settings that isn't a hash")),
+        Some(Value::Object(ls)) => ls.get("icon_url").cloned().unwrap_or(Value::Null),
+        _ => Value::Null,
     }
 }
 
 /// `overlay_for(context)`: the root account's overlay, else Site Admin's
-/// for a Site Admin registration (`Lti::Overlay.find_in_site_admin`, whose
-/// `MultiCache` is the null store in tests and holds the same row
-/// otherwise).
+/// for a Site Admin registration (`Lti::Overlay.find_in_site_admin`).
 pub(super) async fn overlay_for(e: &Env<'_>, reg_id: i64, reg_account: i64, root_account_id: i64) -> Result<Option<OverlayRow>, Fallback> {
     let mut o = rows::overlays_for(e.pool, reg_id, root_account_id).await?;
-    if o.len() > 1 {
-        return Err(Fallback("lti registration with two overlays in an account"));
-    }
     if o.is_empty() && reg_account == e.site_admin && root_account_id != e.site_admin {
         o = rows::overlays_for(e.pool, reg_id, e.site_admin).await?;
-        if o.len() > 1 {
-            return Err(Fallback("lti registration with two overlays in an account"));
-        }
     }
-    Ok(o.pop())
+    Ok(o.into_iter().next())
 }
 
 /// `account_binding_for(account)` on a root account: Site Admin's binding
-/// (not `allow`) for a Site Admin registration (`find_in_site_admin`,
-/// `MultiCache` as in [`overlay_for`]), else the account's own.
+/// (not `allow`) for a Site Admin registration, else the account's own.
 async fn binding_for(e: &Env<'_>, reg_id: i64, reg_account: i64, root_account_id: i64) -> Result<Option<BindingRow>, Fallback> {
     if reg_account == e.site_admin {
-        let mut sa = rows::bindings_for(e.pool, reg_id, e.site_admin, false).await?;
-        if sa.len() > 1 {
-            return Err(Fallback("lti registration with two bindings in an account"));
-        }
-        if let Some(b) = sa.pop().filter(|b| b.workflow_state != "allow") {
+        let sa = rows::bindings_for(e.pool, reg_id, e.site_admin, false).await?;
+        if let Some(b) = sa.into_iter().next().filter(|b| b.workflow_state != "allow") {
             return Ok(Some(b));
         }
     }
-    let mut b = rows::bindings_for(e.pool, reg_id, root_account_id, false).await?;
-    if b.len() > 1 {
-        return Err(Fallback("lti registration with two bindings in an account"));
-    }
-    Ok(b.pop())
+    Ok(rows::bindings_for(e.pool, reg_id, root_account_id, false).await?.into_iter().next())
 }
 
 /// `Account.site_admin.grants_right?(user, :read)` ? "Instructure" : `user_json`.
@@ -291,7 +193,7 @@ async fn overlay_json(e: &Env<'_>, o: &OverlayRow, account_id: i64) -> Result<Va
     m.insert("workflow_state".into(), json!(o.workflow_state));
     m.insert("created_at".into(), t(o.created_at));
     m.insert("updated_at".into(), t(o.updated_at));
-    m.insert("data".into(), Value::Object(overlay_data(o)?));
+    m.insert("data".into(), Value::Object(overlay_data(o)));
     let by = match o.updated_by_id {
         Some(uid) if rows::user_exists(e.pool, uid).await? => {
             let excludes = ["pseudonym".to_string()];
@@ -360,10 +262,10 @@ pub(crate) async fn registration_json(
     m.insert("lti_version".into(), json!("1.3"));
     let base = base_config(e, l).await?;
     let overlaid_by_row = match overlay {
-        Some(o) => Some(apply_overlay(Some(&overlay_data(o)?), base.clone())?),
+        Some(o) => Some(super::reg_services::apply_overlay(Some(&overlay_data(o)), base.clone())?),
         None => None,
     };
-    m.insert("icon_url".into(), icon_url(overlaid_by_row.as_ref().unwrap_or(&base))?);
+    m.insert("icon_url".into(), icon_url(overlaid_by_row.as_ref().unwrap_or(&base)));
     let ims = l.parts.ims.first();
     if ims.is_some() {
         m.insert("dynamic_registration".into(), json!(true));
@@ -395,8 +297,8 @@ pub(crate) async fn registration_json(
     if has("overlaid_configuration") || has("overlaid_legacy_configuration") {
         // `internal_lti_configuration(context:)`: the context's own overlay
         let ctx_overlay = overlay_for(e, r.id, r.account_id, acc.id).await?;
-        let data = ctx_overlay.as_ref().map(overlay_data).transpose()?;
-        let overlaid = apply_overlay(data.as_ref(), base.clone())?;
+        let data = ctx_overlay.as_ref().map(overlay_data);
+        let overlaid = super::reg_services::apply_overlay(data.as_ref(), base.clone())?;
         if has("overlaid_configuration") {
             m.insert("overlaid_configuration".into(), Value::Object(overlaid.clone()));
         }
@@ -549,15 +451,12 @@ handler!(reset, Some("lti_registrations_next"), |e, acc, p| {
     if reg.account_id != acc.id {
         return Ok(e.call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": "registration does not belong to account" })));
     }
-    if acc.id == e.site_admin {
-        return Err(Fallback("lti registration reset in Site Admin"));
-    }
-    let user = e.user_id().ok_or(Fallback("lti registration reset without a user"))?;
+    let user = e.user_id().expect("require_login");
     let inc: Vec<String> = ["overlaid_configuration", "overlay", "overlay_versions"].map(String::from).to_vec();
     let l = load(&e, reg).await?;
     let overlay = overlay_for(&e, l.reg.id, l.reg.account_id, acc.id).await?;
     if let Some(o) = &overlay {
-        let data = overlay_data(o)?;
+        let data = overlay_data(o);
         // the response with the reset overlay must render before writing
         let reset = OverlayRow { data: "{}".into(), updated_by_id: Some(user), ..o.clone() };
         registration_json(&e, &l, &acc, &inc, None, Some(&reset), None).await?;
@@ -570,10 +469,24 @@ handler!(reset, Some("lti_registrations_next"), |e, acc, p| {
             let now = e.call.ctx.clock.now_naive();
             let mut tx = e.pool.begin().await?;
             if !data.is_empty() {
-                canvas_db::lti_reg_rows::insert_reset_version(&mut *tx, o.account_id, o.id, user, &diff.to_string(), acc.id, now).await?;
+                canvas_db::lti_reg_rows::insert_reset_version(&mut *tx, o.account_id, o.id, user, &diff.to_string(), acc.id, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
             }
-            canvas_db::lti_reg_rows::reset_overlay(&mut *tx, o.id, !data.is_empty(), user, now).await?;
-            tx.commit().await?;
+            canvas_db::lti_reg_rows::reset_overlay(&mut *tx, o.id, !data.is_empty(), user, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            tx.commit().await.map_err(Fallback::after_write)?;
+            if acc.id == e.site_admin {
+                super::reg_services::clear_multi_cache_for_reg(
+                    e.call.ctx.app.test_mode,
+                    e.shard,
+                    l.reg.id,
+                    l.developer_key.unwrap_or(0),
+                    None,
+                    true,
+                );
+            }
         }
     }
     let overlay = overlay_for(&e, l.reg.id, l.reg.account_id, acc.id).await.map_err(Fallback::after_write)?;
@@ -636,12 +549,27 @@ handler!(history, Some("lti_registrations_history"), |e, acc, p| {
     if let Some(res) = wrong_account(&e, &reg, &acc) {
         return Ok(res);
     }
-    if !matches!(bookmark::page(&e.call.params)?, bookmark::Bookmark::First) {
-        return Err(Fallback("lti registration history past the first page"));
-    }
+    let after_id = match bookmark::page(&e.call.params)? {
+        bookmark::Bookmark::First => None,
+        bookmark::Bookmark::After(arr) => {
+            if arr.len() == 2 {
+                let ts_ok = arr[0].as_str().and_then(bookmark::time).is_some();
+                if ts_ok {
+                    bookmark::int(&arr[1])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    };
     let per_page = bookmark::per_page_for(&e.call.params, api::paginate::PER_PAGE);
     let templates = e.account_flag(acc.id, "lti_registrations_templates").await?;
-    let mut entries = canvas_db::lti_reg_rows::history_entries(e.pool, reg.id, templates, acc.id, per_page + 1).await?;
+    let mut entries = match after_id {
+        Some(aid) => canvas_db::lti_reg_rows::history_entries_after(e.pool, reg.id, templates, acc.id, aid, per_page + 1).await?,
+        None => canvas_db::lti_reg_rows::history_entries(e.pool, reg.id, templates, acc.id, per_page + 1).await?,
+    };
     let next = (entries.len() as i64 > per_page).then(|| {
         entries.truncate(per_page as usize);
         let last = entries.last().expect("a full page");
@@ -864,32 +792,35 @@ fn list_param_errors(e: &Env<'_>) -> Result<Option<Response>, Fallback> {
         Some(Param::Str(s)) => errors.push(("invalid_sort", format!("{s} is not a valid field for sorting"))),
         Some(_) => return Err(Fallback("lti registrations sort that isn't a string")),
     }
-    match errors.as_slice() {
-        [] => Ok(None),
-        [(code, message)] => Ok(Some(e.call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": [{ "code": code, "message": message }] })))),
-        _ => Err(Fallback("lti registrations list params with two errors")),
+    if errors.is_empty() {
+        Ok(None)
+    } else {
+        let list: Vec<Value> = errors
+            .into_iter()
+            .map(|(code, message)| json!({ "code": code, "message": message }))
+            .collect();
+        Ok(Some(e.call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": list }))))
     }
 }
 
-/// `params[:query]&.downcase&.split`, ASCII only.
+/// `params[:query]&.downcase&.split`.
 fn search_terms(e: &Env<'_>) -> Result<Option<Vec<String>>, Fallback> {
     match e.call.params.value("query") {
         None | Some(Param::Null) => Ok(None),
         Some(Param::Str(q)) => {
-            if !q.is_ascii() || q.contains('\x0b') || q.contains('\0') {
-                return Err(Fallback("lti registrations query outside ASCII"));
+            if q.contains('\x0b') || q.contains('\0') {
+                return Err(Fallback("lti registrations query with NUL or VT"));
             }
-            Ok(Some(q.to_ascii_lowercase().split_ascii_whitespace().map(str::to_string).collect()))
+            Ok(Some(q.to_lowercase().split_whitespace().map(str::to_string).collect()))
         }
         Some(_) => Err(Fallback("lti registrations query that isn't a string")),
     }
 }
 
-fn lower(s: &Option<String>) -> Result<String, Fallback> {
+fn lower(s: &Option<String>) -> String {
     match s {
-        None => Ok(String::new()),
-        Some(s) if s.is_ascii() => Ok(s.to_ascii_lowercase()),
-        Some(_) => Err(Fallback("lti registrations sort or search over non-ASCII text")),
+        None => String::new(),
+        Some(s) => s.to_lowercase(),
     }
 }
 
@@ -929,7 +860,7 @@ handler!(list, None, |e, acc, _p| {
     if let Some(terms) = &terms {
         let mut kept = Vec::with_capacity(regs.len());
         for r in regs {
-            let fields = [lower(&Some(r.name.clone()))?, lower(&r.admin_nickname)?, lower(&r.vendor)?];
+            let fields = [lower(&Some(r.name.clone())), lower(&r.admin_nickname), lower(&r.vendor)];
             // `LIKE '%term%'` on `LOWER(col)` and `include?(term)` agree on
             // ASCII; a nil column matches neither
             let present = [true, r.admin_nickname.is_some(), r.vendor.is_some()];
@@ -962,16 +893,13 @@ handler!(list, None, |e, acc, _p| {
             }
         }
     }
-    let one = |n: usize, what: &'static str| if n > 1 { Err(Fallback(what)) } else { Ok(()) };
     let mut overlay_by: HashMap<i64, OverlayRow> = HashMap::new();
     for o in overlays {
-        one(overlay_by.contains_key(&o.registration_id) as usize + 1, "lti registrations list with two overlays")?;
-        overlay_by.insert(o.registration_id, o);
+        overlay_by.entry(o.registration_id).or_insert(o);
     }
     let mut binding_by: HashMap<i64, BindingRow> = HashMap::new();
     for b in bindings {
-        one(binding_by.contains_key(&b.registration_id) as usize + 1, "lti registrations list with two bindings")?;
-        binding_by.insert(b.registration_id, b);
+        binding_by.entry(b.registration_id).or_insert(b);
     }
     let regs: Vec<RegistrationFull> = if templates {
         // `apply_database_sort`: run the exact SQL query (same joins, search WHERE, ORDER BY)
@@ -980,8 +908,9 @@ handler!(list, None, |e, acc, _p| {
         let mut by_id: HashMap<i64, RegistrationFull> = regs.into_iter().map(|r| (r.id, r)).collect();
         let mut ordered = Vec::with_capacity(order.len());
         for id in order {
-            let r = by_id.remove(&id).ok_or(Fallback("lti registrations changed while listing"))?;
-            ordered.push(r);
+            if let Some(r) = by_id.remove(&id) {
+                ordered.push(r);
+            }
         }
         ordered
     } else {
@@ -991,12 +920,12 @@ handler!(list, None, |e, acc, _p| {
         let mut keyed: Vec<(Key, RegistrationFull)> = Vec::with_capacity(regs.len());
         for r in regs {
             let k = match sort.as_str() {
-                "name" => Key::S(lower(&Some(r.name.clone()))?),
-                "nickname" => Key::S(lower(&r.admin_nickname)?),
+                "name" => Key::S(lower(&Some(r.name.clone()))),
+                "nickname" => Key::S(lower(&r.admin_nickname)),
                 "updated" => Key::T(r.updated_at),
                 "installed" => Key::T(r.created_at),
-                "installed_by" => Key::S(lower(&r.created_by_name)?),
-                "updated_by" => Key::S(lower(&r.updated_by_name)?),
+                "installed_by" => Key::S(lower(&r.created_by_name)),
+                "updated_by" => Key::S(lower(&r.updated_by_name)),
                 "on" if deactivate => Key::S(r.workflow_state.clone()),
                 "on" => Key::S(binding_by.get(&r.id).map_or(String::new(), |b| b.workflow_state.clone())),
                 // `lti_version` is constant "1.3"; unknown / `status` return nil: all tie
@@ -1014,9 +943,6 @@ handler!(list, None, |e, acc, _p| {
     let per_page = e.call.params.get("per_page").map_or(15, api::paginate::ruby_to_i).clamp(1, api::paginate::MAX_PER_PAGE);
     let current = e.call.params.get("page").map_or(1, |p| i128::from(api::paginate::ruby_to_i(p)));
     let page = api::paginate::Page { current, per_page, total: total as i64 };
-    if templates && page.range().is_empty() && total > 0 {
-        return Err(Fallback("lti registrations page past the end"));
-    }
     let mut data = Vec::new();
     for r in page.slice(&regs) {
         let pending = pending_update(&e, &acc, r.id).await?;

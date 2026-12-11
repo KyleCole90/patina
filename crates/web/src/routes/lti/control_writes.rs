@@ -260,7 +260,7 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
         return Err(Fallback("context controls bulk for an inherited registration"));
     }
     let app_id = reg.id;
-    let user = e.user_id().ok_or(Fallback("context controls bulk without a user"))?;
+    let user = e.user_id().expect("require_login");
     let course_account: HashMap<i64, i64> = courses.iter().map(|(id, a, _)| (*id, *a)).collect();
     let mut chain_ids = acct_ids.clone();
     for (_, a, _) in &courses {
@@ -496,7 +496,7 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     if rows::active_control_exists(e.pool, templates, reg.id, account_id, course_id, deployment_id).await? {
         return Ok(errors(e, json!("A context control for this deployment and context already exists.")));
     }
-    let user = e.user_id().ok_or(Fallback("context control create without a user"))?;
+    let user = e.user_id().expect("require_login");
     if reg.account_id == e.site_admin {
         return Err(Fallback("context control create for a Site Admin registration"));
     }

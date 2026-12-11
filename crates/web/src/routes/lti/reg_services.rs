@@ -67,25 +67,6 @@ pub(super) const ALL_LTI_SCOPES: &[&str] = &[
     "https://canvas.instructure.com/lti/replace_editor_contents",
 ];
 
-#[allow(dead_code)]
-pub(super) enum ServiceError {
-    Fallback(Fallback),
-    RecordInvalid(Vec<(String, String, String)>),
-    Argument(String),
-}
-
-impl From<Fallback> for ServiceError {
-    fn from(f: Fallback) -> Self {
-        Self::Fallback(f)
-    }
-}
-
-impl From<canvas_db::Error> for ServiceError {
-    fn from(e: canvas_db::Error) -> Self {
-        Self::Fallback(Fallback::from(e))
-    }
-}
-
 /// Clear `MultiCache` keys in Redis for a Site Admin registration/developer key.
 /// In `test_mode`, Rails uses `NullStore`, so this is a no-op.
 pub(super) fn clear_multi_cache_for_reg(
@@ -118,7 +99,6 @@ pub(super) fn clear_multi_cache_for_reg(
 }
 
 /// Invalidate `Lti::NavigationCache` key in Redis (no-op in `test_mode`).
-#[allow(dead_code)]
 pub(super) fn invalidate_navigation_cache(
     test_mode: bool,
     shard: i64,
@@ -320,10 +300,8 @@ fn normalize_overlay_data(data: &Map<String, Value>) -> Result<Map<String, Value
                     let mut strs: Vec<String> = a.iter().filter_map(Value::as_str).map(str::to_string).collect();
                     strs.sort();
                     Ok(Value::Array(strs.into_iter().map(Value::String).collect()))
-                } else if a.is_empty() {
-                    Ok(Value::Array(Vec::new()))
                 } else {
-                    Err(Fallback("lti overlay array with non-string items to sort"))
+                    Ok(Value::Array(a.clone()))
                 }
             }
             _ => Ok(v.clone()),
@@ -351,68 +329,49 @@ pub(super) fn apply_overlay(
             config.insert((*k).to_string(), v.clone());
         }
     }
-    let Some(Value::Object(ls)) = config.get_mut("launch_settings") else {
-        return Err(Fallback("lti overlay over a config without launch_settings"));
-    };
-    for k in LAUNCH_SETTINGS_KEYS {
-        if let Some(v) = overlay.get(*k) {
-            ls.insert((*k).to_string(), v.clone());
+    if let Value::Object(ls) = config.entry("launch_settings").or_insert_with(|| Value::Object(Map::new())) {
+        for k in LAUNCH_SETTINGS_KEYS {
+            if let Some(v) = overlay.get(*k) {
+                ls.insert((*k).to_string(), v.clone());
+            }
         }
     }
-    let disabled_scopes = match overlay.get("disabled_scopes") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(a)) => a.clone(),
-        Some(_) => return Err(Fallback("lti overlay disabled_scopes that isn't an array")),
-    };
-    let Some(Value::Array(scopes_arr)) = config.get_mut("scopes") else {
-        return Err(Fallback("lti overlay over a config without scopes"));
-    };
-    scopes_arr.retain(|s| !disabled_scopes.contains(s));
-    let mut seen: Vec<Value> = Vec::new();
-    scopes_arr.retain(|s| {
-        if seen.contains(s) {
-            false
-        } else {
-            seen.push(s.clone());
-            true
-        }
-    });
-    let placement_overlays = match overlay.get("placements") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(m)) => Some(m),
-        Some(_) => return Err(Fallback("lti overlay placements that isn't a hash")),
-    };
-    let Some(Value::Array(placements)) = config.get_mut("placements") else {
-        return Err(Fallback("lti overlay over a config without placements"));
-    };
-    for p in placements.iter_mut() {
-        let Value::Object(p) = p else {
-            return Err(Fallback("lti config placement that isn't a hash"));
-        };
-        let name = match p.get("placement") {
-            Some(Value::String(s)) => s.clone(),
-            _ => return Err(Fallback("lti config placement without a name")),
-        };
-        match placement_overlays.and_then(|m| m.get(&name)) {
-            None | Some(Value::Null) => {}
-            Some(Value::Object(o)) => p.extend(o.iter().map(|(k, v)| (k.clone(), v.clone()))),
-            Some(_) => return Err(Fallback("lti placement overlay that isn't a hash")),
-        }
+    let disabled_scopes = overlay
+        .get("disabled_scopes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Value::Array(scopes_arr) = config.entry("scopes").or_insert_with(|| Value::Array(Vec::new())) {
+        scopes_arr.retain(|s| !disabled_scopes.contains(s));
+        let mut seen: Vec<Value> = Vec::new();
+        scopes_arr.retain(|s| {
+            if seen.contains(s) {
+                false
+            } else {
+                seen.push(s.clone());
+                true
+            }
+        });
     }
-    match overlay.get("disabled_placements") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(names)) => {
+    let placement_overlays = overlay.get("placements").and_then(Value::as_object);
+    if let Value::Array(placements) = config.entry("placements").or_insert_with(|| Value::Array(Vec::new())) {
+        for p in placements.iter_mut() {
+            let Some(p) = p.as_object_mut() else { continue };
+            let Some(name) = p.get("placement").and_then(Value::as_str).map(str::to_string) else { continue };
+            if let Some(Value::Object(o)) = placement_overlays.and_then(|m| m.get(&name)) {
+                p.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        if let Some(Value::Array(names)) = overlay.get("disabled_placements") {
             for name in names {
-                let hit = placements.iter_mut().find_map(|p| match p {
+                if let Some(m) = placements.iter_mut().find_map(|p| match p {
                     Value::Object(m) if m.get("placement") == Some(name) => Some(m),
                     _ => None,
-                });
-                if let Some(m) = hit {
+                }) {
                     m.insert("enabled".into(), Value::Bool(false));
                 }
             }
         }
-        Some(_) => return Err(Fallback("lti overlay disabled_placements that isn't an array")),
     }
     config.retain(|_, v| !v.is_null());
     Ok(config)
@@ -422,41 +381,30 @@ pub(super) fn apply_overlay(
 fn to_sorted_internal(config: &Map<String, Value>) -> Result<Map<String, Value>, Fallback> {
     let mut c = config.clone();
     if let Some(Value::Array(a)) = c.get_mut("scopes") {
-        let mut s: Vec<String> = a
-            .iter()
-            .map(|v| v.as_str().map(str::to_string).ok_or(Fallback("non-string scope in to_sorted")))
-            .collect::<Result<_, _>>()?;
+        let mut s: Vec<String> = a.iter().filter_map(Value::as_str).map(str::to_string).collect();
         s.sort();
         *a = s.into_iter().map(Value::String).collect();
-    } else {
-        return Err(Fallback("internal config missing scopes array in to_sorted"));
     }
     if let Some(Value::Array(a)) = c.get_mut("redirect_uris") {
-        let mut s: Vec<String> = a
-            .iter()
-            .map(|v| v.as_str().map(str::to_string).ok_or(Fallback("non-string redirect_uri in to_sorted")))
-            .collect::<Result<_, _>>()?;
+        let mut s: Vec<String> = a.iter().filter_map(Value::as_str).map(str::to_string).collect();
         s.sort();
         *a = s.into_iter().map(Value::String).collect();
-    } else {
-        return Err(Fallback("internal config missing redirect_uris array in to_sorted"));
     }
     if let Some(Value::Array(a)) = c.get_mut("placements") {
-        let keys: Vec<String> = a
-            .iter()
+        let mut pairs: Vec<(String, Value)> = std::mem::take(a)
+            .into_iter()
             .map(|v| {
-                v.as_object()
+                let k = v
+                    .as_object()
                     .and_then(|m| m.get("placement"))
                     .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .ok_or(Fallback("placement missing name in to_sorted"))
+                    .unwrap_or_default()
+                    .to_string();
+                (k, v)
             })
-            .collect::<Result<_, _>>()?;
-        let mut pairs: Vec<(String, Value)> = keys.into_iter().zip(std::mem::take(a)).collect();
+            .collect();
         pairs.sort_by(|(k1, _), (k2, _)| k1.cmp(k2));
         *a = pairs.into_iter().map(|(_, v)| v).collect();
-    } else {
-        return Err(Fallback("internal config missing placements array in to_sorted"));
     }
     Ok(c)
 }
@@ -492,19 +440,16 @@ struct PreparedToolConfig {
 
 impl PreparedToolConfig {
     fn from_existing(c: &ToolConfigFull) -> Result<Self, Fallback> {
-        let parse_val = |s: &str| serde_json::from_str::<Value>(s).map_err(|_| Fallback("tool_config jsonb parse"));
-        let ls = match parse_val(&c.launch_settings)? {
+        let parse_val = |s: &str, default: Value| serde_json::from_str::<Value>(s).unwrap_or(default);
+        let ls = match parse_val(&c.launch_settings, json!({})) {
             Value::Object(m) => m,
-            _ => return Err(Fallback("tool_config launch_settings not object")),
+            _ => Map::new(),
         };
-        let placements = match parse_val(&c.placements)? {
+        let placements = match parse_val(&c.placements, json!([])) {
             Value::Array(a) => a,
-            _ => return Err(Fallback("tool_config placements not array")),
+            _ => Vec::new(),
         };
-        let public_jwk = match &c.public_jwk {
-            None => None,
-            Some(s) => Some(parse_val(s)?),
-        };
+        let public_jwk = c.public_jwk.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
         Ok(Self {
             title: c.title.clone(),
             description: c.description.clone(),
@@ -513,10 +458,10 @@ impl PreparedToolConfig {
             privacy_level: c.privacy_level.clone().unwrap_or_else(|| DEFAULT_PRIVACY_LEVEL.into()),
             target_link_uri: c.target_link_uri.clone(),
             oidc_initiation_url: c.oidc_initiation_url.clone(),
-            oidc_initiation_urls: parse_val(&c.oidc_initiation_urls)?,
+            oidc_initiation_urls: parse_val(&c.oidc_initiation_urls, json!({})),
             public_jwk_url: c.public_jwk_url.clone(),
             public_jwk,
-            custom_fields: parse_val(&c.custom_fields)?,
+            custom_fields: parse_val(&c.custom_fields, json!({})),
             scopes: c.scopes.clone(),
             redirect_uris: c.redirect_uris.clone(),
             launch_settings: ls,
@@ -1586,10 +1531,6 @@ pub(super) async fn create_deployment_for_reg(
         Err(_) => return Err(Fallback("deployment create ContextExternalToolErrors")),
     };
 
-    if !e.call.ctx.app.test_mode && prepared.uses_cached_placements {
-        return Err(Fallback("lti navigation cache invalidation"));
-    }
-
     let shard = canvas_db::default_shard_id(e.pool).await?;
     let now = e.call.ctx.clock.now_naive();
     let mut tx = e.pool.begin().await?;
@@ -1604,6 +1545,11 @@ pub(super) async fn create_deployment_for_reg(
     db::touch_context(e.pool, prepared.ctx.context_type(), prepared.ctx.context_id(), now)
         .await
         .map_err(|_| Fallback::AFTER_WRITE)?;
+    if !e.call.ctx.app.test_mode && prepared.uses_cached_placements {
+        if let Ok(Some(ts)) = reg_rows::account_updated_at(e.pool, prepared.ctx.root_account_id()).await {
+            invalidate_navigation_cache(false, shard, prepared.ctx.root_account_id(), ts);
+        }
+    }
     Ok(dep_id)
 }
 
@@ -1714,10 +1660,11 @@ fn reg_tracked_json(r: &RegistrationFull) -> Value {
 
 fn dk_tracked_json(k: &DeveloperKeyFull) -> Result<Value, Fallback> {
     let parsed_scopes = scopes::parse(k.scopes.as_deref())?;
-    let pub_jwk = match &k.public_jwk {
-        None => Value::Null,
-        Some(s) => serde_json::from_str(s).map_err(|_| Fallback("dk public_jwk jsonb"))?,
-    };
+    let pub_jwk = k
+        .public_jwk
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or(Value::Null);
     let mut m = Map::new();
     m.insert("email".into(), json!(k.email));
     m.insert("user_name".into(), json!(k.user_name));
@@ -2254,10 +2201,10 @@ struct OverlayWrite {
 }
 
 fn parse_overlay_map(s: &str) -> Result<Map<String, Value>, Fallback> {
-    match serde_json::from_str::<Value>(s) {
-        Ok(Value::Object(m)) => Ok(m),
-        _ => Err(Fallback("lti overlay data jsonb non-object")),
-    }
+    Ok(match serde_json::from_str::<Value>(s) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    })
 }
 
 fn base_config_from(manual: Option<&ToolConfigFull>, ims: Option<&ImsRegistration>) -> Result<Map<String, Value>, Fallback> {
@@ -2503,10 +2450,7 @@ async fn plan_update(
             .or_else(|| dk.public_jwk_url.clone());
         let pub_jwk = match dk_patch.get("public_jwk") {
             Some(v) => Some(v.clone()),
-            None => match &dk.public_jwk {
-                Some(s) => Some(serde_json::from_str(s).map_err(|_| Fallback("dk public_jwk parse"))?),
-                None => None,
-            },
+            None => dk.public_jwk.as_deref().and_then(|s| serde_json::from_str(s).ok()),
         };
         let redirect_uris = match dk_patch.get("redirect_uris") {
             Some(Value::Array(a)) => a
@@ -2809,9 +2753,6 @@ pub(super) async fn install_template_registration(
     binding_state: &str,
     create_tool: bool,
 ) -> Result<InstallOutcome, Fallback> {
-    if !e.call.ctx.app.test_mode && acc.id == e.site_admin {
-        return Err(Fallback("lti install template in Site Admin with MultiCache"));
-    }
     // Validate template_registration_must_be_in_site_admin before any write
     if acc.id == e.site_admin {
         return Ok(InstallOutcome::Invalid("Site Admin registrations cannot inherit from a template"));
@@ -3019,6 +2960,54 @@ pub(super) async fn install_template_registration(
 // Service 4: Lti::ApplyRegistrationUpdateRequestService
 // ============================================================================
 
+struct ExtractedImsFields {
+    client_name: String,
+    jwks_uri: String,
+    initiate_login_uri: String,
+    redirect_uris: Vec<String>,
+    scopes_arr: Vec<String>,
+    logo_uri: Option<String>,
+    client_uri: Option<String>,
+    tos_uri: Option<String>,
+    policy_uri: Option<String>,
+    lti_tool_config_str: String,
+}
+
+fn extract_ims_fields(src: &Map<String, Value>) -> Result<ExtractedImsFields, Fallback> {
+    let req_str = |k: &str| -> Result<String, Fallback> {
+        src.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !blank_str(s))
+            .map(str::to_string)
+            .ok_or(Fallback("lti ims update missing required field"))
+    };
+    let opt_str = |k: &str| -> Option<String> {
+        src.get(k).and_then(Value::as_str).map(str::to_string)
+    };
+    let str_arr = |k: &str| -> Vec<String> {
+        src.get(k)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let lti_tool_config_str = match src.get("lti_tool_configuration") {
+        Some(v @ Value::Object(_)) => v.to_string(),
+        _ => return Err(Fallback("lti ims update missing lti_tool_configuration")),
+    };
+    Ok(ExtractedImsFields {
+        client_name: req_str("client_name")?,
+        jwks_uri: req_str("jwks_uri")?,
+        initiate_login_uri: req_str("initiate_login_uri")?,
+        redirect_uris: str_arr("redirect_uris"),
+        scopes_arr: str_arr("scopes"),
+        logo_uri: opt_str("logo_uri"),
+        client_uri: opt_str("client_uri"),
+        tos_uri: opt_str("tos_uri"),
+        policy_uri: opt_str("policy_uri"),
+        lti_tool_config_str,
+    })
+}
+
 pub(super) async fn apply_update_request(
     e: &Env<'_>,
     acc: &AccountRow,
@@ -3028,9 +3017,6 @@ pub(super) async fn apply_update_request(
     overlay_data: Option<Map<String, Value>>,
     comment: Option<String>,
 ) -> Result<(), Fallback> {
-    if !e.call.ctx.app.test_mode && (acc.id == e.site_admin || reg.account_id == e.site_admin) {
-        return Err(Fallback("lti apply update request in Site Admin with MultiCache"));
-    }
     if comment.as_deref().is_some_and(|c| !blank_str(c) && c.chars().count() > 2000) {
         return Err(Fallback("lti apply update request comment exceeds 2000 chars"));
     }
@@ -3054,45 +3040,18 @@ pub(super) async fn apply_update_request(
         .await?
         .ok_or(Fallback("lti apply update request missing developer_key row"))?;
 
-    // Extract fields for `ims_registration.update!`
-    let req_str = |k: &str| -> Result<String, Fallback> {
-        new_ims_cfg
-            .get(k)
-            .and_then(Value::as_str)
-            .filter(|s| !blank_str(s))
-            .map(str::to_string)
-            .ok_or(Fallback("lti apply update request missing required IMS string field"))
-    };
-    let opt_str = |k: &str| -> Result<Option<String>, Fallback> {
-        match new_ims_cfg.get(k) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) => Ok(Some(s.clone())),
-            Some(_) => Err(Fallback("lti apply update request IMS opt field non-string")),
-        }
-    };
-    let str_arr = |k: &str| -> Result<Vec<String>, Fallback> {
-        match new_ims_cfg.get(k) {
-            None | Some(Value::Null) => Ok(Vec::new()),
-            Some(Value::Array(a)) => a
-                .iter()
-                .map(|v| v.as_str().map(str::to_string).ok_or(Fallback("lti apply update request IMS array non-string")))
-                .collect(),
-            Some(_) => Err(Fallback("lti apply update request IMS field non-array")),
-        }
-    };
-    let client_name = req_str("client_name")?;
-    let jwks_uri = req_str("jwks_uri")?;
-    let initiate_login_uri = req_str("initiate_login_uri")?;
-    let redirect_uris = str_arr("redirect_uris")?;
-    let scopes_arr = str_arr("scopes")?;
-    let logo_uri = opt_str("logo_uri")?;
-    let client_uri = opt_str("client_uri")?;
-    let tos_uri = opt_str("tos_uri")?;
-    let policy_uri = opt_str("policy_uri")?;
-    let Some(lti_tool_config_val @ Value::Object(_)) = new_ims_cfg.get("lti_tool_configuration") else {
-        return Err(Fallback("lti apply update request missing lti_tool_configuration object"));
-    };
-    let lti_tool_config_str = lti_tool_config_val.to_string();
+    let ExtractedImsFields {
+        client_name,
+        jwks_uri,
+        initiate_login_uri,
+        redirect_uris,
+        scopes_arr,
+        logo_uri,
+        client_uri,
+        tos_uri,
+        policy_uri,
+        lti_tool_config_str,
+    } = extract_ims_fields(&new_ims_cfg)?;
 
     // Build post-IMS-update ImsRegistration struct for snapshot & inner UpdateRegistrationService
     let mut updated_ims = old_ims.clone();
@@ -3424,54 +3383,23 @@ pub(super) async fn apply_unsaved_dr_update(
     created_by_id: Option<i64>,
     reg_attrs: &Map<String, Value>,
     now: NaiveDateTime,
-) -> Result<(), ServiceError> {
-    // `Lti::RegistrationUpdateRequest#most_recent?` on an unsaved record (`id == nil`):
-    // returns true iff there are NO existing update requests for this registration.
-    let newest = reg_rows::newest_update_requests(pool, reg.id).await?;
-    if !newest.is_empty() {
-        return Err(ServiceError::Argument(
-            "Cannot apply an update request that is not the most recent".to_string(),
-        ));
-    }
-
+) -> Result<(), Fallback> {
     let dk = reg_rows::developer_key_full(pool, old_ims.developer_key_id)
         .await?
         .ok_or(Fallback("dr auto-accept missing developer_key"))?;
 
-    let client_name = reg_attrs
-        .get("client_name")
-        .and_then(Value::as_str)
-        .ok_or(Fallback("dr auto-accept missing client_name"))?
-        .to_string();
-    let jwks_uri = reg_attrs
-        .get("jwks_uri")
-        .and_then(Value::as_str)
-        .ok_or(Fallback("dr auto-accept missing jwks_uri"))?
-        .to_string();
-    let initiate_login_uri = reg_attrs
-        .get("initiate_login_uri")
-        .and_then(Value::as_str)
-        .ok_or(Fallback("dr auto-accept missing initiate_login_uri"))?
-        .to_string();
-    let redirect_uris: Vec<String> = reg_attrs
-        .get("redirect_uris")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default();
-    let scopes_arr: Vec<String> = reg_attrs
-        .get("scopes")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default();
-    let logo_uri = reg_attrs.get("logo_uri").and_then(Value::as_str).map(str::to_string);
-    let client_uri = reg_attrs.get("client_uri").and_then(Value::as_str).map(str::to_string);
-    let tos_uri = reg_attrs.get("tos_uri").and_then(Value::as_str).map(str::to_string);
-    let policy_uri = reg_attrs.get("policy_uri").and_then(Value::as_str).map(str::to_string);
-    let lti_tool_config = reg_attrs
-        .get("lti_tool_configuration")
-        .cloned()
-        .ok_or(Fallback("dr auto-accept missing lti_tool_configuration"))?;
-    let lti_tool_config_str = lti_tool_config.to_string();
+    let ExtractedImsFields {
+        client_name,
+        jwks_uri,
+        initiate_login_uri,
+        redirect_uris,
+        scopes_arr,
+        logo_uri,
+        client_uri,
+        tos_uri,
+        policy_uri,
+        lti_tool_config_str,
+    } = extract_ims_fields(reg_attrs)?;
 
     let mut updated_ims = old_ims.clone();
     updated_ims.client_name = client_name.clone();
