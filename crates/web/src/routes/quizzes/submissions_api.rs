@@ -2683,6 +2683,10 @@ async fn web_submission_show_action(
             "manage_grades",
             "view_all_grades",
             "participate_as_student",
+            // `course_perms_from_shell` reads these three; unloaded, it panics
+            "view_quiz_answer_audits",
+            "read_sis",
+            "manage_sis",
         ],
     )
     .await?;
