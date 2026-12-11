@@ -1399,20 +1399,27 @@ async fn perform_save(
     }
 
     // `broadcast_notifications` after the commit
-    if let Some((n, plan, base, course_id, course_name, root_account_id)) = &broadcast {
+    if let Some((n, plan, base, ctx_type, ctx_id, ctx_name, root_account_id, can_upd, locked_for_students)) = &broadcast {
         let rendered = if plan.deliveries.is_empty() {
             Vec::new()
         } else {
-            let msg = crate::notifications::WikiPageMsg {
-                course_id: *course_id,
-                course_name: course_name.as_str(),
-                url: saved.url.as_deref().unwrap_or(""),
-                title: saved.title.as_deref().unwrap_or(""),
-                body: new_body.as_deref(),
-            };
-            let r = crate::notifications::updated_wiki_page(base, &msg)
+            let mut out = Vec::with_capacity(plan.deliveries.len());
+            for d in &plan.deliveries {
+                let avail = !*locked_for_students || can_upd.contains(&d.user_id);
+                let r = crate::notifications_w21::updated_wiki_page_for_ctx(
+                    base,
+                    ctx_type,
+                    *ctx_id,
+                    ctx_name.as_str(),
+                    saved.url.as_deref().unwrap_or(""),
+                    saved.title.as_deref().unwrap_or(""),
+                    new_body.as_deref(),
+                    avail,
+                )
                 .map_err(|w| Fallback::after_write(Fallback(w)))?;
-            vec![r; plan.deliveries.len()]
+                out.push(r);
+            }
+            out
         };
         canvas_db::notify_store::write(pool, n, plan, "WikiPage", saved.id, Some(*root_account_id), &rendered, now).await?;
     }
@@ -1427,9 +1434,12 @@ type WikiBroadcast = (
     canvas_db::notify_store::Notification,
     canvas_db::notify_store::Plan,
     String,
+    &'static str,
     i64,
     String,
     i64,
+    std::collections::HashSet<i64>,
+    bool,
 );
 
 /// `WikiPage#ensure_unique_title`'s `to_cased_title`:
@@ -1482,48 +1492,106 @@ async fn plan_updated_wiki_page(
     if new_ws != "active" || page.created_at >= now - chrono::Duration::minutes(1) {
         return Ok(None);
     }
-    let PageContext::Course(course) = ctx else {
-        return Err(Fallback("notify_of_update group page"));
-    };
     if canvas_db::notify_store::notification_by_name(pool, "Updated Wiki Page").await?.is_none() {
         return Ok(None);
     }
-    // `concluded?` and `unpublished?` stop the broadcast; `available?` gates participants
-    if canvas_db::assignments_store::course_may_be_concluded(pool, course.id).await? {
-        return Err(Fallback("notify_of_update concluded course"));
-    }
-    if course.workflow_state != "available" {
-        return Ok(None);
-    }
-    if page.only_visible_to_overrides || page.assignment_id.is_some() {
-        return Err(Fallback("notify_of_update selective release"));
-    }
-    let users = canvas_db::notify_store::course_participants_by_date(pool, course.id).await?;
-    let Some((n, plan)) = crate::notifications::plan(pool, "Updated Wiki Page", &users, course.root_account_id).await? else {
+    let base = crate::notifications::base_url(&call.ctx);
+    let (ctx_type, ctx_id, ctx_name, root_account_id, users, can_upd, locked_for_students) = match ctx {
+        PageContext::Course(course) => {
+            // `concluded?` and `unpublished?` stop the broadcast; `available?` gates participants
+            if canvas_db::notify_store::course_concluded(pool, course.id, now).await?
+                || course.workflow_state != "available"
+            {
+                return Ok(None);
+            }
+            let users = if page.only_visible_to_overrides || page.assignment_id.is_some() {
+                canvas_db::notify_w21_rows::wiki_page_selective_participants(
+                    pool,
+                    course.id,
+                    page.id,
+                    page.assignment_id,
+                )
+                .await?
+            } else {
+                canvas_db::notify_store::course_participants_by_date(pool, course.id).await?
+            };
+            let can_upd = canvas_db::notify_w21_rows::wiki_can_update_user_ids(pool, course.id, &users).await?;
+            let locked = canvas_db::notify_w21_rows::wiki_page_locked_for_students(
+                pool,
+                page.id,
+                page.lock_at,
+                page.unlock_at,
+                page.publish_at,
+                now,
+            )
+            .await?;
+            (
+                "Course",
+                course.id,
+                course.name.as_deref().unwrap_or("").to_string(),
+                course.root_account_id,
+                users,
+                can_upd,
+                locked,
+            )
+        }
+        PageContext::Group(group) => {
+            if group.workflow_state != "available" {
+                return Ok(None);
+            }
+            if group.context_type.as_deref() == Some("Course")
+                && let Some(cid) = group.context_id
+                && (!canvas_db::notify_store::course_available(pool, cid).await?
+                    || canvas_db::notify_store::course_concluded(pool, cid, now).await?)
+            {
+                return Ok(None);
+            }
+            let users = canvas_db::notify_w21_rows::group_accepted_user_ids(pool, group.id).await?;
+            (
+                "Group",
+                group.id,
+                group.name.as_deref().unwrap_or("").to_string(),
+                group.root_account_id,
+                users,
+                std::collections::HashSet::new(),
+                false,
+            )
+        }
+    };
+    let Some((n, plan)) = crate::notifications::plan(pool, "Updated Wiki Page", &users, root_account_id).await? else {
         return Ok(None);
     };
-    let base = crate::notifications::base_url(&call.ctx);
-    let course_name = course.name.as_deref().unwrap_or("").to_string();
     if plan.deliveries.is_empty() {
-        return Ok(Some((n, plan, base, course.id, course_name, course.root_account_id)));
-    }
-    // `available_for?(user)`: a page without locks, modules or an assignment
-    if page.lock_at.is_some() || page.unlock_at.is_some() || page.publish_at.is_some_and(|p| p > now) {
-        return Err(Fallback("notify_of_update locked page"));
-    }
-    if canvas_db::notify_store::in_any_module(pool, "WikiPage", page.id).await? {
-        return Err(Fallback("notify_of_update page in a module"));
+        return Ok(Some((n, plan, base, ctx_type, ctx_id, ctx_name, root_account_id, can_upd, locked_for_students)));
     }
     // Pre-check that the body renders before any write occurs.
-    let msg = crate::notifications::WikiPageMsg {
-        course_id: course.id,
-        course_name: &course_name,
-        url: page.url.as_deref().unwrap_or(""),
-        title: planned_title,
-        body: new_body,
-    };
-    crate::notifications::updated_wiki_page(&base, &msg).map_err(Fallback)?;
-    Ok(Some((n, plan, base, course.id, course_name, course.root_account_id)))
+    let any_avail = plan.deliveries.iter().any(|d| !locked_for_students || can_upd.contains(&d.user_id));
+    if any_avail {
+        crate::notifications_w21::updated_wiki_page_for_ctx(
+            &base,
+            ctx_type,
+            ctx_id,
+            &ctx_name,
+            page.url.as_deref().unwrap_or(""),
+            planned_title,
+            new_body,
+            true,
+        )
+        .map_err(Fallback)?;
+    } else {
+        crate::notifications_w21::updated_wiki_page_for_ctx(
+            &base,
+            ctx_type,
+            ctx_id,
+            &ctx_name,
+            page.url.as_deref().unwrap_or(""),
+            planned_title,
+            new_body,
+            false,
+        )
+        .map_err(Fallback)?;
+    }
+    Ok(Some((n, plan, base, ctx_type, ctx_id, ctx_name, root_account_id, can_upd, locked_for_students)))
 }
 
 // ============================================================================

@@ -338,11 +338,40 @@ async fn create_action(
         Kind::Course => gdb::course_groups_in(pool, ctx_id, &raw_group_ids).await?,
         Kind::Group => Vec::new(),
     };
-    if (!invited_users.is_empty() || !invited_groups.is_empty())
+    // Plan Collaboration Invitation broadcasts before writing (`Collaborator` broadcast policy).
+    let mut user_collab_plans: std::collections::HashMap<i64, (canvas_db::notify_store::Notification, canvas_db::notify_store::Plan)> =
+        std::collections::HashMap::new();
+    let mut group_collab_plans: std::collections::HashMap<i64, (canvas_db::notify_store::Notification, canvas_db::notify_store::Plan)> =
+        std::collections::HashMap::new();
+    let collab_ctx_name = if (!invited_users.is_empty() || !invited_groups.is_empty())
         && gdb::notification_exists(pool, "Collaboration Invitation").await?
     {
-        return Err(Fallback("collaborations create invitation notification"));
-    }
+        let course_active_users: Option<std::collections::HashSet<i64>> = if ctx_type == "Course" {
+            Some(canvas_db::notify_w21_rows::course_collab_eligible_user_ids(pool, ctx_id).await?)
+        } else {
+            None
+        };
+        for &uid in &invited_users {
+            if course_active_users.as_ref().is_none_or(|s| s.contains(&uid)) {
+                if let Some(p) = crate::notifications::plan(pool, "Collaboration Invitation", &[uid], root_account_id).await? {
+                    user_collab_plans.insert(uid, p);
+                }
+            }
+        }
+        for &gid in &invited_groups {
+            let mut gusers = canvas_db::notify_w21_rows::group_accepted_user_ids(pool, gid).await?;
+            gusers.retain(|u| *u != me && course_active_users.as_ref().is_none_or(|s| s.contains(u)));
+            if !gusers.is_empty() {
+                if let Some(p) = crate::notifications::plan(pool, "Collaboration Invitation", &gusers, root_account_id).await? {
+                    group_collab_plans.insert(gid, p);
+                }
+            }
+        }
+        let table = if ctx_type == "Group" { "groups" } else { "courses" };
+        Some(canvas_db::notify_store::names(pool, table, &[ctx_id]).await?.pop().unwrap_or_default())
+    } else {
+        None
+    };
 
     // 9. Preload metadata before first write
     let author_gmail = gdb::user_gmail(pool, me).await?;
@@ -403,6 +432,56 @@ async fn create_action(
         gdb::insert_collaborator_group(&mut *tx, collab_id, *gid, now).await?;
     }
     tx.commit().await?;
+
+    if let Some(ctx_name) = collab_ctx_name {
+        let base = crate::notifications::base_url(&call.ctx);
+        let collab_rows = canvas_db::notify_w21_rows::collaborator_rows_for_collab(pool, collab_id).await?;
+        let gmail_map: std::collections::HashMap<i64, Option<String>> = invited_gmails.into_iter().collect();
+        for (cid, uid_opt, gid_opt) in collab_rows {
+            if let Some(uid) = uid_opt {
+                if let Some((n, p)) = user_collab_plans.remove(&uid) {
+                    let rendered = if p.deliveries.is_empty() {
+                        Vec::new()
+                    } else {
+                        let gmail = gmail_map.get(&uid).and_then(|o| o.as_deref());
+                        let r = crate::notifications_w21::collaboration_invitation(
+                            &base,
+                            ctx_type,
+                            ctx_id,
+                            &ctx_name,
+                            collab_id,
+                            &title,
+                            user_short.as_deref(),
+                            "EtherPad",
+                            gmail,
+                        );
+                        vec![r; p.deliveries.len()]
+                    };
+                    canvas_db::notify_store::write(pool, &n, &p, "Collaborator", cid, Some(root_account_id), &rendered, now).await?;
+                }
+            } else if let Some(gid) = gid_opt {
+                if let Some((n, p)) = group_collab_plans.remove(&gid) {
+                    let rendered = if p.deliveries.is_empty() {
+                        Vec::new()
+                    } else {
+                        let r = crate::notifications_w21::collaboration_invitation(
+                            &base,
+                            ctx_type,
+                            ctx_id,
+                            &ctx_name,
+                            collab_id,
+                            &title,
+                            user_short.as_deref(),
+                            "EtherPad",
+                            None,
+                        );
+                        vec![r; p.deliveries.len()]
+                    };
+                    canvas_db::notify_store::write(pool, &n, &p, "Collaborator", cid, Some(root_account_id), &rendered, now).await?;
+                }
+            }
+        }
+    }
 
     if html {
         return Ok(crate::redirect::found(&doc_url));

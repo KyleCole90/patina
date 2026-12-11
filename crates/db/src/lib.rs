@@ -165,3 +165,4 @@ pub mod media_objects_rows;
 pub mod users_destroy_rows;
 pub mod files_reorder_rows;
 pub mod respondus_rows;
+pub mod notify_w21_rows;

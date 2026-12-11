@@ -818,6 +818,74 @@ pub(crate) async fn add_user(
     let state_changes = existing
         .as_ref()
         .is_none_or(|m| m.workflow_state != "accepted" && effective_state != m.workflow_state);
+    let mut mem_notifs = Vec::new();
+    if let Some(m) = &existing {
+        if m.workflow_state == "requested" && effective_state == "accepted" {
+            if let Some(b) = crate::notifications_w21::plan_group_membership(
+                pool,
+                group.id,
+                group.name.as_deref().unwrap_or(""),
+                &group.context_type,
+                group.context_id,
+                group.root_account_id,
+                is_communities,
+                target_uid,
+                crate::notifications_w21::GroupMembershipNotice::AcceptedFromRequested,
+                now,
+            )
+            .await?
+            {
+                mem_notifs.push(b);
+            }
+        }
+    } else {
+        let notice = if effective_state == "invited" {
+            Some(crate::notifications_w21::GroupMembershipNotice::NewInvited)
+        } else if effective_state == "accepted" {
+            Some(crate::notifications_w21::GroupMembershipNotice::NewAccepted)
+        } else {
+            None
+        };
+        if let Some(k) = notice {
+            if let Some(b) = crate::notifications_w21::plan_group_membership(
+                pool,
+                group.id,
+                group.name.as_deref().unwrap_or(""),
+                &group.context_type,
+                group.context_id,
+                group.root_account_id,
+                is_communities,
+                target_uid,
+                k,
+                now,
+            )
+            .await?
+            {
+                mem_notifs.push(b);
+            }
+        }
+        if is_student_organized && group.context_type == "Course" {
+            let existing_cnt = canvas_db::notify_w21_rows::group_membership_count(pool, group.id).await?;
+            if existing_cnt == 0 {
+                if let Some(b) = crate::notifications_w21::plan_group_membership(
+                    pool,
+                    group.id,
+                    group.name.as_deref().unwrap_or(""),
+                    &group.context_type,
+                    group.context_id,
+                    group.root_account_id,
+                    is_communities,
+                    target_uid,
+                    crate::notifications_w21::GroupMembershipNotice::NewStudentOrganized,
+                    now,
+                )
+                .await?
+                {
+                    mem_notifs.push(b);
+                }
+            }
+        }
+    }
     let (membership, just_created) = if let Some(m) = existing {
         if m.workflow_state != "accepted" && effective_state != m.workflow_state {
             let mut tx = pool.begin().await?;
@@ -913,6 +981,10 @@ pub(crate) async fn add_user(
         tx.commit().await?;
         (created, true)
     };
+
+    for b in mem_notifs {
+        b.send(pool, &call.ctx, membership.id, now).await?;
+    }
 
     if state_changes {
         update_cached_due_dates(pool, &group, &due_date_assignments, target_uid, now).await?;

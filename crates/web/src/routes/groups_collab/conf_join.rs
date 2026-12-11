@@ -283,9 +283,34 @@ async fn join(
         return Err(Fallback("conference join avatarURL"));
     }
     let new_participant = my_type.is_none();
-    if new_participant && gdb::notification_exists(pool, "Web Conference Invitation").await? {
-        return Err(Fallback("conference join invitation notification"));
-    }
+    let join_invitation = if new_participant && gdb::notification_exists(pool, "Web Conference Invitation").await? {
+        let avail = if is_course {
+            canvas_db::notify_store::course_available(pool, ctx_id).await?
+        } else {
+            match gdb::find_active_group(pool, ctx_id).await? {
+                Some(grp) if grp.context_type == "Course" => {
+                    gdb::course_available_and_not_concluded(pool, grp.context_id, req.ctx.clock.now_naive()).await?
+                }
+                _ => true,
+            }
+        };
+        if avail {
+            let active = if is_course {
+                !gdb::course_active_member_ids(pool, ctx_id, &[me]).await?.is_empty()
+            } else {
+                gdb::user_has_group_membership(pool, ctx_id, me).await?
+            };
+            if active {
+                crate::notifications::plan(pool, "Web Conference Invitation", &[me], root_account_id).await?
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let cookie_key = &req.ctx.app.cookie_key;
     let membership = if is_course {
         gdb::user_course_membership_type(pool, ctx_id, me).await?
@@ -358,6 +383,32 @@ async fn join(
         conf.save(&mut tx, ctx_type, ctx_id, now).await?;
     }
     tx.commit().await?;
+
+    if let Some((n, plan)) = join_invitation {
+        let table = if is_course { "courses" } else { "groups" };
+        let ctx_name = canvas_db::notify_store::names(pool, table, &[ctx_id])
+            .await?
+            .pop()
+            .unwrap_or_default();
+        let base = crate::notifications::base_url(&req.ctx);
+        let rendered = if plan.deliveries.is_empty() {
+            Vec::new()
+        } else {
+            let r = crate::notifications::web_conference_invitation(&base, ctx_id, &ctx_name, &row.title);
+            vec![r; plan.deliveries.len()]
+        };
+        canvas_db::notify_store::write(
+            pool,
+            &n,
+            &plan,
+            "WebConference",
+            row.id,
+            Some(root_account_id),
+            &rendered,
+            now,
+        )
+        .await?;
+    }
 
     // `initiate_conference`: skip BBB `create` when `conference_key && !retouch?`
     let retouch = conference_active.map_or(true, |a| !a);

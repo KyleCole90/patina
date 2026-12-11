@@ -981,13 +981,29 @@ async fn create_action(
                 return Err(Fallback("group create with invitees (validation or due dates)"));
             }
         }
-        if gdb::notification_exists(pool, "New Context Group Membership").await? {
-            return Err(Fallback("group create with invitees (notification)"));
-        }
         for uid in &invitee_ids {
             if gdb::course_user_exists(pool, course.id, *uid).await? {
                 invitees.push(*uid);
             }
+        }
+    }
+    let mut planned_invitee_notifs: Vec<(i64, crate::notifications_w21::GroupMembershipBroadcast)> = Vec::new();
+    for &uid in &invitees {
+        if let Some(b) = crate::notifications_w21::plan_group_membership(
+            pool,
+            0,
+            &name_val,
+            ctx.kind(),
+            ctx.id(),
+            ctx.root_account_id(),
+            is_communities,
+            uid,
+            crate::notifications_w21::GroupMembershipNotice::NewAccepted,
+            now,
+        )
+        .await?
+        {
+            planned_invitee_notifs.push((uid, b));
         }
     }
 
@@ -1041,14 +1057,16 @@ async fn create_action(
         )
         .await?;
     }
+    let mut created_invitee_mems: Vec<(i64, i64)> = Vec::new();
     let added_invitees = !invitees.is_empty();
     for uid in invitees {
         if should_add && uid == me {
             continue;
         }
         let gm_uuid = generate_uuid();
-        gdb::insert_group_membership(&mut tx, group.id, uid, "accepted", false, group.root_account_id, &gm_uuid, now)
+        let mem = gdb::insert_group_membership(&mut tx, group.id, uid, "accepted", false, group.root_account_id, &gm_uuid, now)
             .await?;
+        created_invitee_mems.push((uid, mem.id));
         let auto_leader = cat.as_ref().and_then(|c| c.auto_leader.as_deref());
         let mut touched = vec![group.id];
         if !(is_communities || is_student_organized) {
@@ -1064,6 +1082,32 @@ async fn create_action(
     }
     gdb::touch_context(&mut tx, ctx.kind(), ctx.id(), now).await?;
     tx.commit().await?;
+
+    if !planned_invitee_notifs.is_empty() {
+        let mem_by_uid: std::collections::HashMap<i64, i64> = created_invitee_mems.into_iter().collect();
+        for (uid, b) in planned_invitee_notifs {
+            if let Some(&mid) = mem_by_uid.get(&uid) {
+                if let Some(b2) = crate::notifications_w21::plan_group_membership(
+                    pool,
+                    group.id,
+                    group.name.as_deref().unwrap_or(""),
+                    &group.context_type,
+                    group.context_id,
+                    group.root_account_id,
+                    is_communities,
+                    uid,
+                    crate::notifications_w21::GroupMembershipNotice::NewAccepted,
+                    now,
+                )
+                .await
+                .map_err(Fallback::after_write)?
+                {
+                    let _ = b;
+                    b2.send(pool, &call.ctx, mid, now).await?;
+                }
+            }
+        }
+    }
 
     let mut group = gdb::find_group(pool, group.id).await?.unwrap_or(group);
     if added_invitees {
@@ -2027,17 +2071,8 @@ async fn invite_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(unauthorized(&call));
     }
 
-    // every fallback runs before `UserList#users` saves a new user
-    const MEMBERSHIP_NOTIFICATIONS: &[&str] = &[
-        "New Context Group Membership",
-        "New Context Group Membership Invitation",
-        "Group Membership Accepted",
-        "Group Membership Rejected",
-        "New Student Organized Group",
-    ];
-    if canvas_db::calendar_rows::has_any_notification(pool, MEMBERSHIP_NOTIFICATIONS).await? {
-        return Err(Fallback("UserList email invite and notifications"));
-    }
+    // Pre-check group validation before `UserList#users` saves a new user;
+    // `memberships::add_user` plans and writes GroupMembership notifications.
     let cat = match group.group_category_id {
         Some(cid) => gdb::find_active_group_category(pool, cid).await?,
         None => None,

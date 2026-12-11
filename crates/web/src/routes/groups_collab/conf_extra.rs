@@ -399,22 +399,56 @@ async fn serve_recording_ready(
         };
         let meeting_id = claims.get("meeting_id").and_then(|v| v.as_str());
         if meeting_id.is_some() && meeting_id == conf.conference_key.as_deref() {
-            if conf.recording_ready != Some(true)
+            let recording_notif = if conf.recording_ready != Some(true)
                 && gdb::notification_exists(pool, "Web Conference Recording Ready").await?
             {
                 if let Some(uid) = conf.user_id {
-                    if let Some((_, plan)) =
-                        crate::notifications::plan(pool, "Web Conference Recording Ready", &[uid], conf.root_account_id)
-                            .await?
-                    {
-                        if !plan.deliveries.is_empty() {
-                            return Err(Fallback("recording_ready notification recipients"));
-                        }
-                    }
+                    crate::notifications::plan(
+                        pool,
+                        "Web Conference Recording Ready",
+                        &[uid],
+                        conf.root_account_id,
+                    )
+                    .await?
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
             let now = call.ctx.clock.now_naive();
             edb::mark_recording_ready(pool, conf.id, kind.type_name(), ctx_id, now).await?;
+            if let Some((n, plan)) = recording_notif {
+                let table = if kind.type_name() == "Group" { "groups" } else { "courses" };
+                let ctx_name = canvas_db::notify_store::names(pool, table, &[ctx_id])
+                    .await?
+                    .pop()
+                    .unwrap_or_default();
+                let base = crate::notifications::base_url(&call.ctx);
+                let rendered = if plan.deliveries.is_empty() {
+                    Vec::new()
+                } else {
+                    let r = crate::notifications_w21::web_conference_recording_ready(
+                        &base,
+                        kind.type_name(),
+                        ctx_id,
+                        &ctx_name,
+                        conf.title.as_deref().unwrap_or(""),
+                    );
+                    vec![r; plan.deliveries.len()]
+                };
+                canvas_db::notify_store::write(
+                    pool,
+                    &n,
+                    &plan,
+                    "WebConference",
+                    conf.id,
+                    Some(conf.root_account_id),
+                    &rendered,
+                    now,
+                )
+                .await?;
+            }
             let mut res = (StatusCode::ACCEPTED, "[]").into_response();
             res.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,

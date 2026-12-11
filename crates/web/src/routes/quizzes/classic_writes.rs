@@ -1540,13 +1540,7 @@ async fn classic_quizzes_update_action(
     if qhash.contains_key("all_dates") {
         return Err(Fallback("classic quizzes#update all_dates"));
     }
-    // `notify_of_update` runs `assignment.do_notifications!`, which only matters
-    // when notifications exist
-    if param_bool_opt(qhash, "notify_of_update") == Some(true)
-        && canvas_db::assignments_store::any_notifications_exist(pool).await?
-    {
-        return Err(Fallback("classic quizzes#update notify_of_update"));
-    }
+    let notify_of_update = param_bool_opt(qhash, "notify_of_update") == Some(true);
     let new_post_to_sis = call.params.get("post_to_sis") == Some("1");
     // `delete_override_params` + `prepare_assignment_overrides_for_batch_update`,
     // against the quiz as loaded
@@ -1724,15 +1718,7 @@ async fn classic_quizzes_update_action(
             );
         }
     }
-    // A changed due date on a graded quiz runs `assignment.do_notifications!`,
-    // which only matters when notifications exist.
     let due_changed = new_due_at != quiz.due_at;
-    if quiz.assignment_id.is_some()
-        && due_changed
-        && canvas_db::assignments_store::any_notifications_exist(pool).await?
-    {
-        return Err(Fallback("classic quizzes#update due date change with notifications"));
-    }
 
     let new_show_at = match qhash.get("show_correct_answers_at") {
         Some(p) => parse_quiz_datetime_in(p, &zone, now),
@@ -1964,6 +1950,63 @@ async fn classic_quizzes_update_action(
         ));
     }
 
+    // A changed due date or `notify_of_update` on a graded quiz runs `assignment.do_notifications!`.
+    let mut quiz_broadcasts = Vec::new();
+    if let Some(aid) = quiz.assignment_id
+        && (notify_of_update || due_changed)
+        && course.workflow_state == "available"
+        && new_ws == "available"
+    {
+        let just_published = quiz.workflow_state != "available";
+        let linked_muted = canvas_db::assignments_store::find_active_assignment_meta(pool, course.id, aid)
+            .await?
+            .is_some_and(|m| m.muted);
+        let old_due_min = quiz.due_at.map(|d| d.and_utc().timestamp().div_euclid(60));
+        let new_due_min = new_due_at.map(|d| d.and_utc().timestamp().div_euclid(60));
+        if !just_published
+            && old_due_min != new_due_min
+            && qdb::course_active_now(pool, course.id, now).await?
+        {
+            if let Some(b) = crate::notifications::plan_assignment(
+                pool,
+                crate::notifications::AssignmentNote::DueDateChanged,
+                course.id,
+                course.root_account_id,
+                now,
+            )
+            .await?
+            {
+                quiz_broadcasts.push(b);
+            }
+        }
+        if !just_published && notify_of_update && !linked_muted {
+            if let Some(b) = crate::notifications::plan_assignment(
+                pool,
+                crate::notifications::AssignmentNote::Changed,
+                course.id,
+                course.root_account_id,
+                now,
+            )
+            .await?
+            {
+                quiz_broadcasts.push(b);
+            }
+        }
+        if just_published {
+            if let Some(b) = crate::notifications::plan_assignment(
+                pool,
+                crate::notifications::AssignmentNote::Created,
+                course.id,
+                course.root_account_id,
+                now,
+            )
+            .await?
+            {
+                quiz_broadcasts.push(b);
+            }
+        }
+    }
+
     // `Assignment#due_at=`'s `all_day_interpretation`, in the course's zone
     let course_tz = if due_changed && quiz.assignment_id.is_some() {
         let tz = canvas_db::assignments_store::course_write_meta(pool, course.id).await?.time_zone;
@@ -2091,6 +2134,20 @@ async fn classic_quizzes_update_action(
         .map_err(crate::api::Fallback::after_write)?;
     }
     if let Some(aid) = quiz.assignment_id {
+        if !quiz_broadcasts.is_empty() {
+            let base = crate::notifications::base_url(&call.ctx);
+            let msg = crate::notifications::AssignmentMsg {
+                course_id: course.id,
+                assignment_id: aid,
+                title: new_title.clone().unwrap_or_default(),
+                due_at: new_due_at,
+            };
+            for b in quiz_broadcasts {
+                b.send(pool, &base, &msg, now)
+                    .await
+                    .map_err(crate::api::Fallback::after_write)?;
+            }
+        }
         let asg_ws = if new_ws == "available" { "published" } else { "unpublished" };
         if cached_due_dates_changed {
             if asg_ws == "published" && qdb::course_active_now(pool, course.id, now).await? {

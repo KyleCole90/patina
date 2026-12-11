@@ -359,9 +359,18 @@ async fn create_assignment(
     // `infer_all_day` reads `Time.zone` (`time_zone_edited` stays nil)
     let title = a.label.as_deref().unwrap_or_default();
     let cmeta = assignment_checks(call, adv, a, a.score_maximum).await?;
-    if store::assignment_created_may_dispatch(pool, &cmeta, true).await? {
-        return Err(Fallback("AGS line item create broadcast notifications"));
-    }
+    let created_broadcast = if store::assignment_created_may_dispatch(pool, &cmeta, true).await? {
+        crate::notifications::plan_assignment(
+            pool,
+            crate::notifications::AssignmentNote::Created,
+            course.id,
+            course.root_account_id,
+            now,
+        )
+        .await?
+    } else {
+        None
+    };
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
     let deprioritize = if has_students && call.app.test_mode {
         if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[-1]).await? {
@@ -448,6 +457,21 @@ async fn create_assignment(
     } else if has_students {
         crate::routes::assignments::enqueue_slm_recompute(pool, course.id, vec![id], false, None, "rust:lti/ims/line_items#create", now)
             .await?;
+    }
+    if let Some(b) = created_broadcast {
+        let base = format!(
+            "http://{}",
+            if call.app.test_mode { "localhost" } else { call.host.as_str() }
+        );
+        let msg = crate::notifications::AssignmentMsg {
+            course_id: course.id,
+            assignment_id: id,
+            title: title.to_string(),
+            due_at: a.end_date_time,
+        };
+        b.send(pool, &base, &msg, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
     Ok(id)
 }

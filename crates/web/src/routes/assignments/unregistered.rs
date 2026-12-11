@@ -451,9 +451,6 @@ async fn duplicate_action(
     if old.moderated_grading || old.anonymous_grading {
         return Err(Fallback("assignments_api#duplicate audit event"));
     }
-    if store::any_notifications_exist(pool).await? {
-        return Err(Fallback("assignments_api#duplicate notifications"));
-    }
     let is_horizon = super::api_crud::course_feature_enabled(&call, course.id, "horizon_course").await?;
     if store::duplicate_unsupported(pool, asg_id).await?.is_some() {
         return Err(Fallback("assignments_api#duplicate unsupported side tables"));

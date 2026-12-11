@@ -390,9 +390,6 @@ async fn accept_invitation_action(
         if cat.as_ref().and_then(|c| c.auto_leader.as_deref()).is_some() {
             return Err(Fallback("accept_invitation auto_leader"));
         }
-        if gdb::notification_exists(pool, "New Context Group Membership").await? {
-            return Err(Fallback("accept_invitation notification"));
-        }
         let now = call.ctx.clock.now_naive();
         let mut tx = pool.begin().await?;
         let updated = gdb::update_group_membership(&mut tx, m.id, "accepted", m.moderator, now).await?;

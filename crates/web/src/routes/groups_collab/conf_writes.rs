@@ -642,9 +642,14 @@ async fn plan_conference_event(
     if zone.as_deref().is_some_and(|z| !matches!(z, "UTC" | "Etc/UTC")) {
         return Err(Fallback("conference calendar event non-UTC zone"));
     }
-    // `sync_conference` invites every participating member; their invitations aren't modeled here
-    if gdb::notification_exists(pool, "Web Conference Invitation").await? {
-        return Err(Fallback("web_conference invitation notification"));
+    // `sync_conference` invites every participating member; pre-check the broadcast plan here
+    if gdb::notification_exists(pool, "Web Conference Invitation").await?
+        && ns::course_available(pool, course_id).await?
+    {
+        let members = gdb::course_participating_user_ids(pool, course_id, &gdb::course_user_ids(pool, course_id).await?).await?;
+        let users = gdb::course_active_member_ids(pool, course_id, &members).await?;
+        let root = ns::course_root_account_id(pool, course_id).await?;
+        crate::notifications::plan(pool, "Web Conference Invitation", &users, root).await?;
     }
     // `zoned_start_at.strftime("%H:%M") == "00:00"`, then `beginning_of_day`
     let midnight = |t: NaiveDateTime| t.date().and_time(chrono::NaiveTime::MIN);
@@ -1097,21 +1102,20 @@ pub(crate) async fn event_conference_precheck(call: &Call) -> Result<(), Fallbac
     // `web_conference_invitation` goes to the invitees `invite_users_from_context` adds,
     // unless the course's root account suppresses notifications
     if gdb::notification_exists(pool, "Web Conference Invitation").await? {
-        let course_id = call
+        if let Some(cid) = call
             .params
             .get("calendar_event[context_code]")
             .and_then(|c| c.strip_prefix("course_"))
-            .and_then(|c| c.parse::<i64>().ok());
-        let Some(cid) = course_id else {
-            return Err(Fallback("web_conference invitation notification"));
-        };
-        // every member `invite_users_from_context` could add must be one the writer
-        // can plan for (the real recipients, planned again after the event saves,
-        // are a subset)
-        let members = gdb::course_participating_user_ids(pool, cid, &gdb::course_user_ids(pool, cid).await?).await?;
-        let users = gdb::course_active_member_ids(pool, cid, &members).await?;
-        let root = canvas_db::notify_store::course_root_account_id(pool, cid).await?;
-        crate::notifications::plan(pool, "Web Conference Invitation", &users, root).await?;
+            .and_then(|c| c.parse::<i64>().ok())
+        {
+            // every member `invite_users_from_context` could add must be one the writer
+            // can plan for (the real recipients, planned again after the event saves,
+            // are a subset)
+            let members = gdb::course_participating_user_ids(pool, cid, &gdb::course_user_ids(pool, cid).await?).await?;
+            let users = gdb::course_active_member_ids(pool, cid, &members).await?;
+            let root = canvas_db::notify_store::course_root_account_id(pool, cid).await?;
+            crate::notifications::plan(pool, "Web Conference Invitation", &users, root).await?;
+        }
     }
     // `scheduled_date` is written as a TimeWithZone in the request's zone
     let me = viewer_id(call).expect("require_user");
