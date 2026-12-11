@@ -355,7 +355,12 @@ async fn update_sub_account_action(
     let Param::Hash(am) = account_param else {
         return match account_param {
             Param::Null => Err(Fallback::nil_method("delete")),
-            _ => Err(Fallback("sub_accounts#update non-hash account param")),
+            // `String#delete` takes strings only
+            Param::Str(_) => Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into String".into())),
+            // `Array#delete` is fine; `account_params` then requires and permits
+            Param::List(l) if l.is_empty() => Err(Fallback::PARAMETER_MISSING),
+            Param::List(_) => Err(Fallback::no_method_on("permit", account_param)),
+            other => Err(Fallback::no_method_on("delete", other)),
         };
     };
 
@@ -662,8 +667,10 @@ async fn course_accounts_action(call: Call, lang: Option<String>) -> Outcome {
         return Ok(call.json(Value::Array(vec![])));
     };
     let items = adb::course_accounts_for_user(pool, me).await?;
-    let (page_ids, link) =
-        paginate_bookmarked_accounts(&call, "/api/v1/course_accounts", &items)?;
+    let (page_ids, link) = match paginate_bookmarked_accounts(&call, "/api/v1/course_accounts", &items)? {
+        Ok(page) => page,
+        Err(e) => return Ok(call.error(e)),
+    };
     let includes = ruby_array(&call.params, "includes").unwrap_or_default();
     let body = render_accounts_list(&call, &page_ids, &includes, true).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
@@ -811,7 +818,7 @@ async fn environment_action(call: Call, lang: Option<String>) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let root = adb::find_account(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("domain root account missing"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let scope = GroupScope {
         accounts: vec![AccountId(root.id)],
@@ -994,7 +1001,7 @@ async fn manually_created_courses_account_action(call: Call, lang: Option<String
 
     let root = adb::find_account(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("domain root missing"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let mut parsed_settings = parse_settings_entries(root.settings.as_deref())?;
     let setting_id = find_setting(&parsed_settings, "manually_created_courses_account_id")
@@ -1121,6 +1128,7 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
     if let Some(res) = reject_student_view(&call).await? {
         return Ok(res);
     }
+    super::account_param_dig(&call.params)?;
     let account = match resolve_account(&call, &raw_id).await? {
         Ok(a) => a,
         Err(res) => return Ok(res),
@@ -1154,8 +1162,8 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
 
     let account_map = match call.params.value("account") {
         Some(Param::Hash(m)) => Some(m),
-        None | Some(Param::Null) => None,
-        _ => return Err(Fallback("non-hash account param")),
+        // `account_param_dig` raised for any other shape
+        _ => None,
     };
 
     // Complex features in `update_api` that have dedicated Ruby services / jobs / cache invalidators:
@@ -1327,18 +1335,11 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
                 // `api_find(@account.root_account.all_accounts.active, ...)`
                 let acct_root = account.root_account_id;
                 let raw = param_to_opt_str(pp).unwrap_or_default();
-                let dest = if let Some(sis) = raw.strip_prefix("sis_account_id:") {
-                    // `api_find` scopes SIS ids to `@domain_root_account`
-                    adb::find_active_account_by_sis(pool, call.ctx.domain_root_account.id, sis)
+                let dest = match crate::api::find::account_id(&call.ctx, &raw).await? {
+                    Some(id) => adb::find_account(pool, id)
                         .await?
-                        .filter(|a| a.root_account_id == acct_root)
-                } else {
-                    let Some(gid) = GlobalId::parse(&raw).filter(|g| g.shard() == 0) else {
-                        return Err(Fallback("update_api parent_account_id lookup"));
-                    };
-                    adb::find_account(pool, gid.0)
-                        .await?
-                        .filter(|a| a.root_account_id == acct_root && a.workflow_state != "deleted")
+                        .filter(|a| a.root_account_id == acct_root && a.workflow_state != "deleted"),
+                    None => None,
                 };
                 let Some(dest) = dest else {
                     return Ok(call.error(ApiError::NotFound));

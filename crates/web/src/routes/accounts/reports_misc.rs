@@ -870,7 +870,7 @@ async fn shared_brand_config_create_inner(
     }
     let sbc = match call.params.require("shared_brand_config") {
         Ok(Param::Hash(h)) => h,
-        Ok(p) => return Err(super::no_permit(p, "non-hash shared_brand_config param")),
+        Ok(p) => return Err(super::no_permit(p)),
         Err(e) => return Ok(call.error(e)),
     };
 
@@ -960,7 +960,7 @@ async fn shared_brand_config_update_inner(
 
     let sbc = match call.params.require("shared_brand_config") {
         Ok(Param::Hash(h)) => h,
-        Ok(p) => return Err(super::no_permit(p, "non-hash shared_brand_config param")),
+        Ok(p) => return Err(super::no_permit(p)),
         Err(e) => return Ok(call.error(e)),
     };
     let name = match sbc.get("name") {

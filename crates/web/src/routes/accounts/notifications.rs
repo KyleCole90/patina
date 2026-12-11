@@ -329,7 +329,7 @@ async fn create_inner(
 
     let an_map = match call.params.require("account_notification") {
         Ok(Param::Hash(h)) => h,
-        Ok(p) => return Err(super::no_permit(p, "non-hash account_notification param")),
+        Ok(p) => return Err(super::no_permit(p)),
         Err(e) if is_api => return Ok(call.error(e)),
         Err(_) => {
             return Err(Fallback::parameter_missing_at(
@@ -499,7 +499,7 @@ async fn update_inner(
     };
     let an_map = match call.params.require("account_notification") {
         Ok(Param::Hash(h)) => h,
-        Ok(p) => return Err(super::no_permit(p, "non-hash account_notification param")),
+        Ok(p) => return Err(super::no_permit(p)),
         Err(e) if is_api => return Ok(call.error(e)),
         Err(_) => {
             return Err(Fallback::parameter_missing_at(

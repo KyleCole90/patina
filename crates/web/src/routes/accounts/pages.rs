@@ -436,7 +436,7 @@ async fn course_user_search_page(
     is_users: bool,
 ) -> Result<Response, Fallback> {
     if is_users && req.params.has("term") {
-        return Err(Fallback("accounts#users json term search"));
+        return users_term_json(req, account_raw, headers).await;
     }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
@@ -725,6 +725,51 @@ async fn permissions_page(req: Req, account_raw: String, headers: axum::http::He
         ..Page::default()
     });
     page::render(&req, &shell, page).await
+}
+
+/// `AccountsController#users` with `?term=`: the account's users matching
+/// `term` (`users_name_like`), 30 a page (`paginate`), as `{label, id}`.
+async fn users_term_json(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+    use crate::api::params::Param;
+    let shell = Shell::load(&req).await?;
+    let acct = match super::page_account(&req, &shell, &account_raw, &headers).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    let ctx = AccountShell::load(&req, &shell, acct.id, &["read_roster"]).await?;
+    if !ctx.can("read_roster") {
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", acct.id, None)));
+    }
+    // `name.strip.empty?` is `none`
+    let term = match req.params.value("term") {
+        Some(Param::Str(t)) => t.clone(),
+        Some(other) => return Err(Fallback::no_method_on("strip", other)),
+        None => String::new(),
+    };
+    // Folio: `page.to_i`, 30 a page, out of `1..=total_pages` is `InvalidPage`
+    let page = match req.params.value("page") {
+        None | Some(Param::Null) => 1,
+        Some(Param::Str(p) | Param::Num(p)) => crate::api::paginate::ruby_to_i(p),
+        Some(other) => return Err(Fallback::no_method_on("to_i", other)),
+    };
+    const PER_PAGE: i64 = 30;
+    let pool = req.ctx.app.db.default_pool();
+    let (count, rows) = if term.trim().is_empty() || page < 1 {
+        (0, Vec::new())
+    } else {
+        let pattern = canvas_db::sis_jobs_rows::wildcard_pattern(&term, false, false);
+        canvas_db::accounts_ext_rows::users_name_like_page(pool, acct.id, &pattern, PER_PAGE, (page - 1) * PER_PAGE).await?
+    };
+    let total_pages = ((count + PER_PAGE - 1) / PER_PAGE).max(1);
+    if page < 1 || page > total_pages {
+        crate::after_write::note_error_at(ErrorAt::new("Account", acct.id, None));
+        return Err(Fallback::INVALID_PAGE);
+    }
+    let body: Vec<Value> = rows.into_iter().map(|(id, name)| json!({ "label": name, "id": id })).collect();
+    let mut res = crate::api::json::Encoding::from_headers(&headers).render(axum::http::StatusCode::OK, Value::Array(body));
+    // `cancel_cache_buster` and `expires_in 30.minutes`
+    res.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("max-age=1800, private"));
+    Ok(res)
 }
 
 /// `SubAccountsController#index` (`GET /accounts/:account_id/sub_accounts`).
@@ -1286,18 +1331,16 @@ async fn theme_editor_page(req: Req, account_raw: String, headers: axum::http::H
     }
     let pool = req.ctx.app.db.default_pool();
     let root_id = account.resolved_root_account_id();
+    if !super::brand_configs::branding_allowed(pool, &account).await? {
+        return super::brand_configs::branding_refused(&req.ctx, &req.base_url(), account_id, &shell.locale);
+    }
     let root_settings = if root_id == account_id {
         canvas_policy::facts::Settings::parse(account.settings.as_deref())
     } else {
-        let root = canvas_db::accounts_rows::find_account(pool, root_id)
-            .await?
-            .ok_or(Fallback("theme_editor missing root account"))?;
+        // the root `branding_allowed` just read
+        let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
         canvas_policy::facts::Settings::parse(root.settings.as_deref())
     };
-    // `require_account_branding`; consortium parents stay in Rails
-    if root_id != account_id && !root_settings.truthy("sub_account_includes") {
-        return Err(Fallback("theme_editor branding not allowed"));
-    }
     // `default_schema` reads the parent's config
     super::brand_configs::no_parent_config(pool, account_id).await?;
     if shell.k12() {

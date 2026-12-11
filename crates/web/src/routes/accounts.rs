@@ -28,6 +28,7 @@ mod roles;
 pub(crate) mod settings_data;
 mod settings_page;
 mod web_update;
+pub(crate) use web_update::invalidate_inherited_setting;
 pub(crate) use web_update::invalidate_inherited_caches_on_create;
 
 use axum::Router;
@@ -35,8 +36,6 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use canvas_db::accounts_rows::{self as adb, AccountRow};
 use canvas_flags::Env;
 use canvas_policy::Policy;
@@ -774,17 +773,27 @@ pub(crate) fn ruby_array(params: &Params, key: &str) -> Option<Vec<String>> {
     }
 }
 
-/// `Canvas::Plugin.value_to_boolean(val)`.
+/// `Canvas::Plugin.value_to_boolean(val)`, nil read as false. Strings and
+/// Integers match the yes/no words, else `to_i != 0`. Any other value (a
+/// Float, a list, a hash) is unrecognized: Ruby returns nil, which callers
+/// store, so it goes to Rails.
 pub(crate) fn param_to_bool(val: Option<&Param>) -> Result<bool, Fallback> {
+    let words = |s: &str| {
+        let low = s.to_lowercase();
+        if ["yes", "y", "true", "t", "on", "1"].contains(&low.as_str()) {
+            true
+        } else if ["no", "n", "false", "f", "off", "0"].contains(&low.as_str()) {
+            false
+        } else {
+            crate::api::paginate::ruby_to_i128(s) != 0
+        }
+    };
     match val {
         None | Some(Param::Null) => Ok(false),
         Some(Param::Bool(b)) => Ok(*b),
-        Some(Param::Num(s)) => Ok(s != "0" && s != "0.0"),
-        Some(Param::Str(s)) => Ok(matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "true" | "t" | "1" | "y" | "yes" | "on"
-        )),
-        Some(Param::List(_) | Param::Hash(_)) => Err(Fallback("non-scalar boolean param")),
+        Some(Param::Str(s)) => Ok(words(s.as_str())),
+        Some(Param::Num(n)) if !n.contains(['.', 'e', 'E']) => Ok(words(n.as_str())),
+        Some(_) => Err(Fallback("non-scalar boolean param")),
     }
 }
 
@@ -850,53 +859,56 @@ pub(crate) fn paginate_bookmarked_accounts(
     call: &Call,
     path: &str,
     items: &[(i64, Option<String>)],
-) -> Result<(Vec<i64>, String), Fallback> {
+) -> Result<Result<(Vec<i64>, String), crate::api::ApiError>, Fallback> {
     let per_page = call
         .params
         .get("per_page")
         .map_or(crate::api::paginate::PER_PAGE, crate::api::paginate::ruby_to_i)
         .clamp(1, crate::api::paginate::MAX_PER_PAGE) as usize;
     let raw_page = call.params.get("page").unwrap_or("");
-    let cur_bm: Option<Value> = if raw_page.is_empty() || raw_page == "first" {
-        None
-    } else if let Some(rest) = raw_page.strip_prefix("bookmark:") {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(rest)
-            .map_err(|_| Fallback("invalid bookmark"))?;
-        let val = serde_json::from_slice::<Value>(&bytes)
-            .map_err(|_| Fallback("invalid bookmark json"))?;
-        Some(val)
+    // `page_to_bookmark`: an undecodable token is no bookmark, and
+    // `current_bookmark=` drops one `Account::Bookmarker#validate` rejects
+    // (`[String or nil, Integer]`); either way the first page.
+    let cur_bm: Option<Value> = if let Some(rest) = raw_page.strip_prefix("bookmark:") {
+        crate::api::paginate::json_token_decode(rest).filter(|bm| {
+            matches!(bm, Value::Array(a) if a.len() == 2
+                && (a[0].is_string() || a[0].is_null())
+                && (a[1].is_i64() || a[1].is_u64()))
+        })
+    } else if crate::api::paginate::bookmark_page_invalid(raw_page) {
+        return Ok(Err(crate::api::paginate::invalid_page()));
     } else {
-        return Err(Fallback("bookmarked collection non-bookmark page"));
+        None
     };
 
+    // `name > ? OR name IS NULL OR name = ? AND id > ?`: NULL names sort last
     let start = match &cur_bm {
         None => 0,
-        Some(Value::Array(arr)) if arr.len() == 2 => {
-            let bm_name = arr[0].as_str().unwrap_or("");
-            let bm_id = arr[1].as_i64().unwrap_or(0);
+        Some(bm) => {
+            let bm_id = bm[1].as_i64().unwrap_or(i64::MAX);
             items
                 .iter()
-                .position(|(id, name)| {
-                    let n = name.as_deref().unwrap_or("");
-                    (n, *id) > (bm_name, bm_id)
+                .position(|(id, name)| match (name.as_deref(), bm[0].as_str()) {
+                    (Some(n), Some(b)) => (n, *id) > (b, bm_id),
+                    (None, Some(_)) => true,
+                    (Some(_), None) => false,
+                    (None, None) => *id > bm_id,
                 })
                 .unwrap_or(items.len())
         }
-        _ => return Err(Fallback("unexpected account bookmark shape")),
     };
 
     let end = (start + per_page).min(items.len());
     let slice = &items[start..end];
     let has_more = end < items.len();
     let cur_str = match &cur_bm {
-        Some(bm) => format!("bookmark:{}", URL_SAFE_NO_PAD.encode(bm.to_string().as_bytes())),
+        Some(bm) => format!("bookmark:{}", crate::api::paginate::json_token_encode(bm)),
         None => "first".into(),
     };
     let next_str = if has_more {
         slice.last().map(|(id, name)| {
             let bm = json!([name.as_deref().unwrap_or(""), *id]);
-            format!("bookmark:{}", URL_SAFE_NO_PAD.encode(bm.to_string().as_bytes()))
+            format!("bookmark:{}", crate::api::paginate::json_token_encode(&bm))
         })
     } else {
         None
@@ -939,7 +951,7 @@ pub(crate) fn paginate_bookmarked_accounts(
         .collect::<Vec<_>>()
         .join(",");
 
-    Ok((slice.iter().map(|(id, _)| *id).collect(), link))
+    Ok(Ok((slice.iter().map(|(id, _)| *id).collect(), link)))
 }
 
 /// Calls `View::account_json` and also supports `include[]=global_id` in exact Rails key order.
@@ -1024,12 +1036,26 @@ pub(crate) async fn page_account(
     crate::page::error_pages::not_found_page(req, headers, None).await.map(Err)
 }
 
+/// `get_context` on an AccountsController route runs
+/// `params.dig(:account, :event)`: a non-hash `account` param raises there,
+/// before the action and its authorization.
+pub(crate) fn account_param_dig(params: &Params) -> Result<(), Fallback> {
+    let on = match params.value("account") {
+        None | Some(Param::Null | Param::Hash(_)) => return Ok(()),
+        Some(Param::List(_)) => {
+            return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()));
+        }
+        Some(Param::Str(_)) => "String",
+        Some(Param::Num(n)) if n.contains(['.', 'e', 'E']) => "Float",
+        Some(Param::Num(_)) => "Integer",
+        Some(Param::Bool(true)) => "TrueClass",
+        Some(Param::Bool(false)) => "FalseClass",
+    };
+    Err(Fallback::raised("TypeError", format!("{on} does not have #dig method")))
+}
+
 /// `params.require(:x).permit(...)` when `x` is not a hash: `require` hands
-/// back a String or Array as is, which has no `permit`.
-fn no_permit(p: &Param, other: &'static str) -> Fallback {
-    match p {
-        Param::Str(_) => Fallback::raised("NoMethodError", "undefined method 'permit' for an instance of String".into()),
-        Param::List(_) => Fallback::raised("NoMethodError", "undefined method 'permit' for an instance of Array".into()),
-        _ => Fallback(other),
-    }
+/// back a String, Array, number or boolean as is, which has no `permit`.
+fn no_permit(p: &Param) -> Fallback {
+    Fallback::no_method_on("permit", p)
 }

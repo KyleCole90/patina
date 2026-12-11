@@ -77,7 +77,11 @@ fn esc(s: &str) -> String {
 
 /// `require_account_context`, `require_account_management` and
 /// `require_account_branding` for the HTML pages.
-async fn page_gate(req: &Req, shell: &Shell, raw: &str) -> Result<(AccountShell, canvas_db::accounts_rows::AccountRow), Fallback> {
+async fn page_gate(
+    req: &Req,
+    shell: &Shell,
+    raw: &str,
+) -> Result<Result<(AccountShell, canvas_db::accounts_rows::AccountRow), Response>, Fallback> {
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
@@ -99,27 +103,33 @@ async fn page_gate(req: &Req, shell: &Shell, raw: &str) -> Result<(AccountShell,
         return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account_id, None) }));
     }
     let pool = req.ctx.app.db.default_pool();
-    let account = canvas_db::accounts_rows::find_account(pool, account_id)
-        .await?
-        .ok_or(Fallback("brand_configs missing account"))?;
-    branding_allowed(pool, &account).await?;
-    Ok((ctx, account))
+    // the row `require_account_context` just found
+    let account = canvas_db::accounts_rows::find_account(pool, account_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    if !branding_allowed(pool, &account).await? {
+        return branding_refused(&req.ctx, &req.base_url(), account.id, &shell.locale).map(Err);
+    }
+    Ok(Ok((ctx, account)))
 }
 
 /// `Account#branding_allowed?`: a root account, or a sub-account whose root
-/// has `sub_account_includes`. A refusal (a flash and a redirect) stays in Rails.
-async fn branding_allowed(pool: &canvas_db::PgPool, account: &canvas_db::accounts_rows::AccountRow) -> Result<(), Fallback> {
+/// has `sub_account_includes` (`consortium_parent_account` is a plugin's;
+/// `try` answers nil without it).
+pub(super) async fn branding_allowed(pool: &canvas_db::PgPool, account: &canvas_db::accounts_rows::AccountRow) -> Result<bool, Fallback> {
     let root_id = account.resolved_root_account_id();
     if root_id == account.id {
-        return Ok(());
+        return Ok(true);
     }
     let root = canvas_db::accounts_rows::find_account(pool, root_id)
         .await?
-        .ok_or(Fallback("brand_configs missing root account"))?;
-    if !canvas_policy::facts::Settings::parse(root.settings.as_deref()).truthy("sub_account_includes") {
-        return Err(Fallback("brand_configs branding not allowed"));
-    }
-    Ok(())
+        .ok_or_else(|| Fallback::nil_method("sub_account_includes?"))?;
+    Ok(canvas_policy::facts::Settings::parse(root.settings.as_deref()).truthy("sub_account_includes"))
+}
+
+/// `require_account_branding`'s refusal: `flash[:error]`, then a redirect
+/// to the account that halts the before_actions.
+pub(super) fn branding_refused(ctx: &crate::ctx::Ctx, origin: &str, account_id: i64, locale: &str) -> Result<Response, Fallback> {
+    let msg = crate::i18n::t_inferred(locale, "You cannot edit themes on this subaccount.", &[]);
+    crate::routes::auth::session_cookie::flash_redirect(ctx, &format!("{origin}/accounts/{account_id}"), "error", &msg, false)
 }
 
 /// `first_parent_brand_config`: any branded account above this one.
@@ -134,7 +144,10 @@ pub(super) async fn no_parent_config(pool: &canvas_db::PgPool, account_id: i64) 
 /// `show`: the static sample page in the account's layout.
 async fn preview_page(req: Req, raw: String) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let (ctx, _) = page_gate(&req, &shell, &raw).await?;
+    let (ctx, _) = match page_gate(&req, &shell, &raw).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
     let origin = esc(&format!("{}://{}", req.scheme, req.host));
     let page = ctx.page(Page {
         js_bundles: vec!["theme_preview"],
@@ -201,7 +214,10 @@ pub(super) fn config_json(raw: &str) -> Result<Value, Fallback> {
 async fn index_page(mut req: Req, raw: String) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let (ctx, account) = page_gate(&req, &shell, &raw).await?;
+    let (ctx, account) = match page_gate(&req, &shell, &raw).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
     let pool = req.ctx.app.db.default_pool();
     no_parent_config(pool, account.id).await?;
     if shell.k12() {
@@ -261,7 +277,11 @@ async fn index_page(mut req: Req, raw: String) -> Result<Response, Fallback> {
 
 /// The account, after `require_account_management` and (unless `destroy`)
 /// `require_account_branding`.
-async fn call_gate(call: &Call, raw: &str, branding: bool) -> Result<(canvas_db::accounts_rows::AccountRow, i64), Fallback> {
+async fn call_gate(
+    call: &Call,
+    raw: &str,
+    branding: bool,
+) -> Result<Result<(canvas_db::accounts_rows::AccountRow, i64), Response>, Fallback> {
     // `require_user` answers before `require_account_context`
     let Some(login) = call.ctx.login.as_ref() else {
         return Err(Fallback::LOGIN_REQUIRED);
@@ -285,10 +305,11 @@ async fn call_gate(call: &Call, raw: &str, branding: bool) -> Result<(canvas_db:
     if !perm.ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_account_settings")).await? {
         return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
     }
-    if branding {
-        branding_allowed(pool, &account).await?;
+    if branding && !branding_allowed(pool, &account).await? {
+        crate::routes::courses::english(call, None).await?;
+        return branding_refused(&call.ctx, &call.origin, account.id, "en").map(Err);
     }
-    Ok((account, me))
+    Ok(Ok((account, me)))
 }
 
 /// Ruby's `String#inspect` for the strings it leaves unescaped; `None` otherwise.
@@ -307,7 +328,10 @@ fn inspect(s: &str) -> Option<String> {
 /// row, a `Progress` and the `save_and_sync_to_s3!` job.
 async fn create_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let (account, me) = call_gate(&call, &raw, true).await?;
+    let (account, me) = match call_gate(&call, &raw, true).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
     let pool = call.ctx.app.db.default_pool();
     no_parent_config(pool, account.id).await?;
     let map = variables_map().as_object().expect("brand_variable_defaults.json is an object");
@@ -427,7 +451,10 @@ enum Action {
 /// The `session[:brand_config]` actions.
 async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Action) -> Outcome {
     let lang = headers.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let (account, me) = call_gate(&call, &raw, !matches!(action, Action::Destroy)).await?;
+    let (account, me) = match call_gate(&call, &raw, !matches!(action, Action::Destroy)).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
     let pool = call.ctx.app.db.default_pool();
     let (mut session, before) = load_session(&call).await?;
     let old = session.delete("brand_config");

@@ -144,7 +144,7 @@ async fn audit_for(a: &Authorized<'_>, conn: &mut canvas_db::PgConnection, now: 
     if matches!(a.target.kind, Kind::User(_)) {
         return Ok(None);
     }
-    let root = a.target.root_account.as_ref().ok_or(Fallback("flag context without a root account"))?;
+    let root = a.target.root_account.as_ref().ok_or(Fallback::NOT_FOUND)?;
     let at = now.with_nanosecond(0).expect("whole seconds");
     let table = auditors::partition(auditors::FEATURE_FLAG_TABLE, at);
     if !auditors::partition_exists(conn, &table).await? {
@@ -203,7 +203,7 @@ async fn update(call: Call, scope: Scope, params: Vec<(String, String)>) -> Outc
             .target
             .root_account
             .as_ref()
-            .ok_or(Fallback("flag context without a root account"))?
+            .ok_or(Fallback::NOT_FOUND)?
             .id;
         let settings = rows::account_settings(a.env.pool, root_id).await?;
         if !eap_accepted(settings.as_deref()) && !can_bypass_eap(&call, &a, root_id).await? {
@@ -245,7 +245,7 @@ async fn update(call: Call, scope: Scope, params: Vec<(String, String)>) -> Outc
         let error = json!({ "attribute": "state", "message": INVALID, "type": INVALID });
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": { "state": [error] } }))));
     }
-    if def.after_state_change.is_some() && prior.as_deref() != Some(new_state.as_str()) {
+    if prior.as_deref() != Some(new_state.as_str()) && !hook_is_noop(&a, def).await? {
         return Err(Fallback("after_state_change_proc"));
     }
     let now = call.ctx.clock.now_naive();
@@ -267,7 +267,7 @@ async fn update(call: Call, scope: Scope, params: Vec<(String, String)>) -> Outc
         None => {
             let roots = match a.target.context {
                 ContextRef::User(id) => rows::user_root_account_ids(a.env.pool, id).await?,
-                _ => vec![a.target.root_account.as_ref().ok_or(Fallback("flag context without a root account"))?.id],
+                _ => vec![a.target.root_account.as_ref().ok_or(Fallback::NOT_FOUND)?.id],
             };
             let row = rows::insert(&mut *tx, a.target.context, feature, &new_state, &roots, now).await?;
             record(&mut *tx, &audit, &a, &row, def.state.as_str(), &new_state).await?;
@@ -304,7 +304,7 @@ async fn destroy(call: Call, scope: Scope, params: Vec<(String, String)>) -> Out
     let Some(flag) = own.into_iter().next() else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if def.after_state_change.is_some() {
+    if !hook_is_noop(&a, def).await? {
         return Err(Fallback("after_state_change_proc"));
     }
     let now = call.ctx.clock.now_naive();
@@ -316,7 +316,42 @@ async fn destroy(call: Call, scope: Scope, params: Vec<(String, String)>) -> Out
     }
     rows::delete(&mut *tx, flag.id).await?;
     tx.commit().await?;
+    // the hook's `current_state`: `lookup_feature_flag(..).state`, nil for a
+    // hidden feature with no flag left
+    let nil_state = match def.after_state_change {
+        // the target's flags were loaded before the delete
+        Some(_) => match canvas_flags::Target::load(&a.env, a.target.context).await.map_err(Fallback::after_write)? {
+            Some(t) => a.env.lookup(&t, feature, Lookup::default()).await.map_err(Fallback::after_write)?.is_none(),
+            None => true,
+        },
+        None => false,
+    };
+    if nil_state {
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: "undefined method 'state' for nil".into(),
+        }));
+    }
     Ok(call.json(flag_json(&a, def, &Resolved::Row(flag)).await.map_err(Fallback::after_write)?))
+}
+
+/// Whether the definition's `after_state_change_proc` (`FeatureFlags::Hooks`)
+/// does nothing here: none, a statsd counter, `sync_with_salesforce` (no
+/// context defines it), or an outcomes service hook with no account
+/// provisioned for it.
+async fn hook_is_noop(a: &Authorized<'_>, def: &Definition) -> Result<bool, Fallback> {
+    let pool = a.env.pool;
+    Ok(match def.after_state_change.as_deref() {
+        None | Some("log_modernized_speedgrader_metrics" | "sync_with_salesforce") => true,
+        Some("mastery_scales_after_change_hook") => match (&a.target.kind, &a.target.root_account) {
+            (Kind::Account { .. }, Some(root)) => !root.settings.as_deref().is_some_and(|s| s.contains("provision")),
+            _ => !matches!(a.target.kind, Kind::Account { .. }),
+        },
+        Some("archive_outcomes_after_change_hook") => {
+            !rows::other_roots_provisioned(pool, a.target.context.id()).await?
+        }
+        Some(_) => false,
+    })
 }
 
 /// What `settings[:early_access_program] = { value: true }` serializes to
@@ -343,10 +378,25 @@ async fn accept_early_access_terms(call: Call, scope: Scope, params: Vec<(String
         None => Some(EARLY_ACCESS_SETTINGS.to_string()),
         Some(EARLY_ACCESS_SETTINGS) => None,
         Some(raw) => {
-            let Ok(YamlVal::Hash(mut pairs)) = yaml::decode(raw) else {
-                return Err(Fallback("account settings YAML"));
+            let (mut pairs, indifferent) = match crate::api::raised::yaml(raw)? {
+                YamlVal::Hash(p) => (p, false),
+                YamlVal::HashWithIndifferentAccess(p) => (p, true),
+                YamlVal::Nil => (Vec::new(), false),
+                // `serialize :settings, type: Hash`
+                _ => {
+                    return Err(Fallback::raised(
+                        "ActiveRecord::SerializationTypeMismatch",
+                        "Attribute was supposed to be a Hash".into(),
+                    ));
+                }
             };
-            let target_val = YamlVal::Hash(vec![(YamlVal::Symbol("value".into()), YamlVal::Bool(true))]);
+            let wrap = |p: Vec<(YamlVal, YamlVal)>| {
+                if indifferent { YamlVal::HashWithIndifferentAccess(p) } else { YamlVal::Hash(p) }
+            };
+            // `HashWithIndifferentAccess#[]=` stores string keys and converts
+            // a hash value too
+            let key = |k: &str| if indifferent { YamlVal::Str(k.into()) } else { YamlVal::Symbol(k.into()) };
+            let target_val = wrap(vec![(key("value"), YamlVal::Bool(true))]);
             if let Some((_, v)) = pairs.iter_mut().find(|(k, _)| {
                 matches!(k, YamlVal::Symbol(s) | YamlVal::Str(s) if s == "early_access_program")
             }) {
@@ -354,16 +404,20 @@ async fn accept_early_access_terms(call: Call, scope: Scope, params: Vec<(String
                     None
                 } else {
                     *v = target_val;
-                    Some(yaml::encode(&YamlVal::Hash(pairs)))
+                    Some(yaml::encode(&wrap(pairs)))
                 }
             } else {
-                pairs.push((YamlVal::Symbol("early_access_program".into()), target_val));
-                Some(yaml::encode(&YamlVal::Hash(pairs)))
+                pairs.push((key("early_access_program"), target_val));
+                Some(yaml::encode(&wrap(pairs)))
             }
         }
     };
     if let Some(yaml_str) = updated_yaml {
-        rows::set_account_settings(a.env.pool, id, &yaml_str, call.ctx.clock.now_naive()).await?;
+        let now = call.ctx.clock.now_naive();
+        rows::set_account_settings(a.env.pool, id, &yaml_str, now).await?;
+        crate::routes::accounts::invalidate_inherited_setting(a.env.pool, id, "early_access_program", now)
+            .await
+            .map_err(Fallback::after_write)?;
     }
     Ok(call.json(json!({ "early_access_program": true })))
 }

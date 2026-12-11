@@ -322,6 +322,7 @@ async fn web_update_action(
     }
 
     // `before_action :get_context`
+    super::account_param_dig(&call.params)?;
     let account = match resolve_account(&call, &raw_id).await? {
         Ok(a) => a,
         // a web route: Rails' rescue renders the 404 for JSON too
@@ -357,7 +358,7 @@ async fn web_update_action(
         can_add_template,
         can_edit_template,
         can_delete_template,
-        is_horizon_account,
+        parent_horizon,
     ) = perm
         .ask(|p| {
             let a = p.account(AccountId(account.id));
@@ -376,16 +377,12 @@ async fn web_update_action(
                 p.grants(a, Some(UserId(me)), "add_course_template"),
                 p.grants(a, Some(UserId(me)), "edit_course_template"),
                 p.grants(a, Some(UserId(me)), "delete_course_template"),
-                p.inherited_setting(AccountId(account.id), "horizon_account", false)
-                    .0,
+                account
+                    .parent_account_id
+                    .map_or((false, false), |pid| p.inherited_setting(AccountId(pid), "horizon_account", false)),
             )
         })
         .await?;
-
-    // `around_action :add_career_params`
-    if is_horizon_account {
-        return Err(Fallback("accounts#update horizon_account"));
-    }
 
     if !can_manage_settings {
         if is_json {
@@ -394,8 +391,11 @@ async fn web_update_action(
         return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account.id, None)));
     }
 
+    // a nil `params[:account]`: `[:terms_of_service]` on a root, else `.delete`
     let Some(Param::Hash(orig_acct_map)) = call.params.value("account") else {
-        return Err(Fallback("accounts#update missing account hash"));
+        crate::after_write::note_context("Account", account.id);
+        crate::after_write::note_error_at(ErrorAt::new("Account", account.id, None));
+        return Err(Fallback::nil_method(if account.is_root() { "[]" } else { "delete" }));
     };
 
     // Clone mutable working copy of `params[:account]` and `params[:account][:settings]`
@@ -435,7 +435,7 @@ async fn web_update_action(
     // Load full account row so we preserve all columns cleanly
     let full = adb::find_account_full(pool, account.id)
         .await?
-        .ok_or(Fallback("accounts#update missing full row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let mut settings_entries = parse_settings_entries(full.settings.as_deref())?;
     let old_settings = settings_entries.clone();
@@ -489,7 +489,7 @@ async fn web_update_action(
                 {
                     let key = slack_map.get("slack_api_key").and_then(Param::text).unwrap_or_default();
                     let mut iv = [0u8; 16];
-                    getrandom::fill(&mut iv).map_err(|_| Fallback("random iv"))?;
+                    getrandom::fill(&mut iv).expect("OS randomness");
                     let ek = call.ctx.app.encryption_keys.current();
                     let (secret, salt) = canvas_core::security::encrypt_password(
                         key,
@@ -1458,7 +1458,7 @@ async fn web_update_action(
         }
     }
 
-    let settings_url = format!(
+    let mut settings_url = format!(
         "{}/accounts/{}/settings",
         call.origin,
         if is_site_admin {
@@ -1467,6 +1467,15 @@ async fn web_update_action(
             account.id.to_string()
         }
     );
+    // `HorizonMode#redirect_to` and `around_action :add_career_params`:
+    // `horizon_account?` as the action left it
+    if !is_json {
+        let own = find_setting(&settings_entries, "horizon_account").and_then(|v| v.get("value")).and_then(Yaml::as_bool);
+        let horizon = if parent_horizon.1 { parent_horizon.0 } else { own.unwrap_or(parent_horizon.0) };
+        if horizon && perm.feature_enabled_account(account.id, "horizon_course_setting").await? {
+            settings_url.push_str("?content_only=true&force_classic=true&hide_global_nav=true&instui_theme=career");
+        }
+    }
 
     if !nav_menu_links_success || !validation_errors.is_empty() {
         if is_json {
@@ -1476,7 +1485,7 @@ async fn web_update_action(
                 json!({ "errors": Value::Object(validation_errors) }),
             ));
         }
-        return Ok(redirect_with_flash_error(&call, &headers, &settings_url));
+        return Ok(frame_ancestors(&call, redirect_with_flash_error(&call, &headers, &settings_url)));
     }
 
     // 29. If K5 changed, update root_account id sets (for subaccount) & unset font in descendants
@@ -1564,7 +1573,16 @@ async fn web_update_action(
         return Ok(cache_buster(call.json(json_body)));
     }
 
-    Ok(cache_buster(crate::redirect::found(&settings_url)))
+    Ok(cache_buster(frame_ancestors(&call, crate::redirect::found(&settings_url))))
+}
+
+/// `after_action :set_response_headers` on the HTML redirects.
+fn frame_ancestors(call: &Call, mut res: Response) -> Response {
+    let host = crate::routes::modules::default_host(&call.ctx).unwrap_or_default();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("frame-ancestors 'self' {host};")) {
+        res.headers_mut().insert("content-security-policy", v);
+    }
+    res
 }
 
 fn redirect_with_flash_error(call: &Call, headers: &HeaderMap, target: &str) -> Response {
@@ -2025,7 +2043,7 @@ async fn unset_k5_font_in_descendants(
     Ok(())
 }
 
-fn parse_settings_entries(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
+pub(super) fn parse_settings_entries(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
@@ -2033,7 +2051,11 @@ fn parse_settings_entries(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallba
     match val {
         Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
         Yaml::Nil => Ok(vec![]),
-        _ => Err(Fallback("account settings yaml not a hash")),
+        // `serialize :settings, type: Hash`
+        _ => Err(Fallback::raised(
+            "ActiveRecord::SerializationTypeMismatch",
+            "Attribute was supposed to be a Hash".into(),
+        )),
     }
 }
 
@@ -2104,6 +2126,17 @@ pub(crate) async fn invalidate_inherited_caches_on_create(
     enqueue_invalidate_inherited_caches(pool, account_id, keys, now).await
 }
 
+/// `invalidate_caches_if_changed` after a save that changed one inheritable setting.
+pub(crate) async fn invalidate_inherited_setting(
+    pool: &canvas_db::PgPool,
+    account_id: i64,
+    key: &str,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    debug_assert!(INHERITABLE_SETTINGS.contains(&key));
+    enqueue_invalidate_inherited_caches(pool, account_id, vec![canvas_core::yaml::RubyValue::Symbol(key.into())], now).await
+}
+
 async fn enqueue_invalidate_inherited_caches(
     pool: &canvas_db::PgPool,
     account_id: i64,
@@ -2120,7 +2153,7 @@ async fn enqueue_invalidate_inherited_caches(
         shard_id: rjob::shard_id_from_default(canvas_db::default_shard_id(pool).await?),
         ..Default::default()
     };
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db acquire"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     rjob::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now)
         .await
         .map_err(Fallback::after_write)?;

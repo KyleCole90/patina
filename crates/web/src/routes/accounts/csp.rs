@@ -178,6 +178,8 @@ async fn set_account_csp_inner(call: Call, account_id: String, al: Option<String
     };
 
     adb::update_account_settings(pool, account.id, &new_yaml, now).await?;
+    // `after_save :invalidate_caches_if_changed` (an inheritable setting)
+    invalidate_csp_caches(pool, account.id, account.settings.as_deref(), &new_yaml, now).await?;
 
     let updated = adb::find_account(pool, account.id)
         .await?
@@ -234,6 +236,8 @@ async fn set_account_csp_lock_inner(call: Call, account_id: String, al: Option<S
     let new_yaml = set_account_csp_locked(account.settings.as_deref(), locked)?;
     let now = call.ctx.clock.now_naive();
     adb::update_account_settings(pool, account.id, &new_yaml, now).await?;
+    // `after_save :invalidate_caches_if_changed` (an inheritable setting)
+    invalidate_csp_caches(pool, account.id, account.settings.as_deref(), &new_yaml, now).await?;
 
     let updated = adb::find_account(pool, account.id)
         .await?
@@ -337,21 +341,26 @@ async fn add_multiple_domains_inner(call: Call, account_id: String, al: Option<S
 
     let list = match call.params.require("domains") {
         Ok(Param::List(l)) => l,
-        Ok(_) => return Err(Fallback("non-list domains param")),
+        // `Parameters#reject` yields the keys; `each` then yields `[key, value]`
+        // pairs, which `add_domain!` can't `downcase`.
+        Ok(p @ Param::Hash(h)) => {
+            return Err(if h.keys().any(|k| !is_valid_ruby_uri(k)) {
+                Fallback::no_method_on("join", p)
+            } else {
+                Fallback::no_method_on("downcase", &Param::List(Vec::new()))
+            });
+        }
+        Ok(other) => return Err(Fallback::no_method_on("reject", other)),
         Err(e) => return Ok(call.error(e)),
     };
-    let mut domains: Vec<String> = Vec::with_capacity(list.len());
-    for item in list {
-        let Some(s) = item.text() else {
-            return Err(Fallback("non-string domain in batch_create"));
-        };
-        domains.push(s.to_string());
-    }
-    let invalid: Vec<&str> = domains
+    // `URI.parse` raises `InvalidURIError` on anything but a string, so a
+    // non-string item is always reported invalid, as `Array#join` prints it.
+    let invalid: Vec<String> = list
         .iter()
-        .filter(|d| !is_valid_ruby_uri(d))
-        .map(String::as_str)
+        .filter(|item| !matches!(item, Param::Str(d) if is_valid_ruby_uri(d)))
+        .map(ruby_join_s)
         .collect();
+    let domains: Vec<String> = list.iter().filter_map(|i| i.text().map(str::to_string)).collect();
     if !invalid.is_empty() {
         return Ok(status_json(
             &call,
@@ -509,7 +518,7 @@ async fn set_course_csp_inner(call: Call, course_id: String, al: Option<String>)
 
     let account = adb::find_account(pool, course.account_id)
         .await?
-        .ok_or(Fallback("course account missing"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let acct_state = load_account_csp_state(pool, &account).await?;
     let course_disabled = course_csp_disabled(course.settings.as_deref());
     let course_inherited = acct_state.locked || !course_disabled;
@@ -653,7 +662,8 @@ fn set_account_csp_locked(settings_yaml: Option<&str>, locked: bool) -> Result<S
         .iter()
         .find(|(k, _)| matches!(k, YVal::Symbol(s) | YVal::Str(s) if s == "csp_inherited_data"))
         .and_then(|(_, v)| v.as_hash().map(|h| h.to_vec()))
-        .ok_or(Fallback("csp_inherited_data missing when locking"))?;
+        // `set_csp_locked!`: `raise "csp not explicitly set"`, before the save.
+        .ok_or_else(|| Fallback::raised("RuntimeError", "csp not explicitly set".into()))?;
     upsert_sym(&mut inner, "locked", YVal::Bool(locked));
     upsert_sym(&mut pairs, "csp_inherited_data", YVal::Hash(inner));
     Ok(yaml::encode(&YVal::Hash(pairs)))
@@ -684,7 +694,11 @@ fn parse_yaml_hash_pairs(raw: Option<&str>) -> Result<Vec<(YVal, YVal)>, Fallbac
         Some(s) if !s.trim().is_empty() => match crate::api::raised::yaml(s)? {
             YVal::Hash(h) | YVal::HashWithIndifferentAccess(h) => Ok(h),
             YVal::Nil => Ok(Vec::new()),
-            _ => Err(Fallback("unparseable settings yaml")),
+            // `serialize :settings, type: Hash`
+            _ => Err(Fallback::raised(
+                "ActiveRecord::SerializationTypeMismatch",
+                "Attribute was supposed to be a Hash".into(),
+            )),
         },
         _ => Ok(Vec::new()),
     }
@@ -701,6 +715,20 @@ fn upsert_sym(pairs: &mut Vec<(YVal, YVal)>, key: &str, val: YVal) {
     }
 }
 
+async fn invalidate_csp_caches(
+    pool: &canvas_db::PgPool,
+    account_id: i64,
+    old: Option<&str>,
+    new: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let old = super::web_update::parse_settings_entries(old).map_err(Fallback::after_write)?;
+    let new = super::web_update::parse_settings_entries(Some(new)).map_err(Fallback::after_write)?;
+    super::web_update::invalidate_inherited_caches(pool, account_id, false, false, &old, &new, now)
+        .await
+        .map_err(Fallback::after_write)
+}
+
 async fn build_account_csp_json(
     call: &Call,
     account: &AccountRow,
@@ -711,7 +739,7 @@ async fn build_account_csp_json(
         .into_iter()
         .map(|a| a.id)
         .collect();
-    let tools = tool_domains(pool, None, &chain_ids).await?;
+    let tools = tool_domains(call, None, &chain_ids).await?;
 
     let state = load_account_csp_state(pool, account).await?;
     let mut obj = Map::new();
@@ -764,13 +792,12 @@ async fn build_course_csp_json(
     let pool = call.ctx.app.db.default_pool();
     let account = adb::find_account(pool, course.account_id)
         .await?
-        .ok_or(Fallback("course account missing"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let chain_ids: Vec<i64> = adb::account_chain(pool, account.id)
         .await?
         .into_iter()
         .map(|a| a.id)
         .collect();
-    let tools = tool_domains(pool, Some(course.id), &chain_ids).await?;
 
     let acct_state = load_account_csp_state(pool, &account).await?;
     let disabled = course_csp_disabled(course.settings.as_deref());
@@ -783,6 +810,7 @@ async fn build_course_csp_json(
     obj.insert("settings_locked".into(), acct_state.locked.into());
 
     if enabled {
+        let tools = tool_domains(call, Some(course.id), &chain_ids).await?;
         let mut eff = edb::active_csp_domains(pool, acct_state.csp_account_id).await?;
         let host = default_account_host(call);
         if !host.is_empty() {
@@ -818,6 +846,15 @@ fn default_account_host(call: &Call) -> String {
     }
 }
 
+/// How `Array#join(", ")` prints one param item: nested lists join in
+/// place.
+fn ruby_join_s(p: &Param) -> String {
+    match p {
+        Param::List(items) => items.iter().map(ruby_join_s).collect::<Vec<_>>().join(", "),
+        p => p.ruby_to_s(),
+    }
+}
+
 fn is_valid_ruby_uri(s: &str) -> bool {
     if s.is_empty() {
         return true;
@@ -843,22 +880,40 @@ fn is_valid_ruby_uri(s: &str) -> bool {
     })
 }
 
-/// `csp_tools_grouped_by_domain`: each tool's `Csp::Domain.domains_for_tool`,
-/// keyed in the order the tools come back.
+/// `csp_tools_grouped_by_domain` (the account's tools), then for a course
+/// its own (`cached_tool_domains`): each tool's `Csp::Domain.domains_for_tool`,
+/// keyed in the order the tools come back. `account_chain` runs self to root.
 async fn tool_domains(
-    pool: &canvas_db::PgPool,
+    call: &Call,
     course_id: Option<i64>,
-    account_ids: &[i64],
+    account_chain: &[i64],
 ) -> Result<Vec<(String, Vec<canvas_db::csp_tools::CspTool>)>, Fallback> {
     use canvas_db::csp_tools;
-    if csp_tools::has_lti13_tools(pool, course_id, account_ids).await? {
-        return Err(Fallback("csp_settings with LTI 1.3 tools"));
+    let pool = call.ctx.app.db.default_pool();
+    let mut tools = csp_tools::tools_for(pool, "Account", account_chain).await?;
+    // `filter_by_unavailable_context_controls`: under the root's
+    // `lti_registrations_next`, 1.3 tools need an available deployment
+    if tools.iter().any(|t| t.lti_version.as_deref() != Some("1.1")) {
+        if let Some(&root) = account_chain.last() {
+            if registrations_next(call, root).await? {
+                let mut paths = Vec::with_capacity(account_chain.len());
+                let mut path = String::new();
+                for a in account_chain.iter().rev() {
+                    path.push_str(&format!("a{a}."));
+                    paths.push(path.clone());
+                }
+                let available = canvas_db::nav_tabs::available_deployment_ids(pool, &paths).await?;
+                tools.retain(|t| t.lti_version.as_deref() == Some("1.1") || available.contains(&t.id));
+            }
+        }
+    }
+    if let Some(cid) = course_id {
+        tools.extend(csp_tools::tools_for(pool, "Course", &[cid]).await?);
     }
     let mut out: Vec<(String, Vec<csp_tools::CspTool>)> = Vec::new();
-    for tool in csp_tools::tools_for(pool, course_id, account_ids).await? {
-        if tool.settings.as_deref().is_some_and(|s| s.contains("environments")) {
-            return Err(Fallback("csp_settings tool environment overrides"));
-        }
+    for tool in tools {
+        // `ApplicationController.test_cluster?` is false, so no
+        // `environments` overrides apply
         let base = match tool.domain.as_deref() {
             Some(d) => url_host(d)?.unwrap_or_else(|| d.to_string()),
             None => match tool.url.as_deref() {
@@ -869,10 +924,7 @@ async fn tool_domains(
                 None => continue,
             },
         };
-        if base.is_empty() || !base.is_ascii() {
-            return Err(Fallback("csp_settings unusual tool domain"));
-        }
-        let base = base.to_ascii_lowercase();
+        let base = base.to_lowercase();
         for domain in [base.clone(), format!("*.{base}")] {
             match out.iter_mut().find(|(d, _)| *d == domain) {
                 Some((_, ts)) => ts.push(tool.clone()),
@@ -883,22 +935,107 @@ async fn tool_domains(
     Ok(out)
 }
 
-/// `Addressable::URI.parse(s).normalize.host` for a plain `scheme://host...`
-/// URL; `None` without a scheme (no host). Anything less plain falls back.
-fn url_host(s: &str) -> Result<Option<String>, Fallback> {
-    if s.starts_with("//") {
-        return Err(Fallback("csp_settings tool url without scheme"));
-    }
-    let Some((scheme, rest)) = s.split_once("://") else {
-        return Ok(None);
+async fn registrations_next(call: &Call, root: i64) -> Result<bool, Fallback> {
+    let env = canvas_flags::Env {
+        pool: call.ctx.app.db.default_pool(),
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(crate::site_admin::id(&call.ctx).await?),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
     };
-    if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
-        return Err(Fallback("csp_settings tool url scheme"));
+    let target = canvas_flags::Target::account(&env, root).await.map_err(crate::api::raised::db_err)?;
+    env.feature_enabled(&target, "lti_registrations_next").await.map_err(crate::routes::courses::flag_error)
+}
+
+/// `Csp::Domain.domain_from_url`: `Addressable::URI.parse(url).normalize.host`,
+/// `None` where that raises (rescued) or finds no host.
+fn url_host(s: &str) -> Result<Option<String>, Fallback> {
+    // RFC 3986 appendix B: `^(([^:/?#]+):)?(//([^/?#]*))?([^?#]*)...`
+    let (scheme, rest) = match s.find([':', '/', '?', '#']) {
+        Some(i) if i > 0 && s.as_bytes()[i] == b':' => (Some(&s[..i]), &s[i + 1..]),
+        _ => (None, s),
+    };
+    if let Some(sc) = scheme {
+        let mut cs = sc.chars();
+        let valid = cs.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if !valid {
+            return Ok(None); // "Invalid scheme format"
+        }
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') || authority.contains('[') || authority.contains('%') || !authority.is_ascii() {
-        return Err(Fallback("csp_settings tool url host"));
+    let Some(after) = rest.strip_prefix("//") else { return Ok(None) };
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..end];
+    let path_empty = !after[end..].starts_with('/');
+    // userinfo: `^([^\[\]]*)@`
+    let bracket = authority.find(['[', ']']).unwrap_or(authority.len());
+    let host_port = match authority[..bracket].rfind('@') {
+        Some(i) => &authority[i + 1..],
+        None => authority,
+    };
+    // port: `:([^:@\[\]]*?)$`
+    let host = match host_port.rfind(':') {
+        Some(i) if !host_port[i + 1..].contains(['@', '[', ']']) => {
+            let port = &host_port[i + 1..];
+            if !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(None); // "Invalid port number"
+            }
+            &host_port[..i]
+        }
+        _ => host_port,
+    };
+    if host.contains(['<', '>', '{', '}', '/', '\\', '?', '#', '@', '"']) || host.chars().any(char::is_whitespace) {
+        return Ok(None); // "Invalid character in host"
     }
-    let host = authority.split(':').next().unwrap_or("");
-    Ok((!host.is_empty()).then(|| host.to_ascii_lowercase()))
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        if !inner.chars().all(|c| c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:".contains(c)) {
+            return Ok(None);
+        }
+    }
+    const IP_BASED: [&str; 13] = [
+        "http", "https", "ftp", "tftp", "sftp", "ssh", "svn+ssh", "telnet", "nntp", "gopher", "wais", "ldap", "prospero",
+    ];
+    if host.is_empty() && path_empty && scheme.is_some_and(|sc| IP_BASED.contains(&sc.to_ascii_lowercase().as_str())) {
+        return Ok(None); // "Absolute URI missing hierarchical segment"
+    }
+    if host.trim().is_empty() {
+        return Ok(Some(String::new()));
+    }
+    // `normalized_host`: unencode, IDNA, one trailing dot off, then
+    // `normalize_component` (unencode again, encode outside the HOST class)
+    let mut first = unencode(&host.trim().to_lowercase());
+    if first.len() > 1 && first.ends_with('.') && !first.ends_with("..") {
+        first.pop();
+    }
+    let h = unencode(&first);
+    if !first.is_ascii() || !h.is_ascii() {
+        return Err(Fallback("csp_settings tool url with an IDNA host"));
+    }
+    let mut out = String::with_capacity(h.len());
+    for b in h.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=[:]".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(Some(out))
+}
+
+/// `Addressable::URI.unencode_component`: each `%XX` to its byte.
+fn unencode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("00");
+            out.push(u8::from_str_radix(hex, 16).unwrap_or(0));
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
