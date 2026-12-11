@@ -23,7 +23,7 @@ use canvas_policy::Policy;
 use canvas_policy::coursework_facts::{self, CourseworkScope};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use chrono::{DateTime, NaiveDateTime, TimeDelta};
+use chrono::{NaiveDateTime, TimeDelta};
 use serde_json::{Map, Value, json};
 
 use crate::api::Fallback;
@@ -723,17 +723,12 @@ fn observed_user_find_by(vars: &Map<String, Value>) -> Option<i64> {
         .map(|s| crate::api::find::where_id(&s).unwrap_or(crate::api::find::NO_ROW))
 }
 
-fn parse_iso8601_utc(raw: &str) -> Option<NaiveDateTime> {
-    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.naive_utc());
-    }
-    crate::time_parse::zone_parse(
-        &crate::routes::calendar::tz::CalTz::utc(),
-        raw,
-        chrono::Utc::now().naive_utc(),
-    )
-    .ok()
-    .flatten()
+/// An `ISO8601DateTime` variable's value; variable coercion already
+/// refused (or handed to Rails) every form this can't read.
+async fn iso8601_value(req: &GqlRequest, raw: &str) -> Result<NaiveDateTime, Fallback> {
+    let zone = crate::time_parse::request_zone(&req.call.ctx).await?;
+    super::variables::iso8601_date_time_at(raw, &zone)
+        .ok_or_else(|| Fallback::raised("ArgumentError", format!("invalid date: {raw:?}")))
 }
 
 fn parse_ruby_to_i(raw: &str) -> i64 {
@@ -1598,15 +1593,13 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
     let include_no_due_date = var_bool(&req.variables, "includeNoDueDate").unwrap_or(false);
     let only_submitted = var_bool(&req.variables, "onlySubmitted").unwrap_or(false);
 
-    // an `ISO8601DateTime` already: only forms other than RFC 3339 go to Rails
     let start_date = match var_str(&req.variables, "startDate") {
         None => None,
-        Some(s) => Some(parse_iso8601_utc(s).ok_or(Fallback("graphql: GetUserCourseWork startDate form"))?),
+        Some(s) => Some(iso8601_value(req, s).await?),
     };
-    // an `ISO8601DateTime` already: only forms other than RFC 3339 go to Rails
     let end_date = match var_str(&req.variables, "endDate") {
         None => None,
-        Some(s) => Some(parse_iso8601_utc(s).ok_or(Fallback("graphql: GetUserCourseWork endDate form"))?),
+        Some(s) => Some(iso8601_value(req, s).await?),
     };
 
     let observed_uid = observed_user_find_by(&req.variables);
@@ -3171,10 +3164,7 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
     let Some(end_str) = var_str(&req.variables, "endDate") else {
         return required_variable(req, "endDate");
     };
-    // `ISO8601DateTime`s already: only forms other than RFC 3339 go to Rails
-    let (Some(start_date), Some(end_date)) = (parse_iso8601_utc(start_str), parse_iso8601_utc(end_str)) else {
-        return Err(Fallback("graphql: GetUserCourseStatistics date form"));
-    };
+    let (start_date, end_date) = (iso8601_value(req, start_str).await?, iso8601_value(req, end_str).await?);
     // variables are coerced before `legacyNode` resolves
     let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
         Ok(id) => id,

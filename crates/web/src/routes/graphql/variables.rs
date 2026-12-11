@@ -408,7 +408,11 @@ struct Stamp {
     mon: u32,
     day: u32,
     time: Option<(u32, u32, Option<u32>)>,
+    /// the fraction of the second, in nanoseconds
+    nanos: u32,
     offset: Option<(u32, u32)>,
+    /// a `-hh:mm` offset
+    west: bool,
 }
 
 /// `YYYY-MM-DD` with an optional `Thh:mm[:ss[.f]]` and `Z` or `±hh[:]mm`.
@@ -422,7 +426,7 @@ fn stamp(s: &str, require_seconds: bool) -> Option<Stamp> {
     }
     let (year, mon, day) = (num(d[0])? as i32, num(d[1])?, num(d[2])?);
     if rest.is_empty() {
-        return Some(Stamp { year, mon, day, time: None, offset: None });
+        return Some(Stamp { year, mon, day, time: None, nanos: 0, offset: None, west: false });
     }
     let rest = rest.strip_prefix('T')?;
     let (clock, zone) = match rest.find(['Z', '+', '-']) {
@@ -442,6 +446,11 @@ fn stamp(s: &str, require_seconds: bool) -> Option<Stamp> {
         return None;
     }
     let time = Some((num(t[0])?, num(t[1])?, match t.get(2) { Some(x) => Some(num(x)?), None => None }));
+    let nanos = frac.map_or(0, |f| {
+        let digits: String = f.chars().chain(std::iter::repeat('0')).take(9).collect();
+        digits.parse().unwrap_or(0)
+    });
+    let west = zone.starts_with('-');
     let offset = match zone {
         "" => None,
         "Z" => Some((0, 0)),
@@ -458,7 +467,7 @@ fn stamp(s: &str, require_seconds: bool) -> Option<Stamp> {
             Some((num(h)?, num(m)?))
         }
     };
-    Some(Stamp { year, mon, day, time, offset })
+    Some(Stamp { year, mon, day, time, nanos, offset, west })
 }
 
 fn days_in(year: i32, mon: u32) -> u32 {
@@ -498,6 +507,25 @@ fn zone_iso8601(s: &str) -> Option<bool> {
         return in_range(&st);
     }
     in_range(&stamp(s, false)?)
+}
+
+/// The instant graphql-ruby's `ISO8601DateTime` coerces `s` to:
+/// `Time.iso8601` (without an offset, the server's zone: UTC), else
+/// `Date.iso8601(s).in_time_zone` (midnight in `Time.zone`). `None` for a
+/// value variable coercion already refused or handed to Rails.
+pub(super) fn iso8601_date_time_at(s: &str, zone: &crate::routes::calendar::tz::CalTz) -> Option<chrono::NaiveDateTime> {
+    if iso8601_date_time(s) != Some(true) {
+        return None;
+    }
+    let st = stamp(s, true).or_else(|| stamp(s, false).filter(|st| st.time.is_none()))?;
+    let date = chrono::NaiveDate::from_ymd_opt(st.year, st.mon, st.day)?;
+    let Some((h, m, sec)) = st.time else {
+        return Some(zone.local_to_utc(date.and_hms_opt(0, 0, 0)?));
+    };
+    let local = date.and_hms_nano_opt(h, m, sec.unwrap_or(0), st.nanos)?;
+    let (oh, om) = st.offset.unwrap_or((0, 0));
+    let off = chrono::Duration::minutes(i64::from(oh * 60 + om));
+    Some(if st.west { local + off } else { local - off })
 }
 
 /// graphql-ruby `ISO8601DateTime`: `Time.iso8601`, then a bare date.
@@ -598,5 +626,12 @@ mod tests {
         assert_eq!(iso8601_date_time("2020-01-01"), Some(true));
         assert_eq!(iso8601_date_time("2020-01-01T10:00Z"), None);
         assert_eq!(iso8601_date_time("x"), Some(false));
+        let utc = crate::routes::calendar::tz::CalTz::utc();
+        let at = |s| iso8601_date_time_at(s, &utc).map(|t| t.to_string());
+        assert_eq!(at("2020-01-01T10:00:00.25-05:30").as_deref(), Some("2020-01-01 15:30:00.250"));
+        assert_eq!(at("2020-01-01T10:00:00+0100").as_deref(), Some("2020-01-01 09:00:00"));
+        assert_eq!(at("2020-01-01T10:00:00").as_deref(), Some("2020-01-01 10:00:00"));
+        assert_eq!(at("2020-01-01").as_deref(), Some("2020-01-01 00:00:00"));
+        assert_eq!(at("2020-01-01T10:00Z"), None);
     }
 }
