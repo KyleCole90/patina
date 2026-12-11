@@ -4,38 +4,33 @@
 
 use canvas_core::yaml::{self, RubyValue as R};
 use canvas_db::PgPool;
+use canvas_db::feature_flags::ContextRef;
 use canvas_db::inbox_store as store;
+use canvas_flags::{Env, Target};
 use chrono::NaiveDateTime;
 
-use crate::api::Fallback;
+use crate::api::{Call, Fallback};
 
 /// `StreamItem::LATEST_ENTRY_LIMIT`.
 const LATEST_ENTRY_LIMIT: i64 = 3;
 
 /// What Rust can't reproduce, checked before any write so a fallback never
 /// follows a partial write: a request time zone other than UTC (it is
-/// serialized into the item), and pending temporary enrollments, which
-/// `exclude_pending_temporary_enrollment_recipients` filters by feature flag.
+/// serialized into the item).
 pub(super) async fn check_supported(
-    pool: &PgPool,
-    context_tags: &[String],
+    _pool: &PgPool,
+    _context_tags: &[String],
     utc_request: bool,
 ) -> Result<(), Fallback> {
     if !utc_request {
         return Err(Fallback("conversation stream item non-UTC time zone"));
-    }
-    let course_ids: Vec<i64> = context_tags
-        .iter()
-        .filter_map(|t| t.strip_prefix("course_").and_then(|i| i.parse().ok()))
-        .collect();
-    if !course_ids.is_empty() && store::courses_have_temporary_enrollments(pool, &course_ids).await? {
-        return Err(Fallback("conversation stream item temporary enrollments"));
     }
     Ok(())
 }
 
 /// `generate_all` for a message just added to `conversation_id` by `author_id`.
 pub(super) async fn generate(
+    call: &Call,
     pool: &PgPool,
     conversation_id: i64,
     message_id: i64,
@@ -45,7 +40,7 @@ pub(super) async fn generate(
     // `recipients`: subscribed participants other than the author who got the message
     let cps = store::participants_for_conversation(pool, conversation_id).await?;
     let got = store::active_message_participant_user_ids(pool, message_id).await?;
-    let recipients: Vec<i64> = cps
+    let mut recipients: Vec<i64> = cps
         .iter()
         .filter(|cp| cp.subscribed != Some(false) && cp.user_id != author_id && got.contains(&cp.user_id))
         .map(|cp| cp.user_id)
@@ -56,6 +51,49 @@ pub(super) async fn generate(
     let conv = store::conversation_by_id(pool, conversation_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
+    // `ConversationMessage#exclude_pending_temporary_enrollment_recipients`
+    let course_ids: Vec<i64> = super::serialize::parse_context_tags(conv.tags.as_deref())
+        .iter()
+        .filter_map(|t| t.strip_prefix("course_").and_then(|i| i.parse().ok()))
+        .collect();
+    if !course_ids.is_empty() {
+        let root_ids: Vec<i64> = conv
+            .root_account_ids
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .filter_map(|s| s.trim().parse::<i64>().ok())
+            .collect();
+        if !root_ids.is_empty() {
+            let site_admin = crate::site_admin::id(&call.ctx).await?;
+            let fenv = Env {
+                pool,
+                registry: &call.ctx.app.flags,
+                site_admin_id: Some(site_admin),
+                domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                local: call.ctx.app.test_mode,
+            };
+            let mut temp_enr_on = false;
+            for &rid in &root_ids {
+                let target = Target::existing(&fenv, ContextRef::Account(rid)).await?;
+                if fenv.feature_enabled(&target, "temporary_enrollments").await? {
+                    temp_enr_on = true;
+                    break;
+                }
+            }
+            if temp_enr_on {
+                let excluded =
+                    store::pending_only_temporary_enrollment_user_ids(pool, &course_ids, &recipients)
+                        .await?;
+                if !excluded.is_empty() {
+                    recipients.retain(|uid| !excluded.contains(uid));
+                    if recipients.is_empty() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
     let context = match (conv.context_type.as_deref(), conv.context_id) {
         (Some(t @ ("Course" | "Group" | "Account" | "User")), Some(id)) => Some((t, id)),
         (None, _) | (_, None) => None,

@@ -16,19 +16,24 @@ use canvas_db::submissions_grading as sgrading;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::outcomes_rubrics_rows as ordb;
 use canvas_db::outcomes_rubrics_writes as owrites;
-use canvas_policy::ids::UserId;
+use canvas_policy::Policy;
+use canvas_policy::coursework_facts::{self, CourseworkScope};
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+use canvas_policy::ids::{CourseId, UserId};
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use serde_json::{Map, Value, json};
 
-use crate::api::Fallback;
+use crate::api::{ApiError, Fallback};
+use crate::policy_flags::PolicyFlags;
 use crate::routes::outcomes_rubrics::common::{ContextObj, Perm, scope_for_context};
 
 use super::doc::doc_hash;
 use super::helpers::{
-    IdArg, data_response, encode_relay_id, field_invalid_input, id_arg, parse_relay_or_legacy_id, root_field_error,
+    IdArg, Prepared, data_response, encode_relay_id, field_invalid_input, id_arg, parse_relay_or_legacy_id,
+    prepare_relay_or_legacy_id, prepared_list_error, root_field_error, root_field_error_t,
 };
 use super::variables::required_variable;
-use super::{GqlRequest, Outcome};
+use super::{GqlRequest, Outcome, flag_env};
 
 const DOC_UPDATE_SUBMISSION_SCORE: &str = r#"
 mutation UpdateSubmissionScore($submissionId: ID!, $score: Int!) {
@@ -210,12 +215,43 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
 // ---- Create/DeleteUserInboxLabel ----
 
 fn sym_key(k: &Yaml, name: &str) -> bool {
-    matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == name)
+    matches!(k, Yaml::Symbol(s) if s == name)
+}
+
+fn yaml_scalar_to_string(v: &Yaml) -> String {
+    match v {
+        Yaml::Nil => String::new(),
+        Yaml::Bool(b) => b.to_string(),
+        Yaml::Int(n) => n.to_string(),
+        Yaml::Float(f) => format!("{f}"),
+        Yaml::Str(s) | Yaml::Symbol(s) | Yaml::BigDecimal(s) => s.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn yaml_ruby_receiver(v: &Yaml) -> &'static str {
+    match v {
+        Yaml::Nil => "nil",
+        Yaml::Bool(true) => "true",
+        Yaml::Bool(false) => "false",
+        Yaml::Int(_) => "an instance of Integer",
+        Yaml::Float(_) => "an instance of Float",
+        Yaml::BigDecimal(_) => "an instance of BigDecimal",
+        Yaml::Str(_) | Yaml::Binary(_) => "an instance of String",
+        Yaml::Symbol(_) => "an instance of Symbol",
+        Yaml::Date(_) => "an instance of Date",
+        Yaml::Time(_) => "an instance of Time",
+        Yaml::DateTime(_) => "an instance of DateTime",
+        Yaml::Array(_) => "an instance of Array",
+        Yaml::Hash(_) | Yaml::HashWithIndifferentAccess(_) => "an instance of Hash",
+        _ => "an instance of Object",
+    }
 }
 
 /// `current_user.preferences[:inbox_labels] = labels; current_user.save!`
 async fn inbox_label(req: &GqlRequest, create: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
+    let locale = crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
     // `[String!]!`, already coerced
     let names: Vec<String> = super::helpers::list_items(req.variables.get("names"))
         .iter()
@@ -227,30 +263,78 @@ async fn inbox_label(req: &GqlRequest, create: bool) -> Outcome {
         Some(r) => match crate::api::raised::yaml(r)? {
             Yaml::Hash(h) => h,
             Yaml::Nil => Vec::new(),
-            _ => return Err(Fallback("graphql: user preferences yaml")),
+            Yaml::Str(_) | Yaml::Array(_) | Yaml::Int(_) => {
+                crate::after_write::note_team("vice");
+                return Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "TypeError",
+                    message: "no implicit conversion of Symbol into Integer".into(),
+                }));
+            }
+            other => {
+                crate::after_write::note_team("vice");
+                return Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "NoMethodError",
+                    message: format!("undefined method '[]' for {}", yaml_ruby_receiver(&other)),
+                }));
+            }
         },
     };
-    let mut labels: Vec<String> = match prefs.iter().find(|(k, _)| sym_key(k, "inbox_labels")) {
-        None | Some((_, Yaml::Nil)) => Vec::new(),
-        Some((_, Yaml::Array(items))) => items
-            .iter()
-            .map(|v| v.as_str().map(str::to_string))
-            .collect::<Option<_>>()
-            .ok_or(Fallback("graphql: inbox labels yaml"))?,
-        Some(_) => return Err(Fallback("graphql: inbox labels yaml")),
+    let mut labels: Vec<Yaml> = match prefs.iter().find(|(k, _)| sym_key(k, "inbox_labels")) {
+        None | Some((_, Yaml::Nil | Yaml::Bool(false))) => Vec::new(),
+        Some((_, Yaml::Array(items))) => items.clone(),
+        Some((_, other)) => {
+            crate::after_write::note_team("vice");
+            return Err(Fallback::after_write(crate::after_write::RubyError {
+                class: "NoMethodError",
+                message: format!("undefined method 'include?' for {}", yaml_ruby_receiver(other)),
+            }));
+        }
+    };
+    let (field, typename) = if create {
+        ("createUserInboxLabel", "CreateUserInboxLabelPayload")
+    } else {
+        ("deleteUserInboxLabel", "DeleteUserInboxLabelPayload")
     };
     for name in &names {
-        let exists = labels.contains(name);
-        if name.trim().is_empty() || exists == create {
-            return Err(Fallback("graphql: inbox label validation error"));
+        let exists = labels.iter().any(|v| matches!(v, Yaml::Str(s) if s == name));
+        if name.trim().is_empty() {
+            let msg = crate::i18n::t_inferred(&locale, "Invalid label name. It cannot be blank.", &[]);
+            let mut body = Map::new();
+            body.insert("errors".into(), json!([{ "message": msg, "__typename": "ValidationError" }]));
+            body.insert("inboxLabels".into(), Value::Null);
+            body.insert("__typename".into(), Value::String(typename.into()));
+            let mut data = Map::new();
+            data.insert(field.into(), Value::Object(body));
+            return Ok(req.call.json(data_response(data)));
         }
         if create {
-            labels.push(name.clone());
+            if exists {
+                let msg = crate::i18n::t_inferred(&locale, "Invalid label name. It already exists.", &[]);
+                let mut body = Map::new();
+                body.insert("errors".into(), json!([{ "message": msg, "__typename": "ValidationError" }]));
+                body.insert("inboxLabels".into(), Value::Null);
+                body.insert("__typename".into(), Value::String(typename.into()));
+                let mut data = Map::new();
+                data.insert(field.into(), Value::Object(body));
+                return Ok(req.call.json(data_response(data)));
+            }
+            labels.push(Yaml::Str(name.clone()));
         } else {
-            labels.retain(|l| l != name);
+            if !exists {
+                let msg = crate::i18n::t_inferred(&locale, "Invalid label name. It doesn't exist.", &[]);
+                let mut body = Map::new();
+                body.insert("errors".into(), json!([{ "message": msg, "__typename": "ValidationError" }]));
+                body.insert("inboxLabels".into(), Value::Null);
+                body.insert("__typename".into(), Value::String(typename.into()));
+                let mut data = Map::new();
+                data.insert(field.into(), Value::Object(body));
+                return Ok(req.call.json(data_response(data)));
+            }
+            labels.retain(|v| !matches!(v, Yaml::Str(s) if s == name));
         }
     }
-    let value = Yaml::Array(labels.iter().cloned().map(Yaml::Str).collect());
+    let out_strings: Vec<String> = labels.iter().map(yaml_scalar_to_string).collect();
+    let value = Yaml::Array(labels);
     match prefs.iter_mut().find(|(k, _)| sym_key(k, "inbox_labels")) {
         Some((_, v)) => *v = value,
         None => prefs.push((Yaml::Symbol("inbox_labels".into()), value)),
@@ -259,14 +343,9 @@ async fn inbox_label(req: &GqlRequest, create: bool) -> Outcome {
     owrites::update_user_preferences(pool, req.user_id, &yaml::encode(&Yaml::Hash(prefs)), now)
         .await
         .map_err(db_err)?;
-    let (field, typename) = if create {
-        ("createUserInboxLabel", "CreateUserInboxLabelPayload")
-    } else {
-        ("deleteUserInboxLabel", "DeleteUserInboxLabelPayload")
-    };
     let mut body = Map::new();
     body.insert("errors".into(), Value::Null);
-    body.insert("inboxLabels".into(), json!(labels));
+    body.insert("inboxLabels".into(), json!(out_strings));
     body.insert("__typename".into(), Value::String(typename.into()));
     let mut data = Map::new();
     data.insert(field.into(), Value::Object(body));
@@ -274,28 +353,58 @@ async fn inbox_label(req: &GqlRequest, create: bool) -> Outcome {
 }
 
 
-fn parse_id(raw: Option<&Value>, ty: &str) -> Result<Option<i64>, Fallback> {
-    // an `ID`, already coerced
-    let Some(s) = raw.filter(|v| !v.is_null()).map(super::helpers::id_text) else { return Ok(None) };
-    parse_relay_or_legacy_id(&s, ty)
-        .map(Some)
-        .map_err(|_| Fallback("graphql: SetOverrideScore bad id"))
-}
-
 /// An `ID` argument with `relay_or_legacy_id_prepare_func(ty)`: `Ok(None)`
-/// when absent, `Err(Ok(..))` for Rails' `Invalid input` on the field, and
-/// `Ok(Some(IdArg::Null))` for an id of another type (the prepare's
-/// `ExecutionError` is what the resolver then looks up).
-fn prepared_id(req: &GqlRequest, raw: Option<&Value>, ty: &str) -> Result<Option<IdArg>, Outcome> {
-    // an `ID`, already coerced
+/// when absent, `Err(Ok(..))` for Rails' `Invalid input` on `field`, and
+/// `Ok(Some(IdArg::Null))` for an id of another type or non-numeric decoded id.
+fn prepared_id_for(req: &GqlRequest, field: &str, raw: Option<&Value>, ty: &str) -> Result<Option<IdArg>, Outcome> {
     let Some(s) = raw.filter(|v| !v.is_null()).map(super::helpers::id_text) else { return Ok(None) };
     match id_arg(&s, ty) {
-        Some(IdArg::InvalidInput) => Err(field_invalid_input(&req.raw_query, "setOverrideScore", &s)
-            .map(|b| req.call.json(b))
-            .ok_or(Fallback("graphql: error location"))),
+        Some(IdArg::InvalidInput) => {
+            let body = field_invalid_input(&req.raw_query, field, &s).unwrap_or_else(|| {
+                let msg = format!("Invalid input: {}", super::helpers::ruby_inspect(&s).unwrap_or_else(|| format!("{s:?}")));
+                json!({
+                    "errors": [{ "message": msg, "locations": [{ "line": 1, "column": 1 }], "path": [field] }],
+                    "data": { field: Value::Null },
+                })
+            });
+            Err(Ok(req.call.json(body)))
+        }
         Some(a) => Ok(Some(a)),
-        None => Err(Err(Fallback("graphql: SetOverrideScore id decodes to a non-numeric id"))),
+        None => Ok(Some(IdArg::Null)),
     }
+}
+
+/// `[ID!]` argument with `relay_or_legacy_ids_prepare_func(ty)`.
+/// Returns `(raw_id_strings, parsed_i64_ids)` preserving input order.
+fn prepared_id_list_for(
+    req: &GqlRequest,
+    field: &str,
+    raw: Option<&Value>,
+    ty: &str,
+) -> Result<Vec<(String, Option<i64>)>, Outcome> {
+    let items = super::helpers::list_items(raw);
+    let mut out = Vec::with_capacity(items.len());
+    for v in items {
+        let s = super::helpers::id_text(v);
+        match prepare_relay_or_legacy_id(&s, ty) {
+            Prepared::Id(t) => {
+                let id = crate::api::find::where_id(&t);
+                out.push((t, id));
+            }
+            Prepared::WrongType => return Err(Err(prepared_list_error())),
+            Prepared::InvalidInput => {
+                let body = field_invalid_input(&req.raw_query, field, &s).unwrap_or_else(|| {
+                    let msg = format!("Invalid input: {}", super::helpers::ruby_inspect(&s).unwrap_or_else(|| format!("{s:?}")));
+                    json!({
+                        "errors": [{ "message": msg, "locations": [{ "line": 1, "column": 1 }], "path": [field] }],
+                        "data": { field: Value::Null },
+                    })
+                });
+                return Err(Ok(req.call.json(body)));
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn set_override_score(req: &GqlRequest) -> Outcome {
@@ -305,63 +414,63 @@ async fn set_override_score(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     let not_found = || root_field_error(req, "setOverrideScore", "not found");
-    let enrollment = match prepared_id(req, input.get("enrollmentId"), "Enrollment") {
+    let enrollment = match prepared_id_for(req, "setOverrideScore", input.get("enrollmentId"), "Enrollment") {
         Err(res) => return res,
         Ok(a) => a,
     };
-    let grading_period = match prepared_id(req, input.get("gradingPeriodId"), "GradingPeriod") {
+    let grading_period = match prepared_id_for(req, "setOverrideScore", input.get("gradingPeriodId"), "GradingPeriod") {
         Err(res) => return res,
         Ok(a) => a,
     };
-    let grading_period_id = match grading_period {
-        None => None,
-        Some(IdArg::Id(id)) => Some(id),
-        Some(_) => return Err(Fallback("graphql: SetOverrideScore gradingPeriodId of another type")),
+    let (grading_period_id, gp_wrong_type) = match grading_period {
+        None => (None, false),
+        Some(IdArg::Id(id)) => (Some(id), false),
+        Some(_) => (None, true),
     };
-    // `Enrollment.active.find` of the prepare's error, or of nothing
     let enrollment_id = match enrollment {
         Some(IdArg::Id(id)) => id,
         Some(_) => return not_found(),
-        // `enrollmentId: ID!`
         None => return super::variables::required_variable(req, "input"),
     };
-    // a `Float`, already coerced
     let override_score = input.get("overrideScore").and_then(Value::as_f64);
 
-    // `RecordNotFound` and `verify_authorized_action!` raise "not found"
     let Some(requested) = wdb::active_enrollment(pool, enrollment_id).await.map_err(db_err)? else {
         return not_found();
     };
-    if requested.enrollment_type != "StudentEnrollment" {
-        return Err(Fallback("graphql: SetOverrideScore non-student enrollment"));
-    }
-    let course = ordb::find_course(pool, requested.course_id)
+    let ids = wdb::active_student_enrollment_ids(pool, requested.course_id, requested.user_id)
         .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: SetOverrideScore not found"))?;
-    let (account_id, root_account_id, grading_standard_id) =
-        wdb::course_grading_facts(pool, course.id)
-            .await
-            .map_err(db_err)?
-            .ok_or(Fallback::NOT_FOUND)?;
-    // `Course#score_to_grade` (override_grade in the audit record): the
-    // default scheme for `grading_standard_id = 0`, nil with no scheme.
-    let default_scheme = match grading_standard_id {
-        Some(0) => true,
-        None if !wdb::account_chain_has_grading_standard(pool, account_id)
-            .await
-            .map_err(db_err)? =>
-        {
-            false
-        }
-        _ => return Err(Fallback("graphql: SetOverrideScore custom grading scheme")),
+        .map_err(db_err)?;
+    // If `requested` isn't a StudentEnrollment and the user has no active StudentEnrollment in
+    // this course, Rails' `current_enrollments.each` runs 0 times and returns nil -> data: { setOverrideScore: null }.
+    if ids.is_empty() {
+        let mut data = Map::new();
+        data.insert("setOverrideScore".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    }
+    let Some(course) = ordb::find_course(pool, requested.course_id).await.map_err(db_err)? else {
+        return not_found();
+    };
+    let Some((account_id, root_account_id, grading_standard_id)) =
+        wdb::course_grading_facts(pool, course.id).await.map_err(db_err)?
+    else {
+        return not_found();
+    };
+    let scheme_info: Option<(Vec<(String, f64)>, bool, f64)> = match grading_standard_id {
+        Some(0) => Some((
+            gcr::DEFAULT_GRADING_SCHEME.iter().map(|(n, v)| ((*n).to_string(), *v)).collect(),
+            false,
+            1.0,
+        )),
+        _ => match wdb::effective_grading_standard(pool, account_id, grading_standard_id).await.map_err(db_err)? {
+            Some((data, version, points_based, scaling_factor)) => {
+                gcr::parse_standard_data(data.as_deref(), version).map(|s| (s, points_based, scaling_factor))
+            }
+            None => None,
+        },
     };
     let to_grade = |score: Option<f64>| -> Option<String> {
-        let scheme: Vec<(String, f64)> = gcr::DEFAULT_GRADING_SCHEME
-            .iter()
-            .map(|(n, v)| ((*n).to_string(), *v))
-            .collect();
-        score.filter(|_| default_scheme).and_then(|s| gcr::score_to_grade(&scheme, false, 1.0, s))
+        let (scheme, points_based, scaling_factor) = scheme_info.as_ref()?;
+        score.and_then(|s| gcr::score_to_grade(scheme, *points_based, *scaling_factor, s))
     };
     let ctx = ContextObj::Course(course);
     let me = Some(UserId(req.user_id));
@@ -370,23 +479,19 @@ async fn set_override_score(req: &GqlRequest) -> Outcome {
     if !perm.context_grants(&ctx, me, "manage_grades").await? {
         return not_found();
     }
+    if gp_wrong_type {
+        // `find_score(grading_period_id: ExecutionError)` finds no row -> RecordNotFound -> "not found"
+        return not_found();
+    }
 
-    let ids = wdb::active_student_enrollment_ids(pool, requested.course_id, requested.user_id)
-        .await
-        .map_err(db_err)?;
-    // Load every score first: a missing one raises "not found", which rolls
-    // back the scores Rails updated before it.
     let mut scores = Vec::with_capacity(ids.len());
     for id in &ids {
         let Some(score) = wdb::find_score(pool, *id, grading_period_id).await.map_err(db_err)? else {
             return not_found();
         };
-        if score.root_account_id.is_none() {
-            return Err(Fallback("graphql: SetOverrideScore score root account"));
-        }
         scores.push((*id, score));
     }
-    let mut result = Value::Null;
+    let mut result = None;
     for (id, score) in &scores {
         if score.override_score != override_score {
             wdb::set_override_score(pool, score.id, override_score, now).await.map_err(db_err)?;
@@ -394,10 +499,11 @@ async fn set_override_score(req: &GqlRequest) -> Outcome {
                 let created_at = chrono::DateTime::from_timestamp(now.and_utc().timestamp(), 0)
                     .map(|d| d.naive_utc())
                     .unwrap_or(now);
+                let score_root = score.root_account_id.unwrap_or(root_account_id);
                 wdb::insert_override_grade_change(
                     pool,
                     account_id,
-                    root_account_id,
+                    score_root,
                     requested.course_id,
                     requested.user_id,
                     req.user_id,
@@ -413,46 +519,53 @@ async fn set_override_score(req: &GqlRequest) -> Outcome {
             }
         }
         if *id == requested.id {
-            result = json!({
+            result = Some(json!({
                 "customGradeStatusId": score.custom_grade_status_id.map(|v| v.to_string()),
                 "overrideScore": override_score,
                 "__typename": "Grades",
-            });
+            }));
         }
     }
-    let mut body = Map::new();
-    body.insert("grades".into(), result);
-    body.insert("__typename".into(), Value::String("SetOverrideScorePayload".into()));
     let mut data = Map::new();
-    data.insert("setOverrideScore".into(), Value::Object(body));
+    match result {
+        Some(grades) => {
+            let mut body = Map::new();
+            body.insert("grades".into(), grades);
+            body.insert("__typename".into(), Value::String("SetOverrideScorePayload".into()));
+            data.insert("setOverrideScore".into(), Value::Object(body));
+        }
+        None => {
+            data.insert("setOverrideScore".into(), Value::Null);
+        }
+    }
     Ok(req.call.json(data_response(data)))
 }
 
 // ---- PostAssignmentGrades ----
 
-/// `Mutations::PostAssignmentGrades` for a whole-assignment post by a teacher
-/// or TA who sees every section: a `Progress` and its `Progress::Work` job
-/// (`assignment.post_submissions`), which Rails' job worker runs.
+/// `Mutations::PostAssignmentGrades`: enqueues `Progress` + `assignment.post_submissions`.
 async fn post_assignment_grades(req: &GqlRequest) -> Outcome {
     let v = &req.variables;
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    if matches!(v.get("gradedOnly"), Some(Value::Bool(true))) {
-        return Err(Fallback("graphql: PostAssignmentGrades graded only"));
-    }
-    let Some(aid) = parse_id(v.get("assignmentId"), "Assignment")? else {
-        return required_variable(req, "assignmentId");
-    };
-    // `RecordNotFound` and `verify_authorized_action!(assignment, :grade)`
+    let graded_only = matches!(v.get("gradedOnly"), Some(Value::Bool(true)));
     let not_found = || root_field_error(req, "postAssignmentGrades", "not found");
+    let aid = match prepared_id_for(req, "postAssignmentGrades", v.get("assignmentId"), "Assignment") {
+        Err(res) => return res,
+        Ok(Some(IdArg::Id(id))) => id,
+        Ok(Some(_)) => return not_found(),
+        Ok(None) => return required_variable(req, "assignmentId"),
+    };
     let Some(asg) = wdb::assignment_brief(pool, aid).await.map_err(db_err)? else {
         return not_found();
     };
-    if asg.assignment_type != "Assignment" || asg.context_type != "Course" {
-        return Err(Fallback("graphql: PostAssignmentGrades assignment type"));
+    let is_assignment_or_pr = asg.assignment_type == "Assignment"
+        || (asg.assignment_type == "SubAssignment" && asg.sub_assignment_tag.as_deref() == Some("peer_review"));
+    if !is_assignment_or_pr || asg.workflow_state == "deleted" || asg.context_type != "Course" {
+        return not_found();
     }
     let Some(course) = ordb::find_course(pool, asg.context_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: PostAssignmentGrades missing course"));
+        return not_found();
     };
     let ctx = ContextObj::Course(course);
     let me = Some(UserId(req.user_id));
@@ -465,13 +578,29 @@ async fn post_assignment_grades(req: &GqlRequest) -> Outcome {
         let msg = "Assignments under moderation cannot be posted before grades are published";
         return root_field_error(req, "postAssignmentGrades", msg);
     }
-    let ContextObj::Course(course) = ctx else { unreachable!() };
-    if !wdb::full_visibility_instructor(pool, course.id, req.user_id).await.map_err(db_err)? {
-        return Err(Fallback("graphql: PostAssignmentGrades visibility"));
+    if graded_only && asg.anonymous_grading == Some(true) {
+        let msg = "Anonymous assignments cannot be posted by graded only";
+        return root_field_error(req, "postAssignmentGrades", msg);
     }
-    let ctx = ContextObj::Course(course);
     let ContextObj::Course(course) = ctx else { unreachable!() };
-    let ids = wdb::postable_submission_ids(pool, asg.id, course.id).await.map_err(db_err)?;
+    let vis_sections: Option<Vec<i64>> = if wdb::full_visibility_instructor(pool, course.id, req.user_id)
+        .await
+        .map_err(db_err)?
+    {
+        None
+    } else {
+        let vis = canvas_db::graphql_reads::user_section_visibilities(pool, course.id, req.user_id)
+            .await
+            .map_err(db_err)?;
+        if !vis.is_empty() && vis.iter().all(|(_, limited)| *limited) {
+            Some(vis.into_iter().map(|(s, _)| s).collect())
+        } else {
+            None
+        }
+    };
+    let ids = wdb::postable_submission_ids_filtered(pool, asg.id, course.id, graded_only, vis_sections.as_deref())
+        .await
+        .map_err(db_err)?;
 
     let shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
     let mut conn = pool.acquire().await.map_err(db_err)?;
@@ -487,16 +616,17 @@ async fn post_assignment_grades(req: &GqlRequest) -> Outcome {
         (
             "posting_params".to_string(),
             RubyValue::Hash(vec![
-                (sym("graded_only"), RubyValue::Bool(false)),
+                (sym("graded_only"), RubyValue::Bool(graded_only)),
                 (sym("section_names"), RubyValue::Nil),
             ]),
         ),
         ("skip_content_participation_refresh".to_string(), RubyValue::Bool(false)),
     ];
+    let target_class = if asg.assignment_type == "SubAssignment" { "SubAssignment" } else { "Assignment" };
     ruby::progress_process_job(
         &mut conn,
         &progress,
-        ruby::Target::ActiveRecord { class: "Assignment".into(), id: asg.id },
+        ruby::Target::ActiveRecord { class: target_class.into(), id: asg.id },
         "post_submissions",
         vec![],
         kwargs,
@@ -525,44 +655,57 @@ async fn update_submission_score(req: &GqlRequest) -> Outcome {
     let v = &req.variables;
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    let fb = |r: &'static str| Fallback(r);
-    // `submission_id` has no prepare: `Submission.find(raw)`, whose
-    // `RecordNotFound` Rails answers with a 404
     let raw_sid = v.get("submissionId").filter(|x| !x.is_null()).map(super::helpers::id_text);
-    let sid = match raw_sid {
-        Some(s) => crate::api::find::find_id(&s)?.ok_or(fb("graphql: UpdateSubmissionScore not found"))?,
-        None => return Err(fb("graphql: UpdateSubmissionScore bad id")),
+    let Some(s) = raw_sid else {
+        return required_variable(req, "submissionId");
     };
-    let score = match v.get("score") {
-        Some(Value::Number(n)) if n.is_i64() => n.as_i64().unwrap_or(0) as f64,
-        _ => return Err(fb("graphql: UpdateSubmissionScore score")),
+    let Some(sid) = crate::api::find::find_id(&s)? else {
+        return Ok(req.call.error(ApiError::NotFound));
     };
-    let t = wdb::score_target(pool, sid)
+    let Some(score) = v.get("score").and_then(Value::as_i64).map(|n| n as f64) else {
+        return required_variable(req, "score");
+    };
+    let Some(t) = wdb::score_target(pool, sid).await.map_err(db_err)? else {
+        return Ok(req.call.error(ApiError::NotFound));
+    };
+
+    let unauth_resp = || {
+        let body = json!({
+            "submission": Value::Null,
+            "parentAssignmentSubmission": Value::Null,
+            "errors": [{ "message": "Not authorized to score Submission", "__typename": "ValidationError" }],
+            "__typename": "UpdateSubmissionsGradePayload",
+        });
+        let mut data = Map::new();
+        data.insert("updateSubmissionGrade".into(), body);
+        Ok(req.call.json(data_response(data)))
+    };
+
+    let scope = GroupScope {
+        users: vec![UserId(req.user_id)],
+        courses: vec![CourseId(t.course_id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope).await.map_err(db_err)?;
+    let cw = CourseworkScope { submissions: vec![sid], assignments: vec![t.assignment_id], ..Default::default() };
+    coursework_facts::load(pool, &mut facts, &cw).await.map_err(db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let can_grade = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            facts
+                .coursework
+                .submissions
+                .get(&sid)
+                .is_some_and(|sf| p.grants(sf, Some(UserId(req.user_id)), "grade"))
+        })
         .await
-        .map_err(db_err)?
-        .ok_or(fb("graphql: UpdateSubmissionScore not found"))?;
-    // `can_grade_symbolic_status`: every branch but `:success` falls back
-    if t.moderated_grading && t.grades_published_at.is_none() {
-        return Err(fb("graphql: UpdateSubmissionScore moderation"));
+        .map_err(db_err)?;
+    if !can_grade {
+        return unauth_resp();
     }
-    if t.sub_state == "deleted" || t.asg_state != "published" || t.grading_period_id.is_some() {
-        return Err(fb("graphql: UpdateSubmissionScore cannot grade"));
-    }
-    if !matches!(t.asg_type.as_str(), "Assignment" | "SubAssignment") {
-        return Err(fb("graphql: UpdateSubmissionScore assignment type"));
-    }
-    let course = ordb::find_course(pool, t.course_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(fb("graphql: UpdateSubmissionScore not found"))?;
-    let ctx = ContextObj::Course(course);
-    let me = Some(UserId(req.user_id));
-    let mut perm =
-        Perm::load(&req.call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
-    if !perm.context_grants(&ctx, me, "manage_grades").await? {
-        return Err(fb("graphql: UpdateSubmissionScore not authorized"));
-    }
-    let env = super::flag_env(&req.call).await?;
+
     let acct = canvas_flags::Target::account(&env, t.account_id)
         .await
         .map_err(db_err)?;
@@ -570,10 +713,27 @@ async fn update_submission_score(req: &GqlRequest) -> Outcome {
     let (_, post_manually) = wdb::assignment_due_and_post_manually(pool, t.assignment_id)
         .await
         .map_err(db_err)?
-        .ok_or(fb("graphql: UpdateSubmissionScore not found"))?;
-    sgrading::update_submission_score(pool, sid, score, post_manually, checkpoints, "MISSING", now)
-        .await
-        .map_err(|_| fb("graphql: UpdateSubmissionScore save"))?;
+        .unwrap_or((None, false));
+    if let Err(e) = sgrading::update_submission_score(pool, sid, score, post_manually, checkpoints, "MISSING", now).await {
+        match e {
+            sgrading::GradeError::Db(d) => return Err(db_err(d)),
+            sgrading::GradeError::NotFound => return Ok(req.call.error(ApiError::NotFound)),
+            sgrading::GradeError::Forbidden(_) => return unauth_resp(),
+            sgrading::GradeError::BadRequest(msg) => {
+                let body = json!({
+                    "submission": Value::Null,
+                    "parentAssignmentSubmission": Value::Null,
+                    "errors": [{ "message": msg, "__typename": "ValidationError" }],
+                    "__typename": "UpdateSubmissionsGradePayload",
+                });
+                let mut data = Map::new();
+                data.insert("updateSubmissionGrade".into(), body);
+                return Ok(req.call.json(data_response(data)));
+            }
+            // write-safety: `update_submission_score` returns `GradeError::Fallback` before committing any write
+            sgrading::GradeError::Fallback(reason) => return Err(Fallback::after_write(Fallback(reason))),
+        }
+    }
     crate::routes::submissions::enqueue_submission_save_jobs(pool, t.course_id, &[sid], now).await?;
 
     let sub_json = |id: i64, grade: Option<String>, score: Option<f64>| {
@@ -587,7 +747,7 @@ async fn update_submission_score(req: &GqlRequest) -> Outcome {
     let (_, grade, new_score) = wdb::submission_grade_score(pool, Some(sid), None)
         .await
         .map_err(db_err)?
-        .ok_or(fb("graphql: UpdateSubmissionScore vanished"))?;
+        .unwrap_or((sid, None, Some(score)));
     let mut sub = sub_json(sid, grade, new_score);
     sub.insert(
         "user".into(),
@@ -620,85 +780,229 @@ async fn update_submission_score(req: &GqlRequest) -> Outcome {
 
 // ---- CreateAllocationRule ----
 
-/// `Mutations::CreateAllocationRule`, non-reciprocal rules between active
-/// students on an assignment everyone sees, with no existing rule for the pair.
+/// `Mutations::CreateAllocationRule`: full parity (reciprocal, prohibited,
+/// `create_or_find_new_rule`, and ActiveModel validation errors).
 async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
     let Some(input) = req.variables.get("input").and_then(Value::as_object) else {
         return required_variable(req, "input");
     };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    // `Boolean`s, already coerced
-    let flag = |k: &str, d: bool| -> Result<bool, Fallback> { Ok(input.get(k).and_then(Value::as_bool).unwrap_or(d)) };
-    let must_review = flag("mustReview", true)?;
-    let review_permitted = flag("reviewPermitted", true)?;
-    let applies_to_assessor = flag("appliesToAssessor", true)?;
-    if flag("reciprocal", false)? || !review_permitted {
-        return Err(Fallback("graphql: CreateAllocationRule reciprocal or prohibited"));
-    }
-    // `[ID!]`, already coerced
-    let ids = |k: &str| -> Result<Vec<i64>, Fallback> {
-        super::helpers::list_items(input.get(k)).iter().filter_map(|i| parse_id(Some(i), "User").transpose()).collect()
+    let field = "createAllocationRule";
+
+    let aid = match prepared_id_for(req, field, input.get("assignmentId"), "Assignment") {
+        Err(res) => return res,
+        Ok(Some(IdArg::Id(id))) => id,
+        Ok(Some(_)) => return root_field_error_t(req, field, "Assignment not found", &[]).await,
+        Ok(None) => return required_variable(req, "input"),
     };
-    let assessors = ids("assessorIds")?;
-    let assessees = ids("assesseeIds")?;
-    let (target, subjects) = if applies_to_assessor { (&assessors, &assessees) } else { (&assessees, &assessors) };
-    if target.len() != 1 || subjects.is_empty() || subjects.len() > 50 {
-        return Err(Fallback("graphql: CreateAllocationRule id validation"));
-    }
-    // `assignmentId: ID!`
-    let Some(aid) = parse_id(input.get("assignmentId"), "Assignment")? else {
-        return super::variables::required_variable(req, "input");
+    let assessor_pairs = match prepared_id_list_for(req, field, input.get("assessorIds"), "User") {
+        Err(res) => return res,
+        Ok(v) => v,
     };
-    let asg = wdb::assignment_brief(pool, aid)
+    let assessee_pairs = match prepared_id_list_for(req, field, input.get("assesseeIds"), "User") {
+        Err(res) => return res,
+        Ok(v) => v,
+    };
+
+    let must_review = input.get("mustReview").and_then(Value::as_bool).unwrap_or(true);
+    let review_permitted = input.get("reviewPermitted").and_then(Value::as_bool).unwrap_or(true);
+    let applies_to_assessor = input.get("appliesToAssessor").and_then(Value::as_bool).unwrap_or(true);
+    let reciprocal = input.get("reciprocal").and_then(Value::as_bool).unwrap_or(false);
+
+    let Some(asg) = wdb::assignment_brief(pool, aid)
         .await
         .map_err(db_err)?
         .filter(|a| a.assignment_type == "Assignment" && a.workflow_state != "deleted" && a.context_type == "Course")
-        .ok_or(Fallback("graphql: CreateAllocationRule not found"))?;
-    if asg.only_visible_to_overrides == Some(true) {
-        return Err(Fallback("graphql: CreateAllocationRule differentiated assignment"));
-    }
-    let course = ordb::find_course(pool, asg.context_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: CreateAllocationRule not found"))?;
+    else {
+        return root_field_error_t(req, field, "Assignment not found", &[]).await;
+    };
+    let Some(course) = ordb::find_course(pool, asg.context_id).await.map_err(db_err)? else {
+        return root_field_error_t(req, field, "Assignment not found", &[]).await;
+    };
     let ctx = ContextObj::Course(course);
     let me = Some(UserId(req.user_id));
     let mut perm =
         Perm::load(&req.call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.course_feature_enabled(asg.context_id, "peer_review_allocation_and_grading").await? {
-        return Err(Fallback("graphql: CreateAllocationRule feature flag"));
+        return root_field_error_t(
+            req,
+            field,
+            "peer_review_allocation_and_grading feature flag is not enabled for this course",
+            &[],
+        )
+        .await;
     }
     if !perm.context_grants(&ctx, me, "manage_assignments_add").await? {
-        // `verify_authorized_action!(assignment, :create)`
-        return root_field_error(req, "createAllocationRule", "not found");
+        return root_field_error(req, field, "not found");
     }
-    let ContextObj::Course(course) = ctx else { unreachable!() };
-    let mut pairs = Vec::new();
-    for &s in subjects.iter() {
-        let (assessor, assessee) = if applies_to_assessor { (target[0], s) } else { (s, target[0]) };
-        if assessor == assessee
-            || !wdb::participating_student(pool, course.id, assessor).await.map_err(db_err)?
-            || !wdb::participating_student(pool, course.id, assessee).await.map_err(db_err)?
-            || wdb::allocation_conflict(pool, asg.id, assessor, assessee).await.map_err(db_err)?
-        {
-            return Err(Fallback("graphql: CreateAllocationRule validation error"));
+
+    // `validate_id_arrays!`
+    if reciprocal {
+        if assessor_pairs.len() > 1 {
+            return root_field_error_t(req, field, "Only one assessor is allowed when creating reciprocal rules", &[]).await;
         }
-        pairs.push((assessor, assessee));
+        if assessee_pairs.len() > 1 {
+            return root_field_error_t(req, field, "Only one assessee is allowed when creating reciprocal rules", &[]).await;
+        }
+    } else if applies_to_assessor {
+        if assessor_pairs.len() > 1 {
+            return root_field_error_t(req, field, "Only one assessor is allowed when rule applies to assessor", &[]).await;
+        }
+    } else if assessee_pairs.len() > 1 {
+        return root_field_error_t(req, field, "Only one assessee is allowed when rule applies to assessee", &[]).await;
     }
+    if assessor_pairs.is_empty() {
+        return root_field_error_t(req, field, "At least one assessor is required", &[]).await;
+    }
+    if assessee_pairs.is_empty() {
+        return root_field_error_t(req, field, "At least one assessee is required", &[]).await;
+    }
+    if assessor_pairs.len() > 50 {
+        return root_field_error_t(req, field, "A maximum of 50 assessors can be provided at once", &[]).await;
+    }
+    if assessee_pairs.len() > 50 {
+        return root_field_error_t(req, field, "A maximum of 50 assessees can be provided at once", &[]).await;
+    }
+
+    let assessors: Vec<i64> = assessor_pairs.iter().map(|(_, id)| id.unwrap_or(0)).collect();
+    let assessees: Vec<i64> = assessee_pairs.iter().map(|(_, id)| id.unwrap_or(0)).collect();
+    let pairs: Vec<(i64, i64)> = if reciprocal {
+        vec![(assessors[0], assessees[0]), (assessees[0], assessors[0])]
+    } else if applies_to_assessor {
+        assessees.iter().map(|&s| (assessors[0], s)).collect()
+    } else {
+        assessors.iter().map(|&s| (s, assessees[0])).collect()
+    };
+
+    let ContextObj::Course(course) = ctx else { unreachable!() };
+    let locale = crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
+    let only_overrides = asg.only_visible_to_overrides == Some(true);
+
+    let mut planned: Vec<(i64, i64, Option<wdb::ExistingAllocationRule>)> = Vec::with_capacity(pairs.len());
+    let mut alloc_errors: Vec<Value> = Vec::new();
+    for &(assessor, assessee) in &pairs {
+        let existing = wdb::find_matching_allocation_rule(pool, asg.id, assessor, assessee, must_review, review_permitted)
+            .await
+            .map_err(db_err)?;
+        let existing_id = existing.as_ref().map(|r| r.id);
+        let ar_s = assessor.to_string();
+        let ae_s = assessee.to_string();
+
+        if !wdb::student_eligible_for_allocation(pool, course.id, asg.id, only_overrides, assessor)
+            .await
+            .map_err(db_err)?
+        {
+            let msg = crate::i18n::t_inferred(
+                &locale,
+                "assessor (%{assessor_id}) must be a student assigned to this assignment",
+                &[("assessor_id", ar_s.as_str())],
+            );
+            alloc_errors.push(json!({"message": msg, "attribute": "assessor_id", "attributeId": ar_s}));
+        }
+        if !wdb::student_has_active_enrollment(pool, course.id, assessor).await.map_err(db_err)? {
+            let msg = crate::i18n::t_inferred(
+                &locale,
+                "assessor (%{assessor_id}) must have an active enrollment in the course",
+                &[("assessor_id", ar_s.as_str())],
+            );
+            alloc_errors.push(json!({"message": msg, "attribute": "assessor_id", "attributeId": ar_s}));
+        }
+        if !wdb::student_eligible_for_allocation(pool, course.id, asg.id, only_overrides, assessee)
+            .await
+            .map_err(db_err)?
+        {
+            let msg = crate::i18n::t_inferred(
+                &locale,
+                "assessee (%{assessee_id}) must be a student with visibility to this assignment",
+                &[("assessee_id", ae_s.as_str())],
+            );
+            alloc_errors.push(json!({"message": msg, "attribute": "assessee_id", "attributeId": ae_s}));
+        }
+        if !wdb::student_has_active_enrollment(pool, course.id, assessee).await.map_err(db_err)? {
+            let msg = crate::i18n::t_inferred(
+                &locale,
+                "assessee (%{assessee_id}) must have an active enrollment in the course",
+                &[("assessee_id", ae_s.as_str())],
+            );
+            alloc_errors.push(json!({"message": msg, "attribute": "assessee_id", "attributeId": ae_s}));
+        }
+        if assessor == assessee {
+            let msg = crate::i18n::t_inferred(
+                &locale,
+                "assessee (%{assessee_id}) cannot be the same as the assessor",
+                &[("assessee_id", ae_s.as_str())],
+            );
+            alloc_errors.push(json!({"message": msg, "attribute": "assessee_id", "attributeId": ae_s}));
+        }
+        if let Some(conflict) =
+            wdb::find_conflicting_allocation_rule(pool, asg.id, assessor, assessee, existing_id)
+                .await
+                .map_err(db_err)?
+        {
+            let ar_name = wdb::user_name(pool, assessor).await.map_err(db_err)?.unwrap_or_default();
+            let ae_name = wdb::user_name(pool, assessee).await.map_err(db_err)?.unwrap_or_default();
+            let rule_text = match (conflict.review_permitted, conflict.applies_to_assessor) {
+                (true, true) => crate::i18n::t_inferred(&locale, "%{assessor_name} will review %{assessee_name}", &[("assessor_name", ar_name.as_str()), ("assessee_name", ae_name.as_str())]),
+                (true, false) => crate::i18n::t_inferred(&locale, "%{assessee_name} will be reviewed by %{assessor_name}", &[("assessor_name", ar_name.as_str()), ("assessee_name", ae_name.as_str())]),
+                (false, true) => crate::i18n::t_inferred(&locale, "%{assessor_name} will not review %{assessee_name}", &[("assessor_name", ar_name.as_str()), ("assessee_name", ae_name.as_str())]),
+                (false, false) => crate::i18n::t_inferred(&locale, "%{assessee_name} will not be reviewed by %{assessor_name}", &[("assessor_name", ar_name.as_str()), ("assessee_name", ae_name.as_str())]),
+            };
+            let enforcement = crate::i18n::t_inferred(&locale, if conflict.must_review { "strict" } else { "flexible" }, &[]);
+            let msg = crate::i18n::t_inferred(
+                &locale,
+                "This rule conflicts with rule \"%{rule_text}\" (%{enforcement})",
+                &[("rule_text", rule_text.as_str()), ("enforcement", enforcement.as_str())],
+            );
+            let (attr, aid_str) = if applies_to_assessor { ("assessee_id", ae_s.as_str()) } else { ("assessor_id", ar_s.as_str()) };
+            alloc_errors.push(json!({"message": msg, "attribute": attr, "attributeId": aid_str}));
+        }
+        if !review_permitted && wdb::has_completed_peer_review(pool, asg.id, assessor, assessee).await.map_err(db_err)? {
+            let ar_name = wdb::user_name(pool, assessor).await.map_err(db_err)?.unwrap_or_default();
+            let ae_name = wdb::user_name(pool, assessee).await.map_err(db_err)?.unwrap_or_default();
+            let msg = crate::i18n::t_inferred(
+                &locale,
+                "This rule conflicts with completed peer review. %{assessor_name} has already reviewed %{assessee_name}",
+                &[("assessor_name", ar_name.as_str()), ("assessee_name", ae_name.as_str())],
+            );
+            alloc_errors.push(json!({"message": msg, "attribute": "assessee_id", "attributeId": ae_s}));
+        }
+        planned.push((assessor, assessee, existing));
+    }
+
+    if !alloc_errors.is_empty() {
+        let mut body = Map::new();
+        body.insert("allocationRules".into(), Value::Null);
+        body.insert("allocationErrors".into(), Value::Array(alloc_errors));
+        let mut data = Map::new();
+        data.insert(field.into(), Value::Object(body));
+        return Ok(req.call.json(data_response(data)));
+    }
+
     let root = asg.root_account_id.unwrap_or(course.root_account_id);
-    let mut rules = Vec::with_capacity(pairs.len());
-    for (assessor, assessee) in pairs {
-        let id = wdb::insert_allocation_rule(
-            pool, root, course.id, asg.id, assessor, assessee, must_review, review_permitted, applies_to_assessor, now,
-        )
-        .await
-        .map_err(db_err)?;
-        let name = |u: i64| async move { wdb::user_name(pool, u).await.map_err(db_err) };
+    let mut rules = Vec::with_capacity(planned.len());
+    for (assessor, assessee, existing) in planned {
+        let id = match existing {
+            Some(ex) => {
+                if ex.applies_to_assessor != applies_to_assessor {
+                    wdb::update_allocation_rule_applies(pool, ex.id, applies_to_assessor, now)
+                        .await
+                        .map_err(db_err)?;
+                }
+                ex.id
+            }
+            None => wdb::insert_allocation_rule(
+                pool, root, course.id, asg.id, assessor, assessee, must_review, review_permitted, applies_to_assessor, now,
+            )
+            .await
+            .map_err(db_err)?,
+        };
+        let ar_name = wdb::user_name(pool, assessor).await.map_err(db_err)?;
+        let ae_name = wdb::user_name(pool, assessee).await.map_err(db_err)?;
         rules.push(json!({
             "_id": id.to_string(),
-            "assessor": {"_id": assessor.to_string(), "name": name(assessor).await?},
-            "assessee": {"_id": assessee.to_string(), "name": name(assessee).await?},
+            "assessor": {"_id": assessor.to_string(), "name": ar_name},
+            "assessee": {"_id": assessee.to_string(), "name": ae_name},
             "mustReview": must_review,
             "reviewPermitted": review_permitted,
             "appliesToAssessor": applies_to_assessor,
@@ -708,73 +1012,133 @@ async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
     body.insert("allocationRules".into(), Value::Array(rules));
     body.insert("allocationErrors".into(), Value::Null);
     let mut data = Map::new();
-    data.insert("createAllocationRule".into(), Value::Object(body));
+    data.insert(field.into(), Value::Object(body));
     Ok(req.call.json(data_response(data)))
 }
 
 // ---- InboxUpdateSubmissionsReadState ----
 
-/// `Mutations::UpdateSubmissionsReadState` for one submission the current
-/// user owns (`grants_right?(:read)`), through the ported `change_read_state`.
+/// `Mutations::UpdateSubmissionsReadState`: handles 0, 1, or N submissions,
+/// missing/unauthorized errors, and both student and instructor read/unread.
 async fn submissions_read_state(req: &GqlRequest) -> Outcome {
     let v = &req.variables;
     let pool = req.call.ctx.app.db.default_pool();
-    // `Boolean!` and `[ID!]!`, already coerced
+    let now = req.call.ctx.clock.now_naive();
     let Some(read) = super::helpers::var_bool(v, "read") else {
         return super::variables::required_variable(req, "read");
     };
-    let ids = match super::helpers::list_items(v.get("submissionIds")) {
-        [one] => parse_id(Some(one), "Submission")?.unwrap_or(crate::api::find::NO_ROW),
-        _ => return Err(Fallback("graphql: UpdateSubmissionsReadState not one submission")),
+    let pairs = match prepared_id_list_for(req, "updateSubmissionsReadState", v.get("submissionIds"), "Submission") {
+        Err(res) => return res,
+        Ok(p) => p,
     };
-    let sub = sgrading::load_submission_by_id(pool, ids)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: UpdateSubmissionsReadState not found"))?;
-    let asg = wdb::assignment_brief(pool, sub.assignment_id)
-        .await
-        .map_err(db_err)?
-        .filter(|a| a.workflow_state == "published" && a.context_type == "Course")
-        .ok_or(Fallback("graphql: UpdateSubmissionsReadState assignment state"))?;
-    // `grants_right?(:read)`: the owner, or a teacher/TA who sees every section.
-    // A non-owner marking unread changes their ContentParticipationCount
-    // differently in the ported helper; Rails handles that.
-    if sub.user_id != req.user_id && !read {
-        return Err(Fallback("graphql: UpdateSubmissionsReadState instructor unread"));
+    let req_ids: Vec<i64> = pairs.iter().filter_map(|(_, id)| *id).collect();
+    let subs = wdb::submissions_for_read_state(pool, &req_ids).await.map_err(db_err)?;
+    let found_ids: std::collections::HashSet<String> = subs.iter().map(|s| s.id.to_string()).collect();
+
+    let mut errors: Vec<Value> = Vec::new();
+    let mut err_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (raw_str, _) in &pairs {
+        if !found_ids.contains(raw_str) && err_seen.insert(raw_str.clone()) {
+            errors.push(json!({
+                "attribute": raw_str,
+                "message": "Unable to find Submission",
+                "__typename": "ValidationError",
+            }));
+        }
     }
-    if sub.user_id != req.user_id
-        && !wdb::full_visibility_instructor(pool, asg.context_id, req.user_id).await.map_err(db_err)?
-    {
-        return Err(Fallback("graphql: UpdateSubmissionsReadState other user's submission"));
+
+    let mut ok_subs: Vec<Value> = Vec::new();
+    if !subs.is_empty() {
+        let course_ids: Vec<CourseId> = {
+            let mut cs: Vec<i64> = subs.iter().map(|s| s.course_id).collect();
+            cs.sort_unstable();
+            cs.dedup();
+            cs.into_iter().map(CourseId).collect()
+        };
+        let scope = GroupScope { users: vec![UserId(req.user_id)], courses: course_ids, ..Default::default() };
+        let mut facts = load_groups(pool, &scope).await.map_err(db_err)?;
+        let cw = CourseworkScope {
+            submissions: subs.iter().map(|s| s.id).collect(),
+            assignments: subs.iter().map(|s| s.assignment_id).collect(),
+            ..Default::default()
+        };
+        coursework_facts::load(pool, &mut facts, &cw).await.map_err(db_err)?;
+        let env = flag_env(&req.call).await?;
+        let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+        let readable: std::collections::HashMap<i64, bool> = flags
+            .settle(&env, |f| {
+                let p = Policy::new(&facts, f, now);
+                subs.iter()
+                    .map(|s| {
+                        let ok = facts
+                            .coursework
+                            .submissions
+                            .get(&s.id)
+                            .is_some_and(|sf| p.grants(sf, Some(UserId(req.user_id)), "read"));
+                        (s.id, ok)
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(db_err)?;
+
+        let state = if read { "read" } else { "unread" };
+        let mut authed_subs: Vec<&wdb::SubmissionReadRow> = Vec::new();
+        for s in &subs {
+            if !readable.get(&s.id).copied().unwrap_or(false) {
+                let sid_s = s.id.to_string();
+                if err_seen.insert(sid_s.clone()) {
+                    errors.push(json!({
+                        "attribute": sid_s,
+                        "message": "Not authorized to read Submission",
+                        "__typename": "ValidationError",
+                    }));
+                }
+                continue;
+            }
+            canvas_db::submissions_rows::update_stream_item_instances_read_state(pool, s.id, req.user_id, state)
+                .await
+                .map_err(db_err)?;
+            // `Mutations::UpdateSubmissionsReadState` passes `:read` / `:unread` (Ruby Symbol) to
+            // `ContentParticipation.participate`, so `workflow_state == "unread"` is false -> offset 0
+            // for new `:unread` rows, while marking read still decrements posted submissions.
+            let content_posted = if read {
+                if s.post_manually { s.posted_at.is_some() } else { true }
+            } else {
+                false
+            };
+            let root = s.assignment_root_account_id.unwrap_or(req.call.ctx.domain_root_account.id);
+            canvas_db::submissions_rows::participate_submission(
+                pool, s.id, s.course_id, req.user_id, root, "grade", state, content_posted, now,
+            )
+            .await
+            .map_err(db_err)?;
+            authed_subs.push(s);
+        }
+        for s in authed_subs {
+            let states = wdb::submission_participation_states(pool, s.id, req.user_id)
+                .await
+                .map_err(db_err)?;
+            let read_state = if states.is_empty() {
+                state
+            } else if states.iter().any(|st| st == "unread") {
+                "unread"
+            } else {
+                "read"
+            };
+            ok_subs.push(json!({"_id": s.id.to_string(), "readState": read_state, "__typename": "Submission"}));
+        }
     }
-    let state = if read { "read" } else { "unread" };
-    crate::routes::submissions::read_state::apply_change_read_state(
-        &req.call,
-        asg.context_id,
-        asg.id,
-        sub.id,
-        req.user_id,
-        req.call.ctx.domain_root_account.id,
-        state,
-    )
-    .await?;
-    // `Submission#read_state(user)`: any unread content item keeps it unread.
-    let states = wdb::submission_participation_states(pool, sub.id, req.user_id)
-        .await
-        .map_err(db_err)?;
-    let read_state = if states.is_empty() {
-        state
-    } else if states.iter().any(|s| s == "unread") {
-        "unread"
-    } else {
-        "read"
-    };
+
     let mut body = Map::new();
     body.insert(
         "submissions".into(),
-        json!([{"_id": sub.id.to_string(), "readState": read_state, "__typename": "Submission"}]),
+        if ok_subs.is_empty() { Value::Null } else { Value::Array(ok_subs) },
     );
-    body.insert("errors".into(), Value::Null);
+    body.insert(
+        "errors".into(),
+        if errors.is_empty() { Value::Null } else { Value::Array(errors) },
+    );
     body.insert("__typename".into(), Value::String("UpdateSubmissionsReadStatePayload".into()));
     let mut data = Map::new();
     data.insert("updateSubmissionsReadState".into(), Value::Object(body));

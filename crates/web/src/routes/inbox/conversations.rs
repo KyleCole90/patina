@@ -804,6 +804,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
             )
             .await?;
             let msg = add_message_to_conversation(
+                &call,
                 pool,
                 &conv,
                 me,
@@ -934,6 +935,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
     )
     .await?;
     let msg = add_message_to_conversation(
+        &call,
         pool,
         &conv,
         me,
@@ -1461,6 +1463,7 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
     .await?;
 
     let msg = add_message_to_conversation(
+        &call,
         pool,
         &conv,
         me,
@@ -1613,6 +1616,7 @@ pub async fn add_recipients(call: Call, raw_id: String, lang: Option<String>) ->
                 yaml.push_str(&format!("- {id}\n"));
             }
             add_message_to_conversation(
+                &call,
                 pool,
                 &conv,
                 me,
@@ -2783,6 +2787,7 @@ async fn initiate_conversation(
 
 #[allow(clippy::too_many_arguments)]
 async fn add_message_to_conversation(
+    call: &Call,
     pool: &PgPool,
     conv: &ConversationRow,
     author_id: i64,
@@ -2989,7 +2994,9 @@ async fn add_message_to_conversation(
         inbox_store::reset_unread_counts_for_users(pool, &all_uids).await?;
     }
     // `after_participants_created_broadcast` -> `queue_create_stream_items`
-    super::stream_items::generate(pool, conv.id, msg.id, author_id, now).await.map_err(Fallback::after_write)?;
+    super::stream_items::generate(call, pool, conv.id, msg.id, author_id, now)
+        .await
+        .map_err(Fallback::after_write)?;
 
     Ok(msg)
 }

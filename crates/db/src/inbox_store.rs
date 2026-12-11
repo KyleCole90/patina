@@ -2616,15 +2616,39 @@ pub async fn context_short_name(pool: &PgPool, context_type: &str, context_id: i
     Ok(v.flatten())
 }
 
-/// Whether any of the courses has a temporary enrollment
-/// (`exclude_pending_temporary_enrollment_recipients` may drop recipients).
-pub async fn courses_have_temporary_enrollments(pool: &PgPool, course_ids: &[i64]) -> Result<bool, Error> {
+/// `ConversationMessage#exclude_pending_temporary_enrollment_recipients`:
+/// user ids whose ONLY enrollments in `course_ids` are pending temporary enrollments.
+pub async fn pending_only_temporary_enrollment_user_ids(
+    pool: &PgPool,
+    course_ids: &[i64],
+    user_ids: &[i64],
+) -> Result<Vec<i64>, Error> {
+    if course_ids.is_empty() || user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE course_id = ANY($1) \
-         AND temporary_enrollment_source_user_id IS NOT NULL)",
+        "SELECT DISTINCT e.user_id
+         FROM public.enrollments e
+         WHERE e.course_id = ANY($1)
+           AND e.user_id = ANY($2)
+           AND e.temporary_enrollment_source_user_id IS NOT NULL
+           AND e.user_id NOT IN (
+             SELECT e2.user_id
+             FROM public.enrollments e2
+             WHERE e2.course_id = ANY($1)
+               AND e2.user_id = ANY($2)
+               AND (
+                 e2.temporary_enrollment_source_user_id IS NULL
+                 OR EXISTS (
+                   SELECT 1 FROM public.enrollment_states es
+                   WHERE es.enrollment_id = e2.id AND es.state = 'active'
+                 )
+               )
+           )",
     )
     .bind(course_ids)
-    .fetch_one(pool)
+    .bind(user_ids)
+    .fetch_all(pool)
     .await
 }
 

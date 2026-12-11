@@ -96,6 +96,46 @@ pub async fn course_grading_facts(pool: &PgPool, course_id: i64) -> Result<Optio
         .await
 }
 
+/// Effective grading standard for a course (`Course#grading_standard`):
+/// explicit `grading_standard_id` if positive, else closest account in chain.
+/// Returns `Ok(Some((data, version)))` when a custom standard applies, `Ok(None)`
+/// when none (or built-in default id 0).
+pub async fn effective_grading_standard(
+    pool: &PgPool,
+    account_id: i64,
+    course_grading_standard_id: Option<i64>,
+) -> Result<Option<(Option<String>, Option<i32>, bool, f64)>, Error> {
+    let gs_id: Option<i64> = match course_grading_standard_id {
+        Some(0) => return Ok(None),
+        Some(id) if id > 0 => Some(id),
+        _ => {
+            sqlx::query_scalar(
+                "WITH RECURSIVE chain(id, parent_account_id, grading_standard_id, depth) AS ( \
+                   SELECT id, parent_account_id, grading_standard_id, 0 FROM accounts WHERE id = $1 \
+                   UNION ALL \
+                   SELECT a.id, a.parent_account_id, a.grading_standard_id, c.depth + 1 \
+                   FROM accounts a JOIN chain c ON a.id = c.parent_account_id WHERE c.depth < 50) \
+                 SELECT grading_standard_id FROM chain \
+                 WHERE grading_standard_id IS NOT NULL ORDER BY depth LIMIT 1",
+            )
+            .bind(account_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten()
+        }
+    };
+    let Some(id) = gs_id.filter(|&id| id > 0) else {
+        return Ok(None);
+    };
+    sqlx::query_as(
+        "SELECT data, version, COALESCE(points_based, false), COALESCE(scaling_factor::float8, 1.0) \
+         FROM grading_standards WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// True when an account in the course account's chain has a grading standard
 /// (`Account#default_grading_standard`).
 pub async fn account_chain_has_grading_standard(pool: &PgPool, account_id: i64) -> Result<bool, Error> {
@@ -109,41 +149,6 @@ pub async fn account_chain_has_grading_standard(pool: &PgPool, account_id: i64) 
     )
     .bind(account_id)
     .fetch_one(pool)
-    .await
-}
-
-/// Effective grading standard for a course (`Course#grading_standard` or `Account#default_grading_standard`).
-pub async fn effective_grading_standard(
-    pool: &PgPool,
-    account_id: i64,
-    grading_standard_id: Option<i64>,
-) -> Result<Option<(Option<String>, Option<i32>, bool, f64)>, Error> {
-    let gs_id = if let Some(id) = grading_standard_id.filter(|&id| id > 0) {
-        Some(id)
-    } else {
-        sqlx::query_scalar::<_, Option<i64>>(
-            "WITH RECURSIVE chain(id, parent_account_id, grading_standard_id, depth) AS ( \
-               SELECT id, parent_account_id, grading_standard_id, 0 FROM accounts WHERE id = $1 \
-               UNION ALL \
-               SELECT a.id, a.parent_account_id, a.grading_standard_id, c.depth + 1 \
-               FROM accounts a JOIN chain c ON a.id = c.parent_account_id WHERE c.depth < 50) \
-             SELECT grading_standard_id FROM chain \
-             WHERE grading_standard_id IS NOT NULL ORDER BY depth ASC LIMIT 1",
-        )
-        .bind(account_id)
-        .fetch_optional(pool)
-        .await?
-        .flatten()
-    };
-    let Some(id) = gs_id else {
-        return Ok(None);
-    };
-    sqlx::query_as(
-        "SELECT data, version, COALESCE(points_based, FALSE), COALESCE(scaling_factor, 1.0)::float8 \
-         FROM public.grading_standards WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool)
     .await
 }
 
@@ -195,6 +200,7 @@ pub async fn insert_override_grade_change(
 pub struct AssignmentBrief {
     pub id: i64,
     pub assignment_type: String,
+    pub sub_assignment_tag: Option<String>,
     pub context_id: i64,
     pub context_type: String,
     pub workflow_state: String,
@@ -207,8 +213,8 @@ pub struct AssignmentBrief {
 
 pub async fn assignment_brief(pool: &PgPool, id: i64) -> Result<Option<AssignmentBrief>, Error> {
     sqlx::query_as(
-        "SELECT id, type AS assignment_type, context_id, context_type, workflow_state, moderated_grading, \
-         grades_published_at, anonymous_grading, only_visible_to_overrides, root_account_id \
+        "SELECT id, type AS assignment_type, sub_assignment_tag, context_id, context_type, workflow_state, \
+         moderated_grading, grades_published_at, anonymous_grading, only_visible_to_overrides, root_account_id \
          FROM assignments WHERE id = $1",
     )
     .bind(id)
@@ -227,6 +233,225 @@ pub async fn full_visibility_instructor(pool: &PgPool, course_id: i64, user_id: 
     .bind(course_id)
     .bind(user_id)
     .fetch_one(pool)
+    .await
+}
+
+/// `assignment.submissions[.postable].joins(user: :enrollments).merge(visible_enrollments).pluck(:id)`.
+pub async fn postable_submission_ids_filtered(
+    pool: &PgPool,
+    assignment_id: i64,
+    course_id: i64,
+    graded_only: bool,
+    sections: Option<&[i64]>,
+) -> Result<Vec<i64>, Error> {
+    let mut sql = String::from(
+        "SELECT submissions.id FROM submissions \
+         INNER JOIN users ON users.id = submissions.user_id \
+         INNER JOIN enrollments ON enrollments.user_id = users.id \
+         WHERE submissions.assignment_id = $1 AND submissions.workflow_state <> 'deleted' \
+         AND enrollments.course_id = $2 \
+         AND enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+         AND enrollments.type IN ('StudentEnrollment', 'StudentViewEnrollment')",
+    );
+    if graded_only {
+        sql.push_str(
+            " AND ((submissions.score IS NOT NULL AND submissions.workflow_state = 'graded') \
+              OR submissions.excused = true \
+              OR submissions.sticker IS NOT NULL \
+              OR EXISTS(SELECT 1 FROM submission_comments sc \
+                        WHERE sc.submission_id = submissions.id AND sc.hidden = true AND sc.draft = false))",
+        );
+    }
+    if let Some(secs) = sections {
+        sql.push_str(" AND enrollments.course_section_id = ANY($3)");
+        return sqlx::query_scalar(&sql)
+            .bind(assignment_id)
+            .bind(course_id)
+            .bind(secs)
+            .fetch_all(pool)
+            .await;
+    }
+    sqlx::query_scalar(&sql)
+        .bind(assignment_id)
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// Active StudentEnrollment in `course_id` (`course.student_enrollments.active`).
+pub async fn student_has_active_enrollment(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM enrollments \
+         WHERE course_id = $1 AND user_id = $2 AND type = 'StudentEnrollment' \
+         AND workflow_state = 'active')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// True when `user_id` is in `assignment.students_with_visibility(participating_students_by_date.not_fake_student)`.
+pub async fn student_eligible_for_allocation(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    only_visible_to_overrides: bool,
+    user_id: i64,
+) -> Result<bool, Error> {
+    if !participating_student(pool, course_id, user_id).await? {
+        return Ok(false);
+    }
+    if !only_visible_to_overrides {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM assignment_overrides ao \
+           JOIN assignment_override_students aos ON aos.assignment_override_id = ao.id \
+           WHERE ao.assignment_id = $1 AND ao.workflow_state = 'active' \
+             AND aos.workflow_state = 'active' AND aos.user_id = $2 \
+         ) OR EXISTS( \
+           SELECT 1 FROM assignment_overrides ao \
+           JOIN enrollments e ON e.course_section_id = ao.set_id AND ao.set_type = 'CourseSection' \
+           WHERE ao.assignment_id = $1 AND ao.workflow_state = 'active' \
+             AND e.course_id = $3 AND e.user_id = $2 AND e.type = 'StudentEnrollment' \
+             AND e.workflow_state = 'active' \
+         ) OR EXISTS( \
+           SELECT 1 FROM assignment_overrides ao \
+           JOIN group_memberships gm ON gm.group_id = ao.set_id AND ao.set_type = 'Group' \
+           WHERE ao.assignment_id = $1 AND ao.workflow_state = 'active' \
+             AND gm.user_id = $2 AND gm.workflow_state = 'accepted' \
+         )",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ExistingAllocationRule {
+    pub id: i64,
+    pub must_review: bool,
+    pub review_permitted: bool,
+    pub applies_to_assessor: bool,
+}
+
+/// `AllocationRule.active.find_by(assignment:, assessor_id:, assessee_id:, must_review:, review_permitted:)`.
+pub async fn find_matching_allocation_rule(
+    pool: &PgPool,
+    assignment_id: i64,
+    assessor_id: i64,
+    assessee_id: i64,
+    must_review: bool,
+    review_permitted: bool,
+) -> Result<Option<ExistingAllocationRule>, Error> {
+    sqlx::query_as(
+        "SELECT id, must_review, review_permitted, applies_to_assessor FROM allocation_rules \
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted' \
+           AND assessor_id = $2 AND assessee_id = $3 \
+           AND must_review = $4 AND review_permitted = $5 \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(assessor_id)
+    .bind(assessee_id)
+    .bind(must_review)
+    .bind(review_permitted)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `assignment.allocation_rules.active.where(assessor_id:, assessee_id:)[.where.not(id:)].first`.
+pub async fn find_conflicting_allocation_rule(
+    pool: &PgPool,
+    assignment_id: i64,
+    assessor_id: i64,
+    assessee_id: i64,
+    exclude_id: Option<i64>,
+) -> Result<Option<ExistingAllocationRule>, Error> {
+    sqlx::query_as(
+        "SELECT id, must_review, review_permitted, applies_to_assessor FROM allocation_rules \
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted' \
+           AND assessor_id = $2 AND assessee_id = $3 \
+           AND ($4::bigint IS NULL OR id <> $4) \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(assessor_id)
+    .bind(assessee_id)
+    .bind(exclude_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn update_allocation_rule_applies(
+    pool: &PgPool,
+    id: i64,
+    applies_to_assessor: bool,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query("UPDATE allocation_rules SET applies_to_assessor = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(applies_to_assessor)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// True when `assessor_id` has a completed `AssessmentRequest` on `assessee_id`'s submission for `assignment_id`.
+pub async fn has_completed_peer_review(
+    pool: &PgPool,
+    assignment_id: i64,
+    assessor_id: i64,
+    assessee_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM assessment_requests ar \
+         JOIN submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission' \
+         WHERE ar.assessor_id = $1 AND ar.workflow_state = 'completed' \
+           AND s.assignment_id = $2 AND s.user_id = $3)",
+    )
+    .bind(assessor_id)
+    .bind(assignment_id)
+    .bind(assessee_id)
+    .fetch_one(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubmissionReadRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub assignment_root_account_id: Option<i64>,
+    pub posted_at: Option<NaiveDateTime>,
+    pub post_manually: bool,
+}
+
+/// Load submissions by id for `UpdateSubmissionsReadState` (`Submission.where(id:)`).
+pub async fn submissions_for_read_state(pool: &PgPool, ids: &[i64]) -> Result<Vec<SubmissionReadRow>, Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT s.id, s.assignment_id, s.user_id, a.context_id AS course_id, \
+           a.root_account_id AS assignment_root_account_id, s.posted_at, \
+           COALESCE( \
+             (SELECT pp.post_manually FROM post_policies pp WHERE pp.assignment_id = a.id LIMIT 1), \
+             (SELECT pp.post_manually FROM post_policies pp WHERE pp.course_id = a.context_id AND pp.assignment_id IS NULL LIMIT 1), \
+             false \
+           ) AS post_manually \
+         FROM submissions s \
+         JOIN assignments a ON a.id = s.assignment_id \
+         WHERE s.id = ANY($1) AND a.context_type = 'Course'",
+    )
+    .bind(ids)
+    .fetch_all(pool)
     .await
 }
 

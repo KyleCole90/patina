@@ -183,3 +183,108 @@ pub async fn feature_flag_row_exists(pool: &PgPool, feature: &str) -> Result<boo
         .fetch_one(pool)
         .await
 }
+
+/// Active sections of `course_id` with their conclusion-date fields
+/// (`Course#sections_visible_to` -> `section.concluded?`).
+pub async fn course_section_dates(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, Option<chrono::NaiveDateTime>, bool)>, Error> {
+    sqlx::query_as(
+        "SELECT id, end_at, COALESCE(restrict_enrollments_to_section_dates, false)
+         FROM public.course_sections
+         WHERE course_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// First associated root account id for `user_id` (`user.associated_root_accounts.first`).
+pub async fn first_associated_root_account(pool: &PgPool, user_id: i64) -> Result<Option<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT COALESCE(NULLIF(a.root_account_id, 0), a.id) AS rid
+         FROM public.accounts a
+         WHERE a.workflow_state <> 'deleted'
+           AND (EXISTS (SELECT 1 FROM public.user_account_associations uaa
+                         WHERE uaa.user_id = $1 AND uaa.account_id = a.id)
+             OR EXISTS (SELECT 1 FROM public.pseudonyms p
+                         WHERE p.user_id = $1 AND p.account_id = a.id AND p.workflow_state <> 'deleted'))
+         ORDER BY rid ASC
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// User ids in `ids` whose workflow_state is in `MessageableUser::AVAILABLE_CONDITIONS`.
+pub async fn available_user_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM public.users
+         WHERE id = ANY($1) AND workflow_state IN ('registered', 'pre_registered')",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `user_id` has an active membership in `group_id`.
+pub async fn has_group_membership(pool: &PgPool, group_id: i64, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.group_memberships
+         WHERE group_id = $1 AND user_id = $2 AND workflow_state = 'accepted')",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Attachment fields needed for `InboxAttachment` (`Types::FileType`) on a `ConversationMessage`.
+#[derive(Clone, Debug, FromRow)]
+pub struct MessageAttachmentRow {
+    pub id: i64,
+    pub display_name: Option<String>,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub uuid: Option<String>,
+    pub file_state: Option<String>,
+    pub locked: Option<bool>,
+    pub unlock_at: Option<chrono::NaiveDateTime>,
+    pub lock_at: Option<chrono::NaiveDateTime>,
+    pub thumbnail_id: Option<i64>,
+}
+
+/// `message.attachment_associations.map(&:attachment).compact`.
+pub async fn message_attachments(pool: &PgPool, message_id: i64) -> Result<Vec<MessageAttachmentRow>, Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.display_name, a.filename, a.content_type, a.uuid, a.file_state,
+                a.locked, a.unlock_at, a.lock_at,
+                (SELECT t.id FROM public.thumbnails t
+                 WHERE t.parent_id = a.id AND t.thumbnail = 'thumb'
+                 ORDER BY t.id ASC LIMIT 1) AS thumbnail_id
+         FROM public.attachment_associations aa
+         JOIN public.attachments a ON a.id = aa.attachment_id
+         WHERE aa.context_type = 'ConversationMessage' AND aa.context_id = $1
+         ORDER BY aa.id ASC",
+    )
+    .bind(message_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `CanvasKaltura::ClientV3.config` is non-nil (plugin_settings `kaltura` exists with partner_id & subpartner_id).
+pub async fn kaltura_plugin_settings(pool: &PgPool) -> Result<Option<String>, Error> {
+    sqlx::query_scalar(
+        "SELECT settings FROM public.plugin_settings
+         WHERE name = 'kaltura' AND (disabled IS NULL OR disabled = false)
+         ORDER BY id ASC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map(|o| o.flatten())
+}
