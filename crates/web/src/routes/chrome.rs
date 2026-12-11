@@ -1678,8 +1678,7 @@ pub async fn jwts_refresh(State(app): State<AppState>, req: Request) -> Response
                     json!({ "errors": { "jwt": "required" } }),
                 )));
             }
-            Some(Param::Str(s)) => s.clone(),
-            Some(_) => return Err(Fallback("jwts refresh non-string jwt")),
+            Some(p) => p.clone(),
         };
         let pool = call.ctx.app.db.default_pool();
         let site_admin = crate::site_admin::id(&call.ctx).await?;
@@ -1691,10 +1690,24 @@ pub async fn jwts_refresh(State(app): State<AppState>, req: Request) -> Response
             local: call.ctx.app.test_mode,
         };
         let sa = Target::account(&flag_env, site_admin).await.map_err(api::raised::db_err)?;
-        if flag_env.feature_enabled(&sa, "new_quizzes_allow_service_jwt_refresh").await.map_err(api::raised::db_err)? {
-            return Err(Fallback("jwts refresh with new_quizzes_allow_service_jwt_refresh"));
-        }
-        match refresh_for_user(&call, login, &jwt, &domain, site_admin, &flag_env).await? {
+        let for_others =
+            flag_env.feature_enabled(&sa, "new_quizzes_allow_service_jwt_refresh").await.map_err(api::raised::db_err)?;
+        // `CanvasSecurity.base64_decode`: `token_string.dup.force_encoding`
+        let jwt = match jwt {
+            Param::Str(s) => s,
+            other => return Err(Fallback::no_method_on("force_encoding", &other)),
+        };
+        let mut who = Who { user: login.user.id, real: login.real.as_ref().map(|r| r.user.id) };
+        let refreshed = if for_others {
+            refresh_for_another_user(&call, login, &jwt, &mut who).await?
+        } else {
+            None
+        };
+        let refreshed = match refreshed {
+            Some(r) => r,
+            None => refresh_for_user(&call, who, &jwt, &domain, site_admin, &flag_env).await?,
+        };
+        match refreshed {
             Refreshed::Token(token) => Ok(call.json(json!({ "token": token }))),
             Refreshed::Invalid => Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
@@ -1728,10 +1741,113 @@ enum Refreshed {
     Raised(&'static str, &'static str),
 }
 
+/// The `user` and `real_user` a refresh is for.
+#[derive(Clone, Copy)]
+struct Who {
+    user: i64,
+    real: Option<i64>,
+}
+
+/// `refresh_for_another_user?`, `user_can_refresh?` and the `User.find`s
+/// that swap `who` to the token's users. `Some` ends the refresh early.
+async fn refresh_for_another_user(call: &Call, login: &Login, jwt: &str, who: &mut Who) -> Result<Option<Refreshed>, Fallback> {
+    use crate::page::services_jwt::{self as sj, TokenError};
+    let ctx = &call.ctx;
+    let pool = ctx.app.db.default_pool();
+    let secrets = sj::Secrets::load(ctx.app.test_mode, ctx.rcs_host.is_some());
+    // `decrypted_jwt`: `ServicesJwt.decrypt(..., ignore_expiration: true)`
+    let payload = match sj::decrypt(&sj::ruby_base64_decode(jwt), &secrets, ctx.clock.now().timestamp(), true) {
+        Ok(p) => p,
+        Err(TokenError::InvalidFormat) => return Ok(Some(Refreshed::Invalid)),
+        Err(TokenError::Invalid | TokenError::Expired) => return Ok(Some(Refreshed::InvalidToken)),
+        Err(TokenError::Raised(c, m)) => return Ok(Some(Refreshed::Raised(c, m))),
+        Err(TokenError::Unported(r)) => return Err(Fallback(r)),
+    };
+    let base = crate::session_sync::global_base(pool).await.map_err(api::raised::db_err)?;
+    let sub = match ruby_to_i(payload.get("sub")) {
+        Ok(v) => v,
+        Err(m) => return Ok(Some(Refreshed::Raised("NoMethodError", m))),
+    };
+    if base + login.user.id == sub {
+        return Ok(None);
+    }
+    // `@current_user.root_admin_for?(@domain_root_account) && @access_token.developer_key.internal_service?`
+    let roots = [ctx.domain_root_account.id, crate::site_admin::id(ctx).await?];
+    if !canvas_db::grants::has_account_user(pool, login.user.id, &roots).await.map_err(api::raised::db_err)? {
+        return Ok(Some(Refreshed::Invalid));
+    }
+    let crate::auth::Source::Token(token) = &login.source else {
+        return Ok(Some(Refreshed::Raised("NoMethodError", "undefined method 'developer_key' for nil")));
+    };
+    if !canvas_db::lti_rows::developer_key_is_internal_service(pool, token.developer_key_id).await.map_err(api::raised::db_err)? {
+        return Ok(Some(Refreshed::Invalid));
+    }
+    // `User.find(decrypted_jwt["sub"])`, then `User.find(masq_sub)` when present
+    let find = |id: i64| async move {
+        let local = if (base..base + canvas_core::id::IDS_PER_SHARD).contains(&id) { id - base } else { id };
+        let found = local > 0
+            && local < canvas_core::id::IDS_PER_SHARD
+            && canvas_db::user_content_store::context_exists(pool, "User", local).await.map_err(api::raised::db_err)?;
+        Ok::<_, Fallback>(found.then_some(local))
+    };
+    let Some(user) = find(sub).await? else {
+        return Ok(Some(Refreshed::NotFound));
+    };
+    let real = match payload.get("masq_sub").filter(|v| present(v)) {
+        None => None,
+        Some(m) => {
+            let m = match ruby_to_i(Some(m)) {
+                Ok(v) => v,
+                Err(_) => return Ok(Some(Refreshed::NotFound)),
+            };
+            match find(m).await? {
+                Some(id) => Some(id),
+                None => return Ok(Some(Refreshed::NotFound)),
+            }
+        }
+    };
+    *who = Who { user, real };
+    Ok(None)
+}
+
+/// Ruby `#to_i` on a decoded JWT claim: `nil.to_i` is 0, a String reads
+/// its leading integer, and an Array, Hash or boolean has no `to_i`.
+fn ruby_to_i(v: Option<&Value>) -> Result<i64, &'static str> {
+    match v {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => Ok(n.as_i64().unwrap_or_else(|| n.as_f64().map_or(0, |f| f.trunc() as i64))),
+        Some(Value::String(s)) => {
+            let t = s.trim_start();
+            let (neg, rest) = match t.as_bytes().first() {
+                Some(b'-') => (true, &t[1..]),
+                Some(b'+') => (false, &t[1..]),
+                _ => (false, t),
+            };
+            let mut n: i64 = 0;
+            let mut prev_digit = false;
+            for b in rest.bytes() {
+                match b {
+                    b'0'..=b'9' => {
+                        n = n.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+                        prev_digit = true;
+                    }
+                    b'_' if prev_digit => prev_digit = false,
+                    _ => break,
+                }
+            }
+            Ok(if neg { -n } else { n })
+        }
+        Some(Value::Bool(true)) => Err("undefined method 'to_i' for true"),
+        Some(Value::Bool(false)) => Err("undefined method 'to_i' for false"),
+        Some(Value::Array(_)) => Err("undefined method 'to_i' for an instance of Array"),
+        Some(Value::Object(_)) => Err("undefined method 'to_i' for an instance of ActiveSupport::HashWithIndifferentAccess"),
+    }
+}
+
 /// `ServicesJwt.refresh_for_user(jwt, domain, user, real_user:, symmetric: true)`.
 async fn refresh_for_user(
     call: &Call,
-    login: &Login,
+    who: Who,
     jwt: &str,
     domain: &str,
     site_admin: i64,
@@ -1753,11 +1869,11 @@ async fn refresh_for_user(
     // `refresh_invalid_for_user?`
     let base = crate::session_sync::global_base(pool).await.map_err(api::raised::db_err)?;
     let same_id = |v: Option<&Value>, id: i64| v.and_then(Value::as_f64) == Some((base + id) as f64);
-    let invalid_user = !same_id(payload.get("sub"), login.user.id);
+    let invalid_user = !same_id(payload.get("sub"), who.user);
     let invalid_domain = payload.get("domain").and_then(Value::as_str) != Some(domain);
     let masq = payload.get("masq_sub").filter(|v| present(v));
-    let invalid_real = match (masq, &login.real) {
-        (Some(m), Some(real)) => !same_id(Some(m), real.user.id),
+    let invalid_real = match (masq, who.real) {
+        (Some(m), Some(real)) => !same_id(Some(m), real),
         (Some(_), None) => true,
         (None, real) => real.is_some(),
     };
@@ -1791,14 +1907,14 @@ async fn refresh_for_user(
         Some(_) => return Err(Fallback("jwts refresh context_type")),
     };
     // `for_user(domain, user, real_user:, workflows: payload[:workflows], context:, symmetric: true)`
-    let me = login.user.id;
+    let me = who.user;
     let mut claims = Map::new();
     claims.insert("sub".into(), json!(base + me));
     let uuid = canvas_db::users_rows::user_uuid(pool, me).await.map_err(api::raised::db_err)?;
     claims.insert("user_uuid".into(), json!(uuid));
     claims.insert("domain".into(), json!(domain));
-    if let Some(real) = &login.real {
-        claims.insert("masq_sub".into(), json!(base + real.user.id));
+    if let Some(real) = who.real {
+        claims.insert("masq_sub".into(), json!(base + real));
     }
     if let Some(workflows) = payload.get("workflows").filter(|v| present(v)) {
         let Value::Array(labels) = workflows else {
@@ -1821,7 +1937,23 @@ async fn refresh_for_user(
                     };
                     state.insert("use_high_contrast".into(), json!(high_contrast));
                 }
-                Some("scone" | "autopilot") => return Err(Fallback("jwts refresh scone or autopilot workflow")),
+                Some("scone") => {
+                    // `next {} unless context.is_a?(Course)`; `grants_right?(user, :manage)`
+                    if let Some((_, cid)) = context.as_ref().filter(|(t, _)| t == "Course") {
+                        let can = workflow_rights(call, me, Some(*cid), None, &["manage"]).await?;
+                        state.insert("can_manage_course".into(), json!(can[0]));
+                    }
+                }
+                Some("autopilot") => {
+                    // `next {} unless context.is_a?(Account) && user.present?`
+                    if let Some((_, aid)) = context.as_ref().filter(|(t, _)| t == "Account") {
+                        const RULES: [&str; 4] = ["manage_rules_view", "manage_rules_add", "manage_rules_edit", "manage_rules_delete"];
+                        let can = workflow_rights(call, me, None, Some(*aid), &RULES).await?;
+                        for (right, ok) in RULES.iter().zip(can) {
+                            state.insert((*right).into(), json!(ok));
+                        }
+                    }
+                }
                 Some(_) => {}
                 None => return Err(Fallback("jwts refresh workflow that isn't a string")),
             }
@@ -1853,6 +1985,36 @@ async fn refresh_for_user(
     };
     let environment = crate::dynamic_settings::rails_env(ctx.app.test_mode);
     Ok(Refreshed::Token(sj::encode_services_jwt(&Value::Object(payload), signing, encryption, Some(&environment))))
+}
+
+/// `context.grants_right?(user, right)` for each of `rights` on a course or
+/// an account, for the `scone` and `autopilot` workflows.
+async fn workflow_rights(
+    call: &Call,
+    me: i64,
+    course: Option<i64>,
+    account: Option<i64>,
+    rights: &[&'static str],
+) -> Result<Vec<bool>, Fallback> {
+    use canvas_policy::enrollment_facts::GroupScope;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: course.map(CourseId).into_iter().collect(),
+        accounts: account.map(AccountId).into_iter().collect(),
+        ..Default::default()
+    };
+    let mut perm = crate::routes::courses::Perm::load(call, &scope).await?;
+    perm.ask(|p| {
+        rights
+            .iter()
+            .map(|r| match (course, account) {
+                (Some(c), _) => p.grants(&p.facts.courses[&CourseId(c)], Some(UserId(me)), r),
+                (_, Some(a)) => p.grants(p.account(AccountId(a)), Some(UserId(me)), r),
+                _ => false,
+            })
+            .collect::<Vec<bool>>()
+    })
+    .await
 }
 
 /// `Object#present?` for a JSON value.
