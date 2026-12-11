@@ -3932,7 +3932,7 @@ async fn inbox_comment_nodes(
             Value::Null
         } else {
             match c.author_id.and_then(|a| authors.get(&a)) {
-                Some(u) => super::ops_inbox_outcomes::inbox_user_json(u, origin, root, can_add_pronouns, true)?,
+                Some(u) => super::ops_inbox_outcomes::inbox_user_json(req, u, origin, root, can_add_pronouns, true).await?,
                 None => Value::Null,
             }
         };

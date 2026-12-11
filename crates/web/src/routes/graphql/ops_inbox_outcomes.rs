@@ -2384,7 +2384,8 @@ fn user_pronouns_val(u: &UserBrief, can_add_pronouns: bool) -> Value {
 }
 
 /// `AvatarHelper.avatar_url_for_user(user, request, root_account:, use_fallback: false)`.
-fn user_avatar_url_no_fallback(
+async fn user_avatar_url_no_fallback(
+    req: &GqlRequest,
     u: &UserBrief,
     origin: &str,
     root: &AccountBrief,
@@ -2409,7 +2410,7 @@ fn user_avatar_url_no_fallback(
                 u.avatar_image_source.as_deref(),
                 Some("attachment" | "external")
             ) {
-                return Err(Fallback("graphql: custom attachment/external user avatar"));
+                return resolved_user_avatar(req, u, root, setting).await;
             }
             url = Some(img.to_string());
         }
@@ -2418,7 +2419,7 @@ fn user_avatar_url_no_fallback(
         && setting == "enabled"
         && u.avatar_image_source.as_deref() == Some("gravatar")
     {
-        return Err(Fallback("graphql: gravatar user avatar"));
+        return resolved_user_avatar(req, u, root, setting).await;
     }
     match url {
         None => Ok(Value::Null),
@@ -2428,7 +2429,48 @@ fn user_avatar_url_no_fallback(
     }
 }
 
-pub(super) fn inbox_user_json(
+/// A custom (attachment/external) or Gravatar avatar through
+/// `ops_people::resolve_avatar_url` (`use_fallback: false`).
+async fn resolved_user_avatar(
+    req: &GqlRequest,
+    u: &UserBrief,
+    root: &AccountBrief,
+    setting: &str,
+) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let email = if u.avatar_image_source.as_deref() == Some("gravatar") {
+        canvas_db::graphql_people::primary_emails_for_users(pool, &[u.id])
+            .await
+            .map_err(super::raised::db_err)?
+            .remove(&u.id)
+    } else {
+        None
+    };
+    let file_assoc = if matches!(u.avatar_image_source.as_deref(), Some("attachment" | "external")) {
+        let env = super::flag_env(&req.call).await?;
+        let target = canvas_flags::Target::account(&env, root.id).await.map_err(super::raised::db_err)?;
+        env.feature_enabled(&target, "file_association_access").await.unwrap_or(false)
+    } else {
+        false
+    };
+    let url = super::ops_people::resolve_avatar_url(
+        req,
+        u.id,
+        u.avatar_image_url.as_deref(),
+        u.avatar_image_source.as_deref(),
+        u.avatar_state.as_deref(),
+        true,
+        setting,
+        false,
+        email.as_deref(),
+        file_assoc,
+    )
+    .await?;
+    Ok(url.map_or(Value::Null, Value::String))
+}
+
+pub(super) async fn inbox_user_json(
+    req: &GqlRequest,
     u: &UserBrief,
     origin: &str,
     root: &AccountBrief,
@@ -2440,7 +2482,7 @@ pub(super) fn inbox_user_json(
     m.insert("id".into(), Value::String(encode_relay_id("User", u.id)));
     m.insert(
         "avatarUrl".into(),
-        user_avatar_url_no_fallback(u, origin, root)?,
+        user_avatar_url_no_fallback(req, u, origin, root).await?,
     );
     m.insert("pronouns".into(), user_pronouns_val(u, can_add_pronouns));
     m.insert("name".into(), opt_str(u.name.clone()));
@@ -2449,7 +2491,8 @@ pub(super) fn inbox_user_json(
     Ok(Value::Object(m))
 }
 
-pub(super) fn inbox_participant_json(
+pub(super) async fn inbox_participant_json(
+    req: &GqlRequest,
     cp_id: i64,
     label: Option<&str>,
     workflow_state: &str,
@@ -2467,7 +2510,7 @@ pub(super) fn inbox_participant_json(
     );
     m.insert("label".into(), opt_str(label.map(str::to_string)));
     let user_val = match user {
-        Some(u) => inbox_user_json(u, origin, root, can_add_pronouns, apollo)?,
+        Some(u) => inbox_user_json(req, u, origin, root, can_add_pronouns, apollo).await?,
         None => Value::Null,
     };
     m.insert("user".into(), user_val);
@@ -3119,7 +3162,7 @@ pub(super) async fn build_message_nodes(
         );
         mm.insert("attachments".into(), Value::Array(vec![]));
         let author_v = match m.author_id.and_then(|aid| user_map.get(&aid)) {
-            Some(u) => inbox_user_json(u, origin, root, can_add_pronouns, apollo)?,
+            Some(u) => inbox_user_json(req, u, origin, root, can_add_pronouns, apollo).await?,
             None => Value::Null,
         };
         mm.insert("author".into(), author_v);
@@ -3129,7 +3172,7 @@ pub(super) async fn build_message_nodes(
         let mut recip_vals = Vec::new();
         if cmps.len() == 1 {
             if let Some(u) = user_map.get(&cmps[0]) {
-                recip_vals.push(inbox_user_json(u, origin, root, can_add_pronouns, apollo)?);
+                recip_vals.push(inbox_user_json(req, u, origin, root, can_add_pronouns, apollo).await?);
             }
         } else {
             for &uid in cmps {
@@ -3137,7 +3180,7 @@ pub(super) async fn build_message_nodes(
                     continue;
                 }
                 if let Some(u) = user_map.get(&uid) {
-                    recip_vals.push(inbox_user_json(u, origin, root, can_add_pronouns, apollo)?);
+                    recip_vals.push(inbox_user_json(req, u, origin, root, can_add_pronouns, apollo).await?);
                 }
             }
         }
@@ -3214,6 +3257,7 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
     let mut part_nodes = Vec::with_capacity(p_page.edges.len());
     for (_, p) in &p_page.edges {
         part_nodes.push(inbox_participant_json(
+            req,
             p.id,
             p.label.as_deref(),
             &p.workflow_state,
@@ -3222,7 +3266,8 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
             &root,
             can_add_pronouns,
             apollo,
-        )?);
+        )
+        .await?);
     }
     let mut parts_conn = Map::new();
     parts_conn.insert("nodes".into(), Value::Array(part_nodes));
@@ -3640,6 +3685,7 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
         let mut nodes = Vec::with_capacity(updated_cps.len());
         for cp in &updated_cps {
             nodes.push(inbox_participant_json(
+                req,
                 cp.id,
                 cp.label.as_deref(),
                 &cp.workflow_state,
@@ -3648,7 +3694,8 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
                 &root,
                 can_add_pronouns,
                 apollo,
-            )?);
+            )
+            .await?);
         }
         payload.insert("conversationParticipants".into(), Value::Array(nodes));
     }
