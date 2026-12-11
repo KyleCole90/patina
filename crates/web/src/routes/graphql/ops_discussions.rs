@@ -526,6 +526,7 @@ struct AttachmentAdminRights {
 }
 
 async fn compute_attachment_blocked(
+    req: &GqlRequest,
     pool: &canvas_db::PgPool,
     att: &ddb::AttachmentFullRow,
     ctx: &ResolvedContext,
@@ -558,23 +559,82 @@ async fn compute_attachment_blocked(
             }
         }
     }
-    if locked {
-        if !known_ctx {
-            return Err(Fallback("graphql: discussion locked attachment"));
-        }
+    if locked && known_ctx {
         return Ok(true);
     }
-    if att.could_be_locked
-        && ddb::attachment_has_active_module_tags(pool, att.id)
-            .await
-            .map_err(db_err)?
+    if locked
+        || (att.could_be_locked
+            && ddb::attachment_has_active_module_tags(pool, att.id)
+                .await
+                .map_err(db_err)?)
     {
-        if !known_ctx {
-            return Err(Fallback("graphql: discussion locked attachment"));
-        }
-        return Err(Fallback("graphql: discussion module-locked attachment"));
+        // another context's `read_as_admin`, or a module lock
+        return attachment_locked_for_user(req, att.id, now).await;
     }
     Ok(false)
+}
+
+/// `Attachment#locked_for?(current_user, check_policies: true)` through the
+/// policy port; a module gated by prerequisites or sequential progress is
+/// decided from the user's progression, created as Rails creates it.
+async fn attachment_locked_for_user(req: &GqlRequest, att_id: i64, now: NaiveDateTime) -> Result<bool, Fallback> {
+    use canvas_policy::files_facts::{AttachmentLock, FilesScope, load_files};
+    let pool = req.call.ctx.app.db.default_pool();
+    let viewer = Some(UserId(req.user_id));
+    let scope = FilesScope { attachments: vec![att_id], users: vec![UserId(req.user_id)], ..FilesScope::default() };
+    let mut facts = load_files(pool, &scope).await.map_err(db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let mut resolved = false;
+    loop {
+        let lock = flags
+            .settle(&env, |f| {
+                let p = Policy::new(&facts, f, now);
+                facts.files.attachments.get(&att_id).and_then(|a| p.attachment_locked_for(a, viewer, true))
+            })
+            .await
+            .map_err(db_err)?;
+        match lock {
+            Some(AttachmentLock::ContextModule { complex: true, .. }) if !resolved => {
+                resolved = true;
+                let tags = facts.files.attachment_module_tags.get(&att_id).cloned().unwrap_or_default();
+                // `context_module_tags.all? { locked_for? }`: course by course, stopping at an open tag
+                let mut locks = HashMap::new();
+                let mut courses: Vec<i64> = Vec::new();
+                for t in &tags {
+                    if !courses.contains(&t.course_id.0) {
+                        courses.push(t.course_id.0);
+                    }
+                }
+                for cid in courses {
+                    let items: Vec<crate::routes::modules::progression::ItemTag> = tags
+                        .iter()
+                        .filter(|t| t.course_id.0 == cid)
+                        .map(|t| crate::routes::modules::progression::ItemTag {
+                            tag_id: t.tag_id,
+                            context_module_id: t.module_id,
+                            position: t.position,
+                        })
+                        .collect();
+                    let got = crate::routes::modules::progression::gated_tag_locks_including_pending(
+                        &req.call.ctx,
+                        cid,
+                        req.user_id,
+                        &items,
+                        false,
+                    )
+                    .await?;
+                    let open = got.values().any(|l| !l);
+                    locks.extend(got);
+                    if open {
+                        break;
+                    }
+                }
+                facts.files.gated_tag_locks = locks;
+            }
+            lock => return Ok(lock.is_some()),
+        }
+    }
 }
 
 fn build_file_url_value(
@@ -695,17 +755,11 @@ pub(super) async fn resolve_topic_context(
     }
 }
 
-fn module_has_no_prereqs(prereqs: Option<&str>) -> bool {
-    match prereqs.map(str::trim) {
-        None | Some("") | Some("[]") | Some("--- []") => true,
-        _ => false,
-    }
-}
-
 /// Evaluates `DiscussionTopic#low_level_locked_for?(user, check_policies: true)` for
 /// English / UTC courses. Uses `canvas_policy::Policy::topic_overridden_dates`
-/// when provided; falls back only on module prerequisite/sequential-progression locks.
+/// when provided; module locks come from the user's progressions.
 async fn compute_topic_lock_info(
+    req: &GqlRequest,
     pool: &canvas_db::PgPool,
     topic: &ddb::DiscussionTopicFullRow,
     root_topic: Option<&ddb::DiscussionTopicFullRow>,
@@ -755,40 +809,60 @@ async fn compute_topic_lock_info(
         let tags = ddb::topic_module_tags_for_lock(pool, topic.id)
             .await
             .map_err(db_err)?;
-        if !tags.is_empty() {
-            // `locked_by_module_item?` only locks if ALL tags are locked.
-            let any_definitely_unlocked = tags.iter().any(|t| {
-                t.workflow_state != "unpublished"
-                    && t.unlock_at.is_none_or(|u| u <= now)
-                    && module_has_no_prereqs(t.prerequisites.as_deref())
-                    && !t.require_sequential_progress.unwrap_or(false)
-            });
-            if !any_definitely_unlocked {
-                let all_unpublished = tags.iter().all(|t| t.workflow_state == "unpublished");
-                let all_time_locked = tags.iter().all(|t| {
-                    t.workflow_state != "unpublished" && t.unlock_at.is_some_and(|u| u > now)
-                });
-                if all_unpublished || all_time_locked {
-                    let first = &tags[0];
-                    return Ok(Some(LockInfo {
-                        asset_string,
-                        unlock_at: None,
-                        lock_at: None,
-                        can_view: None,
-                        context_module: Some(ContextModuleLock {
-                            id: first.module_id,
-                            name: first.module_name.clone(),
-                            context_type: first.context_type.clone(),
-                            context_id: first.context_id,
-                            workflow_state: first.workflow_state.clone(),
-                            unlock_at: first.unlock_at,
-                        }),
-                        manually_locked: None,
-                        missing_permission: None,
-                    }));
+        // `locked_by_module_item?`: every tag's module `locked_for?(user)`, in
+        // tag order, stopping at the first open one (an unpublished module
+        // locks; the others answer from the user's progression)
+        let all_locked = !tags.is_empty() && {
+            let mut open = false;
+            let mut courses: Vec<i64> = Vec::new();
+            for t in &tags {
+                if !courses.contains(&t.context_id) {
+                    courses.push(t.context_id);
                 }
-                return Err(Fallback("graphql: GetDiscussionQuery module-locked topic"));
             }
+            for cid in courses {
+                let items: Vec<crate::routes::modules::progression::ItemTag> = tags
+                    .iter()
+                    .filter(|t| t.context_id == cid)
+                    .map(|t| crate::routes::modules::progression::ItemTag {
+                        tag_id: t.tag_id,
+                        context_module_id: t.module_id,
+                        position: t.position,
+                    })
+                    .collect();
+                let locks = crate::routes::modules::progression::gated_tag_locks_including_pending(
+                    &req.call.ctx,
+                    cid,
+                    req.user_id,
+                    &items,
+                    false,
+                )
+                .await?;
+                if locks.values().any(|l| !l) {
+                    open = true;
+                    break;
+                }
+            }
+            !open
+        };
+        if all_locked {
+            let first = &tags[0];
+            return Ok(Some(LockInfo {
+                asset_string,
+                unlock_at: None,
+                lock_at: None,
+                can_view: None,
+                context_module: Some(ContextModuleLock {
+                    id: first.module_id,
+                    name: first.module_name.clone(),
+                    context_type: first.context_type.clone(),
+                    context_id: first.context_id,
+                    workflow_state: first.workflow_state.clone(),
+                    unlock_at: first.unlock_at,
+                }),
+                manually_locked: None,
+                missing_permission: None,
+            }));
         }
     }
     if topic.locked {
@@ -804,6 +878,7 @@ async fn compute_topic_lock_info(
     }
     if let Some(rt) = root_topic {
         return Box::pin(compute_topic_lock_info(
+            req,
             pool,
             rt,
             None,
@@ -870,8 +945,9 @@ fn topic_lock_explanation_utc(
             )
         } else {
             let esc_name = html_escape_lock(name);
+            // the `wrapper:` translation escapes the whole sentence
             format!(
-                "This topic is part of the module <b>{esc_name}</b> and hasn't been unlocked yet."
+                "This topic is part of the module <b>{esc_name}</b> and hasn&#39;t been unlocked yet."
             )
         };
         if let Some(cid) = course_id {
@@ -1344,7 +1420,7 @@ async fn load_entry_serializer_context(
         .map_err(db_err)?;
     let mut attachment_blocked = HashMap::with_capacity(attachments.len());
     for (aid, att) in &attachments {
-        let blocked = compute_attachment_blocked(pool, att, ctx, att_rights, now).await?;
+        let blocked = compute_attachment_blocked(req, pool, att, ctx, att_rights, now).await?;
         attachment_blocked.insert(*aid, blocked);
     }
     let entry_participants = ddb::entry_participants_for_user(pool, &entry_ids, user_id)
@@ -2403,6 +2479,7 @@ pub(super) async fn discussion_node(
 
     // Evaluate `DiscussionTopic#locked_for?(current_user, check_policies: true)`.
     let lock_info = compute_topic_lock_info(
+        req,
         pool,
         &topic,
         root_topic.as_ref(),
@@ -2414,6 +2491,13 @@ pub(super) async fn discussion_node(
         now,
     )
     .await?;
+    // the policy's `low_level_locked_for?` has no module facts: a module lock
+    // found above denies the rights that need an unlocked topic
+    if lock_info.as_ref().is_some_and(|li| li.context_module.is_some()) {
+        if let Some(dt) = facts.coursework.discussion_topics.get_mut(&topic.id) {
+            dt.locked = true;
+        }
+    }
     let available_for_user = lock_info.as_ref().is_none_or(|li| li.unlock_at.is_none());
     let lock_information_str = lock_info
         .as_ref()
@@ -3295,6 +3379,7 @@ pub(super) async fn discussion_node(
                 topic_unread_count as i32,
                 default_sub,
                 topic.summary_enabled,
+                req.call.ctx.clock.now_naive(),
             )
             .await
             .map_err(crate::api::Fallback::after_write)?
@@ -3898,6 +3983,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     }
 
     let lock_info = compute_topic_lock_info(
+        req,
         pool,
         &topic,
         root_topic.as_ref(),
@@ -4021,7 +4107,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
             .await
             .map_err(db_err)?;
         if let Some(att) = atts.get(&aid) {
-            let blocked = compute_attachment_blocked(pool, att, &ctx, &att_rights, now).await?;
+            let blocked = compute_attachment_blocked(req, pool, att, &ctx, &att_rights, now).await?;
             let url =
                 build_file_url_value(att, blocked, &req.call.origin, !disable_uuid_verifier, None);
             let ur_val = if let Some(ur_id) = att.usage_rights_id {
@@ -5559,6 +5645,7 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
                                 unread_cnt as i32,
                                 default_sub,
                                 topic.summary_enabled,
+                                req.call.ctx.clock.now_naive(),
                             )
                             .await
                             .map_err(crate::api::Fallback::after_write)?

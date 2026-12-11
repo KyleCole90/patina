@@ -324,6 +324,8 @@ pub struct AssignmentOverrideFullRow {
 
 #[derive(Clone, Debug, FromRow)]
 pub struct TopicModuleTagLockRow {
+    pub tag_id: i64,
+    pub position: Option<i32>,
     pub module_id: i64,
     pub module_name: Option<String>,
     pub context_type: String,
@@ -692,12 +694,13 @@ pub async fn insert_default_topic_participant(
     unread_entry_count: i32,
     subscribed: bool,
     summary_enabled: bool,
+    now: NaiveDateTime,
 ) -> Result<TopicParticipantFullRow, sqlx::Error> {
     sqlx::query_as(
         "INSERT INTO public.discussion_topic_participants \
            (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
             root_account_id, sort_order, summary_enabled, created_at, updated_at) \
-         VALUES ($1, $2, $3, 'unread', $4, $5, 'inherit', $6, NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC') \
+         VALUES ($1, $2, $3, 'unread', $4, $5, 'inherit', $6, $7, $7) \
          ON CONFLICT (discussion_topic_id, user_id) DO UPDATE SET updated_at = public.discussion_topic_participants.updated_at \
          RETURNING id, discussion_topic_id, user_id, unread_entry_count, workflow_state, \
                    subscribed, root_account_id, sort_order, expanded, summary_enabled, \
@@ -709,6 +712,7 @@ pub async fn insert_default_topic_participant(
     .bind(subscribed)
     .bind(root_account_id)
     .bind(summary_enabled)
+    .bind(now)
     .fetch_one(pool)
     .await
 }
@@ -1442,7 +1446,7 @@ pub async fn topic_module_tags_for_lock(
     topic_id: i64,
 ) -> Result<Vec<TopicModuleTagLockRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT cm.id AS module_id, cm.name AS module_name, \
+        "SELECT ct.id AS tag_id, ct.position, cm.id AS module_id, cm.name AS module_name, \
                 cm.context_type, cm.context_id, cm.workflow_state, \
                 cm.unlock_at, cm.prerequisites, cm.require_sequential_progress \
          FROM public.content_tags ct \
