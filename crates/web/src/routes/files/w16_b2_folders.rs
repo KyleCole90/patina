@@ -100,14 +100,13 @@ pub(super) async fn web_folders_index(
             fdb::find_user(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             call.ctx.domain_root_account.id
         }
-        "Account" => {
+        _ => {
             let a = fdb::find_account(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             match a.root_account_id {
                 Some(r) if r % 10_000_000_000_000 != 0 => r,
                 _ => a.id,
             }
         }
-        _ => return Err(Fallback("folders#index ctx")),
     };
     let mut scope = FilesScope::default();
     if let Some(uid) = viewer {
@@ -117,8 +116,7 @@ pub(super) async fn web_folders_index(
         "Course" => { scope.courses.push(CourseId(cid)); super::FileContext::Course(CourseId(cid)) }
         "Group" => { scope.groups.push(cid); super::FileContext::Group(cid) }
         "User" => { scope.users.push(UserId(cid)); super::FileContext::User(UserId(cid)) }
-        "Account" => { scope.accounts.push(AccountId(cid)); super::FileContext::Account(AccountId(cid)) }
-        _ => return Err(Fallback("folders#index ctx")),
+        _ => { scope.accounts.push(AccountId(cid)); super::FileContext::Account(AccountId(cid)) }
     };
     let mut perm = FilePerm::load(&call, scope).await?;
     let can_read = perm
@@ -169,12 +167,8 @@ pub(super) async fn web_folder_destroy(
     let cid = parse_numeric_id(&raw_cid)?;
     let fid = parse_numeric_id(&raw_fid)?;
     let pool = call.ctx.app.db.default_pool();
-    let Some(folder) = fdb::active_folder_in_context(pool, ctx_type, cid, fid).await? else {
-        // `Folder.find(params[:id])`, in any context or state
-        if fdb::folder_by_id(pool, fid).await?.is_none() {
-            return Err(in_context_nf(ctx_type, cid));
-        }
-        return Err(Fallback("folders#destroy not found"));
+    let Some(folder) = fdb::folder_by_id(pool, fid).await? else {
+        return Err(in_context_nf(ctx_type, cid));
     };
     let mut perm = FilePerm::load(
         &call,
@@ -254,7 +248,18 @@ pub(super) async fn web_folder_create(
     if ptext("source_folder_id").is_some() {
         return Err(Fallback("folders#create source_folder_id"));
     }
-    if fparams.contains_key("folder_id") || fparams.contains_key("parent_folder_path") {
+    let has_folder_id = ptext("folder_id").is_some();
+    let has_parent_id = ptext("parent_folder_id").is_some();
+    let has_parent_path = fparams.get("parent_folder_path").and_then(|v| v.text()).is_some();
+    if (has_folder_id && (has_parent_path || has_parent_id)) || (has_parent_path && has_parent_id) {
+        let mut res = call.enc.render(
+            axum::http::StatusCode::BAD_REQUEST,
+            json!({ "message": "Can't set folder path and folder id" }),
+        );
+        apply_cache_buster(&mut res, xhr);
+        return Ok(res);
+    }
+    if has_folder_id || has_parent_path {
         return Err(Fallback("folders#create folder_id or parent_folder_path"));
     }
     let root_account_id = match ctx_type {
@@ -264,14 +269,13 @@ pub(super) async fn web_folder_create(
             fdb::find_user(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             call.ctx.domain_root_account.id
         }
-        "Account" => {
+        _ => {
             let a = fdb::find_account(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             match a.root_account_id {
                 Some(r) if r % 10_000_000_000_000 != 0 => r,
                 _ => a.id,
             }
         }
-        _ => return Err(Fallback("folders#create ctx")),
     };
     // `@context.folders.active.find_by(id: parent_folder_id)` answers its
     // 404 before any `authorized_action`
@@ -296,8 +300,7 @@ pub(super) async fn web_folder_create(
         "Course" => { scope.courses.push(CourseId(cid)); super::FileContext::Course(CourseId(cid)) }
         "Group" => { scope.groups.push(cid); super::FileContext::Group(cid) }
         "User" => { scope.users.push(UserId(cid)); super::FileContext::User(UserId(cid)) }
-        "Account" => { scope.accounts.push(AccountId(cid)); super::FileContext::Account(AccountId(cid)) }
-        _ => return Err(Fallback("folders#create ctx")),
+        _ => { scope.accounts.push(AccountId(cid)); super::FileContext::Account(AccountId(cid)) }
     };
     let mut perm = FilePerm::load(&call, scope).await?;
     if !perm.ask(|p| p.file_context_grants(fctx, Some(UserId(me)), "manage_files_add")).await? {
@@ -349,13 +352,11 @@ pub(super) async fn web_folder_update(
     let cid = parse_numeric_id(&raw_cid)?;
     let fid = parse_numeric_id(&raw_fid)?;
     let pool = call.ctx.app.db.default_pool();
-    let Some(folder) = fdb::active_folder_in_context(pool, ctx_type, cid, fid).await? else {
-        // `@context.folders.find(params[:id])`, in any state
-        let any = fdb::folder_by_id(pool, fid).await?;
-        if !any.is_some_and(|f| f.context_type == ctx_type && f.context_id == cid) {
-            return Err(in_context_nf(ctx_type, cid));
-        }
-        return Err(Fallback("folders#update deleted folder"));
+    let Some(folder) = fdb::folder_by_id(pool, fid)
+        .await?
+        .filter(|f| f.context_type == ctx_type && f.context_id == cid)
+    else {
+        return Err(in_context_nf(ctx_type, cid));
     };
     let mut perm = FilePerm::load(&call, FilesScope { folders: vec![folder.id], ..FilesScope::default() }).await?;
     if !perm.ask(|p| p.grants(&p.facts.files.folders[&folder.id], Some(UserId(me)), "update")).await? {

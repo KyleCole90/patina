@@ -70,8 +70,9 @@ pub(super) async fn clear_file_session(State(app): State<AppState>, mut req: Req
             }
             // `set_response_headers`
             let host = call.ctx.test_host.clone().unwrap_or_else(|| "localhost".into());
-            let csp = HeaderValue::from_str(&format!("frame-ancestors 'self' {host};")).map_err(|_| Fallback("header value"))?;
-            h.insert(header::CONTENT_SECURITY_POLICY, csp);
+            if let Ok(csp) = HeaderValue::from_str(&format!("frame-ancestors 'self' {host};")) {
+                h.insert(header::CONTENT_SECURITY_POLICY, csp);
+            }
         }
         // the headers Rails puts on every response
         for (k, v) in [
@@ -88,10 +89,15 @@ pub(super) async fn clear_file_session(State(app): State<AppState>, mut req: Req
             h.insert("x-canvas-user-id", HeaderValue::from(shard * 10_000_000_000_000 + l.user.id));
         }
         h.append(header::SET_COOKIE, session.to_set_cookie(key, now));
-        let log = HeaderValue::from_str(&crate::session::log_session_id_cookie(&sid)).map_err(|_| Fallback("session cookie"))?;
-        h.append(header::SET_COOKIE, log);
+        h.append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&crate::session::log_session_id_cookie(&sid)).expect("ASCII session cookie"),
+        );
         let masked = canvas_core::csrf::mask(&call.ctx.csrf.token, crate::routes::auth::crypto::random_bytes::<{ canvas_core::csrf::TOKEN_LEN }>());
-        h.append(header::SET_COOKIE, HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).map_err(|_| Fallback("csrf cookie"))?);
+        h.append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).expect("ASCII csrf cookie"),
+        );
         Ok(res)
     })
     .await

@@ -77,11 +77,10 @@ pub(super) async fn web_files_images(
             scope.users.push(UserId(cid));
             FileContext::User(UserId(cid))
         }
-        "Account" => {
+        _ => {
             scope.accounts.push(AccountId(cid));
             FileContext::Account(AccountId(cid))
         }
-        _ => return Err(Fallback("files#images ctx")),
     };
     let mut perm = FilePerm::load(&call, scope).await?;
     let (can_read, has_granular, faa) = perm
@@ -195,13 +194,31 @@ pub(super) async fn web_file_destroy(
     }
     let id = parse_numeric_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
-    let Some(att) = fdb::attachment_by_id(pool, id).await? else {
-        return Err(Fallback("files#destroy not found HTML"));
+    let nf = |ctx: Option<(&'static str, i64)>| {
+        Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            ctx,
+            tab: Some("files"),
+            ..Default::default()
+        })
     };
-    if let Some((k, ref raw_c)) = ctx_spec {
-        let cid = parse_numeric_id(raw_c)?;
-        if att.context_type.as_deref() != Some(k) || att.context_id != Some(cid) {
-            return Err(Fallback("files#destroy wrong context"));
+    let parsed_ctx = match &ctx_spec {
+        Some((k, raw_c)) => Some((*k, parse_numeric_id(raw_c)?)),
+        None => None,
+    };
+    let Some(att) = fdb::attachment_by_id(pool, id).await? else {
+        return Err(nf(parsed_ctx));
+    };
+    if !wants_json {
+        if let Some((k, cid)) = parsed_ctx {
+            let exists = match k {
+                "Course" => fdb::find_course(pool, cid).await?.is_some(),
+                "Group" => fdb::find_group(pool, cid).await?.is_some(),
+                "User" => fdb::find_user(pool, cid).await?.is_some(),
+                _ => fdb::find_account(pool, cid).await?.is_some(),
+            };
+            if !exists {
+                return Err(Fallback::NOT_FOUND);
+            }
         }
     }
     let mut perm = FilePerm::load(
@@ -294,21 +311,33 @@ pub(super) async fn web_file_update(
     };
     let id = parse_numeric_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
-    let Some(att) = fdb::attachment_by_id(pool, id).await? else {
-        return Err(Fallback("files#update not found"));
+    let nf = |ctx: Option<(&'static str, i64)>| {
+        Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            ctx,
+            tab: Some("files"),
+            ..Default::default()
+        })
     };
-    let (ct, cid) = match &ctx_spec {
-        Some((k, raw_c)) => {
-            let cid = parse_numeric_id(raw_c)?;
-            if att.context_type.as_deref() != Some(*k) || att.context_id != Some(cid) {
-                return Err(Fallback("files#update wrong context"));
+    let parsed_ctx = match &ctx_spec {
+        Some((k, raw_c)) => Some((*k, parse_numeric_id(raw_c)?)),
+        None => None,
+    };
+    let Some(att) = fdb::attachment_by_id(pool, id).await? else {
+        return Err(nf(parsed_ctx));
+    };
+    let (ct, cid) = match parsed_ctx {
+        Some((k, cid)) => {
+            if att.context_type.as_deref() != Some(k) || att.context_id != Some(cid) {
+                return Err(nf(Some((k, cid))));
             }
-            (*k, cid)
+            (k, cid)
         }
-        None => (
-            att.context_type.as_deref().ok_or(Fallback("files#update bare no ctx"))?,
-            att.context_id.ok_or(Fallback("files#update bare no cid"))?,
-        ),
+        None => {
+            let (Some(ct), Some(cid)) = (att.context_type.as_deref(), att.context_id) else {
+                return Err(nf(None));
+            };
+            (ct, cid)
+        }
     };
     let aparams = match call.params.value("attachment") {
         Some(crate::api::Param::Hash(h)) => h,

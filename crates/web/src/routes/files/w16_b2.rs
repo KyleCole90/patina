@@ -60,9 +60,7 @@ async fn image_thumbnail_action(
     raw_id: String,
     uuid: Option<String>,
 ) -> Result<Response, Fallback> {
-    if call.params.get("verifier").is_some() {
-        return Err(Fallback("files#image_thumbnail verifier"));
-    }
+    let verifier = call.params.get("verifier").filter(|s| !s.is_empty());
     let pool = call.ctx.app.db.default_pool();
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let now = call.ctx.clock.now_naive();
@@ -94,7 +92,7 @@ async fn image_thumbnail_action(
                     &mut perm,
                     att,
                     viewer,
-                    None,
+                    verifier,
                     None,
                     "download",
                     domain_root,
@@ -178,10 +176,10 @@ async fn show_thumbnail_action(
         return Err(not_found());
     };
     let Some(parent_id) = thumb.parent_id else {
-        return Err(Fallback("files#show_thumbnail orphan"));
+        return Err(not_found());
     };
     let Some(att) = fdb::attachment_by_id(pool, parent_id).await? else {
-        return Err(Fallback("files#show_thumbnail parent missing"));
+        return Err(not_found());
     };
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let root_acc = AccountId(att.root_account_id.unwrap_or(domain_root.0));
@@ -268,13 +266,21 @@ pub(super) async fn context_inline_view(
         super::apply_limited_cors(res.headers_mut(), origin.as_ref());
         return Ok(res);
     }
-    if fdb::attachment_has_module_tags(pool, att.id).await? {
-        return Err(Fallback("files#inline_view module tag action"));
-    }
+    let has_module_tags = fdb::attachment_has_module_tags(pool, att.id).await?;
     if canvas_db::settings::plugin_setting(pool, "asset_user_access_logs").await?.is_some() {
         return Err(Fallback("asset_user_access_logs plugin"));
     }
     if let Some(uid) = viewer {
+        if has_module_tags && ctx_type == "Course" {
+            crate::routes::discussions::module_action::context_module_action(
+                &call.ctx,
+                cid,
+                uid,
+                &[("Attachment", att.id)],
+                crate::routes::discussions::module_action::ModuleAction::Read,
+            )
+            .await?;
+        }
         match ctx_type {
             "Course" => {
                 if let Some(c) = canvas_db::page_env_store::course_env(pool, cid).await? {
@@ -290,7 +296,23 @@ pub(super) async fn context_inline_view(
                     pool, uid, att.id, att.display_name.as_deref(), att.root_account_id, now,
                 ).await?;
             }
-            _ => return Err(Fallback("files#inline_view group/account asset_access log")),
+            _ => {
+                let root_acc = att.root_account_id.unwrap_or(domain_root.0);
+                canvas_db::groups_collab_store::log_asset_access(
+                    pool,
+                    uid,
+                    ctx_type,
+                    cid,
+                    root_acc,
+                    &format!("attachment_{}", att.id),
+                    "files",
+                    "files",
+                    att.display_name.as_deref(),
+                    None,
+                    now,
+                )
+                .await?;
+            }
         }
     }
     let mut res = call.json(json!({ "ok": true }));
@@ -341,8 +363,7 @@ pub(super) async fn web_folder_show_html_redirect(
         "Course" => format!("/courses/{cid}"),
         "Group" => format!("/groups/{cid}"),
         "User" => format!("/users/{cid}"),
-        "Account" => format!("/accounts/{cid}"),
-        _ => return Err(Fallback("folders#show ctx")),
+        _ => format!("/accounts/{cid}"),
     };
     let mut res = crate::redirect::found(&format!("{}{prefix}/files?folder_id={}", call.origin, folder.id));
     apply_cache_buster(&mut res, xhr);

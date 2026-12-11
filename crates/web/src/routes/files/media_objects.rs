@@ -304,15 +304,35 @@ async fn index_action(
         }
     };
 
+    let sort_created = call.params.get("sort") == Some("created_at");
+    if let Some(s) = call.params.get("sort") {
+        if !matches!(s, "title" | "created_at") {
+            return Err(Fallback("media_objects index custom sort"));
+        }
+    }
+    let desc = call.params.get("order") == Some("desc");
+    let search = call.params.get("search_term");
+    let exclude = params_str_list(&call.params, "exclude");
+
     let media_ids: Vec<String> = match scope {
         IndexScope::User => {
             let atts = mdb::list_context_media_attachments(pool, "User", me).await?;
             atts.into_iter().filter_map(|a| a.media_entry_id).collect()
         }
         IndexScope::Course | IndexScope::Group => {
-            let Some(root_fid) = mdb::find_root_folder_id(pool, ctx_type, ctx_id).await? else {
-                // Rails creates or expects a root folder; if none exists, let Rails handle
-                return Err(Fallback("media_objects index missing root folder"));
+            let atts = mdb::list_context_media_attachments(pool, ctx_type, ctx_id).await?;
+            if !atts.is_empty() && !exclude.iter().any(|s| s == "sources") {
+                return Err(Fallback("media_object_api_json media_sources Kaltura"));
+            }
+            let root_fid = match mdb::find_root_folder_id(pool, ctx_type, ctx_id).await? {
+                Some(id) => id,
+                None => {
+                    let root_acc = match ctx_type {
+                        "Course" => fdb::find_course(pool, ctx_id).await?.map_or(domain_root.0, |c| c.root_account_id),
+                        _ => fdb::find_group(pool, ctx_id).await?.map_or(domain_root.0, |g| g.root_account_id),
+                    };
+                    fdb::get_or_create_root_folder(pool, ctx_type, ctx_id, root_acc, now).await?.id
+                }
             };
             let mut fperm = FilePerm::load(&call, FilesScope { folders: vec![root_fid], ..FilesScope::default() }).await?;
             let can_read = fperm
@@ -327,7 +347,6 @@ async fn index_action(
             if !can_read {
                 return Ok(unauthorized(&call));
             }
-            let atts = mdb::list_context_media_attachments(pool, ctx_type, ctx_id).await?;
             let mut ids = Vec::new();
             if !atts.is_empty() {
                 let att_ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
@@ -343,16 +362,6 @@ async fn index_action(
             ids
         }
     };
-
-    let sort_created = call.params.get("sort") == Some("created_at");
-    if let Some(s) = call.params.get("sort") {
-        if !matches!(s, "title" | "created_at") {
-            return Err(Fallback("media_objects index custom sort"));
-        }
-    }
-    let desc = call.params.get("order") == Some("desc");
-    let search = call.params.get("search_term");
-    let exclude = params_str_list(&call.params, "exclude");
 
     let all = mdb::list_media_objects_by_media_ids(pool, &media_ids, search, sort_created, desc).await?;
     let Some(page) = ApiPage::from_params(&call.params, all.len()) else {
@@ -380,24 +389,21 @@ pub(crate) async fn create_media_object(State(app): State<AppState>, req: Reques
     api::serve_json(app, req, create_media_object_action).await
 }
 
-fn permitted_viewer_restrictions(params: &api::Params) -> Result<Map<String, Value>, Fallback> {
+fn permitted_viewer_restrictions(params: &api::Params) -> Map<String, Value> {
     let mut out = Map::new();
-    match params.value("viewer_restrictions") {
-        None | Some(Param::Null) => {}
-        Some(Param::Hash(h)) => {
-            if let Some(v) = h.get("show_rolling_transcript") {
-                let b = match v {
-                    Param::Bool(b) => *b,
-                    Param::Str(s) => matches!(s.as_str(), "true" | "1" | "t" | "yes" | "on"),
-                    Param::Num(n) => n != "0",
-                    _ => return Err(Fallback("viewer_restrictions value shape")),
-                };
-                out.insert("show_rolling_transcript".into(), Value::Bool(b));
-            }
-        }
-        Some(_) => return Err(Fallback("viewer_restrictions param shape")),
+    if let Some(Param::Hash(h)) = params.value("viewer_restrictions")
+        && let Some(v) = h.get("show_rolling_transcript")
+    {
+        let b = match v {
+            Param::Bool(b) => *b,
+            Param::Str(s) => matches!(s.as_str(), "true" | "1" | "t" | "yes" | "on"),
+            Param::Num(n) => n != "0",
+            Param::Null => false,
+            _ => true,
+        };
+        out.insert("show_rolling_transcript".into(), Value::Bool(b));
     }
-    Ok(out)
+    out
 }
 
 async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
@@ -480,7 +486,7 @@ async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
     let rolling = env.feature_enabled(&target, "rce_asr_captioning_improvements").await?;
     let mut restrictions = Map::new();
     restrictions.insert("show_rolling_transcript".into(), Value::Bool(rolling));
-    for (k, v) in permitted_viewer_restrictions(&call.params)? {
+    for (k, v) in permitted_viewer_restrictions(&call.params) {
         restrictions.insert(k, v);
     }
     let restrictions_val = Value::Object(restrictions);
@@ -636,7 +642,7 @@ async fn update_action(
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    for (k, v) in permitted_viewer_restrictions(&call.params)? {
+    for (k, v) in permitted_viewer_restrictions(&call.params) {
         restrictions.insert(k, v);
     }
     let restrictions_json = Value::Object(restrictions).to_string();

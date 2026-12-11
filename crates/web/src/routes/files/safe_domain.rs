@@ -48,13 +48,10 @@ pub(super) fn safer_domain(call: &Call, account_files_domain: Option<&str>) -> R
 pub(super) enum SfCheck {
     /// No verifier, or Rails ignores it (`InvalidVerifier` / `JtiReused`).
     Ignore { fallback_url: Option<String> },
-    /// Expired verifier on the files domain -> `redirect_to_fallback_url`.
-    ExpiredOnFilesDomain(Option<String>),
 }
 
 /// `AccessVerifier.validate` before `check_file_access_flags` acts on it:
-/// handles expired verifiers on the files domain (`redirect_to_fallback_url`)
-/// and ignored JTI verifiers in test mode.
+/// handles invalid/expired/reused JTI verifiers in test mode.
 pub(super) fn check_sf_verifier(call: &Call) -> Result<SfCheck, Fallback> {
     let Some(token) = call.params.get("sf_verifier").filter(|t| !t.is_empty()) else {
         return Ok(SfCheck::Ignore { fallback_url: None });
@@ -63,9 +60,10 @@ pub(super) fn check_sf_verifier(call: &Call) -> Result<SfCheck, Fallback> {
         return Err(Fallback("safe files verifier"));
     }
     let key = crate::page::assets::get().map_err(Fallback)?.jwt_key.as_str();
-    // signed with a previous key, or not a JWT
-    let claims = crate::file_store::decode_jwt(token, &[key.to_string()], i64::MIN)
-        .ok_or(Fallback("safe files verifier signature"))?;
+    let Some(claims) = crate::file_store::decode_jwt(token, &[key.to_string()], i64::MIN) else {
+        // Invalid/unparseable verifier is ignored by `check_file_access_flags`
+        return Ok(SfCheck::Ignore { fallback_url: None });
+    };
     let fallback_url = claims
         .get("fallback_url")
         .and_then(Value::as_str)
@@ -92,13 +90,11 @@ pub(super) fn check_sf_verifier(call: &Call) -> Result<SfCheck, Fallback> {
 pub(super) async fn instfs_authenticated_url(
     call: &Call,
     att: &AttachmentRow,
+    instfs_uuid: &str,
     download: bool,
     fullpath: &str,
     sf_fallback_url: Option<&str>,
 ) -> Result<String, Fallback> {
-    let Some(instfs_uuid) = att.instfs_uuid.as_deref() else {
-        return Err(Fallback("instfs hosted file download"));
-    };
     if !call.ctx.app.test_mode {
         return Err(Fallback("instfs hosted file download"));
     }
@@ -232,11 +228,7 @@ pub(super) async fn safe_domain_file_url(call: &Call, u: SafeUrl<'_>) -> Result<
             if !u.download {
                 opts.push(("download", "1".into()));
             }
-            let folder = match u.att.folder_id {
-                Some(f) => fdb::folder_by_id(pool, f).await?.and_then(|f| f.full_name),
-                None => None,
-            }
-            .ok_or(Fallback("safe domain url without a folder"))?;
+            let folder = attachment_folder_path(pool, u.att).await?;
             let display = u.att.display_name.as_deref().unwrap_or_default();
             format!("/{kind}/{id}/files/{}/{}", u.att.id, escape_path(&format!("{folder}/{display}")))
         }
@@ -247,13 +239,22 @@ pub(super) async fn safe_domain_file_url(call: &Call, u: SafeUrl<'_>) -> Result<
     Ok(format!("{scheme}://{}{path}?{}", u.host, query.join("&")))
 }
 
+/// `Attachment#folder_path`: `folder.full_name`, else root folder name for the context.
+async fn attachment_folder_path(pool: &canvas_db::PgPool, att: &AttachmentRow) -> Result<String, Fallback> {
+    if let Some(f) = att.folder_id
+        && let Some(name) = fdb::folder_by_id(pool, f).await?.and_then(|f| f.full_name)
+    {
+        return Ok(name);
+    }
+    Ok(match att.context_type.as_deref() {
+        Some(ct @ ("Course" | "Group" | "User" | "Account")) => fdb::root_folder_name(ct).to_string(),
+        _ => String::new(),
+    })
+}
+
 /// `matches_full_display_path?(path) || matches_full_path?(path)`.
 pub(super) async fn matches_path(pool: &canvas_db::PgPool, att: &AttachmentRow, path: &str) -> Result<bool, Fallback> {
-    let folder = match att.folder_id {
-        Some(f) => fdb::folder_by_id(pool, f).await?.and_then(|f| f.full_name),
-        None => None,
-    }
-    .ok_or(Fallback("show_relative without a folder"))?;
+    let folder = attachment_folder_path(pool, att).await?;
     let same = |p: String| {
         let un = unescape(&p);
         p == path || un.as_deref() == Some(path) || p.eq_ignore_ascii_case(path) || un.is_some_and(|u| u.eq_ignore_ascii_case(path))
@@ -292,10 +293,12 @@ async fn safe_files_jti(call: &Call) -> Result<bool, Fallback> {
         domain_root_account_id: Some(call.ctx.domain_root_account.id),
         local: call.ctx.app.test_mode,
     };
-    let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(site_admin))
+    let Some(target) = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(site_admin))
         .await
         .map_err(crate::api::raised::db_err)?
-        .ok_or(Fallback("site admin deleted mid-request"))?;
+    else {
+        return Ok(false);
+    };
     env.feature_enabled(&target, "safe_files_jti").await.map_err(crate::api::raised::db_err)
 }
 

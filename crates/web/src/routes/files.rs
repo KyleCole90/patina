@@ -886,7 +886,7 @@ async fn resolve_context(
                 usage_rights_required: ur_req,
             }))
         }
-        _ => Err(Fallback("unknown file context kind")),
+        _ => Ok(Err(call.error(ApiError::NotFound))),
     }
 }
 
@@ -2145,7 +2145,7 @@ async fn folder_create_action(
             "Group" => "Group",
             "User" => "User",
             "Account" => "Account",
-            _ => return Err(Fallback("unsupported folder context")),
+            _ => return Ok(call.error(ApiError::NotFound)),
         };
         let rctx = match resolve_context(&call, kind, &pf.context_id.to_string()).await? {
             Ok(c) => c,
@@ -2610,7 +2610,7 @@ async fn folder_create_file(
             "Group" => "Group",
             "User" => "User",
             "Account" => "Account",
-            _ => return Err(Fallback("unsupported folder context")),
+            _ => return Ok(call.error(ApiError::NotFound)),
         };
         let rctx = match resolve_context(&call, kind, &folder.context_id.to_string()).await? {
             Ok(c) => c,
@@ -3429,10 +3429,13 @@ async fn file_show_action(
 
     // `params[:view] && @context.horizon_course?`: `context_module_action` and `"view": true`
     let mut horizon_view = false;
+    let mut horizon_module_course: Option<i64> = None;
     if call.params.has("view") && call.params.get("view").is_some_and(|v| !v.is_empty()) {
         if let Some(ref c) = rctx {
-            if c.context_type == "Course" && fdb::course_is_horizon(pool, c.context_id).await? {
-                let course = fdb::find_course(pool, c.context_id).await?.ok_or(Fallback("files api_show view=true"))?;
+            if c.context_type == "Course"
+                && fdb::course_is_horizon(pool, c.context_id).await?
+                && let Some(course) = fdb::find_course(pool, c.context_id).await?
+            {
                 let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
                 let env = Env {
                     pool,
@@ -3441,16 +3444,20 @@ async fn file_show_action(
                     domain_root_account_id: Some(call.ctx.domain_root_account.id),
                     local: call.ctx.app.test_mode,
                 };
-                let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(course.account_id))
-                    .await
-                    .map_err(crate::api::raised::db_err)?
-                    .ok_or(Fallback("files api_show view=true"))?;
-                horizon_view = env
-                    .feature_enabled(&target, "horizon_course_setting")
-                    .await
-                    .map_err(crate::api::raised::db_err)?;
-                if horizon_view && call.ctx.login.is_some() && fdb::attachment_has_module_tags(pool, att.id).await? {
-                    return Err(Fallback("files api_show view=true module progression"));
+                if let Some(target) = canvas_flags::Target::load(
+                    &env,
+                    canvas_db::feature_flags::ContextRef::Account(course.account_id),
+                )
+                .await
+                .map_err(crate::api::raised::db_err)?
+                {
+                    horizon_view = env
+                        .feature_enabled(&target, "horizon_course_setting")
+                        .await
+                        .map_err(crate::api::raised::db_err)?;
+                    if horizon_view && call.ctx.login.is_some() && fdb::attachment_has_module_tags(pool, att.id).await? {
+                        horizon_module_course = Some(c.context_id);
+                    }
                 }
             }
         }
@@ -3522,6 +3529,17 @@ async fn file_show_action(
     let mut obj =
         single_attachment_obj(&call, att.id, verifier, location, &includes, omit_verifier, true, bp_course).await?;
     if horizon_view {
+        if let (Some(cid), Some(uid)) = (horizon_module_course, viewer) {
+            crate::routes::discussions::module_action::context_module_action(
+                &call.ctx,
+                cid,
+                uid,
+                &[("Attachment", att.id)],
+                crate::routes::discussions::module_action::ModuleAction::Read,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+        }
         obj.insert("view".into(), Value::Bool(true));
     }
     Ok(call.json(Value::Object(obj)))
@@ -4084,8 +4102,8 @@ async fn context_preflight(call: &Call, rctx: ResolvedContext) -> Result<Respons
         && perm
             .ask(|p| p.feature_enabled(domain_root, "allow_limited_access_for_students"))
             .await?
+        && let Some(me) = viewer
     {
-        let me = viewer.ok_or(Fallback("create_file limited access for students"))?;
         match fdb::course_account_limits_user(call.ctx.app.db.default_pool(), rctx.context_id, me).await? {
             Some(true) => return Ok(unauthorized(call)),
             Some(false) => {}
@@ -4671,20 +4689,20 @@ async fn files_create_pending(State(app): State<AppState>, req: Request) -> Resp
             return Ok(r);
         }
         let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+        let intent = call.params.get("attachment[intent]");
+        let asset_string = call.params.get("attachment[asset_string]");
         let Some(ctx_code) = call.params.get("attachment[context_code]") else {
             return Err(Fallback("create_pending missing context_code"));
         };
-        let intent = call.params.get("attachment[intent]");
-        let asset_string = call.params.get("attachment[asset_string]");
         let Some((prefix, raw_cid)) = ctx_code.split_once('_') else {
-            return Err(Fallback("create_pending invalid context_code"));
+            return Err(Fallback("create_pending missing context_code"));
         };
         let kind: &'static str = match prefix {
             "course" => "Course",
             "group" => "Group",
             "user" => "User",
             "account" => "Account",
-            _ => return Err(Fallback("create_pending unsupported context")),
+            _ => return Err(Fallback("create_pending missing context_code")),
         };
         let rctx = match resolve_context(&call, kind, raw_cid).await? {
             Ok(c) => c,
@@ -4895,8 +4913,7 @@ pub(super) async fn public_download_url(call: &Call, perm: &mut FilePerm<'_>, at
         (Some("Group"), Some(gid)) => format!("/groups/{gid}"),
         (Some("User"), Some(uid)) => format!("/users/{uid}"),
         (Some("Account"), Some(aid)) => format!("/accounts/{aid}"),
-        (Some("ContentExport"), _) => String::new(),
-        _ => return Err(Fallback("public_url context prefix")),
+        _ => String::new(),
     };
     let scheme = if call.origin.starts_with("https://") { "https" } else { "http" };
     let host = default_canvas_host();
@@ -4944,7 +4961,7 @@ async fn files_reset_verifier(
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |call| async move {
+    api::serve_json(app, req, |call| async move {
         if let Some(r) = require_user(&call)? {
             return Ok(r);
         }
@@ -4958,14 +4975,6 @@ async fn files_reset_verifier(
         };
         let viewer = viewer_id(&call);
         let domain_root = AccountId(call.ctx.domain_root_account.id);
-        let mut perm = FilePerm::load(
-            &call,
-            FilesScope {
-                attachments: vec![att.id],
-                ..FilesScope::default()
-            },
-        )
-        .await?;
         let ctx = FileContext::parse(att.context_type.as_deref(), att.context_id);
         let can_replace = match ctx {
             FileContext::User(uid) => match viewer {
@@ -4973,6 +4982,14 @@ async fn files_reset_verifier(
                 None => false,
             },
             FileContext::Course(_) | FileContext::Account(_) | FileContext::Group(_) => {
+                let mut perm = FilePerm::load(
+                    &call,
+                    FilesScope {
+                        attachments: vec![att.id],
+                        ..FilesScope::default()
+                    },
+                )
+                .await?;
                 perm.ask(|p| {
                     let u = viewer.map(UserId);
                     p.file_context_grants_any(ctx, u, &["manage_files_edit", "manage_files_delete"])
@@ -4980,7 +4997,7 @@ async fn files_reset_verifier(
                 })
                 .await?
             }
-            _ => return Err(Fallback("reset_verifier unsupported context")),
+            _ => false,
         };
         if !can_replace {
             return Ok(unauthorized(&call));
@@ -5384,23 +5401,7 @@ async fn file_download_action(
     fullpath: String,
     file_path: Option<String>,
 ) -> Outcome {
-    let sf_fallback_url = match safe_domain::check_sf_verifier(&call)? {
-        safe_domain::SfCheck::Ignore { fallback_url } => fallback_url,
-        safe_domain::SfCheck::ExpiredOnFilesDomain(Some(url)) => {
-            let mut res = crate::redirect::found(&url);
-            let h = res.headers_mut();
-            h.insert(
-                axum::http::header::HeaderName::from_static("x-robots-tag"),
-                HeaderValue::from_static("noindex, nofollow"),
-            );
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-            return Ok(res);
-        }
-        safe_domain::SfCheck::ExpiredOnFilesDomain(None) => {
-            return Ok(unauthorized_page_marker(None));
-        }
-    };
+    let safe_domain::SfCheck::Ignore { fallback_url: sf_fallback_url } = safe_domain::check_sf_verifier(&call)?;
     let store = LocalStore::from_env(call.ctx.app.test_mode)?;
     let pool = call.ctx.app.db.default_pool();
 
@@ -5410,7 +5411,7 @@ async fn file_download_action(
         Some(("AssessmentQuestion", cid)) => {
             let qid = parse_numeric_id(&cid)?;
             ctx_spec_parsed = Some(("AssessmentQuestion", qid));
-            let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback("download missing id"))?)?;
+            let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback::NOT_FOUND)?)?;
             match fdb::attachment_or_replacement(pool, "AssessmentQuestion", qid, id).await? {
                 Some(a) => a,
                 None => {
@@ -5493,7 +5494,7 @@ async fn file_download_action(
                     }
                 }
             } else {
-                let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback("download missing id"))?)?;
+                let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback::NOT_FOUND)?)?;
                 let viewer = viewer_id(&call);
                 // `if @context.nil? || @current_user.nil? || @context == @current_user`
                 if viewer.is_none() || (rctx.context_type == "User" && viewer == Some(rctx.context_id)) {
@@ -5538,7 +5539,7 @@ async fn file_download_action(
             }
         }
         None => {
-            let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback("download missing id"))?)?;
+            let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback::NOT_FOUND)?)?;
             match fdb::attachment_by_id(pool, id).await? {
                 Some(a) => a,
                 // `Attachment.find` raises RecordNotFound, the viewer as `@context`
@@ -5673,8 +5674,6 @@ async fn file_download_action(
             (Some("Account"), Some(id), Some("Account")) => Some(("accounts", id)),
             (Some("User"), Some(id), Some("User")) => Some(("users", id)),
             (Some("User"), Some(id), None) if viewer == Some(id) => Some(("users", id)),
-            (_, _, Some("AssessmentQuestion")) => None,
-            (_, _, Some(_)) => return Err(Fallback("safer files domain redirect")),
             _ => None,
         };
         let url = safe_domain::safe_domain_file_url(
@@ -5705,10 +5704,11 @@ async fn file_download_action(
             res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
         }
         res
-    } else if att.instfs_uuid.is_some() {
+    } else if let Some(instfs_uuid) = att.instfs_uuid.as_deref() {
         let url = safe_domain::instfs_authenticated_url(
             &call,
             &att,
+            instfs_uuid,
             !inline,
             &fullpath,
             sf_fallback_url.as_deref(),
@@ -5929,7 +5929,23 @@ async fn media_preview_page(req: crate::page::Req, kind: &'static str, raw_cid: 
         p.crumb_ids.clear();
         p
     } else {
-        return Err(Fallback("file_preview media page for a user file"));
+        let name = if rctx.context_id == user_id {
+            shell.user.name.clone()
+        } else {
+            fdb::find_user(pool, rctx.context_id).await?.and_then(|u| u.name)
+        };
+        let current = json!({
+            "id": rctx.context_id.to_string(),
+            "name": name,
+            "type": "User",
+            "url": format!("{}/about/{}", shell.base_url, rctx.context_id),
+        });
+        Page {
+            user_current_context: Some(current),
+            context_asset: Some(format!("user_{}", rctx.context_id)),
+            context_in_env: true,
+            ..p
+        }
     };
     let res = page::render(&req, &shell, p).await?;
     // the page rendered: now its writes, so a fallback can't repeat them
@@ -5956,7 +5972,6 @@ async fn file_preview_action(
     let (att, rctx, user_id, mut perm) = preview_checks(&call, kind, &raw_cid, &raw_id).await?;
     let pool = call.ctx.app.db.default_pool();
     let domain_root = AccountId(call.ctx.domain_root_account.id);
-    let now = call.ctx.clock.now_naive();
     let has_module_tags = fdb::attachment_has_module_tags(pool, att.id).await?;
     let canvadoc_url = if fdb::canvadocs_plugin_enabled(pool).await? {
         let for_sub = match att.folder_id {
@@ -5967,12 +5982,7 @@ async fn file_preview_action(
             .ask(|p| p.feature_enabled(domain_root, "docviewer_enable_iwork_files"))
             .await?;
         if canvas_serializers::attachment::is_canvadocable(att.content_type.as_deref(), for_sub, iwork) {
-            let key = call
-                .ctx
-                .app
-                .encryption_keys
-                .first()
-                .ok_or(Fallback("file_preview canvadocs"))?;
+            let key = call.ctx.app.encryption_keys.current().as_str();
             let shard = canvas_db::default_shard_id(pool).await?;
             let user_gid = Some(shard * 10_000_000_000_000 + user_id);
             Some(canvas_serializers::attachment::canvadoc_session_url(

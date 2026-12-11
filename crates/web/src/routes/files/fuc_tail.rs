@@ -43,7 +43,7 @@ pub(super) async fn reorder(
         _ => false,
     };
     if !exists {
-        return Err(Fallback("files#reorder context not found"));
+        return Err(Fallback::NOT_FOUND);
     }
     let folder_id = parse_numeric_id(call.params.get("folder_id").unwrap_or(""))?;
     let Some(folder) = fdb::active_folder_in_context(pool, ctx_type, cid, folder_id).await? else {
@@ -95,8 +95,8 @@ pub(super) async fn reorder(
         .await?;
     let mut out = Vec::with_capacity(ids.len());
     for (id, granted) in ids.iter().zip(rights) {
-        let att = fdb::attachment_by_id(pool, *id).await?.ok_or(Fallback("files#reorder attachment row"))?;
-        let raw = fdb::attachment_row_json(pool, *id).await?.ok_or(Fallback("files#reorder attachment row"))?;
+        let Some(att) = fdb::attachment_by_id(pool, *id).await? else { continue };
+        let Some(raw) = fdb::attachment_row_json(pool, *id).await? else { continue };
         let mut val: Value = serde_json::from_str(&raw).expect("row_to_json is JSON");
         super::w16_b2_more::fix_pg_timestamps(&mut val);
         let obj = val.as_object_mut().expect("row_to_json is an object");

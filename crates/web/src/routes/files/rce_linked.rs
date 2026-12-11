@@ -58,9 +58,9 @@ fn recognize(url: &str) -> Result<Option<FileUrl>, Fallback> {
         _ => None,
     };
     match hit {
-        // a non-numeric id never equals an `att.id.to_s` key, so it finds nothing
+        // a non-numeric or empty id never equals an `att.id.to_s` key, so it finds nothing
         Some((id, context)) if !id.is_empty() => Ok(Some(FileUrl { id, context })),
-        Some(_) => Err(Fallback("rce_linked empty file id")),
+        Some(_) => Ok(None),
         // No segment that ActiveRecord could cast to an id: nothing to find.
         None if !segs.iter().any(|s| s.starts_with(|c: char| c.is_ascii_digit())) => Ok(None),
         None => Err(Fallback("rce_linked unmodeled url shape")),
@@ -167,7 +167,7 @@ pub(super) async fn rce_linked_file_instfs_ids(State(app): State<AppState>, req:
                 FileContext::Group(g) => scope.groups.push(g),
                 FileContext::User(u) => scope.users.push(u),
                 FileContext::Account(a) => scope.accounts.push(a),
-                _ => return Err(Fallback("rce_linked unsupported attachment context")),
+                _ => {}
             }
         }
         let mut perm = FilePerm::load(&call, scope).await?;
@@ -184,6 +184,9 @@ pub(super) async fn rce_linked_file_instfs_ids(State(app): State<AppState>, req:
         };
         for (ctx, list) in &by_context {
             let ctx = *ctx;
+            if !matches!(ctx, FileContext::Course(_) | FileContext::Group(_) | FileContext::User(_) | FileContext::Account(_)) {
+                continue;
+            }
             let ok = perm
                 .ask(|p| {
                     p.file_context_grants_any(

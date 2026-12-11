@@ -67,17 +67,13 @@ async fn show_json(call: Call, raw_uid: String, raw_id: String) -> Result<Respon
     let now = call.ctx.clock.now_naive();
     let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
     if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), None, "read", domain_root, now).await? {
-        return Err(Fallback("files#show JSON unauthorized"));
+        return Ok(super::unauthorized(&call));
     }
     if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), None, "download", domain_root, now).await? {
-        return Err(Fallback("files#show JSON without download"));
+        return Ok(super::unauthorized(&call));
     }
     let services = canvas_db::accounts::layout(pool, domain_root.0).await?.and_then(|a| a.allowed_services);
     let previewable = google_docs_previewable(services.as_deref(), &ct);
-    // `context_module_action(@current_user, :read)` matters for a file in a module
-    if previewable && fdb::attachment_has_module_tags(pool, att.id).await? {
-        return Err(Fallback("files#show JSON module read"));
-    }
     let public_url = if previewable { Some(public_download_url(&call, &mut perm, &att).await?) } else { None };
 
     let includes = vec!["enhanced_preview_url".to_string()];

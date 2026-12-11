@@ -119,8 +119,8 @@ fn require_user(call: &Call, wants_json: bool) -> Option<Outcome> {
 
 /// `api_find(AssessmentQuestion, params[:assessment_question_id])`.
 async fn question(call: &Call, raw: &str) -> Result<Option<i64>, Fallback> {
-    let Ok(id) = parse_numeric_id(raw) else {
-        return Err(Fallback("assessment question non-numeric id"));
+    let Some(id) = crate::api::find::plain_id(raw)? else {
+        return Ok(None);
     };
     let pool = call.ctx.app.db.default_pool();
     Ok(fdb::assessment_question_context(pool, id).await?.map(|_| id))
@@ -244,7 +244,7 @@ async fn destroy(State(app): State<AppState>, Path((_raw, raw_file)): Path<(Stri
 /// `@context.folders` (`NoMethodError`).
 async fn show_relative(
     State(app): State<AppState>,
-    Path((raw, raw_file, file_path)): Path<(String, String, String)>,
+    Path((raw, _raw_file, file_path)): Path<(String, String, String)>,
     req: Request,
     kind: Kind,
 ) -> Response {
