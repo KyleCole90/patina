@@ -214,7 +214,8 @@ pub struct K5AnnouncementCandidate {
 
 /// `Announcement.where(context_type: "Course", context_id:, workflow_state: "active").ordered_between(start_date, end_date)`
 /// with optional student/observer visibility filtering.
-/// Returns up to 2 rows so the caller can detect an indeterminate timestamp tie.
+/// `.limit(1)` as Rails asks for it: a tie on the timestamp has no
+/// tiebreaker, so the same `LIMIT 1` lets Postgres pick the same row.
 pub async fn k5_latest_announcement_candidates(
     pool: &PgPool,
     course_id: i64,
@@ -235,7 +236,7 @@ pub async fn k5_latest_announcement_candidates(
                AND workflow_state = 'active'
                AND COALESCE(unlock_at, delayed_post_at, posted_at, created_at) BETWEEN $2 AND $3
              ORDER BY COALESCE(unlock_at, delayed_post_at, posted_at, created_at) DESC
-             LIMIT 2",
+             LIMIT 1",
         )
         .bind(course_id)
         .bind(start_date)
@@ -268,7 +269,7 @@ pub async fn k5_latest_announcement_candidates(
                  )
                )
              ORDER BY COALESCE(dt.unlock_at, dt.delayed_post_at, dt.posted_at, dt.created_at) DESC
-             LIMIT 2",
+             LIMIT 1",
         )
         .bind(course_id)
         .bind(start_date)

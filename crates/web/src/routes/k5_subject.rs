@@ -13,7 +13,6 @@ use canvas_db::k5_rows as k5db;
 use canvas_db::modules_rows as mdb;
 use canvas_db::page_env_store as pedb;
 use canvas_db::pages_store as pgdb;
-use canvas_db::unported;
 use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
 use canvas_policy::coursework_facts::load as load_coursework;
 use canvas_policy::enrollment_facts::load_groups;
@@ -45,6 +44,9 @@ const SHOW_RIGHTS: &[&str] = &[
     "read_announcements",
     "use_student_view",
     "participate_as_student",
+    "manage_tags_add",
+    "manage_tags_manage",
+    "manage_tags_delete",
 ];
 
 async fn flag_enabled_on(
@@ -110,12 +112,9 @@ async fn load_course_observed_users(
     let (has_own, mut obs_rows) = k5db::observed_users_for_course(pool, me, cid).await?;
 
     if obs_rows.len() > 1 {
-        let mut keyed = Vec::with_capacity(obs_rows.len());
-        for (uid, sname) in obs_rows.drain(..) {
-            let k = crate::routes::calendar::collation_key(sname.as_deref().unwrap_or(""))
-                .ok_or(Fallback("observed user sort key"))?;
-            keyed.push((k, uid, sname));
-        }
+        let names: Vec<String> = obs_rows.iter().map(|(_, n)| n.clone().unwrap_or_default()).collect();
+        let ranks = crate::routes::calendar::icu_ranks(pool, &names).await?;
+        let mut keyed: Vec<_> = ranks.into_iter().zip(obs_rows.drain(..)).map(|(k, (uid, sname))| (k, uid, sname)).collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         obs_rows = keyed.into_iter().map(|(_, uid, sname)| (uid, sname)).collect();
     }
@@ -227,6 +226,89 @@ fn self_enrollment_allowed(chain_root_first: &[pedb::AccountSettingRow], has_sis
     false
 }
 
+/// `courses#show` with `intelligent_insights_modernisation` on the course's
+/// account: `CANVAS_COURSE_CRITERIA` in ENV, and the `remote_env` (`REMOTES`)
+/// with `Services::CanvasCourseCriteria.launch_url`.
+async fn course_criteria_env(req: &Req, env: &mut Map<String, Value>, cid: i64, account_id: i64) -> Result<Value, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    // `YAML.safe_load(DynamicSettings.find(tree: :private)["canvas_course_criteria.yml", failsafe: nil] || "{}")`
+    let raw = crate::dynamic_settings::find(None)
+        .tree("private")
+        .get_failsafe(Some(pool), req.ctx.app.test_mode, "canvas_course_criteria.yml")
+        .await;
+    let config = match raw {
+        Some(raw) => crate::api::raised::yaml(&raw)?,
+        None => canvas_core::yaml::Value::Nil,
+    };
+    let launch_url = match config.get("launch_url") {
+        Some(v) => crate::api::raised::yaml_json(v)?,
+        None => Value::Null,
+    };
+    env.insert(
+        "CANVAS_COURSE_CRITERIA".into(),
+        json!({ "COURSE_ID": cid, "ACCOUNT_ID": account_id.to_string() }),
+    );
+    Ok(json!({ "canvas_course_criteria": { "launch_url": launch_url } }))
+}
+
+/// `courses#show`'s differentiation tag converter message: shown where the
+/// account doesn't allow assigning to tags, the viewer may manage tags, and
+/// the course has active tag overrides (`ACTIVE_TAG_CONVERSION_JOB` while a
+/// conversion runs). Returns the view's `#course_home_content` div for it.
+async fn tag_converter(
+    pool: &canvas_db::PgPool,
+    ctx: &CourseShell,
+    course: &cdb::CourseFull,
+    cid: i64,
+    env: &mut Map<String, Value>,
+) -> Result<&'static str, Fallback> {
+    let chain = pedb::account_chain_settings(pool, course.account_id).await?;
+    let allowed = crate::page::env_helpers::account_inherited_bool(&chain, "allow_assign_to_differentiation_tags", false);
+    let can_manage = ctx.can("manage_tags_add") || ctx.can("manage_tags_manage") || ctx.can("manage_tags_delete");
+    if allowed || !can_manage || !cdb::course_has_tag_overrides(pool, cid).await? {
+        return Ok("");
+    }
+    if cdb::has_active_course_progress(pool, cid, "convert_tag_overrides_to_adhoc_overrides").await? {
+        env.insert("ACTIVE_TAG_CONVERSION_JOB".into(), json!(true));
+    }
+    Ok("    <div id=\"differentiation-tag-converter-message-root\"></div>\n")
+}
+
+/// `courses/show`'s banner when `@context.public_license?` (any license but
+/// `private`), above `#wizard_box`. A license `validate_license` would have
+/// reset reads as `private`'s (`license_data`).
+fn with_license_banner(content: String, l: &str, license: Option<&str>) -> String {
+    let Some(lic) = license.filter(|l| *l != "private") else {
+        return content;
+    };
+    let (key, default, url) = match lic {
+        "public_domain" => ("cc.public_domain", "Public Domain", "http://en.wikipedia.org/wiki/Public_domain"),
+        "cc_by" => ("cc.by", "CC Attribution", "http://creativecommons.org/licenses/by/4.0"),
+        "cc_by_sa" => ("cc.by_sa", "CC Attribution Share Alike", "http://creativecommons.org/licenses/by-sa/4.0"),
+        "cc_by_nc" => ("cc.by_nc", "CC Attribution Non-Commercial", "http://creativecommons.org/licenses/by-nc/4.0"),
+        "cc_by_nc_sa" => ("cc.by_nc_sa", "CC Attribution Non-Commercial Share Alike", "http://creativecommons.org/licenses/by-nc-sa/4.0"),
+        "cc_by_nd" => ("cc.by_nd", "CC Attribution No Derivatives", "http://creativecommons.org/licenses/by-nd/4.0"),
+        "cc_by_nc_nd" => ("cc.by_nc_nd", "CC Attribution Non-Commercial No Derivatives", "http://creativecommons.org/licenses/by-nc-nd/4.0/"),
+        _ => ("cc.private", "Private (Copyrighted)", "http://en.wikipedia.org/wiki/Copyright"),
+    };
+    let readable = html_escape(&crate::i18n::t(l, key, default, &[]));
+    let path = format!("images/cc/{lic}.png");
+    let img = page::assets::get().ok().and_then(|a| a.url_for(&path)).unwrap_or_else(|| format!("/{path}"));
+    let link = format!("<b><a href=\"{url}\">{readable}</a></b>");
+    let notice = html_escape(&crate::i18n::t(
+        l,
+        "courses.show.license_notice",
+        "This course content is offered under a %{license_type} license.  Content in this course can be considered under this license unless otherwise noted.",
+        &[("license_type", "\u{0}LICENSE\u{0}")],
+    ))
+    .replace("\u{0}LICENSE\u{0}", &link);
+    let banner = format!(
+        "  <div class=\"public-license\" style=\"margin-top: 20px;\">\n\n    <a class=\"public-license-image-link\" href=\"{url}\"><img alt=\"{readable}\" src=\"{}\" /></a>\n    <span class=\"public-license-text\">{notice}</span>\n    <div class=\"clear\"></div>\n  </div>\n",
+        html_escape(&img)
+    );
+    content.replacen("<div id=\"wizard_box\">", &format!("{banner}<div id=\"wizard_box\">"), 1)
+}
+
 /// `CoursesController#show` for `@context.elementary_subject_course?`.
 pub(crate) async fn course_show_k5_subject(
     req: Req,
@@ -239,39 +321,27 @@ pub(crate) async fn course_show_k5_subject(
     if shell.locale != "en" {
         return Err(Fallback("k5 subject embeds classic modules in a locale"));
     }
+    // the `k5_dashboard` view renders no `shared/dashboard_messages`, so no
+    // global announcements; `courses#show` sends horizon and homeroom
+    // courses elsewhere first
+    debug_assert!(!course.horizon_course && !course.homeroom_course);
     let pool = req.ctx.app.db.default_pool();
-    if unported::account_notifications(pool).await? {
-        return Err(Fallback("courses#show global announcements"));
-    }
     if course.workflow_state == "created" {
         return Err(Fallback("courses#show claim created course"));
     }
-    if course.horizon_course || course.homeroom_course {
-        return Err(Fallback("horizon or homeroom course"));
-    }
-    if course.license.as_deref().is_some_and(|l| !l.is_empty() && l != "private") {
-        return Err(Fallback("courses#show public license banner"));
-    }
-    if flag_enabled_on(
+    let insights = flag_enabled_on(
         &req,
         &shell,
         ContextRef::Account(course.account_id),
         "intelligent_insights_modernisation",
     )
-    .await?
-    {
-        return Err(Fallback("courses#show intelligent_insights_modernisation"));
-    }
-    if cdb::course_has_tag_overrides(pool, cid).await? {
-        return Err(Fallback("courses#show differentiation tag converter"));
-    }
+    .await?;
 
     // courses#show sets badge counts only once authorized
     let opts = crate::page::context::LoadOpts { k5: true, defer_badge: true, ..Default::default() };
     let mut ctx = CourseShell::load_opts(&req, &shell, cid, SHOW_RIGHTS, opts).await?;
-    if !ctx.elementary_subject() {
-        return Err(Fallback("not k5 subject course"));
-    }
+    // `courses#show` dispatched here on the same `enable_as_k5_account`
+    debug_assert!(ctx.elementary_subject());
     let can_read = ctx.can("read");
     let can_read_as_admin = ctx.can("read_as_admin");
     if !can_read && can_read_as_admin {
@@ -279,7 +349,8 @@ pub(crate) async fn course_show_k5_subject(
     }
     if !can_read {
         if shell.anonymous {
-            return Err(Fallback("courses#show not authorized"));
+            // `render_unauthorized_action` sends nobody to the login page
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
         }
         return crate::routes::courses::home_html::render_show_unauthorized(&req, &shell, &headers, ctx, &course, false).await;
     }
@@ -594,6 +665,7 @@ pub(crate) async fn course_show_k5_subject(
         local: req.ctx.app.test_mode,
     };
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+    let remotes = if insights { Some(course_criteria_env(&req, &mut env, cid, course.account_id).await?) } else { None };
 
     let course_env_obj = json!({
         "id": cid.to_string(),
@@ -636,6 +708,7 @@ pub(crate) async fn course_show_k5_subject(
         env.insert("SHOW_ANNOUNCEMENTS".into(), json!(true));
         env.insert("ANNOUNCEMENT_LIMIT".into(), json!(limit));
     }
+    let tag_converter = tag_converter(pool, &ctx, &course, cid, &mut env).await?;
 
     // Split `m.env`: pre-view `load_modules` keys go before K5 keys; view keys go after
     const VIEW_MOD_KEYS: &[&str] = &[
@@ -726,9 +799,10 @@ pub(crate) async fn course_show_k5_subject(
     };
 
     let content = format!(
-        "<div id=\"course_home_content\">\n  <div id=\"course-dashboard-container\"></div>\n  <div id=\"k5-modules-container\" style=\"display: none; padding-top: 17px;\">\n    {}\n  </div>\n</div>\n<div id=\"wizard_box\"></div>",
+        "<div id=\"course_home_content\">\n{tag_converter}  <div id=\"course-dashboard-container\"></div>\n  <div id=\"k5-modules-container\" style=\"display: none; padding-top: 17px;\">\n    {}\n  </div>\n</div>\n<div id=\"wizard_box\"></div>",
         m.content
     );
+    let content = with_license_banner(content, shell.locale.as_str(), course.license.as_deref());
 
     let mut css_bundles = ctx.k5_css_bundles(&shell);
     css_bundles.push("dashboard");
@@ -781,6 +855,7 @@ pub(crate) async fn course_show_k5_subject(
         keyboard_navigation: m.keyboard_navigation,
         student_view_button,
         no_headers: embed_mode,
+        remotes,
         ..Page::default()
     });
     let mut res = page::render(&req, &shell, page).await?;
@@ -825,15 +900,11 @@ async fn load_course_overview(
     let Some(fp_url) = wiki.get_front_page_url() else {
         return Ok((Value::Null, url_val, Value::Null));
     };
-    let Some(pg) = pgdb::find_page_by_urls(pool, wid, &[fp_url.to_string()], false).await? else {
-        // Wiki#front_page creates a temp_record when has_no_front_page is false
-        // and the target page doesn't exist in DB yet.
-        return Err(Fallback("k5 course overview temp front page"));
-    };
-    if pg.workflow_state == "deleted" {
-        return Err(Fallback("k5 course overview deleted front page"));
-    }
-    let body_val = pg.body.as_deref().map_or(Value::Null, |b| json!(b));
+    // `Wiki#front_page`: the page, else an unsaved `temp_record` (published,
+    // no body, the context's default editing roles)
+    let pg = pgdb::find_page_by_urls(pool, wid, &[fp_url.to_string()], false).await?;
+    let body_val = pg.as_ref().and_then(|p| p.body.as_deref()).map_or(Value::Null, |b| json!(b));
+    let page_id = pg.as_ref().map_or(0, |p| p.id);
 
     let wscope = WikiScope {
         users: vec![UserId(me)],
@@ -845,10 +916,27 @@ async fn load_course_overview(
         ],
         courses: vec![CourseId(cid)],
         wikis: vec![wid],
-        wiki_pages: vec![pg.id],
+        wiki_pages: pg.as_ref().map(|p| p.id).into_iter().collect(),
         ..Default::default()
     };
-    let wfacts = load_wiki(pool, &wscope).await?;
+    let mut wfacts = load_wiki(pool, &wscope).await?;
+    if pg.is_none() {
+        wfacts.wiki.wiki_pages.insert(
+            0,
+            canvas_policy::wiki_page::WikiPage {
+                id: 0,
+                wiki_id: wid,
+                context: canvas_policy::wiki_page::WikiContext::Course(CourseId(cid)),
+                workflow_state: "active".into(),
+                editing_roles: None,
+                unlock_at: None,
+                lock_at: None,
+                assignment_id: None,
+                could_be_locked: false,
+                only_visible_to_overrides: false,
+            },
+        );
+    }
     let fenv = FlagEnv {
         pool,
         registry: &req.ctx.app.flags,
@@ -859,13 +947,14 @@ async fn load_course_overview(
     let can_update: bool = PolicyFlags::new(&req.ctx.app.flags)
         .settle(&fenv, |fl| {
             let p = Policy::new(&wfacts, fl, now);
-            let wp = p.wiki_page(pg.id);
+            let wp = p.wiki_page(page_id);
             p.grants(wp, Some(UserId(me)), "update")
                 || p.grants(wp, Some(UserId(me)), "update_content")
         })
         .await?;
-    let restricted = if can_update {
-        k5db::wiki_page_content_restricted(pool, pg.id).await?
+    // a temp record has no blueprint content tag
+    let restricted = if can_update && page_id != 0 {
+        k5db::wiki_page_content_restricted(pool, page_id).await?
     } else {
         false
     };
@@ -915,9 +1004,6 @@ async fn load_latest_announcement(
         &user_and_observed,
     )
     .await?;
-    if cands.len() >= 2 && cands[0].effective_date == cands[1].effective_date {
-        return Err(Fallback("k5 latest announcement tie"));
-    }
     let Some(cand) = cands.first() else {
         return Ok(Value::Null);
     };
@@ -1012,6 +1098,9 @@ const HOMEROOM_SHOW_RIGHTS: &[&str] = &[
     "moderate_forum",
     "use_student_view",
     "participate_as_student",
+    "manage_tags_add",
+    "manage_tags_manage",
+    "manage_tags_delete",
 ];
 
 fn html_escape(s: &str) -> String {
@@ -1043,40 +1132,28 @@ pub(crate) async fn course_show_k5_homeroom(
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
+    // the `announcements` and `syllabus` views render no
+    // `shared/dashboard_messages`, so no global announcements; `courses#show`
+    // dispatched here for a homeroom course that isn't a horizon course
+    debug_assert!(!course.horizon_course && course.homeroom_course);
     let pool = req.ctx.app.db.default_pool();
-    if unported::account_notifications(pool).await? {
-        return Err(Fallback("courses#show global announcements"));
-    }
     if course.workflow_state == "created" {
         return Err(Fallback("courses#show claim created course"));
-    }
-    if course.horizon_course || !course.homeroom_course {
-        return Err(Fallback("not k5 homeroom course"));
-    }
-    if course.license.as_deref().is_some_and(|l| !l.is_empty() && l != "private") {
-        return Err(Fallback("courses#show public license banner"));
     }
     if course.self_enrollment.unwrap_or(false) {
         return Err(Fallback("courses#show self enrollment option"));
     }
-    if flag_enabled_on(
+    let insights = flag_enabled_on(
         &req,
         &shell,
         ContextRef::Account(course.account_id),
         "intelligent_insights_modernisation",
     )
-    .await?
-    {
-        return Err(Fallback("courses#show intelligent_insights_modernisation"));
-    }
-    if cdb::course_has_tag_overrides(pool, cid).await? {
-        return Err(Fallback("courses#show differentiation tag converter"));
-    }
+    .await?;
 
     let ctx = CourseShell::load_k5(&req, &shell, cid, HOMEROOM_SHOW_RIGHTS).await?;
-    if !ctx.elementary_homeroom() {
-        return Err(Fallback("not k5 homeroom course"));
-    }
+    // `courses#show` dispatched here on the same `enable_as_k5_account`
+    debug_assert!(ctx.elementary_homeroom());
     let can_read = ctx.can("read");
     let can_read_as_admin = ctx.can("read_as_admin");
     if !can_read && can_read_as_admin {
@@ -1175,6 +1252,7 @@ pub(crate) async fn course_show_k5_homeroom(
         local: req.ctx.app.test_mode,
     };
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+    let remotes = if insights { Some(course_criteria_env(&req, &mut env, cid, course.account_id).await?) } else { None };
 
     let base_url = req.base_url();
     env.insert(
@@ -1198,6 +1276,7 @@ pub(crate) async fn course_show_k5_homeroom(
             json!(course.home_page_announcement_limit.unwrap_or(5)),
         );
     }
+    let tag_converter = tag_converter(pool, &ctx, &course, cid, &mut env).await?;
 
     // `load_announcements`
     let enr_feed = ddb::user_course_enrollment_feed(pool, cid, me).await?;
@@ -1206,11 +1285,9 @@ pub(crate) async fn course_show_k5_homeroom(
         .as_ref()
         .and_then(|(u, _)| u.as_deref())
         .map(|u| format!("enrollment_{u}"));
-    let course_feed_code = course_uuid.as_deref().map(|u| format!("course_{u}"));
-    let atom_feed_code = enr_feed_code
-        .as_deref()
-        .or(course_feed_code.as_deref())
-        .ok_or(Fallback("courses#show homeroom missing feed_code"))?;
+    // `feed_code`: `"course_#{uuid || id}"`
+    let course_feed_code = format!("course_{}", course_uuid.unwrap_or_else(|| cid.to_string()));
+    let atom_feed_code = enr_feed_code.as_deref().unwrap_or(&course_feed_code);
     let can_create_ann = ctx.can("manage_course_content_add") || ctx.can("create_announcement");
     env.insert(
         "permissions".into(),
@@ -1252,7 +1329,8 @@ pub(crate) async fn course_show_k5_homeroom(
     if course.show_announcements_on_home_page.unwrap_or(false) {
         content.push_str("<div id=\"announcements_on_home_page\"></div>\n");
     }
-    content.push_str("<div id=\"course_home_content\">\n</div>\n<div id=\"wizard_box\"></div>");
+    content.push_str(&format!("<div id=\"course_home_content\">\n{tag_converter}</div>\n<div id=\"wizard_box\"></div>"));
+    let content = with_license_banner(content, shell.locale.as_str(), course.license.as_deref());
 
     // `#right-side`: `courses/_course_show_secondary` only (homeroom omits Coming Up & Recent Feedback)
     let can_publish = ctx.can("manage_courses_publish");
@@ -1347,7 +1425,7 @@ pub(crate) async fn course_show_k5_homeroom(
     let feed_code = if let Some(ref e) = enrollment {
         Some(format!("enrollment_{}", e.uuid))
     } else if is_published {
-        course_feed_code
+        Some(course_feed_code)
     } else {
         None
     };
@@ -1394,6 +1472,7 @@ pub(crate) async fn course_show_k5_homeroom(
             right_side: Some(right),
             head_extra,
             student_view_button,
+            remotes,
             ..Page::default()
         },
     );
