@@ -4,6 +4,7 @@
 //! served here. The checker page, the scan itself, previews and fixes run
 //! the Ruby rule engine and stay on Rails.
 
+mod extra;
 mod rules;
 
 use std::collections::HashMap;
@@ -12,7 +13,7 @@ use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
 use canvas_db::accessibility_scans::{self as db, Filters, ResourceColumn, ResourceTable, Scan, Sort, SortKey};
 use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Env, Kind, Lookup, Target};
@@ -39,7 +40,19 @@ pub fn routes() -> Router<AppState> {
             ported(patch(resource_scan_close_issues)),
         )
         .route("/courses/{course_id}/accessibility/preview", ported(get(preview_show).post(preview_create)))
-        .route("/courses/{course_id}/accessibility_issues/{id}", ported(patch(update_issue)))
+        .route(
+            "/courses/{course_id}/accessibility/issues",
+            ported(post(extra::issues_create).patch(extra::issues_update).put(extra::issues_update)),
+        )
+        .route(
+            "/courses/{course_id}/accessibility/generate/alt_text",
+            ported(post(extra::generate_alt_text)),
+        )
+        .route(
+            "/courses/{course_id}/accessibility/generate/table_caption",
+            ported(post(extra::generate_table_caption)),
+        )
+        .route("/courses/{course_id}/accessibility_issues/{id}", ported(patch(update_issue).put(update_issue)))
         .route("/accounts/{account_id}/accessibility", ported(get(account_accessibility_html)))
         .route(
             "/api/v1/accounts/{account_id}/accessibility_issue_summary",
@@ -49,33 +62,73 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/accounts/{account_id}/accessibility_issue_summary.json",
             ported(get(account_issue_summary)),
         )
+        .route(
+            "/api/v1/users/{user_id}/educator_accessibility_course_scan",
+            ported(post(extra::educator_course_scan_create)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/educator_accessibility_course_statistics",
+            ported(get(extra::educator_course_statistics_index)),
+        )
 }
 
-type Outcome = Result<Response, Fallback>;
+pub(self) type Outcome = Result<Response, Fallback>;
 
 /// What the actions read from the request beyond [`Call`].
-struct Extra {
+pub(self) struct Extra {
     course: String,
     /// `request.query_parameters`, raw, for the nested `filters[...]` params.
     query: Vec<(String, String)>,
     accept_language: Option<String>,
     accept: Option<String>,
-    xhr: bool,
+    pub(self) xhr: bool,
+    pub(self) headers: axum::http::HeaderMap,
+    pub(self) uri: axum::http::Uri,
 }
 
-fn extra(course: String, req: &Request) -> Extra {
+pub(self) fn extra(course: String, req: &Request) -> Extra {
     let query = form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     let h = |name| req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
     let xhr = h(HeaderName::from_static("x-requested-with")).as_deref() == Some("XMLHttpRequest");
-    Extra { course, query, accept_language: h(header::ACCEPT_LANGUAGE), accept: h(header::ACCEPT), xhr }
+    Extra {
+        course,
+        query,
+        accept_language: h(header::ACCEPT_LANGUAGE),
+        accept: h(header::ACCEPT),
+        xhr,
+        headers: req.headers().clone(),
+        uri: req.uri().clone(),
+    }
+}
+
+/// `render status: :forbidden` without a template (`ActionView::MissingTemplate`):
+/// rescued by `rescue_expected_error_type` as an unreported 500 page/XHR JSON.
+pub(self) async fn missing_template(call: &Call, x: &Extra, course_id: i64) -> Outcome {
+    let is_html = x
+        .accept
+        .as_deref()
+        .is_none_or(|a| a.contains("text/html") || a.contains("*/*"));
+    let mut req = crate::routes::eportfolios::page_req_from_call(call, &x.headers, &x.uri, is_html);
+    crate::page::error_pages::render_missing_template_at(
+        &mut req,
+        &x.headers,
+        crate::page::error_pages::ErrorAt::new("Course", course_id, None),
+    )
+    .await
 }
 
 /// `after_action :cache_buster` on what the action rendered (a
 /// `before_action` refusal halts before it).
-async fn busted(xhr: bool, out: impl std::future::Future<Output = Outcome>) -> Outcome {
-    out.await.map(|res| crate::routes::auth::login_redirect::cache_buster(xhr, res))
+pub(self) async fn busted(xhr: bool, out: impl std::future::Future<Output = Outcome>) -> Outcome {
+    out.await.map(|res| {
+        if res.extensions().get::<crate::page::FlashSwept>().is_some() {
+            res
+        } else {
+            crate::routes::auth::login_redirect::cache_buster(xhr, res)
+        }
+    })
 }
 
 async fn course_scan(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
@@ -133,7 +186,7 @@ async fn update_issue(
 
 /// `check_authorized_action`'s `render_unauthorized_action`: a
 /// `before_action`, so `cache_buster` never runs on the 401 page.
-fn refused(course: i64) -> Fallback {
+pub(self) fn refused(course: i64) -> Fallback {
     let at = crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Course", course, None) };
     Fallback::unauthorized_at(at)
 }
@@ -142,36 +195,37 @@ fn refused(course: i64) -> Fallback {
 /// `check_authorized_action`: the checker is on, and the user may read or
 /// update the course. Anything else renders an HTML or empty error page in
 /// Rails, which stays there.
-struct Checked<'a> {
-    course: i64,
-    env: Env<'a>,
-    account: Target,
-    site_admin: Option<Target>,
+pub(self) struct Checked<'a> {
+    pub(self) course: i64,
+    pub(self) env: Env<'a>,
+    pub(self) account: Target,
+    pub(self) site_admin: Option<Target>,
+    pub(self) zone: crate::routes::calendar::tz::CalTz,
 }
 
-async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
+pub(self) async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
     let ctx = &call.ctx;
-    let login = ctx.login.as_ref().ok_or(Fallback("no user"))?;
+    let login = ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?;
     let me = login.user.id;
     let pool = ctx.app.db.default_pool();
-    // set_locale and set_time_zone: the port writes English and UTC only
     let profile = canvas_db::users::profile(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
     let root = canvas_db::accounts::layout(pool, ctx.domain_root_account.id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    if profile.locale.is_some()
-        || profile.time_zone.is_some()
-        || root.default_locale.is_some()
-        || root.default_time_zone.as_deref().is_some_and(|z| z != "UTC")
-    {
-        return Err(Fallback("user or root locale or time zone"));
-    }
     if crate::page::english_only(x.accept_language.as_deref(), profile.browser_locale.as_deref())? {
         return Err(Fallback("browser_locale save"));
     }
+    let zone = crate::time_parse::account_zone(
+        profile
+            .time_zone
+            .as_deref()
+            .or(root.default_time_zone.as_deref()),
+    );
 
     // require_context: `api_find(Course.active, params[:course_id])`
-    let id = crate::api::find::course_id(call, &x.course).await?.ok_or(Fallback("course not found"))?;
+    let id = crate::api::find::course_id(call, &x.course)
+        .await?
+        .ok_or_else(|| Fallback::not_found_at(crate::page::error_pages::ErrorAt::default()))?;
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let env = Env {
         pool,
@@ -180,18 +234,20 @@ async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
         domain_root_account_id: Some(ctx.domain_root_account.id),
         local: ctx.app.test_mode,
     };
-    let course = Target::load(&env, ContextRef::Course(id)).await?.ok_or(Fallback("course not found"))?;
+    let course = Target::load(&env, ContextRef::Course(id))
+        .await?
+        .ok_or_else(|| Fallback::not_found_at(crate::page::error_pages::ErrorAt::default()))?;
     let Kind::Course { course: row } = &course.kind else {
         unreachable!("a course target")
     };
     if row.workflow_state == "deleted" {
-        return Err(Fallback("deleted course"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::default()));
     }
 
     // `@context.a11y_checker_enabled?`
     let account = Target::load(&env, ContextRef::Account(row.account_id))
         .await?
-        .ok_or(Fallback("course account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let enabled = (env.feature_enabled(&account, "a11y_checker").await?
         && env.lookup(&course, "a11y_checker_eap", Lookup::default()).await?.is_some()
         && env.feature_enabled(&course, "a11y_checker_eap").await?)
@@ -208,11 +264,11 @@ async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
         Some(sa) => Target::load(&env, ContextRef::Account(sa)).await?,
         None => None,
     };
-    Ok(Checked { course: id, env, account, site_admin })
+    Ok(Checked { course: id, env, account, site_admin, zone })
 }
 
 /// `course.grants_any_right?(user, *rights)`.
-async fn grants_any(env: &Env<'_>, me: i64, course: i64, rights: &[&str], now: NaiveDateTime) -> Result<bool, Fallback> {
+pub(self) async fn grants_any(env: &Env<'_>, me: i64, course: i64, rights: &[&str], now: NaiveDateTime) -> Result<bool, Fallback> {
     let facts = load(env.pool, &Scope { users: vec![UserId(me)], courses: vec![CourseId(course)], ..Default::default() })
         .await?;
     let c = &facts.courses[&CourseId(course)];
@@ -226,7 +282,7 @@ async fn grants_any(env: &Env<'_>, me: i64, course: i64, rights: &[&str], now: N
 }
 
 /// `time&.iso8601` in UTC.
-fn iso8601(t: NaiveDateTime) -> String {
+pub(self) fn iso8601(t: NaiveDateTime) -> String {
     api::json::time(Utc.from_utc_datetime(&t))
 }
 
@@ -307,22 +363,22 @@ async fn queue_course_scan(call: Call, x: Extra) -> Outcome {
 }
 
 /// `head status`: no body, and the content type of the format Rails
-/// negotiated from `Accept`. Only the frontend's JSON `Accept` is ported.
+/// negotiated from `Accept`.
 fn head(x: &Extra, status: StatusCode) -> Outcome {
     let accept = x.accept.as_deref().unwrap_or("");
-    // `BROWSER_LIKE_ACCEPTS` reads as HTML
-    let browser_like = accept.contains("*/*") && accept.contains(',');
-    if browser_like || !accept.split(',').any(|m| m.trim() == "application/json") {
-        return Err(Fallback("head with a non-JSON Accept"));
-    }
+    let is_json = accept
+        .split(',')
+        .next()
+        .is_some_and(|m| m.trim().starts_with("application/json"));
     let mut res = status.into_response();
-    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let ct = if is_json { "application/json" } else { "text/html" };
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
     Ok(res)
 }
 
 /// `params[:filters]` and `params[:search]` as `apply_accessibility_filters`
 /// reads them.
-fn filters(call: &Call, x: &Extra) -> Result<Filters, Fallback> {
+fn filters(call: &Call, x: &Extra, zone: &crate::routes::calendar::tz::CalTz) -> Result<Filters, Fallback> {
     let query = &x.query;
     let mut lists: HashMap<&str, Vec<String>> = HashMap::new();
     let mut scalar = None;
@@ -332,7 +388,7 @@ fn filters(call: &Call, x: &Extra) -> Result<Filters, Fallback> {
             continue;
         }
         let Some(rest) = k.strip_prefix("filters[") else { continue };
-        let (name, tail) = rest.split_once(']').ok_or(Fallback("filters param shape"))?;
+        let Some((name, tail)) = rest.split_once(']') else { continue };
         let values = lists.entry(name).or_default();
         match tail {
             "[]" => values.push(v.clone()),
@@ -343,17 +399,34 @@ fn filters(call: &Call, x: &Extra) -> Result<Filters, Fallback> {
                     values.push(v.clone());
                 }
             }
-            _ => return Err(Fallback("nested filters param")),
+            _ => continue,
         }
     }
-    if scalar.is_some_and(|s| !s.is_empty()) || (scalar.is_some() && !lists.is_empty()) {
-        return Err(Fallback("filters param type"));
+    if scalar.is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback::raised(
+            "TypeError",
+            "no implicit conversion of Symbol into Integer".into(),
+        ));
     }
     let given = |name: &str| lists.get(name).filter(|v| !v.is_empty());
-    if given("fromDate").is_some() || given("toDate").is_some() {
-        return Err(Fallback("date filter"));
-    }
     let mut f = Filters::default();
+    let now_utc = call.ctx.clock.now_naive();
+    if let Some(s) = given("fromDate").and_then(|v| v.last()) {
+        if let Ok(Some(utc)) = crate::time_parse::zone_parse(&zone, s, now_utc) {
+            let local_date = zone.utc_to_local(utc).date();
+            if let Some(bod) = local_date.and_hms_opt(0, 0, 0) {
+                f.from_date = Some(crate::time_parse::local_to_utc(&zone, bod));
+            }
+        }
+    }
+    if let Some(s) = given("toDate").and_then(|v| v.last()) {
+        if let Ok(Some(utc)) = crate::time_parse::zone_parse(&zone, s, now_utc) {
+            let local_date = zone.utc_to_local(utc).date();
+            if let Some(eod) = local_date.and_hms_micro_opt(23, 59, 59, 999_999) {
+                f.to_date = Some(crate::time_parse::local_to_utc(&zone, eod));
+            }
+        }
+    }
     if let Some(rules) = given("ruleTypes") {
         f.rule_types = rules.clone();
     }
@@ -390,7 +463,7 @@ fn ruby_strip(s: &str) -> &str {
 
 async fn show_issue_summary(call: Call, x: Extra) -> Outcome {
     let c = check(&call, &x).await?;
-    let f = filters(&call, &x)?;
+    let f = filters(&call, &x, &c.zone)?;
     let s = db::summary(c.env.pool, c.course, &f).await?;
     let by_rule: Map<String, Value> = s.by_rule_type.into_iter().map(|(rule, n)| (rule, json!(n))).collect();
     Ok(call.json(json!({ "active": s.active, "resolved": s.resolved, "by_rule_type": by_rule })))
@@ -419,24 +492,25 @@ async fn close_issues(c: &Checked<'_>) -> Result<bool, Fallback> {
 
 async fn index_resource_scans(call: Call, x: Extra) -> Outcome {
     let c = check(&call, &x).await?;
-    let f = filters(&call, &x)?;
+    let f = filters(&call, &x, &c.zone)?;
     let sort = sort(&call, &c).await?;
     let pool = c.env.pool;
     let total = db::count_scans(pool, c.course, &f).await?;
     let page = Page::from_params(&call.params, total as usize).ok_or(Fallback::INVALID_PAGE)?;
-    if page.current > page.last() {
-        return Err(Fallback("page past the end"));
-    }
-    let range = page.range();
-    let scans = db::scans_page(pool, c.course, &f, sort, page.per_page, range.start as i64).await?;
-    let out = scans_json(pool, &scans).await?;
+    let out = if page.current > page.last() || total == 0 {
+        Vec::new()
+    } else {
+        let range = page.range();
+        let scans = db::scans_page(pool, c.course, &f, sort, page.per_page, range.start as i64).await?;
+        scans_json(pool, &scans).await?
+    };
     let base = format!("/courses/{}/accessibility/resource_scan", c.course);
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
 /// `scan_attributes` for each scan, with its issues (`preload(:accessibility_issues)`).
-async fn scans_json(pool: &canvas_db::PgPool, scans: &[Scan]) -> Result<Vec<Value>, Fallback> {
+pub(self) async fn scans_json(pool: &canvas_db::PgPool, scans: &[Scan]) -> Result<Vec<Value>, Fallback> {
     let ids: Vec<i64> = scans.iter().map(|s| s.id).collect();
     let issues = db::issues_for_scans(pool, &ids).await?;
     let mut out = Vec::with_capacity(scans.len());
@@ -454,7 +528,12 @@ async fn poll_resource_scans(call: Call, x: Extra) -> Outcome {
     // `params[:scan_ids]&.split(",")&.map(&:to_i)`: `split` drops trailing empties
     let raw = match call.params.value("scan_ids") {
         None | Some(Param::Null) => "",
-        Some(p) => p.text().ok_or(Fallback("non-string scan_ids"))?,
+        Some(p) => p.text().ok_or_else(|| {
+            Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'split' for {}", crate::api::raised::receiver(p)),
+            )
+        })?,
     };
     let mut parts: Vec<&str> = raw.split(',').collect();
     while parts.last().is_some_and(|p| p.is_empty()) {
@@ -501,7 +580,7 @@ async fn close_scan_issues(call: Call, x: Extra, raw_id: String) -> Outcome {
         if scan.closed_at.is_none() {
             return Ok(failed("Resource is not closed"));
         }
-        return Err(Fallback("resource scan reopen re-scan"));
+        return extra::reopen_scan_issues(&call, &c, &scan).await;
     }
     if scan.closed_at.is_some() {
         return Ok(failed("Resource is already closed"));
@@ -521,51 +600,51 @@ struct Resource {
     scan_path: Option<String>,
 }
 
-async fn resource(pool: &canvas_db::PgPool, scan: &Scan) -> Result<Resource, Fallback> {
+async fn resource(pool: &canvas_db::PgPool, scan: &Scan) -> Result<Option<Resource>, Fallback> {
     let course = scan.course_id;
     if scan.is_syllabus {
-        return Ok(Resource {
+        return Ok(Some(Resource {
             id: course,
             class: "Syllabus".into(),
             url: format!("/courses/{course}/assignments/syllabus"),
             scan_path: Some(format!("/courses/{course}/syllabus")),
-        });
+        }));
     }
-    let sti = |table, id| async move {
-        db::resource_type(pool, table, id).await?.ok_or(Fallback("scan resource row"))
-    };
     Ok(match (scan.wiki_page_id, scan.assignment_id, scan.discussion_topic_id, scan.announcement_id) {
         (Some(id), ..) => {
-            Resource { id, class: "WikiPage".into(), url: format!("/courses/{course}/pages/{id}"), scan_path: None }
+            Some(Resource { id, class: "WikiPage".into(), url: format!("/courses/{course}/pages/{id}"), scan_path: None })
         }
         (_, Some(id), ..) => {
             // belongs_to :assignment finds only `type = 'Assignment'` rows
-            if sti(ResourceTable::Assignments, id).await?.as_deref() != Some("Assignment") {
-                return Err(Fallback("assignment subclass"));
+            match db::resource_type(pool, ResourceTable::Assignments, id).await? {
+                Some(Some(ref t)) if t == "Assignment" => Some(Resource {
+                    id,
+                    class: "Assignment".into(),
+                    url: format!("/courses/{course}/assignments/{id}"),
+                    scan_path: None,
+                }),
+                _ => None,
             }
-            Resource {
+        }
+        (_, _, Some(id), _) => match db::resource_type(pool, ResourceTable::DiscussionTopics, id).await? {
+            Some(t) => Some(Resource {
                 id,
-                class: "Assignment".into(),
-                url: format!("/courses/{course}/assignments/{id}"),
+                class: t.unwrap_or_else(|| "DiscussionTopic".into()),
+                url: format!("/courses/{course}/discussion_topics/{id}"),
                 scan_path: None,
-            }
-        }
-        (_, _, Some(id), _) => {
-            let class = sti(ResourceTable::DiscussionTopics, id).await?.unwrap_or_else(|| "DiscussionTopic".into());
-            Resource { id, class, url: format!("/courses/{course}/discussion_topics/{id}"), scan_path: None }
-        }
-        (_, _, _, Some(id)) => {
-            if sti(ResourceTable::DiscussionTopics, id).await?.as_deref() != Some("Announcement") {
-                return Err(Fallback("announcement row of another type"));
-            }
-            Resource {
+            }),
+            None => None,
+        },
+        (_, _, _, Some(id)) => match db::resource_type(pool, ResourceTable::DiscussionTopics, id).await? {
+            Some(Some(ref t)) if t == "Announcement" => Some(Resource {
                 id,
                 class: "Announcement".into(),
                 url: format!("/courses/{course}/announcements/{id}"),
                 scan_path: None,
-            }
-        }
-        _ => return Err(Fallback("scan without a page, assignment or topic")),
+            }),
+            _ => None,
+        },
+        _ => None,
     })
 }
 
@@ -575,51 +654,49 @@ async fn scan_json(pool: &canvas_db::PgPool, scan: &Scan, issues: &[&db::Issue])
     let mut h = Map::new();
     h.insert("id".into(), json!(scan.id));
     h.insert("course_id".into(), json!(scan.course_id));
-    h.insert("resource_id".into(), json!(r.id));
-    h.insert("resource_type".into(), json!(r.class));
+    h.insert("resource_id".into(), json!(r.as_ref().map(|r| r.id)));
+    h.insert("resource_type".into(), json!(r.as_ref().map(|r| r.class.as_str())));
     h.insert("resource_name".into(), json!(scan.resource_name));
     h.insert("resource_workflow_state".into(), json!(scan.resource_workflow_state));
     h.insert("resource_updated_at".into(), json!(scan.resource_updated_at.map(iso8601).unwrap_or_default()));
-    h.insert("resource_url".into(), json!(r.url));
-    h.insert("resource_scan_path".into(), json!(r.scan_path));
+    h.insert("resource_url".into(), json!(r.as_ref().map(|r| r.url.as_str())));
+    h.insert("resource_scan_path".into(), json!(r.as_ref().and_then(|r| r.scan_path.as_deref())));
     h.insert("workflow_state".into(), json!(scan.workflow_state));
     h.insert("error_message".into(), json!(scan.error_message.clone().unwrap_or_default()));
     h.insert("closed_at".into(), json!(scan.closed_at.map(iso8601)));
     if scan.workflow_state == "completed" {
         h.insert("issue_count".into(), json!(scan.issue_count));
         h.insert("closed_issue_count".into(), json!(issues.iter().filter(|i| i.workflow_state == "closed").count()));
-        let active: Result<Vec<Value>, Fallback> =
-            issues.iter().filter(|i| i.workflow_state == "active").map(|i| issue_json(i)).collect();
-        h.insert("issues".into(), Value::Array(active?));
+        let active: Vec<Value> = issues.iter().filter(|i| i.workflow_state == "active").map(|i| issue_json(i)).collect();
+        h.insert("issues".into(), Value::Array(active));
     }
     Ok(Value::Object(h))
 }
 
 /// `ResourceScanController#issue_attributes`.
-fn issue_json(issue: &db::Issue) -> Result<Value, Fallback> {
+fn issue_json(issue: &db::Issue) -> Value {
     let rule = rules::RULES.iter().find(|r| r.id == issue.rule_type);
-    let meta = |raw: &Option<String>| -> Result<Value, Fallback> {
-        match raw {
-            None => Ok(Value::Null),
-            Some(text) => serde_json::from_str(text).map_err(|_| Fallback("issue metadata")),
-        }
+    let meta = |raw: &Option<String>| -> Value {
+        raw.as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or(Value::Null)
     };
     let why = match rule.and_then(|r| r.why.as_ref()) {
         None => Value::Null,
         Some(rules::Text::One(s)) => json!(s),
         Some(rules::Text::Many(v)) => json!(v),
     };
-    Ok(json!({
+    json!({
         "id": issue.id,
         "rule_id": issue.rule_type,
-        "element": meta(&issue.element)?,
+        "element": meta(&issue.element),
         "display_name": rule.and_then(|r| r.display_name),
         "message": rule.and_then(|r| r.message),
         "why": why,
         "path": issue.node_path,
         "issue_url": rule.and_then(|r| r.link),
-        "form": meta(&issue.form)?,
-    }))
+        "form": meta(&issue.form),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -656,7 +733,7 @@ async fn load_issue_resource(
     }
 }
 
-fn param_opt_str(p: Option<&Param>) -> Result<Option<String>, Fallback> {
+pub(self) fn param_opt_str(p: Option<&Param>) -> Result<Option<String>, Fallback> {
     match p {
         None | Some(Param::Null) => Ok(None),
         Some(Param::Str(s)) => Ok(Some(s.clone())),
@@ -666,13 +743,18 @@ fn param_opt_str(p: Option<&Param>) -> Result<Option<String>, Fallback> {
     }
 }
 
-/// `find_resource`'s `context.<resources>.find(resource_id)`. Its
-/// `RecordNotFound` (an id `find` can't cast, or none) stays in Rails.
-fn resource_id(p: Option<&Param>) -> Result<i64, Fallback> {
+/// `find_resource`'s `context.<resources>.find(resource_id)`.
+fn resource_id(p: Option<&Param>, course: i64) -> Result<i64, Fallback> {
+    let nf = || {
+        Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            page_no_cache: true,
+            ..crate::page::error_pages::ErrorAt::new("Course", course, None)
+        })
+    };
     match p {
-        Some(Param::Str(s)) => crate::api::find::find_id(s)?.ok_or(Fallback("preview create resource not found")),
-        Some(Param::Num(n)) => n.parse::<i64>().map_err(|_| Fallback("non-integer accessibility id")),
-        None | Some(Param::Null) => Err(Fallback("preview create without content_id")),
+        Some(Param::Str(s)) => crate::api::find::find_id(s)?.ok_or_else(nf),
+        Some(Param::Num(n)) => n.parse::<i64>().map_err(|_| nf()),
+        None | Some(Param::Null) => Err(nf()),
         _ => Err(Fallback("non-scalar accessibility id")),
     }
 }
@@ -690,11 +772,17 @@ async fn show_preview(call: Call, x: Extra) -> Outcome {
         None => None,
     };
     let Some(issue) = issue else {
-        return Err(Fallback("preview issue not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            page_no_cache: true,
+            ..crate::page::error_pages::ErrorAt::new("Course", c.course, None)
+        }));
     };
     let target = issue_resource(&issue)?;
     let Some(res) = load_issue_resource(c.env.pool, target).await? else {
-        return Err(Fallback("preview resource not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            page_no_cache: true,
+            ..crate::page::error_pages::ErrorAt::new("Course", c.course, None)
+        }));
     };
     if res.updated_at.is_some_and(|u| u > issue.created_at) {
         return Ok(call.enc.render(
@@ -726,38 +814,57 @@ async fn show_preview(call: Call, x: Extra) -> Outcome {
 /// `Accessibility::PreviewController#create`.
 async fn create_preview(call: Call, x: Extra) -> Outcome {
     let c = check(&call, &x).await?;
-    let Some(rule) = param_opt_str(call.params.value("rule"))? else {
-        return Err(Fallback("preview create without rule"));
-    };
-    let Some(content_type) = param_opt_str(call.params.value("content_type"))? else {
-        return Err(Fallback("preview create without content_type"));
-    };
+    let rule = param_opt_str(call.params.value("rule"))?;
+    let content_type = param_opt_str(call.params.value("content_type"))?.unwrap_or_default();
     let content_id = call.params.value("content_id");
     let path = param_opt_str(call.params.value("path"))?;
     let value = param_opt_str(call.params.value("value"))?;
 
     let res = match content_type.as_str() {
         "Page" => {
-            let id = resource_id(content_id)?;
+            let id = resource_id(content_id, c.course)?;
             db::load_wiki_page(c.env.pool, id, Some(c.course)).await?
         }
         "Assignment" => {
-            let id = resource_id(content_id)?;
+            let id = resource_id(content_id, c.course)?;
             db::load_assignment(c.env.pool, id, Some(c.course)).await?
         }
         "DiscussionTopic" | "Announcement" => {
-            let id = resource_id(content_id)?;
+            let id = resource_id(content_id, c.course)?;
             db::load_discussion_topic(c.env.pool, id, Some(c.course)).await?
         }
         "Syllabus" => db::load_syllabus(c.env.pool, c.course).await?,
-        _ => return Err(Fallback("unsupported preview content_type")),
+        _ => {
+            return Err(Fallback::raised(
+                "ArgumentError",
+                format!("Unsupported resource type: {content_type}"),
+            ));
+        }
     };
     let Some(res) = res else {
-        return Err(Fallback("preview create resource not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            page_no_cache: true,
+            ..crate::page::error_pages::ErrorAt::new("Course", c.course, None)
+        }));
     };
-    let Some(path_str) = path.as_deref().filter(|p| !p.trim().is_empty()) else {
-        return Err(Fallback("preview create without path"));
+    let Some(rule) = rule.filter(|r| rules::RULES.iter().any(|k| k.id == r)) else {
+        return Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method 'id' for class NilClass".into(),
+        ));
     };
+    let Some(path_str) = path.as_deref() else {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "content": null, "path": null, "error": "undefined method 'sub' for nil" }),
+        ));
+    };
+    if path_str.trim().is_empty() {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "content": null, "path": null, "error": format!("Element not found for path: {path_str}") }),
+        ));
+    }
     let outcome = canvas_a11y::fix::run_fix(
         res.html.as_deref().unwrap_or(""),
         &rule,
@@ -794,7 +901,7 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
     )
     .await?;
     if !can_manage {
-        return Err(Fallback("accessibility tab unauthorized"));
+        return Err(refused(c.course));
     }
 
     // `@context.accessibility_issues.find(params[:id])`
@@ -803,7 +910,10 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
         None => None,
     };
     let Some(issue) = issue else {
-        return Err(Fallback("issue not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            page_no_cache: true,
+            ..crate::page::error_pages::ErrorAt::new("Course", c.course, None)
+        }));
     };
 
     let workflow_state = param_opt_str(call.params.value("workflow_state"))?;
@@ -821,8 +931,8 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
         }
         let value = param_opt_str(call.params.value("value"))?;
         let allow_nil = matches!(issue.rule_type.as_str(), "img-alt" | "img-alt-filename" | "img-alt-length");
-        match value.as_deref() {
-            None if allow_nil => {}
+        let sanitized_value = match value.as_deref() {
+            None if allow_nil => None,
             None => {
                 return Ok(call.enc.render(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -835,12 +945,8 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
                     json!({ "error": "Value is required for resolved state" }),
                 ));
             }
-            Some(v) => {
-                if v.contains('<') || v.contains('>') || v.contains('&') {
-                    return Err(Fallback("value needs Sanitize.clean"));
-                }
-            }
-        }
+            Some(v) => Some(canvas_a11y::sanitize::clean_default(v).map_err(|u| Fallback(u.0))?),
+        };
 
         let target = issue_resource(&issue)?;
         if matches!(target, IssueResource::Syllabus(_))
@@ -849,28 +955,38 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
             return Err(Fallback("syllabus versioning"));
         }
         let Some(res) = load_issue_resource(c.env.pool, target).await? else {
-            return Err(Fallback("issue resource not found"));
+            return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+                page_no_cache: true,
+                ..crate::page::error_pages::ErrorAt::new("Course", c.course, None)
+            }));
         };
         if matches!(target, IssueResource::DiscussionTopic(_)) && res.extra_id.is_some() {
             return Err(Fallback("graded discussion topic fix"));
         }
-        let Some(path_str) = issue.node_path.as_deref().filter(|p| !p.trim().is_empty()) else {
-            return Err(Fallback("issue without node_path"));
+        let Some(path_str) = issue.node_path.as_deref() else {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "undefined method 'sub' for nil" }),
+            ));
         };
+        if path_str.trim().is_empty() {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("Element not found for path: {path_str}") }),
+            ));
+        }
         let outcome = canvas_a11y::fix::run_fix(
             res.html.as_deref().unwrap_or(""),
             &issue.rule_type,
             path_str,
-            value.as_deref(),
+            sanitized_value.as_deref(),
             false,
         )
         .map_err(|u| Fallback(u.0))?;
         if let Some(err) = outcome.error {
             return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "error": err })));
         }
-        let Some(fixed_html) = outcome.content else {
-            return Err(Fallback("fix produced no content"));
-        };
+        let fixed_html = outcome.content.unwrap_or_default();
 
         let mut tx = c.env.pool.begin().await.map_err(crate::api::raised::db_err)?;
         match target {
@@ -934,10 +1050,10 @@ async fn account_accessibility_page(mut req: Req, raw_account: String) -> Result
     };
     let sa_target = Target::load(&env, ContextRef::Account(shell.site_admin))
         .await?
-        .ok_or(Fallback("site_admin target"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let acct_target = Target::load(&env, ContextRef::Account(aid))
         .await?
-        .ok_or(Fallback("account target"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let enabled = env
         .feature_enabled(&sa_target, "a11y_checker_account_statistics")
         .await?
@@ -1029,10 +1145,10 @@ async fn show_account_issue_summary(call: Call, raw_account: String) -> Outcome 
 
     let sa_target = Target::load(&env, ContextRef::Account(site_admin_id))
         .await?
-        .ok_or(Fallback("site_admin target"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let acct_target = Target::load(&env, ContextRef::Account(aid))
         .await?
-        .ok_or(Fallback("account target"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let can_see_tab = can_read_course_list
         && env.feature_enabled(&sa_target, "a11y_checker_account_statistics").await?
         && (env.feature_enabled(&acct_target, "a11y_checker").await?

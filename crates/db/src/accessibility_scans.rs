@@ -41,6 +41,8 @@ pub struct Filters {
     pub workflow_states: Vec<String>,
     /// The `ILIKE` pattern: stripped, LIKE-escaped, downcased, wrapped in `%`.
     pub search: Option<String>,
+    pub from_date: Option<NaiveDateTime>,
+    pub to_date: Option<NaiveDateTime>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +112,12 @@ fn scans_where(q: &mut QueryBuilder<'_, Postgres>, course_id: i64, f: &Filters) 
     }
     if let Some(term) = &f.search {
         q.push(" AND accessibility_resource_scans.resource_name ILIKE ").push_bind(term.clone());
+    }
+    if let Some(from) = f.from_date {
+        q.push(" AND accessibility_resource_scans.resource_updated_at >= ").push_bind(from);
+    }
+    if let Some(to) = f.to_date {
+        q.push(" AND accessibility_resource_scans.resource_updated_at <= ").push_bind(to);
     }
 }
 
@@ -643,4 +651,320 @@ pub async fn account_issue_summary(
     }
     let row: (i64, i64) = q.build_query_as().fetch_one(pool).await?;
     Ok(row)
+}
+
+/// Metadata from the resource referenced by an `AccessibilityResourceScan`,
+/// used when reopening (`BulkCloseIssuesService#reopen_issues` -> `ResourceScannerService#call`).
+#[derive(Clone, Debug)]
+pub struct ScanResourceMeta {
+    pub ar_class: &'static str,
+    pub singleton_type: &'static str,
+    pub resource_id: i64,
+    pub resource_name: Option<String>,
+    pub resource_workflow_state: String,
+    pub resource_updated_at: Option<NaiveDateTime>,
+}
+
+pub async fn load_scan_resource_meta(
+    pool: &PgPool,
+    scan: &Scan,
+) -> Result<Option<ScanResourceMeta>, sqlx::Error> {
+    if scan.is_syllabus {
+        let row: Option<(String, Option<NaiveDateTime>)> = sqlx::query_as(
+            "SELECT workflow_state, updated_at FROM public.courses WHERE id = $1",
+        )
+        .bind(scan.course_id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((ws, updated_at)) = row else {
+            return Ok(None);
+        };
+        let rws = if ws == "available" { "published" } else { "unpublished" };
+        return Ok(Some(ScanResourceMeta {
+            ar_class: "Course",
+            singleton_type: "accessibility/syllabus_resource",
+            resource_id: scan.course_id,
+            resource_name: Some("Syllabus".into()),
+            resource_workflow_state: rws.into(),
+            resource_updated_at: updated_at,
+        }));
+    }
+    if let Some(id) = scan.wiki_page_id {
+        let row: Option<(Option<String>, String, Option<NaiveDateTime>)> = sqlx::query_as(
+            "SELECT title, workflow_state, updated_at FROM public.wiki_pages WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((title, ws, updated_at)) = row else {
+            return Ok(None);
+        };
+        let rws = if ws == "active" { "published" } else { "unpublished" };
+        return Ok(Some(ScanResourceMeta {
+            ar_class: "WikiPage",
+            singleton_type: "wiki_page",
+            resource_id: id,
+            resource_name: title,
+            resource_workflow_state: rws.into(),
+            resource_updated_at: updated_at,
+        }));
+    }
+    if let Some(id) = scan.assignment_id {
+        let row: Option<(Option<String>, String, Option<NaiveDateTime>)> = sqlx::query_as(
+            "SELECT title, workflow_state, updated_at FROM public.assignments WHERE id = $1 AND type = 'Assignment'",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((title, ws, updated_at)) = row else {
+            return Ok(None);
+        };
+        let rws = if ws == "published" { "published" } else { "unpublished" };
+        return Ok(Some(ScanResourceMeta {
+            ar_class: "Assignment",
+            singleton_type: "assignment",
+            resource_id: id,
+            resource_name: title,
+            resource_workflow_state: rws.into(),
+            resource_updated_at: updated_at,
+        }));
+    }
+    if let Some(id) = scan.discussion_topic_id.or(scan.announcement_id) {
+        let is_ann = scan.announcement_id.is_some();
+        let row: Option<(Option<String>, String, Option<NaiveDateTime>, Option<String>)> = sqlx::query_as(
+            "SELECT title, workflow_state, updated_at, type FROM public.discussion_topics WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((title, ws, updated_at, kind)) = row else {
+            return Ok(None);
+        };
+        let rws = if ws == "active" { "published" } else { "unpublished" };
+        let (ar_class, singleton_type) = if is_ann || kind.as_deref() == Some("Announcement") {
+            ("Announcement", "announcement")
+        } else {
+            ("DiscussionTopic", "discussion_topic")
+        };
+        return Ok(Some(ScanResourceMeta {
+            ar_class,
+            singleton_type,
+            resource_id: id,
+            resource_name: title,
+            resource_workflow_state: rws.into(),
+            resource_updated_at: updated_at,
+        }));
+    }
+    Ok(None)
+}
+
+/// `BulkCloseIssuesService#reopen_issues` + `ResourceScannerService#first_or_initialize_scan`:
+/// clears `closed_at` and resets the scan to `queued` with 0 issues.
+pub async fn reopen_scan_to_queued(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    scan_id: i64,
+    meta: &ScanResourceMeta,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.accessibility_resource_scans
+         SET closed_at = NULL, workflow_state = 'queued',
+             resource_name = $2, resource_workflow_state = $3,
+             resource_updated_at = $4, issue_count = 0, error_message = NULL,
+             updated_at = $5
+         WHERE id = $1",
+    )
+    .bind(scan_id)
+    .bind(&meta.resource_name)
+    .bind(&meta.resource_workflow_state)
+    .bind(meta.resource_updated_at)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map(drop)
+}
+
+/// Active TeacherEnrollment/DesignerEnrollment course ids in non-completed, non-deleted courses.
+pub async fn user_educator_course_ids(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT c.id, c.account_id
+         FROM public.enrollments e
+         INNER JOIN public.courses c ON c.id = e.course_id
+         WHERE e.user_id = $1
+           AND e.workflow_state = 'active'
+           AND e.type IN ('TeacherEnrollment', 'DesignerEnrollment')
+           AND c.workflow_state NOT IN ('completed', 'deleted')",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct EducatorCourseStatRow {
+    pub id: i64,
+    pub course_id: i64,
+    pub active_issue_count: i32,
+    pub resolved_issue_count: i32,
+    pub closed_issue_count: i32,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub course_name: Option<String>,
+    pub course_code: Option<String>,
+    pub course_workflow_state: String,
+}
+
+pub async fn count_educator_course_statistics(pool: &PgPool, course_ids: &[i64]) -> Result<i64, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(0);
+    }
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.accessibility_course_statistics
+         WHERE course_id = ANY($1) AND workflow_state = 'active'",
+    )
+    .bind(course_ids)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn list_educator_course_statistics(
+    pool: &PgPool,
+    course_ids: &[i64],
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<EducatorCourseStatRow>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT s.id, s.course_id, s.active_issue_count, s.resolved_issue_count, s.closed_issue_count,
+                s.workflow_state, s.created_at, s.updated_at,
+                c.name AS course_name, c.course_code, c.workflow_state AS course_workflow_state
+         FROM public.accessibility_course_statistics s
+         INNER JOIN public.courses c ON c.id = s.course_id
+         WHERE s.course_id = ANY($1) AND s.workflow_state = 'active'
+         LIMIT $2 OFFSET $3",
+    )
+    .bind(course_ids)
+    .bind(limit)
+    .bind(offset)
+    .persistent(false)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct LegacyIssueResourceRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub url_slug: Option<String>,
+    pub body: Option<String>,
+    pub workflow_state: String,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+pub async fn list_course_wiki_pages_for_issues(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<LegacyIssueResourceRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT wp.id, wp.title, wp.url AS url_slug, wp.body, wp.workflow_state, wp.updated_at
+         FROM public.wiki_pages wp
+         INNER JOIN public.courses c ON c.wiki_id = wp.wiki_id
+         WHERE c.id = $1 AND wp.workflow_state <> 'deleted'
+         ORDER BY wp.updated_at DESC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_course_assignments_for_issues(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<LegacyIssueResourceRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, NULL::text AS url_slug, description AS body, workflow_state, updated_at
+         FROM public.assignments
+         WHERE context_type = 'Course' AND context_id = $1
+           AND workflow_state <> 'deleted'
+           AND type = 'Assignment'
+           AND COALESCE(submission_types, '') NOT LIKE '%online_quiz%'
+           AND (assignment_group_id IS NOT NULL OR true)
+         ORDER BY updated_at DESC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_course_announcements_for_issues(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<LegacyIssueResourceRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, NULL::text AS url_slug, message AS body, workflow_state, updated_at
+         FROM public.discussion_topics
+         WHERE context_type = 'Course' AND context_id = $1
+           AND type = 'Announcement' AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_course_discussion_topics_for_issues(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<LegacyIssueResourceRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, NULL::text AS url_slug, message AS body, workflow_state, updated_at
+         FROM public.discussion_topics
+         WHERE context_type = 'Course' AND context_id = $1
+           AND type IS NULL AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseSyllabusInfo {
+    pub syllabus_body: Option<String>,
+    pub workflow_state: String,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+pub async fn load_course_syllabus_info(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<CourseSyllabusInfo>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT syllabus_body, workflow_state, updated_at FROM public.courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AltTextAttachmentRow {
+    pub id: i64,
+    pub size: Option<i64>,
+    pub content_type: Option<String>,
+    pub context_type: String,
+    pub context_id: i64,
+}
+
+pub async fn find_attachment_basic(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<AltTextAttachmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, size, content_type, context_type, context_id FROM public.attachments WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
 }
