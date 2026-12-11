@@ -167,9 +167,40 @@ def pages(s):
     ]
 
 
+def commit3(s):
+    c, mt = s["course"], s["m_topic"]
+    cg, cgt = s["c_group"], s["c_group_topic"]
+    ag, agt = s["a_group"], s["a_group_topic"]
+    ep, epa = s["ep"], s["ep_entry_allow"]
+    long_title = "T" * 256
+    long_comment = "C" * 65536
+    return [
+        Case("group topics index account group teacher", f"/groups/{ag}/discussion_topics", "teacher", accept=HTML, write=True),
+        Case("group topics index course group teacher", f"/groups/{cg}/discussion_topics", "teacher", accept=HTML, write=True),
+        Case("group topics index course group outsider unauth", f"/groups/{cg}/discussion_topics", "outsider", accept=HTML),
+        Case("group topic edit course group mobile embed", f"/groups/{cg}/discussion_topics/{cgt}/edit?embed=true", "teacher", accept=HTML),
+        Case("group topic new account group mobile embed", f"/groups/{ag}/discussion_topics/new?embed=true", "teacher", accept=HTML),
+        Case("topic create title too long", f"/api/v1/courses/{c}/discussion_topics", "teacher", "POST", write=True,
+             form={"title": long_title, "message": "<p>hi</p>"}),
+        Case("topic create invalid discussion_type", f"/api/v1/courses/{c}/discussion_topics", "teacher", "POST", write=True,
+             form={"title": "Bad Type", "discussion_type": "bogus"}),
+        Case("topic update title too long", f"/api/v1/courses/{c}/discussion_topics/{mt}", "teacher", "PUT", write=True,
+             form={"title": long_title}),
+        Case("topic update invalid discussion_type", f"/api/v1/courses/{c}/discussion_topics/{mt}", "teacher", "PUT", write=True,
+             form={"discussion_type": "bogus"}),
+        Case("page comment create too long json", f"/eportfolios/{ep}/entries/{epa}/comments", "s1", "POST",
+             accept="application/json", write=True, form={"page_comment[message]": long_comment}),
+        Case("page comment create too long html", f"/eportfolios/{ep}/entries/{epa}/comments", "s1", "POST",
+             accept=HTML, write=True, form={"page_comment[message]": long_comment}),
+        Case("account group topic view include_enrollment_state",
+             f"/api/v1/groups/{ag}/discussion_topics/{agt}/view?include_enrollment_state=true", "teacher"),
+    ]
+
+
 SETS = {
     "html_rewriter": html_rewriter,
     "mentions": mentions,
     "group_html": group_html,
     "pages": pages,
+    "commit3": commit3,
 }

@@ -246,9 +246,18 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         || ddb::course_has_post_grades_lti_tool(pool, course_id, &account_ids).await?;
     let usage_rights_required = course_settings.truthy("usage_rights_required")
         || account_inherited_bool(&account_chain, "usage_rights_required", false);
-    if is_new && course_env.settings.as_deref().is_some_and(|s| s.contains("default_discussion_settings")) {
-        return Err(Fallback("discussion_topics#new default_discussion_settings"));
-    }
+    let default_disc_settings = if is_new {
+        super::pages::yaml_setting_to_json(course_env.settings.as_deref(), "default_discussion_settings")
+            .filter(|v| match v {
+                Value::Null => false,
+                Value::Object(m) => !m.is_empty(),
+                Value::String(s) => !s.trim().is_empty(),
+                _ => true,
+            })
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     if course_env.settings.as_deref().is_some_and(|s| s.contains("default_due_time"))
         || account_chain.iter().any(|a| a.settings.as_deref().is_some_and(|s| s.contains("default_due_time")))
     {
@@ -817,7 +826,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     env.insert("DISCUSSION_DEFAULT_EXPAND_ENABLED".into(), json!(true));
     env.insert("DISCUSSION_DEFAULT_SORT_ENABLED".into(), json!(true));
     env.insert("DISCUSSION_CONTENT_LOCKED".into(), json!(discussion_content_locked));
-    env.insert("DEFAULT_DISCUSSION_SETTINGS".into(), Value::Null);
+    env.insert("DEFAULT_DISCUSSION_SETTINGS".into(), default_disc_settings);
     env.insert("SECTION_LIST".into(), section_list_json(&filtered_sections, true));
     env.insert("USER_HAS_RESTRICTED_VISIBILITY".into(), json!(user_has_restricted_vis));
     if let Some(ref topic) = existing_topic {

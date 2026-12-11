@@ -922,7 +922,43 @@ const GROUP_TOPIC_RIGHTS: &[&'static str] = &[
     "manage_tags_add",
     "manage_tags_edit",
     "manage_tags_delete",
+    "edit_discussion_anonymity",
+    "edit_discussion_options",
+    "edit_discussion_views",
+    "apply_default_discussion_options",
 ];
+
+pub(super) fn yaml_to_json(v: &canvas_core::yaml::Value) -> Value {
+    use canvas_core::yaml::Value as Y;
+    match v {
+        Y::Nil => Value::Null,
+        Y::Bool(b) => Value::Bool(*b),
+        Y::Int(n) => Value::from(*n),
+        Y::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
+        Y::BigDecimal(s) | Y::Str(s) | Y::Symbol(s) => Value::String(s.clone()),
+        Y::Array(items) => Value::Array(items.iter().map(yaml_to_json).collect()),
+        Y::Hash(pairs) | Y::HashWithIndifferentAccess(pairs) => {
+            let mut m = Map::new();
+            for (k, val) in pairs {
+                let key = match k {
+                    Y::Str(s) | Y::Symbol(s) => s.clone(),
+                    Y::Int(n) => n.to_string(),
+                    _ => continue,
+                };
+                m.insert(key, yaml_to_json(val));
+            }
+            Value::Object(m)
+        }
+        _ => Value::Null,
+    }
+}
+
+pub(super) fn yaml_setting_to_json(raw: Option<&str>, key: &str) -> Option<Value> {
+    let raw = raw?;
+    let doc = canvas_core::yaml::decode(raw).ok()?;
+    let val = doc.get(key)?;
+    Some(yaml_to_json(val))
+}
 
 /// `topic.locked? || topic.locked_for?(user)` folded through `[:can_view]`, as
 /// `DiscussionTopicsController#index` partitions a group's topics.
@@ -998,10 +1034,25 @@ async fn group_topics_index_inner(
     if !ctx.can("read") {
         return render_group_unauthorized(&req, &shell, ctx, &headers, Map::new(), None, false, true).await;
     }
-    if !ctx.can("read_forum") {
-        return Err(Fallback("discussion_topics#index group unauthorized"));
-    }
     let pool = req.ctx.app.db.default_pool();
+    if !ctx.can("read_forum") {
+        let account_chain = penv::account_chain_settings(pool, ctx.account_id).await?;
+        let mut env = Map::new();
+        let domain = shell.base_url.split("://").nth(1).unwrap_or(&shell.base_url);
+        insert_rce_js_env(
+            &mut env,
+            &RceInputs {
+                pool,
+                test_mode: req.ctx.app.test_mode,
+                domain,
+                has_user: true,
+                context: ctx.rce_context(),
+                account_chain: Some(&account_chain),
+            },
+        )
+        .await?;
+        return render_group_unauthorized(&req, &shell, ctx, &headers, env, None, true, false).await;
+    }
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
 
@@ -1112,9 +1163,7 @@ async fn group_topics_index_inner(
         .await?;
     let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
         .await?;
-    if fenv.feature_enabled(&root_target, "default_discussion_options").await? {
-        return Err(Fallback("discussion_topics#index default_discussion_options"));
-    }
+    let default_disc_opts = fenv.feature_enabled(&root_target, "default_discussion_options").await?;
     if fenv.feature_enabled(&site_admin_target, "disallow_threaded_replies_manage").await? {
         return Err(Fallback("discussion_topics#index group side comments"));
     }
@@ -1131,16 +1180,12 @@ async fn group_topics_index_inner(
                 json!(format!("/courses/{cid}/settings#tab-features")),
             )
         }
-        None => return Err(Fallback("discussion_topics#index account group")),
+        None => (
+            fenv.feature_enabled(&account_target, "discussion_checkpoints").await?,
+            fenv.feature_enabled(&account_target, "react_discussions_post").await?,
+            json!(format!("/accounts/{}/settings#tab-features", ctx.account_id)),
+        ),
     };
-    let post_grades = {
-        let ct = Target::existing(&fenv, ContextRef::Course(course_id.unwrap()))
-            .await?;
-        fenv.feature_enabled(&ct, "post_grades").await?
-    };
-    if post_grades {
-        return Err(Fallback("discussion_topics#index append_sis_data"));
-    }
 
     let mut env = Map::new();
     let domain = shell.base_url.split("://").nth(1).unwrap_or(&shell.base_url);
@@ -1190,10 +1235,10 @@ async fn group_topics_index_inner(
             "manage_content": ctx.can("manage_course_content_edit"),
             "publish": moderate,
             "read_as_admin": ctx.can("read_as_admin"),
-            "edit_discussion_anonymity": true,
-            "edit_discussion_options": true,
-            "edit_discussion_views": true,
-            "apply_default_discussion_options": false,
+            "edit_discussion_anonymity": !default_disc_opts || ctx.can("edit_discussion_anonymity"),
+            "edit_discussion_options": !default_disc_opts || ctx.can("edit_discussion_options"),
+            "edit_discussion_views": !default_disc_opts || ctx.can("edit_discussion_views"),
+            "apply_default_discussion_options": default_disc_opts && ctx.can("apply_default_discussion_options"),
         }),
     );
     env.insert("discussion_topic_menu_tools".into(), json!([]));
@@ -1365,15 +1410,6 @@ async fn course_topics_index_inner(
     let default_disc_opts = fenv
         .feature_enabled(&root_target, "default_discussion_options")
         .await?;
-    if default_disc_opts {
-        return Err(Fallback("discussion_topics#index default_discussion_options"));
-    }
-    let post_grades_flag = fenv.feature_enabled(&course_target, "post_grades").await?;
-    let post_to_sis = post_grades_flag
-        || ddb::course_has_post_grades_lti_tool(pool, course_id, &account_ids).await?;
-    if post_to_sis {
-        return Err(Fallback("discussion_topics#index append_sis_data"));
-    }
 
     let enr_feed = ddb::user_course_enrollment_feed(pool, course_id, me).await?;
     let mtype = enr_feed.as_ref().map(|(_, t)| t.as_str());
@@ -1559,10 +1595,10 @@ async fn course_topics_index_inner(
             "manage_content": ctx.can("manage_course_content_edit"),
             "publish": user_can_moderate,
             "read_as_admin": ctx.can("read_as_admin"),
-            "edit_discussion_anonymity": true,
-            "edit_discussion_options": true,
-            "edit_discussion_views": true,
-            "apply_default_discussion_options": false,
+            "edit_discussion_anonymity": !default_disc_opts || ctx.can("edit_discussion_anonymity"),
+            "edit_discussion_options": !default_disc_opts || ctx.can("edit_discussion_options"),
+            "edit_discussion_views": !default_disc_opts || ctx.can("edit_discussion_views"),
+            "apply_default_discussion_options": default_disc_opts && ctx.can("apply_default_discussion_options"),
         }),
     );
     env.insert("discussion_topic_menu_tools".into(), Value::Array(topic_menu_tools));
@@ -1600,6 +1636,18 @@ async fn course_topics_index_inner(
         env.insert(
             "SETTINGS_URL".into(),
             json!(format!("/api/v1/courses/{course_id}/settings")),
+        );
+    }
+    if default_disc_opts && can_change_settings {
+        let defaults = yaml_setting_to_json(course_env.settings.as_deref(), "default_discussion_settings")
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| json!({}));
+        env.insert(
+            "COURSE_DISCUSSION_SETTINGS".into(),
+            json!({
+                "use_default": course_settings.truthy("use_default_discussion_settings"),
+                "defaults": defaults,
+            }),
         );
     }
 

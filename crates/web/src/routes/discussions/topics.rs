@@ -722,9 +722,20 @@ pub(crate) async fn create(
         canvas_db::feature_flags::ContextRef::Account(call.ctx.domain_root_account.id),
     )
     .await?;
-    if fenv.feature_enabled(&root_target, "default_discussion_options").await? {
-        return Err(Fallback("discussion_topic#create default_discussion_options"));
-    }
+    let default_disc_opts = fenv.feature_enabled(&root_target, "default_discussion_options").await?;
+    let (can_edit_anon, can_edit_opts, can_edit_views) = if default_disc_opts && matches!(ctx, ResolvedContext::Course(_)) {
+        perm.ask(|p| {
+            let u = Some(UserId(me));
+            (
+                context_can(p, &ctx, u, "edit_discussion_anonymity"),
+                context_can(p, &ctx, u, "edit_discussion_options"),
+                context_can(p, &ctx, u, "edit_discussion_views"),
+            )
+        })
+        .await?
+    } else {
+        (true, true, true)
+    };
     let ctx_ref = match &ctx {
         ResolvedContext::Course(c) => canvas_db::feature_flags::ContextRef::Course(c.id),
         ResolvedContext::Group(g) if g.context_type == "Course" => {
@@ -738,9 +749,7 @@ pub(crate) async fn create(
     let is_group = matches!(ctx, ResolvedContext::Group(_));
 
     let raw_title = call.params.get("title").unwrap_or("");
-    if raw_title.chars().count() > 255 {
-        return Err(Fallback("discussion_topic#create title too long"));
-    }
+    let title_too_long = raw_title.chars().count() > 255;
     let title = if raw_title.trim().is_empty() {
         "No Title"
     } else {
@@ -760,9 +769,17 @@ pub(crate) async fn create(
         } else {
             call.params.get("locked").is_some_and(|s| !s.trim().is_empty()) && call.params.boolean("locked")
         };
-    let discussion_type = match call.params.get("discussion_type").filter(|s| !s.is_empty() && !announcement_locked) {
+    let mut invalid_discussion_type = false;
+    let discussion_type = match call
+        .params
+        .get("discussion_type")
+        .filter(|s| can_edit_opts && !s.is_empty() && !announcement_locked)
+    {
         Some(dt @ ("side_comment" | "threaded" | "not_threaded")) => dt,
-        Some(_) => return Err(Fallback("discussion_topic#create invalid discussion_type")),
+        Some(_) => {
+            invalid_discussion_type = true;
+            "not_threaded"
+        }
         None => {
             if react_disc {
                 "threaded"
@@ -774,7 +791,7 @@ pub(crate) async fn create(
 
     let mut errors = Map::new();
     let anonymous_state: Option<String> = {
-        let raw = if !react_disc {
+        let raw = if !react_disc || !can_edit_anon {
             None
         } else {
             call.params
@@ -842,17 +859,21 @@ pub(crate) async fn create(
         return Err(Fallback("discussion_topic#create complex params"));
     }
 
-    let sort_order = match call.params.get("sort_order") {
-        None => "desc",
-        Some(so @ ("asc" | "desc")) => so,
-        Some(_) => {
-            errors.insert("sort_order".into(), json!("Sort order type not valid"));
-            "desc"
+    let sort_order = if !can_edit_views {
+        "desc"
+    } else {
+        match call.params.get("sort_order") {
+            None => "desc",
+            Some(so @ ("asc" | "desc")) => so,
+            Some(_) => {
+                errors.insert("sort_order".into(), json!("Sort order type not valid"));
+                "desc"
+            }
         }
     };
-    let sort_order_locked = call.params.boolean("sort_order_locked");
-    let expanded = call.params.boolean("expanded");
-    let expanded_locked = call.params.boolean("expanded_locked");
+    let sort_order_locked = can_edit_views && call.params.boolean("sort_order_locked");
+    let expanded = can_edit_opts && call.params.boolean("expanded");
+    let expanded_locked = can_edit_opts && call.params.boolean("expanded_locked");
 
     let delayed_post_at = if !is_group && call.params.has("delayed_post_at") {
         parse_optional_dt(call.params.get("delayed_post_at"))?
@@ -883,12 +904,12 @@ pub(crate) async fn create(
     };
 
     let podcast_has_student_posts =
-        !is_group && can_moderate && call.params.boolean("podcast_has_student_posts");
+        can_edit_opts && !is_group && can_moderate && call.params.boolean("podcast_has_student_posts");
     let podcast_enabled =
-        can_moderate && (podcast_has_student_posts || call.params.boolean("podcast_enabled"));
-    let require_initial_post = !is_group && !announcement_locked && call.params.boolean("require_initial_post");
-    let allow_rating = call.params.boolean("allow_rating");
-    let only_graders_can_rate = call.params.boolean("only_graders_can_rate");
+        can_edit_opts && can_moderate && (podcast_has_student_posts || call.params.boolean("podcast_enabled"));
+    let require_initial_post = can_edit_opts && !is_group && !announcement_locked && call.params.boolean("require_initial_post");
+    let allow_rating = can_edit_opts && call.params.boolean("allow_rating");
+    let only_graders_can_rate = can_edit_opts && call.params.boolean("only_graders_can_rate");
     let sort_by_rating = call.params.boolean("sort_by_rating");
 
     // workflow_state & locked matching process_future_date_parameters + process_lock_parameters + process_published_parameters
@@ -945,6 +966,18 @@ pub(crate) async fn create(
 
     // ActiveRecord model validations (run on `@topic.update` after `@errors` check)
     let mut model_errors = Map::new();
+    if invalid_discussion_type {
+        model_errors.insert(
+            "discussion_type".into(),
+            json!([{ "attribute": "discussion_type", "message": "is not included in the list", "type": "inclusion" }]),
+        );
+    }
+    if title_too_long {
+        model_errors.insert(
+            "title".into(),
+            json!([{ "attribute": "title", "message": "is too long (maximum is 255 characters)", "type": "too_long" }]),
+        );
+    }
     if is_announcement && workflow_state == "unpublished" {
         // `Announcement#validate_draft_state_change`, reported under `published`
         let m = "This topic cannot be set to draft state because it is an announcement.";
@@ -1448,9 +1481,33 @@ pub(crate) async fn update(
         canvas_db::feature_flags::ContextRef::Account(call.ctx.domain_root_account.id),
     )
     .await?;
-    if fenv.feature_enabled(&root_target, "default_discussion_options").await? {
-        return Err(Fallback("discussion_topic#update default_discussion_options"));
-    }
+    let default_disc_opts = fenv.feature_enabled(&root_target, "default_discussion_options").await?;
+    let (can_edit_anon, can_edit_opts, can_edit_views) = if default_disc_opts && matches!(ctx, ResolvedContext::Course(_)) {
+        perm.ask(|p| {
+            let u = Some(UserId(me));
+            (
+                context_can(p, &ctx, u, "edit_discussion_anonymity"),
+                context_can(p, &ctx, u, "edit_discussion_options"),
+                context_can(p, &ctx, u, "edit_discussion_views"),
+            )
+        })
+        .await?
+    } else {
+        (true, true, true)
+    };
+    let param_allowed = |k: &str| match k {
+        "anonymous_state" => can_edit_anon,
+        "discussion_type"
+        | "require_initial_post"
+        | "podcast_enabled"
+        | "podcast_has_student_posts"
+        | "allow_rating"
+        | "only_graders_can_rate"
+        | "expanded"
+        | "expanded_locked" => can_edit_opts,
+        "sort_order" | "sort_order_locked" => can_edit_views,
+        _ => true,
+    };
 
     let is_group = matches!(ctx, ResolvedContext::Group(_));
     let is_ann = topic.is_announcement();
@@ -1487,7 +1544,7 @@ pub(crate) async fn update(
             "is_anonymous_author",
         ]
     };
-    let only_pinning = !allowed_non_pinned.iter().any(|k| call.params.has(k));
+    let only_pinning = !allowed_non_pinned.iter().any(|k| param_allowed(k) && call.params.has(k));
     if child_topic {
         // `authorized_action(only_pinning ? root_topic : @topic, :update)`
         if !only_pinning || !can_update_root {
@@ -1515,7 +1572,7 @@ pub(crate) async fn update(
     let mut errors = Map::new();
 
     // `anonymous_state` update (`discussion_topics_controller.rb:1406-1415, 1483-1490`)
-    let new_anonymous_state: Option<String> = if call.params.has("anonymous_state") {
+    let new_anonymous_state: Option<String> = if can_edit_anon && call.params.has("anonymous_state") {
         let req_anon = match call.params.get("anonymous_state") {
             None | Some("") => None,
             Some(s @ ("full_anonymity" | "partial_anonymity")) => Some(s.to_string()),
@@ -1557,9 +1614,10 @@ pub(crate) async fn update(
         };
 
     // Title
+    let mut update_title_too_long = false;
     let new_title: String = if let Some(rt) = call.params.get("title") {
         if rt.chars().count() > 255 {
-            return Err(Fallback("discussion_topic#update title too long"));
+            update_title_too_long = true;
         }
         if rt.trim().is_empty() {
             "No Title".to_string()
@@ -1572,10 +1630,11 @@ pub(crate) async fn update(
     let title_changed = topic.title.as_deref() != Some(new_title.as_str());
 
     // Message
+    let mut update_blank_ann_msg = false;
     let (new_message, message_changed) = if let Some(m) = call.params.get("message") {
         let clean_m = sanitize_topic_message_html(&call, m, TOPIC_MESSAGE_MAX_CHARS).await?;
         if is_ann && (m.trim().is_empty() || clean_m.trim().is_empty()) {
-            return Err(Fallback("discussion_topic#update blank announcement message"));
+            update_blank_ann_msg = true;
         }
         let changed = topic.message.as_deref() != Some(clean_m.as_str());
         (Some(clean_m), changed)
@@ -1586,16 +1645,22 @@ pub(crate) async fn update(
     let content_changed = title_changed || message_changed;
 
     // discussion_type
-    let new_discussion_type: String = if is_ann && ann_locked_param == Some(true) {
+    let mut update_invalid_disc_type = false;
+    let new_discussion_type: String = if !can_edit_opts || (is_ann && ann_locked_param == Some(true)) {
         topic
             .discussion_type
             .clone()
             .unwrap_or_else(|| "not_threaded".to_string())
     } else if let Some(dt) = call.params.get("discussion_type").filter(|s| !s.is_empty()) {
         if !matches!(dt, "side_comment" | "threaded" | "not_threaded") {
-            return Err(Fallback("discussion_topic#update invalid discussion_type"));
+            update_invalid_disc_type = true;
+            topic
+                .discussion_type
+                .clone()
+                .unwrap_or_else(|| "not_threaded".to_string())
+        } else {
+            dt.to_string()
         }
-        dt.to_string()
     } else {
         topic
             .discussion_type
@@ -1604,24 +1669,26 @@ pub(crate) async fn update(
     };
 
     let mut new_sort_order = topic.sort_order.clone();
-    if let Some(so) = call.params.get("sort_order") {
-        if matches!(so, "asc" | "desc") {
-            new_sort_order = so.to_string();
-        } else {
-            errors.insert("sort_order".into(), json!("Sort order type not valid"));
+    if can_edit_views {
+        if let Some(so) = call.params.get("sort_order") {
+            if matches!(so, "asc" | "desc") {
+                new_sort_order = so.to_string();
+            } else {
+                errors.insert("sort_order".into(), json!("Sort order type not valid"));
+            }
         }
     }
-    let new_sort_order_locked = if call.params.has("sort_order_locked") {
+    let new_sort_order_locked = if can_edit_views && call.params.has("sort_order_locked") {
         call.params.boolean("sort_order_locked")
     } else {
         topic.sort_order_locked
     };
-    let new_expanded = if call.params.has("expanded") {
+    let new_expanded = if can_edit_opts && call.params.has("expanded") {
         call.params.boolean("expanded")
     } else {
         topic.expanded
     };
-    let new_expanded_locked = if call.params.has("expanded_locked") {
+    let new_expanded_locked = if can_edit_opts && call.params.has("expanded_locked") {
         call.params.boolean("expanded_locked")
     } else {
         topic.expanded_locked
@@ -1630,7 +1697,7 @@ pub(crate) async fn update(
     // Podcast / rating / require_initial_post
     let mut new_podcast_has_student = topic.podcast_has_student_posts;
     let mut new_podcast_enabled = topic.podcast_enabled;
-    if can_moderate {
+    if can_edit_opts && can_moderate {
         if !is_group && call.params.has("podcast_has_student_posts") {
             new_podcast_has_student = call.params.boolean("podcast_has_student_posts");
             if new_podcast_has_student {
@@ -1641,7 +1708,8 @@ pub(crate) async fn update(
             new_podcast_enabled = call.params.boolean("podcast_enabled") || new_podcast_has_student;
         }
     }
-    let new_require_initial_post = if !is_group
+    let new_require_initial_post = if can_edit_opts
+        && !is_group
         && !(is_ann && ann_locked_param == Some(true))
         && call.params.has("require_initial_post")
     {
@@ -1649,12 +1717,12 @@ pub(crate) async fn update(
     } else {
         topic.require_initial_post
     };
-    let new_allow_rating = if call.params.has("allow_rating") {
+    let new_allow_rating = if can_edit_opts && call.params.has("allow_rating") {
         call.params.boolean("allow_rating")
     } else {
         topic.allow_rating
     };
-    let new_only_graders_can_rate = if call.params.has("only_graders_can_rate") {
+    let new_only_graders_can_rate = if can_edit_opts && call.params.has("only_graders_can_rate") {
         call.params.boolean("only_graders_can_rate")
     } else {
         topic.only_graders_can_rate
@@ -1846,6 +1914,24 @@ pub(crate) async fn update(
 
     // ActiveRecord model validations (run on `@topic.update`)
     let mut model_errors = Map::new();
+    if update_invalid_disc_type {
+        model_errors.insert(
+            "discussion_type".into(),
+            json!([{ "attribute": "discussion_type", "message": "is not included in the list", "type": "inclusion" }]),
+        );
+    }
+    if update_title_too_long {
+        model_errors.insert(
+            "title".into(),
+            json!([{ "attribute": "title", "message": "is too long (maximum is 255 characters)", "type": "too_long" }]),
+        );
+    }
+    if update_blank_ann_msg {
+        model_errors.insert(
+            "message".into(),
+            json!([{ "attribute": "message", "message": "can't be blank", "type": "blank" }]),
+        );
+    }
     if new_expanded_locked && !new_expanded {
         model_errors.insert(
             "expanded_locked".into(),

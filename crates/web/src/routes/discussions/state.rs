@@ -1200,10 +1200,7 @@ pub(crate) async fn migrate_disallow(
     if !can_read {
         return Ok(unauthorized(&call));
     }
-    let site_admin_id = perm
-        .env
-        .site_admin_id
-        .ok_or(Fallback("migrate_disallow site_admin missing"))?;
+    let site_admin_id = crate::site_admin::id(&call.ctx).await?;
     let sa_target = canvas_flags::Target::existing(
         &perm.env,
         canvas_db::feature_flags::ContextRef::Account(site_admin_id),
@@ -1255,10 +1252,7 @@ pub(crate) async fn update_discussion_types(
     if !can_read {
         return Ok(unauthorized(&call));
     }
-    let site_admin_id = perm
-        .env
-        .site_admin_id
-        .ok_or(Fallback("update_discussion_types site_admin missing"))?;
+    let site_admin_id = crate::site_admin::id(&call.ctx).await?;
     let sa_target = canvas_flags::Target::existing(
         &perm.env,
         canvas_db::feature_flags::ContextRef::Account(site_admin_id),

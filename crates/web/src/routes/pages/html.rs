@@ -185,9 +185,23 @@ async fn redirect_inner(
                 return Err(Fallback::NOT_FOUND);
             };
             if group.workflow_state == "deleted" {
-                return Err(Fallback("deleted group"));
+                return Err(Fallback::NOT_FOUND);
             }
-            let wiki_id = group.wiki_id.ok_or(Fallback("group without a wiki"))?;
+            let wiki_id = match group.wiki_id {
+                Some(id) => id,
+                None => {
+                    db::ensure_wiki_for_context(
+                        pool,
+                        "Group",
+                        group.id,
+                        group.name.as_deref().unwrap_or(""),
+                        group.root_account_id,
+                        req.ctx.clock.now_naive(),
+                    )
+                    .await?
+                    .id
+                }
+            };
             ("groups", group.id, wiki_id)
         }
     };
@@ -2448,14 +2462,14 @@ pub(crate) async fn page_comment_create(
     Path((ep_id, entry_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let accept = req
-        .headers()
+    let headers = req.headers().clone();
+    let accept = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
     api::serve_json(app, req, move |call| {
-        page_comment_create_inner(call, ep_id, entry_id, accept)
+        page_comment_create_inner(call, ep_id, entry_id, accept, headers)
     })
     .await
 }
@@ -2465,6 +2479,7 @@ async fn page_comment_create_inner(
     raw_ep: String,
     raw_entry: String,
     accept: String,
+    headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     // `require_user` runs before the action's finds
     if !call.ctx.login.as_ref().is_some_and(|l| l.pseudonym.is_some()) {
@@ -2487,20 +2502,7 @@ async fn page_comment_create_inner(
     if !call.params.has("page_comment") {
         return Err(Fallback("missing page_comment param"));
     }
-    let message = call.params.get("page_comment[message]");
-    if message.is_some_and(|m| m.chars().count() > 65535) {
-        return Err(Fallback("page_comment message too long"));
-    }
-    let now = call.ctx.clock.now_naive();
-    let comment = db::insert_page_comment(pool, entry.id, me, message, now).await?;
-
     let wants_json = accept.contains("application/json") && !accept.contains("text/html");
-    if wants_json {
-        let mut res = call.json(page_comment_json(&comment));
-        set_no_store(&mut res);
-        return Ok(res);
-    }
-    // HTML redirect matching PageCommentsController#create
     let cat_slug = entry.category_slug.as_deref().unwrap_or("");
     let entry_slug = entry.slug.as_deref().unwrap_or("");
     let path = if cat_slug.is_empty() {
@@ -2511,6 +2513,44 @@ async fn page_comment_create_inner(
         format!("/eportfolios/{}/{}/{}", ep.id, cat_slug, entry_slug)
     };
     let loc = format!("{}{path}", call.origin);
+    let message = call.params.get("page_comment[message]");
+    if message.is_some_and(|m| m.chars().count() > 65535) {
+        if wants_json {
+            let mut res = call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "errors": {
+                        "message": [{
+                            "attribute": "message",
+                            "message": "is too long (maximum is 65,535 characters)",
+                            "type": "too_long"
+                        }]
+                    }
+                }),
+            );
+            set_no_store(&mut res);
+            return Ok(res);
+        }
+        use crate::routes::auth::session_cookie::SessionHash;
+        let key = &call.ctx.app.cookie_key;
+        let ts = call.ctx.clock.now().timestamp();
+        let mut sess = SessionHash::from_headers(key, &headers, ts);
+        sess.flash_keep_set("error", "Comment creation failed");
+        let cookie = sess.to_set_cookie(key, ts);
+        let mut res = crate::routes::modules::redirect_302(&loc, true)?;
+        res.headers_mut().append(header::SET_COOKIE, cookie);
+        set_no_store(&mut res);
+        return Ok(res);
+    }
+    let now = call.ctx.clock.now_naive();
+    let comment = db::insert_page_comment(pool, entry.id, me, message, now).await?;
+
+    if wants_json {
+        let mut res = call.json(page_comment_json(&comment));
+        set_no_store(&mut res);
+        return Ok(res);
+    }
+    // HTML redirect matching PageCommentsController#create
     let mut res = crate::redirect::found(&loc);
     set_no_store(&mut res);
     Ok(res)

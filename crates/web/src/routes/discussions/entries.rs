@@ -597,13 +597,12 @@ pub(crate) async fn view_action(
         _ => None,
     };
     if (include_enrollment_state || include_context_card_info) && !participant_ids.is_empty() {
-        let Some(ecid) = enrollment_course_id else {
-            return Err(Fallback("view include_enrollment_state on non-course group"));
-        };
-        for (uid, kind, ws, es) in
-            ddb::enrollment_states_for_users_in_course(pool, ecid, &participant_ids).await?
-        {
-            enroll_by_user.entry(uid).or_default().push((kind, ws, es));
+        if let Some(ecid) = enrollment_course_id {
+            for (uid, kind, ws, es) in
+                ddb::enrollment_states_for_users_in_course(pool, ecid, &participant_ids).await?
+            {
+                enroll_by_user.entry(uid).or_default().push((kind, ws, es));
+            }
         }
     }
 

@@ -312,9 +312,6 @@ async fn group_page_inner(
         let loc = format!("{}/groups/{gid}/pages/{}", shell.base_url, effective_url);
         return Ok(crate::redirect::found(&loc));
     }
-    if edit && pg.id != 0 && effective_url != raw_id {
-        return Err(Fallback("wiki_pages#show non-canonical fallback"));
-    }
     let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
         .await?;
     let be_enabled = fenv.feature_enabled(&acct, "block_editor").await?;

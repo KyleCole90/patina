@@ -70,16 +70,18 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     if let Some(id) = &raw_id {
         crate::api::format::segment(id)?;
     }
-    if req.params.get("embed") == Some("true") {
-        return Err(Fallback("discussion_topics#edit group mobile_embed"));
-    }
+    let is_mobile_embed = req.params.get("embed") == Some("true");
     let group_id = parse_local_id(&raw_group, "group_id")?;
     let topic_id = match raw_id {
         Some(ref s) => Some(parse_local_id(s, "topic_id")?),
         None => None,
     };
     req.ctx.localized = true;
-    let shell = Shell::load(&req).await?;
+    let shell = if is_mobile_embed {
+        Shell::load_allow_embed(&req).await?
+    } else {
+        Shell::load(&req).await?
+    };
     let ctx = GroupShell::load(&req, &shell, group_id, RIGHTS).await?;
     if !ctx.can("read") {
         return super::pages::render_group_unauthorized(&req, &shell, ctx, &headers, Map::new(), None, false, true)
@@ -530,6 +532,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         active_tab: (!active_tab.is_empty()).then_some(active_tab.into()),
         context_in_env: true,
         instui_topnav: true,
+        mobile_embed: is_mobile_embed,
         content: String::new(),
         ..Page::default()
     });
