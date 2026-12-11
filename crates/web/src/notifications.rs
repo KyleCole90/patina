@@ -180,8 +180,29 @@ pub(crate) fn base_url(ctx: &crate::ctx::Ctx) -> String {
 
 /// `apply_html_template`: the layout around `inner`, with the footer link if any.
 pub(crate) fn layout(base: &str, inner: &str, footer_link: Option<&str>) -> String {
-    let mut s = String::with_capacity(LAYOUT_HEAD.len() + inner.len() + 2048);
-    s.push_str(LAYOUT_HEAD);
+    layout_loc(base, "en", inner, footer_link)
+}
+
+/// Localized [`layout`]: sets `dir` (`rtl`/`ltr`), `lang`, and translates the
+/// notification settings link text.
+pub(crate) fn layout_loc(base: &str, locale: &str, inner: &str, footer_link: Option<&str>) -> String {
+    let dir = if crate::i18n::rtl(locale) { "rtl" } else { "ltr" };
+    let head = if locale == "en" {
+        std::borrow::Cow::Borrowed(LAYOUT_HEAD)
+    } else {
+        std::borrow::Cow::Owned(LAYOUT_HEAD.replacen(
+            "<html dir=\"ltr\" lang=\"en\">",
+            &format!("<html dir=\"{dir}\" lang=\"{locale}\">"),
+            1,
+        ))
+    };
+    let settings_label = if locale == "en" {
+        std::borrow::Cow::Borrowed("Update your notification settings")
+    } else {
+        std::borrow::Cow::Owned(crate::i18n::t_inferred(locale, "Update your notification settings", &[]))
+    };
+    let mut s = String::with_capacity(head.len() + inner.len() + 2048);
+    s.push_str(&head);
     s.push_str(inner);
     s.push_str(LAYOUT_MID);
     // the blank line before the trimmed `if`, then the link line when present
@@ -191,15 +212,85 @@ pub(crate) fn layout(base: &str, inner: &str, footer_link: Option<&str>) -> Stri
         s.push_str(f);
         s.push_str(" &nbsp;|&nbsp;\n");
     }
-    s.push_str(&LAYOUT_TAIL.replace("{profile}", &format!("{base}/profile/communication")));
+    let tail = LAYOUT_TAIL
+        .replace("{profile}", &format!("{base}/profile/communication"))
+        .replace("Update your notification settings", &html_escape(&settings_label));
+    s.push_str(&tail);
     s
 }
 
 /// `populate_body`'s email footer after the text body.
 fn with_footer(base: &str, body: &str) -> String {
-    format!(
-        "{body}\n\n\n\n\n\n________________________________________\n\nYou received this email because you are participating in one or more classes using Canvas.  To change or turn off email notifications, visit:\n{base}/profile/communication\n\n"
-    )
+    with_footer_loc(base, "en", body)
+}
+
+/// Localized [`with_footer`]: renders `_email_footer.email.erb` in `locale`.
+fn with_footer_loc(base: &str, locale: &str, body: &str) -> String {
+    let profile = format!("{base}/profile/communication");
+    let footer = if locale == "en" {
+        format!(
+            "You received this email because you are participating in one or more classes using Canvas.  To change or turn off email notifications, visit:\n{profile}\n"
+        )
+    } else {
+        let mut s = crate::i18n::t(
+            locale,
+            "messages.email.footer",
+            "You received this email because you are participating in one or more classes using Canvas.  To change or turn off email notifications, visit:\n%{url}\n",
+            &[("url", &profile)],
+        );
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s
+    };
+    format!("{body}\n\n\n\n\n\n________________________________________\n\n{footer}\n")
+}
+
+/// `CanvasTextHelper.truncate_text(text, max_length:)`.
+fn truncate_text(s: &str, max_length: usize) -> String {
+    if s.chars().count() <= max_length {
+        return s.to_string();
+    }
+    let ellipsis = "...";
+    if max_length <= ellipsis.len() {
+        return ellipsis.to_string();
+    }
+    let mut out: String = s.chars().take(max_length - ellipsis.len()).collect();
+    out.push_str(ellipsis);
+    out
+}
+
+/// Empty `Features` adapter for course RBAC permissions (`read_announcements`,
+/// `post_to_forum`, `read_forum`) that do not depend on feature flags.
+struct NoFlags;
+impl canvas_policy::Features for NoFlags {
+    fn enabled(&self, _: canvas_policy::ids::AccountId, _: &str) -> bool {
+        false
+    }
+    fn allowed(&self, _: canvas_policy::ids::AccountId, _: &str) -> bool {
+        false
+    }
+    fn exists(&self, _: &str) -> bool {
+        false
+    }
+}
+
+async fn load_course_policy_facts(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    users: &[i64],
+) -> Result<canvas_policy::facts::Facts, crate::api::Fallback> {
+    use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+    use canvas_policy::ids::{CourseId, UserId};
+    let mut u: Vec<UserId> = users.iter().copied().map(UserId).collect();
+    u.sort_unstable();
+    u.dedup();
+    let scope = GroupScope {
+        courses: vec![CourseId(course_id)],
+        users: u,
+        ..GroupScope::default()
+    };
+    Ok(load_groups(pool, &scope).await?)
 }
 
 /// `String#titleize` for words that are lowercase, Capitalized or digits
@@ -553,7 +644,7 @@ pub(crate) struct AnnouncementBroadcast {
     course_id: i64,
     course_name: String,
     root_account_id: i64,
-    replyable: bool,
+    can_reply_users: std::collections::HashSet<i64>,
 }
 
 /// What `plan_announcement` needs about the course and topic.
@@ -571,57 +662,84 @@ pub(crate) async fn plan_announcement(
     pool: &canvas_db::PgPool,
     f: &AnnouncementFacts<'_>,
 ) -> Result<Option<AnnouncementBroadcast>, crate::api::Fallback> {
+    plan_announcement_sections(pool, f, None).await
+}
+
+/// [`plan_announcement`] with optional `section_ids` for section-specific announcements.
+pub(crate) async fn plan_announcement_sections(
+    pool: &canvas_db::PgPool,
+    f: &AnnouncementFacts<'_>,
+    section_ids: Option<&[i64]>,
+) -> Result<Option<AnnouncementBroadcast>, crate::api::Fallback> {
+    use canvas_policy::Policy;
+    use canvas_policy::ids::{CourseId, UserId};
     use crate::api::Fallback;
     // `send_notification_for_context?`
     if !ns::course_available(pool, f.course_id).await? {
         return Ok(None);
     }
-    let mut items = Vec::new();
+    let names = ["New Announcement", "Announcement Created By You"];
+    if !canvas_db::calendar_rows::has_any_notification(pool, &names).await? {
+        return Ok(None);
+    }
+    if f.section_specific && section_ids.is_none() {
+        return Err(Fallback("notification: section-specific announcement"));
+    }
     // `new_announcement_recipients`: participants (observers too) who can read
-    // announcements, minus the author
-    let recipients = {
-        let names = ["New Announcement", "Announcement Created By You"];
-        if !canvas_db::calendar_rows::has_any_notification(pool, &names).await? {
-            return Ok(None);
-        }
-        if f.section_specific {
-            return Err(Fallback("notification: section-specific announcement"));
-        }
-        if ns::course_has_observers(pool, f.course_id).await? {
-            return Err(Fallback("notification: announcement observers"));
-        }
-        if ns::role_overrides_any(pool, &["read_announcements", "post_to_forum"]).await? {
-            return Err(Fallback("notification: announcement role overrides"));
-        }
-        let mut users = ns::course_participants_by_date(pool, f.course_id).await?;
-        users.retain(|u| Some(*u) != f.author);
-        users
+    // announcements, filtered by section visibility if section-specific, minus the author
+    let mut potential = ns::course_participants_with_observers_by_date(pool, f.course_id).await?;
+    potential.retain(|u| Some(*u) != f.author);
+    if let Some(sids) = section_ids.filter(|_| f.section_specific) {
+        potential = ns::announcement_section_users(pool, f.course_id, sids, &potential).await?;
+    }
+    let now = chrono::Utc::now().naive_utc();
+    let mut policy_users = potential.clone();
+    if let Some(a) = f.author {
+        policy_users.push(a);
+    }
+    let facts = load_course_policy_facts(pool, f.course_id, &policy_users).await?;
+    let (recipients, post_to_forum_users): (Vec<i64>, std::collections::HashSet<i64>) = {
+        let pol = Policy::new(&facts, &NoFlags, now);
+        let course = facts.courses.get(&CourseId(f.course_id));
+        let recips: Vec<i64> = potential
+            .into_iter()
+            .filter(|&uid| course.is_some_and(|c| pol.grants(c, Some(UserId(uid)), "read_announcements")))
+            .collect();
+        let can_post: std::collections::HashSet<i64> = recips
+            .iter()
+            .copied()
+            .filter(|&uid| course.is_some_and(|c| pol.grants(c, Some(UserId(uid)), "post_to_forum")))
+            .collect();
+        (recips, can_post)
     };
+
+    let mut items = Vec::new();
     if let Some(p) = plan(pool, "New Announcement", &recipients, f.root_account_id).await? {
         items.push(p);
     }
     if let Some(author) = f.author {
-        if let Some((n, p)) = plan(pool, "Announcement Created By You", &[author], f.root_account_id).await? {
-            if !p.deliveries.is_empty() {
-                return Err(Fallback("notification: announcement created by you template"));
-            }
-            items.push((n, p));
+        if let Some(p) = plan(pool, "Announcement Created By You", &[author], f.root_account_id).await? {
+            items.push(p);
         }
     }
+    let mut can_reply_users = std::collections::HashSet::new();
     if items.iter().any(|(_, p)| !p.deliveries.is_empty()) {
-        // the html template's reply note (`grants_right?(user, :reply)`): students
-        // reply unless the topic is locked; comments_disabled isn't modeled
-        if ns::course_locks_announcements(pool, f.course_id).await? {
-            return Err(Fallback("notification: announcement comments disabled"));
+        let msg = f.message.unwrap_or("");
+        validate_simple_html(msg, true)?;
+        let comments_disabled = ns::course_locks_announcements(pool, f.course_id).await?;
+        if !comments_disabled {
+            for (n, p) in &items {
+                if n.name == "New Announcement" {
+                    for d in &p.deliveries {
+                        let uid = d.user_id;
+                        let can_reply = Some(uid) == f.author || (!f.locked && post_to_forum_users.contains(&uid));
+                        if can_reply {
+                            can_reply_users.insert(uid);
+                        }
+                    }
+                }
+            }
         }
-        if canvas_db::assignments_store::course_may_be_concluded(pool, f.course_id).await? {
-            return Err(Fallback("notification: announcement in a concluded course"));
-        }
-        let users: Vec<i64> = items.iter().flat_map(|(_, p)| p.deliveries.iter().map(|d| d.user_id)).collect();
-        if !ns::all_students(pool, f.course_id, &users).await? {
-            return Err(Fallback("notification: announcement recipient role"));
-        }
-        simple_paragraphs(f.message.unwrap_or(""))?;
     }
     let course_name = ns::names(pool, "courses", &[f.course_id]).await?.pop().unwrap_or_default();
     Ok(Some(AnnouncementBroadcast {
@@ -629,30 +747,17 @@ pub(crate) async fn plan_announcement(
         course_id: f.course_id,
         course_name,
         root_account_id: f.root_account_id,
-        replyable: !f.locked,
+        can_reply_users,
     }))
 }
 
-/// Markup `html_to_simple_html` and `html_to_text` leave as written: `<p>` paragraphs
-/// of plain text.
-fn simple_paragraphs(html: &str) -> Result<(), crate::api::Fallback> {
-    let mut rest = html;
-    if rest.is_empty() {
-        return Err(crate::api::Fallback("notification: announcement message markup"));
-    }
-    while !rest.is_empty() {
-        let Some(inner) = rest.strip_prefix("<p>") else {
-            return Err(crate::api::Fallback("notification: announcement message markup"));
-        };
-        let Some(end) = inner.find("</p>") else {
-            return Err(crate::api::Fallback("notification: announcement message markup"));
-        };
-        let text = &inner[..end];
-        if text.is_empty() || text.contains(['<', '>', '&']) || text.trim() != text {
-            return Err(crate::api::Fallback("notification: announcement message markup"));
-        }
-        rest = &inner[end + 4..];
-    }
+/// Validates before writes that `html_to_simple_html` and `html_to_text` can render `html`
+/// without diverging from Ruby (no relative links/images that `html_to_text` needs `base_url` for,
+/// and markup supported by `canvas_a11y`).
+fn validate_simple_html(html: &str, announcement_tags: bool) -> Result<(), crate::api::Fallback> {
+    html_text(html).map_err(crate::api::Fallback)?;
+    canvas_a11y::sanitize::html_to_simple_html(html, announcement_tags, "http://localhost")
+        .map_err(|_| crate::api::Fallback("notification: html_to_simple_html"))?;
     Ok(())
 }
 
@@ -666,12 +771,20 @@ impl AnnouncementBroadcast {
         message: Option<&str>,
         now: chrono::NaiveDateTime,
     ) -> Result<(), crate::api::Fallback> {
+        let raw = message.unwrap_or("");
         for (n, p) in &self.items {
             let rendered = if p.deliveries.is_empty() {
                 Vec::new()
-            } else {
-                let r = new_announcement(base, self.course_id, &self.course_name, topic_id, title, message.unwrap_or(""), self.replyable)?;
+            } else if n.name == "Announcement Created By You" {
+                let r = announcement_created_by_you(base, self.course_id, &self.course_name, topic_id, title, raw);
                 vec![r; p.deliveries.len()]
+            } else {
+                let mut out = Vec::with_capacity(p.deliveries.len());
+                for d in &p.deliveries {
+                    let replyable = self.can_reply_users.contains(&d.user_id);
+                    out.push(new_announcement(base, self.course_id, &self.course_name, topic_id, title, raw, replyable));
+                }
+                out
             };
             ns::write(pool, n, p, "DiscussionTopic", topic_id, Some(self.root_account_id), &rendered, now).await?;
         }
@@ -679,8 +792,7 @@ impl AnnouncementBroadcast {
     }
 }
 
-/// `new_announcement.email.erb` and `.email.html.erb` for a student recipient (who
-/// can reply unless the topic is locked), with a message [`simple_paragraphs`] accepted.
+/// `new_announcement.email.erb` and `.email.html.erb`.
 fn new_announcement(
     base: &str,
     course_id: i64,
@@ -689,26 +801,52 @@ fn new_announcement(
     title: &str,
     message: &str,
     replyable: bool,
-) -> Result<Rendered, crate::api::Fallback> {
+) -> Rendered {
     let link = format!("{base}/courses/{course_id}/announcements/{topic_id}");
-    let text = html_text(message).map_err(crate::api::Fallback)?;
+    let text = canvas_a11y::html_text::html_to_text(message).unwrap_or_default();
+    let simple = canvas_a11y::sanitize::html_to_simple_html(message, true, base).unwrap_or_default();
     let body = format!("{text}\n\n\n{link}\n");
     let inner = if replyable {
         format!(
-            "\n{message}\n\n\n<p>\n    Replies to this email will be posted as a reply to the announcement, which will be seen by everyone in the course.\n</p>\n"
+            "\n{simple}\n\n\n<p>\n    Replies to this email will be posted as a reply to the announcement, which will be seen by everyone in the course.\n</p>\n"
         )
     } else {
-        format!("\n{message}\n\n\n")
+        format!("\n{simple}\n\n\n")
     };
     let footer = format!("<a href=\"{}\">\n    View announcement\n  </a>", html_escape(&link));
-    Ok(Rendered {
+    Rendered {
         subject: format!("{title}: {course_name}"),
         body: with_footer(base, &body),
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
         from_name: Some(course_name.to_string()),
         reply_to_name: None,
-    })
+    }
+}
+
+/// `announcement_created_by_you.email.erb` and `.email.html.erb`.
+fn announcement_created_by_you(
+    base: &str,
+    course_id: i64,
+    course_name: &str,
+    topic_id: i64,
+    title: &str,
+    message: &str,
+) -> Rendered {
+    let link = format!("{base}/courses/{course_id}/announcements/{topic_id}");
+    let text = canvas_a11y::html_text::html_to_text(message).unwrap_or_default();
+    let simple = canvas_a11y::sanitize::html_to_simple_html(message, true, base).unwrap_or_default();
+    let body = format!("\nYou created this Announcement:\n\n{text}\n\n\n{link}\n");
+    let inner = format!("\nYou created this Announcement:\n\n{simple}\n\n");
+    let footer = format!("<a href=\"{}\">\n    View Announcement\n  </a>", html_escape(&link));
+    Rendered {
+        subject: format!("{title}: {course_name}"),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(course_name.to_string()),
+        reply_to_name: None,
+    }
 }
 
 /// `event_date_changed.email.erb` and `.email.html.erb` for a course event, in UTC.
@@ -1135,7 +1273,12 @@ pub(crate) struct EntryBroadcast {
     context_type: String,
     context_id: i64,
     context_name: String,
+    author: i64,
     author_name: String,
+    author_email: Option<String>,
+    avatar_enabled: bool,
+    author_avatar_url: Option<String>,
+    anonymous: bool,
     root_account_id: i64,
     message: String,
 }
@@ -1146,7 +1289,6 @@ pub(crate) async fn plan_entry(
     pool: &canvas_db::PgPool,
     f: &EntryFacts<'_>,
 ) -> Result<Option<EntryBroadcast>, crate::api::Fallback> {
-    use crate::api::Fallback;
     if !canvas_db::calendar_rows::has_any_notification(pool, &ENTRY_NOTIFICATIONS).await? {
         return Ok(None);
     }
@@ -1155,14 +1297,16 @@ pub(crate) async fn plan_entry(
     let mut subscribers = ns::topic_subscriber_ids(pool, f.topic_id, f.context_type, f.context_id).await?;
     subscribers.retain(|u| *u != f.author);
     if f.graded && !subscribers.is_empty() {
-        // `filter_message_users`: only admins are modeled (students need assignment
-        // visibility, observers their students')
-        if f.context_type != "Course" {
-            return Err(Fallback("notification: graded group topic subscribers"));
-        }
-        let admins = ns::course_participating_admin_ids(pool, f.context_id).await?;
-        if subscribers.iter().any(|u| !admins.contains(u)) {
-            return Err(Fallback("notification: graded topic subscribers"));
+        let course_id = if f.context_type == "Course" {
+            Some(f.context_id)
+        } else if f.context_type == "Group" {
+            ns::group_facts(pool, f.context_id).await?.and_then(|g| g.course_id)
+        } else {
+            None
+        };
+        let (assignment_id, _) = ns::topic_assignment_and_anon(pool, f.topic_id).await?;
+        if let (Some(cid), Some(aid)) = (course_id, assignment_id) {
+            subscribers = ns::graded_topic_allowed_subscribers(pool, cid, aid, &subscribers).await?;
         }
     }
     let mut items = Vec::new();
@@ -1175,22 +1319,23 @@ pub(crate) async fn plan_entry(
         }
     }
     let author_name = ns::user_short_name(pool, f.author).await?;
+    let mut avatar_enabled = false;
+    let mut author_avatar_url = None;
+    let mut author_email = None;
     if items.iter().any(|(_, p)| !p.deliveries.is_empty()) {
-        if f.anonymous {
-            return Err(Fallback("notification: anonymous topic entry"));
-        }
         let (services, settings) = ns::account_services_and_settings(pool, f.root_account_id).await?;
-        if canvas_serializers::submissions_ext::avatars_service_enabled(services.as_deref()) {
-            return Err(Fallback("notification: entry message avatars"));
+        avatar_enabled = canvas_serializers::submissions_ext::avatars_service_enabled(services.as_deref());
+        if avatar_enabled {
+            author_avatar_url = if f.anonymous {
+                Some("https://canvas.instructure.com/images/messages/avatar-50.png".to_string())
+            } else {
+                ns::user_avatar_url(pool, f.author).await?
+            };
         }
-        if canvas_policy::facts::Settings::parse(settings.as_deref()).truthy("author_email_in_notifications") {
-            return Err(Fallback("notification: entry message author email"));
+        if !f.anonymous && canvas_policy::facts::Settings::parse(settings.as_deref()).truthy("author_email_in_notifications") {
+            author_email = ns::user_primary_email(pool, f.author).await?;
         }
-        // `CanvasTextHelper.truncate_text(name, max_length: 50)`
-        if author_name.chars().count() > 50 {
-            return Err(Fallback("notification: entry message long author name"));
-        }
-        simple_paragraphs(f.message)?;
+        validate_simple_html(f.message, false)?;
     }
     let table = if f.context_type == "Group" { "groups" } else { "courses" };
     let context_name = ns::names(pool, table, &[f.context_id]).await?.pop().unwrap_or_default();
@@ -1201,7 +1346,12 @@ pub(crate) async fn plan_entry(
         context_type: f.context_type.to_string(),
         context_id: f.context_id,
         context_name,
+        author: f.author,
         author_name,
+        author_email,
+        avatar_enabled,
+        author_avatar_url,
+        anonymous: f.anonymous,
         root_account_id: f.root_account_id,
         message: f.message.to_string(),
     }))
@@ -1209,12 +1359,16 @@ pub(crate) async fn plan_entry(
 
 impl EntryBroadcast {
     pub(crate) async fn send(
-        self,
+        mut self,
         pool: &canvas_db::PgPool,
         base: &str,
         entry_id: i64,
         now: chrono::NaiveDateTime,
     ) -> Result<(), canvas_db::Error> {
+        if self.anonymous && self.items.iter().any(|(_, p)| !p.deliveries.is_empty()) {
+            let course_id = (self.context_type == "Course").then_some(self.context_id);
+            self.author_name = ns::anonymous_entry_author_name(pool, self.topic_id, course_id, self.author).await?;
+        }
         let seg = if self.context_type == "Group" { "groups" } else { "courses" };
         let link = format!(
             "{base}/{seg}/{}/discussion_topics/{}?entry_id={entry_id}#entry-{entry_id}",
@@ -1237,38 +1391,58 @@ impl EntryBroadcast {
     }
 }
 
-/// The author block both entry templates show without avatars (and with no
-/// author email).
-fn entry_author_block(name: &str) -> String {
-    format!(
-        "  <p height=\"30px\"></p>\n  <p>\n    <b>{}</b>\n    <br/>\n    <a href=\"mailto:\">\n      \n    </a>\n  </p>\n",
-        html_escape(name)
-    )
+/// The author block both entry templates show, with or without avatars and email.
+fn entry_author_block(base: &str, e: &EntryBroadcast) -> String {
+    let name = html_escape(&e.author_name);
+    let email = e.author_email.as_deref().unwrap_or("");
+    let email_esc = html_escape(email);
+    if e.avatar_enabled {
+        let avatar_src = match e.author_avatar_url.as_deref() {
+            Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.to_string(),
+            Some(u) if u.starts_with('/') => format!("{base}{u}"),
+            Some(u) => format!("{base}/{u}"),
+            None => String::new(),
+        };
+        format!(
+            "  <table border=\"0\" style=\"border-collapse: collapse\">\n    <tr height=\"30px\">\n      <td></td>\n    </tr>\n    <tr >\n      <td align=\"left\" width=\"50\" style=\"width: 50px\"><img style=\"border-radius: 50px; height: 50px; width: 50px;\" height=\"50\" width=\"50\" src=\"{}\" alt=\"{name}\"> </td>\n      <td width=\"10\"></td>\n      <td>\n        <table border=\"0\" style=\"font-size: 14px; color: #444444; background-color: #ffffff; font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\" valign=\"top\" align=\"left\">\n          <tr>\n            <td valign=\"bottom\" align=\"left\">\n              <b>{name}</b>\n            </td>\n          </tr>\n          <tr>\n            <td valign=\"top\" align=\"left\">\n              <a href=\"mailto:{email_esc}\">\n                {email_esc}\n              </a>\n            </td>\n          </tr>\n        </table>\n      </td>\n    </tr>\n  </table>\n",
+            html_escape(&avatar_src),
+        )
+    } else {
+        format!(
+            "  <p height=\"30px\"></p>\n  <p>\n    <b>{name}</b>\n    <br/>\n    <a href=\"mailto:{email_esc}\">\n      {email_esc}\n    </a>\n  </p>\n",
+        )
+    }
 }
 
-/// `new_discussion_entry.email.erb` and `.email.html.erb` for a message
-/// [`simple_paragraphs`] accepted, with reply-by-email on (`reply_to_disabled`
-/// unset in `outgoing_mail.yml`).
+/// `new_discussion_entry.email.erb` and `.email.html.erb`, with reply-by-email on
+/// (`reply_to_disabled` unset in `outgoing_mail.yml`).
 fn new_discussion_entry(base: &str, link: &str, e: &EntryBroadcast) -> Rendered {
     let intro = format!("{} replied to {}, {}", e.author_name, e.title, e.context_name);
     let text = canvas_a11y::html_text::html_to_text(&e.message).unwrap_or_default();
+    let simple = canvas_a11y::sanitize::html_to_simple_html(&e.message, false, base).unwrap_or_default();
     let body = format!(
         "\n{intro}:\n\n{text}\n\n  Comment by replying to this message, or join the conversation using this link: {link}. When allowed, if you need to include an attachment, please log in to Canvas and reply to the discussion.\n\n"
     );
     let inner = format!(
         "{author}\n<p>{intro}:</p>\n\n<p>\n{msg}\n</p>\n  <p>Join the conversation using the link below, or comment by replying to this message.  When allowed, if you need to include an attachment, please log in to Canvas and reply to the discussion.</p>\n\n",
-        author = entry_author_block(&e.author_name),
+        author = entry_author_block(base, e),
         intro = html_escape(&intro),
-        msg = e.message,
+        msg = simple,
     );
     let footer = format!("<a href=\"{}\">\n    Click here to join the conversation\n  </a>", html_escape(link));
+    let from = if e.anonymous {
+        e.author_name.clone()
+    } else {
+        truncate_text(&e.author_name, 50)
+    };
+    let reply_to_name = truncate_text(&e.author_name, 50);
     Rendered {
         subject: intro,
         body: with_footer(base, &body),
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link.to_string()),
-        from_name: Some(e.author_name.clone()),
-        reply_to_name: Some(format!("{} via Canvas Notifications", e.author_name)),
+        from_name: Some(from),
+        reply_to_name: Some(format!("{reply_to_name} via Canvas Notifications")),
     }
 }
 
@@ -1279,14 +1453,15 @@ fn announcement_reply(base: &str, link: &str, e: &EntryBroadcast) -> Rendered {
         e.author_name, e.title, e.context_name
     );
     let text = canvas_a11y::html_text::html_to_text(&e.message).unwrap_or_default();
+    let simple = canvas_a11y::sanitize::html_to_simple_html(&e.message, false, base).unwrap_or_default();
     let body = format!(
         "\n{intro}:\n\n{text}\n\n  Comment by replying to this message, or join the conversation using this link: {link}.When allowed, if you need to include an attachment, please log in to Canvas and reply to the announcement.\n"
     );
     let inner = format!(
         "\n<p>{intro}:</p>\n\n<p>\n  {msg}\n</p>\n\n{author}\n<p>Join the conversation using the link below, or comment by replying to this message.  When allowed, if you need to include an attachment, please log in to Canvas and reply to the announcement.</p>\n",
         intro = html_escape(&intro),
-        msg = e.message,
-        author = entry_author_block(&e.author_name),
+        msg = simple,
+        author = entry_author_block(base, e),
     );
     let footer = format!("<a href=\"{}\">\n    Click here to view the announcement\n  </a>", html_escape(link));
     Rendered {
@@ -1317,20 +1492,26 @@ pub(crate) async fn plan_new_topic(
     author: i64,
     message: Option<&str>,
 ) -> Result<Option<TopicBroadcast>, crate::api::Fallback> {
-    use crate::api::Fallback;
-    if ns::role_overrides_any(pool, &["read_forum"]).await? {
-        return Err(Fallback("notification: discussion topic role overrides"));
-    }
+    use canvas_policy::Policy;
+    use canvas_policy::ids::{CourseId, UserId};
     let mut users = ns::course_participants_by_date(pool, course_id).await?;
     if !users.contains(&author) {
         users.push(author);
     }
-    let users = ns::course_forum_readers(pool, course_id, &users).await?;
+    let facts = load_course_policy_facts(pool, course_id, &users).await?;
+    let users: Vec<i64> = {
+        let pol = Policy::new(&facts, &NoFlags, chrono::Utc::now().naive_utc());
+        let course = facts.courses.get(&CourseId(course_id));
+        users
+            .into_iter()
+            .filter(|&uid| course.is_some_and(|c| pol.grants(c, Some(UserId(uid)), "read_forum")))
+            .collect()
+    };
     let Some(item) = plan(pool, "New Discussion Topic", &users, root_account_id).await? else {
         return Ok(None);
     };
     if !item.1.deliveries.is_empty() {
-        simple_paragraphs(message.unwrap_or(""))?;
+        validate_simple_html(message.unwrap_or(""), false)?;
     }
     let course_name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
     Ok(Some(TopicBroadcast { item, course_id, course_name, root_account_id }))
@@ -1359,15 +1540,16 @@ impl TopicBroadcast {
 }
 
 /// `new_discussion_topic.email.erb` and `.email.html.erb` for an available topic
-/// without an attachment and a message [`simple_paragraphs`] accepted.
+/// without an attachment.
 fn new_discussion_topic(base: &str, course_id: i64, course_name: &str, topic_id: i64, title: &str, message: &str) -> Rendered {
     let link = format!("{base}/courses/{course_id}/discussion_topics/{topic_id}");
     let text = canvas_a11y::html_text::html_to_text(message).unwrap_or_default();
+    let simple = canvas_a11y::sanitize::html_to_simple_html(message, false, base).unwrap_or_default();
     let body = format!(
         "\nA new discussion has been started that may be interesting to you:\n\n{title}\n\n  {text}\n\n\nJoin the conversation here:\n{link}\n"
     );
     let inner = format!(
-        "\n<p>A new discussion has been started that may be interesting to you:</p>\n\n<p><strong>{t}</strong></p>\n\n  {message}\n\n",
+        "\n<p>A new discussion has been started that may be interesting to you:</p>\n\n<p><strong>{t}</strong></p>\n\n  {simple}\n\n",
         t = html_escape(title)
     );
     let footer = format!("<a href=\"{}\">\n    Click here to join the conversation\n  </a>", html_escape(&link));
@@ -1440,14 +1622,16 @@ impl AssignmentNote {
 
 /// An assignment broadcast to the course's participants (`AssignmentParticipants`),
 /// planned before the assignment's writes: immediate mail, daily or weekly
-/// summaries and dashboard items. Only the shape every recipient sees alike is
-/// modeled: no overrides, no observers, rendered in UTC and English.
+/// summaries and dashboard items, rendered in each recipient's time zone and
+/// inferred locale (`LocaleSelection#infer_locale`).
 pub(crate) struct AssignmentBroadcast {
     note: AssignmentNote,
     n: Notification,
     plan: Plan,
     course_name: String,
     course_code: String,
+    course_locale: Option<String>,
+    acct_locale: Option<String>,
     root_account_id: i64,
 }
 
@@ -1474,16 +1658,35 @@ pub(crate) async fn plan_assignment(
     // `participants(include_observers: true, by_date: true)`: `context.participants`
     // without differentiated assignments
     let users = ns::course_participants_with_observers_by_date(pool, course_id).await?;
-    let plan = match ns::plan_with(pool, &n, &users, ns::PlanOpts { summaries: true, dashboard: true }).await? {
+    let plan = match ns::plan_full(pool, &n, &users, true, true, true, false).await? {
         Ok(p) => p,
         Err(why) => return Err(Fallback(why)),
     };
-    let any = !(plan.deliveries.is_empty() && plan.summaries.is_empty() && plan.dashboard.is_empty());
-    if any && ns::course_locale_set(pool, course_id).await? {
-        return Err(Fallback("notification: assignment course locale"));
-    }
+    let (course_locale, acct_locale) = ns::course_default_locale(pool, course_id).await?;
     let (course_name, course_code) = ns::course_names(pool, course_id).await?;
-    Ok(Some(AssignmentBroadcast { note, n, plan, course_name, course_code, root_account_id }))
+    Ok(Some(AssignmentBroadcast {
+        note,
+        n,
+        plan,
+        course_name,
+        course_code,
+        course_locale,
+        acct_locale,
+        root_account_id,
+    }))
+}
+
+/// `LocaleSelection#infer_locale(user:, context: course, ignore_browser_locale: true)`.
+fn infer_course_locale<'a>(
+    course_locale: Option<&'a str>,
+    user_locale: Option<&'a str>,
+    acct_locale: Option<&'a str>,
+) -> &'a str {
+    course_locale
+        .filter(|s| !s.is_empty())
+        .or_else(|| user_locale.filter(|s| !s.is_empty()))
+        .or_else(|| acct_locale.filter(|s| !s.is_empty()))
+        .unwrap_or("en")
 }
 
 impl AssignmentBroadcast {
@@ -1503,21 +1706,27 @@ impl AssignmentBroadcast {
         users.sort_unstable();
         users.dedup();
         let zones = Zones::load(pool, &users, self.root_account_id).await?;
-        let mut renders: std::collections::HashMap<String, (Rendered, String)> = std::collections::HashMap::new();
-        let mut render_for = |user_id: i64| -> (Rendered, String) {
+        let mut renders: std::collections::HashMap<(String, String), (Rendered, String, String)> =
+            std::collections::HashMap::new();
+        let mut render_for = |user_id: i64| -> (Rendered, String, String) {
             let zone = zones.of(user_id);
+            let locale = infer_course_locale(
+                self.course_locale.as_deref(),
+                p.user_locales.get(&user_id).map(String::as_str),
+                self.acct_locale.as_deref(),
+            );
             renders
-                .entry(zone.iana.clone())
-                .or_insert_with(|| assignment_message(base, self.note, &self.course_name, a, zone, now))
+                .entry((zone.iana.clone(), locale.to_string()))
+                .or_insert_with(|| assignment_message(base, self.note, &self.course_name, a, zone, locale, now))
                 .clone()
         };
         let email: Vec<Rendered> = p.deliveries.iter().map(|d| render_for(d.user_id).0).collect();
         let shard_id = canvas_db::default_shard_id(pool).await?;
         let mut summaries = Vec::with_capacity(p.summaries.len());
         for s in &p.summaries {
-            let (r, summary) = render_for(s.user_id);
+            let (r, sum_subject, summary) = render_for(s.user_id);
             summaries.push(ns::SummaryText {
-                subject: r.subject,
+                subject: sum_subject,
                 url: r.url,
                 body: summary,
                 send_at: summary_send_at(s, shard_id, now)?,
@@ -1545,72 +1754,202 @@ impl AssignmentBroadcast {
 
 const ASSIGNMENT_HR: &str = "<hr style=\"border: 0;\n    height: 1px;\n    background: #333;\n    background-image: -webkit-linear-gradient(left, #ddd, #aaa, #eee);\n    background-image:    -moz-linear-gradient(left, #ddd, #aaa, #eee);\n    background-image:     -ms-linear-gradient(left, #ddd, #aaa, #eee);\n    background-image:      -o-linear-gradient(left, #ddd, #aaa, #eee);\" />";
 
-/// `assignment_<note>.email.erb`, `.email.html.erb` and `.summary.erb` (its body)
-/// for an assignment without overrides, with dates in `zone`.
+/// `assignment_<note>.email.erb`, `.email.html.erb` and `.summary.erb`
+/// for an assignment without overrides, with dates in `zone` and strings in `locale`.
+/// Returns `(email_and_dashboard_rendered, summary_subject, summary_body)`.
 fn assignment_message(
     base: &str,
     note: AssignmentNote,
     course: &str,
     a: &AssignmentMsg,
     zone: &crate::routes::calendar::tz::CalTz,
+    locale: &str,
     now: chrono::NaiveDateTime,
-) -> (Rendered, String) {
+) -> (Rendered, String, String) {
     let link = format!("{base}/courses/{}/assignments/{}", a.course_id, a.assignment_id);
-    let due = a
-        .due_at
-        .map(|d| canvas_serializers::locked_for::datetime_string_event(zone.utc_to_local(d), zone.utc_to_local(now)));
+    let due = a.due_at.map(|d| {
+        if locale == "en" {
+            canvas_serializers::locked_for::datetime_string_event(zone.utc_to_local(d), zone.utc_to_local(now))
+        } else {
+            crate::i18n::datetime_string_event(locale, zone.utc_to_local(d), zone.utc_to_local(now))
+        }
+    });
     let title = &a.title;
-    let (subject, body, inner, footer_text, summary) = match note {
+    let (subject, sum_subject, body, inner, footer_text, summary) = match note {
         AssignmentNote::Created => {
-            let due_text = due.as_ref().map_or("due: No Due Date".to_string(), |d| format!("due: {d}"));
-            let sentence = format!("A new assignment has been created for your course, {course}");
+            let due_text = match &due {
+                Some(d) => crate::i18n::t_inferred(
+                    locale,
+                    "due: %{assignment_due_date_time}",
+                    &[("assignment_due_date_time", d)],
+                ),
+                None => crate::i18n::t_inferred(locale, "due: No Due Date", &[]),
+            };
+            let sentence = crate::i18n::t_inferred(
+                locale,
+                "A new assignment has been created for your course, %{course_name}",
+                &[("course_name", course)],
+            );
+            let subj = crate::i18n::t_inferred(
+                locale,
+                "Assignment Created - %{assignment_name}, %{course_name}",
+                &[("assignment_name", title), ("course_name", course)],
+            );
+            let click_label = crate::i18n::before_label(
+                locale,
+                &crate::i18n::t(
+                    locale,
+                    "messages.assignment_created.email.labels.click_to_see_assignment",
+                    "Click here to view the assignment",
+                    &[],
+                ),
+            );
+            let view_txt = crate::i18n::t_inferred(locale, "View the assignment", &[]);
             (
-                format!("Assignment Created - {title}, {course}"),
-                format!("\n{sentence}\n\n{title}\n\n\n\n{due_text}\nClick here to view the assignment:\n{link}\n"),
+                subj.clone(),
+                subj,
+                format!("\n{sentence}\n\n{title}\n\n\n\n{due_text}\n{click_label}\n{link}\n"),
                 format!(
                     "\n<p>{}</p>\n\n{ASSIGNMENT_HR}\n\n<p style=\"font-weight: bold;\">{}</p>\n\n\n<p>\n  {}\n</p>\n",
                     html_escape(&sentence),
                     html_escape(title),
                     html_escape(&due_text)
                 ),
-                "View the assignment",
+                view_txt,
                 format!("\n\n\n{due_text}\n"),
             )
         }
-        AssignmentNote::Changed => (
-            format!("Assignment Changed: {title}, {course}"),
-            format!("  \nThe assignment \"{title}\" for {course} has changed.  \n\nClick here to view the assignment: \n{link}"),
-            format!("  \n<p>{}</p>\n", html_escape(&format!("The assignment \"{title}\" for {course} has changed."))),
-            "Click here to view the assignment",
-            String::new(),
-        ),
-        AssignmentNote::DueDateChanged => {
-            let sentence = format!(
-                "The due date for the assignment, {title}, for the course, {course}, has changed to:"
+        AssignmentNote::Changed => {
+            let subj = crate::i18n::t(
+                locale,
+                "messages.assignment_changed.email.html.subject",
+                "Assignment Changed: %{title}, %{course}",
+                &[("title", title), ("course", course)],
             );
-            let when = due.clone().unwrap_or_else(|| "No Due Date".to_string());
+            let sum_subj = crate::i18n::t(
+                locale,
+                "messages.assignment_changed.summary.subject",
+                "Assignment Changed: %{title}, %{course}",
+                &[("title", title), ("course", course)],
+            );
+            let email_body = crate::i18n::t(
+                locale,
+                "messages.assignment_changed.email.body",
+                "The assignment \"%{title}\" for %{course} has changed.  \n\nClick here to view the assignment: \n%{url}",
+                &[("title", title), ("course", course), ("url", &link)],
+            );
+            let html_p = crate::i18n::t(
+                locale,
+                "messages.assignment_changed.email.html.body",
+                "The assignment \"%{title}\" for %{course} has changed.",
+                &[("title", title), ("course", course)],
+            );
+            let link_txt = crate::i18n::t(
+                locale,
+                "messages.assignment_changed.email.html.link",
+                "Click here to view the assignment",
+                &[],
+            );
             (
-                format!("Assignment Due Date Changed: {title}, {course}"),
-                format!("\n{sentence}\n\n  {when}\n\n\nClick here to view the assignment: \n{link}\n"),
-                format!("      \n<p>{}</p>\n\n<p>\n  {}\n</p>\n", html_escape(&sentence), html_escape(&when)),
+                subj,
+                sum_subj,
+                format!("  \n{email_body}"),
+                format!("  \n<p>{}</p>\n", html_escape(&html_p)),
+                link_txt,
+                String::new(),
+            )
+        }
+        AssignmentNote::DueDateChanged => {
+            let subj = crate::i18n::t(
+                locale,
+                "messages.assignment_due_date_changed.email.html.assignment_due_date_changed",
+                "Assignment Due Date Changed: %{assignment_name}, %{course_name}",
+                &[("assignment_name", title), ("course_name", course)],
+            );
+            let sum_subj = crate::i18n::t(
+                locale,
+                "messages.assignment_due_date_changed.summary.assignment_due_date_changed",
+                "Assignment Due Date Changed: %{assignment_name}, %{course_name}",
+                &[("assignment_name", title), ("course_name", course)],
+            );
+            let email_sentence = crate::i18n::t(
+                locale,
+                "messages.assignment_due_date_changed.email.assignment_due_date_changed_sentence",
+                "The due date for the assignment, %{assignment_name}, for the course, %{course_name}, has changed to:",
+                &[("assignment_name", title), ("course_name", course)],
+            );
+            let html_sentence = crate::i18n::t(
+                locale,
+                "messages.assignment_due_date_changed.email.html.assignment_due_date_changed_sentence",
+                "The due date for the assignment, %{assignment_name}, for the course, %{course_name}, has changed to:",
+                &[("assignment_name", title), ("course_name", course)],
+            );
+            let email_when = due.clone().unwrap_or_else(|| {
+                crate::i18n::t(locale, "messages.assignment_due_date_changed.email.no_due_date", "No Due Date", &[])
+            });
+            let html_when = due.clone().unwrap_or_else(|| {
+                crate::i18n::t(
+                    locale,
+                    "messages.assignment_due_date_changed.email.html.no_due_date",
+                    "No Due Date",
+                    &[],
+                )
+            });
+            let click_label = crate::i18n::before_label(
+                locale,
+                &crate::i18n::t(
+                    locale,
+                    "messages.assignment_due_date_changed.email.labels.click_to_see_assignment",
+                    "Click here to view the assignment",
+                    &[],
+                ),
+            );
+            let link_txt = crate::i18n::t(
+                locale,
+                "messages.assignment_due_date_changed.email.html.link_text",
                 "View the assignment",
-                match &due {
-                    Some(d) => format!("\n  due: {d}\n"),
-                    None => "\n  due: No Due Date\n".to_string(),
-                },
+                &[],
+            );
+            let sum_body = match &due {
+                Some(d) => format!(
+                    "\n  {}\n",
+                    crate::i18n::t(
+                        locale,
+                        "messages.assignment_due_date_changed.summary.due_at",
+                        "due: %{assignment_due_date_time}",
+                        &[("assignment_due_date_time", d)],
+                    )
+                ),
+                None => format!(
+                    "\n  {}\n",
+                    crate::i18n::t(
+                        locale,
+                        "messages.assignment_due_date_changed.summary.no_due_date",
+                        "due: No Due Date",
+                        &[],
+                    )
+                ),
+            };
+            (
+                subj,
+                sum_subj,
+                format!("\n{email_sentence}\n\n  {email_when}\n\n\n{click_label} \n{link}\n"),
+                format!("      \n<p>{}</p>\n\n<p>\n  {}\n</p>\n", html_escape(&html_sentence), html_escape(&html_when)),
+                link_txt,
+                sum_body,
             )
         }
     };
-    let footer = format!("<a href=\"{}\">\n    {footer_text}\n  </a>", html_escape(&link));
+    let footer = format!("<a href=\"{}\">\n    {}\n  </a>", html_escape(&link), html_escape(&footer_text));
     let r = Rendered {
         subject,
-        body: with_footer(base, &body),
-        html_body: layout(base, &inner, Some(&footer)),
+        body: with_footer_loc(base, locale, &body),
+        html_body: layout_loc(base, locale, &inner, Some(&footer)),
         url: Some(link),
         from_name: Some(course.to_string()),
         reply_to_name: None,
     };
-    (r, summary)
+    (r, sum_subject, summary)
 }
 
 fn ruby_float_str(v: f64) -> String {

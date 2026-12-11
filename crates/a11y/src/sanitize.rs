@@ -1333,6 +1333,197 @@ pub fn clean_default(html: &str) -> Result<String, Unsupported> {
     clean_with(html, true, false)
 }
 
+/// `Sanitize::Config::BASIC[:elements]` (sorted).
+const BASIC_ELEMENTS: &[&str] = &[
+    "a", "abbr", "b", "blockquote", "br", "cite", "code", "dd", "dfn", "dl", "dt", "em", "i",
+    "kbd", "li", "mark", "ol", "p", "pre", "q", "s", "samp", "small", "strike", "strong", "sub",
+    "sup", "time", "u", "ul", "var",
+];
+
+/// Extra elements passed by announcement templates to `html_to_simple_html`.
+const ANNOUNCEMENT_EXTRA_ELEMENTS: &[&str] = &["caption", "span", "table", "tbody", "td", "tr"];
+
+fn basic_element_attrs(el: &str, announcement_tags: bool) -> &'static [&'static str] {
+    match el {
+        "a" => &["href"],
+        "abbr" => &["title"],
+        "blockquote" => &["cite"],
+        "dfn" => &["title"],
+        "q" => &["cite"],
+        "time" => &["datetime", "pubdate"],
+        "table" if announcement_tags => &["border", "style", "cellspacing", "cellpadding"],
+        "span" if announcement_tags => &["style"],
+        _ => &[],
+    }
+}
+
+fn basic_protocol_allows(el: &str, attr: &str, proto: Option<&str>) -> bool {
+    match (el, attr) {
+        ("a", "href") => matches!(proto, None | Some("ftp" | "http" | "https" | "mailto")),
+        ("blockquote" | "q", "cite") => matches!(proto, None | Some("http" | "https")),
+        _ => true,
+    }
+}
+
+fn sanitize_basic_children(
+    kids: &[Handle],
+    depth: usize,
+    out: &mut Vec<OutNode>,
+    announcement_tags: bool,
+    base_url: &str,
+) -> Result<(), Unsupported> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(Unsupported("html-tree-too-deep"));
+    }
+    for kid in kids {
+        match &kid.data {
+            NodeData::Text { contents } => {
+                out.push(OutNode::Text(contents.borrow().to_string()));
+            }
+            NodeData::Comment { .. } | NodeData::Doctype { .. } | NodeData::ProcessingInstruction { .. } => {}
+            NodeData::Document => {
+                let inner = kid.children.borrow().clone();
+                sanitize_basic_children(&inner, depth + 1, out, announcement_tags, base_url)?;
+            }
+            NodeData::Element {
+                name,
+                attrs,
+                template_contents,
+                ..
+            } => {
+                let children_of = || match &*template_contents.borrow() {
+                    Some(frag) => frag.children.borrow().clone(),
+                    None => kid.children.borrow().clone(),
+                };
+                let el_ns = &*name.ns;
+                if el_ns != "http://www.w3.org/1999/xhtml"
+                    && el_ns != "http://www.w3.org/1998/Math/MathML"
+                    && el_ns != "http://www.w3.org/2000/svg"
+                {
+                    return Err(Unsupported("unknown-namespace"));
+                }
+                let lower = name.local.to_string().to_ascii_lowercase();
+                if el_ns == "http://www.w3.org/2000/svg" {
+                    continue;
+                }
+                let allowed_el = BASIC_ELEMENTS.binary_search(&lower.as_str()).is_ok()
+                    || (announcement_tags && ANNOUNCEMENT_EXTRA_ELEMENTS.binary_search(&lower.as_str()).is_ok());
+                if !allowed_el {
+                    let inner = children_of();
+                    let is_ws = WHITESPACE_ELEMENTS.binary_search(&lower.as_str()).is_ok();
+                    if is_ws {
+                        out.push(OutNode::Text(" ".to_string()));
+                    }
+                    if REMOVE_CONTENTS.binary_search(&lower.as_str()).is_err() && !inner.is_empty() {
+                        sanitize_basic_children(&inner, depth + 1, out, announcement_tags, base_url)?;
+                    }
+                    if is_ws && !inner.is_empty() {
+                        out.push(OutNode::Text(" ".to_string()));
+                    }
+                    continue;
+                }
+
+                let borrowed_attrs = attrs.borrow();
+                if borrowed_attrs.len() > MAX_ATTRIBUTES {
+                    return Err(Unsupported("too-many-attributes"));
+                }
+                let el_specific = basic_element_attrs(&lower, announcement_tags);
+                let mut clean_attrs: Vec<(String, String)> = Vec::with_capacity(borrowed_attrs.len() + 1);
+                for attr in borrowed_attrs.iter() {
+                    if !attr.name.ns.is_empty() {
+                        continue;
+                    }
+                    let attr_name = (&*attr.name.local).to_lowercase();
+                    if !el_specific.contains(&attr_name.as_str()) {
+                        continue;
+                    }
+                    let mut val = attr.value.to_string();
+                    if !announcement_tags && !basic_protocol_allows(&lower, &attr_name, protocol_of(&val).as_deref()) {
+                        continue;
+                    }
+                    if !announcement_tags && matches!((lower.as_str(), attr_name.as_str()), ("a", "href") | ("blockquote" | "q", "cite")) {
+                        val = val.trim_matches(|c| is_ruby_space(c) || c == '\0').to_string();
+                    }
+                    if attr_name == "href" {
+                        if val.contains([' ', '"']) {
+                            val = val.replace(' ', "%20").replace('"', "%22");
+                        }
+                        // `append_base_url`: prefix relative hrefs not matching `/^https?|mailto|ftp/`
+                        let has_scheme = val.starts_with("http")
+                            || val.starts_with("mailto")
+                            || val.starts_with("ftp");
+                        if !has_scheme && !base_url.is_empty() {
+                            let tail = if base_url.ends_with('/') {
+                                val.strip_prefix('/').unwrap_or(&val)
+                            } else {
+                                &val
+                            };
+                            val = format!("{base_url}{tail}");
+                        }
+                    }
+                    clean_attrs.push((attr_name, val));
+                }
+                if !announcement_tags && lower == "a" {
+                    clean_attrs.push(("rel".to_string(), "nofollow".to_string()));
+                }
+                let mut clean_children = Vec::new();
+                let inner = children_of();
+                sanitize_basic_children(&inner, depth + 1, &mut clean_children, announcement_tags, base_url)?;
+                out.push(OutNode::Element {
+                    name: lower,
+                    html: el_ns == "http://www.w3.org/1999/xhtml",
+                    attrs: clean_attrs,
+                    children: clean_children,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ports `HtmlTextHelper#html_to_simple_html(html, base_url:, tags:, attributes:)`.
+pub fn html_to_simple_html(html: &str, announcement_tags: bool, base_url: &str) -> Result<String, Unsupported> {
+    if html.chars().all(is_ruby_space) {
+        return Ok(String::new());
+    }
+    if !select_raw_safe(html) {
+        return Err(Unsupported("select-element"));
+    }
+    let pre = preprocess(html);
+    let opts = html5ever::ParseOpts {
+        tree_builder: html5ever::tree_builder::TreeBuilderOpts {
+            scripting_enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let rc = html5ever::parse_fragment(
+        RcDom::default(),
+        opts,
+        QualName::new(None, ns!(html), local_name!("body")),
+        vec![],
+        false,
+    )
+    .one(pre.as_str());
+    let root_kids: Vec<Handle> = {
+        let doc_kids = rc.document.children.borrow();
+        if let Some(first) = doc_kids.first() {
+            if matches!(&first.data, NodeData::Element { name, .. } if &*name.local == "html") {
+                first.children.borrow().clone()
+            } else {
+                doc_kids.clone()
+            }
+        } else {
+            vec![]
+        }
+    };
+    let mut cleaned = Vec::new();
+    sanitize_basic_children(&root_kids, 0, &mut cleaned, announcement_tags, base_url)?;
+    let mut out = String::with_capacity(pre.len());
+    serialize_nodes(&cleaned, &mut out);
+    Ok(out)
+}
+
 /// html5ever 0.40 follows the customizable `<select>` content model (keeping
 /// `<a>`, `<div>`, `<textarea>`, etc. inside a `<select>`); Gumbo's `InSelect`
 /// mode drops arbitrary tags and closes `<select>` on `<textarea>`/`<keygen>`/table tags.

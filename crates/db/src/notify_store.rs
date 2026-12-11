@@ -59,6 +59,8 @@ pub struct Plan {
     /// `build_dashboard_message_for`: users who get a dashboard stream item
     /// (only with [`PlanOpts::dashboard`]).
     pub dashboard: Vec<i64>,
+    /// Non-empty `users.locale` per recipient (populated when [`PlanOpts::locales`] is true).
+    pub user_locales: std::collections::HashMap<i64, String>,
 }
 
 /// The policy a summary hangs off: an existing row, or one this plan creates
@@ -161,8 +163,23 @@ pub async fn plan_with(
     users: &[i64],
     opts: PlanOpts,
 ) -> Result<Result<Plan, &'static str>, sqlx::Error> {
+    plan_full(pool, n, users, opts.summaries, opts.dashboard, false, false).await
+}
+
+/// [`plan_with`] with optional recipient-locale capture (`locales`) and
+/// `Registration` category support (`registration`).
+pub async fn plan_full(
+    pool: &PgPool,
+    n: &Notification,
+    users: &[i64],
+    summaries: bool,
+    dashboard_opt: bool,
+    locales: bool,
+    registration: bool,
+) -> Result<Result<Plan, &'static str>, sqlx::Error> {
     let category = n.category.as_deref().unwrap_or("");
-    if matches!(category, "Registration" | "Migration") {
+    let is_registration = category == "Registration";
+    if category == "Migration" || (is_registration && !registration) {
         return Ok(Err("notification: registration or migration"));
     }
     // `build_dashboard_message_for` builds one when `dashboard? && show_in_feed?`
@@ -170,7 +187,7 @@ pub async fn plan_with(
     // `Message#create_stream_items` writes a stream item only for a name in
     // `types_to_show_in_feed`; any other dashboard message writes nothing
     let feed = FEED_TYPES.contains(&n.name.as_str()) && !matches!(category, "Summaries" | "Alert");
-    if feed && !opts.dashboard {
+    if feed && !dashboard_opt {
         return Ok(Err("notification: dashboard feed type"));
     }
     // `DelayedNotification#iterate_to_list`: `User.where(id: slice)` per 100 keys,
@@ -213,15 +230,25 @@ pub async fn plan_with(
         .bind(uid)
         .fetch_all(pool)
         .await?;
-        // `add_channel?`: active, not sms
-        let active: Vec<&ChannelRow> =
-            channels.iter().filter(|c| c.path_type != "sms" && c.workflow_state == "active").collect();
+        // `add_channel?`: active (or unconfirmed for Registration), not sms
+        let active: Vec<&ChannelRow> = channels
+            .iter()
+            .filter(|c| {
+                c.path_type != "sms"
+                    && (c.workflow_state == "active"
+                        || (is_registration && c.workflow_state == "unconfirmed"))
+            })
+            .collect();
         let dashboard = feed && u.workflow_state != "pre_registered";
         if active.is_empty() && !dashboard {
             continue;
         }
-        if u.locale.is_some() {
-            return Ok(Err("notification: recipient locale"));
+        if let Some(loc) = u.locale.as_deref().filter(|s| !s.is_empty()) {
+            if locales {
+                out.user_locales.insert(uid, loc.to_string());
+            } else {
+                return Ok(Err("notification: recipient locale"));
+            }
         }
         if u.preferences.as_deref().is_some_and(|p| p.contains("default_notifications_disabled")) {
             return Ok(Err("notification: default notifications disabled"));
@@ -266,7 +293,7 @@ pub async fn plan_with(
         if recent >= 500 {
             return Ok(Err("notification: too many messages"));
         }
-        let pseudonym_account_id: Option<i64> = if opts.summaries {
+        let pseudonym_account_id: Option<i64> = if summaries {
             // `user.pseudonym`: the first undeleted one by position
             sqlx::query_scalar(
                 "SELECT account_id FROM public.pseudonyms WHERE user_id = $1 AND workflow_state <> 'deleted' \
@@ -288,6 +315,10 @@ pub async fn plan_with(
             }
             if c.bounce_count > 0 {
                 return Ok(Err("notification: bouncing channel"));
+            }
+            if is_registration {
+                out.deliveries.push(Delivery { user_id: uid, channel_id: c.id, to: c.path.clone() });
+                continue;
             }
             // `effective_policy_for`
             let existing: Option<(i64, String)> = sqlx::query_as(
@@ -325,7 +356,7 @@ pub async fn plan_with(
                 _ => None,
             };
             if let (Some(frequency), Some(policy)) = (summary, policy) {
-                if !opts.summaries {
+                if !summaries {
                     return Ok(Err("notification: summary message"));
                 }
                 out.summaries.push(Summary {
@@ -1394,6 +1425,237 @@ pub async fn course_names(pool: &PgPool, course_id: i64) -> Result<(String, Stri
             .await?;
     let (name, code) = row.unwrap_or_default();
     Ok((name.unwrap_or_default(), code.unwrap_or_default()))
+}
+
+/// Returns `(course.locale, Account.recursive_default_locale_for_id(course.account_id))`
+/// for `LocaleSelection#infer_locale`.
+pub async fn course_default_locale(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<(Option<String>, Option<String>), sqlx::Error> {
+    let row: Option<(Option<String>, i64)> =
+        sqlx::query_as("SELECT locale, account_id FROM public.courses WHERE id = $1")
+            .bind(course_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((course_locale, mut acct_id)) = row else {
+        return Ok((None, None));
+    };
+    let course_locale = course_locale.filter(|s| !s.is_empty());
+    let mut acct_locale = None;
+    for _ in 0..32 {
+        let a: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT default_locale, parent_account_id FROM public.accounts WHERE id = $1",
+        )
+        .bind(acct_id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((dl, parent)) = a else { break };
+        if let Some(loc) = dl.filter(|s| !s.is_empty()) {
+            acct_locale = Some(loc);
+            break;
+        }
+        let Some(p) = parent else { break };
+        if p == acct_id {
+            break;
+        }
+        acct_id = p;
+    }
+    Ok((course_locale, acct_locale))
+}
+
+/// `DiscussionTopic#users_with_section_visibility`: users in `user_ids` who are
+/// enrolled (active/pending) in any of `section_ids`, or are non-section-limited
+/// instructors in `course_id`.
+pub async fn announcement_section_users(
+    pool: &PgPool,
+    course_id: i64,
+    section_ids: &[i64],
+    user_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let allowed: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id FROM public.enrollments e \
+         WHERE e.course_id = $1 \
+           AND e.workflow_state IN ('active', 'invited', 'creation_pending') \
+           AND e.user_id = ANY($2) \
+           AND (e.course_section_id = ANY($3) \
+                OR (e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
+                    AND COALESCE(e.limit_privileges_to_course_section, false) IS FALSE))",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .bind(section_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(user_ids.iter().copied().filter(|u| allowed.contains(u)).collect())
+}
+
+/// `User#email`: the path of the user's first unretired email channel.
+pub async fn user_primary_email(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT path FROM public.communication_channels \
+         WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired' \
+         ORDER BY position, id LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `User#avatar_url` (stored `avatar_image_url` column).
+pub async fn user_avatar_url(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<String>>("SELECT avatar_image_url FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+/// `(assignment_id, anonymous_state)` on a `discussion_topics` row.
+pub async fn topic_assignment_and_anon(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<(Option<i64>, Option<String>), sqlx::Error> {
+    sqlx::query_as("SELECT assignment_id, anonymous_state FROM public.discussion_topics WHERE id = $1")
+        .bind(topic_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::unwrap_or_default)
+}
+
+fn to_base36(mut n: i64) -> String {
+    if n <= 0 {
+        return "0".to_string();
+    }
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut buf = Vec::new();
+    while n > 0 {
+        buf.push(DIGITS[(n % 36) as usize]);
+        n /= 36;
+    }
+    buf.reverse();
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+/// `DiscussionEntry#author_name` for an anonymous topic (when `current_user` is nil,
+/// as during `Message#parse!`): teachers/TAs/designers keep `short_name`, while
+/// students become `"Anonymous <base36(discussion_topic_participant.id)>"`.
+pub async fn anonymous_entry_author_name(
+    pool: &PgPool,
+    topic_id: i64,
+    course_id: Option<i64>,
+    author_id: i64,
+) -> Result<String, sqlx::Error> {
+    if let Some(cid) = course_id {
+        let is_staff: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.enrollments e \
+             JOIN public.courses c ON c.id = e.course_id \
+             WHERE e.course_id = $1 AND e.user_id = $2 \
+               AND e.workflow_state <> 'deleted' AND c.workflow_state <> 'deleted' \
+               AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment'))",
+        )
+        .bind(cid)
+        .bind(author_id)
+        .fetch_one(pool)
+        .await?;
+        if is_staff {
+            return user_short_name(pool, author_id).await;
+        }
+    }
+    let dtp_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.discussion_topic_participants \
+         WHERE discussion_topic_id = $1 AND user_id = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(topic_id)
+    .bind(author_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match dtp_id {
+        Some(id) => format!("Anonymous {}", to_base36(id)),
+        None => "Anonymous ".to_string(),
+    })
+}
+
+/// `DiscussionTopic#filter_message_users` for a graded topic (`for_assignment?`):
+/// keeps students with visibility on `assignment_id`, participating course admins,
+/// and participating observers (unlinked or linked to a visible student).
+pub async fn graded_topic_allowed_subscribers(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let only_overrides: bool = sqlx::query_scalar(
+        "SELECT COALESCE(only_visible_to_overrides, false) FROM public.assignments WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(false);
+
+    let students: Vec<i64> = if !only_overrides {
+        sqlx::query_scalar(
+            "SELECT DISTINCT e.user_id FROM public.enrollments e \
+             WHERE e.course_id = $1 AND e.type = 'StudentEnrollment' \
+               AND e.workflow_state IN ('active', 'invited', 'creation_pending')",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT DISTINCT e.user_id FROM public.enrollments e \
+             WHERE e.course_id = $1 AND e.type = 'StudentEnrollment' \
+               AND e.workflow_state IN ('active', 'invited', 'creation_pending') \
+               AND ( \
+                 EXISTS (SELECT 1 FROM public.assignment_overrides ao \
+                         WHERE ao.assignment_id = $2 AND ao.workflow_state = 'active' \
+                           AND ao.set_type = 'CourseSection' AND ao.set_id = e.course_section_id) \
+                 OR EXISTS (SELECT 1 FROM public.assignment_overrides ao \
+                            JOIN public.assignment_override_students aos ON aos.assignment_override_id = ao.id \
+                            WHERE ao.assignment_id = $2 AND ao.workflow_state = 'active' \
+                              AND ao.set_type = 'ADHOC' AND aos.workflow_state = 'active' \
+                              AND aos.user_id = e.user_id) \
+               )",
+        )
+        .bind(course_id)
+        .bind(assignment_id)
+        .fetch_all(pool)
+        .await?
+    };
+    let admins = course_participating_admin_ids(pool, course_id).await?;
+    let obs_rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT e.user_id, e.associated_user_id FROM public.enrollments e \
+         WHERE e.course_id = $1 AND e.type = 'ObserverEnrollment' \
+           AND e.workflow_state IN ('active', 'invited', 'creation_pending')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let mut obs_map: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
+    for (oid, sid) in obs_rows {
+        let entry = obs_map.entry(oid).or_default();
+        if let Some(s) = sid {
+            entry.push(s);
+        }
+    }
+    Ok(user_ids
+        .iter()
+        .copied()
+        .filter(|uid| {
+            students.contains(uid)
+                || admins.contains(uid)
+                || obs_map
+                    .get(uid)
+                    .is_some_and(|sids| sids.is_empty() || sids.iter().any(|s| students.contains(s)))
+        })
+        .collect())
 }
 
 
