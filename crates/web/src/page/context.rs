@@ -174,6 +174,11 @@ impl CourseShell {
         nav::course_subject_tabs_json(&self.course_facts, &self.config_opt, has_active_groups, &can)
     }
 
+    /// `INST.editorButtons` alone, for a page that sets `@context` and nothing else.
+    pub fn into_editor_buttons(self) -> Vec<serde_json::Value> {
+        self.editor_buttons
+    }
+
     /// `page` with the course's tabs, its crumb first, its `INST.editorButtons`, and its `ENV`.
     pub fn page(self, mut page: Page) -> Page {
         if let Some(nick) = self.horizon {
@@ -628,6 +633,11 @@ impl AccountShell {
 
     pub fn tabs(&self) -> &[Tab] {
         &self.tabs
+    }
+
+    /// `INST.editorButtons` alone, for a page that sets `@context` and nothing else.
+    pub fn into_editor_buttons(self) -> Vec<serde_json::Value> {
+        self.editor_buttons
     }
 
     /// `page` with the account's tabs, its crumbs first, its `INST.editorButtons`, and its `ENV`.

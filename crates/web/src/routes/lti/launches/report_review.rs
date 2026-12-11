@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use super::super::crypto::{RedisClient, hmac_sha1_hex, random_hex, random_uuid_v4, sign_jwt_hs256};
 use super::eula::{
     CACHE_TTL, CLAIM, CtxShell, EULA_DEPLOYMENT_SCOPE, EULA_USER_SCOPE, HINT_LIFESPAN, ID_TOKEN_PREFIX, LaunchCtx,
-    all_roles_lti13, context_opaque_id, expand_custom_value, lti_iss, render_launch_page, tool_custom_fields,
+    all_roles_lti13, context_opaque_id, render_launch_page, tool_custom_fields,
 };
 use super::*;
 use crate::page::Req;
@@ -154,7 +154,8 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
     // `unexpanded_custom_parameters`: the tool's custom fields merged with
     // `ap.custom` (and `report["custom"]` for `ReportReviewRequest`)
     let mut custom = Map::new();
-    tool_custom_fields(&settings, &mut custom, me)?;
+    let vars = super::variables::Vars13::user(me);
+    tool_custom_fields(&settings, &mut custom, &vars)?;
     let ap_custom: Value = match ap.custom.as_deref() {
         Some(t) => serde_json::from_str(t).map_err(|_| Fallback("report launch custom json"))?,
         None => Value::Null,
@@ -164,7 +165,7 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
             Value::Null => {}
             Value::Object(m) => {
                 for (k, v) in m {
-                    custom.insert(k.clone(), expand_custom_value(v, me)?);
+                    custom.insert(k.clone(), vars.expand(v)?);
                 }
             }
             _ => return Err(Fallback("report launch non-hash custom")),
@@ -199,12 +200,8 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
     } else {
         None
     };
-    let dk_id = tool.developer_key_id.ok_or(Fallback("report launch tool without a developer key"))?;
-    let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("report launch developer key"))?;
+    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, &tool, &settings).await?;
     let services = super::resource_link::service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
-    if settings.get("oidc_initiation_urls").is_some_and(|v| !v.is_object()) {
-        return Err(Fallback("report launch non-hash oidc_initiation_urls"));
-    }
     let target_link_uri = if report.is_some() {
         match report_settings.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             Some(u) => u.to_string(),
@@ -216,12 +213,6 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
             None => tool.url.clone().filter(|u| !u.is_empty()).ok_or(Fallback("report launch no launch url"))?,
         }
     };
-    // `lti_launch.resource_url = adapter.launch_url`: `tool.login_or_launch_url`
-    let login_url = match dk.oidc_initiation_url.clone().filter(|u| !u.is_empty()) {
-        Some(u) => u,
-        None => tool.url.clone().filter(|u| !u.is_empty()).ok_or(Fallback("report launch no tool url"))?,
-    };
-    let iss = lti_iss().ok_or(Fallback("report launch no lti_iss"))?;
     let jwt_key = crate::security_yml::jwt_encryption_key()?.to_string();
     let enc_key = req.ctx.app.encryption_keys.current().clone();
     let roles = all_roles_lti13(pool, me, Some(course.id), course.account_id, course.root_account_id).await?;

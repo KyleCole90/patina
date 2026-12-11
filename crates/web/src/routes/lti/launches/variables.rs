@@ -297,3 +297,144 @@ pub(super) fn append_and_expand_custom_fields(
         apply(cf);
     }
 }
+
+/// One ported variable's answer in a 1.3 launch.
+enum Val {
+    Text(String),
+    /// the guard failed: `expand` answers `"$name"`
+    Guarded,
+    /// the lambda answered nil: the value stays as written
+    Nil,
+}
+
+impl Val {
+    fn of(v: Option<String>) -> Val {
+        v.map_or(Val::Nil, Val::Text)
+    }
+}
+
+/// What an LTI 1.3 launch's `Lti::VariableExpander#expand_variables!` gives
+/// each ported variable. A variable not listed here goes to Rails.
+pub(super) struct Vars13 {
+    vals: Vec<(&'static str, Val)>,
+}
+
+impl Vars13 {
+    /// Only `$Canvas.user.id`.
+    pub(super) fn user(user_id: i64) -> Self {
+        Vars13 { vals: vec![("Canvas.user.id", Val::Text(user_id.to_string()))] }
+    }
+
+    /// The context-free and context variables for a launch in a course or
+    /// an account by `user_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch(
+        user_id: i64,
+        user_name: Option<&str>,
+        sortable_name: Option<&str>,
+        course: Option<(i64, &str, Option<&str>)>,
+        context_name: &str,
+        account_id: i64,
+        domain_root_account_id: i64,
+        shard: i64,
+        api_domain: &str,
+    ) -> Self {
+        let (given, family) = {
+            let (f, l, _) = canvas_serializers::user::name_parts(sortable_name, true);
+            (f.unwrap_or_default(), l.unwrap_or_default())
+        };
+        let text = |s: String| Val::Text(s);
+        let mut vals = vec![
+            ("Canvas.user.id", text(user_id.to_string())),
+            ("Canvas.user.globalId", text((shard * IDS_PER_SHARD + user_id).to_string())),
+            ("Person.name.full", Val::of(user_name.map(str::to_string))),
+            ("Person.name.given", text(given)),
+            ("Person.name.family", text(family)),
+            ("Context.title", text(context_name.to_string())),
+            ("Canvas.account.id", text(account_id.to_string())),
+            ("Canvas.rootAccount.id", text(domain_root_account_id.to_string())),
+            ("Canvas.root_account.id", text(domain_root_account_id.to_string())),
+            ("Canvas.root_account.global_id", text((shard * IDS_PER_SHARD + domain_root_account_id).to_string())),
+            ("Canvas.shard.id", text(shard.to_string())),
+            ("Canvas.api.domain", text(api_domain.to_string())),
+        ];
+        // `COURSE_GUARD`
+        match course {
+            Some((id, name, code)) => {
+                vals.push(("Canvas.course.id", text(id.to_string())));
+                vals.push(("Canvas.course.name", text(name.to_string())));
+                vals.push(("com.instructure.contextLabel", Val::of(code.map(str::to_string))));
+            }
+            None => {
+                for n in ["Canvas.course.id", "Canvas.course.name", "com.instructure.contextLabel"] {
+                    vals.push((n, Val::Guarded));
+                }
+            }
+        }
+        Vars13 { vals }
+    }
+
+    fn get(&self, name: &str) -> Result<&Val, Fallback> {
+        match self.vals.iter().find(|(n, _)| *n == name) {
+            Some((_, v)) => Ok(v),
+            None => Err(Fallback("lti 1.3 custom variable expansion")),
+        }
+    }
+
+    /// `expand_variables!` on one custom value. A 1.3 tool gets numbers and
+    /// booleans as strings.
+    pub(super) fn expand(&self, v: &Value) -> Result<Value, Fallback> {
+        match v {
+            Value::String(s) => Ok(Value::String(self.expand_str(s)?)),
+            Value::Number(n) if n.is_i64() || n.is_u64() => Ok(Value::String(n.to_string())),
+            // Ruby's `Float#to_s`
+            Value::Number(_) => Err(Fallback("lti 1.3 non-string custom field")),
+            Value::Bool(b) => Ok(Value::String(b.to_string())),
+            Value::Null => Ok(Value::Null),
+            // `v.to_s =~ SUBSTRING_REGEX` then `gsub` on a structure
+            other if other.to_string().contains("${") => Err(Fallback("lti 1.3 non-string custom field")),
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn expand_str(&self, s: &str) -> Result<String, Fallback> {
+        // `find_expansion`: the whole value names a variable
+        if let Some(name) = s.strip_prefix('$')
+            && !s.contains("${")
+        {
+            if !looks_like_var_name(name) {
+                return Ok(s.to_string());
+            }
+            return Ok(match self.get(name)? {
+                Val::Text(v) => v.clone(),
+                Val::Guarded | Val::Nil => s.to_string(),
+            });
+        }
+        // `expand_substring_variables`: `(self[match] || substring).to_s`,
+        // where a failed guard answers `"$name"`
+        if !s.contains("${") {
+            return Ok(s.to_string());
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(idx) = rest.find("${") {
+            out.push_str(&rest[..idx]);
+            let after = &rest[idx + 2..];
+            let Some(end) = after.find('}') else {
+                out.push_str(&rest[idx..]);
+                return Ok(out);
+            };
+            let inner = &after[..end];
+            // a name no expansion has stays as written
+            let val = if looks_like_var_name(inner) { self.get(inner)? } else { &Val::Nil };
+            match val {
+                Val::Text(v) => out.push_str(v),
+                Val::Guarded => out.push_str(&format!("${inner}")),
+                Val::Nil => out.push_str(&format!("${{{inner}}}")),
+            }
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+}

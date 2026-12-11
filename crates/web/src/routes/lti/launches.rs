@@ -487,15 +487,17 @@ async fn external_tool_show_html_action(
     let Some(course) = db::find_course(pool, cid).await? else {
         return Err(Fallback::NOT_FOUND);
     };
+    let asked_placement = req.params.get("placement").or_else(|| req.params.get("launch_type")).filter(|s| !s.is_empty());
+    if let Some(res) = unverified_redirect(&req, &shell, headers, asked_placement.unwrap_or("course_navigation")).await? {
+        return Ok(res);
+    }
     let chain = db::account_chain(pool, course.account_id).await?;
     let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
     let tools = db::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[]).await?;
     let Some(tool) = tools.into_iter().find(|t| t.id == tid) else {
         return tool_not_found(&req, headers, course.id);
     };
-    if tool.lti_version == "1.3" {
-        return Err(Fallback("lti 1.3 html launch"));
-    }
+    let is_13 = tool.lti_version == "1.3";
 
     let placement = req
         .params
@@ -508,6 +510,15 @@ async fn external_tool_show_html_action(
     if !has_placement(&tool, &tp, placement) {
         return tool_not_found(&req, headers, course.id);
     }
+    // `ToolFinder.from_id`'s `filter_by_unavailable_context_controls` (1.1 tools pass)
+    if is_13
+        && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(course.root_account_id), "lti_registrations_next").await?
+    {
+        let paths = super::lti_apps::context_control_paths(&account_ids, Some(course.id));
+        if !db::context_control_available_deployment_ids(pool, &paths).await?.contains(&tool.id) {
+            return tool_not_found(&req, headers, course.id);
+        }
+    }
     let settings = parse_settings(tool.settings.as_deref())?;
     let msg_type = extension_setting_prop(&tool, &settings, placement, "message_type");
     if matches!(
@@ -515,6 +526,13 @@ async fn external_tool_show_html_action(
         Some("ContentItemSelectionRequest" | "ContentItemSelectionResponse" | "ContentItemSelection")
     ) {
         return Err(Fallback("lti content item html launch"));
+    }
+    if is_13 {
+        // `generate_lti_params`: a deep linking placement, or a message type
+        // the placement doesn't take (`InvalidMessageTypeForPlacementError`)
+        if msg_type.as_str() != Some("LtiResourceLinkRequest") || !super::reg_services::supported_message_type(Some(placement), Some("LtiResourceLinkRequest")) {
+            return Err(Fallback("lti 1.3 html launch"));
+        }
     }
     let req_perms = extension_setting_prop(&tool, &settings, placement, "required_permissions")
         .as_str()
@@ -551,13 +569,17 @@ async fn external_tool_show_html_action(
             let res = crate::routes::groups_collab::pages::render_unauthorized_page(&req, &shell, headers, wrap, None, None, false).await?;
             let now = req.ctx.clock.now_naive();
             let enc_key = req.ctx.app.encryption_keys.current();
-            if course.lti_context_id.is_none() {
+            // the 1.1 adapter's `prepare_tool_launch` saved the opaque ids
+            // before the check; the 1.3 adapter reads nothing yet
+            if !is_13 && course.lti_context_id.is_none() {
                 let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), enc_key);
                 let _ = db::set_course_lti_context_id(pool, course.id, &computed, now).await;
             }
             if let Some(ref login) = req.ctx.login {
-                let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
-                let _ = user_opaque_identifier(pool, login.user.id, "Course", course.id, computed, now).await;
+                if !is_13 {
+                    let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
+                    let _ = user_opaque_identifier(pool, login.user.id, "Course", course.id, computed, now).await;
+                }
                 let _ = db::log_asset_user_access(
                     pool,
                     login.user.id,
@@ -574,7 +596,7 @@ async fn external_tool_show_html_action(
             return Ok(res);
         }
     }
-    let tz_iana = preflight_custom_fields_ctx(&req.ctx, &settings, Some(placement), true).await?;
+    let tz_iana = if is_13 { String::new() } else { preflight_custom_fields_ctx(&req.ctx, &settings, Some(placement), true).await? };
 
     let is_valid_display = |d: &str| {
         matches!(
@@ -621,76 +643,27 @@ async fn external_tool_show_html_action(
         .get("launch_url")
         .filter(|u| tool_matches_host(&tool, u))
         .map(str::to_string);
-    let placement_url = extension_setting_prop(&tool, &settings, placement, "url")
-        .as_str()
-        .map(str::to_string)
-        .filter(|s| !s.is_empty());
-    let effective_url = preferred_url
-        .or(placement_url)
-        .or_else(|| tool.url.clone().filter(|s| !s.is_empty()))
-        .ok_or(Fallback("missing tool launch url"))?;
-
     let return_url = format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", course.id);
-    let key = req
-        .ctx
-        .app
-        .encryption_keys.current();
-    let global_course_id = shard * IDS_PER_SHARD + course.id;
-    let link_code = match course.lti_context_id.clone() {
-        Some(id) => id,
-        None => {
-            let computed = hmac_sha1_hex(&format!("course_{global_course_id}"), key);
-            db::set_course_lti_context_id(pool, course.id, &computed, req.ctx.clock.now_naive()).await?;
-            computed
-        }
-    };
-
-    let lti_params = build_lti1_html_params(
-        &req,
-        &shell,
-        &course,
-        &tool,
-        &settings,
-        &effective_url,
-        &link_code,
-        &return_url,
-        placement,
-        shard,
-        &tz_iana,
-    )
-    .await?;
-
-    let disable_post_only = page_flag_enabled(
-        &req,
-        &shell,
-        canvas_db::feature_flags::ContextRef::Account(shell.root.id),
-        "disable_lti_post_only",
-    )
-    .await?
-        || settings
-            .get("oauth_compliant")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-    let now = req.ctx.clock.now().timestamp();
-    let nonce = random_hex(24);
-    let signed = sign_lti1_post_params(
-        lti_params,
-        &effective_url,
-        &tool.consumer_key,
-        &tool.shared_secret,
-        disable_post_only,
-        now,
-        &nonce,
-    )
-    .ok_or(Fallback("invalid lti launch url"))?;
-
-    let post_only = settings
-        .get("post_only")
-        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
-    let resource_url = if post_only && !disable_post_only {
-        effective_url.split('?').next().unwrap_or(&effective_url).to_string()
+    let launch = if is_13 {
+        // `adapter.target_link_uri`: the param, else the placement's
+        // (`extension_setting` is nil without the placement's settings)
+        let target_link_uri = match preferred_url {
+            Some(u) => u,
+            None => deep_linking::target_link_uri(&tool, &settings, placement)?,
+        };
+        let spec = resource_link::CourseLaunch {
+            placement: Some(placement),
+            target_link_uri,
+            return_url: &return_url,
+            tag_id: None,
+            assignment: None,
+            resource_link: None,
+            link_tag_title: None,
+        };
+        let form = resource_link::course_login(&req, &shell, &course, &tool, &settings, spec).await?;
+        Some((form.action, form.params))
     } else {
-        effective_url.clone()
+        lti11_show_form(&req, &shell, &course, &tool, &settings, preferred_url, placement, &return_url, shard, &tz_iana).await?
     };
 
     // Log asset access
@@ -708,6 +681,9 @@ async fn external_tool_show_html_action(
         )
         .await;
     }
+    let Some((resource_url, form_params)) = launch else {
+        return launch_url_error(&req, &shell, &format!("{base_url}/courses/{}", course.id));
+    };
 
     let label = label_for(&tool, &settings, Some(placement), "en");
     let post_message_token = random_uuid_v4();
@@ -730,7 +706,7 @@ async fn external_tool_show_html_action(
     } else if is_in_rce {
         render_launch_iframe_body_only(
             &resource_url,
-            oauth_body_order(&signed),
+            form_params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             Some(&tool_form_id),
             &post_message_token,
             launch_type_attr,
@@ -744,7 +720,7 @@ async fn external_tool_show_html_action(
     } else {
         render_lti_message_html(
             &resource_url,
-            oauth_body_order(&signed),
+            form_params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             Some(&tool_form_id),
             &post_message_token,
             launch_type_attr,
@@ -840,6 +816,139 @@ async fn external_tool_show_html_action(
     page::render(&req, &shell, page).await
 }
 
+/// The 1.1 show launch: the launch url and its signed form params, in
+/// Rails' order (`None`: `InvalidLaunchUrlError`). Saves the course's
+/// `lti_context_id` if unset.
+#[allow(clippy::too_many_arguments)]
+async fn lti11_show_form(
+    req: &page::Req,
+    shell: &Shell,
+    course: &db::CourseRow,
+    tool: &ExternalToolRow,
+    settings: &Map<String, Value>,
+    preferred_url: Option<String>,
+    placement: &str,
+    return_url: &str,
+    shard: i64,
+    tz_iana: &str,
+) -> Result<Option<(String, Vec<(String, String)>)>, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let placement_url = extension_setting_prop(tool, settings, placement, "url")
+        .as_str()
+        .map(str::to_string)
+        .filter(|s| !s.is_empty());
+    let effective_url = preferred_url
+        .or(placement_url)
+        .or_else(|| tool.url.clone().filter(|s| !s.is_empty()))
+        .ok_or(Fallback("missing tool launch url"))?;
+
+    let key = req
+        .ctx
+        .app
+        .encryption_keys.current();
+    let global_course_id = shard * IDS_PER_SHARD + course.id;
+    let link_code = match course.lti_context_id.clone() {
+        Some(id) => id,
+        None => {
+            let computed = hmac_sha1_hex(&format!("course_{global_course_id}"), key);
+            db::set_course_lti_context_id(pool, course.id, &computed, req.ctx.clock.now_naive()).await?;
+            computed
+        }
+    };
+
+    let lti_params = build_lti1_html_params(
+        req,
+        shell,
+        course,
+        tool,
+        settings,
+        &effective_url,
+        &link_code,
+        return_url,
+        placement,
+        shard,
+        tz_iana,
+    )
+    .await?;
+
+    let disable_post_only = page_flag_enabled(
+        req,
+        shell,
+        canvas_db::feature_flags::ContextRef::Account(shell.root.id),
+        "disable_lti_post_only",
+    )
+    .await?
+        || settings
+            .get("oauth_compliant")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let now = req.ctx.clock.now().timestamp();
+    let nonce = random_hex(24);
+    let Some(signed) = sign_lti1_post_params(
+        lti_params,
+        &effective_url,
+        &tool.consumer_key,
+        &tool.shared_secret,
+        disable_post_only,
+        now,
+        &nonce,
+    ) else {
+        return Ok(None);
+    };
+
+    let post_only = settings
+        .get("post_only")
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+    let resource_url = if post_only && !disable_post_only {
+        effective_url.split('?').next().unwrap_or(&effective_url).to_string()
+    } else {
+        effective_url.clone()
+    };
+
+    Ok(Some((resource_url, oauth_body_order(&signed).into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())))
+}
+
+/// `lti_launch`'s `rescue Lti::Errors::InvalidLaunchUrlError` (captured at
+/// `:info`): a flash error back to the context. The tool's access is
+/// logged first, as `log_asset_access` ran.
+fn launch_url_error(req: &page::Req, shell: &Shell, context_url: &str) -> Result<Response, Fallback> {
+    let msg = crate::i18n::t(
+        &shell.locale,
+        "there_was_an_error_generating_the_tool_launch_fb3f47ac",
+        "There was an error generating the tool launch",
+        &[],
+    );
+    crate::routes::auth::session_cookie::flash_redirect(&req.ctx, context_url, "error", &msg, true)
+}
+
+/// `find_tool`'s `verified_user_check` (skipped for `editor_button`): with
+/// the root account's `require_confirmed_email`, a user without an active
+/// email gets a flash warning and `redirect_back_or_to root_url`.
+async fn unverified_redirect(req: &page::Req, shell: &Shell, headers: &HeaderMap, placement: &str) -> Result<Option<Response>, Fallback> {
+    if placement == "editor_button" || !shell.root_settings.truthy("require_confirmed_email") {
+        return Ok(None);
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let verified = match req.ctx.login.as_ref() {
+        Some(l) => canvas_db::courses_rows::user_has_active_email(pool, l.user.id).await?,
+        None => false,
+    };
+    if verified {
+        return Ok(None);
+    }
+    let (key, default) = match req.ctx.login {
+        Some(_) => (
+            "complete_registration_by_clicking_the_finish_the_r_6c1c958b",
+            "Complete registration by clicking the \u{201c}finish the registration process\u{201d} link sent to your email.",
+        ),
+        None => ("please_log_in_to_view_this_content_eec6cd0", "Please Log in to view this content"),
+    };
+    let msg = crate::i18n::t(&shell.locale, key, default, &[]);
+    let base = req.base_url();
+    let to = crate::redirect::back_or(headers, &base, format!("{base}/")).ok_or(Fallback("redirect_back with an unreadable referer"))?;
+    crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &to, "warning", &msg, true).map(Some)
+}
+
 // ============================================================================
 // `GET /accounts/{account_id}/external_tools/{id}` (HTML)
 // ============================================================================
@@ -872,9 +981,6 @@ pub(super) async fn account_show_html_with_headers(
         }
     }
     let shell = Shell::load(&req).await?;
-    if shell.root_settings.truthy("require_confirmed_email") {
-        return Err(Fallback("require_confirmed_email"));
-    }
     let ashell = AccountShell::load(&req, &shell, account_id, &[]).await?;
     let pool = req.ctx.app.db.default_pool();
     let account = db::find_account(pool, account_id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -889,6 +995,9 @@ pub(super) async fn account_show_html_with_headers(
         .unwrap_or("account_navigation")
         .to_string();
     let placement = placement.as_str();
+    if let Some(res) = unverified_redirect(&req, &shell, headers, placement).await? {
+        return Ok(res);
+    }
     let chain = db::account_chain(pool, account_id).await?;
     let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
     let tools = db::list_active_tools_for_contexts(pool, &[], &account_ids, &[]).await?;
@@ -899,15 +1008,31 @@ pub(super) async fn account_show_html_with_headers(
         let msg = crate::i18n::t(&shell.locale, "application.errors.invalid_external_tool_id", "Couldn't find valid settings for this tool", &[]);
         return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &back, "error", &msg, true);
     };
-    if tool.lti_version == "1.3" {
-        return Err(Fallback("lti 1.3 html launch"));
+    let is_13 = tool.lti_version == "1.3";
+    // `ToolFinder.from_id`'s `filter_by_unavailable_context_controls` (1.1 tools pass)
+    if is_13
+        && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(root_account_id), "lti_registrations_next").await?
+    {
+        let paths = super::lti_apps::context_control_paths(&account_ids, None);
+        if !db::context_control_available_deployment_ids(pool, &paths).await?.contains(&tool.id) {
+            let msg = crate::i18n::t(&shell.locale, "application.errors.invalid_external_tool_id", "Couldn't find valid settings for this tool", &[]);
+            return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &back, "error", &msg, true);
+        }
     }
     let settings = parse_settings(tool.settings.as_deref())?;
+    let msg_type = extension_setting_prop(&tool, &settings, placement, "message_type");
     if matches!(
-        extension_setting_prop(&tool, &settings, placement, "message_type").as_str(),
+        msg_type.as_str(),
         Some("ContentItemSelectionRequest" | "ContentItemSelectionResponse" | "ContentItemSelection")
     ) {
         return Err(Fallback("lti content item html launch"));
+    }
+    if is_13 {
+        // `generate_lti_params`: a deep linking placement, or a message type
+        // the placement doesn't take (`InvalidMessageTypeForPlacementError`)
+        if msg_type.as_str() != Some("LtiResourceLinkRequest") || !super::reg_services::supported_message_type(Some(placement), Some("LtiResourceLinkRequest")) {
+            return Err(Fallback("lti 1.3 html launch"));
+        }
     }
     let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
     let success_url = if placement == "global_navigation" { format!("{base_url}/") } else { back.clone() };
@@ -931,13 +1056,17 @@ pub(super) async fn account_show_html_with_headers(
             let res = crate::routes::groups_collab::pages::render_unauthorized_page(&req, &shell, headers, wrap, None, None, false).await?;
             let now = req.ctx.clock.now_naive();
             let enc_key = req.ctx.app.encryption_keys.current();
-            if account.lti_context_id.is_none() {
+            // the 1.1 adapter's `prepare_tool_launch` saved the opaque ids
+            // before the check; the 1.3 adapter reads nothing yet
+            if !is_13 && account.lti_context_id.is_none() {
                 let computed = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + account.id), enc_key);
                 let _ = db::set_account_lti_context_id(pool, account.id, &computed, now).await;
             }
             if let Some(ref login) = req.ctx.login {
-                let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
-                let _ = user_opaque_identifier(pool, login.user.id, "Account", account.id, computed, now).await;
+                if !is_13 {
+                    let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
+                    let _ = user_opaque_identifier(pool, login.user.id, "Account", account.id, computed, now).await;
+                }
                 let _ = db::log_asset_user_access_in(
                     pool,
                     login.user.id,
@@ -955,7 +1084,7 @@ pub(super) async fn account_show_html_with_headers(
             return Ok(res);
         }
     }
-    let tz_iana = preflight_custom_fields_ctx(&req.ctx, &settings, Some(placement), true).await?;
+    let tz_iana = if is_13 { String::new() } else { preflight_custom_fields_ctx(&req.ctx, &settings, Some(placement), true).await? };
     let valid = |d: &str| {
         matches!(
             d,
@@ -984,59 +1113,88 @@ pub(super) async fn account_show_html_with_headers(
     let is_borderless = display_type == "borderless";
 
     let preferred_url = req.params.get("launch_url").filter(|u| tool_matches_host(&tool, u)).map(str::to_string);
-    let placement_url = extension_setting_prop(&tool, &settings, placement, "url").as_str().map(str::to_string).filter(|s| !s.is_empty());
-    let effective_url = preferred_url
-        .or(placement_url)
-        .or_else(|| tool.url.clone().filter(|s| !s.is_empty()))
-        .ok_or(Fallback("missing tool launch url"))?;
     let return_url = format!("{base_url}/accounts/{account_id}/external_content/success/external_tool_redirect");
-    let key = req.ctx.app.encryption_keys.current();
-    let link_code = match account.lti_context_id.clone() {
-        Some(id) => id,
-        None => {
-            let computed = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + account.id), key);
-            db::set_account_lti_context_id(pool, account.id, &computed, req.ctx.clock.now_naive()).await?;
-            computed
-        }
-    };
-    let lti_account = LtiAccount {
-        id: account.id,
-        name: account.name.clone(),
-        root_account_id,
-        sis_source_id: db::account_sis_source_id(pool, account.id).await?,
-    };
-    let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: Some(placement) };
-    let lti_params = lti1_html_params(
-        &LaunchReq::of(&req),
-        LtiContext::Account(&lti_account),
-        &tool,
-        &settings,
-        &effective_url,
-        &link_code,
-        &return_url,
-        &shape,
-        shard,
-        &tz_iana,
-    )
-    .await?;
-    let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
-        .await?
-        || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
-    let signed = sign_lti1_post_params(
-        lti_params,
-        &effective_url,
-        &tool.consumer_key,
-        &tool.shared_secret,
-        disable_post_only,
-        req.ctx.clock.now().timestamp(),
-        &random_hex(24),
-    )
-    .ok_or(Fallback("invalid lti launch url"))?;
-    let post_only = settings.get("post_only").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
-    let resource_url = if post_only && !disable_post_only {
-        effective_url.split('?').next().unwrap_or(&effective_url).to_string()
+    let launch = if is_13 {
+        let target_link_uri = match preferred_url {
+            Some(u) => u,
+            None => deep_linking::target_link_uri(&tool, &settings, placement)?,
+        };
+        let c = eula::LaunchCtx {
+            kind: "Account",
+            id: account.id,
+            name: account.name.clone(),
+            label: None,
+            lti_context_id: account.lti_context_id.clone(),
+            account_id: account.id,
+            root_account_id,
+        };
+        let spec = resource_link::CourseLaunch {
+            placement: Some(placement),
+            target_link_uri,
+            return_url: &return_url,
+            tag_id: None,
+            assignment: None,
+            resource_link: None,
+            link_tag_title: None,
+        };
+        let form = resource_link::context_login(&req, &shell, &c, &tool, &settings, spec).await?;
+        Some((form.action, form.params))
     } else {
-        effective_url.clone()
+        let placement_url = extension_setting_prop(&tool, &settings, placement, "url").as_str().map(str::to_string).filter(|s| !s.is_empty());
+        let effective_url = preferred_url
+            .or(placement_url)
+            .or_else(|| tool.url.clone().filter(|s| !s.is_empty()))
+            .ok_or(Fallback("missing tool launch url"))?;
+        let key = req.ctx.app.encryption_keys.current();
+        let link_code = match account.lti_context_id.clone() {
+            Some(id) => id,
+            None => {
+                let computed = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + account.id), key);
+                db::set_account_lti_context_id(pool, account.id, &computed, req.ctx.clock.now_naive()).await?;
+                computed
+            }
+        };
+        let lti_account = LtiAccount {
+            id: account.id,
+            name: account.name.clone(),
+            root_account_id,
+            sis_source_id: db::account_sis_source_id(pool, account.id).await?,
+        };
+        let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: Some(placement) };
+        let lti_params = lti1_html_params(
+            &LaunchReq::of(&req),
+            LtiContext::Account(&lti_account),
+            &tool,
+            &settings,
+            &effective_url,
+            &link_code,
+            &return_url,
+            &shape,
+            shard,
+            &tz_iana,
+        )
+        .await?;
+        let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
+            .await?
+            || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
+        let signed = sign_lti1_post_params(
+            lti_params,
+            &effective_url,
+            &tool.consumer_key,
+            &tool.shared_secret,
+            disable_post_only,
+            req.ctx.clock.now().timestamp(),
+            &random_hex(24),
+        );
+        signed.map(|signed| {
+            let post_only = settings.get("post_only").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+            let resource_url = if post_only && !disable_post_only {
+                effective_url.split('?').next().unwrap_or(&effective_url).to_string()
+            } else {
+                effective_url.clone()
+            };
+            (resource_url, oauth_body_order(&signed).into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>())
+        })
     };
     if let Some(ref login) = req.ctx.login {
         let _ = db::log_asset_user_access_in(
@@ -1053,6 +1211,9 @@ pub(super) async fn account_show_html_with_headers(
         )
         .await;
     }
+    let Some((resource_url, form_params)) = launch else {
+        return launch_url_error(&req, &shell, &format!("{}/accounts/{}", req.base_url(), account.id));
+    };
     let label = label_for(&tool, &settings, Some(placement), "en");
     let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(&resource_url).unwrap_or_else(|| "unknown".into()));
     let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
@@ -1060,7 +1221,7 @@ pub(super) async fn account_show_html_with_headers(
     let html = if is_in_rce {
         render_launch_iframe_body_only(
             &resource_url,
-            oauth_body_order(&signed),
+            form_params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             Some(&tool_form_id),
             &random_uuid_v4(),
             if is_borderless { "self" } else { "" },
@@ -1074,7 +1235,7 @@ pub(super) async fn account_show_html_with_headers(
     } else {
         render_lti_message_html(
             &resource_url,
-            oauth_body_order(&signed),
+            form_params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             Some(&tool_form_id),
             &random_uuid_v4(),
             if is_borderless { "self" } else { "" },
@@ -1185,66 +1346,115 @@ async fn user_external_tool_action(req: page::Req, raw_tool_id: String) -> Resul
     let Some(tool) = tools.into_iter().find(|t| t.id == tid && has_placement(t, &tp, placement)) else {
         return Err(Fallback::NOT_FOUND);
     };
-    if tool.lti_version == "1.3" {
-        return Err(Fallback("lti 1.3 html launch"));
+    let is_13 = tool.lti_version == "1.3";
+    // `filter_by_unavailable_context_controls` in the domain root account
+    if is_13
+        && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(root.id), "lti_registrations_next").await?
+    {
+        let paths = super::lti_apps::context_control_paths(&account_ids, None);
+        if !db::context_control_available_deployment_ids(pool, &paths).await?.contains(&tool.id) {
+            return Err(Fallback::NOT_FOUND);
+        }
     }
     let settings = parse_settings(tool.settings.as_deref())?;
-    let tz_iana = preflight_custom_fields_ctx(&req.ctx, &settings, Some(placement), true).await?;
+    if is_13 {
+        // `generate_lti_params`: `InvalidMessageTypeForPlacementError`
+        // (`user_navigation` takes only resource links)
+        if extension_setting_prop(&tool, &settings, placement, "message_type").as_str() != Some("LtiResourceLinkRequest") {
+            return Err(Fallback("lti 1.3 html launch"));
+        }
+    }
+    let tz_iana = if is_13 { String::new() } else { preflight_custom_fields_ctx(&req.ctx, &settings, Some(placement), true).await? };
     let login = req.ctx.login.as_ref().ok_or(Fallback::NOT_FOUND)?;
     let me = login.user.id;
     let key = req.ctx.app.encryption_keys.current();
     // `@tool.opaque_identifier_for(@current_user, context: @domain_root_account)`
     let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + me), key);
-    let link_code = user_opaque_identifier(pool, me, "Account", root.id, computed, req.ctx.clock.now_naive()).await?;
+    // 1.3: the launch saves the same id after its checks
+    let link_code = if is_13 {
+        String::new()
+    } else {
+        user_opaque_identifier(pool, me, "Account", root.id, computed, req.ctx.clock.now_naive()).await?
+    };
     let base_url = req.base_url();
     let return_url = format!("{base_url}/users/{me}/external_content/success/external_tool_redirect");
     let root_account_id = root.root_account_id.filter(|r| *r != 0).unwrap_or(root.id);
-    let context_id = match root.lti_context_id.clone() {
-        Some(id) => id,
-        None => {
-            let computed = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + root.id), key);
-            db::set_account_lti_context_id(pool, root.id, &computed, req.ctx.clock.now_naive()).await?;
-            computed
+    let (resource_url, form_params) = if is_13 {
+        let target_link_uri = deep_linking::target_link_uri(&tool, &settings, placement)?;
+        // the adapter's context is the domain root account
+        let c = eula::LaunchCtx {
+            kind: "Account",
+            id: root.id,
+            name: root.name.clone(),
+            label: None,
+            lti_context_id: root.lti_context_id.clone(),
+            account_id: root.id,
+            root_account_id,
+        };
+        let spec = resource_link::CourseLaunch {
+            placement: Some(placement),
+            target_link_uri,
+            return_url: &return_url,
+            tag_id: None,
+            assignment: None,
+            resource_link: None,
+            link_tag_title: None,
+        };
+        let form = resource_link::context_login(&req, &shell, &c, &tool, &settings, spec).await?;
+        (form.action, form.params)
+    } else {
+        let launch_url = extension_setting_prop(&tool, &settings, placement, "url")
+            .as_str()
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+            .or_else(|| tool.url.clone().filter(|s| !s.is_empty()))
+            .ok_or(Fallback("missing tool launch url"))?;
+        // Rails' 500 (no `rescue` here) renders the action's `js_env`
+        if !super::crypto::uri_parses(&launch_url) || !launch_url.contains("://") {
+            return Err(Fallback("user external tool with an invalid launch url"));
         }
+        let context_id = match root.lti_context_id.clone() {
+            Some(id) => id,
+            None => {
+                let computed = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + root.id), key);
+                db::set_account_lti_context_id(pool, root.id, &computed, req.ctx.clock.now_naive()).await?;
+                computed
+            }
+        };
+        let lti_account =
+            LtiAccount { id: root.id, name: root.name.clone(), root_account_id, sis_source_id: db::account_sis_source_id(pool, root.id).await? };
+        let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: Some(placement) };
+        let lti_params = lti1_html_params(
+            &LaunchReq::of(&req),
+            LtiContext::Account(&lti_account),
+            &tool,
+            &settings,
+            &launch_url,
+            &context_id,
+            &return_url,
+            &shape,
+            shard,
+            &tz_iana,
+        )
+        .await?;
+        let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
+            .await?
+            || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
+        let signed = sign_lti1_post_params(
+            lti_params,
+            &launch_url,
+            &tool.consumer_key,
+            &tool.shared_secret,
+            disable_post_only,
+            req.ctx.clock.now().timestamp(),
+            &random_hex(24),
+        )
+        .ok_or_else(|| Fallback::after_write("launch url checked above"))?;
+        let post_only = settings.get("post_only").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+        let resource_url =
+            if post_only && !disable_post_only { launch_url.split('?').next().unwrap_or(&launch_url).to_string() } else { launch_url.clone() };
+        (resource_url, oauth_body_order(&signed).into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>())
     };
-    let lti_account =
-        LtiAccount { id: root.id, name: root.name.clone(), root_account_id, sis_source_id: db::account_sis_source_id(pool, root.id).await? };
-    let launch_url = extension_setting_prop(&tool, &settings, placement, "url")
-        .as_str()
-        .map(str::to_string)
-        .filter(|s| !s.is_empty())
-        .or_else(|| tool.url.clone().filter(|s| !s.is_empty()))
-        .ok_or(Fallback("missing tool launch url"))?;
-    let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: Some(placement) };
-    let lti_params = lti1_html_params(
-        &LaunchReq::of(&req),
-        LtiContext::Account(&lti_account),
-        &tool,
-        &settings,
-        &launch_url,
-        &context_id,
-        &return_url,
-        &shape,
-        shard,
-        &tz_iana,
-    )
-    .await?;
-    let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
-        .await?
-        || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
-    let signed = sign_lti1_post_params(
-        lti_params,
-        &launch_url,
-        &tool.consumer_key,
-        &tool.shared_secret,
-        disable_post_only,
-        req.ctx.clock.now().timestamp(),
-        &random_hex(24),
-    )
-    .ok_or(Fallback("invalid lti launch url"))?;
-    let post_only = settings.get("post_only").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
-    let resource_url =
-        if post_only && !disable_post_only { launch_url.split('?').next().unwrap_or(&launch_url).to_string() } else { launch_url.clone() };
     let valid = |d: &str| {
         matches!(
             d,
@@ -1267,7 +1477,7 @@ async fn user_external_tool_action(req: page::Req, raw_tool_id: String) -> Resul
     let html = if is_in_rce {
         render_launch_iframe_body_only(
             &resource_url,
-            oauth_body_order(&signed),
+            form_params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             Some(&tool_form_id),
             &random_uuid_v4(),
             if is_borderless { "self" } else { "" },
@@ -1281,7 +1491,7 @@ async fn user_external_tool_action(req: page::Req, raw_tool_id: String) -> Resul
     } else {
         render_lti_message_html(
             &resource_url,
-            oauth_body_order(&signed),
+            form_params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             Some(&tool_form_id),
             &random_uuid_v4(),
             if is_borderless { "self" } else { "" },
@@ -1401,12 +1611,21 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String, headers: &H
     };
     let chain = db::account_chain(pool, course.account_id).await?;
     let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-    let tools = db::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[]).await?;
+    let mut tools = db::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[]).await?;
     let url = match req.params.value("url") {
         None | Some(api::Param::Null) => None,
         Some(api::Param::Str(u)) => Some(u.clone()),
         Some(_) => return Err(Fallback("lti retrieve non-string url")),
     };
+    // `from_url`'s `filter_by_unavailable_context_controls`: a 1.3 tool
+    // needs an available deployment here
+    if tools.iter().any(|t| t.lti_version != "1.1")
+        && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(course.root_account_id), "lti_registrations_next").await?
+    {
+        let paths = super::lti_apps::context_control_paths(&account_ids, Some(course.id));
+        let available = db::context_control_available_deployment_ids(pool, &paths).await?;
+        tools.retain(|t| t.lti_version == "1.1" || available.contains(&t.id));
+    }
     let found = url.as_deref().filter(|u| !u.is_empty()).and_then(|u| find_tool_from_url(&tools, u, None));
     let (Some(url), Some(tool)) = (url, found) else {
         // `invalid_settings_error`, rescued as `InvalidSettingsError`
@@ -1414,9 +1633,7 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String, headers: &H
         let to = format!("{}/courses/{}", req.base_url(), course.id);
         return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &to, "error", &msg, true);
     };
-    if tool.lti_version == "1.3" {
-        return Err(Fallback("lti 1.3 retrieve launch"));
-    }
+    let is_13 = tool.lti_version == "1.3";
     let placement = req.params.get("placement").or_else(|| req.params.get("launch_type")).filter(|s| !s.is_empty()).map(str::to_string);
     let placement = placement.as_deref();
     let settings = parse_settings(tool.settings.as_deref())?;
@@ -1426,6 +1643,19 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String, headers: &H
     };
     if matches!(prop("message_type").as_str(), Some("ContentItemSelectionRequest" | "ContentItemSelectionResponse" | "ContentItemSelection")) {
         return Err(Fallback("lti content item html launch"));
+    }
+    // `generate_lti_params`: a resource link unless the placement's message
+    // type says otherwise (no placement and no type is a resource link)
+    if is_13 {
+        let mt = prop("message_type");
+        let resource_link = match (placement, mt.as_str()) {
+            (_, None) => true,
+            (Some(pl), Some("LtiResourceLinkRequest")) => super::reg_services::supported_message_type(Some(pl), Some("LtiResourceLinkRequest")),
+            _ => false,
+        };
+        if !resource_link || placement.is_some_and(|pl| !super::reg_services::supported_message_type(Some(pl), Some("LtiResourceLinkRequest"))) {
+            return Err(Fallback("lti 1.3 retrieve launch"));
+        }
     }
     let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
     if let Some(rp) = prop("required_permissions").as_str().filter(|s| !s.is_empty()) {
@@ -1439,13 +1669,17 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String, headers: &H
             let res = crate::routes::groups_collab::pages::render_unauthorized_page(&req, &shell, headers, wrap, None, None, false).await?;
             let now = req.ctx.clock.now_naive();
             let enc_key = req.ctx.app.encryption_keys.current();
-            if course.lti_context_id.is_none() {
+            // the 1.1 adapter's `prepare_tool_launch` saved the opaque ids
+            // before the check; the 1.3 adapter reads nothing yet
+            if !is_13 && course.lti_context_id.is_none() {
                 let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), enc_key);
                 let _ = db::set_course_lti_context_id(pool, course.id, &computed, now).await;
             }
             if let Some(ref login) = req.ctx.login {
-                let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
-                let _ = user_opaque_identifier(pool, login.user.id, "Course", course.id, computed, now).await;
+                if !is_13 {
+                    let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + login.user.id), enc_key);
+                    let _ = user_opaque_identifier(pool, login.user.id, "Course", course.id, computed, now).await;
+                }
                 let _ = db::log_asset_user_access(
                     pool,
                     login.user.id,
@@ -1462,7 +1696,7 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String, headers: &H
             return Ok(res);
         }
     }
-    let tz_iana = preflight_custom_fields_ctx(&req.ctx, &settings, placement, true).await?;
+    let tz_iana = if is_13 { String::new() } else { preflight_custom_fields_ctx(&req.ctx, &settings, placement, true).await? };
     let is_valid_display = |d: &str| {
         matches!(
             d,
@@ -1488,35 +1722,51 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String, headers: &H
     let base_url = req.base_url();
     // `@return_url ||= url_for(@context)`
     let return_url = format!("{base_url}/courses/{}", course.id);
-    let key = req.ctx.app.encryption_keys.current();
-    let link_code = match course.lti_context_id.clone() {
-        Some(id) => id,
-        None => {
-            let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), key);
-            db::set_course_lti_context_id(pool, course.id, &computed, req.ctx.clock.now_naive()).await?;
-            computed
-        }
+    let launch = if is_13 {
+        let spec = resource_link::CourseLaunch {
+            placement,
+            target_link_uri: url.clone(),
+            return_url: &return_url,
+            tag_id: None,
+            assignment: None,
+            resource_link: None,
+            link_tag_title: None,
+        };
+        let form = resource_link::course_login(&req, &shell, &course, &tool, &settings, spec).await?;
+        Some((form.action, form.params))
+    } else {
+        let key = req.ctx.app.encryption_keys.current();
+        let link_code = match course.lti_context_id.clone() {
+            Some(id) => id,
+            None => {
+                let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), key);
+                db::set_course_lti_context_id(pool, course.id, &computed, req.ctx.clock.now_naive()).await?;
+                computed
+            }
+        };
+        let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: placement };
+        let lti_params =
+            lti1_html_params(&LaunchReq::of(&req), LtiContext::Course(&course), &tool, &settings, &url, &link_code, &return_url, &shape, shard, &tz_iana).await?;
+        let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
+            .await?
+            || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
+        let nonce = random_hex(24);
+        let signed = sign_lti1_post_params(
+            lti_params,
+            &url,
+            &tool.consumer_key,
+            &tool.shared_secret,
+            disable_post_only,
+            req.ctx.clock.now().timestamp(),
+            &nonce,
+        );
+        signed.map(|signed| {
+            let post_only = settings.get("post_only").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+            let resource_url =
+                if post_only && !disable_post_only { url.split('?').next().unwrap_or(&url).to_string() } else { url.clone() };
+            (resource_url, oauth_body_order(&signed).into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>())
+        })
     };
-    let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: placement };
-    let lti_params =
-        lti1_html_params(&LaunchReq::of(&req), LtiContext::Course(&course), &tool, &settings, &url, &link_code, &return_url, &shape, shard, &tz_iana).await?;
-    let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
-        .await?
-        || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
-    let nonce = random_hex(24);
-    let signed = sign_lti1_post_params(
-        lti_params,
-        &url,
-        &tool.consumer_key,
-        &tool.shared_secret,
-        disable_post_only,
-        req.ctx.clock.now().timestamp(),
-        &nonce,
-    )
-    .ok_or(Fallback("invalid lti launch url"))?;
-    let post_only = settings.get("post_only").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
-    let resource_url =
-        if post_only && !disable_post_only { url.split('?').next().unwrap_or(&url).to_string() } else { url.clone() };
     if let Some(ref login) = req.ctx.login {
         let _ = db::log_asset_user_access(
             pool,
@@ -1531,6 +1781,9 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String, headers: &H
         )
         .await;
     }
+    let Some((resource_url, form_params)) = launch else {
+        return launch_url_error(&req, &shell, &return_url);
+    };
     let label = label_for(&tool, &settings, placement, "en");
     let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(&resource_url).unwrap_or_else(|| "unknown".into()));
     let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
@@ -1541,7 +1794,7 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String, headers: &H
     } else if is_in_rce {
         render_launch_iframe_body_only(
             &resource_url,
-            oauth_body_order(&signed),
+            form_params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             Some(&tool_form_id),
             &random_uuid_v4(),
             if is_borderless { "self" } else { "" },
@@ -1555,7 +1808,7 @@ async fn retrieve_html_action(req: page::Req, raw_course_id: String, headers: &H
     } else {
         render_lti_message_html(
             &resource_url,
-            oauth_body_order(&signed),
+            form_params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             Some(&tool_form_id),
             &random_uuid_v4(),
             if is_borderless { "self" } else { "" },
@@ -1695,7 +1948,10 @@ async fn resource_selection_action(
         selection_type,
         "resource_selection" | "editor_button" | "migration_selection" | "homework_submission"
     );
-    if !lti1_placement && !deep_linking::supported_placement(selection_type) {
+    if !lti1_placement
+        && !deep_linking::supported_placement(selection_type)
+        && !super::reg_services::supported_message_type(Some(selection_type), Some("LtiResourceLinkRequest"))
+    {
         return Err(Fallback("resource_selection placement"));
     }
     // `assignment_from_assignment_id` only feeds the 1.1 payload for
@@ -1710,8 +1966,8 @@ async fn resource_selection_action(
     if !cshell.can("read") {
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Course", cid, None) }));
     }
-    if shell.root_settings.truthy("require_confirmed_email") {
-        return Err(Fallback("require_confirmed_email"));
+    if let Some(res) = unverified_redirect(&req, &shell, headers, selection_type).await? {
+        return Ok(res);
     }
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
@@ -1896,16 +2152,7 @@ async fn resource_selection_action(
         disable_post_only,
         now,
         &nonce,
-    )
-    .ok_or(Fallback("invalid lti launch url"))?;
-    let post_only = settings
-        .get("post_only")
-        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
-    let resource_url = if post_only && !disable_post_only {
-        effective_url.split('?').next().unwrap_or(&effective_url).to_string()
-    } else {
-        effective_url.clone()
-    };
+    );
 
     if unsaved_link_code {
         db::set_course_lti_context_id(pool, course.id, &link_code, req.ctx.clock.now_naive()).await?;
@@ -1924,6 +2171,17 @@ async fn resource_selection_action(
         )
         .await;
     }
+    let Some(signed) = signed else {
+        return launch_url_error(&req, &shell, &format!("{}/courses/{}", req.base_url(), course.id));
+    };
+    let post_only = settings
+        .get("post_only")
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+    let resource_url = if post_only && !disable_post_only {
+        effective_url.split('?').next().unwrap_or(&effective_url).to_string()
+    } else {
+        effective_url.clone()
+    };
 
     let label = label_for(&tool, &settings, Some(selection_type), "en");
     let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
@@ -2020,9 +2278,18 @@ async fn lti13_resource_selection(
         }
     }
     let settings = parse_settings(tool.settings.as_deref())?;
-    if extension_setting_prop(tool, &settings, selection_type, "message_type").as_str() != Some("LtiDeepLinkingRequest") {
-        return Err(Fallback("lti 1.3 html launch"));
-    }
+    let deep_link = match extension_setting_prop(tool, &settings, selection_type, "message_type").as_str() {
+        Some("LtiDeepLinkingRequest") => true,
+        // `basic_lti_launch_request`'s resource link; `secure_params` would
+        // name an assignment for the launch
+        Some("LtiResourceLinkRequest")
+            if secure_params.is_none_or(str::is_empty)
+                && super::reg_services::supported_message_type(Some(selection_type), Some("LtiResourceLinkRequest")) =>
+        {
+            false
+        }
+        _ => return Err(Fallback("lti 1.3 html launch")),
+    };
     if let Some(rp) = extension_setting_prop(tool, &settings, selection_type, "required_permissions")
         .as_str()
         .filter(|s| !s.is_empty())
@@ -2032,8 +2299,30 @@ async fn lti13_resource_selection(
             return crate::routes::groups_collab::pages::render_unauthorized_page(req, shell, headers, wrap, None, None, false).await;
         }
     }
-    let (login_url, params) =
-        deep_linking::resource_selection_login(req, shell, course, tool, &settings, selection_type, secure_params).await?;
+    // `deep_linking_cancel_url(include_host: true, placement:)` with the raw
+    // `placement` param (nil for `editor`/`homework` alone)
+    let raw = req.params.get("placement").or_else(|| req.params.get("launch_type"));
+    let enc = |s: &str| form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let return_url = match raw {
+        Some(p) => format!("{}/deep_linking_cancel?include_host=true&placement={}", req.base_url(), enc(p)),
+        None => format!("{}/deep_linking_cancel?include_host=true", req.base_url()),
+    };
+    let (login_url, params) = if deep_link {
+        deep_linking::resource_selection_login(req, shell, course, tool, &settings, selection_type, secure_params, &return_url).await?
+    } else {
+        let target_link_uri = deep_linking::target_link_uri(tool, &settings, selection_type)?;
+        let spec = resource_link::CourseLaunch {
+            placement: Some(selection_type),
+            target_link_uri,
+            return_url: &return_url,
+            tag_id: None,
+            assignment: None,
+            resource_link: None,
+            link_tag_title: None,
+        };
+        let form = resource_link::course_login(req, shell, course, tool, &settings, spec).await?;
+        (form.action, form.params)
+    };
     if let Some(login) = req.ctx.login.as_ref() {
         let _ = db::log_asset_user_access(
             pool,
@@ -2109,7 +2398,8 @@ async fn mock_lti_login_action(
     parts: axum::http::request::Parts,
 ) -> Result<Response, Fallback> {
     if !req.ctx.app.test_mode {
-        return Err(Fallback("mock_lti outside the test environment"));
+        // the `Rails.env.test?` routes: no route elsewhere
+        return Err(Fallback::NO_ROUTE);
     }
     let pool = req.ctx.app.db.default_pool();
     let Some(dk) = db::last_developer_key_id(pool).await? else {
@@ -3247,10 +3537,7 @@ async fn lti13_tag_launch(
     tag: &TagLaunch<'_>,
     assignment: Option<&AssignmentLaunchArgs<'_>>,
 ) -> Result<AssignmentLaunch, Fallback> {
-    let Some(a) = assignment else {
-        return Err(Fallback("lti 1.3 html launch"));
-    };
-    if a.quiz_lti || tool.tool_id.as_deref() == Some("Quizzes 2") {
+    if assignment.is_some_and(|a| a.quiz_lti) || tool.tool_id.as_deref() == Some("Quizzes 2") {
         return Err(Fallback("lti 1.3 quiz_lti launch"));
     }
     let pool = req.ctx.app.db.default_pool();
@@ -3262,7 +3549,38 @@ async fn lti13_tag_launch(
     } else {
         format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", course.id)
     };
-    let form = resource_link::assignment_login(req, shell, course, tool, &settings, tag, a, &return_url).await?;
+    // a module item: `tag.migrate_to_1_3_if_needed!(@tool)`, then the
+    // tag's `associated_asset_lti_resource_link`
+    let (resource_link, link_tag_title) = match assignment {
+        Some(_) => (None, None),
+        None => {
+            let found = canvas_db::lti13_launch::tag_resource_link(pool, tag.tag_id).await?;
+            let has_1_1_id = found.as_ref().is_some_and(|(l, _)| l.lti_1_1_id.as_deref().is_some_and(|s| !s.is_empty()));
+            if !has_1_1_id {
+                let content_13 = match tag.content_id {
+                    Some(id) => canvas_db::lti13_launch::tool_lti_version(pool, id).await?.as_deref() == Some("1.3"),
+                    None => false,
+                };
+                if !content_13 {
+                    return Err(Fallback("lti 1.3 module item migrates a 1.1 item"));
+                }
+            }
+            match found {
+                Some((link, title)) => (Some(link), title),
+                None => (None, None),
+            }
+        }
+    };
+    let spec = resource_link::CourseLaunch {
+        placement: None,
+        target_link_uri: tag.url.to_string(),
+        return_url: &return_url,
+        tag_id: Some(tag.tag_id),
+        assignment,
+        resource_link,
+        link_tag_title,
+    };
+    let form = resource_link::course_login(req, shell, course, tool, &settings, spec).await?;
     let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
     let analytics_id = tool
         .tool_id
@@ -3948,7 +4266,8 @@ fn tool_not_found(req: &page::Req, headers: &HeaderMap, course_id: i64) -> Resul
         "flash",
         marshal_hash(vec![("discard", SessionVal::Array(Vec::new())), ("flashes", marshal_hash(vec![("error", val)]))]),
     );
-    let mut res = crate::redirect::found(&format!("{}/courses/{course_id}", req.base_url()));
+    // `find_tool`'s `redirect_to` in the action: the cache buster runs
+    let mut res = crate::routes::modules::redirect_302(&format!("{}/courses/{course_id}", req.base_url()), true)?;
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
     // the `_csrf_token` cookie every response carries
     let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];

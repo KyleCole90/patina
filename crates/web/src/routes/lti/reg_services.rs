@@ -227,7 +227,7 @@ const DL_PLACEMENTS: &[&str] = &[
     "submission_type_selection",
 ];
 
-fn supported_message_type(placement: Option<&str>, message_type: Option<&str>) -> bool {
+pub(super) fn supported_message_type(placement: Option<&str>, message_type: Option<&str>) -> bool {
     let Some(mt) = message_type.filter(|s| !s.trim().is_empty()) else {
         return true;
     };

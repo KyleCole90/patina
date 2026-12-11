@@ -68,7 +68,8 @@ pub async fn mock_lti_subscription_handler(State(app): State<AppState>, req: Req
     let headers = req.headers().clone();
     page::serve_csrf_exempt(app, req, move |mut req| async move {
         if !req.ctx.app.test_mode {
-            return Err(Fallback("mock_lti outside the test environment"));
+            // the `Rails.env.test?` routes: no route elsewhere
+            return Err(Fallback::NO_ROUTE);
         }
         req.ctx.login = None;
         let shell = Shell::load_anonymous(&req).await?;
@@ -149,7 +150,8 @@ const MOCK_UI_ERB: &str = include_str!("../../../../../../app/views/test/mock_lt
 pub async fn mock_lti_ui(State(app): State<AppState>, req: Request) -> Response {
     page::serve_csrf_exempt(app, req, |req| async move {
         if !req.ctx.app.test_mode {
-            return Err(Fallback("mock_lti outside the test environment"));
+            // the `Rails.env.test?` routes: no route elsewhere
+            return Err(Fallback::NO_ROUTE);
         }
         let token = req.params.get("id_token").ok_or(Fallback("mock_lti ui without an id_token (JWT::DecodeError)"))?;
         let claims = unverified_claims(token).ok_or(Fallback("mock_lti ui undecodable id_token (JWT::DecodeError)"))?;

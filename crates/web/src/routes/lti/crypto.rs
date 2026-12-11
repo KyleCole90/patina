@@ -390,6 +390,15 @@ pub fn normalize_crlf(s: &str) -> String {
 }
 
 /// Sign LTI 1.1 POST form parameters (`Lti::Security.signed_post_params`).
+/// `URI.parse(url.strip)` (RFC 3986) raises on a byte outside the URI
+/// character set or a broken `%` escape: `InvalidLaunchUrlError`.
+pub fn uri_parses(url: &str) -> bool {
+    let b = url.trim().as_bytes();
+    let chars_ok = b.iter().all(|c| c.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(c));
+    let escapes_ok = b.iter().enumerate().all(|(i, c)| *c != b'%' || (b.len() > i + 2 && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit()));
+    chars_ok && escapes_ok
+}
+
 pub fn sign_lti1_post_params(
     mut params: BTreeMap<String, String>,
     url: &str,
@@ -399,6 +408,9 @@ pub fn sign_lti1_post_params(
     timestamp: i64,
     nonce: &str,
 ) -> Option<BTreeMap<String, String>> {
+    if !uri_parses(url) {
+        return None;
+    }
     let (base_uri, query_pairs) = split_oauth_url(url)?;
 
     if !disable_lti_post_only {

@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::crypto::{RedisClient, random_hex, random_uuid_v4, sign_jwt_hs256};
 use super::*;
+use super::variables::Vars13;
 use crate::page::Req;
 
 /// `Lti::RedisMessageClient::LTI_1_3_PREFIX`, `TTL` and the hint lifespan.
@@ -51,13 +52,27 @@ pub(super) enum CtxShell {
     Account(AccountShell),
 }
 
-/// `Canvas::Security.config["lti_iss"]` from config/security.yml.
-pub(super) fn lti_iss() -> Option<String> {
-    let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-    let text = std::fs::read_to_string(format!("{root}/config/security.yml")).ok()?;
-    let line = text.lines().find(|l| l.trim_start().starts_with("lti_iss:"))?;
-    let v = line.trim_start().trim_start_matches("lti_iss:").trim();
-    Some(v.trim_matches(|c| c == '\'' || c == '"').to_string()).filter(|s| !s.is_empty())
+/// What a 1.3 login request takes from the tool's key: its `client_id`
+/// (`global_developer_key_id`), `adapter.launch_url` (`login_or_launch_url`)
+/// and the `iss`.
+pub(super) struct LoginKey {
+    pub dk_id: i64,
+    pub login_url: String,
+    pub iss: String,
+}
+
+pub(super) async fn login_key(pool: &canvas_db::PgPool, tool: &ExternalToolRow, settings: &Map<String, Value>) -> Result<LoginKey, Fallback> {
+    let dk_id = tool.developer_key_id.ok_or(Fallback("lti 1.3 tool without a developer key"))?;
+    let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("lti 1.3 tool's developer key"))?;
+    // `settings.dig("oidc_initiation_urls", region)`: the region is unset
+    // (`canvas_region` "not_configured"), so a hash never matches
+    if settings.get("oidc_initiation_urls").is_some_and(|v| !v.is_object()) {
+        return Err(Fallback("lti 1.3 launch non-hash oidc_initiation_urls"));
+    }
+    // `lti_1_3_login_url`; without one Rails posts to the tool's `launch_url`
+    let login_url = dk.oidc_initiation_url.ok_or(Fallback("lti 1.3 key without an oidc_initiation_url"))?;
+    let iss = crate::security_yml::lti_iss().ok_or(Fallback("lti 1.3 launch no lti_iss"))?.to_string();
+    Ok(LoginKey { dk_id, login_url, iss })
 }
 
 /// `Lti::SubstitutionsHelper#all_roles("lti1_3")`.
@@ -198,15 +213,8 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
     if tool.context_type.as_deref() != Some(c.kind) || tool.context_id != Some(c.id) {
         return Err(Fallback("eula_launch tool outside the launch context"));
     }
-    let dk_id = tool.developer_key_id.ok_or(Fallback("eula_launch tool without a developer key"))?;
-    let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("eula_launch developer key"))?;
     let settings = parse_settings(tool.settings.as_deref())?;
-    // `settings.dig("oidc_initiation_urls", region)`: the region is unset
-    // (`canvas_region` "not_configured"), so a hash never matches
-    if settings.get("oidc_initiation_urls").is_some_and(|v| !v.is_object()) {
-        return Err(Fallback("eula_launch non-hash oidc_initiation_urls"));
-    }
-    let login_url = dk.oidc_initiation_url.clone().filter(|u| !u.is_empty()).ok_or(Fallback("eula_launch no oidc url"))?;
+    let LoginKey { dk_id, login_url, iss } = login_key(pool, &tool, &settings).await?;
     let eula = settings
         .get("message_settings")
         .and_then(Value::as_array)
@@ -220,8 +228,9 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
     };
     // `unexpanded_custom_parameters`: the tool's custom fields plus the EULA's
     let mut custom = Map::new();
-    let expand = |v: &Value| expand_custom_value(v, login.user.id);
-    tool_custom_fields(&settings, &mut custom, login.user.id)?;
+    let vars = Vars13::user(login.user.id);
+    let expand = |v: &Value| vars.expand(v);
+    tool_custom_fields(&settings, &mut custom, &vars)?;
     // `eula_custom_fields`: values `to_s`
     if let Some(fields) = eula.get("custom_fields").and_then(Value::as_object) {
         for (k, v) in fields {
@@ -245,7 +254,6 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
     let user = &login.user;
     let (lti_id, user_ctx_id) = db::user_lti_ids(pool, user.id).await?;
     let ctx_opaque_id = context_opaque_id(&req, &c, shard).await?;
-    let iss = lti_iss().ok_or(Fallback("eula_launch no lti_iss"))?;
     let sub = match db::find_past_lti_user_id(pool, user.id, c.kind, c.id).await? {
         Some(old) => Some(old),
         None => lti_id.clone(),
@@ -451,19 +459,8 @@ pub(crate) async fn eula_launch_urls(
     Ok(Value::Array(out))
 }
 
-/// `expand_variables!` on one custom value: only `$Canvas.user.id` is ported
-/// (a 1.3 tool gets numbers as strings).
-pub(super) fn expand_custom_value(v: &Value, user_id: i64) -> Result<Value, Fallback> {
-    match v {
-        Value::String(s) if s == "$Canvas.user.id" => Ok(json!(user_id.to_string())),
-        Value::String(s) if s.contains('$') => Err(Fallback("lti 1.3 custom variable expansion")),
-        Value::String(_) => Ok(v.clone()),
-        _ => Err(Fallback("lti 1.3 non-string custom field")),
-    }
-}
-
 /// `set_custom_fields(nil)`, then `slice! "custom_"` on each key, expanded.
-pub(super) fn tool_custom_fields(settings: &Map<String, Value>, custom: &mut Map<String, Value>, user_id: i64) -> Result<(), Fallback> {
+pub(super) fn tool_custom_fields(settings: &Map<String, Value>, custom: &mut Map<String, Value>, vars: &Vars13) -> Result<(), Fallback> {
     let Some(fields) = settings.get("custom_fields") else { return Ok(()) };
     let fields = fields.as_object().ok_or(Fallback("lti 1.3 non-hash custom_fields"))?;
     for (k, v) in fields {
@@ -476,7 +473,7 @@ pub(super) fn tool_custom_fields(settings: &Map<String, Value>, custom: &mut Map
             key = format!("custom_{key}");
         }
         let key = key.replacen("custom_", "", 1);
-        custom.insert(key, expand_custom_value(v, user_id)?);
+        custom.insert(key, vars.expand(v)?);
     }
     Ok(())
 }

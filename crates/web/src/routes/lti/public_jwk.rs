@@ -27,7 +27,11 @@ pub(super) const SECRET: [&str; 10] = [
 ];
 
 pub async fn update(State(app): State<AppState>, req: Request) -> Response {
-    cache_headers(serve_lti_service(app, req, move |call| async move { update_action(&call).await }).await)
+    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
+    if let Some(rc) = &rc {
+        rc.store_request_meta(req.method().as_str(), req.uri().path());
+    }
+    cache_headers(serve_lti_service(app, req, move |call| async move { update_action(&call, rc.as_ref()).await }).await)
 }
 
 /// Ruby's `blank?` on the hash's JSON value.
@@ -42,13 +46,23 @@ fn value_blank(v: &Value) -> bool {
     }
 }
 
-async fn update_action(call: &ServiceCall) -> Result<Response, Fallback> {
+async fn update_action(call: &ServiceCall, rc: Option<&crate::request_context::RequestContext>) -> Result<Response, Fallback> {
     let pool = &call.pool;
     let authed = match advantage::authenticate(call, all_of(&[UPDATE])).await? {
         Ok(k) => k,
         Err(res) => return Ok(res),
     };
     let key = authed.key;
+    // `verify_developer_key`'s meta header
+    if let Some(rc) = rc {
+        rc.add_meta("dk", call.default_shard().await? * canvas_core::id::IDS_PER_SHARD + key.id);
+    }
+    // a raise below reports with no `@current_user`, on the domain root account
+    let domain_root = match call.domain_root_account_id {
+        Some(id) => id,
+        None => crate::site_admin::default_at(&call.app, call.clock.now_naive()).await?.id,
+    };
+    crate::after_write::note_who(None, domain_root);
     // `params.require(:developer_key)[:public_jwk]&.to_unsafe_h`
     if !call.content_type.as_deref().is_some_and(|c| c.starts_with("application/json")) {
         return Err(Fallback("public_jwk non-JSON body"));
@@ -57,14 +71,34 @@ async fn update_action(call: &ServiceCall) -> Result<Response, Fallback> {
     let dk = match body.get("developer_key") {
         Some(Value::Object(dk)) if !dk.is_empty() => dk,
         // `false` passes `require`, then `false[:public_jwk]` raises
-        Some(Value::Bool(false)) => return Err(Fallback("public_jwk developer_key false")),
-        Some(v) if !value_blank(v) => return Err(Fallback("public_jwk non-hash developer_key")),
+        Some(Value::Bool(false)) => return Err(Fallback::raised("NoMethodError", "undefined method '[]' for false".into())),
+        // `require` hands back the scalar or list, then `[:public_jwk]`
+        Some(v) if !value_blank(v) => {
+            return Err(match v {
+                Value::Bool(_) => Fallback::raised("NoMethodError", "undefined method '[]' for true".into()),
+                Value::Number(n) if n.is_f64() => {
+                    Fallback::raised("NoMethodError", "undefined method '[]' for an instance of Float".into())
+                }
+                _ => Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()),
+            });
+        }
         _ => return Ok(crate::api::ApiError::param_missing("developer_key").render(call.enc)),
     };
     let jwk = match dk.get("public_jwk") {
         None | Some(Value::Null) => None,
         Some(Value::Object(h)) => Some(h),
-        Some(_) => return Err(Fallback("public_jwk not a hash")),
+        // `&.to_unsafe_h` on a scalar or a list
+        Some(v) => {
+            let on = match v {
+                Value::Bool(true) => "true".to_string(),
+                Value::Bool(false) => "false".to_string(),
+                Value::String(_) => "an instance of String".to_string(),
+                Value::Array(_) => "an instance of Array".to_string(),
+                Value::Number(n) if n.is_f64() => "an instance of Float".to_string(),
+                _ => "an instance of Integer".to_string(),
+            };
+            return Err(Fallback::raised("NoMethodError", format!("undefined method 'to_unsafe_h' for {on}")));
+        }
     };
     // `normalize_public_jwk`, `validate_public_jwk`, `validate_lti_fields`
     let jwk = jwk.filter(|h| !h.is_empty());

@@ -161,7 +161,9 @@ pub(super) fn record_invalid(errors: &[FieldError]) -> Response {
         .iter()
         .map(|(f, (m, c))| serde_json::json!({ "field": f, "message": m, "error_code": c }))
         .collect();
-    let mut res = (StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({ "errors": list }).to_string()).into_response();
+    // `render json:` escapes `<`, `>` and `&`
+    let body = crate::api::json::escape_html_entities(&serde_json::json!({ "errors": list }).to_string());
+    let mut res = (StatusCode::UNPROCESSABLE_ENTITY, body).into_response();
     res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json; charset=utf-8"));
     res
 }
@@ -171,7 +173,9 @@ pub(super) fn record_invalid_owned(errors: &[(Option<&str>, String, String)]) ->
         .iter()
         .map(|(f, m, c)| serde_json::json!({ "field": f, "message": m, "error_code": c }))
         .collect();
-    let mut res = (StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({ "errors": list }).to_string()).into_response();
+    // `render json:` escapes `<`, `>` and `&`
+    let body = crate::api::json::escape_html_entities(&serde_json::json!({ "errors": list }).to_string());
+    let mut res = (StatusCode::UNPROCESSABLE_ENTITY, body).into_response();
     res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json; charset=utf-8"));
     res
 }

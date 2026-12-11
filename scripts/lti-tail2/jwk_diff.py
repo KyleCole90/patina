@@ -19,5 +19,17 @@ cases = [
     ("plain key set", "PUT", E, body(K), "jwk_plain"),
     ("plain key clear", "PUT", E, body(None), "jwk_plain"),
     ("no developer_key", "PUT", E, lambda w: {"x": 1}, "jwk"),
+    ("developer_key false", "PUT", E, lambda w: {"developer_key": False}, "jwk"),
+    ("developer_key true", "PUT", E, lambda w: {"developer_key": True}, "jwk"),
+    ("developer_key string", "PUT", E, lambda w: {"developer_key": "x"}, "jwk"),
+    ("developer_key integer", "PUT", E, lambda w: {"developer_key": 5}, "jwk"),
+    ("developer_key float", "PUT", E, lambda w: {"developer_key": 1.5}, "jwk"),
+    ("developer_key list", "PUT", E, lambda w: {"developer_key": [1]}, "jwk"),
+    ("public_jwk false", "PUT", E, body(False), "jwk"),
+    ("public_jwk true", "PUT", E, body(True), "jwk"),
+    ("public_jwk string", "PUT", E, body("x"), "jwk"),
+    ("public_jwk integer", "PUT", E, body(5), "jwk"),
+    ("public_jwk float", "PUT", E, body(1.5), "jwk"),
+    ("public_jwk list", "PUT", E, body([1]), "jwk"),
 ]
 sys.exit(0 if run(cases, RAILS, RUST, S) else 1)

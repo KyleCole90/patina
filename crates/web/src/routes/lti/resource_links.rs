@@ -377,8 +377,13 @@ async fn create_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
 }
 
 async fn bulk_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
-    let Some(Param::List(items)) = e.call.params.value("_json") else {
-        return Err(Fallback("resource links bulk without a JSON array"));
+    let items = match e.call.params.value("_json") {
+        Some(Param::List(items)) => items,
+        // `permit` drops anything but a list, then `nil.size`
+        None | Some(Param::Null | Param::Str(_) | Param::Num(_) | Param::Bool(_)) => {
+            return Err(Fallback::nil_method("size"));
+        }
+        Some(Param::Hash(_)) => return Err(Fallback("resource links bulk with a JSON object")),
     };
     if items.len() > MAX_BULK_CREATE {
         return Ok(render_error(

@@ -189,6 +189,26 @@ pub(crate) async fn resolve_parent_frame_origin(
     Ok(None)
 }
 
+/// `String#to_i`: the leading integer after whitespace, 0 without one.
+/// None where Ruby reads further (`1_000`) or past `i64`.
+fn ruby_to_i(raw: &str) -> Option<i64> {
+    let t = raw.trim_start();
+    let (neg, rest) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return Some(0);
+    }
+    if rest[digits.len()..].starts_with('_') {
+        return None;
+    }
+    let n: i64 = digits.parse().ok()?;
+    Some(if neg { -n } else { n })
+}
+
 async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let param = |k: &str| call.params.get(k);
@@ -235,12 +255,13 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     // `context`, the account `validate_client_id!` binds against, and `public_course?`
     let (binding_account, root_account_id, public_course) = match kind {
         "Course" => {
-            let course = db::find_course(pool, ctx_id).await?.ok_or(Fallback("authorize course not found"))?;
+            // `model.find(decoded_jwt["context_id"])`
+            let course = db::find_course(pool, ctx_id).await?.ok_or(Fallback::NOT_FOUND)?;
             let public = course.workflow_state == "available" && course.is_public == Some(true);
             (course.account_id, course.root_account_id, public)
         }
         _ => {
-            let a = db::find_account(pool, ctx_id).await?.ok_or(Fallback("authorize account not found"))?;
+            let a = db::find_account(pool, ctx_id).await?.ok_or(Fallback::NOT_FOUND)?;
             let root = a.root_account_id.filter(|r| *r != 0 && a.parent_account_id.is_some()).unwrap_or(a.id);
             (a.id, root, false)
         }
@@ -266,9 +287,10 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         }
     }
     // `validate_client_id!`: `DeveloperKey.find_cached(client_id.to_i).usable_in_context?`
-    let client_gid: i64 = param("client_id").unwrap_or_default().parse().map_err(|_| Fallback("authorize client_id"))?;
+    let client_gid = ruby_to_i(param("client_id").unwrap_or_default()).ok_or(Fallback("authorize client_id"))?;
     let dk_id = local(client_gid);
-    let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("authorize developer key not found"))?;
+    // `find_cached`'s `or raise ActiveRecord::RecordNotFound`
+    let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let tc_blocked = dev_key_test_cluster_blocked(pool, dk.test_cluster_only).await?;
     let active = dk.workflow_state == "active" && !tc_blocked;
     let env = super::Env::new(&call).await?;
@@ -300,21 +322,28 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         let retried = param("retried") == Some("true");
         let req = page_req(call, &parts);
         return if retried {
-            error_page(&req, StatusCode::UNAUTHORIZED, "Launch Error", LOGIN_REQUIRED_SCREEN.into(), extra_ancestors).await
+            error_page(&req, (kind, ctx_id), StatusCode::UNAUTHORIZED, "Launch Error", LOGIN_REQUIRED_SCREEN.into(), extra_ancestors).await
         } else {
             let content = missing_cookie_fix(&req);
-            error_page(&req, StatusCode::OK, "Retrying Login", content, extra_ancestors).await
+            error_page(&req, (kind, ctx_id), StatusCode::OK, "Retrying Login", content, extra_ancestors).await
         };
     }
+    // `redirect_uri`'s `oidc_params[:redirect_uri].split("?")`: only a
+    // missing-params `@oidc_error` gets here without one
+    let redirect_uri = param("redirect_uri")
+        .ok_or_else(|| {
+            crate::after_write::note_context(kind, ctx_id);
+            Fallback::nil_method("split")
+        })?
+        .to_string();
     if let Some((error, description)) = oidc_error {
-        let redirect_uri = param("redirect_uri").ok_or(Fallback("authorize nil redirect_uri"))?.to_string();
         if !redirect_uri_allowed(&dk.redirect_uris, &redirect_uri) {
             return Ok(invalid_redirect_uri(&call));
         }
         let state = param("state").map(str::to_string);
         let req = page_req(call, &parts);
         let content = authorize_form(&req, &redirect_uri, &[("error", Some(error)), ("error_description", Some(&description)), ("state", state.as_deref())]);
-        return error_page(&req, StatusCode::OK, "", content, extra_ancestors).await;
+        return error_page(&req, (kind, ctx_id), StatusCode::OK, "", content, extra_ancestors).await;
     }
     let present_jwk = match present_key_raw(pool, call.ctx.app.test_mode).await {
         Some(raw) => Some(serde_json::from_str::<serde_json::Map<String, Value>>(&raw).map_err(|_| Fallback("authorize invalid jwk-present.json"))?),
@@ -325,7 +354,6 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(call.ctx.app.test_mode))?;
     let Some(payload) = redis.get(&redis_key) else {
         // `InvalidLaunch`, captured at `:info` (no ErrorReport)
-        let redirect_uri = param("redirect_uri").ok_or(Fallback("authorize nil redirect_uri"))?.to_string();
         if !redirect_uri_allowed(&dk.redirect_uris, &redirect_uri) {
             return Ok(invalid_redirect_uri(&call));
         }
@@ -340,14 +368,13 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
                 ("state", state.as_deref()),
             ],
         );
-        return error_page(&req, StatusCode::OK, "", content, extra_ancestors).await;
+        return error_page(&req, (kind, ctx_id), StatusCode::OK, "", content, extra_ancestors).await;
     };
     let launch: Value = serde_json::from_str(&payload).map_err(|_| Fallback("authorize unparseable cached launch"))?;
     let Some(mut post_payload) = launch.get("post_payload").filter(|p| p.is_object()).cloned() else {
         return Err(Fallback("authorize cached launch shape"));
     };
     if let Some(jwk) = present_jwk {
-        let redirect_uri = param("redirect_uri").ok_or(Fallback("authorize nil redirect_uri"))?.to_string();
         if !redirect_uri_allowed(&dk.redirect_uris, &redirect_uri) {
             return Ok(invalid_redirect_uri(&call));
         }
@@ -398,7 +425,7 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
             fields.push(("lti_storage_target", Some("post_message_forwarding")));
         }
         let content = authorize_form(&req, &redirect_uri, &fields);
-        let res = error_page(&req, StatusCode::OK, "", content, extra_ancestors).await?;
+        let res = error_page(&req, (kind, ctx_id), StatusCode::OK, "", content, extra_ancestors).await?;
         let _ = redis.del(&redis_key);
         return Ok(res);
     }
@@ -472,8 +499,11 @@ fn page_req(call: Call, parts: &Parts) -> page::Req {
 }
 
 /// Renders `content` in the `borderless_lti` layout (`formats: :html`).
+/// `context` (`@context`) gives the layout its `INST.editorButtons`; an
+/// /api/ request skips `cache_buster`, leaving `Rack::ETag`'s `Cache-Control`.
 async fn error_page(
     req: &page::Req,
+    context: (&str, i64),
     status: StatusCode,
     title: &str,
     content: String,
@@ -481,12 +511,19 @@ async fn error_page(
 ) -> Outcome {
     let shell = if req.ctx.login.is_some() { Shell::load_borderless(req).await? } else { Shell::load_anonymous(req).await? };
     let mut p = Page::default();
+    p.editor_buttons = match context {
+        ("Course", id) => page::CourseShell::load(req, &shell, id, &[]).await?.into_editor_buttons(),
+        (_, id) => page::AccountShell::load(req, &shell, id, &[]).await?.into_editor_buttons(),
+    };
     p.title = (!title.is_empty()).then(|| title.to_string());
     p.borderless_lti = true;
     p.extra_frame_ancestors = extra_frame_ancestors;
     p.content = content;
     let mut res = page::render(req, &shell, p).await?;
     *res.status_mut() = status;
+    let h = res.headers_mut();
+    h.remove(axum::http::header::CACHE_CONTROL);
+    h.remove(axum::http::header::PRAGMA);
     Ok(res)
 }
 

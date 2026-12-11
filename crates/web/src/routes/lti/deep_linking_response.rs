@@ -269,30 +269,12 @@ fn validate_standard_claims(jwt: &Map<String, Value>, expected_aud: &str, now_se
 async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let shard = canvas_db::default_shard_id(pool).await?;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .map(|a| a.id)
-        .ok_or(Fallback("deep_linking_response site admin"))?;
+    let site_admin = crate::site_admin::id(&req.ctx).await?;
 
-    let local_id = |raw: &str| -> Result<i64, Fallback> {
-        if let Some(none) = crate::api::find::no_row(raw) {
-            return Ok(none);
-        }
-        let id = GlobalId::parse(raw).ok_or(Fallback("deep_linking_response non-numeric id"))?;
-        if id.shard() != 0 && id.shard() != shard {
-            return Ok(id.0);
-        }
-        Ok(id.local())
-    };
-
+    // `get_context`'s `api_find`
     let (ctx_id, account_id, root_id, course_id_opt, group_id_opt, retrieve_seg) = match kind {
         DlCtx::Account => {
-            let id = match raw_id.as_str() {
-                "self" => req.ctx.domain_root_account.id,
-                "site_admin" => site_admin,
-                "default" => crate::site_admin::default_id(&req.ctx).await?,
-                raw => local_id(raw)?,
-            };
+            let id = crate::api::find::account_id(&req.ctx, &raw_id).await?.ok_or(Fallback::NOT_FOUND)?;
             let Some(a) = db::find_account(pool, id).await?.filter(|a| a.workflow_state != "deleted") else {
                 return Err(Fallback::NOT_FOUND);
             };
@@ -300,14 +282,14 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
             (a.id, a.id, root, None, None, "accounts")
         }
         DlCtx::Course => {
-            let id = local_id(&raw_id)?;
+            let id = crate::api::find::course_id_in(&req.ctx, &raw_id).await?.ok_or(Fallback::NOT_FOUND)?;
             let Some(c) = db::find_course(pool, id).await?.filter(|c| c.workflow_state != "deleted") else {
                 return Err(Fallback::NOT_FOUND);
             };
             (c.id, c.account_id, c.root_account_id, Some(c.id), None, "courses")
         }
         DlCtx::Group => {
-            let id = local_id(&raw_id)?;
+            let id = crate::api::find::group_id(&req.ctx, &raw_id).await?.ok_or(Fallback::NOT_FOUND)?;
             let Some(g) = db::find_group(pool, id).await?.filter(|g| g.workflow_state != "deleted") else {
                 return Err(Fallback::NOT_FOUND);
             };

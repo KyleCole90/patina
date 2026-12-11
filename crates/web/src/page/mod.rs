@@ -519,11 +519,22 @@ fn renders_html_for_any_format(path: &str) -> bool {
 }
 
 /// Actions whose handler answers every format itself (`media_objects#show`
-/// at `/media_attachments/:id/info`).
+/// at `/media_attachments/:id/info`, and `external_content#cancel` and
+/// `#success` in `routes::lti::external_content`).
 fn handles_any_format(path: &str) -> bool {
-    path.strip_prefix("/media_attachments/")
+    let media = path
+        .strip_prefix("/media_attachments/")
         .and_then(|rest| rest.strip_suffix("/info"))
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let external_content = matches!(
+        segs.as_slice(),
+        ["external_content", "cancel" | "success", _]
+            | ["external_content", "success", _, _]
+            | ["groups" | "accounts" | "users", _, "external_content", "success", _]
+            | ["courses" | "groups" | "accounts" | "users", _, "external_content", "success", _, _]
+    );
+    media || external_content
 }
 
 pub use layout::render;

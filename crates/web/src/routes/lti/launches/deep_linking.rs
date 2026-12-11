@@ -12,9 +12,10 @@ use super::super::crypto::{
 };
 use super::eula::{
     CACHE_TTL, CLAIM, EULA_DEPLOYMENT_SCOPE, EULA_USER_SCOPE, HINT_LIFESPAN, ID_TOKEN_PREFIX, LaunchCtx, all_roles_lti13,
-    context_opaque_id, expand_custom_value, lti_iss, tool_custom_fields,
+    context_opaque_id, tool_custom_fields,
 };
 use super::*;
+use super::variables::Vars13;
 
 /// `DeepLinkingRequest::DEEP_LINKING_DETAILS`: accept_multiple, accept_types,
 /// auto_create, document_targets, media_types. `collaboration` (its content
@@ -73,7 +74,7 @@ pub(super) fn supported_placement(placement: &str) -> bool {
 
 /// `launch_presentation`'s height or width: the placement's setting, else
 /// the tool's, `to_i` when present.
-fn launch_size(tool: &ExternalToolRow, settings: &Map<String, Value>, placement: &str, key: &str) -> Result<Option<i64>, Fallback> {
+pub(super) fn launch_size(tool: &ExternalToolRow, settings: &Map<String, Value>, placement: &str, key: &str) -> Result<Option<i64>, Fallback> {
     let mut v = extension_setting_prop(tool, settings, placement, key);
     if v.is_null() {
         v = settings.get(key).cloned().unwrap_or(Value::Null);
@@ -95,10 +96,10 @@ fn launch_size(tool: &ExternalToolRow, settings: &Map<String, Value>, placement:
 }
 
 /// `set_custom_fields(placement)` with `custom_` sliced off each key, expanded.
-fn custom_claim(settings: &Map<String, Value>, placement: &str, user_id: i64) -> Result<Map<String, Value>, Fallback> {
+pub(super) fn custom_claim(settings: &Map<String, Value>, placement: Option<&str>, vars: &Vars13) -> Result<Map<String, Value>, Fallback> {
     let mut custom = Map::new();
-    tool_custom_fields(settings, &mut custom, user_id)?;
-    if let Some(fields) = settings.get(placement).and_then(|p| p.get("custom_fields")).filter(|v| !v.is_null()) {
+    tool_custom_fields(settings, &mut custom, vars)?;
+    if let Some(fields) = placement.and_then(|pl| settings.get(pl)).and_then(|p| p.get("custom_fields")).filter(|v| !v.is_null()) {
         let fields = fields.as_object().ok_or(Fallback("lti 1.3 non-hash placement custom_fields"))?;
         for (k, v) in fields {
             let mut key: String = k
@@ -109,7 +110,7 @@ fn custom_claim(settings: &Map<String, Value>, placement: &str, user_id: i64) ->
             if !key.starts_with("custom_") {
                 key = format!("custom_{key}");
             }
-            custom.insert(key.replacen("custom_", "", 1), expand_custom_value(v, user_id)?);
+            custom.insert(key.replacen("custom_", "", 1), vars.expand(v)?);
         }
     }
     Ok(custom)
@@ -126,6 +127,7 @@ pub(super) async fn resource_selection_login(
     settings: &Map<String, Value>,
     placement: &str,
     secure_params: Option<&str>,
+    return_url: &str,
 ) -> Result<(String, Vec<(String, String)>), Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let login = req.ctx.login.as_ref().ok_or(Fallback("lti 1.3 launch without a user"))?;
@@ -162,28 +164,15 @@ pub(super) async fn resource_selection_login(
             }
         },
     };
-    let dk_id = tool.developer_key_id.ok_or(Fallback("lti 1.3 tool without a developer key"))?;
-    let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("lti 1.3 developer key"))?;
+    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, tool, settings).await?;
     let services = super::resource_link::service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
-    if settings.get("oidc_initiation_urls").is_some_and(|v| !v.is_object()) {
-        return Err(Fallback("lti 1.3 launch non-hash oidc_initiation_urls"));
-    }
-    let custom = custom_claim(settings, placement, me)?;
+    let vars = super::variables::Vars13::user(me);
+    let custom = custom_claim(settings, Some(placement), &vars)?;
     let height = launch_size(tool, settings, placement, "selection_height")?;
     let width = launch_size(tool, settings, placement, "selection_width")?;
     let file_assoc = page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(course.root_account_id), "file_association_access").await?;
     let privacy = super::resource_link::privacy_claims(pool, tool, me, course, &shell.default_host, file_assoc).await?;
-    // `adapter.target_link_uri`: the placement's, defaulting to the tool's url
-    let target_link_uri = extension_setting_prop(tool, settings, placement, "target_link_uri")
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or(Fallback("lti 1.3 launch no target_link_uri"))?;
-    let login_url = match dk.oidc_initiation_url.clone().filter(|u| !u.is_empty()) {
-        Some(u) => u,
-        None => tool.url.clone().filter(|u| !u.is_empty()).ok_or(Fallback("lti 1.3 launch no tool url"))?,
-    };
-    let iss = lti_iss().ok_or(Fallback("lti 1.3 launch no lti_iss"))?;
+    let target_link_uri = target_link_uri(tool, settings, placement)?;
     let jwt_key = crate::security_yml::jwt_encryption_key()?.to_string();
     let enc_key = req.ctx.app.encryption_keys.current().clone();
     let shard = canvas_db::default_shard_id(pool).await?;
@@ -300,14 +289,10 @@ pub(super) async fn resource_selection_login(
         format!("{CLAIM}tool_platform"),
         json!({ "guid": root.lti_guid, "name": root.name, "version": "cloud", "product_family_code": "canvas" }),
     );
-    // `deep_linking_cancel_url(include_host: true, placement:)`: the option
-    // lands in the query string
+    // the caller's `deep_linking_cancel_url`
     let mut lp = Map::new();
     lp.insert("document_target".into(), json!("iframe"));
-    lp.insert(
-        "return_url".into(),
-        json!(format!("{base_url}/deep_linking_cancel?include_host=true&placement={}", enc(placement))),
-    );
+    lp.insert("return_url".into(), json!(return_url));
     lp.insert("locale".into(), json!("en"));
     if let Some(h) = height {
         lp.insert("height".into(), json!(h));
@@ -373,4 +358,13 @@ pub(super) async fn resource_selection_login(
         ("lti_storage_target".into(), "post_message_forwarding".into()),
     ];
     Ok((login_url, params))
+}
+
+/// `adapter.target_link_uri`: the placement's, defaulting to the tool's url.
+pub(super) fn target_link_uri(tool: &ExternalToolRow, settings: &Map<String, Value>, placement: &str) -> Result<String, Fallback> {
+    extension_setting_prop(tool, settings, placement, "target_link_uri")
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or(Fallback("lti 1.3 launch no target_link_uri"))
 }

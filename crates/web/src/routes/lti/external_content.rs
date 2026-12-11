@@ -46,7 +46,8 @@ pub async fn cancel(State(app): State<AppState>, Path(service): Path<String>, re
 
 async fn cancel_page(r: Req, service: String) -> Result<Response, Fallback> {
     if !r.html_format {
-        return Err(Fallback("external_content#cancel non-HTML format"));
+        // `cancel.html.erb` only: `ActionController::MissingExactTemplate`
+        return Err(Fallback::unknown_format_at(ErrorAt { no_context: true, login_no_store: true, ..ErrorAt::default() }));
     }
     let shell = if r.ctx.login.is_some() { Shell::load(&r).await? } else { Shell::load_anonymous(&r).await? };
     let mut env = Map::new();
@@ -120,9 +121,6 @@ async fn success_page(
     id: Option<String>,
     activity: Option<crate::activity::ActivitySlot>,
 ) -> Result<Response, Fallback> {
-    if !r.html_format {
-        return Err(Fallback("external_content#success non-HTML format"));
-    }
     for k in ["lti_message_type", "data"] {
         if r.params.has(k) {
             return Err(Fallback("external_content#success LTI message or data"));
@@ -177,7 +175,7 @@ async fn success_page(
         retrieved = json!({});
     } else if service == "external_tool_dialog" {
         // `get_context`, which sets `@context_enrollment`
-        layout = Some(context_layout(&r, &shell, ctx, cid.as_deref()).await?);
+        layout = context_layout(&r, &shell, ctx, cid.as_deref()).await?;
         retrieved = Value::Array(vec![resource_selection_item(&params, ctx, layout.as_ref())?]);
     } else if service == "external_tool_redirect" {
         hide_message = true;
@@ -189,7 +187,7 @@ async fn success_page(
         if matches!(data.get("return_type").and_then(Value::as_str), Some("lti_launch_url")) {
             if let Some(url) = data.get("url").and_then(Value::as_str) {
                 let normalized = normalize_url(url)?;
-                data.insert("url".into(), json!(normalized));
+                data.insert("url".into(), normalized.map_or(Value::Null, Value::String));
             }
         }
         retrieved = Value::Object(data);
@@ -231,6 +229,14 @@ async fn success_page(
         env.insert(k.into(), param_if_set(&r, p));
     }
 
+    if !r.html_format {
+        // `success.html.erb` only: `ActionController::MissingExactTemplate`
+        let at = match layout.as_ref() {
+            Some(l) => l.error_at(),
+            None => ErrorAt { no_context: true, login_no_store: true, ..ErrorAt::default() },
+        };
+        return Err(Fallback::unknown_format_at(at));
+    }
     let base = &shell.base_url;
     // `external_content_oembed_retrieve_url(url:, endpoint:, oembed_token:)`: keys sorted, nil dropped
     let mut q = format!("endpoint={}", cgi_escape("{{ endpoint }}"));
@@ -273,11 +279,12 @@ fn add_path_params(data: &mut Map<String, Value>, ctx: Ctx, cid: Option<&str>, s
 }
 
 /// `URI.parse(url).to_s`, for a URL that parses to itself. A URL with no
-/// scheme becomes `"http://"` (the action prefixes a nil `value`).
-fn normalize_url(url: &str) -> Result<String, Fallback> {
+/// scheme becomes `"http://"` (the action prefixes a nil `value`); a byte
+/// RFC 3986 allows nowhere raises `URI::InvalidURIError`, rescued to nil.
+fn normalize_url(url: &str) -> Result<Option<String>, Fallback> {
     let plain = url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b));
     if !plain {
-        return Err(Fallback("external_content#success URL URI.parse"));
+        return Ok(None);
     }
     let scheme_end = url.find(':');
     let has_scheme = scheme_end.is_some_and(|i| {
@@ -286,12 +293,13 @@ fn normalize_url(url: &str) -> Result<String, Fallback> {
             && url[..i].bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
     });
     if has_scheme {
-        if !url.contains("://") {
+        // `URI::MailTo` checks its parts; any other opaque URL prints as given
+        if !url.contains("://") && url[..url.find(':').unwrap_or(0)].eq_ignore_ascii_case("mailto") {
             return Err(Fallback("external_content#success opaque URL"));
         }
-        return Ok(url.to_string());
+        return Ok(Some(url.to_string()));
     }
-    Ok("http://".into())
+    Ok(Some("http://".into()))
 }
 
 /// `@context` and its layout for `external_tool_dialog` (`get_context`).
@@ -315,50 +323,46 @@ impl ContextLayout {
     }
 }
 
-async fn context_layout(r: &Req, shell: &Shell, ctx: Ctx, cid: Option<&str>) -> Result<ContextLayout, Fallback> {
+/// `get_context` for the dialog: `None` without a context segment.
+async fn context_layout(r: &Req, shell: &Shell, ctx: Ctx, cid: Option<&str>) -> Result<Option<ContextLayout>, Fallback> {
     let Some(raw) = cid else {
-        return Err(Fallback("external_tool_dialog without a context"));
+        return Ok(None);
     };
     let pool = r.ctx.app.db.default_pool();
     let not_found = || Fallback::not_found_at(ErrorAt::default());
-    // `get_context`'s `api_find`
-    let found = match ctx {
-        Ctx::Course => crate::api::find::course_id_in(&r.ctx, raw).await?,
-        Ctx::Group => crate::api::find::group_id(&r.ctx, raw).await?,
-        Ctx::Account => crate::api::find::account_id(&r.ctx, raw).await?,
-        Ctx::User | Ctx::None => return Err(Fallback("external_tool_dialog in a user context")),
-    };
-    let Some(id) = found else {
-        return Err(not_found());
-    };
-    match ctx {
+    // `get_context`'s `api_find`, then the context's own scope
+    let layout = match ctx {
         Ctx::Course => {
+            let id = crate::api::find::course_id_in(&r.ctx, raw).await?.ok_or_else(not_found)?;
             // `Course.active`
             let state = canvas_db::lti_rows::find_course(pool, id).await?.map(|c| c.workflow_state);
             if state.is_none_or(|s| s == "deleted") {
                 return Err(not_found());
             }
             let c = page::CourseShell::load_any_root(r, shell, id, &[]).await?;
-            Ok(ContextLayout { kind: "Course", id, wrap_fn: Box::new(move |p| c.page(p)) })
+            ContextLayout { kind: "Course", id, wrap_fn: Box::new(move |p| c.page(p)) }
         }
         Ctx::Group => {
+            let id = crate::api::find::group_id(&r.ctx, raw).await?.ok_or_else(not_found)?;
             let state = canvas_db::lti_rows::find_group(pool, id).await?.map(|g| g.workflow_state);
             if state.is_none_or(|s| s == "deleted") {
                 return Err(not_found());
             }
             let g = page::GroupShell::load_any_root(r, shell, id, &[]).await?;
-            Ok(ContextLayout { kind: "Group", id, wrap_fn: Box::new(move |p| g.page(p)) })
+            ContextLayout { kind: "Group", id, wrap_fn: Box::new(move |p| g.page(p)) }
         }
         Ctx::Account => {
+            let id = crate::api::find::account_id(&r.ctx, raw).await?.ok_or_else(not_found)?;
             let state = canvas_db::lti_rows::find_account(pool, id).await?.map(|a| a.workflow_state);
             if state.is_none_or(|s| s == "deleted") {
                 return Err(not_found());
             }
             let a = page::AccountShell::load_any_root(r, shell, id, &[]).await?;
-            Ok(ContextLayout { kind: "Account", id, wrap_fn: Box::new(move |p| a.page(p)) })
+            ContextLayout { kind: "Account", id, wrap_fn: Box::new(move |p| a.page(p)) }
         }
-        Ctx::User | Ctx::None => Err(Fallback("external_tool_dialog in a user context")),
-    }
+        Ctx::User | Ctx::None => return Err(Fallback("external_tool_dialog in a user context")),
+    };
+    Ok(Some(layout))
 }
 
 /// `Lti::ContentItemConverter.convert_resource_selection` of

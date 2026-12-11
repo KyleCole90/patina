@@ -92,6 +92,38 @@ pub async fn assignment_resource_link(pool: &PgPool, assignment_id: i64) -> Resu
     .await
 }
 
+/// A module item's `associated_asset_lti_resource_link`, with the title of
+/// `ContentTag.find_by(associated_asset: link)` (`tag_from_resource_link`).
+pub async fn tag_resource_link(pool: &PgPool, tag_id: i64) -> Result<Option<(ResourceLink, Option<String>)>, sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        #[sqlx(flatten)]
+        link: ResourceLink,
+        tag_title: Option<String>,
+    }
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT l.id, l.resource_link_uuid::text AS resource_link_uuid, l.custom::text AS custom, l.lti_1_1_id, l.title,
+                (SELECT t2.title FROM public.content_tags t2
+                 WHERE t2.associated_asset_type = 'Lti::ResourceLink' AND t2.associated_asset_id = l.id LIMIT 1) AS tag_title
+         FROM public.content_tags t
+         JOIN public.lti_resource_links l ON l.id = t.associated_asset_id
+         WHERE t.id = $1 AND t.associated_asset_type = 'Lti::ResourceLink'",
+    )
+    .bind(tag_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| (r.link, r.tag_title)))
+}
+
+/// `content.lti_version` of a tag whose content is a `ContextExternalTool`
+/// (any state).
+pub async fn tool_lti_version(pool: &PgPool, tool_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT lti_version FROM public.context_external_tools WHERE id = $1")
+        .bind(tool_id)
+        .fetch_optional(pool)
+        .await
+}
+
 /// `content_tags.link_settings` of the launching tag.
 pub async fn tag_link_settings(pool: &PgPool, tag_id: i64) -> Result<Option<String>, sqlx::Error> {
     Ok(sqlx::query_scalar::<_, Option<String>>("SELECT link_settings::text FROM public.content_tags WHERE id = $1")
