@@ -175,7 +175,7 @@ pub async fn assignment_submission_meta(
 ) -> Result<Vec<(i64, Vec<Option<i64>>, bool)>, sqlx::Error> {
     let rows: Vec<(i64, Vec<Option<i64>>, bool)> = sqlx::query_as(
         "SELECT s.assignment_id,
-                ARRAY_AGG(DISTINCT s.grading_period_id),
+                ARRAY_AGG(s.grading_period_id ORDER BY s.id),
                 BOOL_OR(s.submission_type IS NOT NULL AND s.user_id IS NOT NULL)
          FROM public.submissions s
          WHERE s.assignment_id = ANY($1) AND s.workflow_state <> 'deleted'
@@ -485,6 +485,7 @@ pub struct StudentAsgRow {
     pub peer_reviews: Option<bool>,
     pub has_sub_assignments: Option<bool>,
     pub anonymous_peer_reviews: Option<bool>,
+    pub grading_standard_id: Option<i64>,
     pub ag_name: Option<String>,
 }
 
@@ -495,7 +496,8 @@ pub async fn student_assignment(pool: &PgPool, id: i64) -> Result<Option<Student
                 a.allowed_attempts, a.allowed_extensions, a.grade_group_students_individually,
                 a.group_category_id, a.turnitin_settings, a.rubric_self_assessment_enabled,
                 a.workflow_state, a.could_be_locked, a.moderated_grading, a.anonymous_grading,
-                a.peer_reviews, a.has_sub_assignments, a.anonymous_peer_reviews, ag.name AS ag_name
+                a.peer_reviews, a.has_sub_assignments, a.anonymous_peer_reviews,
+                a.grading_standard_id, ag.name AS ag_name
          FROM public.assignments a
          LEFT JOIN public.assignment_groups ag ON ag.id = a.assignment_group_id
          WHERE a.id = $1",
@@ -1421,6 +1423,381 @@ pub async fn user_active_group_ids(
            AND g.workflow_state <> 'deleted'",
     )
     .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Rubric assessment rows for `GetAssignments` `rubricAssessmentsConnection`.
+#[derive(Clone, Debug, FromRow)]
+pub struct SubRubricAssessmentRow {
+    pub id: i64,
+    pub artifact_id: i64,
+    pub artifact_attempt: Option<i32>,
+    pub assessment_type: Option<String>,
+    pub score: Option<f64>,
+    pub data: Option<String>,
+    pub rubric_id: i64,
+    pub rubric_association_id: Option<i64>,
+    pub ra_hide_points: Option<bool>,
+    pub ra_hide_score_total: Option<bool>,
+    pub ra_use_for_grading: Option<bool>,
+    pub assessor_id: Option<i64>,
+    pub assessor_name: Option<String>,
+    pub assessor_short_name: Option<String>,
+}
+
+pub async fn rubric_assessments_for_submissions(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<Vec<SubRubricAssessmentRow>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT ra.id, ra.artifact_id, ra.artifact_attempt, ra.assessment_type, ra.score,
+                ra.data, ra.rubric_id, ra.rubric_association_id,
+                ras.hide_points AS ra_hide_points,
+                ras.hide_score_total AS ra_hide_score_total,
+                ras.use_for_grading AS ra_use_for_grading,
+                ra.assessor_id, u.name AS assessor_name, u.short_name AS assessor_short_name
+         FROM public.rubric_assessments ra
+         LEFT JOIN public.rubric_associations ras ON ras.id = ra.rubric_association_id
+         LEFT JOIN public.users u ON u.id = ra.assessor_id
+         WHERE ra.artifact_type = 'Submission'
+           AND ra.artifact_id = ANY($1)
+         ORDER BY ra.id",
+    )
+    .bind(submission_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active/invited/completed enrollment types for a list of users in a course.
+pub async fn user_course_enrollment_types(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT user_id, type FROM public.enrollments
+         WHERE course_id = $1 AND user_id = ANY($2)
+           AND workflow_state NOT IN ('deleted', 'rejected')
+         ORDER BY id",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active LTI asset processors for assignments (`GetAssignments`).
+#[derive(Clone, Debug, FromRow)]
+pub struct LtiAssetProcessorRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub title: Option<String>,
+    pub icon_url: Option<String>,
+    pub cet_id: i64,
+    pub cet_name: Option<String>,
+    pub cet_settings: Option<String>,
+}
+
+pub async fn lti_asset_processors_for_assignments(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<Vec<LtiAssetProcessorRow>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT lap.id, lap.assignment_id, lap.title,
+                lap.icon->>'url' AS icon_url,
+                cet.id AS cet_id, cet.name AS cet_name, cet.settings AS cet_settings
+         FROM public.lti_asset_processors lap
+         INNER JOIN public.context_external_tools cet ON cet.id = lap.context_external_tool_id
+         WHERE lap.assignment_id = ANY($1)
+           AND lap.workflow_state <> 'deleted'
+         ORDER BY lap.id",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active LTI asset reports for submissions (`SubmissionLtiAssetReportsLoader`).
+#[derive(Clone, Debug, FromRow)]
+pub struct LtiAssetReportRow {
+    pub id: i64,
+    pub submission_id: i64,
+    pub comment: Option<String>,
+    pub error_code: Option<String>,
+    pub indication_alt: Option<String>,
+    pub indication_color: Option<String>,
+    pub priority: i32,
+    pub processing_progress: String,
+    pub lti_asset_processor_id: i64,
+    pub result: Option<String>,
+    pub title: Option<String>,
+    pub visible_to_owner: Option<bool>,
+    pub attachment_id: Option<i64>,
+    pub attachment_name: Option<String>,
+    pub submission_attempt: Option<i32>,
+    pub discussion_entry_version_id: Option<i64>,
+    pub dev_message: Option<String>,
+    pub dev_created_at: Option<NaiveDateTime>,
+    pub sub_attachment_ids: Option<String>,
+    pub sub_attempt: Option<i32>,
+}
+
+pub async fn lti_asset_reports_for_submissions(
+    pool: &PgPool,
+    submission_ids: &[i64],
+    for_student: bool,
+) -> Result<Vec<LtiAssetReportRow>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT r.id, la.submission_id, r.comment, r.error_code, r.indication_alt,
+                r.indication_color, r.priority, r.processing_progress,
+                r.lti_asset_processor_id, r.result, r.title, r.visible_to_owner,
+                la.attachment_id, att.display_name AS attachment_name,
+                la.submission_attempt, la.discussion_entry_version_id,
+                dev.message AS dev_message, dev.created_at AS dev_created_at,
+                s.attachment_ids AS sub_attachment_ids, s.attempt AS sub_attempt
+         FROM public.lti_asset_reports r
+         INNER JOIN public.lti_assets la ON la.id = r.lti_asset_id
+         INNER JOIN public.lti_asset_processors lap ON lap.id = r.lti_asset_processor_id
+         INNER JOIN public.submissions s ON s.id = la.submission_id
+         LEFT JOIN public.attachments att ON att.id = la.attachment_id
+         LEFT JOIN public.discussion_entry_versions dev ON dev.id = la.discussion_entry_version_id
+         WHERE r.workflow_state <> 'deleted'
+           AND lap.workflow_state <> 'deleted'
+           AND la.submission_id = ANY($1)
+           AND (NOT $2 OR r.visible_to_owner = true)
+           AND (la.discussion_entry_version_id IS NULL OR NOT EXISTS (
+                SELECT 1 FROM public.discussion_entry_versions dev2
+                WHERE dev2.discussion_entry_id = dev.discussion_entry_id
+                  AND dev2.version > dev.version))
+         ORDER BY la.created_at DESC, r.id",
+    )
+    .bind(submission_ids)
+    .bind(for_student)
+    .fetch_all(pool)
+    .await
+}
+
+/// Group category & current active group for `GetStudentAssignment` `groupSet`.
+pub async fn group_set_for_user(
+    pool: &PgPool,
+    group_category_id: i64,
+    user_id: i64,
+) -> Result<Option<(i64, Option<String>, Option<(i64, Option<String>)>)>, sqlx::Error> {
+    let cat: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, name FROM public.group_categories
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(group_category_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((gc_id, gc_name)) = cat else {
+        return Ok(None);
+    };
+    let grp: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT g.id, g.name
+         FROM public.groups g
+         INNER JOIN public.group_memberships gm ON gm.group_id = g.id
+         WHERE g.group_category_id = $1
+           AND g.workflow_state <> 'deleted'
+           AND gm.user_id = $2
+           AND gm.workflow_state = 'accepted'
+         ORDER BY g.id LIMIT 1",
+    )
+    .bind(gc_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(Some((gc_id, gc_name, grp)))
+}
+
+/// Attachment metadata for `GetStudentAssignment` `SubmissionFile` / `SubmissionDraftFile`.
+#[derive(Clone, Debug, FromRow)]
+pub struct SubFileRow {
+    pub id: i64,
+    pub display_name: Option<String>,
+    pub content_type: Option<String>,
+    pub filename: Option<String>,
+    pub size: Option<i64>,
+    pub uuid: Option<String>,
+    pub locked: Option<bool>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub thumbnail_uuid: Option<String>,
+}
+
+pub async fn student_submission_files(
+    pool: &PgPool,
+    attachment_ids: &[i64],
+) -> Result<Vec<SubFileRow>, sqlx::Error> {
+    if attachment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT a.id, a.display_name, a.content_type, a.filename, a.size, a.uuid,
+                a.locked, a.unlock_at, a.lock_at,
+                (SELECT t.uuid FROM public.thumbnails t
+                 WHERE t.parent_id = a.id ORDER BY t.id LIMIT 1) AS thumbnail_uuid
+         FROM public.attachments a
+         WHERE a.id = ANY($1) AND a.file_state <> 'deleted'",
+    )
+    .bind(attachment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `QuizSubmission#completed?` (`workflow_state IN ('complete', 'pending_review')`).
+pub async fn quiz_submission_completed(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let ws: Option<String> = sqlx::query_scalar(
+        "SELECT workflow_state FROM public.quiz_submissions
+         WHERE submission_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(matches!(ws.as_deref(), Some("complete" | "pending_review")))
+}
+
+/// `User#short_name` (`COALESCE(short_name, name)`) for `proxySubmitter`.
+pub async fn user_short_name(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT COALESCE(short_name, name) FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Active `MediaObject` and its `MediaTrack` rows by `media_id`.
+#[derive(Clone, Debug, FromRow)]
+pub struct MediaObjectBasicRow {
+    pub id: i64,
+    pub media_type: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct MediaTrackBasicRow {
+    pub id: i64,
+    pub locale: Option<String>,
+    pub content: Option<String>,
+    pub kind: Option<String>,
+}
+
+pub async fn media_object_with_tracks(
+    pool: &PgPool,
+    media_id: &str,
+) -> Result<Option<(MediaObjectBasicRow, Vec<MediaTrackBasicRow>)>, sqlx::Error> {
+    let mo: Option<MediaObjectBasicRow> = sqlx::query_as(
+        "SELECT id, media_type, title FROM public.media_objects
+         WHERE media_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(media_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(mo) = mo else {
+        return Ok(None);
+    };
+    let tracks: Vec<MediaTrackBasicRow> = sqlx::query_as(
+        "SELECT id, locale, content, kind FROM public.media_tracks
+         WHERE media_object_id = $1 ORDER BY id",
+    )
+    .bind(mo.id)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some((mo, tracks)))
+}
+
+/// `SubmissionDraft` row for `(submission_id, submission_attempt)`.
+#[derive(Clone, Debug, FromRow)]
+pub struct SubDraftRow {
+    pub id: i64,
+    pub active_submission_type: Option<String>,
+    pub body: Option<String>,
+    pub url: Option<String>,
+    pub media_object_id: Option<String>,
+    pub context_external_tool_id: Option<i64>,
+    pub lti_launch_url: Option<String>,
+    pub resource_link_lookup_uuid: Option<String>,
+}
+
+pub async fn submission_draft_for_attempt(
+    pool: &PgPool,
+    submission_id: i64,
+    submission_attempt: i32,
+) -> Result<Option<(SubDraftRow, Vec<i64>, Option<(i64, Option<String>, Option<String>, Option<String>)>)>, sqlx::Error> {
+    let draft: Option<SubDraftRow> = sqlx::query_as(
+        "SELECT id, active_submission_type, body, url, media_object_id,
+                context_external_tool_id, lti_launch_url,
+                resource_link_lookup_uuid::text AS resource_link_lookup_uuid
+         FROM public.submission_drafts
+         WHERE submission_id = $1 AND submission_attempt = $2
+         ORDER BY id LIMIT 1",
+    )
+    .bind(submission_id)
+    .bind(submission_attempt)
+    .fetch_optional(pool)
+    .await?;
+    let Some(draft) = draft else {
+        return Ok(None);
+    };
+    let att_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT attachment_id FROM public.submission_draft_attachments
+         WHERE submission_draft_id = $1 ORDER BY id",
+    )
+    .bind(draft.id)
+    .fetch_all(pool)
+    .await?;
+    let cet = match draft.context_external_tool_id {
+        Some(tid) => sqlx::query_as(
+            "SELECT id, description, name, settings FROM public.context_external_tools
+             WHERE id = $1 AND workflow_state <> 'deleted'",
+        )
+        .bind(tid)
+        .fetch_optional(pool)
+        .await?,
+        None => None,
+    };
+    Ok(Some((draft, att_ids, cet)))
+}
+
+/// Active `OriginalityReport` rows for a submission.
+#[derive(Clone, Debug, FromRow)]
+pub struct OriginalityReportRow {
+    pub id: i64,
+    pub attachment_id: Option<i64>,
+    pub originality_score: Option<f64>,
+    pub originality_report_url: Option<String>,
+    pub workflow_state: String,
+    pub submission_time: Option<NaiveDateTime>,
+}
+
+pub async fn submission_originality_reports(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<OriginalityReportRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, attachment_id, originality_score, originality_report_url,
+                workflow_state, submission_time
+         FROM public.originality_reports
+         WHERE submission_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY id",
+    )
+    .bind(submission_id)
     .fetch_all(pool)
     .await
 }

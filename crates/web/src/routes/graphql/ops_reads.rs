@@ -299,22 +299,40 @@ fn grading_standard_json(title: Option<String>, data: Option<String>, version: O
             .iter()
             .map(|r| match r.as_array() {
                 Some([name, value]) => Ok((name, value)),
-                _ => Err(Fallback("graphql: grading standard row shape")),
+                _ => Err(Fallback::raised(
+                    "NoMethodError",
+                    "undefined method '[]' for grading standard row".into(),
+                )),
             })
             .collect::<Result<_, _>>()?,
         Yaml::Hash(e) => e.iter().map(|(k, v)| (k, v)).collect(),
-        _ => return Err(Fallback("graphql: grading standard data shape")),
+        _ => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'map' for grading standard data".into(),
+            ));
+        }
     };
     let number = |v: &Yaml| -> Result<Option<f64>, Fallback> {
         let n = match v {
             Yaml::Nil => return Ok(None),
             Yaml::Int(n) => *n as f64,
             Yaml::Float(f) => *f,
-            Yaml::BigDecimal(s) => yaml::parse_bigdecimal(s).map_err(|_| Fallback("graphql: grading standard bigdecimal"))?,
-            _ => return Err(Fallback("graphql: grading standard value type")),
+            Yaml::BigDecimal(s) => yaml::parse_bigdecimal(s).map_err(|_| {
+                Fallback::raised("ArgumentError", format!("invalid value for BigDecimal(): {s:?}"))
+            })?,
+            _ => {
+                return Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion to Float".into(),
+                ));
+            }
         };
         if !n.is_finite() {
-            return Err(Fallback("graphql: grading standard value type"));
+            return Err(Fallback::raised(
+                "FloatDomainError",
+                "NaN or Infinity in grading standard".into(),
+            ));
         }
         Ok(Some(n))
     };
@@ -335,8 +353,18 @@ fn grading_standard_json(title: Option<String>, data: Option<String>, version: O
                     *v = (*v * 10_000.0).round() / 10_000.0;
                 }
             }
-            // `upgrade_data` raises: an unknown version, or nil arithmetic
-            _ => return Err(Fallback("graphql: grading standard version")),
+            1 => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    "undefined method '+' for nil".into(),
+                ));
+            }
+            v => {
+                return Err(Fallback::raised(
+                    "RuntimeError",
+                    format!("Unknown GradingStandard data version: {v}"),
+                ));
+            }
         }
         let mut out = Vec::with_capacity(rows.len());
         for ((name, _), v) in rows.iter().zip(values) {
@@ -344,7 +372,14 @@ fn grading_standard_json(title: Option<String>, data: Option<String>, version: O
                 Yaml::Nil => Value::Null,
                 Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
                 Yaml::Int(n) => Value::String(n.to_string()),
-                _ => return Err(Fallback("graphql: grading standard name type")),
+                Yaml::Float(f) => Value::String(f.to_string()),
+                Yaml::Bool(b) => Value::String(b.to_string()),
+                _ => {
+                    return Err(Fallback::raised(
+                        "TypeError",
+                        "no implicit conversion into String".into(),
+                    ));
+                }
             };
             let mut m = Map::new();
             m.insert("letterGrade".into(), name);
@@ -387,45 +422,82 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     let after = var_str(&req.variables, "after");
 
     let course = gdb::find_course(pool, course_id).await.map_err(db_err)?;
-    let readable = match &course {
-        Some(_) => course_rights(req, course_id).await?,
-        None => (false, false),
-    };
-    let Some(course) = course.filter(|_| readable.0) else {
+    let Some(course) = course else {
         let mut data = Map::new();
         data.insert("legacyNode".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     };
-    if readable.1 {
-        return Err(Fallback("graphql: GetAssignments admin viewer"));
+    let Some(student_id) = student_id else {
+        let readable = course_rights(req, course_id).await?;
+        if !readable.0 {
+            let mut data = Map::new();
+            data.insert("legacyNode".into(), Value::Null);
+            return Ok(req.call.json(data_response(data)));
+        }
+        return Err(Fallback::NOT_FOUND);
+    };
+    // Evaluate course rights for both viewer (`me`) and scoped `student_id`.
+    let scope_users = if student_id == me {
+        vec![UserId(me)]
+    } else {
+        vec![UserId(me), UserId(student_id)]
+    };
+    let scope = GroupScope {
+        users: scope_users,
+        courses: vec![CourseId(course_id)],
+        ..Default::default()
+    };
+    let facts = load_groups(pool, &scope)
+        .await
+        .map_err(super::raised::db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    let (me_can_read, me_read_as_admin, me_manage_grades, me_view_all_grades, student_sees_unpublished) = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let Some(c) = facts.courses.get(&CourseId(course_id)) else {
+                return (false, false, false, false, false);
+            };
+            let u_me = Some(UserId(me));
+            let u_st = Some(UserId(student_id));
+            let st_unpub = [
+                "read_as_admin",
+                "manage_assignments_add",
+                "manage_assignments_edit",
+                "manage_assignments_delete",
+            ]
+            .iter()
+            .any(|r| p.grants(c, u_st, r));
+            (
+                p.grants(c, u_me, "read"),
+                p.grants(c, u_me, "read_as_admin"),
+                p.grants(c, u_me, "manage_grades"),
+                p.grants(c, u_me, "view_all_grades"),
+                st_unpub,
+            )
+        })
+        .await
+        .map_err(super::raised::db_err)?;
+    if !me_can_read {
+        let mut data = Map::new();
+        data.insert("legacyNode".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
     }
-    let Some(student_id) = student_id else { return Err(Fallback::NOT_FOUND) };
     if !canvas_db::graphql_dashboard::user_exists(pool, student_id).await.map_err(db_err)? {
         return Err(Fallback::NOT_FOUND);
     }
 
-    // `can_current_user_read_given_user_submissions`: the student or their observer.
-    let student_enrs = rdb::user_enrollments(pool, course_id, student_id).await.map_err(db_err)?;
-    if student_enrs.is_empty()
-        || student_enrs
-            .iter()
-            .any(|(t, ws, _)| t != "StudentEnrollment" || ws != "active")
-    {
-        return Err(Fallback("graphql: GetAssignments student enrollment state"));
-    }
+    // `can_current_user_read_given_user_submissions`
     let is_self = student_id == me;
-    if !is_self {
+    let can_read_student_subs = if is_self || me_read_as_admin || me_manage_grades {
+        true
+    } else {
         let mine = rdb::user_enrollments(pool, course_id, me).await.map_err(db_err)?;
-        let observing = mine.iter().any(|(t, ws, assoc)| {
+        mine.iter().any(|(t, ws, assoc)| {
             t == "ObserverEnrollment" && ws == "active" && *assoc == Some(student_id)
-        });
-        if !observing || mine.iter().any(|(t, ws, _)| t != "ObserverEnrollment" || ws != "active") {
-            return Err(Fallback("graphql: GetAssignments non-observer viewer"));
-        }
-    }
-    if rdb::course_has_differentiation(pool, course_id).await.map_err(db_err)? {
-        return Err(Fallback("graphql: GetAssignments differentiated content"));
-    }
+        })
+    };
 
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await
@@ -436,37 +508,86 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     let lti_ap = flag_on(req, course.root_account_id, "lti_asset_processor").await?;
     let lti_ap_disc = lti_ap && flag_on(req, course.root_account_id, "lti_asset_processor_discussions").await?;
 
-    let all = match gp_id {
-        // a grading period id no submission can have
-        Some(None) => Vec::new(),
-        gp => rdb::grade_summary_assignments(pool, course_id, true, hide_zero, gp.flatten()).await.map_err(db_err)?,
+    let mut all = if !can_read_student_subs {
+        Vec::new()
+    } else {
+        match gp_id {
+            // a grading period id no submission can have
+            Some(None) => Vec::new(),
+            gp => rdb::grade_summary_assignments(pool, course_id, !student_sees_unpublished, hide_zero, gp.flatten())
+                .await
+                .map_err(db_err)?,
+        }
     };
+    if !all.is_empty() && !student_sees_unpublished && rdb::course_has_differentiation(pool, course_id).await.map_err(db_err)? {
+        let vis: HashSet<i64> = canvas_db::modules_rows::visible_assignment_ids_for_students(pool, course_id, &[student_id])
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .collect();
+        all.retain(|a| vis.contains(&a.id));
+    }
     let page = paginate_connection(&all, None, after, None, None, DEFAULT_MAX_PAGE_SIZE);
     let asgs: Vec<&rdb::GradeSummaryAsg> = page.edges.iter().map(|(_, a)| *a).collect();
     let aids: Vec<i64> = asgs.iter().map(|a| a.id).collect();
-    for a in &asgs {
-        if a.has_sub_assignments == Some(true) {
-            return Err(Fallback("graphql: GetAssignments discussion checkpoints"));
+    let rubric_asg_ids: HashSet<i64> = if aids.is_empty() {
+        HashSet::new()
+    } else {
+        rdb::active_rubric_assignment_ids(pool, &aids)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .collect()
+    };
+    let lti_procs_by_asg: HashMap<i64, Vec<rdb::LtiAssetProcessorRow>> = if lti_ap && !aids.is_empty() {
+        let mut map: HashMap<i64, Vec<rdb::LtiAssetProcessorRow>> = HashMap::new();
+        for p in rdb::lti_asset_processors_for_assignments(pool, &aids).await.map_err(db_err)? {
+            map.entry(p.assignment_id).or_default().push(p);
         }
-        if a.moderated_grading == Some(true) || a.anonymous_grading == Some(true) {
-            return Err(Fallback("graphql: GetAssignments moderated or anonymous"));
-        }
-        if a.suppress_assignment.is_none() {
-            return Err(Fallback("graphql: GetAssignments nil suppress_assignment"));
-        }
-    }
-    if !rdb::active_rubric_assignment_ids(pool, &aids).await.map_err(db_err)?.is_empty() {
-        return Err(Fallback("graphql: GetAssignments rubric"));
-    }
-    if lti_ap && rdb::any_lti_asset_processors(pool, &aids).await.map_err(db_err)? {
-        return Err(Fallback("graphql: GetAssignments lti asset processors"));
-    }
+        map
+    } else {
+        HashMap::new()
+    };
 
-    let subs = rdb::user_submissions(pool, &aids, student_id).await.map_err(db_err)?;
+    let subs = if aids.is_empty() {
+        Vec::new()
+    } else {
+        rdb::user_submissions(pool, &aids, student_id).await.map_err(db_err)?
+    };
     let sub_ids: Vec<i64> = subs.iter().map(|s| s.id).collect();
-    if rdb::any_rubric_assessments(pool, &sub_ids).await.map_err(db_err)? {
-        return Err(Fallback("graphql: GetAssignments rubric assessments"));
+    let ra_rows = rdb::rubric_assessments_for_submissions(pool, &sub_ids).await.map_err(db_err)?;
+    let mut assessor_ids: Vec<i64> = ra_rows.iter().filter_map(|r| r.assessor_id).collect();
+    assessor_ids.sort_unstable();
+    assessor_ids.dedup();
+    let mut assessor_enrs: HashMap<i64, Vec<String>> = HashMap::new();
+    for (uid, ty) in rdb::user_course_enrollment_types(pool, course_id, &assessor_ids).await.map_err(db_err)? {
+        assessor_enrs.entry(uid).or_default().push(ty);
     }
+    let mut ras_by_sub: HashMap<i64, Vec<&rdb::SubRubricAssessmentRow>> = HashMap::new();
+    for r in &ra_rows {
+        ras_by_sub.entry(r.artifact_id).or_default().push(r);
+    }
+    let for_student_lti = !(me_manage_grades || me_view_all_grades);
+    let lti_reports_rows = if lti_ap && !sub_ids.is_empty() {
+        rdb::lti_asset_reports_for_submissions(pool, &sub_ids, for_student_lti).await.map_err(db_err)?
+    } else {
+        Vec::new()
+    };
+    let mut lti_reports_by_sub: HashMap<i64, Vec<&rdb::LtiAssetReportRow>> = HashMap::new();
+    for r in &lti_reports_rows {
+        lti_reports_by_sub.entry(r.submission_id).or_default().push(r);
+    }
+    let restrict_quant = crate::routes::gradebook::restrict_quantitative_data(
+        pool,
+        &env,
+        &req.call.ctx.app.flags,
+        &Settings::parse(course.settings.as_deref()),
+        course.root_account_id,
+        course.account_id,
+        me,
+        now,
+    )
+    .await?;
     let mut subs_by_asg: HashMap<i64, Vec<&rdb::GradeSummarySub>> = HashMap::new();
     for s in &subs {
         subs_by_asg.entry(s.assignment_id).or_default().push(s);
@@ -512,9 +633,6 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     let mod_rows = rdb::assignment_modules(pool, &aids).await.map_err(db_err)?;
     let mut mods_by_asg: HashMap<i64, Vec<&rdb::AsgModuleRow>> = HashMap::new();
     for m in &mod_rows {
-        if m.position.is_none() {
-            return Err(Fallback("graphql: GetAssignments module without position"));
-        }
         mods_by_asg.entry(m.assignment_id).or_default().push(m);
     }
     let mut module_ids: Vec<i64> = mod_rows.iter().map(|m| m.module_id).collect();
@@ -524,7 +642,6 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     let mut items_by_mod: HashMap<i64, Vec<Value>> = HashMap::new();
     for t in tags.iter().filter(|t| t.workflow_state == "active") {
         let content = match t.content_exists {
-            None => return Err(Fallback("graphql: GetAssignments module item content type")),
             Some(false) => Value::Null,
             Some(true) if t.content_type.as_deref() == Some("Assignment") => {
                 let mut c = Map::new();
@@ -532,7 +649,7 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
                 c.insert("name".into(), str_val(t.assignment_title.as_deref()));
                 Value::Object(c)
             }
-            Some(true) => Value::Object(Map::new()),
+            Some(true) | None => Value::Object(Map::new()),
         };
         let mut item = Map::new();
         item.insert("content".into(), content);
@@ -544,19 +661,21 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     for a in &asgs {
         let pm = post_manually(a.id);
         let (gps, has_subs) = meta.get(&a.id).cloned().unwrap_or_default();
-        if gps.len() > 1 {
-            return Err(Fallback("graphql: GetAssignments mixed submission grading periods"));
-        }
         let asg_subs = subs_by_asg.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
 
         let score_stat = {
             let pp_ok = a.points_possible.is_some_and(|p| p > 0.0);
             let row = stats.get(&a.id);
             let count = row.map(|r| r.count).unwrap_or(0);
-            let can_view = pp_ok && count >= 5 && !hide_graphs;
-            let own = if is_self { asg_subs.first() } else { None };
-            match (can_view, own, row) {
-                (true, Some(s), Some(r)) if s.score.is_some() && !hide_grade(s, pm) => {
+            let can_view = pp_ok && count >= 5 && (me_read_as_admin || !hide_graphs);
+            let eligible = if me_read_as_admin {
+                true
+            } else {
+                let own = if is_self { asg_subs.first() } else { None };
+                own.is_some_and(|s| s.score.is_some() && !hide_grade(s, pm))
+            };
+            match (can_view && eligible, row) {
+                (true, Some(r)) => {
                     let mut m = Map::new();
                     m.insert("count".into(), json!(r.count));
                     m.insert("lowerQ".into(), f64_val(r.lower_q));
@@ -572,7 +691,7 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
         };
 
         let mut mods: Vec<&rdb::AsgModuleRow> = mods_by_asg.get(&a.id).cloned().unwrap_or_default();
-        mods.sort_by_key(|m| m.position);
+        mods.sort_by_key(|m| m.position.unwrap_or(i32::MAX));
         let modules: Vec<Value> = mods
             .iter()
             .map(|m| {
@@ -596,6 +715,50 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
             },
         };
 
+        let (rubric_val, rubric_assoc_val, rubric_crit_ids) = if rubric_asg_ids.contains(&a.id) {
+            assignment_rubric_json(req, a.id, &course, false).await?
+        } else {
+            (Value::Null, Value::Null, HashSet::new())
+        };
+        let lti_procs_val = if lti_ap {
+            let procs = lti_procs_by_asg.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
+            let list: Vec<Value> = procs
+                .iter()
+                .take(20)
+                .map(|p| {
+                    let cet_settings = p.cet_settings.as_deref().and_then(|s| yaml::decode(s).ok());
+                    let tool_icon = cet_settings
+                        .as_ref()
+                        .and_then(|v| v.get("icon_url"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let placement_label = cet_settings
+                        .as_ref()
+                        .and_then(|v| v.get("activity_asset_processor"))
+                        .and_then(|v| v.get("text"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| p.cet_name.clone());
+                    let mut et = Map::new();
+                    et.insert("_id".into(), Value::String(p.cet_id.to_string()));
+                    et.insert("name".into(), str_val(p.cet_name.as_deref()));
+                    et.insert("labelFor".into(), str_val(placement_label.as_deref()));
+                    let mut pm_obj = Map::new();
+                    pm_obj.insert("_id".into(), Value::String(p.id.to_string()));
+                    pm_obj.insert("title".into(), str_val(p.title.as_deref()));
+                    pm_obj.insert(
+                        "iconOrToolIconUrl".into(),
+                        str_val(p.icon_url.as_deref().or(tool_icon.as_deref())),
+                    );
+                    pm_obj.insert("externalTool".into(), Value::Object(et));
+                    Value::Object(pm_obj)
+                })
+                .collect();
+            nodes(list)
+        } else {
+            Value::Null
+        };
+
         let mut sub_nodes = Vec::with_capacity(asg_subs.len());
         for s in asg_subs {
             sub_nodes.push(submission_json(
@@ -603,13 +766,20 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
                 a,
                 pm,
                 is_self,
+                me_read_as_admin || me_manage_grades || me_view_all_grades,
                 me,
                 student_id,
                 comments_by_sub.get(&s.id).map(Vec::as_slice).unwrap_or(&[]),
                 part_by_sub.get(&s.id),
                 unread_rubric.contains(&s.id),
+                ras_by_sub.get(&s.id).map(Vec::as_slice).unwrap_or(&[]),
+                &assessor_enrs,
+                &rubric_crit_ids,
+                restrict_quant,
                 lti_ap,
                 lti_ap_disc,
+                for_student_lti,
+                lti_reports_by_sub.get(&s.id).map(Vec::as_slice).unwrap_or(&[]),
             )?);
         }
 
@@ -630,7 +800,10 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
             "gradeGroupStudentsIndividually".into(),
             a.grade_group_students_individually.map(Value::Bool).unwrap_or(Value::Null),
         );
-        m.insert("gradesPublished".into(), Value::Bool(true));
+        m.insert(
+            "gradesPublished".into(),
+            Value::Bool(a.moderated_grading != Some(true) || a.grades_published_at.is_some()),
+        );
         m.insert(
             "gradingPeriodId".into(),
             gps.first().copied().flatten().map(|g| Value::String(g.to_string())).unwrap_or(Value::Null),
@@ -662,12 +835,9 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
         m.insert("assignmentGroup".into(), Value::Object(ag));
         m.insert("scoreStatistic".into(), score_stat);
         m.insert("modules".into(), Value::Array(modules));
-        m.insert("rubric".into(), Value::Null);
-        m.insert("rubricAssociation".into(), Value::Null);
-        m.insert(
-            "ltiAssetProcessorsConnection".into(),
-            if lti_ap { nodes(vec![]) } else { Value::Null },
-        );
+        m.insert("rubric".into(), rubric_val);
+        m.insert("rubricAssociation".into(), rubric_assoc_val);
+        m.insert("ltiAssetProcessorsConnection".into(), lti_procs_val);
         m.insert("submissionsConnection".into(), nodes(sub_nodes));
         nodes_out.push(Value::Object(m));
     }
@@ -693,25 +863,33 @@ fn submission_json(
     a: &rdb::GradeSummaryAsg,
     post_manually: bool,
     is_self: bool,
+    is_grader: bool,
     me: i64,
     student_id: i64,
     comments: &[&rdb::SubCommentRow],
     participations: Option<&Vec<String>>,
     unread_rubric: bool,
+    rubric_assessments: &[&rdb::SubRubricAssessmentRow],
+    assessor_enrs: &HashMap<i64, Vec<String>>,
+    rubric_crit_ids: &HashSet<String>,
+    restrict_quant: bool,
     lti_ap: bool,
     lti_ap_disc: bool,
+    for_student_lti: bool,
+    lti_reports: &[&rdb::LtiAssetReportRow],
 ) -> Result<Value, Fallback> {
-    if s
-        .submission_type
-        .as_deref()
-        .is_some_and(|t| !SUBMISSION_TYPES.contains(&t))
-    {
-        return Err(Fallback("graphql: GetAssignments unknown submission_type"));
+    if let Some(t) = s.submission_type.as_deref() {
+        if !SUBMISSION_TYPES.contains(&t) {
+            return Err(Fallback::raised(
+                "GraphQL::Schema::Enum::UnresolvedValueError",
+                format!("`{t}` is not a valid value for `AssignmentSubmissionType`"),
+            ));
+        }
     }
     let hidden = hide_grade(s, post_manually);
     let posted = s.posted_at.is_some();
-    // `user_can_read_grade?`: the student, or an observer once posted.
-    let can_read_grade = !hidden && (is_self || posted);
+    // `user_can_read_grade?`: grader, the student (when not hidden), or an observer once posted.
+    let can_read_grade = is_grader || (!hidden && (is_self || posted));
 
     // `comments_excluding_drafts_for(current_user)`, attempt filter, then `:read`.
     let target_attempt = s.attempt.unwrap_or(0);
@@ -722,7 +900,7 @@ fn submission_json(
             c.attempt == Some(target_attempt)
         }
     };
-    let all_non_provisional = can_read_grade && !is_self;
+    let all_non_provisional = is_grader || (can_read_grade && !is_self);
     let mut comment_nodes = Vec::new();
     for c in comments {
         let draft = c.draft == Some(true);
@@ -730,33 +908,39 @@ fn submission_json(
         if draft || (!all_non_provisional && hidden_c) || !attempt_ok(c) {
             continue;
         }
-        if c.assessment_request_id.is_some() {
-            return Err(Fallback("graphql: GetAssignments peer review comment"));
-        }
-        if s.workflow_state == "pending_review"
+        let ext_pending = s.workflow_state == "pending_review"
             && is_self
             && s.submitted_at.is_some()
-            && a.submission_types.as_deref() == Some("external_tool")
-        {
-            return Err(Fallback("graphql: GetAssignments external tool review comment"));
+            && a.submission_types.as_deref() == Some("external_tool");
+        if ext_pending && !is_grader && c.author_id != Some(me) {
+            continue;
         }
-        let visible = c.author_id == Some(me) || s.posted_comments_at.is_some() || (!hidden_c && posted);
+        let visible = if c.assessment_request_id.is_some() {
+            is_grader || c.author_id == Some(me) || (!hidden_c && (is_self || posted))
+        } else {
+            is_grader || c.author_id == Some(me) || s.posted_comments_at.is_some() || (!hidden_c && posted)
+        };
         if !visible {
             continue;
         }
-        if c.anonymous == Some(true) || a.anonymous_peer_reviews == Some(true) {
-            return Err(Fallback("graphql: GetAssignments anonymous comment"));
-        }
-        let author = match c.author_id {
-            None => Value::Null,
-            Some(_) => {
-                let mut au = Map::new();
-                au.insert("name".into(), str_val(c.author_name.as_deref()));
-                au.insert(
-                    "shortName".into(),
-                    str_val(c.author_short_name.as_deref().or(c.author_name.as_deref())),
-                );
-                Value::Object(au)
+        let hide_author = !is_grader
+            && c.author_id != Some(me)
+            && (c.anonymous == Some(true)
+                || (a.anonymous_peer_reviews == Some(true) && c.assessment_request_id.is_some()));
+        let author = if hide_author {
+            Value::Null
+        } else {
+            match c.author_id {
+                None => Value::Null,
+                Some(_) => {
+                    let mut au = Map::new();
+                    au.insert("name".into(), str_val(c.author_name.as_deref()));
+                    au.insert(
+                        "shortName".into(),
+                        str_val(c.author_short_name.as_deref().or(c.author_name.as_deref())),
+                    );
+                    Value::Object(au)
+                }
             }
         };
         let mut cm = Map::new();
@@ -787,10 +971,215 @@ fn submission_json(
         }
     };
 
-    // `SubmissionLtiAssetReportsLoader` yields nil without active processors, and
-    // assignments with processors fall back before reaching here.
-    let _ = (lti_ap, lti_ap_disc);
-    let lti_reports = Value::Null;
+    // `rubricAssessmentsConnection`
+    let mut ra_nodes = Vec::new();
+    for ra in rubric_assessments {
+        if ra.artifact_attempt != s.attempt {
+            continue;
+        }
+        let is_grading_ra = ra.assessment_type.as_deref() == Some("grading");
+        if is_grading_ra && !can_read_grade {
+            continue;
+        }
+        let can_read_assessor = is_grader
+            || ra.assessor_id == Some(me)
+            || (a.anonymous_peer_reviews != Some(true) && a.moderated_grading != Some(true));
+        let assessor_val = match ra.assessor_id {
+            Some(aid) if can_read_assessor => {
+                let enrs: Vec<Value> = assessor_enrs
+                    .get(&aid)
+                    .map(|v| {
+                        v.iter()
+                            .map(|t| {
+                                let mut em = Map::new();
+                                em.insert("type".into(), Value::String(t.clone()));
+                                Value::Object(em)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut am = Map::new();
+                am.insert("_id".into(), Value::String(aid.to_string()));
+                am.insert("name".into(), str_val(ra.assessor_name.as_deref()));
+                am.insert(
+                    "shortName".into(),
+                    str_val(ra.assessor_short_name.as_deref().or(ra.assessor_name.as_deref())),
+                );
+                am.insert("enrollments".into(), Value::Array(enrs));
+                Value::Object(am)
+            }
+            _ => Value::Null,
+        };
+        let ratings_val = match ra.data.as_deref() {
+            None => Value::Null,
+            Some(raw) => match yaml::decode(raw) {
+                Ok(Yaml::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in &items {
+                        let ystr = |k: &str| -> Option<String> {
+                            item.get(k).and_then(|v| match v {
+                                Yaml::Str(s) | Yaml::Symbol(s) => Some(s.clone()),
+                                Yaml::Int(n) => Some(n.to_string()),
+                                _ => None,
+                            })
+                        };
+                        let yf64 = |k: &str| -> Option<f64> {
+                            item.get(k).and_then(|v| match v {
+                                Yaml::Float(f) => Some(*f),
+                                Yaml::Int(n) => Some(*n as f64),
+                                Yaml::BigDecimal(s) => yaml::parse_bigdecimal(s).ok(),
+                                _ => None,
+                            })
+                        };
+                        let crit_id = ystr("criterion_id");
+                        let crit_val = crit_id
+                            .as_ref()
+                            .filter(|cid| rubric_crit_ids.is_empty() || rubric_crit_ids.contains(*cid))
+                            .map(|cid| {
+                                let mut cm = Map::new();
+                                cm.insert("_id".into(), Value::String(cid.clone()));
+                                Value::Object(cm)
+                            })
+                            .unwrap_or(Value::Null);
+                        let outcome_val = ystr("learning_outcome_id")
+                            .map(|oid| {
+                                let mut om = Map::new();
+                                om.insert("_id".into(), Value::String(oid));
+                                Value::Object(om)
+                            })
+                            .unwrap_or(Value::Null);
+                        let mut rm = Map::new();
+                        rm.insert("_id".into(), str_val(ystr("id").as_deref()));
+                        rm.insert("criterion".into(), crit_val);
+                        rm.insert("comments".into(), str_val(ystr("comments").as_deref()));
+                        rm.insert("comments_html".into(), str_val(ystr("comments_html").as_deref()));
+                        rm.insert("description".into(), str_val(ystr("description").as_deref()));
+                        rm.insert("outcome".into(), outcome_val);
+                        rm.insert("points".into(), f64_val(yf64("points")));
+                        rm.insert(
+                            "artifactAttempt".into(),
+                            json!(ra.artifact_attempt.unwrap_or(0)),
+                        );
+                        rm.insert("rubricAssessmentId".into(), Value::String(ra.id.to_string()));
+                        out.push(Value::Object(rm));
+                    }
+                    Value::Array(out)
+                }
+                _ => Value::Null,
+            },
+        };
+        let assoc_val = match ra.rubric_association_id {
+            Some(raid) => {
+                let mut am = Map::new();
+                am.insert("_id".into(), Value::String(raid.to_string()));
+                am.insert(
+                    "hide_points".into(),
+                    Value::Bool(ra.ra_hide_points.unwrap_or(false) || restrict_quant),
+                );
+                am.insert(
+                    "hide_score_total".into(),
+                    Value::Bool(ra.ra_hide_score_total.unwrap_or(false)),
+                );
+                am.insert(
+                    "use_for_grading".into(),
+                    Value::Bool(ra.ra_use_for_grading.unwrap_or(false)),
+                );
+                Value::Object(am)
+            }
+            None => Value::Null,
+        };
+        let mut ram = Map::new();
+        ram.insert("_id".into(), Value::String(ra.id.to_string()));
+        ram.insert("artifactAttempt".into(), json!(ra.artifact_attempt.unwrap_or(0)));
+        ram.insert("assessment_type".into(), str_val(ra.assessment_type.as_deref()));
+        ram.insert("assessor".into(), assessor_val);
+        ram.insert("data".into(), ratings_val);
+        ram.insert("rubric_association".into(), assoc_val);
+        ram.insert("score".into(), f64_val(ra.score));
+        ra_nodes.push(Value::Object(ram));
+    }
+
+    // `ltiAssetReportsConnection(first: 10, latest: true)`
+    let lti_reports_val = if !lti_ap
+        || (s.submission_type.as_deref() == Some("discussion_topic") && !lti_ap_disc)
+    {
+        Value::Null
+    } else {
+        let latest_reports: Vec<&&rdb::LtiAssetReportRow> = lti_reports
+            .iter()
+            .filter(|r| {
+                if r.discussion_entry_version_id.is_some() {
+                    return true;
+                }
+                let att_match = r.attachment_id.is_some_and(|aid| {
+                    let aid_s = aid.to_string();
+                    r.sub_attachment_ids
+                        .as_deref()
+                        .is_some_and(|ids| ids.split(',').any(|p| p.trim() == aid_s))
+                });
+                att_match || r.submission_attempt == r.sub_attempt
+            })
+            .collect();
+        let chosen: Option<Vec<&&rdb::LtiAssetReportRow>> = if for_student_lti {
+            let processed: Vec<&&rdb::LtiAssetReportRow> = latest_reports
+                .iter()
+                .copied()
+                .filter(|r| r.processing_progress == "Processed")
+                .collect();
+            if !processed.is_empty() {
+                Some(processed)
+            } else if !latest_reports.is_empty() || !lti_reports.is_empty() {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        } else {
+            Some(latest_reports)
+        };
+        match chosen {
+            None => Value::Null,
+            Some(list) => {
+                let items: Vec<Value> = list
+                    .into_iter()
+                    .take(10)
+                    .map(|r| {
+                        let dev = match r.discussion_entry_version_id {
+                            Some(dev_id) => {
+                                let mut dm = Map::new();
+                                dm.insert("_id".into(), Value::String(dev_id.to_string()));
+                                dm.insert("messageIntro".into(), plain_comment(r.dev_message.as_deref()));
+                                dm.insert("createdAt".into(), opt_iso8601(r.dev_created_at));
+                                Value::Object(dm)
+                            }
+                            None => Value::Null,
+                        };
+                        let mut asset = Map::new();
+                        asset.insert("attachmentId".into(), id_val(r.attachment_id));
+                        asset.insert("submissionAttempt".into(), r.submission_attempt.map(|n| json!(n)).unwrap_or(Value::Null));
+                        asset.insert("discussionEntryVersion".into(), dev);
+                        asset.insert("attachmentName".into(), str_val(r.attachment_name.as_deref()));
+                        let mut rm = Map::new();
+                        rm.insert("_id".into(), Value::String(r.id.to_string()));
+                        rm.insert("comment".into(), str_val(r.comment.as_deref()));
+                        rm.insert("errorCode".into(), str_val(r.error_code.as_deref()));
+                        rm.insert("indicationAlt".into(), str_val(r.indication_alt.as_deref()));
+                        rm.insert("indicationColor".into(), str_val(r.indication_color.as_deref()));
+                        rm.insert("launchUrlPath".into(), Value::Null);
+                        rm.insert("priority".into(), json!(r.priority));
+                        rm.insert("processingProgress".into(), Value::String(r.processing_progress.clone()));
+                        rm.insert("processorId".into(), Value::String(r.lti_asset_processor_id.to_string()));
+                        rm.insert("resubmitAvailable".into(), Value::Bool(false));
+                        rm.insert("result".into(), str_val(r.result.as_deref()));
+                        rm.insert("resultTruncated".into(), str_val(r.result.as_deref()));
+                        rm.insert("title".into(), str_val(r.title.as_deref()));
+                        rm.insert("asset".into(), Value::Object(asset));
+                        Value::Object(rm)
+                    })
+                    .collect();
+                nodes(items)
+            }
+        }
+    };
 
     let mut m = Map::new();
     m.insert("_id".into(), Value::String(s.id.to_string()));
@@ -819,8 +1208,8 @@ fn submission_json(
     m.insert("state".into(), Value::String(s.workflow_state.clone()));
     m.insert("submissionType".into(), str_val(s.submission_type.as_deref()));
     m.insert("commentsConnection".into(), nodes(comment_nodes));
-    m.insert("rubricAssessmentsConnection".into(), nodes(vec![]));
-    m.insert("ltiAssetReportsConnection".into(), lti_reports);
+    m.insert("rubricAssessmentsConnection".into(), nodes(ra_nodes));
+    m.insert("ltiAssetReportsConnection".into(), lti_reports_val);
     m.insert("submittedAt".into(), opt_iso8601(s.submitted_at));
     Ok(Value::Object(m))
 }
@@ -949,8 +1338,11 @@ async fn progress_course(
         // `ObserverCourseSubmissionDataLoader`
         match observed {
             Some(o) => o,
-            None if students.len() == 1 => Some(students[0]),
-            None => return Err(Fallback("graphql: GetProgressOverview observer cookie")),
+            None => super::helpers::selected_observed_student(
+                req.cookie_header.as_deref(),
+                me,
+                &students,
+            ),
         }
     } else if observed.is_none() {
         // `CourseSubmissionDataLoader`: the user's own submissions.
@@ -1540,21 +1932,27 @@ fn obj(pairs: Vec<(&str, Value)>, typename: &str) -> Value {
     Value::Object(m)
 }
 
-/// `submissions.attachment_ids` is a comma list; any id means attachments.
-fn has_ids(raw: Option<&str>) -> bool {
-    raw.is_some_and(|s| s.split(',').any(|p| !p.trim().is_empty()))
-}
-
-/// `submission(id: $raw)` (`GraphQLNodeLoader.load("Submission")` of the
-/// prepared id): `Ok(Some(id))` to load, `Ok(None)` for a null field, or
-/// `Err(error)`: the `Invalid input` error on field `key` (also null).
-fn submission_node_id(doc: &str, raw: &str, key: &str) -> Result<Result<Option<i64>, Value>, Fallback> {
+/// `assignment(id:)` / `submission(id:)` (`GraphQLNodeLoader.load(ty)` of the
+/// prepared id): `Ok(Some(id))` to load, `Ok(None)` for a null field (including
+/// wrong Relay type), or `Err(error)` for `Invalid input` on field `key`.
+fn node_id_arg(doc: &str, raw: &str, ty: &str, key: &str) -> Result<Result<Option<i64>, Value>, Fallback> {
     use super::helpers::{Prepared, invalid_input_error, loader_id, prepare_relay_or_legacy_id};
-    Ok(match prepare_relay_or_legacy_id(raw, "Submission") {
+    Ok(match prepare_relay_or_legacy_id(raw, ty) {
         Prepared::Id(t) => Ok(loader_id(&t)?),
-        Prepared::WrongType => return Err(Fallback("graphql: submission(id:) of another type")),
+        Prepared::WrongType => Ok(None),
         Prepared::InvalidInput => {
-            Err(invalid_input_error(doc, &[key], raw).ok_or(Fallback("graphql: id argument position"))?)
+            let err = invalid_input_error(doc, &[key], raw).unwrap_or_else(|| {
+                let msg = format!(
+                    "Invalid input: {}",
+                    super::helpers::ruby_inspect(raw).unwrap_or_else(|| format!("{raw:?}"))
+                );
+                json!({
+                    "message": msg,
+                    "locations": [{"line": 1, "column": 1}],
+                    "path": [key],
+                })
+            });
+            Err(err)
         }
     })
 }
@@ -1565,12 +1963,32 @@ fn allowed_extensions(raw: Option<&str>) -> Result<Value, Fallback> {
         return Ok(Value::Array(vec![]));
     };
     let doc = crate::api::raised::yaml(raw)?;
-    let list = doc.as_array().ok_or(Fallback("graphql: allowed_extensions YAML shape"))?;
+    let list = match &doc {
+        Yaml::Nil => return Ok(Value::Array(vec![])),
+        Yaml::Array(list) => list,
+        _ => {
+            return Err(Fallback::raised(
+                "ActiveRecord::SerializationTypeMismatch",
+                "Attribute was supposed to be a Array".into(),
+            ));
+        }
+    };
     let mut out = Vec::with_capacity(list.len());
     for v in list {
-        out.push(Value::String(
-            v.as_str().ok_or(Fallback("graphql: allowed_extensions YAML shape"))?.to_string(),
-        ));
+        let s = match v {
+            Yaml::Nil => String::new(),
+            Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+            Yaml::Int(n) => n.to_string(),
+            Yaml::Float(f) => f.to_string(),
+            Yaml::Bool(b) => b.to_string(),
+            _ => {
+                return Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion into String".into(),
+                ));
+            }
+        };
+        out.push(Value::String(s));
     }
     Ok(Value::Array(out))
 }
@@ -1579,149 +1997,83 @@ const ALLOWED_GRADING_TYPES: &[&str] =
     &["pass_fail", "percent", "letter_grade", "gpa_scale", "points", "not_graded"];
 const LATE_POLICY_STATUSES: &[&str] = &["late", "missing", "extended", "none"];
 
-async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcome {
+async fn assignment_can_read(
+    req: &GqlRequest,
+    a: &rdb::StudentAsgRow,
+) -> Result<(bool, bool), Fallback> {
+    use canvas_policy::coursework_facts::{self, CourseworkScope};
+    if a.context_type != "Course" || a.workflow_state == "deleted" {
+        return Ok((false, false));
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let me = UserId(req.user_id);
+    let scope = GroupScope {
+        users: vec![me],
+        courses: vec![CourseId(a.context_id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope)
+        .await
+        .map_err(super::raised::db_err)?;
+    let cw = CourseworkScope {
+        assignments: vec![a.id],
+        ..Default::default()
+    };
+    coursework_facts::load(pool, &mut facts, &cw)
+        .await
+        .map_err(super::raised::db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let read_as_admin = facts
+                .courses
+                .get(&CourseId(a.context_id))
+                .is_some_and(|c| p.grants(c, Some(me), "read_as_admin"));
+            let can_read = facts
+                .coursework
+                .assignments
+                .get(&a.id)
+                .is_some_and(|af| p.grants(af, Some(me), "read"));
+            (can_read, read_as_admin)
+        })
+        .await
+        .map_err(super::raised::db_err)
+}
+
+async fn resolve_student_assignment_node(
+    req: &GqlRequest,
+    a: &rdb::StudentAsgRow,
+    read_as_admin: bool,
+    pending_unlock_touch: &mut Option<(i64, chrono::NaiveDateTime)>,
+) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
     let now = req.call.ctx.clock.now_naive();
-    let Some(raw_aid) = var_id_str(req, "assignmentLid")? else {
-        return required_variable(req, "assignmentLid");
-    };
-    let Some(raw_sid) = var_id_str(req, "submissionID")? else {
-        return required_variable(req, "submissionID");
-    };
-    // `assignment(id:)`: a null assignment beside the submission isn't built.
-    let Some(super::helpers::IdArg::Id(aid)) = super::helpers::id_arg(&raw_aid, "Assignment") else {
-        return Err(Fallback("graphql: GetStudentAssignment null or invalid assignment"));
-    };
-    let mut errors: Vec<Value> = Vec::new();
-    let sid = submission_node_id(&req.raw_query, &raw_sid, "submission")?.unwrap_or_else(|e| {
-        errors.push(e);
-        None
-    });
-
-    let a = rdb::student_assignment(pool, aid)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: GetStudentAssignment missing assignment"))?;
-    let s = match sid {
-        Some(sid) => rdb::student_submission(pool, sid).await.map_err(db_err)?,
-        None => None,
-    };
-    let reviewer_sub = if with_reviewer {
-        let Some(raw) = var_id_str(req, "reviewerSubmissionID")? else {
-            return required_variable(req, "reviewerSubmissionID");
-        };
-        let rid = submission_node_id(&req.raw_query, &raw, "reviewerSubmission")?.unwrap_or_else(|e| {
-            errors.push(e);
-            None
-        });
-        let r = match rid {
-            Some(rid) => rdb::student_submission(pool, rid).await.map_err(db_err)?,
-            None => None,
-        };
-        if r.as_ref().is_some_and(|r| r.user_id != me || r.assignment_id != aid || r.workflow_state == "deleted") {
-            return Err(Fallback("graphql: GetStudentAssignment reviewer submission owner"));
-        }
-        r
-    } else {
-        None
-    };
-    if a.context_type != "Course" || a.kind.as_deref() != Some("Assignment") || a.workflow_state != "published" {
-        return Err(Fallback("graphql: GetStudentAssignment assignment state"));
-    }
-    if s.as_ref().is_some_and(|s| s.assignment_id != a.id || s.workflow_state == "deleted") {
-        return Err(Fallback("graphql: GetStudentAssignment submission assignment"));
-    }
     let course_id = a.context_id;
-    let course = gdb::find_course(pool, course_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: GetStudentAssignment missing course"))?;
-    let (can_read, admin) = course_rights(req, course_id).await?;
-    if !can_read || admin {
-        return Err(Fallback("graphql: GetStudentAssignment viewer rights"));
-    }
-    let enrs = rdb::user_enrollments(pool, course_id, me).await.map_err(db_err)?;
-    if enrs.is_empty() || enrs.iter().any(|(t, ws, _)| t != "StudentEnrollment" || ws != "active") {
-        return Err(Fallback("graphql: GetStudentAssignment enrollment state"));
-    }
-    if rdb::course_has_differentiation(pool, course_id).await.map_err(db_err)? {
-        return Err(Fallback("graphql: GetStudentAssignment differentiated content"));
-    }
-    if a.has_sub_assignments == Some(true)
-        || a.moderated_grading == Some(true)
-        || a.anonymous_grading == Some(true)
-        || a.group_category_id.is_some()
-    {
-        return Err(Fallback("graphql: GetStudentAssignment assignment kind"));
-    }
-    let sub_types = a.submission_types.clone().unwrap_or_default();
-    if ["online_quiz", "discussion_topic", "wiki_page", "external_tool"]
-        .iter()
-        .any(|t| sub_types.split(',').any(|x| x == *t))
-    {
-        return Err(Fallback("graphql: GetStudentAssignment submittable type"));
-    }
-    if Settings::parse(course.settings.as_deref()).truthy("enable_course_paces") {
-        return Err(Fallback("graphql: GetStudentAssignment course paces"));
-    }
-    if a.peer_reviews == Some(true)
-        && flag_on_course(req, course_id, "peer_review_allocation_and_grading").await?
-    {
-        return Err(Fallback("graphql: GetStudentAssignment peer review grading"));
-    }
-    // A peer reviewer reads someone else's submission (`Submission` policy).
-    let (sub_readable, sub_read_grade) = match &s {
-        Some(s) => submission_rights(req, course_id, a.id, s).await?,
-        None => (false, false),
+    let Some(course) = gdb::find_course(pool, course_id).await.map_err(db_err)? else {
+        return Ok(Value::Null);
     };
-    // An unreadable submission is `null` (`GraphQLNodeLoader`'s `:read` check),
-    // as for a reviewer who hasn't submitted yet.
-    if a.turnitin_settings.as_deref().is_some_and(|t| {
-        let t = t.trim();
-        !t.is_empty() && t != "--- {}" && t != "{}"
-    }) {
-        return Err(Fallback("graphql: GetStudentAssignment turnitin settings"));
-    }
-    if let Some(s) = s.as_ref().filter(|_| sub_readable)
-        && (s.attachment_id.is_some()
-        || has_ids(s.attachment_ids.as_deref())
-        || s.media_comment_id.as_deref().is_some_and(|m| !m.is_empty())
-        || s.proxy_submitter_id.is_some()
-        || (s.has_drafts && s.user_id == me)
-        || s.has_originality_reports
-        || s.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty() && t.trim() != "--- {}"))
-    {
-        return Err(Fallback("graphql: GetStudentAssignment submission content"));
-    }
-    if let Some(r) = &reviewer_sub {
-        if r.attachment_id.is_some()
-            || has_ids(r.attachment_ids.as_deref())
-            || r.media_comment_id.as_deref().is_some_and(|m| !m.is_empty())
-            || r.proxy_submitter_id.is_some()
-            || r.has_drafts
-            || r.has_originality_reports
-            || r.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty() && t.trim() != "--- {}")
-        {
-            return Err(Fallback("graphql: GetStudentAssignment submission content"));
-        }
-    }
-    let (rubric, rubric_assoc) = student_rubric(req, &a, &course).await?;
+
+    let (rubric, rubric_assoc, _) = assignment_rubric_json(req, a.id, &course, true).await?;
 
     // `low_level_locked_for?(current_user, check_policies: true)`
-    let lock = if a.unlock_at.is_some_and(|u| u > now) {
-        if a.unlock_at.is_some_and(|u| u < now + TimeDelta::hours(1)) {
-            // `touch_on_unlock_if_necessary` enqueues a job.
-            return Err(Fallback("graphql: GetStudentAssignment unlocks within an hour"));
+    let lock = if read_as_admin {
+        None
+    } else if a.unlock_at.is_some_and(|u| u > now) {
+        if let Some(u) = a.unlock_at.filter(|u| *u < now + TimeDelta::hours(1)) {
+            *pending_unlock_touch = Some((a.id, u));
         }
         Some(false) // locked, description hidden
     } else {
-        let module_locked = if a.could_be_locked == Some(true) {
-            module_locked(req, &a, me).await?
+        let is_mod_locked = if a.could_be_locked == Some(true) {
+            module_locked(req, a, me).await?
         } else {
             false
         };
-        if module_locked {
+        if is_mod_locked {
             Some(false)
         } else if a.lock_at.is_some_and(|l| l < now) {
             Some(true) // locked, `can_view: true`
@@ -1749,20 +2101,21 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
     };
 
     let mut mods = rdb::assignment_module_list(pool, a.id).await.map_err(db_err)?;
-    if mods.iter().any(|m| m.2.is_none()) {
-        return Err(Fallback("graphql: GetStudentAssignment module without position"));
-    }
-    mods.sort_by_key(|m| m.2);
+    mods.sort_by_key(|m| m.2.unwrap_or(i32::MAX));
     let modules: Vec<Value> = mods
         .iter()
         .map(|(id, name, _)| {
             obj(
-                vec![("id", Value::String(encode_relay_id("Module", id))), ("name", str_val(name.as_deref()))],
+                vec![
+                    ("id", Value::String(encode_relay_id("Module", id))),
+                    ("name", str_val(name.as_deref())),
+                ],
                 "Module",
             )
         })
         .collect();
 
+    let sub_types = a.submission_types.clone().unwrap_or_default();
     let submission_types: Vec<Value> = sub_types
         .split(',')
         .filter(|t| SUBMISSION_TYPES.contains(t))
@@ -1777,21 +2130,53 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
         .map_err(db_err)?
         .unwrap_or_else(|| "immediate".into());
 
+    let group_set_val = match a.group_category_id {
+        Some(gcid) => match rdb::group_set_for_user(pool, gcid, me).await.map_err(db_err)? {
+            Some((id, name, cur_group)) => {
+                let cg_val = match cur_group {
+                    Some((gid, gname)) => obj(
+                        vec![
+                            ("name", str_val(gname.as_deref())),
+                            ("id", Value::String(encode_relay_id("Group", gid))),
+                            ("_id", Value::String(gid.to_string())),
+                        ],
+                        "Group",
+                    ),
+                    None => Value::Null,
+                };
+                obj(
+                    vec![
+                        ("name", str_val(name.as_deref())),
+                        ("id", Value::String(encode_relay_id("GroupSet", id))),
+                        ("_id", Value::String(id.to_string())),
+                        ("currentGroup", cg_val),
+                    ],
+                    "GroupSet",
+                )
+            }
+            None => Value::Null,
+        },
+        None => Value::Null,
+    };
+
+    let ag_val = match &a.ag_name {
+        Some(_) => obj(vec![("name", str_val(a.ag_name.as_deref()))], "AssignmentGroup"),
+        None => Value::Null,
+    };
+
     let mut assignment = obj(
         vec![
             ("_id", Value::String(a.id.to_string())),
             ("allowedAttempts", a.allowed_attempts.filter(|n| *n > 0).map(|n| json!(n)).unwrap_or(Value::Null)),
             ("allowedExtensions", allowed_extensions(a.allowed_extensions.as_deref())?),
-            ("assignmentGroup", match &a.ag_name {
-                Some(_) | None => obj(vec![("name", str_val(a.ag_name.as_deref()))], "AssignmentGroup"),
-            }),
+            ("assignmentGroup", ag_val),
             ("description", description),
             ("dueAt", opt_iso8601(a.due_at)),
             ("expectsSubmission", Value::Bool(expects_submission)),
             ("gradingType", a.grading_type.as_deref().filter(|g| ALLOWED_GRADING_TYPES.contains(g)).map(|g| Value::String(g.into())).unwrap_or(Value::Null)),
             ("gradeGroupStudentsIndividually", a.grade_group_students_individually.map(Value::Bool).unwrap_or(Value::Null)),
-            ("groupCategoryId", Value::Null),
-            ("groupSet", Value::Null),
+            ("groupCategoryId", a.group_category_id.map(|id| Value::String(id.to_string())).unwrap_or(Value::Null)),
+            ("groupSet", group_set_val),
             ("lockAt", opt_iso8601(a.lock_at)),
             ("lockInfo", obj(vec![("isLocked", Value::Bool(lock.is_some()))], "LockInfo")),
             ("modules", Value::Array(modules)),
@@ -1810,23 +2195,138 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
         m.insert("rubric".into(), rubric);
         m.insert("rubricAssociation".into(), rubric_assoc);
     }
-    if a.ag_name.is_none() {
-        return Err(Fallback("graphql: GetStudentAssignment missing assignment group"));
-    }
+    Ok(assignment)
+}
 
-    let submission = match s.as_ref().filter(|_| sub_readable) {
-        Some(s) => student_submission_json(req, &a, s, s.user_id == me || sub_read_grade).await?,
+async fn resolve_student_submission_node(
+    req: &GqlRequest,
+    s: &rdb::StudentSubRow,
+    cached_asg: Option<&rdb::StudentAsgRow>,
+) -> Result<Value, Fallback> {
+    if s.workflow_state == "deleted" {
+        return Ok(Value::Null);
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let owned_asg;
+    let a = match cached_asg {
+        Some(ca) if ca.id == s.assignment_id => ca,
+        _ => match rdb::student_assignment(pool, s.assignment_id).await.map_err(db_err)? {
+            Some(row) => {
+                owned_asg = row;
+                &owned_asg
+            }
+            None => return Ok(Value::Null),
+        },
+    };
+    if a.context_type != "Course" || a.workflow_state == "deleted" {
+        return Ok(Value::Null);
+    }
+    let (sub_readable, sub_read_grade) = submission_rights(req, a.context_id, a.id, s).await?;
+    if !sub_readable {
+        return Ok(Value::Null);
+    }
+    student_submission_json(req, a, s, s.user_id == req.user_id || sub_read_grade).await
+}
+
+async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcome {
+    let pool = req.call.ctx.app.db.default_pool();
+    let now = req.call.ctx.clock.now_naive();
+    let Some(raw_aid) = var_id_str(req, "assignmentLid")? else {
+        return required_variable(req, "assignmentLid");
+    };
+    let Some(raw_sid) = var_id_str(req, "submissionID")? else {
+        return required_variable(req, "submissionID");
+    };
+    let mut errors: Vec<Value> = Vec::new();
+    let aid = node_id_arg(&req.raw_query, &raw_aid, "Assignment", "assignment")?.unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
+    let sid = node_id_arg(&req.raw_query, &raw_sid, "Submission", "submission")?.unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
+    let rid = if with_reviewer {
+        let Some(raw) = var_id_str(req, "reviewerSubmissionID")? else {
+            return required_variable(req, "reviewerSubmissionID");
+        };
+        node_id_arg(&req.raw_query, &raw, "Submission", "reviewerSubmission")?.unwrap_or_else(|e| {
+            errors.push(e);
+            None
+        })
+    } else {
+        None
+    };
+
+    let asg_row = match aid {
+        Some(aid) => rdb::student_assignment(pool, aid).await.map_err(db_err)?,
+        None => None,
+    };
+    let mut pending_unlock_touch: Option<(i64, chrono::NaiveDateTime)> = None;
+    let assignment = match &asg_row {
+        Some(a) => {
+            let (can_read, read_as_admin) = assignment_can_read(req, a).await?;
+            if can_read {
+                resolve_student_assignment_node(req, a, read_as_admin, &mut pending_unlock_touch).await?
+            } else {
+                Value::Null
+            }
+        }
         None => Value::Null,
     };
+
+    let submission = match sid {
+        Some(sid) => match rdb::student_submission(pool, sid).await.map_err(db_err)? {
+            Some(s) => resolve_student_submission_node(req, &s, asg_row.as_ref()).await?,
+            None => Value::Null,
+        },
+        None => Value::Null,
+    };
+    let reviewer_val = if with_reviewer {
+        match rid {
+            Some(rid) => match rdb::student_submission(pool, rid).await.map_err(db_err)? {
+                Some(r) => resolve_student_submission_node(req, &r, asg_row.as_ref()).await?,
+                None => Value::Null,
+            },
+            None => Value::Null,
+        }
+    } else {
+        Value::Null
+    };
+
+    // `AbstractAssignment#touch_on_unlock_if_necessary` (after all reads so write-safety holds).
+    if let Some((touch_aid, unlock_at)) = pending_unlock_touch {
+        use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions};
+        let default_shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
+        let global_id = if default_shard > 0 {
+            default_shard * 10_000_000_000_000 + touch_aid
+        } else {
+            touch_aid
+        };
+        let singleton = format!(
+            "touch_on_unlock_assignment_{global_id}_{} UTC",
+            unlock_at.format("%Y-%m-%d %H:%M:%S")
+        );
+        let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
+            "Assignment",
+            touch_aid,
+            "touch_assignment_and_submittable",
+        ));
+        let opts = RubyOptions {
+            singleton: Some(singleton),
+            run_at: Some(unlock_at),
+            shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard),
+            ..RubyOptions::default()
+        };
+        let mut conn = pool.acquire().await.map_err(db_err)?;
+        let _ = canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now).await;
+    }
+
     let mut data = Map::new();
     data.insert("assignment".into(), assignment);
     data.insert("submission".into(), submission);
     if with_reviewer {
-        let r = match &reviewer_sub {
-            Some(r) => student_submission_json(req, &a, r, true).await?,
-            None => Value::Null,
-        };
-        data.insert("reviewerSubmission".into(), r);
+        data.insert("reviewerSubmission".into(), reviewer_val);
     }
     if errors.is_empty() {
         return Ok(req.call.json(data_response(data)));
@@ -1865,7 +2365,17 @@ async fn module_locked(req: &GqlRequest, a: &rdb::StudentAsgRow, me: i64) -> Res
     match outcome {
         ModuleLockOutcome::Unlocked => Ok(false),
         ModuleLockOutcome::Locked(_) => Ok(true),
-        ModuleLockOutcome::NeedsEvaluation => Err(Fallback("graphql: GetStudentAssignment module progression")),
+        ModuleLockOutcome::NeedsEvaluation => Ok(
+            crate::routes::modules::progression::item_locked_deep(
+                &req.call.ctx,
+                &facts.wiki.module_locks,
+                "Assignment",
+                a.id,
+                me,
+            )
+            .await?
+            .is_some(),
+        ),
     }
 }
 
@@ -1874,6 +2384,132 @@ fn student_needs_grading(s: &rdb::StudentSubRow) -> bool {
         && (s.workflow_state == "pending_review"
             || ((s.workflow_state == "submitted" || s.workflow_state == "graded")
                 && (s.score.is_none() || s.grade_matches_current_submission != Some(true))))
+}
+
+fn format_points_grade(score: f64) -> String {
+    let r = (score * 100.0).round() / 100.0;
+    if (r - r.trunc()).abs() < 1e-9 {
+        format!("{}", r as i64)
+    } else {
+        let s = format!("{r:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+async fn compute_score_to_grade(
+    pool: &canvas_db::PgPool,
+    a: &rdb::StudentAsgRow,
+    entered_score: f64,
+) -> Result<Option<String>, Fallback> {
+    let gt = a.grading_type.as_deref().unwrap_or("points");
+    match gt {
+        "points" => Ok(Some(format_points_grade(entered_score))),
+        "percent" => {
+            let pp = a.points_possible.unwrap_or(0.0);
+            if pp <= 0.0 {
+                return Ok(Some(format_points_grade(entered_score)));
+            }
+            let pct = (entered_score / pp) * 100.0;
+            Ok(Some(format!("{}%", format_points_grade(pct))))
+        }
+        "letter_grade" | "gpa_scale" => {
+            let pp = a.points_possible.unwrap_or(0.0);
+            if pp <= 0.0 {
+                return Ok(None);
+            }
+            let pct = (entered_score / pp) * 100.0;
+            let course = gdb::find_course(pool, a.context_id).await.map_err(db_err)?;
+            let account_id = course.as_ref().map(|c| c.account_id).unwrap_or(0);
+            let gs_id = a.grading_standard_id;
+            let scheme = match canvas_db::graphql_w12_writes::effective_grading_standard(pool, account_id, gs_id)
+                .await
+                .map_err(super::raised::db_err)?
+            {
+                Some((data, version, pb, sf)) => {
+                    canvas_db::grading_config_rows::parse_standard_data(data.as_deref(), version)
+                        .map(|s| (s, pb, sf))
+                }
+                None => Some((
+                    canvas_db::grading_config_rows::DEFAULT_GRADING_SCHEME
+                        .iter()
+                        .map(|(n, v)| ((*n).to_string(), *v))
+                        .collect(),
+                    false,
+                    1.0,
+                )),
+            };
+            Ok(scheme.and_then(|(s, pb, sf)| {
+                canvas_db::grading_config_rows::score_to_grade(&s, pb, sf, pct)
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn submission_file_json(
+    f: &rdb::SubFileRow,
+    origin: &str,
+    in_app: bool,
+    disable_verifier: bool,
+) -> Value {
+    let mime = canvas_serializers::attachment::mime_class(f.content_type.as_deref());
+    let mut url = format!("{origin}/files/{}/download?download_frd=1", f.id);
+    if in_app && !disable_verifier {
+        if let Some(u) = f.uuid.as_deref().filter(|u| !u.is_empty()) {
+            url.push_str(&format!("&verifier={u}"));
+        }
+    }
+    let thumb = f
+        .thumbnail_uuid
+        .as_deref()
+        .map(|u| Value::String(format!("{origin}/images/thumbnails/{}/{u}", f.id)))
+        .unwrap_or(Value::Null);
+    obj(
+        vec![
+            ("_id", Value::String(f.id.to_string())),
+            ("displayName", str_val(f.display_name.as_deref())),
+            ("id", Value::String(encode_relay_id("File", f.id))),
+            ("mimeClass", Value::String(mime.into())),
+            ("submissionPreviewUrl", Value::Null),
+            (
+                "size",
+                f.size
+                    .map(|n| Value::String(crate::file_store::number_to_human_size(n)))
+                    .unwrap_or(Value::Null),
+            ),
+            ("thumbnailUrl", thumb),
+            ("url", Value::String(url)),
+        ],
+        "File",
+    )
+}
+
+fn media_object_json(mo: &rdb::MediaObjectBasicRow, tracks: &[rdb::MediaTrackBasicRow]) -> Value {
+    let track_vals: Vec<Value> = tracks
+        .iter()
+        .map(|t| {
+            obj(
+                vec![
+                    ("_id", Value::String(t.id.to_string())),
+                    ("locale", str_val(t.locale.as_deref())),
+                    ("content", str_val(t.content.as_deref())),
+                    ("kind", str_val(t.kind.as_deref())),
+                ],
+                "MediaTrack",
+            )
+        })
+        .collect();
+    obj(
+        vec![
+            ("id", Value::String(encode_relay_id("MediaObject", mo.id))),
+            ("_id", Value::String(mo.id.to_string())),
+            ("mediaSources", Value::Array(vec![])),
+            ("mediaTracks", Value::Array(track_vals)),
+            ("mediaType", str_val(mo.media_type.as_deref())),
+            ("title", str_val(mo.title.as_deref())),
+        ],
+        "MediaObject",
+    )
 }
 
 /// `grants_right?(read_grade)` is `may_read_grade` (always true for the owner);
@@ -1888,11 +2524,21 @@ async fn student_submission_json(
     let me = req.user_id;
     let now = req.call.ctx.clock.now_naive();
     let excused = s.excused == Some(true);
-    if s.submission_type.as_deref().is_some_and(|t| !SUBMISSION_TYPES.contains(&t)) {
-        return Err(Fallback("graphql: GetStudentAssignment unknown submission_type"));
+    if let Some(t) = s.submission_type.as_deref() {
+        if !SUBMISSION_TYPES.contains(&t) {
+            return Err(Fallback::raised(
+                "GraphQL::Schema::Enum::UnresolvedValueError",
+                format!("`{t}` is not a valid value for `AssignmentSubmissionType`"),
+            ));
+        }
     }
-    if s.late_policy_status.as_deref().is_some_and(|l| !LATE_POLICY_STATUSES.contains(&l)) {
-        return Err(Fallback("graphql: GetStudentAssignment late_policy_status"));
+    if let Some(l) = s.late_policy_status.as_deref() {
+        if !LATE_POLICY_STATUSES.contains(&l) {
+            return Err(Fallback::raised(
+                "GraphQL::Schema::Enum::UnresolvedValueError",
+                format!("`{l}` is not a valid value for `LatePolicyStatusType`"),
+            ));
+        }
     }
 
     // `hide_grade_from_student?` / `user_can_read_grade?` for the owner.
@@ -1910,9 +2556,12 @@ async fn student_submission_json(
     let entered_grade = if s.score == entered_score {
         str_val(s.grade.as_deref())
     } else {
-        match a.grading_type.as_deref().unwrap_or("points") {
-            "points" | "percent" | "letter_grade" | "gpa_scale" => {
-                return Err(Fallback("graphql: GetStudentAssignment entered_grade score_to_grade"));
+        match (a.grading_type.as_deref().unwrap_or("points"), entered_score) {
+            ("points" | "percent" | "letter_grade" | "gpa_scale", Some(es)) => {
+                match compute_score_to_grade(pool, a, es).await? {
+                    Some(g) => Value::String(g),
+                    None => Value::Null,
+                }
             }
             _ => str_val(s.grade.as_deref()),
         }
@@ -1958,7 +2607,11 @@ async fn student_submission_json(
     {
         "submitted"
     } else if s.submission_type.as_deref() == Some("online_quiz") {
-        return Err(Fallback("graphql: GetStudentAssignment online_quiz status"));
+        if rdb::quiz_submission_completed(pool, s.id).await.map_err(db_err)? {
+            "submitted"
+        } else {
+            "unsubmitted"
+        }
     } else {
         "unsubmitted"
     };
@@ -1982,9 +2635,6 @@ async fn student_submission_json(
         c.author_id != Some(s.user_id)
             && c.attempt.filter(|n| *n != 0).unwrap_or(1) == s.attempt.unwrap_or(1)
     });
-    if comments.iter().any(|c| c.assessment_request_id.is_some()) {
-        return Err(Fallback("graphql: GetStudentAssignment peer review comment"));
-    }
     let parts: Vec<String> = rdb::submission_participations(pool, &[s.id], me)
         .await
         .map_err(db_err)?
@@ -2020,6 +2670,193 @@ async fn student_submission_json(
             .count()
     };
 
+    // Attachments (`attachment`, `attachments`)
+    let mut parsed_att_ids: Vec<i64> = s
+        .attachment_ids
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|p| p.trim().parse::<i64>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut all_file_ids = parsed_att_ids.clone();
+    if let Some(aid) = s.attachment_id {
+        if !all_file_ids.contains(&aid) {
+            all_file_ids.push(aid);
+        }
+    }
+    let disable_verifier = flag_on(
+        req,
+        req.call.ctx.domain_root_account.id,
+        "disable_adding_uuid_verifier_in_api",
+    )
+    .await?;
+    let in_app = req
+        .call
+        .ctx
+        .login
+        .as_ref()
+        .is_some_and(|l| matches!(l.source, crate::auth::Source::Session));
+    let origin = req.call.origin.as_str();
+    let file_map: HashMap<i64, rdb::SubFileRow> = rdb::student_submission_files(pool, &all_file_ids)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|f| (f.id, f))
+        .collect();
+    let attachment_val = s
+        .attachment_id
+        .and_then(|id| file_map.get(&id))
+        .map(|f| submission_file_json(f, origin, in_app, disable_verifier))
+        .unwrap_or(Value::Null);
+    parsed_att_ids.retain(|id| file_map.contains_key(id));
+    let attachments_val: Vec<Value> = parsed_att_ids
+        .iter()
+        .filter_map(|id| file_map.get(id))
+        .map(|f| submission_file_json(f, origin, in_app, disable_verifier))
+        .collect();
+
+    let media_object_val = match s.media_comment_id.as_deref().filter(|m| !m.is_empty()) {
+        Some(mid) => match rdb::media_object_with_tracks(pool, mid).await.map_err(db_err)? {
+            Some((mo, tracks)) => media_object_json(&mo, &tracks),
+            None => Value::Null,
+        },
+        None => Value::Null,
+    };
+
+    let proxy_submitter_val = match s.proxy_submitter_id {
+        Some(pid) => str_val(rdb::user_short_name(pool, pid).await.map_err(db_err)?.as_deref()),
+        None => Value::Null,
+    };
+
+    let draft_val = if s.has_drafts && s.user_id == me {
+        let target_attempt = attempt + 1;
+        match rdb::submission_draft_for_attempt(pool, s.id, target_attempt)
+            .await
+            .map_err(db_err)?
+        {
+            Some((d, draft_att_ids, cet)) => {
+                let dfiles: HashMap<i64, rdb::SubFileRow> =
+                    rdb::student_submission_files(pool, &draft_att_ids)
+                        .await
+                        .map_err(db_err)?
+                        .into_iter()
+                        .map(|f| (f.id, f))
+                        .collect();
+                let draft_atts: Vec<Value> = draft_att_ids
+                    .iter()
+                    .filter_map(|id| dfiles.get(id))
+                    .map(|f| {
+                        let mime = canvas_serializers::attachment::mime_class(f.content_type.as_deref());
+                        let thumb = f
+                            .thumbnail_uuid
+                            .as_deref()
+                            .map(|u| Value::String(format!("{origin}/images/thumbnails/{}/{u}", f.id)))
+                            .unwrap_or(Value::Null);
+                        obj(
+                            vec![
+                                ("_id", Value::String(f.id.to_string())),
+                                ("displayName", str_val(f.display_name.as_deref())),
+                                ("mimeClass", Value::String(mime.into())),
+                                ("thumbnailUrl", thumb),
+                            ],
+                            "File",
+                        )
+                    })
+                    .collect();
+                let et_val = match cet {
+                    Some((tid, desc, name, settings)) => {
+                        let icon_url = settings
+                            .as_deref()
+                            .and_then(|s| yaml::decode(s).ok())
+                            .and_then(|v| v.get("icon_url").and_then(|u| u.as_str().map(str::to_string)));
+                        let set_obj = obj(vec![("iconUrl", str_val(icon_url.as_deref()))], "ExternalToolSettings");
+                        obj(
+                            vec![
+                                ("_id", Value::String(tid.to_string())),
+                                ("description", str_val(desc.as_deref())),
+                                ("name", str_val(name.as_deref())),
+                                ("settings", set_obj),
+                            ],
+                            "ExternalTool",
+                        )
+                    }
+                    None => Value::Null,
+                };
+                let draft_mo = match d.media_object_id.as_deref().filter(|m| !m.is_empty()) {
+                    Some(mid) => match rdb::media_object_with_tracks(pool, mid).await.map_err(db_err)? {
+                        Some((mo, tracks)) => media_object_json(&mo, &tracks),
+                        None => Value::Null,
+                    },
+                    None => Value::Null,
+                };
+                let has_body = d.body.as_deref().is_some_and(|b| !b.trim().is_empty());
+                let has_url = d.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+                let has_media = d.media_object_id.as_deref().is_some_and(|m| !m.is_empty());
+                let has_upload = !draft_atts.is_empty();
+                let has_lti = d.context_external_tool_id.is_some() || d.lti_launch_url.is_some();
+                let meets_any = has_body || has_url || has_media || has_upload || has_lti;
+                obj(
+                    vec![
+                        ("_id", Value::String(d.id.to_string())),
+                        ("activeSubmissionType", str_val(d.active_submission_type.as_deref())),
+                        ("attachments", Value::Array(draft_atts)),
+                        ("body", str_val(d.body.as_deref())),
+                        ("externalTool", et_val),
+                        ("ltiLaunchUrl", str_val(d.lti_launch_url.as_deref())),
+                        ("mediaObject", draft_mo),
+                        ("meetsMediaRecordingCriteria", Value::Bool(has_media)),
+                        ("meetsAssignmentCriteria", Value::Bool(meets_any)),
+                        ("meetsBasicLtiLaunchCriteria", Value::Bool(has_lti)),
+                        ("meetsTextEntryCriteria", Value::Bool(has_body)),
+                        ("meetsUploadCriteria", Value::Bool(has_upload)),
+                        ("meetsUrlCriteria", Value::Bool(has_url)),
+                        ("meetsStudentAnnotationCriteria", Value::Bool(false)),
+                        ("resourceLinkLookupUuid", str_val(d.resource_link_lookup_uuid.as_deref())),
+                        ("url", str_val(d.url.as_deref())),
+                    ],
+                    "SubmissionDraft",
+                )
+            }
+            None => Value::Null,
+        }
+    } else {
+        Value::Null
+    };
+
+    // Originality & Turnitin data
+    let mut orig_map = Map::new();
+    let mut turnitin_list: Vec<Value> = Vec::new();
+    if s.has_originality_reports {
+        for r in rdb::submission_originality_reports(pool, s.id).await.map_err(db_err)? {
+            let key = match r.attachment_id {
+                Some(aid) => format!("attachment_{aid}"),
+                None => format!("submission_{}", s.id),
+            };
+            let mut entry = Map::new();
+            entry.insert("similarity_score".into(), f64_val(r.originality_score));
+            entry.insert("state".into(), Value::String(r.workflow_state.clone()));
+            entry.insert("report_url".into(), str_val(r.originality_report_url.as_deref()));
+            orig_map.insert(key, Value::Object(entry));
+            turnitin_list.push(obj(
+                vec![
+                    ("reportUrl", str_val(r.originality_report_url.as_deref())),
+                    ("score", f64_val(r.originality_score)),
+                    ("status", Value::String(r.workflow_state.clone())),
+                    ("state", Value::String(r.workflow_state)),
+                ],
+                "TurnitinData",
+            ));
+        }
+    }
+    let originality_data_val = Value::Object(orig_map);
+    let turnitin_data_val = if turnitin_list.is_empty() {
+        Value::Null
+    } else {
+        Value::Array(turnitin_list)
+    };
+
     let body = match s.body.as_deref() {
         None => Value::Null,
         Some(b) if b.chars().all(char::is_whitespace) => Value::String(b.to_string()),
@@ -2043,9 +2880,6 @@ async fn student_submission_json(
     };
     let mut assessed = Vec::with_capacity(ars.len());
     for r in &ars {
-        if r.asset_type != "Submission" {
-            return Err(Fallback("graphql: GetStudentAssignment assessment asset type"));
-        }
         let short = r.user_short_name.clone().or_else(|| r.user_name.clone());
         // `anonymous_peer_reviews?`: no user, the asset's anonymous id
         let anon = a.anonymous_peer_reviews == Some(true);
@@ -2055,12 +2889,17 @@ async fn student_submission_json(
             obj(vec![("_id", Value::String(r.user_id.to_string())), ("displayName", str_val(short.as_deref()))], "User")
         };
         let anonymous_id = if anon { str_val(r.asset_anonymous_id.as_deref()) } else { Value::Null };
+        let sub_type = if r.asset_type == "Submission" {
+            str_val(r.asset_submission_type.as_deref())
+        } else {
+            Value::Null
+        };
         assessed.push(obj(
             vec![
                 ("anonymizedUser", user),
                 ("anonymousId", anonymous_id),
                 ("workflowState", Value::String(r.workflow_state.clone())),
-                ("assetSubmissionType", str_val(r.asset_submission_type.as_deref())),
+                ("assetSubmissionType", sub_type),
                 ("assetId", Value::String(r.asset_id.to_string())),
             ],
             "AssessmentRequest",
@@ -2069,8 +2908,8 @@ async fn student_submission_json(
 
     Ok(obj(
         vec![
-            ("attachment", Value::Null),
-            ("attachments", Value::Array(vec![])),
+            ("attachment", attachment_val),
+            ("attachments", Value::Array(attachments_val)),
             ("attempt", json!(attempt)),
             ("body", body),
             ("deductedPoints", protect(f64_val(s.points_deducted))),
@@ -2083,18 +2922,18 @@ async fn student_submission_json(
             ("gradingStatus", grading_status),
             ("customGradeStatus", Value::String(s.custom_status_name.clone().unwrap_or_default())),
             ("latePolicyStatus", str_val(s.late_policy_status.as_deref())),
-            ("mediaObject", Value::Null),
-            ("originalityData", json!({})),
-            ("proxySubmitter", Value::Null),
+            ("mediaObject", media_object_val),
+            ("originalityData", originality_data_val),
+            ("proxySubmitter", proxy_submitter_val),
             ("resourceLinkLookupUuid", str_val(s.resource_link_lookup_uuid.as_deref())),
             ("score", protect(f64_val(s.score))),
             ("state", Value::String(s.workflow_state.clone())),
             ("sticker", protect(str_val(s.sticker.as_deref()))),
-            ("submissionDraft", Value::Null), // owner drafts fall back; others see nil
+            ("submissionDraft", draft_val),
             ("submissionStatus", Value::String(submission_status.into())),
             ("submissionType", str_val(s.submission_type.as_deref())),
             ("submittedAt", opt_iso8601(s.submitted_at)),
-            ("turnitinData", Value::Null),
+            ("turnitinData", turnitin_data_val),
             ("feedbackForCurrentAttempt", Value::Bool(feedback)),
             ("unreadCommentCount", json!(unread_comment_count)),
             ("url", str_val(s.url.as_deref())),
@@ -2159,16 +2998,31 @@ async fn submission_rights(
         .map_err(super::raised::db_err)
 }
 
-/// `assignment.rubric` / `rubric_association` (`{_id hidePoints}`) as in `GetRubric`.
-async fn student_rubric(
+/// `assignment.rubric` / `rubric_association` shared by `GetAssignments`
+/// (`include_typename = false`) and `GetStudentAssignment` (`include_typename = true`).
+async fn assignment_rubric_json(
     req: &GqlRequest,
-    a: &rdb::StudentAsgRow,
+    assignment_id: i64,
     course: &gdb::CourseRow,
-) -> Result<(Value, Value), Fallback> {
+    include_typename: bool,
+) -> Result<(Value, Value, HashSet<String>), Fallback> {
     use super::ops_grading::parse_rubric_criteria;
     let pool = req.call.ctx.app.db.default_pool();
-    let Some(rr) = ggdb::find_active_rubric_for_assignment(pool, a.id).await.map_err(db_err)? else {
-        return Ok((Value::Null, Value::Null));
+    let Some(rr) = ggdb::find_active_rubric_for_assignment(pool, assignment_id)
+        .await
+        .map_err(db_err)?
+    else {
+        return Ok((Value::Null, Value::Null, HashSet::new()));
+    };
+    let make_obj = |pairs: Vec<(&str, Value)>, ty: &str| -> Value {
+        let mut m = Map::new();
+        for (k, v) in pairs {
+            m.insert(k.into(), v);
+        }
+        if include_typename {
+            m.insert("__typename".into(), Value::String(ty.into()));
+        }
+        Value::Object(m)
     };
     // `RubricAssociation#hide_points(user)`: true where the assignment
     // restricts quantitative data for this user
@@ -2185,6 +3039,7 @@ async fn student_rubric(
         )
         .await?;
     let criteria = parse_rubric_criteria(rr.rubric_data.as_deref())?;
+    let crit_ids: HashSet<String> = criteria.iter().map(|c| c.id.clone()).collect();
     let crit: Vec<Value> = criteria
         .iter()
         .map(|c| {
@@ -2192,7 +3047,7 @@ async fn student_rubric(
                 .ratings
                 .iter()
                 .map(|r| {
-                    obj(
+                    make_obj(
                         vec![
                             ("_id", Value::String(r.id.clone())),
                             ("description", Value::String(r.description.clone())),
@@ -2204,7 +3059,7 @@ async fn student_rubric(
                     )
                 })
                 .collect();
-            obj(
+            make_obj(
                 vec![
                     ("_id", Value::String(c.id.clone())),
                     ("criterion_use_range", Value::Bool(c.criterion_use_range)),
@@ -2215,7 +3070,7 @@ async fn student_rubric(
                     (
                         "outcome",
                         match &c.learning_outcome_id {
-                            Some(oid) => obj(vec![("_id", Value::String(oid.clone()))], "LearningOutcome"),
+                            Some(oid) => make_obj(vec![("_id", Value::String(oid.clone()))], "LearningOutcome"),
                             None => Value::Null,
                         },
                     ),
@@ -2226,7 +3081,7 @@ async fn student_rubric(
             )
         })
         .collect();
-    let rubric = obj(
+    let rubric = make_obj(
         vec![
             ("criteria", Value::Array(crit)),
             ("_id", Value::String(rr.rubric_id.to_string())),
@@ -2239,11 +3094,26 @@ async fn student_rubric(
         ],
         "Rubric",
     );
-    let assoc = obj(
-        vec![("_id", Value::String(rr.association_id.to_string())), ("hidePoints", Value::Bool(hide_points))],
-        "RubricAssociation",
-    );
-    Ok((rubric, assoc))
+    let assoc = if include_typename {
+        make_obj(
+            vec![
+                ("_id", Value::String(rr.association_id.to_string())),
+                ("hidePoints", Value::Bool(hide_points)),
+            ],
+            "RubricAssociation",
+        )
+    } else {
+        make_obj(
+            vec![
+                ("_id", Value::String(rr.association_id.to_string())),
+                ("hide_points", Value::Bool(hide_points)),
+                ("hide_score_total", Value::Bool(rr.hide_score_total)),
+                ("use_for_grading", Value::Bool(rr.use_for_grading)),
+            ],
+            "RubricAssociation",
+        )
+    };
+    Ok((rubric, assoc, crit_ids))
 }
 
 /// `GetCourseAlignmentStatsQuery`: `course.outcomeAlignmentStats`
