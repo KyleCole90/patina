@@ -541,6 +541,16 @@ fn handles_any_format(path: &str) -> bool {
     media || external_content || groups_new
 }
 
+/// `ApplicationController#mobile_device?`: a `mobile` param (any value),
+/// or an iPod, iPhone, iPad or Android user agent.
+pub fn mobile_device(req: &Req) -> bool {
+    req.params.get("mobile").is_some()
+        || req.user_agent.as_deref().is_some_and(|ua| {
+            let ua = ua.to_ascii_lowercase();
+            ["ipod", "iphone", "ipad", "android"].iter().any(|m| ua.contains(m))
+        })
+}
+
 pub use layout::render;
 pub(crate) use layout::uuid_v4;
 pub(crate) use layout::json_env;

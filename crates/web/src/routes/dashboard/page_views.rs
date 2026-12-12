@@ -520,8 +520,7 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
     }
     let js_bundles = if k5 {
         css_bundles.extend(["k5_common", "k5_dashboard", "dashboard_card"]);
-        // `mobile_device?` is false: the shell hands mobile requests to Rails
-        if !shell.k5_classic_font && !shell.flag(Owner::User, "use_dyslexic_font") {
+        if !shell.k5_classic_font && !shell.flag(Owner::User, "use_dyslexic_font") && !crate::page::mobile_device(&req) {
             css_bundles.push("k5_font");
         }
         vec!["k5_dashboard", "past_global_alert"]

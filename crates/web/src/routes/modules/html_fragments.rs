@@ -1980,17 +1980,58 @@ fn render_item_menu_tools(
 }
 
 pub(super) const MODULES_KEYBOARD_NAV_HTML: &str = r#"<ul class="navigation_list" tabindex="-1">
-<li><span class="keycode">Up</span><span class="colon">:</span><span class="description">Previous Module/Item</span></li>
-<li><span class="keycode">Down</span><span class="colon">:</span><span class="description">Next Module/Item</span></li>
-<li><span class="keycode">Space</span><span class="colon">:</span><span class="description">Move Module/Item</span></li>
-<li><span class="keycode">j</span><span class="colon">:</span><span class="description">Previous Module/Item</span></li>
-<li><span class="keycode">k</span><span class="colon">:</span><span class="description">Next Module/Item</span></li>
-<li><span class="keycode">e</span><span class="colon">:</span><span class="description">Edit Module/Item</span></li>
-<li><span class="keycode">d</span><span class="colon">:</span><span class="description">Delete Current Module/Item</span></li>
-<li><span class="keycode">i</span><span class="colon">:</span><span class="description">Increase Indent</span></li>
-<li><span class="keycode">o</span><span class="colon">:</span><span class="description">Decrease Indent</span></li>
-<li><span class="keycode">n</span><span class="colon">:</span><span class="description">New Module</span></li>
-</ul>"#;
+    <li>
+      <span class="keycode">Up</span>
+      <span class="colon">:</span>
+      <span class="description">Previous Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">Down</span>
+      <span class="colon">:</span>
+      <span class="description">Next Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">Space</span>
+      <span class="colon">:</span>
+      <span class="description">Move Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">j</span>
+      <span class="colon">:</span>
+      <span class="description">Previous Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">k</span>
+      <span class="colon">:</span>
+      <span class="description">Next Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">e</span>
+      <span class="colon">:</span>
+      <span class="description">Edit Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">d</span>
+      <span class="colon">:</span>
+      <span class="description">Delete Current Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">i</span>
+      <span class="colon">:</span>
+      <span class="description">Increase Indent</span>
+    </li>
+    <li>
+      <span class="keycode">o</span>
+      <span class="colon">:</span>
+      <span class="description">Decrease Indent</span>
+    </li>
+    <li>
+      <span class="keycode">n</span>
+      <span class="colon">:</span>
+      <span class="description">New Module</span>
+    </li>
+  </ul>
+"#;
 
 pub(super) struct ClassicContentArgs<'a> {
     pub fc: &'a FragmentCtx<'a>,

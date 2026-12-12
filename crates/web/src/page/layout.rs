@@ -157,8 +157,8 @@ const UNPORTED_ROOT_FLAGS: &[&str] = &[];
 
 /// The `widget_dashboard_overridable` and
 /// `current_user_has_teacher_enrollment` keys `ApplicationController#js_env`
-/// adds after `use_dyslexic_font` (the caller already handed mobile off).
-fn dashboard_env(shell: &Shell) -> Result<Vec<(String, Value)>, Fallback> {
+/// adds after `use_dyslexic_font`.
+fn dashboard_env(shell: &Shell, mobile: bool) -> Result<Vec<(String, Value)>, Fallback> {
     use canvas_policy::facts::EnrollmentType as T;
     let mine = || shell.facts.enrollments.iter().filter(|e| e.user == shell.me());
     let state_not = |e: &&canvas_policy::facts::Enrollment, states: &[&str]| {
@@ -178,9 +178,13 @@ fn dashboard_env(shell: &Shell) -> Result<Vec<(String, Value)>, Fallback> {
             // User#prefers_widget_dashboard?
             let pref = match shell.prefs.get("widget_dashboard_user_preference") {
                 None => false,
+                // the dashboard action reads it as a boolean too
                 Some(v) => v.as_bool().ok_or(Fallback("widget_dashboard_user_preference value"))?,
             };
-            out.push(("widget_dashboard_overridable".to_string(), json!(pref)));
+            // `js_env` skips the key on a mobile device
+            if !mobile {
+                out.push(("widget_dashboard_overridable".to_string(), json!(pref)));
+            }
         }
     }
     if shell.flag(Owner::Root, "restrict_student_access") {
@@ -206,11 +210,7 @@ pub(crate) async fn preflight(req: &Req, shell: &Shell) -> Result<(), Fallback> 
     if UNPORTED_ROOT_FLAGS.iter().any(|f| shell.flag(Owner::Root, f)) {
         return Err(Fallback("layout feature flag"));
     }
-    let ua = req.user_agent.as_deref().unwrap_or_default().to_ascii_lowercase();
-    if ["ipod", "iphone", "ipad", "android"].iter().any(|m| ua.contains(m)) {
-        return Err(Fallback("mobile_device?"));
-    }
-    dashboard_env(shell)?;
+    dashboard_env(shell, super::mobile_device(req))?;
     head_assets(req, shell, a)?;
     if shell.prefs.truthy("show_bouncing_channel_message") && req.params.get("embed") == Some("true") {
         return Err(Fallback("bouncing channel notice outside the layout"));
@@ -368,7 +368,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     // write-safety: `preflight` refused these when the shell loaded
     let a = assets::get().map_err(Fallback)?;
     // write-safety: `preflight`
-    let dashboard_env = dashboard_env(shell)?;
+    let dashboard_env = dashboard_env(shell, super::mobile_device(req))?;
     // write-safety: the context shells ran it at load; rescue runs it before its write
     preflight_page_global_nav(shell, &page)?;
     let pool = req.ctx.app.db.default_pool();

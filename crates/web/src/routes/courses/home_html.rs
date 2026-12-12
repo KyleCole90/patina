@@ -734,13 +734,18 @@ async fn course_show_page(
             .collect();
         Value::Array(list)
     } else if cdb::course_user_has_own_current_enrollment(pool, cid, me).await? {
-        json!([{
+        let mut me_json = json!({
             "id": me.to_string(),
             "name": shell.user.name.as_deref().unwrap_or(""),
             "created_at": iso8601(user_created),
             "sortable_name": user_sortable,
             "short_name": shell.user.short_name(),
-        }])
+        });
+        // `user_json`'s `avatar_url` include: `avatar_url_for_user`, as the shell has it
+        if avatars_service_enabled(shell.root.allowed_services.as_deref()) {
+            me_json["avatar_url"] = json!(shell.avatar_url);
+        }
+        json!([me_json])
     } else {
         json!([])
     };
@@ -3120,8 +3125,7 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
     let mut css_bundles = vec!["context_list", "course_list"];
     if shell.k5_user {
         css_bundles.push("k5_theme");
-        // `mobile_device?` is false: the shell hands mobile requests to Rails
-        if !shell.k5_classic_font && !shell.flag(Owner::User, "use_dyslexic_font") {
+        if !shell.k5_classic_font && !shell.flag(Owner::User, "use_dyslexic_font") && !crate::page::mobile_device(&req) {
             css_bundles.push("k5_font");
         }
     }
@@ -3427,17 +3431,58 @@ struct ClassicEmptyModulesArgs<'a> {
 
 #[allow(dead_code)]
 const MODULES_KEYBOARD_NAV_HTML: &str = r#"<ul class="navigation_list" tabindex="-1">
-<li><span class="keycode">Up</span><span class="colon">:</span><span class="description">Previous Module/Item</span></li>
-<li><span class="keycode">Down</span><span class="colon">:</span><span class="description">Next Module/Item</span></li>
-<li><span class="keycode">Space</span><span class="colon">:</span><span class="description">Move Module/Item</span></li>
-<li><span class="keycode">j</span><span class="colon">:</span><span class="description">Previous Module/Item</span></li>
-<li><span class="keycode">k</span><span class="colon">:</span><span class="description">Next Module/Item</span></li>
-<li><span class="keycode">e</span><span class="colon">:</span><span class="description">Edit Module/Item</span></li>
-<li><span class="keycode">d</span><span class="colon">:</span><span class="description">Delete Current Module/Item</span></li>
-<li><span class="keycode">i</span><span class="colon">:</span><span class="description">Increase Indent</span></li>
-<li><span class="keycode">o</span><span class="colon">:</span><span class="description">Decrease Indent</span></li>
-<li><span class="keycode">n</span><span class="colon">:</span><span class="description">New Module</span></li>
-</ul>"#;
+    <li>
+      <span class="keycode">Up</span>
+      <span class="colon">:</span>
+      <span class="description">Previous Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">Down</span>
+      <span class="colon">:</span>
+      <span class="description">Next Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">Space</span>
+      <span class="colon">:</span>
+      <span class="description">Move Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">j</span>
+      <span class="colon">:</span>
+      <span class="description">Previous Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">k</span>
+      <span class="colon">:</span>
+      <span class="description">Next Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">e</span>
+      <span class="colon">:</span>
+      <span class="description">Edit Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">d</span>
+      <span class="colon">:</span>
+      <span class="description">Delete Current Module/Item</span>
+    </li>
+    <li>
+      <span class="keycode">i</span>
+      <span class="colon">:</span>
+      <span class="description">Increase Indent</span>
+    </li>
+    <li>
+      <span class="keycode">o</span>
+      <span class="colon">:</span>
+      <span class="description">Decrease Indent</span>
+    </li>
+    <li>
+      <span class="keycode">n</span>
+      <span class="colon">:</span>
+      <span class="description">New Module</span>
+    </li>
+  </ul>
+"#;
 
 #[allow(dead_code)]
 /// `courses/show.html.erb`'s `#course_home_content` for the classic modules

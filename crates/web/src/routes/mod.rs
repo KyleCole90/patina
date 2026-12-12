@@ -38,7 +38,7 @@ mod profile;
 mod sis_jobs;
 mod speedgrader;
 mod submissions;
-mod users;
+pub(crate) mod users;
 mod quizzes;
 mod respondus;
 mod registration;

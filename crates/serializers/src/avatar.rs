@@ -21,28 +21,11 @@ pub fn avatar_fallback_url(fallback: Option<&str>, origin: &str) -> String {
 /// when an associated root account has `file_association_access`: a path
 /// ending in `/images/thumbnails/<id>` or `/files/<id>/download` gets
 /// `location=avatar_<user_id>` appended to its query (`URI.encode_www_form`
-/// of the decoded query); any other URL is unchanged. `None` for a query the
-/// decode/encode round trip could rewrite (anything but `k=v` pairs of
-/// unreserved characters).
+/// of `URI.decode_www_form` of the query); any other URL is unchanged.
+/// `None` where `URI.parse` raises, which Rails rescues by keeping the URL.
 pub fn avatar_location(user_id: i64, image_url: &str) -> Option<String> {
-    // `URI.parse` refuses anything outside RFC 3986's characters
-    let uri_char = |b: u8| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b);
-    if !image_url.bytes().all(uri_char) {
-        return None;
-    }
-    let (before_frag, frag) = match image_url.split_once('#') {
-        Some((a, f)) => (a, Some(f)),
-        None => (image_url, None),
-    };
-    let (head, query) = match before_frag.split_once('?') {
-        Some((h, q)) => (h, Some(q)),
-        None => (before_frag, None),
-    };
-    let path = match head.split_once("://") {
-        Some((_, rest)) => rest.find('/').map_or("", |i| &rest[i..]),
-        None => head,
-    };
-    // `\d+(?:~\d+)?`
+    let uri = RubyUri::parse(image_url)?;
+    // `get_attachment_id_from_known_avatar_paths(uri.path)`: `\d+(?:~\d+)?`
     let is_id = |s: &str| {
         let mut parts = s.splitn(2, '~');
         let digits = |p: Option<&str>| {
@@ -51,6 +34,8 @@ pub fn avatar_location(user_id: i64, image_url: &str) -> Option<String> {
         let first = parts.next();
         digits(first) && parts.next().is_none_or(|p| digits(Some(p)))
     };
+    // `URI::FTP#path` drops the leading `/`
+    let path = if uri.prefix.starts_with("ftp:") { uri.path.strip_prefix('/').unwrap_or(uri.path) } else { uri.path };
     let known = path
         .rsplit_once("/images/thumbnails/")
         .is_some_and(|(_, id)| is_id(id))
@@ -58,30 +43,211 @@ pub fn avatar_location(user_id: i64, image_url: &str) -> Option<String> {
             .strip_suffix("/download")
             .and_then(|p| p.rsplit_once("/files/"))
             .is_some_and(|(_, id)| is_id(id));
-    if !known {
+    // an opaque URI (`scheme:path`) has no path to match
+    if !known || uri.opaque {
         return Some(image_url.to_string());
     }
-    let unreserved = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_'))
-    };
     let mut pairs: Vec<String> = Vec::new();
-    if let Some(q) = query.filter(|q| !q.is_empty()) {
-        for piece in q.split('&') {
-            let (k, v) = piece.split_once('=')?;
-            if k.is_empty() || !unreserved(k) || !unreserved(v) {
-                return None;
-            }
-            pairs.push(piece.to_string());
-        }
+    // `decode_www_form`: `each_line("&")` with the separator chomped, so a
+    // trailing `&` adds no pair; each piece is `key=value` (`value` empty
+    // without `=`), `+` and `%hh` decoded
+    let query = uri.query.unwrap_or("").replace(['\t', '\r', '\n'], "");
+    let mut rest = query.as_str();
+    while !rest.is_empty() {
+        let (piece, next) = rest.split_once('&').unwrap_or((rest, ""));
+        let (k, v) = piece.split_once('=').unwrap_or((piece, ""));
+        pairs.push(format!("{}={}", www_form_component(&www_decode(k)), www_form_component(&www_decode(v))));
+        rest = next;
     }
     pairs.push(format!("location=avatar_{user_id}"));
-    let mut url = format!("{head}?{}", pairs.join("&"));
-    if let Some(f) = frag {
+    let mut url = format!("{}{}?{}", uri.prefix, uri.path, pairs.join("&"));
+    if let Some(f) = uri.fragment {
         url.push('#');
         url.push_str(f);
     }
     Some(url)
+}
+
+/// A URL as Ruby 3.4's `URI::RFC3986_Parser` splits it, `None` where
+/// `URI.parse` raises `InvalidURIError`.
+struct RubyUri<'a> {
+    /// `scheme://userinfo@host:port` as `to_s` writes it back: the scheme
+    /// downcased, a default or empty port dropped.
+    prefix: String,
+    path: &'a str,
+    query: Option<&'a str>,
+    fragment: Option<&'a str>,
+    /// `scheme:` with no `//`: `URI::Generic#opaque`.
+    opaque: bool,
+}
+
+impl<'a> RubyUri<'a> {
+    fn parse(s: &'a str) -> Option<RubyUri<'a>> {
+        // `SEG`, `FRAGMENT`, `USERINFO` and the reg-name host
+        fn pct_ok(s: &str, extra: &[u8]) -> bool {
+            let b = s.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                let c = b[i];
+                if c == b'%' {
+                    if !(b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit)) {
+                        return false;
+                    }
+                    i += 3;
+                    continue;
+                }
+                // `[!$&-.0-9;=A-Z_a-z~]`
+                let base = c.is_ascii_alphanumeric() || matches!(c, b'!' | b'$' | b'&'..=b'.' | b';' | b'=' | b'_' | b'~');
+                if !base && !extra.contains(&c) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        if !s.is_ascii() {
+            return None;
+        }
+        let (before_frag, fragment) = match s.split_once('#') {
+            Some((a, f)) => (a, Some(f)),
+            None => (s, None),
+        };
+        if fragment.is_some_and(|f| !pct_ok(f, b":@/?")) {
+            return None;
+        }
+        let (head, query) = match before_frag.split_once('?') {
+            Some((h, q)) => (h, Some(q)),
+            None => (before_frag, None),
+        };
+        // `query=` drops tabs and newlines, then raises `invalid percent
+        // escape` for `%\H\H`
+        if let Some(q) = query {
+            let q = q.replace(['\t', '\r', '\n'], "");
+            let b = q.as_bytes();
+            if b.windows(3).any(|w| w[0] == b'%' && !w[1].is_ascii_hexdigit() && !w[2].is_ascii_hexdigit()) {
+                return None;
+            }
+        }
+        let scheme_end = head
+            .find(':')
+            .filter(|&i| {
+                let sch = &head.as_bytes()[..i];
+                sch.first().is_some_and(u8::is_ascii_alphabetic)
+                    && sch.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+            });
+        let (scheme, rest) = match scheme_end {
+            Some(i) => (Some(&head[..i]), &head[i + 1..]),
+            None => (None, head),
+        };
+        let mut prefix = scheme.map(|s| format!("{}:", s.to_ascii_lowercase())).unwrap_or_default();
+        let path = if let Some(after) = rest.strip_prefix("//") {
+            let end = after.find('/').unwrap_or(after.len());
+            let (authority, path) = after.split_at(end);
+            let (userinfo, hostport) = match authority.rsplit_once('@') {
+                Some((u, h)) => (Some(u), h),
+                None => (None, authority),
+            };
+            if userinfo.is_some_and(|u| !pct_ok(u, b":")) {
+                return None;
+            }
+            let (host, port) = if hostport.starts_with('[') {
+                let close = hostport.find(']')?;
+                let lit = &hostport[1..close];
+                if !lit.bytes().all(|c| c.is_ascii_hexdigit() || matches!(c, b':' | b'.' | b'v' | b'V')) {
+                    return None;
+                }
+                match &hostport[close + 1..] {
+                    "" => (&hostport[..=close], None),
+                    tail => (&hostport[..=close], Some(tail.strip_prefix(':')?)),
+                }
+            } else {
+                match hostport.split_once(':') {
+                    Some((h, p)) => (h, Some(p)),
+                    None => (hostport, None),
+                }
+            };
+            if !host.starts_with('[') && !pct_ok(host, b"") {
+                return None;
+            }
+            if port.is_some_and(|p| !p.bytes().all(|c| c.is_ascii_digit())) {
+                return None;
+            }
+            prefix.push_str("//");
+            if let Some(u) = userinfo {
+                prefix.push_str(u);
+                prefix.push('@');
+            }
+            prefix.push_str(host);
+            let default = match scheme.map(str::to_ascii_lowercase).as_deref() {
+                Some("http" | "ws") => Some(80),
+                Some("https" | "wss") => Some(443),
+                Some("ftp") => Some(21),
+                Some("ldap") => Some(389),
+                Some("ldaps") => Some(636),
+                _ => None,
+            };
+            // `to_s` writes the port back as an Integer
+            if let Some(p) = port.filter(|p| !p.is_empty()).map(|p| p.parse::<u64>())
+            {
+                let p = p.ok()?;
+                if Some(p) != default {
+                    prefix.push_str(&format!(":{p}"));
+                }
+            }
+            path
+        } else {
+            // a relative path's first segment can't hold a `:`
+            if scheme.is_none() && rest.split('/').next().is_some_and(|seg| seg.contains(':')) {
+                return None;
+            }
+            rest
+        };
+        if !pct_ok(path, b":@/") {
+            return None;
+        }
+        let opaque = scheme.is_some() && !rest.starts_with("//") && !rest.starts_with('/');
+        Some(RubyUri { prefix, path, query, fragment, opaque })
+    }
+}
+
+/// `URI.decode_www_form_component`'s substitution: `+` and `%hh` only.
+fn www_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match (hex(b[i + 1]), hex(b[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 2;
+                }
+                _ => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `URI.encode_www_form_component`: `*-._` and alphanumerics kept, space
+/// as `+`, every other byte `%XX`.
+fn www_form_component(b: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(b.len());
+    for &c in b {
+        match c {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => out.push(c as char),
+            b' ' => out.push('+'),
+            _ => {
+                let _ = write!(out, "%{c:02X}");
+            }
+        }
+    }
+    out
 }
 
 /// `User#gravatar_url(size, fallback, request)`.
@@ -446,6 +612,52 @@ pub(crate) fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `User#avatar_location` outputs captured from Ruby 3.4.13 (a `URI.parse`
+    /// failure keeps the URL, as the Ruby method rescues).
+    #[test]
+    fn avatar_location_matches_ruby() {
+        for (url, want) in [
+            ("/images/thumbnails/5", "/images/thumbnails/5?location=avatar_7"),
+            ("http://h.com/images/thumbnails/5?a=b", "http://h.com/images/thumbnails/5?a=b&location=avatar_7"),
+            ("/files/3/download?x=1&y", "/files/3/download?x=1&y=&location=avatar_7"),
+            ("/files/3/download?a+b=%2Bc&&d=~e&", "/files/3/download?a+b=%2Bc&=&d=%7Ee&location=avatar_7"),
+            ("/files/3/download?%zz=1", "/files/3/download?%zz=1"),
+            ("/images/thumbnails/5?q=a b", "/images/thumbnails/5?q=a+b&location=avatar_7"),
+            ("/images/thumbnails/5#frag", "/images/thumbnails/5?location=avatar_7#frag"),
+            ("/images/thumbnails/5?a=%7e*", "/images/thumbnails/5?a=%7E*&location=avatar_7"),
+            ("/images/thumbnails/[5]", "/images/thumbnails/[5]"),
+            ("/images/thumbnails/5?a=%", "/images/thumbnails/5?a=%25&location=avatar_7"),
+            ("http://h.com:80/images/thumbnails/5", "http://h.com/images/thumbnails/5?location=avatar_7"),
+            ("HTTP://H.com/images/thumbnails/5", "http://H.com/images/thumbnails/5?location=avatar_7"),
+            ("http://h.com:/images/thumbnails/5", "http://h.com/images/thumbnails/5?location=avatar_7"),
+            ("https://h.com:443/files/3/download", "https://h.com/files/3/download?location=avatar_7"),
+            ("http://u:p@h.com:8080/files/3/download?x", "http://u:p@h.com:8080/files/3/download?x=&location=avatar_7"),
+            ("ftp://h.com:21/images/thumbnails/5", "ftp://h.com:21/images/thumbnails/5"),
+            ("images/thumbnails/5", "images/thumbnails/5"),
+            ("//h.com/images/thumbnails/5", "//h.com/images/thumbnails/5?location=avatar_7"),
+            ("/images/thumbnails/5?a=%z1", "/images/thumbnails/5?a=%25z1&location=avatar_7"),
+            ("/images/thumbnails/5?a=b\tc", "/images/thumbnails/5?a=bc&location=avatar_7"),
+            ("http://[::1]/images/thumbnails/5", "http://[::1]/images/thumbnails/5?location=avatar_7"),
+            ("/images/thumbnails/5?", "/images/thumbnails/5?location=avatar_7"),
+            ("/images/thumbnails/5#", "/images/thumbnails/5?location=avatar_7#"),
+            ("a:b/images/thumbnails/5", "a:b/images/thumbnails/5"),
+            ("/images/thumbnails/5 x", "/images/thumbnails/5 x"),
+            ("/images/thumbnails/5?a=é", "/images/thumbnails/5?a=é"),
+            ("/images/thumbnails/5#a#b", "/images/thumbnails/5#a#b"),
+            ("http://h com/images/thumbnails/5", "http://h com/images/thumbnails/5"),
+            ("https://example.com/avatar.png", "https://example.com/avatar.png"),
+            ("/images/thumbnails/12~34?x=%41", "/images/thumbnails/12~34?x=A&location=avatar_7"),
+            ("http://h.com:0080/files/1/download", "http://h.com/files/1/download?location=avatar_7"),
+            ("/images/thumbnails/5/x", "/images/thumbnails/5/x"),
+            ("/images/thumbnails/a5", "/images/thumbnails/a5"),
+            ("http://h.com/images/thumbnails/5?a=<>", "http://h.com/images/thumbnails/5?a=%3C%3E&location=avatar_7"),
+            ("1a:b/images/thumbnails/5", "1a:b/images/thumbnails/5"),
+            ("http:/images/thumbnails/5", "http:/images/thumbnails/5?location=avatar_7"),
+        ] {
+            assert_eq!(avatar_location(7, url).unwrap_or_else(|| url.to_string()), want, "{url:?}");
+        }
+    }
 
     #[test]
     fn crypto_matches_ruby() {

@@ -330,7 +330,7 @@ impl View<'_> {
     }
 
     /// `AvatarHelper.avatar_url_for_user(user, request, root_account: @domain_root_account)`.
-    fn avatar_url(&self, u: &User) -> Result<Option<String>, Unported> {
+    pub fn avatar_url(&self, u: &User) -> Result<Option<String>, Unported> {
         let fallback = format!("{}/images/messages/avatar-50.png", self.origin);
         if !self.avatars_on(self.domain_root) {
             return Ok(Some(fallback));
@@ -348,8 +348,8 @@ impl View<'_> {
                     if matches!(source, Some("attachment" | "external"))
                         && self.file_association_access(u.id)
                     {
-                        crate::avatar::avatar_location(u.id, image)
-                            .ok_or(Unported("avatar_location unparsable URL"))?
+                        // `rescue URI::InvalidURIError` keeps the URL
+                        crate::avatar::avatar_location(u.id, image).unwrap_or_else(|| image.clone())
                     } else {
                         image.clone()
                     },
@@ -357,7 +357,8 @@ impl View<'_> {
             }
         }
         if url.is_none() && setting == "enabled" && source == Some("gravatar") {
-            return Err(Unported("gravatar avatar"));
+            let email = self.rows.emails.get(&u.id).map(String::as_str);
+            url = Some(crate::avatar::gravatar_url(email, 50, Some(&fallback), self.origin));
         }
         let url = url.unwrap_or(fallback);
         if let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) {

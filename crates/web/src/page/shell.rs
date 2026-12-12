@@ -612,7 +612,9 @@ impl Shell {
                 Lookup { override_hidden: site_admin_reader, hide_shadowed: !site_admin_reader, ..Default::default() },
             )
             .await?;
-        let can_see_dyslexic = dyslexic.is_some_and(|f| !(f.enabled() && f.locked(ContextRef::User(me))));
+        // `js_env`'s `use_dyslexic_font` also needs `!mobile_device?`
+        let can_see_dyslexic =
+            dyslexic.is_some_and(|f| !(f.enabled() && f.locked(ContextRef::User(me)))) && !super::mobile_device(req);
 
         let email = users::email(pool, me).await?;
         let avatars_enabled = root_service_enabled(root.allowed_services.as_deref(), "avatars");
@@ -643,20 +645,37 @@ impl Shell {
                     .then(|| user.avatar_image_url.as_deref().filter(|s| !s.is_empty()))
                     .flatten();
                 if let Some(img) = stored {
-                    if matches!(info.avatar_image_source.as_deref(), Some("attachment" | "external"))
-                        && (img.contains("/images/thumbnails/") || img.contains("/files/"))
+                    // `avatar_location`
+                    let img = if matches!(info.avatar_image_source.as_deref(), Some("attachment" | "external"))
+                        && crate::routes::users::profile_api::file_association_access_any_ctx(&req.ctx, me).await?
                     {
-                        return Err(Fallback("avatar attachment url"));
-                    }
-                    if img.starts_with("http://") || img.starts_with("https://") {
-                        img.to_string()
+                        canvas_serializers::avatar::avatar_location(me, img).unwrap_or_else(|| img.to_string())
                     } else {
-                        format!("{}{img}", req.base_url())
+                        img.to_string()
+                    };
+                    // `avatar_url_for_user`: a thumbnail on the root account's own
+                    // domain (`Account.find_by_domain`: `Account.default` for
+                    // `HostUrl.default_host`) loads from the request's
+                    let default_host = req.test_host.as_deref().unwrap_or("localhost");
+                    let same_domain_path = match img.strip_prefix("http://").or_else(|| img.strip_prefix("https://")) {
+                        Some(rest) => match rest.split_once('/') {
+                            Some((host, p)) if !host.is_empty() && host == default_host && p.len() > "images/thumbnails/".len() && p.starts_with("images/thumbnails/") && !p.contains('\n') => {
+                                let default_id = canvas_db::accounts::special(pool, "default").await?.map(|a| a.id);
+                                (default_id == Some(root.id)).then(|| format!("/{p}"))
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    match same_domain_path {
+                        Some(p) => format!("{}{p}", req.base_url()),
+                        None if img.starts_with("http://") || img.starts_with("https://") => img,
+                        None => format!("{}{img}", req.base_url()),
                     }
                 } else if avatar_setting == "enabled"
                     && info.avatar_image_source.as_deref() == Some("gravatar")
                 {
-                    return Err(Fallback("gravatar avatar"));
+                    canvas_serializers::avatar::gravatar_url(email.as_deref(), 50, Some(&default_avatar), &req.base_url())
                 } else {
                     default_avatar
                 }

@@ -2677,28 +2677,10 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
                 "avatars",
             );
             if user_avatars_on {
-                if u.avatar_image_url.is_some()
-                    && matches!(
-                        u.avatar_image_source.as_deref(),
-                        Some("attachment" | "external" | "gravatar")
-                    )
-                {
-                    return Err(Unported("profile#settings custom avatar url"));
+                // `avatar_url_for_user`
+                if let Some(av) = view.avatar_url(u)? {
+                    full.insert("avatar_url".into(), Value::String(av));
                 }
-                let fallback_av = format!("{}/images/messages/avatar-50.png", view.origin);
-                let av = u
-                    .avatar_image_url
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .map(|url| {
-                        if url.starts_with("http://") || url.starts_with("https://") {
-                            url
-                        } else {
-                            format!("{}{url}", view.origin)
-                        }
-                    })
-                    .unwrap_or(fallback_av);
-                full.insert("avatar_url".into(), Value::String(av));
             }
             let mut sliced = Map::new();
             for k in [
