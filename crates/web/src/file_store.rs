@@ -2110,7 +2110,7 @@ pub fn number_to_human_size(size: i64) -> String {
 /// Attachment#run_after_attachment_saved schedules delay.infer_encoding
 /// on the attachment itself for text without a known encoding.
 pub(crate) async fn enqueue_infer_encoding(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut canvas_db::PgConnection,
     id: i64,
     shard: i64,
     now: chrono::NaiveDateTime,
