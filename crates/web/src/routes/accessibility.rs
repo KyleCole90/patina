@@ -1,8 +1,5 @@
 //! Route group `accessibility` (rust/docs/route-groups.md): the accessibility
-//! checker's JSON reads. `Accessibility::CourseScanController#show`,
-//! `IssueSummaryController#show` and `ResourceScanController#index` are
-//! served here. The checker page, the scan itself, previews and fixes run
-//! the Ruby rule engine and stay on Rails.
+//! checker, scans, previews and fixes.
 
 mod extra;
 mod rules;
@@ -136,7 +133,7 @@ async fn course_scan(State(app): State<AppState>, Path(course): Path<String>, re
 
 async fn create_course_scan(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let x = extra(course, &req);
-    api::serve(app, req, move |call| busted(x.xhr, queue_course_scan(call, x))).await
+    api::serve_json(app, req, move |call| busted(x.xhr, queue_course_scan(call, x))).await
 }
 
 async fn issue_summary(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
@@ -191,8 +188,7 @@ pub(self) fn refused(course: i64) -> Fallback {
 
 /// The course after `require_context` and the controllers'
 /// `check_authorized_action`: the checker is on, and the user may read or
-/// update the course. Anything else renders an HTML or empty error page in
-/// Rails, which stays there.
+/// update the course.
 pub(self) struct Checked<'a> {
     pub(self) course: i64,
     pub(self) env: Env<'a>,
@@ -201,7 +197,7 @@ pub(self) struct Checked<'a> {
     pub(self) zone: crate::routes::calendar::tz::CalTz,
 }
 
-pub(self) async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
+pub(self) async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Result<Checked<'a>, Response>, Fallback> {
     let ctx = &call.ctx;
     let login = ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?;
     let me = login.user.id;
@@ -250,7 +246,12 @@ pub(self) async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, F
         && env.feature_enabled(&course, "a11y_checker_eap").await?)
         || env.feature_enabled(&account, "a11y_checker_ga1").await?;
     if !enabled {
-        return Err(Fallback("checker off"));
+        // AccessibilityIssuesController uses render_unauthorized_action.
+        // The other controllers render status: :forbidden without a view.
+        if x.uri.path().contains("/accessibility_issues/") {
+            return Err(refused(id));
+        }
+        return Ok(Err(missing_template(call, x, id).await?));
     }
 
     // authorized_action(@context, @current_user, [:read, :update])
@@ -261,7 +262,7 @@ pub(self) async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, F
         Some(sa) => Target::load(&env, ContextRef::Account(sa)).await?,
         None => None,
     };
-    Ok(Checked { course: id, env, account, site_admin, zone })
+    Ok(Ok(Checked { course: id, env, account, site_admin, zone }))
 }
 
 /// `course.grants_any_right?(user, *rights)`.
@@ -284,7 +285,10 @@ pub(self) fn iso8601(t: NaiveDateTime) -> String {
 }
 
 async fn show_course_scan(call: Call, x: Extra) -> Outcome {
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     let Some(progress) = db::last_course_scan(c.env.pool, c.course).await? else {
         return head(&x, StatusCode::NOT_FOUND);
     };
@@ -296,11 +300,14 @@ async fn show_course_scan(call: Call, x: Extra) -> Outcome {
 }
 
 /// `CourseScanController#create`: `CourseScanService.queue_course_scan`.
-/// A course whose scan the Rust job can't run goes to Rails whole.
+/// Keep the Rails job format for scans the native worker cannot process.
 async fn queue_course_scan(call: Call, x: Extra) -> Outcome {
     use canvas_jobs::kinds::accessibility_course_scan::{self as scan, SCAN_TAG};
     use canvas_jobs::queue::{Options, Strand};
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     let pool = c.env.pool;
     let clock = call.ctx.clock;
     let render = |p: &canvas_jobs::progress::Progress| {
@@ -311,16 +318,18 @@ async fn queue_course_scan(call: Call, x: Extra) -> Outcome {
     if let Some(p) = last.filter(|p| p.pending()) {
         return Ok(render(&p));
     }
+    if canvas_db::nav_tabs::accessibility_resource_count(pool, c.course).await? > 1000 {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Course exceeds accessibility scan limit" }),
+        ));
+    }
     let now = move || clock.now_naive();
     let env = canvas_jobs::worker::Env { pool, flags: c.env.registry, local: c.env.local, now: &now };
-    let unsupported_reason = scan::unsupported(&env, c.course)
+    let use_ruby_job = scan::unsupported(&env, c.course)
         .await
-        .map_err(Fallback::after_write)?;
-    let use_ruby_job = match unsupported_reason {
-        None => false,
-        Some("course scan of assignments or topics") => true,
-        Some(why) => return Err(Fallback(why)),
-    };
+        .map_err(Fallback::after_write)?
+        .is_some();
     let shard = canvas_db::default_shard_id(pool).await?;
     let global = shard * 10_000_000_000_000 + c.course;
     let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
@@ -459,7 +468,10 @@ fn ruby_strip(s: &str) -> &str {
 }
 
 async fn show_issue_summary(call: Call, x: Extra) -> Outcome {
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     let f = filters(&call, &x, &c.zone)?;
     let s = db::summary(c.env.pool, c.course, &f).await?;
     let by_rule: Map<String, Value> = s.by_rule_type.into_iter().map(|(rule, n)| (rule, json!(n))).collect();
@@ -488,7 +500,10 @@ async fn close_issues(c: &Checked<'_>) -> Result<bool, Fallback> {
 }
 
 async fn index_resource_scans(call: Call, x: Extra) -> Outcome {
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     let f = filters(&call, &x, &c.zone)?;
     let sort = sort(&call, &c).await?;
     let pool = c.env.pool;
@@ -520,7 +535,10 @@ pub(self) async fn scans_json(pool: &canvas_db::PgPool, scans: &[Scan]) -> Resul
 
 /// `ResourceScanController#poll`.
 async fn poll_resource_scans(call: Call, x: Extra) -> Outcome {
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     let pool = c.env.pool;
     // `params[:scan_ids]&.split(",")&.map(&:to_i)`: `split` drops trailing empties
     let raw = match call.params.value("scan_ids") {
@@ -556,7 +574,10 @@ async fn poll_resource_scans(call: Call, x: Extra) -> Outcome {
 /// `ResourceScanController#close_issues` (`BulkCloseIssuesService`). Reopening
 /// re-scans the resource in a Ruby job, which stays on Rails.
 async fn close_scan_issues(call: Call, x: Extra, raw_id: String) -> Outcome {
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     // `check_close_issues_feature_flag`
     // `before_action :check_close_issues_feature_flag`
     if !close_issues(&c).await? {
@@ -714,7 +735,8 @@ fn issue_resource(issue: &db::IssueDetail) -> Result<IssueResource, Fallback> {
     } else if let Some(id) = issue.discussion_topic_id.or(issue.announcement_id) {
         Ok(IssueResource::DiscussionTopic(id))
     } else {
-        Err(Fallback("unsupported accessibility issue resource"))
+        let class = if issue.attachment_id.is_some() { "Attachment" } else { "NilClass" };
+        Err(Fallback::raised("ArgumentError", format!("Unsupported resource type: {class}")))
     }
 }
 
@@ -730,14 +752,8 @@ async fn load_issue_resource(
     }
 }
 
-pub(self) fn param_opt_str(p: Option<&Param>) -> Result<Option<String>, Fallback> {
-    match p {
-        None | Some(Param::Null) => Ok(None),
-        Some(Param::Str(s)) => Ok(Some(s.clone())),
-        Some(Param::Num(n)) => Ok(Some(n.clone())),
-        Some(Param::Bool(b)) => Ok(Some(b.to_string())),
-        _ => Err(Fallback("non-scalar accessibility param")),
-    }
+pub(self) fn param_opt_str(p: Option<&Param>) -> Option<String> {
+    p.filter(|v| !matches!(v, Param::Null)).map(Param::ruby_to_s)
 }
 
 /// `find_resource`'s `context.<resources>.find(resource_id)`.
@@ -751,14 +767,16 @@ fn resource_id(p: Option<&Param>, course: i64) -> Result<i64, Fallback> {
     match p {
         Some(Param::Str(s)) => crate::api::find::find_id(s)?.ok_or_else(nf),
         Some(Param::Num(n)) => n.parse::<i64>().map_err(|_| nf()),
-        None | Some(Param::Null) => Err(nf()),
-        _ => Err(Fallback("non-scalar accessibility id")),
+        _ => Err(nf()),
     }
 }
 
 /// `Accessibility::PreviewController#show`.
 async fn show_preview(call: Call, x: Extra) -> Outcome {
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     let raw_issue = call.params.get("issue_id").filter(|v| !v.trim().is_empty());
     let Some(raw_issue) = raw_issue else {
         return head(&x, StatusCode::BAD_REQUEST);
@@ -774,6 +792,25 @@ async fn show_preview(call: Call, x: Extra) -> Outcome {
             ..crate::page::error_pages::ErrorAt::new("Course", c.course, None)
         }));
     };
+    // ContentLoader checks staleness before attempting to read HTML.
+    if issue.attachment_id.is_some() || (!issue.is_syllabus && issue.wiki_page_id.is_none()
+        && issue.assignment_id.is_none() && issue.discussion_topic_id.is_none() && issue.announcement_id.is_none())
+    {
+        let file = match issue.attachment_id {
+            Some(id) => canvas_db::files_store::attachment_by_id(c.env.pool, id).await?,
+            None => None,
+        }.ok_or_else(|| Fallback::nil_method("updated_at"))?;
+        if file.updated_at.is_some_and(|updated| updated > issue.created_at) {
+            return Ok(call.enc.render(
+                StatusCode::CONFLICT,
+                json!({ "error": "Resource has been updated since this issue was detected" }),
+            ));
+        }
+        return Ok(call.enc.render(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "error": "Unsupported resource type: Attachment" }),
+        ));
+    }
     let target = issue_resource(&issue)?;
     let Some(res) = load_issue_resource(c.env.pool, target).await? else {
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
@@ -810,33 +847,42 @@ async fn show_preview(call: Call, x: Extra) -> Outcome {
 
 /// `Accessibility::PreviewController#create`.
 async fn create_preview(call: Call, x: Extra) -> Outcome {
-    let c = check(&call, &x).await?;
-    let rule = param_opt_str(call.params.value("rule"))?;
-    let content_type = param_opt_str(call.params.value("content_type"))?.unwrap_or_default();
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
+    let rule = param_opt_str(call.params.value("rule"));
+    let content_type = param_opt_str(call.params.value("content_type")).unwrap_or_default();
     let content_id = call.params.value("content_id");
-    let path = param_opt_str(call.params.value("path"))?;
-    let value = param_opt_str(call.params.value("value"))?;
+    let path = param_opt_str(call.params.value("path"));
+    let value = param_opt_str(call.params.value("value"));
 
-    let res = match content_type.as_str() {
-        "Page" => {
-            let id = resource_id(content_id, c.course)?;
-            db::load_wiki_page(c.env.pool, id, Some(c.course)).await?
+    let load = |id: Option<&Param>| {
+        let id = resource_id(id, c.course);
+        let content_type = content_type.as_str();
+        let pool = c.env.pool;
+        let course = c.course;
+        async move {
+            Ok::<_, Fallback>(match content_type {
+                "Page" => db::load_wiki_page(pool, id?, Some(course)).await?,
+                "Assignment" => db::load_assignment(pool, id?, Some(course)).await?,
+                "DiscussionTopic" | "Announcement" => db::load_discussion_topic(pool, id?, Some(course)).await?,
+                _ => return Err(Fallback::raised("ArgumentError", format!("Unsupported resource type: {content_type}"))),
+            })
         }
-        "Assignment" => {
-            let id = resource_id(content_id, c.course)?;
-            db::load_assignment(c.env.pool, id, Some(c.course)).await?
+    };
+    let res = if content_type == "Syllabus" {
+        db::load_syllabus(c.env.pool, c.course).await?
+    } else if let Some(Param::List(ids)) = content_id {
+        // find([ids]) returns an Array only if all requested rows exist.
+        for id in ids.iter().filter(|id| !matches!(id, Param::Null)) {
+            if load(Some(id)).await?.is_none() {
+                return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", c.course, None)));
+            }
         }
-        "DiscussionTopic" | "Announcement" => {
-            let id = resource_id(content_id, c.course)?;
-            db::load_discussion_topic(c.env.pool, id, Some(c.course)).await?
-        }
-        "Syllabus" => db::load_syllabus(c.env.pool, c.course).await?,
-        _ => {
-            return Err(Fallback::raised(
-                "ArgumentError",
-                format!("Unsupported resource type: {content_type}"),
-            ));
-        }
+        return Err(Fallback::raised("ArgumentError", "Unsupported resource type: Array".into()));
+    } else {
+        load(content_id).await?
     };
     let Some(res) = res else {
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
@@ -847,7 +893,11 @@ async fn create_preview(call: Call, x: Extra) -> Outcome {
     let Some(rule) = rule.filter(|r| rules::RULES.iter().any(|k| k.id == r)) else {
         return Err(Fallback::raised(
             "NoMethodError",
-            "undefined method 'id' for class NilClass".into(),
+            if path.is_none() {
+                "undefined method 'id' for class NilClass caused by undefined method 'sub' for nil".into()
+            } else {
+                "undefined method 'id' for class NilClass".into()
+            },
         ));
     };
     let Some(path_str) = path.as_deref() else {
@@ -886,7 +936,10 @@ async fn create_preview(call: Call, x: Extra) -> Outcome {
 
 /// `AccessibilityIssuesController#update`.
 async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     let me = call.ctx.login.as_ref().expect("check verified login").user.id;
     // Course#tab_enabled?(TAB_ACCESSIBILITY) also requires a granular content permission
     let can_manage = grants_any(
@@ -913,7 +966,7 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
         }));
     };
 
-    let workflow_state = param_opt_str(call.params.value("workflow_state"))?;
+    let workflow_state = param_opt_str(call.params.value("workflow_state"));
     let Some(state) = workflow_state.as_deref().filter(|s| matches!(*s, "resolved" | "dismissed")) else {
         return Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": "Invalid workflow_state" })));
     };
@@ -926,7 +979,14 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
                 json!({ "error": "Value is required for resolved state" }),
             ));
         }
-        let value = param_opt_str(call.params.value("value"))?;
+        let raw = call.params.value("value");
+        if let Some(value) = raw.filter(|v| !matches!(v, Param::Str(_) | Param::Null)) {
+            if value.blank() {
+                return Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": "Value is required for resolved state" })));
+            }
+            return Err(Fallback::no_method_on("strip", value));
+        }
+        let value = param_opt_str(raw);
         let allow_nil = matches!(issue.rule_type.as_str(), "img-alt" | "img-alt-filename" | "img-alt-length");
         let sanitized_value = match value.as_deref() {
             None if allow_nil => None,

@@ -2459,7 +2459,7 @@ fn submission_attributes_json(
     m
 }
 
-fn full_user_json(u: &sgdb::FullUserRow) -> Value {
+pub(in crate::routes) fn full_user_json(u: &sgdb::FullUserRow) -> Value {
     let preferences = u
         .preferences
         .as_deref()

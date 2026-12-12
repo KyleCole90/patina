@@ -46,7 +46,7 @@ fn tables() -> [&'static [Route]; 2] {
 /// dynamic ones across both tables (ties prefer the suite table), as Rails'
 /// routes list the specific route first.
 pub(crate) fn find(method: &str, path: &str) -> Option<(&'static str, &'static str)> {
-    let path = path.strip_suffix(".json").unwrap_or(path);
+    let path = path.strip_suffix(".json").or_else(|| path.strip_suffix(".zip")).unwrap_or(path);
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     let [suite, full] = tables();
     match (find_in(suite, method, &segs), find_in(full, method, &segs)) {
@@ -139,6 +139,7 @@ mod tests {
         assert_eq!(super::find("GET", "/api/v1/courses"), Some(("courses", "index")));
         assert_eq!(super::find("GET", "/api/v1/release_notes/unread_count"), Some(("release_notes", "unread_count")));
         assert_eq!(super::find("GET", "/api/v1/nope/nothing/here"), None);
+        assert_eq!(super::find("GET", "/eportfolios/1/export.zip"), Some(("eportfolios", "export")));
         assert_eq!(
             super::find("POST", "/api/v1/groups/1/discussion_topics/4/entries"),
             Some(("discussion_topics_api", "add_entry"))

@@ -251,102 +251,112 @@ async fn career_experience_summary(State(app): State<AppState>, req: Request) ->
             return Ok(res);
         }
         let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback::LOGIN_REQUIRED)?;
-        let pool = call.ctx.app.db.default_pool();
-        let root_id = call.ctx.domain_root_account.id;
-        let text = canvas_db::notify_store::account_settings(pool, root_id).await?;
-        let root_settings = Settings::parse(text.as_deref());
-        let career_ids = career_account_ids_from_settings(&root_settings);
-        let unaffiliated = career_ids.is_empty();
-        let horizon_flag = enabled(&call.ctx, ContextRef::Account(root_id), "horizon_course_setting").await?;
-        let career_at_root = horizon_flag
-            && match root_settings.get("horizon_account") {
-                Some(Yaml::Hash(h)) => h.get(&Yaml::String("value".into())).or_else(|| h.get(&Yaml::String(":value".into()))).and_then(|v| v.as_bool()).unwrap_or(false),
-                Some(Yaml::Boolean(b)) => *b,
-                _ => false,
-            };
-
-        let sess = SessionHash::from_headers_with_expiry(
-            &call.ctx.app.cookie_key,
-            &headers,
-            call.ctx.clock.now().timestamp(),
-            call.ctx.session_expire_after,
-        );
-        let prefers_career = sess.get_str("career_experience_preference").as_deref() == Some("career");
-        let prefers_academic = !prefers_career;
-        let prefers_learner = sess.get_str("canvas_career_role_preference").as_deref() == Some("learner");
-        let prefers_lp = !prefers_learner;
-
-        let (has_academic, has_career, has_lp_roles, has_learner_roles) = if unaffiliated {
-            (true, false, false, false)
-        } else {
-            let data = canvas_db::users_rows::career_resolver_data(pool, me, root_id).await?;
-            let has_career_au = !data.account_user_account_ids.is_empty()
-                && (data.account_user_account_ids.iter().any(|id| career_ids.contains(id))
-                    || data.account_chains.iter().any(|(_, chain)| chain.iter().any(|id| career_ids.contains(id))));
-            let has_academic_au = !data.account_user_account_ids.is_empty()
-                && data.account_chains.iter().any(|(_, chain)| !chain.iter().any(|id| career_ids.contains(id)));
-            let has_career_assoc = career_at_root
-                || data.enrollment_horizon_flags.contains(&true)
-                || has_career_au
-                || data.has_active_experience;
-            let has_academic_assoc = !career_at_root
-                && (data.enrollment_horizon_flags.contains(&false) || has_academic_au);
-            let lp_role = data
-                .career_enrollment_roles
-                .iter()
-                .any(|t| matches!(t.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"))
-                || has_career_au;
-            let learner_role = data
-                .career_enrollment_roles
-                .iter()
-                .any(|t| matches!(t.as_str(), "StudentEnrollment" | "StudentViewEnrollment" | "ObserverEnrollment"))
-                || data.has_active_experience;
-            (has_academic_assoc, has_career_assoc, lp_role, learner_role)
-        };
-
-        let cfg = career_config_yaml(pool, call.ctx.app.test_mode).await;
-        let (learner_url, lp_url) = career_launch_urls_from_cfg(&cfg);
-        let resolve_academic = has_academic && (prefers_academic || !has_career);
-        let resolve_lp = lp_url.is_some()
-            && has_career
-            && (prefers_career || !has_academic)
-            && has_lp_roles
-            && (prefers_lp || !has_learner_roles);
-        let resolve_learner = learner_url.is_some()
-            && has_career
-            && (prefers_career || !has_academic)
-            && has_learner_roles
-            && (prefers_learner || !has_lp_roles);
-
-        let current_app = if resolve_academic {
-            "academic"
-        } else if resolve_lp {
-            "career_learning_provider"
-        } else if resolve_learner {
-            "career_learner"
-        } else if career_at_root {
-            "career_learner"
-        } else {
-            "academic"
-        };
-
-        let mut available = Vec::new();
-        if has_academic {
-            available.push("academic");
-        }
-        if has_lp_roles {
-            available.push("career_learning_provider");
-        }
-        if has_learner_roles {
-            available.push("career_learner");
-        }
-
+        let (current_app, available) = career_apps(&call, me, &headers).await?;
         Ok(call.json(json!({
             "current_app": current_app,
             "available_apps": available,
         })))
     })
     .await
+}
+
+/// Contextless `CanvasCareer::ExperienceResolver`, also used by
+/// `HorizonMode#load_canvas_career` on the user's ePortfolio list.
+pub(super) async fn career_apps(
+    call: &Call,
+    me: i64,
+    headers: &axum::http::HeaderMap,
+) -> Result<(&'static str, Vec<&'static str>), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let root_id = call.ctx.domain_root_account.id;
+    let text = canvas_db::notify_store::account_settings(pool, root_id).await?;
+    let root_settings = Settings::parse(text.as_deref());
+    let career_ids = career_account_ids_from_settings(&root_settings);
+    let unaffiliated = career_ids.is_empty();
+    let horizon_flag = enabled(&call.ctx, ContextRef::Account(root_id), "horizon_course_setting").await?;
+    let career_at_root = horizon_flag
+        && match root_settings.get("horizon_account") {
+            Some(Yaml::Hash(h)) => h.get(&Yaml::String("value".into())).or_else(|| h.get(&Yaml::String(":value".into()))).and_then(|v| v.as_bool()).unwrap_or(false),
+            Some(Yaml::Boolean(b)) => *b,
+            _ => false,
+        };
+
+    let sess = SessionHash::from_headers_with_expiry(
+        &call.ctx.app.cookie_key,
+        headers,
+        call.ctx.clock.now().timestamp(),
+        call.ctx.session_expire_after,
+    );
+    let prefers_career = sess.get_str("career_experience_preference").as_deref() == Some("career");
+    let prefers_academic = !prefers_career;
+    let prefers_learner = sess.get_str("canvas_career_role_preference").as_deref() == Some("learner");
+    let prefers_lp = !prefers_learner;
+
+    let (has_academic, has_career, has_lp_roles, has_learner_roles) = if unaffiliated {
+        (true, false, false, false)
+    } else {
+        let data = canvas_db::users_rows::career_resolver_data(pool, me, root_id).await?;
+        let has_career_au = !data.account_user_account_ids.is_empty()
+            && (data.account_user_account_ids.iter().any(|id| career_ids.contains(id))
+                || data.account_chains.iter().any(|(_, chain)| chain.iter().any(|id| career_ids.contains(id))));
+        let has_academic_au = !data.account_user_account_ids.is_empty()
+            && data.account_chains.iter().any(|(_, chain)| !chain.iter().any(|id| career_ids.contains(id)));
+        let has_career_assoc = career_at_root
+            || data.enrollment_horizon_flags.contains(&true)
+            || has_career_au
+            || data.has_active_experience;
+        let has_academic_assoc = !career_at_root
+            && (data.enrollment_horizon_flags.contains(&false) || has_academic_au);
+        let lp_role = data
+            .career_enrollment_roles
+            .iter()
+            .any(|t| matches!(t.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"))
+            || has_career_au;
+        let learner_role = data
+            .career_enrollment_roles
+            .iter()
+            .any(|t| matches!(t.as_str(), "StudentEnrollment" | "StudentViewEnrollment" | "ObserverEnrollment"))
+            || data.has_active_experience;
+        (has_academic_assoc, has_career_assoc, lp_role, learner_role)
+    };
+
+    let cfg = career_config_yaml(pool, call.ctx.app.test_mode).await;
+    let (learner_url, lp_url) = career_launch_urls_from_cfg(&cfg);
+    let resolve_academic = has_academic && (prefers_academic || !has_career);
+    let resolve_lp = lp_url.is_some()
+        && has_career
+        && (prefers_career || !has_academic)
+        && has_lp_roles
+        && (prefers_lp || !has_learner_roles);
+    let resolve_learner = learner_url.is_some()
+        && has_career
+        && (prefers_career || !has_academic)
+        && has_learner_roles
+        && (prefers_learner || !has_lp_roles);
+
+    let current_app = if resolve_academic {
+        "academic"
+    } else if resolve_lp {
+        "career_learning_provider"
+    } else if resolve_learner {
+        "career_learner"
+    } else if career_at_root {
+        "career_learner"
+    } else {
+        "academic"
+    };
+
+    let mut available = Vec::new();
+    if has_academic {
+        available.push("academic");
+    }
+    if has_lp_roles {
+        available.push("career_learning_provider");
+    }
+    if has_learner_roles {
+        available.push("career_learner");
+    }
+    Ok((current_app, available))
 }
 
 /// `POST /api/v1/career/switch_experience` and `POST /career/switch_experience`.

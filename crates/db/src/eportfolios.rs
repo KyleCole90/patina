@@ -596,13 +596,13 @@ pub async fn user_attachments(pool: &PgPool, user_id: i64) -> Result<Vec<OwnerFi
     .await
 }
 
-/// `user.active_folders` (`workflow_state <> 'deleted'`, by name): `(id, name, parent_folder_id, locked, lock_at, unlock_at)`.
+/// `user.active_folders` (`workflow_state <> 'deleted'`, by name): `(id, name, parent_folder_id)`.
 pub async fn user_active_folders(
     pool: &PgPool,
     user_id: i64,
-) -> Result<Vec<(i64, Option<String>, Option<i64>, Option<bool>, Option<NaiveDateTime>, Option<NaiveDateTime>)>, Error> {
+) -> Result<Vec<(i64, Option<String>, Option<i64>)>, Error> {
     sqlx::query_as(
-        "SELECT id, name, parent_folder_id, locked, lock_at, unlock_at FROM folders \
+        "SELECT id, name, parent_folder_id FROM folders \
          WHERE context_type = 'User' AND context_id = $1 AND workflow_state <> 'deleted' ORDER BY name, id",
     )
     .bind(user_id)
@@ -611,13 +611,13 @@ pub async fn user_active_folders(
 }
 
 /// `eportfolio_page_attributes`' `@recent_submissions`: `(id, assignment title, course name,
-/// submitted_at, updated_at, attachment_ids, created_at)`, newest first.
+/// submitted_at, updated_at, version attachment ids, created_at)`, newest first.
 pub async fn user_recent_submissions(
     pool: &PgPool,
     user_id: i64,
 ) -> Result<Vec<(i64, Option<String>, Option<String>, Option<NaiveDateTime>, NaiveDateTime, Option<String>, NaiveDateTime)>, Error> {
     sqlx::query_as(
-        "SELECT s.id, a.title, c.name, s.submitted_at, s.updated_at, s.attachment_ids, s.created_at \
+        "SELECT s.id, a.title, c.name, s.submitted_at, s.updated_at, concat_ws(',', s.attachment_ids, s.attachment_id), s.created_at \
          FROM submissions s JOIN courses c ON c.id = s.course_id JOIN assignments a ON a.id = s.assignment_id \
          WHERE s.user_id = $1 AND s.workflow_state IN ('submitted', 'graded') \
            AND c.workflow_state NOT IN ('created', 'claimed', 'deleted') \
@@ -706,13 +706,13 @@ pub async fn create_eportfolio_zip_attachment(
 
 /// The owner's recent submissions as `eportfolios#recent_submissions` orders
 /// them (`COALESCE(submitted_at, created_at) DESC`): `(id, assignment_id,
-/// course_id, assignment title, course name, attachment_ids, sort key)`.
+/// course_id, assignment title, course name, version attachment ids, sort key)`.
 pub async fn owner_recent_submissions(
     pool: &PgPool,
     user_id: i64,
 ) -> Result<Vec<(i64, i64, i64, Option<String>, Option<String>, Option<String>, NaiveDateTime)>, Error> {
     sqlx::query_as(
-        "SELECT s.id, s.assignment_id, c.id, a.title, c.name, s.attachment_ids, COALESCE(s.submitted_at, s.created_at) \
+        "SELECT s.id, s.assignment_id, c.id, a.title, c.name, concat_ws(',', s.attachment_ids, s.attachment_id), COALESCE(s.submitted_at, s.created_at) \
          FROM submissions s JOIN courses c ON c.id = s.course_id JOIN assignments a ON a.id = s.assignment_id \
          WHERE s.user_id = $1 AND s.workflow_state IN ('submitted', 'graded') \
            AND c.workflow_state NOT IN ('created', 'claimed', 'deleted') \

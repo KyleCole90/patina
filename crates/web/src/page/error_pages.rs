@@ -390,6 +390,24 @@ async fn raised_page(
     .await
 }
 
+/// The streaming layout failed and rendering its error page raised a
+/// second exception. The outer handler sees that second failure without
+/// a request user. Both reports survive and Rails returns an empty body.
+pub(crate) async fn streaming_failure(
+    ctx: &crate::ctx::Ctx,
+    parts: Parts,
+    second_message: &str,
+) -> Result<Response, Fallback> {
+    let mut response = raised(&ctx.app, parts.clone(), Body::empty(), false).await;
+    crate::api::error_report::capture(
+        ctx, &parts, "ActionView::Template::Error", second_message, vec![], None,
+    ).await.map_err(Fallback::after_write)?;
+    *response.body_mut() = Body::empty();
+    response.headers_mut().remove(header::CONTENT_LENGTH);
+    response.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/html"));
+    Ok(response)
+}
+
 /// The report is already written. Sweep the flash in this same session
 /// cookie so the page wrapper never retries the request in Rails.
 fn save_error_session(res: &mut Response, mut sess: SessionHash, id: i64, key: &canvas_core::cookie::CookieKey, now: i64) {
@@ -850,6 +868,9 @@ pub struct ErrorAt {
     /// with no tab (`files#show`): a course page shows it to anyone who may
     /// `use_student_view`.
     pub student_view: bool,
+    /// `reject_student_view_student` runs before the action and supplies
+    /// its own message and cache policy.
+    pub reject_student_view: bool,
     /// The controller's `add_crumb` under the context's crumb, which an
     /// explicit `404_message` render keeps ([`Fallback::not_found_message_at`]).
     pub crumb: Option<ErrorCrumb>,
@@ -907,6 +928,11 @@ pub(crate) async fn render_unauthorized(
     req.ctx.localized = true;
     let req = &req;
     let shell = Shell::load(req).await?;
+    if at.reject_student_view {
+        if let Some(wrap) = context_layout(req, &shell, headers, at).await? {
+            return gp::reject_student_view_in(req, &shell, headers, wrap, tab).await;
+        }
+    }
     let mut res = match ctx {
         None if no_context => gp::render_unauthorized_no_context_in_tab(req, &shell, headers, tab).await,
         // bare `/files/:id/...`: `get_context` makes the viewer the context

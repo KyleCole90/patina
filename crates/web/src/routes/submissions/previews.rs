@@ -5,6 +5,7 @@
 
 #[path = "show.rs"]
 mod show;
+pub(in crate::routes) use show::full_user_json;
 pub(crate) use show::assignment_attributes_json;
 
 use std::collections::{BTreeMap, HashMap};
@@ -141,9 +142,6 @@ async fn preview_show_action(
     .await?;
 
     let pool = req.ctx.app.db.default_pool();
-    let viewer = shell.user.id;
-    let domain_root = shell.root.id;
-    let now = req.ctx.clock.now_naive();
 
     let Some(asg) = sdb::find_preview_assignment(pool, cid, asg_id).await? else {
         return show::render_user_not_found(&req, &shell.base_url, cid, None, &raw_asg, false).await;
@@ -184,8 +182,6 @@ async fn preview_show_action(
         unreachable!("both routes pass a user_id or an anonymous_id");
     };
 
-    let target_uid = target_user.id;
-
     // Match `AbstractSubmissionForShow#submission`: when `version` param is supplied
     // for a non-quiz assignment, select `root_submission.submission_history[version.to_i] || root_submission`.
     let root_sub = if let Some(ver_raw) = req.params.get("version") {
@@ -204,8 +200,52 @@ async fn preview_show_action(
         root_sub
     };
 
+    render_preview(req, shell, course_shell, asg, target_user, root_sub,
+        PreviewContext::Course { is_anon, headers }).await
+}
+
+enum PreviewContext {
+    Course { is_anon: bool, headers: axum::http::HeaderMap },
+    Portfolio,
+}
+
+/// The portfolio controller has already checked the portfolio's read right,
+/// entry and submission owner. Rails renders the current submission directly,
+/// without the course controller's version selector or quiz redirects.
+pub(in crate::routes) async fn portfolio_preview(
+    req: Req,
+    asg: sdb::PreviewAssignmentRow,
+    sub: sdb::PreviewSubmissionRow,
+) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    let course_shell = CourseShell::load(
+        &req, &shell, asg.context_id, &["manage_grades", "view_all_grades", "read_as_admin"],
+    ).await?;
+    let users = sdb::find_preview_users_by_ids(req.ctx.app.db.default_pool(), &[sub.user_id]).await?;
+    let user = users.into_iter().next().ok_or(Fallback::NOT_FOUND)?;
+    render_preview(req, shell, course_shell, asg, user, Some(sub), PreviewContext::Portfolio).await
+}
+
+async fn render_preview(
+    req: Req,
+    shell: Shell,
+    course_shell: CourseShell,
+    asg: sdb::PreviewAssignmentRow,
+    target_user: sdb::PreviewUserRow,
+    root_sub: Option<sdb::PreviewSubmissionRow>,
+    context: PreviewContext,
+) -> Result<Response, Fallback> {
+    let cid = asg.context_id;
+    let pool = req.ctx.app.db.default_pool();
+    let viewer = shell.user.id;
+    let domain_root = shell.root.id;
+    let now = req.ctx.clock.now_naive();
+    let target_uid = target_user.id;
+    let portfolio = matches!(context, PreviewContext::Portfolio);
+    let is_anon = matches!(context, PreviewContext::Course { is_anon: true, .. });
+
     // Load assessment request for viewer (for peer review checks & author name)
-    let assessment_req = if let Some(ref sub) = root_sub {
+    let assessment_req = if !portfolio && let Some(ref sub) = root_sub {
         sdb::find_assessment_request_for_assessor(pool, sub.id, viewer).await?
     } else {
         None
@@ -327,7 +367,9 @@ async fn preview_show_action(
             .await?;
 
     // `PreviewsBaseController#anonymize_students?`
-    let anonymize_students = if current_user_is_student {
+    let anonymize_students = if portfolio {
+        asg_anonymize
+    } else if current_user_is_student {
         asg.anonymous_peer_reviews && is_peer_reviewer
     } else if current_user_is_observer_of_owner {
         false
@@ -336,7 +378,9 @@ async fn preview_show_action(
     };
 
     // `PreviewsController#show`: `return render_unauthorized_action if anonymize_students?`
-    if (!is_anon && anonymize_students) || !can_read_sub {
+    if let PreviewContext::Course { headers, .. } = context
+        && ((!is_anon && anonymize_students) || !can_read_sub)
+    {
         return crate::routes::discussions::pages::render_course_unauthorized(
             &req,
             &shell,
@@ -369,7 +413,7 @@ async fn preview_show_action(
     let redirect_to_quiz_history =
         !redirect_to_quiz && sub_type == "online_quiz" && quiz_sub_version.is_some();
 
-    if (redirect_to_quiz || redirect_to_quiz_history) && asg.quiz_id.is_some() {
+    if !portfolio && (redirect_to_quiz || redirect_to_quiz_history) && asg.quiz_id.is_some() {
         let quiz_id = asg.quiz_id.unwrap();
         let loc = if redirect_to_quiz {
             format!("{}/courses/{cid}/quizzes/{quiz_id}?headless=1", shell.base_url)
@@ -448,6 +492,19 @@ async fn preview_show_action(
             _ => None,
         })
         .unwrap_or(Value::Null);
+
+    let mut portfolio_env = Map::new();
+    if portfolio {
+        use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
+        insert_rce_js_env(&mut portfolio_env, &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &shell.host,
+            has_user: true,
+            context: RceContext::None,
+            account_chain: None,
+        }).await?;
+    }
 
     let mut page_env = Map::new();
     page_env.insert("CONTEXT_ACTION_SOURCE".into(), json!("submissions"));
@@ -774,11 +831,11 @@ async fn preview_show_action(
     } else if sub_type == "online_url" {
         mode = "online_url";
         let sub = root_sub.as_ref().unwrap();
-        submission_url = sub.url.clone().unwrap_or_default();
+        submission_url = sub.url.clone().unwrap_or_else(|| req.path.clone());
         if sub.processed.unwrap_or(false) {
             if let Some(att_id) = sub.attachment_id {
                 let atts = sdb::find_preview_attachments(pool, &[att_id]).await?;
-                if let Some(att) = atts.first() {
+                if let Some(att) = atts.first().filter(|a| a.content_type.as_deref().is_some_and(|ct| ct.contains("image"))) {
                     url_has_image = true;
                     url_image_preview_url = if anonymize_students {
                         let anon = sub.anonymous_id.as_deref().unwrap_or("");
@@ -795,6 +852,19 @@ async fn preview_show_action(
                         )
                     };
                 }
+            }
+            // Submission#processed? checks the screenshot's MIME type,
+            // but the template tests the raw processed column for image.id.
+            if !url_has_image {
+                if portfolio {
+                    // Rails' error page here keeps the js_env built before
+                    // the portfolio set @context; nothing is written yet.
+                    return Err(Fallback("eportfolio submission url snapshot"));
+                }
+                crate::after_write::note_context("Course", cid);
+                crate::after_write::note_error_at(crate::page::error_pages::ErrorAt::new("Course", cid, None));
+                let cause = "undefined method 'id' for nil";
+                return Err(Fallback::raised("ActionView::Template::Error", format!("{cause} caused by {cause}")));
             }
         }
     } else if sub_type == "online_text_entry" {
@@ -970,9 +1040,15 @@ async fn preview_show_action(
         if !sub_url.is_empty() {
             qp.insert("url", sub_url.to_string());
         }
+        let origin = if portfolio {
+            let host = crate::routes::modules::default_host(&req.ctx).unwrap_or_else(|| shell.host.clone());
+            format!("{}://{host}", req.scheme)
+        } else {
+            shell.base_url.clone()
+        };
         lti_launch_url = format!(
             "{}/courses/{cid}/external_tools/retrieve?{}",
-            shell.base_url,
+            origin,
             encode_query(&qp)
         );
     } else if sub_type == "student_annotation" {
@@ -1032,6 +1108,14 @@ async fn preview_show_action(
         mode = "no_submission";
     }
 
+    let locale = shell.locale.as_str();
+    let t_external_url = crate::i18n::t(locale, "submissions.show_preview.external_url_submission", "This submission was a URL to an external page.", &[]);
+    let t_entry_with_image = crate::i18n::t(locale, "submissions.show_preview.entry_with_image", "We've included a snapshot of what the page looked like when it was submitted.", &[]);
+    let t_entry_no_image = crate::i18n::t(locale, "submissions.show_preview.entry_no_image", "Keep in mind that this page may have changed since the submission originally occurred.", &[]);
+    let t_view_new_tab = crate::i18n::t(locale, "submissions.show_preview.view_in_a_new_tab", "(View in a new tab)", &[]);
+    let t_external_link_title = crate::i18n::t(locale, "submissions.show_preview.titles.external_link", "Links to an external site.", &[]);
+    let t_no_preview = crate::i18n::t(locale, "submissions.show_preview.no_preview_available", "No Preview Available", &[]);
+    let t_no_submission = crate::i18n::t(locale, "submissions.show_preview.no_submission", "No Submission", &[]);
     let content = templates()
         .get_template("show_preview.html")
         .and_then(|t| {
@@ -1051,6 +1135,13 @@ async fn preview_show_action(
                 submission_url,
                 url_has_image,
                 url_image_preview_url,
+                t_external_url,
+                t_entry_with_image,
+                t_entry_no_image,
+                t_view_new_tab,
+                t_external_link_title,
+                t_no_preview,
+                t_no_submission,
                 submission_id => sub_id_str,
                 submission_type => sub_type,
                 body_html => Tpl::from_safe_string(body_html),
@@ -1066,6 +1157,22 @@ async fn preview_show_action(
         .map_err(|e| Fallback::template_error("submissions/previews#show", &e))?;
 
     let asg_title = asg.title.as_deref().unwrap_or("");
+    if portfolio {
+        let preview = crate::i18n::t_inferred(locale, "Submission Preview", &[]);
+        let page = Page {
+            legacy_math: true,
+            title: Some(crate::i18n::join_title(locale, &[asg_title, &preview])),
+            js_bundles,
+            css_bundles: vec!["submission"],
+            env: portfolio_env,
+            context_asset: Some(format!("course_{cid}")),
+            body_classes: extra_body_classes,
+            content,
+            no_headers: true,
+            ..Page::default()
+        };
+        return page::render(&req, &shell, page).await;
+    }
     let mut body_classes = vec!["is-inside-submission-frame"];
     body_classes.extend(extra_body_classes);
     let mut page = course_shell.page(Page {
@@ -1671,46 +1778,4 @@ async fn find_quiz_submission_finished_version(
         }
     }
     Ok(None)
-}
-
-/// The `show_preview` shapes other actions render with no submission context
-/// beyond these values (`eportfolio_entries#submission`).
-pub(crate) enum PreviewMode {
-    /// The submitted URL, or the current path when it is nil.
-    OnlineUrl(String),
-    NoPreviewAvailable,
-    NoSubmission,
-}
-
-/// `submissions/show_preview.html.erb`'s body for a [`PreviewMode`].
-pub(crate) fn render_preview_body(m: &PreviewMode, locale: &str) -> Result<String, Fallback> {
-    let (mode, submission_url) = match m {
-        PreviewMode::OnlineUrl(u) => ("online_url", u.as_str()),
-        PreviewMode::NoPreviewAvailable => ("no_preview_available", ""),
-        PreviewMode::NoSubmission => ("no_submission", ""),
-    };
-    let t_external_url = crate::i18n::t(locale, "submissions.show_preview.external_url_submission", "This submission was a URL to an external page.", &[]);
-    let t_entry_with_image = crate::i18n::t(locale, "submissions.show_preview.entry_with_image", "We've included a snapshot of what the page looked like when it was submitted.", &[]);
-    let t_entry_no_image = crate::i18n::t(locale, "submissions.show_preview.entry_no_image", "Keep in mind that this page may have changed since the submission originally occurred.", &[]);
-    let t_view_new_tab = crate::i18n::t(locale, "submissions.show_preview.view_in_a_new_tab", "(View in a new tab)", &[]);
-    let t_external_link_title = crate::i18n::t(locale, "submissions.show_preview.titles.external_link", "Links to an external site.", &[]);
-    let t_no_preview = crate::i18n::t(locale, "submissions.show_preview.no_preview_available", "No Preview Available", &[]);
-    let t_no_submission = crate::i18n::t(locale, "submissions.show_preview.no_submission", "No Submission", &[]);
-    templates()
-        .get_template("show_preview.html")
-        .and_then(|t| {
-            t.render(context! {
-                mode,
-                submission_url,
-                url_has_image => false,
-                t_external_url,
-                t_entry_with_image,
-                t_entry_no_image,
-                t_view_new_tab,
-                t_external_link_title,
-                t_no_preview,
-                t_no_submission,
-            })
-        })
-        .map_err(|e| Fallback::template_error("submissions/previews#show", &e))
 }

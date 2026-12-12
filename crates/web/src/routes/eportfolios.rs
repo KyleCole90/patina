@@ -1,9 +1,5 @@
 //! Route group `eportfolios` (`rust/docs/route-groups.md`):
-//! `EportfoliosApiController`, and the JSON actions of `EportfoliosController`,
-//! `EportfolioCategoriesController`, and `EportfolioEntriesController`.
-//! HTML page views (`user_index`, `show`, `named_category`, `named_category_entry`,
-//! `submission`) and `export` (which enqueues `ContentZipper`) fall back to Rails
-//! with named reasons.
+//! API actions, web pages, forms and exports.
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -43,7 +39,7 @@ pub fn routes() -> Router<AppState> {
         // EportfoliosController
         .route("/dashboard/eportfolios", ported(get(html_user_index)))
         .route("/eportfolios", ported(post(web_create)))
-        .route("/eportfolios/{id}", ported(get(web_show).put(web_update).patch(web_update).delete(web_destroy).post(web_method_override)))
+        .route("/eportfolios/{id}", ported(get(web_show).put(web_form).patch(web_form).delete(web_form).post(web_form)))
         .route("/eportfolios/{eportfolio_id}/recent_submissions", ported(get(web_recent_submissions)))
         .route("/eportfolios/{eportfolio_id}/export", ported(get(web_export)))
         .route("/eportfolios/{eportfolio_id}/export.json", ported(get(web_export)))
@@ -52,25 +48,25 @@ pub fn routes() -> Router<AppState> {
         .route("/eportfolios/{eportfolio_id}/reorder_categories", ported(post(tail::reorder_categories)))
         .route("/feeds/eportfolios/{eportfolio_id}", ported(get(tail::public_feed)))
         // EportfolioCategoriesController
-        .route("/eportfolios/{eportfolio_id}/categories", ported(get(cat_index).post(cat_create)))
+        .route("/eportfolios/{eportfolio_id}/categories", ported(get(cat_form).post(cat_form)))
         .route(
             "/eportfolios/{eportfolio_id}/categories/{id}",
-            ported(get(cat_show).put(cat_update).patch(cat_update).delete(cat_destroy).post(cat_method_override)),
+            ported(get(cat_show).put(cat_form).patch(cat_form).delete(cat_form).post(cat_form)),
         )
         .route(
             "/eportfolios/{eportfolio_id}/categories/{category_id}/pages",
             ported(get(cat_pages)),
         )
         // EportfolioEntriesController
-        .route("/eportfolios/{eportfolio_id}/entries", ported(post(entry_create)))
+        .route("/eportfolios/{eportfolio_id}/entries", ported(post(entry_form)))
         .route(
             "/eportfolios/{eportfolio_id}/entries/{id}",
             ported(
                 get(show_html::html_entry_show)
-                    .patch(entry_update)
-                    .put(entry_update)
-                    .delete(entry_destroy)
-                    .post(entry_method_override),
+                    .patch(entry_form)
+                    .put(entry_form)
+                    .delete(entry_form)
+                    .post(entry_form),
             ),
         )
         .route(
@@ -89,7 +85,7 @@ pub fn routes() -> Router<AppState> {
             "/eportfolios/{eportfolio_id}/{category_name}/reorder_entries",
             ported(post(tail::reorder_entries)),
         )
-        // Named HTML routes (fall back to Rails with named reasons)
+        // Named HTML routes
         .route("/eportfolios/{eportfolio_id}/{category_name}", ported(get(html_named_category)))
         .route(
             "/eportfolios/{eportfolio_id}/{category_name}/{entry_name}",
@@ -201,7 +197,8 @@ async fn web_export(
     let fmt = export_format(&req);
     let xhr = is_xhr(&req);
     let headers = req.headers().clone();
-    api::serve(app, req, move |call| async move {
+    let uri = req.uri().clone();
+    let mut response = api::serve(app, req, move |call| async move {
         if call.ctx.login.is_none() {
             if fmt == ExportFormat::Json || xhr {
                 return Ok(web_unauthenticated(&call));
@@ -220,9 +217,29 @@ async fn web_export(
         if let Some(res) = e.reject_student_view().await? {
             return Ok(e.finish(res));
         }
-        web_export_action(&e, params, fmt, &headers).await
+        match web_export_action(&e, params, fmt, &headers).await {
+            Err(f) if f.0 == Fallback::PARAMETER_MISSING.0 => {
+                let mut req = page_req_from_call(&call, &headers, &uri, true);
+                let layout = |mut page: crate::page::Page| {
+                    page.content = page.content.replacen(
+                        r#"<div class="ic-Error-form">"#,
+                        r#"<p>Error: Invalid file path</p> <div class="ic-Error-form">"#,
+                        1,
+                    );
+                    page
+                };
+                let nf = crate::page::error_pages::NotFound { layout: Some(Box::new(layout)), ..Default::default() };
+                crate::page::error_pages::render_unreported(&mut req, None, &headers, nf, StatusCode::BAD_REQUEST)
+                    .await.map_err(Fallback::after_write)
+            }
+            result => result,
+        }
     })
-    .await
+    .await;
+    if fmt == ExportFormat::Zip && matches!(response.status(), StatusCode::BAD_REQUEST | StatusCode::INTERNAL_SERVER_ERROR) {
+        response.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/zip; charset=utf-8"));
+    }
+    response
 }
 
 /// `eportfolios#export`: the owner's latest `eportfolio.zip`, or a fresh one
@@ -285,7 +302,7 @@ async fn web_export_action(
     } else {
         None
     };
-    // Decide any non-writable/format fallbacks before deleting older zips.
+    // Check the format before deleting older zips. safe_send_file runs after cleanup.
     let preloaded_zip_bytes = if let Some(ref att) = attachment
         && !stale
     {
@@ -295,13 +312,23 @@ async fn web_export_action(
         if att.workflow_state.as_deref() == Some("zipped")
             && matches!(fmt, ExportFormat::Html | ExportFormat::Zip)
         {
-            let fname = att
-                .filename
-                .as_deref()
-                .ok_or(Fallback("eportfolio export zipped without filename"))?;
-            let st = local_store.as_ref().expect("loaded above");
-            let path = st.full_filename(att.id, fname);
-            Some(std::fs::read(&path).map_err(|_| Fallback("eportfolio export local zip missing"))?)
+            Some(match att.filename.as_deref().filter(|name| !name.trim().is_empty()) {
+                // A blank filename makes full_filename nil and fails safe_send_file's path check.
+                None => Err(Fallback::PARAMETER_MISSING),
+                Some(name) => {
+                    let store = local_store.as_ref().expect("loaded above");
+                    store.read(att.id, name).map_err(|err| {
+                        let full = store.rails_full_filename(att.id, name);
+                        let path: std::path::PathBuf = std::path::Path::new(&full).components().collect();
+                        let path = path.display();
+                        if err.kind() == std::io::ErrorKind::NotFound {
+                            Fallback::raised("Errno::ENOENT", format!("No such file or directory @ rb_file_s_size - {path}"))
+                        } else {
+                            Fallback::raised("ActionController::MissingFile", format!("Cannot read file {path}"))
+                        }
+                    })
+                }
+            })
         } else {
             None
         }
@@ -337,7 +364,9 @@ async fn web_export_action(
                     Ok(e.finish(e.call.json(crate::routes::submissions::zip_attachment_json(&att, now))))
                 }
                 ExportFormat::Html | ExportFormat::Zip => {
-                    let bytes = preloaded_zip_bytes.expect("checked above");
+                    // Both failures above are rendered locally. The cleanup must
+                    // still run before answering an invalid or missing zip.
+                    let bytes = preloaded_zip_bytes.expect("checked above")?;
                     let ct = match (&att.content_type, &att.encoding) {
                         (Some(c), Some(enc)) if !enc.is_empty() => format!("{c}; charset={enc}"),
                         (Some(c), _) => c.clone(),
@@ -480,6 +509,7 @@ api_handler!(api_restore, serve_json, api_restore_action);
 async fn web_create(State(app): State<AppState>, req: Request) -> Response {
     let xhr = is_xhr(&req);
     if !wants_json(&req) {
+        let uri = req.uri().clone();
         // the new-portfolio form
         let headers = req.headers().clone();
         return api::serve_json(app, req, move |call| async move {
@@ -493,7 +523,7 @@ async fn web_create(State(app): State<AppState>, req: Request) -> Response {
             if let Some(res) = e.unverified_page(&headers).await? {
                 return Ok(res);
             }
-            web_create_html(&e, &headers).await
+            web_create_html(&e, &headers, &uri).await
         })
         .await;
     }
@@ -532,50 +562,6 @@ async fn web_show(
     .await
 }
 
-async fn web_update(
-    State(app): State<AppState>,
-    Path(params): Path<Vec<(String, String)>>,
-    req: Request,
-) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
-    }
-    let xhr = is_xhr(&req);
-    api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
-        }
-        let e = Env::new(&call, false, xhr).await?;
-        if let Some(res) = e.reject_student_view().await? {
-            return Ok(e.finish(res));
-        }
-        web_update_action(&e, params).await.map(|r| e.finish(r))
-    })
-    .await
-}
-
-async fn web_destroy(
-    State(app): State<AppState>,
-    Path(params): Path<Vec<(String, String)>>,
-    req: Request,
-) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
-    }
-    let xhr = is_xhr(&req);
-    api::serve(app, req, move |call| async move {
-        if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
-        }
-        let e = Env::new(&call, false, xhr).await?;
-        if let Some(res) = e.reject_student_view().await? {
-            return Ok(e.finish(res));
-        }
-        web_destroy_action(&e, params).await.map(|r| e.finish(r))
-    })
-    .await
-}
-
 async fn web_recent_submissions(
     State(app): State<AppState>,
     Path(params): Path<Vec<(String, String)>>,
@@ -595,57 +581,13 @@ async fn web_recent_submissions(
     .await
 }
 
-async fn cat_index(
-    State(app): State<AppState>,
-    Path(params): Path<Vec<(String, String)>>,
-    req: Request,
-) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "categories HTML redirect").await;
-    }
-    let xhr = is_xhr(&req);
-    api::serve(app, req, move |call| async move {
-        if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
-        }
-        let e = Env::new(&call, false, xhr).await?;
-        if let Some(res) = e.reject_student_view().await? {
-            return Ok(e.finish(res));
-        }
-        cat_index_action(&e, params).await.map(|r| e.finish(r))
-    })
-    .await
-}
-
-async fn cat_create(
-    State(app): State<AppState>,
-    Path(params): Path<Vec<(String, String)>>,
-    req: Request,
-) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
-    }
-    let xhr = is_xhr(&req);
-    api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
-        }
-        let e = Env::new(&call, false, xhr).await?;
-        if let Some(res) = e.reject_student_view().await? {
-            return Ok(e.finish(res));
-        }
-        cat_create_action(&e, params).await.map(|r| e.finish(r))
-    })
-    .await
-}
-
 async fn cat_show(
     State(app): State<AppState>,
     Path(params): Path<Vec<(String, String)>>,
     req: Request,
 ) -> Response {
     if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML page (show + rce_js_env)").await;
+        return show_html::html_category(State(app), Path(params), req).await;
     }
     let xhr = is_xhr(&req);
     api::serve(app, req, move |call| async move {
@@ -657,50 +599,6 @@ async fn cat_show(
             return Ok(e.finish(res));
         }
         cat_show_action(&mut e, params).await.map(|r| e.finish(r))
-    })
-    .await
-}
-
-async fn cat_update(
-    State(app): State<AppState>,
-    Path(params): Path<Vec<(String, String)>>,
-    req: Request,
-) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
-    }
-    let xhr = is_xhr(&req);
-    api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
-        }
-        let e = Env::new(&call, false, xhr).await?;
-        if let Some(res) = e.reject_student_view().await? {
-            return Ok(e.finish(res));
-        }
-        cat_update_action(&e, params).await.map(|r| e.finish(r))
-    })
-    .await
-}
-
-async fn cat_destroy(
-    State(app): State<AppState>,
-    Path(params): Path<Vec<(String, String)>>,
-    req: Request,
-) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
-    }
-    let xhr = is_xhr(&req);
-    api::serve(app, req, move |call| async move {
-        if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
-        }
-        let e = Env::new(&call, false, xhr).await?;
-        if let Some(res) = e.reject_student_view().await? {
-            return Ok(e.finish(res));
-        }
-        cat_destroy_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
 }
@@ -727,186 +625,96 @@ async fn cat_pages(
     .await
 }
 
-async fn entry_create(
-    State(app): State<AppState>,
-    Path(params): Path<Vec<(String, String)>>,
-    req: Request,
-) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
-    }
-    let xhr = is_xhr(&req);
-    api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
-        }
-        let e = Env::new(&call, false, xhr).await?;
-        if let Some(res) = e.reject_student_view().await? {
-            return Ok(e.finish(res));
-        }
-        entry_create_action(&e, params).await.map(|r| e.finish(r))
-    })
-    .await
+#[derive(Clone, Copy)]
+enum Form {
+    Portfolio,
+    Category,
+    Entry,
 }
 
-async fn entry_update(
-    State(app): State<AppState>,
-    Path(params): Path<Vec<(String, String)>>,
+/// Direct and method-overridden writes go through the same authorization
+/// and model callbacks. Only a POST on a member needs a method override.
+async fn form(
+    app: AppState,
     req: Request,
+    params: Vec<(String, String)>,
+    resource: Form,
 ) -> Response {
-    let json_fmt = wants_json(&req);
+    use axum::http::Method;
+    let method = req.method().clone();
+    let collection = params.len() == 1 && !matches!(resource, Form::Portfolio);
+    let json = wants_json(&req);
     let xhr = is_xhr(&req);
     let headers = req.headers().clone();
     let uri = req.uri().clone();
     api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.is_none() {
-            if json_fmt || xhr {
-                return Ok(web_unauthenticated(&call));
+        let method = if method == Method::POST && !collection {
+            let override_method = call.params.get("_method").map(str::to_ascii_lowercase);
+            match override_method.as_deref() {
+                Some("put" | "patch") => Method::PUT,
+                Some("delete") => Method::DELETE,
+                other => return Err(Fallback::method_override_or_no_route(other)),
             }
-            return Err(Fallback::LOGIN_REQUIRED);
+        } else {
+            method
+        };
+        if call.ctx.login.is_none() {
+            return if json || xhr { Ok(web_unauthenticated(&call)) } else { Err(Fallback::LOGIN_REQUIRED) };
         }
         let e = Env::new(&call, false, xhr).await?;
         if let Some(res) = e.reject_student_view().await? {
             return Ok(e.finish(res));
         }
-        entry_update_action(&e, params, json_fmt, &headers, &uri).await
-    })
-    .await
+        let result = match (resource, method) {
+            (Form::Portfolio, Method::DELETE) if !json => return web_destroy_html(&e, params, &headers).await,
+            (Form::Portfolio, Method::DELETE) => web_destroy_action(&e, params).await,
+            (Form::Portfolio, _) => web_update_action(&e, params, json, &headers, &uri).await,
+            (Form::Category, Method::GET | Method::HEAD) => cat_index_action(&e, params, json).await,
+            (Form::Category, Method::POST) => cat_create_action(&e, params, json).await,
+            (Form::Category, Method::DELETE) => cat_destroy_action(&e, params, json).await,
+            (Form::Category, _) => cat_update_action(&e, params, json).await,
+            (Form::Entry, Method::POST) => entry_create_action(&e, params, json).await,
+            (Form::Entry, Method::DELETE) => entry_destroy_action(&e, params, json).await,
+            (Form::Entry, _) => return entry_update_action(&e, params, json, &headers, &uri).await,
+        };
+        if !json && !xhr && !matches!(resource, Form::Portfolio) {
+            let legacy = matches!(resource, Form::Entry);
+            let mut req = page_req_from_call(&call, &headers, &uri, true);
+            match &result {
+                Err(f) if f.0 == Fallback::NOT_FOUND.0 => return not_found_after_rce(&req, &headers, legacy).await,
+                Err(f) if f.0 == Fallback::UNKNOWN_FORMAT.0 => {
+                    return error_after_rce(&mut req, &headers, legacy, StatusCode::NOT_ACCEPTABLE).await;
+                }
+                Err(f) if f.0 == Fallback::UNAUTHORIZED.0 => return unauthorized_after_rce(&req, &headers, legacy).await,
+                _ => {}
+            }
+        }
+        result.map(|r| if r.status().is_server_error() { r } else { e.finish(r) })
+    }).await
 }
 
-async fn entry_destroy(
+async fn web_form(
     State(app): State<AppState>,
     Path(params): Path<Vec<(String, String)>>,
     req: Request,
 ) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
-    }
-    let xhr = is_xhr(&req);
-    api::serve(app, req, move |call| async move {
-        if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
-        }
-        let e = Env::new(&call, false, xhr).await?;
-        if let Some(res) = e.reject_student_view().await? {
-            return Ok(e.finish(res));
-        }
-        entry_destroy_action(&e, params).await.map(|r| e.finish(r))
-    })
-    .await
+    form(app, req, params, Form::Portfolio).await
 }
 
-async fn web_method_override(
+async fn cat_form(
     State(app): State<AppState>,
     Path(params): Path<Vec<(String, String)>>,
     req: Request,
 ) -> Response {
-    if !wants_json(&req) {
-        // the page's `#delete_eportfolio_form`
-        let headers = req.headers().clone();
-        let xhr = is_xhr(&req);
-        return api::serve_json(app, req, move |call| async move {
-            let delete = call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("delete"));
-            if !delete || call.ctx.login.is_none() {
-                return Err(Fallback("eportfolio HTML form"));
-            }
-            let e = Env::new(&call, false, xhr).await?;
-            if let Some(res) = e.reject_student_view().await? {
-                return Ok(e.finish(res));
-            }
-            web_destroy_html(&e, params, &headers).await
-        })
-        .await;
-    }
-    let xhr = is_xhr(&req);
-    api::serve_json(app, req, move |call| async move {
-        let method = call.params.get("_method").map(str::to_ascii_lowercase);
-        // the router 404s an un-overridden POST before any filter runs
-        if !matches!(method.as_deref(), Some("put" | "patch" | "delete")) {
-            return Err(Fallback::method_override_or_no_route(method.as_deref()));
-        }
-        if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
-        }
-        let e = Env::new(&call, false, xhr).await?;
-        if let Some(res) = e.reject_student_view().await? {
-            return Ok(e.finish(res));
-        }
-        match method.as_deref() {
-            Some("put") | Some("patch") => web_update_action(&e, params).await.map(|r| e.finish(r)),
-            Some("delete") => web_destroy_action(&e, params).await.map(|r| e.finish(r)),
-            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
-        }
-    })
-    .await
+    form(app, req, params, Form::Category).await
 }
 
-async fn cat_method_override(
+async fn entry_form(
     State(app): State<AppState>,
     Path(params): Path<Vec<(String, String)>>,
     req: Request,
 ) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
-    }
-    let xhr = is_xhr(&req);
-    api::serve_json(app, req, move |call| async move {
-        let method = call.params.get("_method").map(str::to_ascii_lowercase);
-        // the router 404s an un-overridden POST before any filter runs
-        if !matches!(method.as_deref(), Some("put" | "patch" | "delete")) {
-            return Err(Fallback::method_override_or_no_route(method.as_deref()));
-        }
-        if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
-        }
-        let e = Env::new(&call, false, xhr).await?;
-        if let Some(res) = e.reject_student_view().await? {
-            return Ok(e.finish(res));
-        }
-        match method.as_deref() {
-            Some("put") | Some("patch") => cat_update_action(&e, params).await.map(|r| e.finish(r)),
-            Some("delete") => cat_destroy_action(&e, params).await.map(|r| e.finish(r)),
-            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
-        }
-    })
-    .await
-}
-
-async fn entry_method_override(
-    State(app): State<AppState>,
-    Path(params): Path<Vec<(String, String)>>,
-    req: Request,
-) -> Response {
-    let json_fmt = wants_json(&req);
-    let xhr = is_xhr(&req);
-    let headers = req.headers().clone();
-    let uri = req.uri().clone();
-    api::serve_json(app, req, move |call| async move {
-        let method = call.params.get("_method").map(str::to_ascii_lowercase);
-        // the router 404s an un-overridden POST before any filter runs
-        if !matches!(method.as_deref(), Some("put" | "patch" | "delete")) {
-            return Err(Fallback::method_override_or_no_route(method.as_deref()));
-        }
-        if !json_fmt && method.as_deref() == Some("delete") {
-            return Err(Fallback("eportfolio HTML form"));
-        }
-        if call.ctx.login.is_none() {
-            if json_fmt || xhr {
-                return Ok(web_unauthenticated(&call));
-            }
-            return Err(Fallback::LOGIN_REQUIRED);
-        }
-        let e = Env::new(&call, false, xhr).await?;
-        if let Some(res) = e.reject_student_view().await? {
-            return Ok(e.finish(res));
-        }
-        match method.as_deref() {
-            Some("put") | Some("patch") => entry_update_action(&e, params, json_fmt, &headers, &uri).await,
-            Some("delete") => entry_destroy_action(&e, params).await.map(|r| e.finish(r)),
-            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
-        }
-    })
-    .await
+    form(app, req, params, Form::Entry).await
 }
 
 /// `RecordNotFound` after `rce_js_env` (the categories and entries
@@ -992,11 +800,12 @@ pub(super) async fn unauthorized_after_rce(
     .await
 }
 
-/// `RecordInvalid` (422) after `rce_js_env` (`eportfolio_entries#update`).
-pub(super) async fn unprocessable_after_rce(
+/// Missing form templates and invalid entries both render with the editor environment.
+async fn error_after_rce(
     req: &mut crate::page::Req,
     headers: &axum::http::HeaderMap,
     legacy_math: bool,
+    status: StatusCode,
 ) -> Result<Response, Fallback> {
     use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
     let shell = match req.ctx.login {
@@ -1021,24 +830,7 @@ pub(super) async fn unprocessable_after_rce(
         p
     };
     let nf = crate::page::error_pages::NotFound { env, layout: Some(Box::new(layout)), ..Default::default() };
-    crate::page::error_pages::render_unprocessable(req, Some(&shell), headers, nf).await
-}
-
-/// The session and its `eportfolio_ids` (Integers).
-fn session_eportfolio_ids(call: &Call) -> Result<(crate::routes::auth::session_cookie::SessionHash, Vec<i64>), Fallback> {
-    use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
-    let sess = SessionHash::from_ctx(&call.ctx);
-    let ids = match sess.get("eportfolio_ids") {
-        None | Some(SessionVal::Nil) => vec![],
-        Some(SessionVal::Array(a)) => {
-            a.iter().map(|v| match v {
-                SessionVal::Int(i) => Ok(*i),
-                _ => Err(Fallback("session eportfolio_ids")),
-            }).collect::<Result<_, _>>()?
-        }
-        Some(_) => return Err(Fallback("session eportfolio_ids")),
-    };
-    Ok((sess, ids))
+    crate::page::error_pages::render_unreported(req, Some(&shell), headers, nf, status).await
 }
 
 /// `session[:eportfolio_ids] << @portfolio.id` and a fresh
@@ -1048,17 +840,21 @@ fn session_eportfolio_ids(call: &Call) -> Result<(crate::routes::auth::session_c
 fn verify_session(
     e: &mut Env<'_>,
     ep: &EportfolioRow,
-) -> Result<Option<crate::routes::auth::session_cookie::SessionHash>, Fallback> {
-    use crate::routes::auth::session_cookie::SessionVal;
-    let (mut sess, mut ids) = session_eportfolio_ids(e.call)?;
-    let verified = e.call.params.get("verifier").is_some() && e.call.params.get("verifier") == ep.uuid.as_deref();
-    if verified {
-        ids.push(ep.id);
-        sess.set("eportfolio_ids", SessionVal::Array(ids.iter().map(|&i| SessionVal::Int(i)).collect()));
-        sess.set_str("permissions_key", &crate::file_store::generate_uuid_v4_like());
+) -> Option<crate::routes::auth::session_cookie::SessionHash> {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
+    if Some(e.call.params.get("verifier")?) != ep.uuid.as_deref() {
+        return None;
     }
-    e.session_ep_ids = Some(ids);
-    Ok(verified.then_some(sess))
+    let mut sess = SessionHash::from_ctx(&e.call.ctx);
+    let mut ids = match sess.get("eportfolio_ids") {
+        Some(SessionVal::Array(ids)) => ids.clone(),
+        _ => vec![],
+    };
+    ids.push(SessionVal::Int(ep.id));
+    sess.set("eportfolio_ids", SessionVal::Array(ids));
+    sess.set_str("permissions_key", &crate::file_store::generate_uuid_v4_like());
+    e.verified_portfolio = Some(ep.id);
+    Some(sess)
 }
 
 /// `res` with the session [`verify_session`] changed.
@@ -1078,8 +874,8 @@ struct Env<'a> {
     shard: i64,
     xhr: bool,
     root_settings: Settings,
-    /// `session[:eportfolio_ids]`, when the handler read the session.
-    session_ep_ids: Option<Vec<i64>>,
+    /// The verifier granted this request access before the cookie is written.
+    verified_portfolio: Option<i64>,
     /// The action runs `verified_user_check`.
     check_verified: bool,
 }
@@ -1094,7 +890,7 @@ impl<'a> Env<'a> {
             .ok_or(Fallback::NOT_FOUND)?;
         let root_settings = Settings::parse(raw_settings.as_deref());
         let shard = canvas_db::default_shard_id(pool).await?;
-        Ok(Env { call, pool, shard, xhr, root_settings, session_ep_ids: None, check_verified })
+        Ok(Env { call, pool, shard, xhr, root_settings, verified_portfolio: None, check_verified })
     }
 
     /// `verified_user_check`: with `require_confirmed_email` on, a user
@@ -1127,7 +923,7 @@ impl<'a> Env<'a> {
     }
 
     /// [`Env::verified_user_check`] on a page: `flash[:warning]` and
-    /// `redirect_back_or_to root_url` (a same-host `Referer`, else the root).
+    /// `redirect_back_or_to root_url` (`Referer`, else the root).
     async fn unverified_page(&self, headers: &axum::http::HeaderMap) -> Result<Option<Response>, Fallback> {
         if self.unverified_message().await?.is_none() {
             return Ok(None);
@@ -1139,11 +935,8 @@ impl<'a> Env<'a> {
         };
         let l = crate::api::locale::infer(&self.call.ctx, crate::api::locale::Context::None).await?;
         let flash = crate::i18n::t_inferred(&l, flash, &[]);
-        let location = match headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
-            None => format!("{}/", self.call.origin),
-            Some(r) if r.starts_with(&format!("{}/", self.call.origin)) => r.to_string(),
-            Some(_) => return Err(Fallback("unverified redirect back to another host")),
-        };
+        let root = format!("{}/", self.call.origin);
+        let location = crate::redirect::back_or(headers, &self.call.origin, root.clone()).unwrap_or(root);
         let now = self.call.ctx.clock.now().timestamp();
         let mut res = crate::routes::groups_collab::before::flash_redirect_with(
             &self.call.ctx.app.cookie_key,
@@ -1347,11 +1140,11 @@ impl<'a> Env<'a> {
                 }
                 // Private portfolio with a session cookie may carry `session[:eportfolio_ids]`
                 if !spam && enabled {
-                    match &self.session_ep_ids {
-                        Some(ids) => return Ok(ids.contains(&ep.id)),
-                        None if self.call.ctx.session.is_some() => return Err(Fallback("session eportfolio_ids")),
-                        None => {}
-                    }
+                    use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
+                    let sess = SessionHash::from_ctx(&self.call.ctx);
+                    return Ok(self.verified_portfolio == Some(ep.id)
+                        || matches!(sess.get("eportfolio_ids"), Some(SessionVal::Array(ids))
+                            if ids.contains(&SessionVal::Int(ep.id))));
                 }
                 Ok(false)
             }
@@ -1393,6 +1186,14 @@ impl<'a> Env<'a> {
         }))
     }
 
+    fn form_denied(&self, json: bool) -> Outcome {
+        if json || self.xhr {
+            Ok(self.unauthorized())
+        } else {
+            Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() }))
+        }
+    }
+
     fn unauthorized(&self) -> Response {
         if self.me().is_some() {
             self.call.error(ApiError::Unauthorized)
@@ -1404,32 +1205,59 @@ impl<'a> Env<'a> {
         }
     }
 
-    async fn check_spam_settings_empty(&self, content: bool) -> Result<(), Fallback> {
-        let title_kw = canvas_db::settings::get(self.pool, "eportfolio_title_spam_keywords")
-            .await?
-            .unwrap_or_default();
-        if title_kw.split(',').any(|s| !s.trim().is_empty()) {
-            return Err(Fallback("spam keyword check"));
+    /// Eportfolio.spam_criteria_regexp quotes each configured phrase before
+    /// applying case-insensitive word boundaries around the alternation.
+    async fn spam_pattern(&self, setting: &str) -> Result<Option<regex::Regex>, Fallback> {
+        let keywords = canvas_db::settings::get(self.pool, setting).await?.unwrap_or_default();
+        let phrases = keywords.split(',')
+            .map(|s| s.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0' || c == '\u{b}'))
+            .filter(|s| !s.is_empty())
+            .map(regex::escape)
+            .collect::<Vec<_>>();
+        if phrases.is_empty() {
+            return Ok(None);
         }
-        if content {
-            let content_kw = canvas_db::settings::get(self.pool, "eportfolio_content_spam_keywords")
-                .await?
-                .unwrap_or_default();
-            if content_kw.split(',').any(|s| !s.trim().is_empty()) {
-                return Err(Fallback("spam keyword check"));
-            }
+        regex::Regex::new(&format!(r"(?i)\b(?:{})\b", phrases.join("|")))
+            .map(Some)
+            .map_err(|err| Fallback::raised("RegexpError", err.to_string()))
+    }
+
+    /// Entries save their parent too. Check its title alongside the entry
+    /// title, but only scan the String or :content of each saved section.
+    async fn spam_match(&self, titles: &[&str], content: Option<&str>) -> Result<bool, Fallback> {
+        use canvas_core::yaml::Value as Yaml;
+        if let Some(pattern) = self.spam_pattern("eportfolio_title_spam_keywords").await?
+            && titles.iter().any(|s| pattern.is_match(s))
+        {
+            return Ok(true);
+        }
+        let Some(raw) = content else { return Ok(false) };
+        let Some(pattern) = self.spam_pattern("eportfolio_content_spam_keywords").await? else {
+            return Ok(false);
+        };
+        let matches = |section: &Yaml| {
+            section.as_str().or_else(|| section.get("content")?.as_str()).is_some_and(|s| pattern.is_match(s))
+        };
+        Ok(match crate::api::raised::yaml(raw)? {
+            Yaml::Array(items) => items.iter().any(matches),
+            item => matches(&item),
+        })
+    }
+
+    async fn flag_spam(&self, id: i64, flagged: bool) -> Result<(), Fallback> {
+        if flagged {
+            store::moderate_eportfolio(self.pool, id, "flagged_as_possible_spam", self.now())
+                .await.map_err(Fallback::after_write)?;
         }
         Ok(())
     }
 
     async fn ensure_defaults(&self, ep: &EportfolioRow) -> Result<EportfolioCategoryRow, Fallback> {
         let cats = store::list_categories(self.pool, ep.id).await?;
+        let needs_category = cats.is_empty();
         let cat = match cats.into_iter().next() {
             Some(c) => c,
             None => {
-                if ep.workflow_state != "deleted" && ep.spam_status.is_none() {
-                    self.check_spam_settings_empty(false).await?;
-                }
                 let now = self.now();
                 // write-safety: default Home category; Rails' rerun finds it
                 store::create_category(self.pool, ep.id, "Home", 1, "home", now).await?
@@ -1437,9 +1265,11 @@ impl<'a> Env<'a> {
         };
         let entries = store::list_entries_for_category(self.pool, cat.id).await?;
         if entries.is_empty() {
-            if ep.workflow_state != "deleted" && ep.spam_status.is_none() {
-                self.check_spam_settings_empty(true).await?;
-            }
+            let flagged = ep.workflow_state != "deleted" && ep.spam_status.is_none()
+                && self.spam_match(
+                    &[ep.name.as_deref().unwrap_or_default(), if needs_category { "Home" } else { "" }, "Welcome"],
+                    Some("--- Nothing entered yet\n"),
+                ).await.map_err(Fallback::after_write)?;
             let now = self.now();
             store::create_entry(
                 self.pool,
@@ -1455,6 +1285,7 @@ impl<'a> Env<'a> {
             )
             .await?;
             store::touch_eportfolio(self.pool, ep.id, now).await?;
+            self.flag_spam(ep.id, flagged).await?;
         }
         Ok(cat)
     }
@@ -1606,10 +1437,13 @@ async fn api_restore_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outco
     if !e.ep_grants(&facts, &ep, "restore").await? {
         return Ok(e.unauthorized());
     }
-    if ep.spam_status.is_none() {
-        e.check_spam_settings_empty(false).await?;
+    let flagged = ep.spam_status.is_none()
+        && e.spam_match(&[ep.name.as_deref().unwrap_or_default()], None).await?;
+    let mut restored = store::restore_eportfolio(e.pool, ep.id, e.now()).await?;
+    e.flag_spam(ep.id, flagged).await?;
+    if flagged {
+        restored.spam_status = Some("flagged_as_possible_spam".into());
     }
-    let restored = store::restore_eportfolio(e.pool, ep.id, e.now()).await?;
     Ok(e.call.json(eportfolio_api_json(&restored)))
 }
 
@@ -1620,26 +1454,27 @@ async fn web_show_action(e: &mut Env<'_>, params: Vec<(String, String)>) -> Outc
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    let sess = verify_session(e, &ep)?;
+    let sess = verify_session(e, &ep);
     let e = &*e;
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
         return Ok(with_session(e, sess, e.unauthorized()));
     }
-    e.ensure_defaults(&ep).await?;
-    let ep = store::find_active_eportfolio(e.pool, ep.id)
-        .await?
-        .unwrap_or(ep);
     let owner_url = match e.me() {
         None => None,
         Some(me) => {
-            if e.root_settings.truthy("enable_profiles") {
-                if me == ep.user_id {
-                    Some(format!("{}/about/{}", e.call.origin, ep.user_id))
-                } else {
-                    // write-safety: `ensure_defaults` writes what Rails' rerun finds
-                    return Err(Fallback("address_book known_user check"));
-                }
+            let profile = if !e.root_settings.truthy("enable_profiles") {
+                false
+            } else if me == ep.user_id {
+                true
+            } else {
+                use crate::routes::inbox::address_book::AddressBook;
+                let mut book = AddressBook::load(e.call, me, &[], &[]).await?;
+                book.load_messageable_users(e.pool, &[ep.user_id], None, None, true).await?
+                    .iter().any(|entry| entry.user.id == ep.user_id)
+            };
+            if profile {
+                Some(format!("{}/about/{}", e.call.origin, ep.user_id))
             } else if me == ep.user_id {
                 Some(format!("{}/profile", e.call.origin))
             } else if e.user_grants_right(&facts, ep.user_id, "view_statistics").await? {
@@ -1649,6 +1484,10 @@ async fn web_show_action(e: &mut Env<'_>, params: Vec<(String, String)>) -> Outc
             }
         }
     };
+    e.ensure_defaults(&ep).await?;
+    let ep = store::find_active_eportfolio(e.pool, ep.id)
+        .await?
+        .unwrap_or(ep);
     let mut val = eportfolio_api_json(&ep);
     if let Value::Object(ref mut m) = val {
         m.insert(
@@ -1692,7 +1531,6 @@ async fn check_create(e: &Env<'_>) -> Result<Result<NewEportfolio, CreateRefused
         return Ok(Err(CreateRefused::NameTooLong));
     }
     let public = e.nested_param("eportfolio", "public").map(|v| parse_bool(&v));
-    e.check_spam_settings_empty(true).await?;
     Ok(Ok(NewEportfolio { facts, name, public }))
 }
 
@@ -1701,12 +1539,12 @@ async fn save_eportfolio(e: &Env<'_>, new: &NewEportfolio) -> Result<store::Epor
     let me = e.me().expect("require_user");
     let uuid = generate_securish_uuid();
     let ep = store::create_eportfolio(e.pool, me, new.name.as_deref(), new.public, &uuid, e.now()).await?;
-    e.ensure_defaults(&ep).await?;
+    e.ensure_defaults(&ep).await.map_err(Fallback::after_write)?;
     Ok(store::find_active_eportfolio(e.pool, ep.id).await?.unwrap_or(ep))
 }
 
 /// `format.html`: the flash notice and a redirect to the new portfolio.
-async fn web_create_html(e: &Env<'_>, headers: &axum::http::HeaderMap) -> Outcome {
+async fn web_create_html(e: &Env<'_>, headers: &axum::http::HeaderMap, uri: &axum::http::Uri) -> Outcome {
     use crate::routes::auth::session_cookie::SessionHash;
     let l = crate::api::locale::infer(&e.call.ctx, crate::api::locale::Context::None).await?;
     let new = match check_create(e).await? {
@@ -1717,7 +1555,10 @@ async fn web_create_html(e: &Env<'_>, headers: &axum::http::HeaderMap) -> Outcom
                 ..Default::default()
             }));
         }
-        Err(CreateRefused::NameTooLong) => return Err(Fallback("eportfolio create HTML render :new")),
+        Err(CreateRefused::NameTooLong) => {
+            let mut req = page_req_from_call(e.call, headers, uri, true);
+            return error_after_rce(&mut req, headers, false, StatusCode::INTERNAL_SERVER_ERROR).await;
+        }
     };
     let ep = save_eportfolio(e, &new).await?;
     let key = &e.call.ctx.app.cookie_key;
@@ -1752,7 +1593,7 @@ async fn web_create_action(e: &Env<'_>) -> Outcome {
     Ok(e.call.json(Value::Object(outer)))
 }
 
-async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>, json: bool, headers: &axum::http::HeaderMap, uri: &axum::http::Uri) -> Outcome {
     let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
         return Err(Fallback::NOT_FOUND);
@@ -1761,6 +1602,10 @@ async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     let (new_name, new_public, new_spam) = if e.ep_grants(&facts, &ep, "update").await? {
         let name = e.nested_param("eportfolio", "name").or_else(|| ep.name.clone());
         if name.as_deref().is_some_and(|n| n.chars().count() > 255) {
+            if !json {
+                let mut req = page_req_from_call(e.call, headers, uri, true);
+                return error_after_rce(&mut req, headers, false, StatusCode::INTERNAL_SERVER_ERROR).await;
+            }
             return name_too_long(e, StatusCode::BAD_REQUEST).await;
         }
         let public = match e.nested_param("eportfolio", "public") {
@@ -1772,6 +1617,10 @@ async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         let spam = e.nested_param("eportfolio", "spam_status");
         if let Some(ref s) = spam {
             if !matches!(s.as_str(), "flagged_as_possible_spam" | "marked_as_safe" | "marked_as_spam") {
+                if !json {
+                    let mut req = page_req_from_call(e.call, headers, uri, true);
+                    return error_after_rce(&mut req, headers, false, StatusCode::INTERNAL_SERVER_ERROR).await;
+                }
                 let errors = crate::api::error::record_errors(&[(
                     "spam_status",
                     "is not included in the list",
@@ -1782,11 +1631,21 @@ async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         }
         (ep.name.clone(), ep.public, spam.or_else(|| ep.spam_status.clone()))
     } else {
-        return Ok(e.unauthorized());
+        return e.form_denied(json);
     };
-    if new_spam.is_none() {
-        e.check_spam_settings_empty(false).await?;
-    }
+    let new_spam = if new_spam.is_none()
+        && e.spam_match(&[new_name.as_deref().unwrap_or_default()], None).await?
+    {
+        Some("flagged_as_possible_spam".into())
+    } else {
+        new_spam
+    };
+    let notice = if json {
+        None
+    } else {
+        let locale = crate::api::locale::infer(&e.call.ctx, crate::api::locale::Context::None).await?;
+        Some(crate::i18n::t(&locale, "eportfolios.notices.updated", "ePortfolio successfully updated", &[]))
+    };
     let updated = store::update_eportfolio(
         e.pool,
         ep.id,
@@ -1796,7 +1655,15 @@ async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         e.now(),
     )
     .await?;
-    e.ensure_defaults(&updated).await?;
+    e.ensure_defaults(&updated).await.map_err(Fallback::after_write)?;
+    if let Some(notice) = notice {
+        let mut session = crate::routes::auth::session_cookie::SessionHash::from_ctx(&e.call.ctx);
+        session.flash_keep_set("notice", &notice);
+        let mut res = crate::redirect::found(&format!("{}/eportfolios/{}", e.call.origin, ep.id));
+        res.headers_mut().append(header::SET_COOKIE, session.to_set_cookie(&e.call.ctx.app.cookie_key, e.call.ctx.clock.now().timestamp()));
+        res.extensions_mut().insert(crate::page::FlashSwept);
+        return Ok(res);
+    }
     let updated = store::find_active_eportfolio(e.pool, updated.id)
         .await?
         .unwrap_or(updated);
@@ -1847,6 +1714,15 @@ async fn web_destroy_html(e: &Env<'_>, params: Vec<(String, String)>, headers: &
     Ok(e.finish(res))
 }
 
+/// Submission#attachments counts only associated rows in the current
+/// version, even if an older attachment is still linked to this submission.
+async fn attachment_count(pool: &PgPool, submission: i64, raw: Option<&str>) -> Result<i64, Fallback> {
+    let ids = raw.unwrap_or_default().split(',')
+        .filter_map(crate::api::find::where_id)
+        .collect::<Vec<_>>();
+    Ok(canvas_db::turnitin_rows::submission_attachments(pool, submission, &ids).await?.len() as i64)
+}
+
 /// `submission_json(s, s.assignment, @current_user, session)` plus the
 /// eportfolio page's `assignment_name`, `course_name`, `attachment_count` and
 /// `preview_url`, course by course.
@@ -1857,9 +1733,7 @@ async fn recent_submissions_json(
 ) -> Result<Vec<Value>, Fallback> {
     use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
     use canvas_serializers::submission::SubmissionArgs;
-    if subs.iter().any(|s| s.5.as_deref().is_some_and(|a| !a.trim().is_empty())) {
-        return Err(Fallback("recent_submissions attachment_count"));
-    }
+    use canvas_serializers::submissions_ext::{SubmissionExtrasNeed, SubmissionExtrasRows, full_submission_json};
     let call = e.call;
     let root = call.ctx.domain_root_account.id;
     let now = e.now();
@@ -1878,17 +1752,27 @@ async fn recent_submissions_json(
             viewer: Some(me),
             ..AssignmentNeed::default()
         };
-        let rows = AssignmentRows::load(e.pool, &need, root, now).await?;
+        let mut rows = AssignmentRows::load(e.pool, &need, root, now).await?;
+        crate::user_content::prerender_submissions(call, &mut rows, Some(me)).await;
+        let extra_need = SubmissionExtrasNeed {
+            submissions: need.submissions,
+            assignments: need.assignments,
+            viewer: Some(me),
+            include_attachments: true,
+            ..Default::default()
+        };
+        let extras = SubmissionExtrasRows::load(e.pool, &extra_need, &rows.submissions, root).await?;
         let (gscope, cw_scope) = rows.policy_scopes(Some(me), root);
-        let mut perm = super::assignments::CwPerm::load(call, &gscope, &cw_scope).await?;
+        let files = extras.files_scope(Some(me), root);
+        let mut perm = super::submissions::SubPerm::load(call, &gscope, &cw_scope, Some(&files)).await?;
         let out = perm
             .ask(|p| {
                 let v = super::courses::view(call, p, &rows.base);
                 let av = AssignmentView { view: &v, rows: &rows, encryption_key: enc_key, jwt_key };
                 mine.iter()
                     .map(|s| {
-                        av.submission_json(&SubmissionArgs { submission: s.0, assignment: s.1, ..SubmissionArgs::default() })
-                            .map(|j| (s.0, j))
+                        let args = SubmissionArgs { submission: s.0, assignment: s.1, ..Default::default() };
+                        full_submission_json(&av, &extras, &args).map(|(j, _)| (s.0, j))
                     })
                     .collect::<Result<Vec<_>, _>>()
             })
@@ -1900,11 +1784,11 @@ async fn recent_submissions_json(
     }
     let mut items = Vec::with_capacity(subs.len());
     for s in subs {
-        let mut j = by_id.remove(&s.0).ok_or(Fallback("recent_submissions submission row"))?;
+        let mut j = by_id.remove(&s.0).ok_or(Fallback::NOT_FOUND)?;
         if let Value::Object(m) = &mut j {
             m.insert("assignment_name".into(), json!(s.3));
             m.insert("course_name".into(), json!(s.4));
-            m.insert("attachment_count".into(), json!(0));
+            m.insert("attachment_count".into(), json!(attachment_count(e.pool, s.0, s.5.as_deref()).await?));
             m.insert(
                 "preview_url".into(),
                 // `context_url` here gives the path
@@ -1942,14 +1826,17 @@ async fn web_recent_submissions_action(e: &Env<'_>, params: Vec<(String, String)
 
 // --- EportfolioCategoriesController JSON actions ---
 
-async fn cat_index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+async fn cat_index_action(e: &Env<'_>, params: Vec<(String, String)>, json: bool) -> Outcome {
     let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
-        return Ok(e.unauthorized());
+        return e.form_denied(json);
+    }
+    if !json {
+        return Ok(crate::redirect::found(&format!("{}/eportfolios/{id}", e.call.origin)));
     }
     let cats = store::list_categories(e.pool, ep.id).await?;
     let items: Vec<Value> = cats.iter().map(eportfolio_category_api_json).collect();
@@ -1962,7 +1849,7 @@ async fn cat_show_action(e: &mut Env<'_>, params: Vec<(String, String)>) -> Outc
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    let sess = verify_session(e, &ep)?;
+    let sess = verify_session(e, &ep);
     let e = &*e;
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
@@ -1985,9 +1872,8 @@ async fn cat_show_action(e: &mut Env<'_>, params: Vec<(String, String)>) -> Outc
     let entries = store::list_entries_for_category(e.pool, cat.id).await?;
     if entries.is_empty() {
         if e.ep_grants(&facts, &ep, "update").await? {
-            if ep.spam_status.is_none() {
-                e.check_spam_settings_empty(false).await?;
-            }
+            let flagged = ep.spam_status.is_none()
+                && e.spam_match(&[ep.name.as_deref().unwrap_or_default(), "New Page"], None).await?;
             let now = e.now();
             store::create_entry(
                 e.pool,
@@ -2003,6 +1889,7 @@ async fn cat_show_action(e: &mut Env<'_>, params: Vec<(String, String)>) -> Outc
             )
             .await?;
             store::touch_eportfolio(e.pool, ep.id, now).await?;
+            e.flag_spam(ep.id, flagged).await?;
         } else {
             return missing(sess).await;
         }
@@ -2016,19 +1903,20 @@ async fn cat_show_action(e: &mut Env<'_>, params: Vec<(String, String)>) -> Outc
     Ok(with_session(e, sess, e.call.json(eportfolio_category_api_json(&cat))))
 }
 
-async fn cat_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+async fn cat_create_action(e: &Env<'_>, params: Vec<(String, String)>, json: bool) -> Outcome {
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
-        return Ok(e.unauthorized());
+        return e.form_denied(json);
     }
     let name = e
         .nested_param("eportfolio_category", "name")
         .unwrap_or_else(|| "Section Name".into());
     if name.chars().count() > 255 {
+        if !json { return Err(Fallback::UNKNOWN_FORMAT); }
         return name_too_long(e, StatusCode::OK).await;
     }
     let base_slug = slug_for(&name);
@@ -2038,9 +1926,8 @@ async fn cat_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     } else {
         base_slug
     };
-    if ep.spam_status.is_none() {
-        e.check_spam_settings_empty(false).await?;
-    }
+    let flagged = ep.spam_status.is_none()
+        && e.spam_match(&[&name, "New Page", ep.name.as_deref().unwrap_or_default()], None).await?;
     let pos = store::next_category_position(e.pool, ep.id).await?;
     let now = e.now();
     let cat = store::create_category(e.pool, ep.id, &name, pos, &slug, now).await?;
@@ -2059,10 +1946,14 @@ async fn cat_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     .await
     .map_err(crate::api::Fallback::after_write)?;
     store::touch_eportfolio(e.pool, ep.id, now).await?;
+    e.flag_spam(ep.id, flagged).await?;
+    if !json {
+        return Ok(crate::redirect::found(&format!("{}/eportfolios/{ep_id}/categories/{cid}", e.call.origin, cid = cat.id)));
+    }
     Ok(e.call.json(eportfolio_category_as_json(&cat)))
 }
 
-async fn cat_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+async fn cat_update_action(e: &Env<'_>, params: Vec<(String, String)>, json: bool) -> Outcome {
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let cat_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
@@ -2070,7 +1961,7 @@ async fn cat_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
-        return Ok(e.unauthorized());
+        return e.form_denied(json);
     }
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
         return Err(Fallback::NOT_FOUND);
@@ -2080,6 +1971,7 @@ async fn cat_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         .or_else(|| cat.name.clone())
         .unwrap_or_else(|| "Section Name".into());
     if new_name.chars().count() > 255 {
+        if !json { return Err(Fallback::UNKNOWN_FORMAT); }
         return name_too_long(e, StatusCode::OK).await;
     }
     let slug = if cat.slug.as_deref().unwrap_or("").is_empty() || cat.name.as_deref() != Some(&new_name) {
@@ -2093,14 +1985,17 @@ async fn cat_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     } else {
         cat.slug.clone().unwrap_or_default()
     };
-    if ep.spam_status.is_none() {
-        e.check_spam_settings_empty(false).await?;
-    }
+    let flagged = ep.spam_status.is_none()
+        && e.spam_match(&[&new_name], None).await?;
     let updated = store::update_category(e.pool, cat.id, &new_name, &slug, e.now()).await?;
+    e.flag_spam(ep.id, flagged).await?;
+    if !json {
+        return Ok(crate::redirect::found(&format!("{}/eportfolios/{ep_id}/categories/{cid}", e.call.origin, cid = updated.id)));
+    }
     Ok(e.call.json(eportfolio_category_as_json(&updated)))
 }
 
-async fn cat_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+async fn cat_destroy_action(e: &Env<'_>, params: Vec<(String, String)>, json: bool) -> Outcome {
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let cat_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
@@ -2108,12 +2003,16 @@ async fn cat_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outco
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
-        return Ok(e.unauthorized());
+        return e.form_denied(json);
     }
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
     store::delete_category(e.pool, &cat).await?;
+    store::touch_eportfolio(e.pool, ep.id, e.now()).await?;
+    if !json {
+        return Ok(crate::redirect::found(&format!("{}/eportfolios/{ep_id}", e.call.origin)));
+    }
     Ok(e.call.json(eportfolio_category_as_json(&cat)))
 }
 
@@ -2157,14 +2056,14 @@ async fn cat_pages_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome
 
 // --- EportfolioEntriesController JSON actions ---
 
-async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>, json: bool) -> Outcome {
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
-        return Ok(e.unauthorized());
+        return e.form_denied(json);
     }
     let raw_cat_id = e
         .nested_param("eportfolio_entry", "eportfolio_category_id")
@@ -2177,6 +2076,7 @@ async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         .nested_param("eportfolio_entry", "name")
         .unwrap_or_else(|| "Page Name".into());
     if name.chars().count() > 255 {
+        if !json { return Err(Fallback::UNKNOWN_FORMAT); }
         return name_too_long(e, StatusCode::OK).await;
     }
     let allow_comments = e
@@ -2197,13 +2097,13 @@ async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         base_slug
     };
     if slug.chars().count() > 255 {
+        if !json { return Err(Fallback::UNKNOWN_FORMAT); }
         crate::api::locale::english(&e.call.ctx, crate::api::locale::Context::None).await?;
         let errors = crate::api::error::record_errors(&[("slug", "is too long (maximum is 255 characters)", "too_long")]);
         return Ok(e.call.enc.render(StatusCode::OK, errors));
     }
-    if ep.spam_status.is_none() {
-        e.check_spam_settings_empty(true).await?;
-    }
+    let flagged = ep.spam_status.is_none()
+        && e.spam_match(&[&name, ep.name.as_deref().unwrap_or_default()], Some(&content_yaml)).await?;
     let pos = store::next_entry_position(e.pool, cat.id).await?;
     let now = e.now();
     let entry = store::create_entry(
@@ -2220,6 +2120,10 @@ async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
     )
     .await?;
     store::touch_eportfolio(e.pool, ep.id, now).await?;
+    e.flag_spam(ep.id, flagged).await?;
+    if !json {
+        return Ok(crate::redirect::found(&format!("{}/eportfolios/{ep_id}/entries/{eid}", e.call.origin, eid = entry.id)));
+    }
     let mut obj = eportfolio_entry_api_json(&entry).map_err(Fallback::after_write)?;
     let entry_url = match (cat.slug.as_deref(), entry.slug.as_deref()) {
         (Some(cs), Some(es)) if !cs.is_empty() && !es.is_empty() => {
@@ -2316,7 +2220,7 @@ async fn entry_update_action(
         .unwrap_or_else(|| "Page Name".into());
     if new_name.chars().count() > 255 {
         let mut req = page_req_from_call(e.call, headers, uri, !json_fmt);
-        return unprocessable_after_rce(&mut req, headers, true).await;
+        return error_after_rce(&mut req, headers, true, StatusCode::UNPROCESSABLE_ENTITY).await;
     }
     let allow_comments = match e.nested_param("eportfolio_entry", "allow_comments") {
         Some(v) => Some(parse_bool(&v)),
@@ -2346,11 +2250,10 @@ async fn entry_update_action(
     };
     if slug.chars().count() > 255 {
         let mut req = page_req_from_call(e.call, headers, uri, !json_fmt);
-        return unprocessable_after_rce(&mut req, headers, true).await;
+        return error_after_rce(&mut req, headers, true, StatusCode::UNPROCESSABLE_ENTITY).await;
     }
-    if ep.spam_status.is_none() {
-        e.check_spam_settings_empty(true).await?;
-    }
+    let flagged = ep.spam_status.is_none()
+        && e.spam_match(&[&new_name, ep.name.as_deref().unwrap_or_default()], content_yaml.as_deref()).await?;
     let now = e.now();
     let updated = store::update_entry(
         e.pool,
@@ -2365,6 +2268,7 @@ async fn entry_update_action(
     )
     .await?;
     store::touch_eportfolio(e.pool, ep.id, now).await?;
+    e.flag_spam(ep.id, flagged).await?;
     if !json_fmt {
         let loc = format!("{}/eportfolios/{}/entries/{}", e.call.origin, ep.id, updated.id);
         return Ok(e.finish(crate::redirect::found(&loc)));
@@ -2372,7 +2276,7 @@ async fn entry_update_action(
     Ok(e.finish(e.call.json(eportfolio_entry_as_json(&updated).map_err(Fallback::after_write)?)))
 }
 
-async fn entry_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+async fn entry_destroy_action(e: &Env<'_>, params: Vec<(String, String)>, json: bool) -> Outcome {
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let entry_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
@@ -2380,12 +2284,16 @@ async fn entry_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Out
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
-        return Ok(e.unauthorized());
+        return e.form_denied(json);
     }
     let Some(entry) = store::find_entry(e.pool, ep.id, entry_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
     store::delete_entry(e.pool, &entry).await?;
+    store::touch_eportfolio(e.pool, ep.id, e.now()).await?;
+    if !json {
+        return Ok(crate::redirect::found(&format!("{}/eportfolios/{ep_id}/categories/{cid}", e.call.origin, cid = entry.eportfolio_category_id)));
+    }
     Ok(e.call.json(eportfolio_entry_as_json(&entry).map_err(Fallback::after_write)?))
 }
 

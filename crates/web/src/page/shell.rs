@@ -256,9 +256,10 @@ pub const HELP_ICONS: &[&str] = &["help", "information", "folder", "cog", "lifep
 fn layout_root_settings(
     root_settings: &Settings,
     locale: &str,
+    career_checked: bool,
 ) -> Result<(String, &'static str), Fallback> {
     const UNMODELED: Fallback = Fallback("root account setting");
-    if root_settings.truthy("horizon_account_ids") {
+    if !career_checked && root_settings.truthy("horizon_account_ids") {
         return Err(UNMODELED);
     }
     let name = match root_settings.get("help_link_name") {
@@ -337,6 +338,16 @@ impl Shell {
     /// Refuses K-5 users: their layout differs from the classic one.
     pub async fn load(req: &Req) -> Result<Shell, Fallback> {
         let shell = Self::load_k5(req).await?;
+        if shell.k5_user {
+            return Err(Fallback("k5 user"));
+        }
+        Ok(shell)
+    }
+
+    /// After the controller has handled the Canvas Career redirect.
+    pub(crate) async fn load_after_career(req: &Req) -> Result<Shell, Fallback> {
+        let allow = Allow { career_checked: true, ..Allow::default() };
+        let shell = Self::load_inner(req, false, None, None, false, allow).await?;
         if shell.k5_user {
             return Err(Fallback("k5 user"));
         }
@@ -506,7 +517,7 @@ impl Shell {
                 .ok_or(Fallback("external files_ui_version yaml"))?;
         }
         let visited_tabs = resolve_visited_tabs(pool, me, user.preferences.as_deref()).await?;
-        let (help_link_name, help_link_icon) = layout_root_settings(&root_settings, &locale)?;
+        let (help_link_name, help_link_icon) = layout_root_settings(&root_settings, &locale, allow.career_checked)?;
         let open_registration = root_settings.truthy("open_registration")
             && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
         let k5_association = unported::k5_user_association(pool, me).await?;
@@ -835,7 +846,7 @@ impl Shell {
         let inferred = super::locale::infer(req, None, root.default_locale.as_deref()).await?;
         let locale = page_locale(req, inferred.locale)?;
         let crumb_locale = page_locale(req, inferred.crumb_locale)?;
-        let (help_link_name, help_link_icon) = layout_root_settings(&root_settings, &locale)?;
+        let (help_link_name, help_link_icon) = layout_root_settings(&root_settings, &locale, false)?;
         let open_registration = root_settings.truthy("open_registration")
             && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
         let tools = canvas_db::nav_tabs::active_tools(pool).await?;
@@ -1572,6 +1583,7 @@ pub(crate) fn root_service_enabled(allowed_services: Option<&str>, service: &str
 /// Shell checks a page opts out of because it handles the state itself.
 #[derive(Clone, Copy, Default)]
 struct Allow {
+    career_checked: bool,
     /// Non-default root `allowed_services`.
     root_services: bool,
     /// `course_nicknames` rows in `user_preference_values`.

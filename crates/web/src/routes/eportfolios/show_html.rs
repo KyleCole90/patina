@@ -1,9 +1,6 @@
 //! `GET /eportfolios/:id` as HTML (`eportfolios#show`, `show.html.erb`).
 //!
-//! Serves the owner's dashboard and the page view of a portfolio's first page
-//! for the shapes Rails renders deterministically. The owner's file list
-//! (no `ORDER BY`), recent submissions, filled page sections, page comments,
-//! spam states and the deprecation notice go to Rails.
+//! Serves the owner dashboard, category and entry views.
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -16,7 +13,7 @@ use crate::api::{Call, Encoding, Fallback};
 use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
 use crate::page::{self, Crumb, Page, Req, Shell};
 use crate::redirect::html_escape as h;
-use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
+use crate::routes::auth::session_cookie::SessionHash;
 
 pub(super) async fn html_show(
     State(app): State<AppState>,
@@ -24,8 +21,7 @@ pub(super) async fn html_show(
     req: Request,
 ) -> Response {
     let raw = params.first().map(|(_, v)| v.clone()).unwrap_or_default();
-    let headers = req.headers().clone();
-    page::serve(app, req, move |r| show_page(r, raw, Pick::First, headers)).await
+    serve_show(app, req, raw, Pick::First).await
 }
 
 /// `eportfolio_categories#show` (`/eportfolios/:id/:category_name`) and
@@ -43,8 +39,18 @@ pub(super) async fn html_named(
         (Some(c), None) => Pick::Category(c),
         _ => Pick::First,
     };
-    let headers = req.headers().clone();
-    page::serve(app, req, move |r| show_page(r, raw, pick, headers)).await
+    serve_show(app, req, raw, pick).await
+}
+
+pub(super) async fn html_category(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    let mut parts = params.into_iter().map(|(_, value)| value);
+    let raw = parts.next().unwrap_or_default();
+    let pick = Pick::CategoryId(parts.next().unwrap_or_default());
+    serve_show(app, req, raw, pick).await
 }
 
 /// `eportfolio_entries#show` (`/eportfolios/:eportfolio_id/entries/:id`):
@@ -54,14 +60,14 @@ pub(super) async fn html_entry_show(
     Path((eportfolio_id, entry_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let headers = req.headers().clone();
-    page::serve(app, req, move |r| show_page(r, eportfolio_id, Pick::EntryId(entry_id), headers)).await
+    serve_show(app, req, eportfolio_id, Pick::EntryId(entry_id)).await
 }
 
 /// Which category and page the show page opens on.
 enum Pick {
     First,
     Category(String),
+    CategoryId(String),
     Entry(String, String),
     EntryId(String),
 }
@@ -83,6 +89,7 @@ struct View {
     /// `eportfolios#show` itself (not a named category or page).
     first_pick: bool,
     entry_pick: bool,
+    category_pick: bool,
     manage: bool,
     update: bool,
     moderate: bool,
@@ -97,12 +104,19 @@ struct View {
 }
 
 enum LoadOut {
+    Unauthorized,
     View(View),
     Redirect(Response),
     EntryNotFound(i64),
 }
 
-async fn show_page(req: Req, raw: String, pick: Pick, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn serve_show(app: AppState, req: Request, raw: String, pick: Pick) -> Response {
+    let (parts, body) = req.into_parts();
+    page::serve(app, Request::from_parts(parts.clone(), body), move |r| show_page(r, raw, pick, parts)).await
+}
+
+async fn show_page(req: Req, raw: String, pick: Pick, parts: axum::http::request::Parts) -> Result<Response, Fallback> {
+    let headers = &parts.headers;
     let Req { mut ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     ctx.localized = true;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
@@ -111,13 +125,31 @@ async fn show_page(req: Req, raw: String, pick: Pick, headers: axum::http::Heade
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     match view {
         Err(f) if f.0 == Fallback::NOT_FOUND.0 && !matches!(pick, Pick::First) => {
-            super::not_found_after_rce(&req, &headers, matches!(pick, Pick::Entry(..) | Pick::EntryId(_))).await
+            super::not_found_after_rce(&req, headers, matches!(pick, Pick::Entry(..) | Pick::EntryId(_))).await
+        }
+        Ok(LoadOut::Unauthorized) => {
+            super::unauthorized_after_rce(&req, headers, matches!(pick, Pick::Entry(..) | Pick::EntryId(_))).await
         }
         Ok(LoadOut::EntryNotFound(ep_id)) => {
-            super::not_found_after_rce_ep(&req, &headers, true, Some(ep_id)).await
+            super::not_found_after_rce_ep(&req, headers, true, Some(ep_id)).await
         }
         Ok(LoadOut::Redirect(missing)) => Ok(missing),
         Ok(LoadOut::View(v)) => render(&req, v).await,
+        Err(f) if f.0 == Fallback::RAISED.0 && !page::error_pages::is_xhr(headers) => {
+            let Some(raised) = crate::after_write::page_raise(&parts) else { return Err(f) };
+            if raised.class != "ActionView::Template::Error" {
+                return Err(f);
+            }
+            if let Some(login) = &req.ctx.login {
+                canvas_db::files_store::get_or_create_unfiled_folder(
+                    req.ctx.app.db.default_pool(), "User", login.user.id, 0, req.ctx.clock.now_naive(),
+                ).await?;
+            }
+            let message = r#"call add_body_class for ["full-width"] in the controller when using streaming templates"#;
+            page::error_pages::streaming_failure(
+                &req.ctx, parts, &format!("{message} caused by {message} caused by {}", raised.message),
+            ).await
+        }
         Err(f) => Err(f),
     }
 }
@@ -146,25 +178,19 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<LoadOut, Fallback> 
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    // `session[:eportfolio_ids]`, which the read right checks
-    let (mut sess, mut ids) = super::session_eportfolio_ids(call)?;
-    let verified = call.params.get("verifier").is_some() && call.params.get("verifier") == ep.uuid.as_deref();
-    if verified {
-        // `session[:eportfolio_ids] << @portfolio.id`, a fresh `permissions_key`
-        ids.push(ep.id);
-        sess.set("eportfolio_ids", SessionVal::Array(ids.iter().map(|&i| SessionVal::Int(i)).collect()));
-        sess.set_str("permissions_key", &crate::file_store::generate_uuid_v4_like());
-    }
-    e.session_ep_ids = Some(ids);
+    let mut session = super::verify_session(&mut e, &ep);
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
+        if !matches!(pick, Pick::First) {
+            return Ok(LoadOut::Unauthorized);
+        }
         // `render_unauthorized_action` with no `@context`
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, login_no_store: true, ..Default::default() }));
     }
     let moderate = e.ep_grants(&facts, &ep, "moderate").await?;
     let manage = e.ep_grants(&facts, &ep, "manage").await?;
     let update = e.ep_grants(&facts, &ep, "update").await?;
-    if !matches!(pick, Pick::EntryId(_)) {
+    if matches!(pick, Pick::First) {
         e.ensure_defaults(&ep).await?;
     }
     let me = e.me();
@@ -175,21 +201,28 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<LoadOut, Fallback> 
     let cats = store::list_categories(e.pool, ep.id).await?;
     // `eportfolio_categories#show` on an empty category: an updater gets a
     // fresh "New Page" (`@portfolio.eportfolio_entries.create`)
-    if let Pick::Category(slug) = pick
-        && update
-        && let [cat] = cats.iter().filter(|c| c.slug.as_deref() == Some(slug.as_str())).collect::<Vec<_>>().as_slice()
-        && store::list_entries_for_category(e.pool, cat.id).await?.is_empty()
-    {
-        if ep.spam_status.is_none() {
-            e.check_spam_settings_empty(true).await?;
+    let category = match pick {
+        Pick::Category(slug) => cats.iter().find(|c| c.slug.as_deref() == Some(slug.as_str())),
+        Pick::CategoryId(raw) => {
+            let id = crate::api::find::find_id(raw)?;
+            cats.iter().find(|c| Some(c.id) == id)
         }
+        _ => None,
+    }.map(|cat| cat.id);
+    if update
+        && let Some(cat) = category
+        && store::list_entries_for_category(e.pool, cat).await?.is_empty()
+    {
+        let flagged = ep.spam_status.is_none()
+            && e.spam_match(&[ep.name.as_deref().unwrap_or_default(), "New Page"], None).await?;
         let now = e.now();
-        let pos = store::next_entry_position(e.pool, cat.id).await?;
+        let pos = store::next_entry_position(e.pool, cat).await?;
         // write-safety: Rails' rerun finds the new page
-        store::create_entry(e.pool, ep.id, cat.id, pos, "New Page", Some(true), Some(true), "new-page", None, now)
+        store::create_entry(e.pool, ep.id, cat, pos, "New Page", Some(true), Some(true), "new-page", None, now)
             .await?;
         // write-safety: Rails' rerun finds the new page
         store::touch_eportfolio(e.pool, ep.id, now).await?;
+        e.flag_spam(ep.id, flagged).await?;
     }
     let mut structure = Vec::with_capacity(cats.len());
     for c in cats {
@@ -207,29 +240,25 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<LoadOut, Fallback> 
     let entry_missing = "eportfolio_entries.notices.missing_page";
     let (cat, page) = match pick {
         Pick::First => {
-            let (cat, entries) = structure.first().ok_or(Fallback("eportfolio without a category"))?;
-            (cat, entries.first().cloned().ok_or(Fallback("eportfolio category without a page"))?)
+            let (cat, entries) = structure.first().ok_or(Fallback::nil_method("id"))?;
+            (cat, entries.first().cloned().ok_or(Fallback::nil_method("content_sections"))?)
         }
-        Pick::Category(slug) => {
-            let Some((cat, entries)) = by_slug(slug) else {
-                return missing_page(call, sess, ep.id, cat_missing).await.map(LoadOut::Redirect);
+        Pick::Category(_) | Pick::CategoryId(_) => {
+            let Some((cat, entries)) = structure.iter().find(|(c, _)| Some(c.id) == category) else {
+                return missing_page(call, session.unwrap_or_else(|| SessionHash::from_ctx(&call.ctx)), ep.id, cat_missing).await.map(LoadOut::Redirect);
             };
             let Some(page) = entries.first().cloned() else {
-                return missing_page(call, sess, ep.id, cat_missing).await.map(LoadOut::Redirect);
+                return missing_page(call, session.unwrap_or_else(|| SessionHash::from_ctx(&call.ctx)), ep.id, cat_missing).await.map(LoadOut::Redirect);
             };
             (cat, page)
         }
         Pick::Entry(cslug, eslug) => {
             let Some((cat, entries)) = by_slug(cslug) else {
-                return missing_page(call, sess, ep.id, entry_missing).await.map(LoadOut::Redirect);
+                return missing_page(call, session.unwrap_or_else(|| SessionHash::from_ctx(&call.ctx)), ep.id, entry_missing).await.map(LoadOut::Redirect);
             };
             let Some(one) = entries.iter().find(|e| e.slug.as_deref() == Some(eslug.as_str())) else {
-                return missing_page(call, sess, ep.id, entry_missing).await.map(LoadOut::Redirect);
+                return missing_page(call, session.unwrap_or_else(|| SessionHash::from_ctx(&call.ctx)), ep.id, entry_missing).await.map(LoadOut::Redirect);
             };
-            // its content renders with the legacy math handling
-            if one.content.as_deref().is_some_and(|c| c.contains("equation")) {
-                return Err(Fallback("eportfolio named page legacy math content"));
-            }
             (cat, one.clone())
         }
         Pick::EntryId(raw_entry_id) => {
@@ -244,57 +273,37 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<LoadOut, Fallback> 
             let Some((cat, one)) = found else {
                 return Ok(LoadOut::EntryNotFound(ep.id));
             };
-            if one.content.as_deref().is_some_and(|c| c.contains("equation")) {
-                return Err(Fallback("eportfolio entry by id legacy math content"));
-            }
             (cat, one)
         }
     };
     let (mut sections, textarea) = parse_sections(page.content.as_deref())?;
     // an attachment section's `@portfolio.user.attachments.find(page_section["attachment_id"])`
-    if sections.iter().any(|s| matches!(s, Section::Rich(RichSection { attachment: Some(_), .. }))) {
+    if sections.iter().any(|s| s.kind.as_deref() == Some("attachment")) {
         let files = store::user_attachments(e.pool, ep.user_id).await?;
-        for sec in &mut sections {
-            if let Section::Rich(r) = sec
-                && let Some((_, aid)) = r.attachment
-            {
-                // a missing file raises RecordNotFound; a nil content type, NoMethodError
-                let Some((_, uuid, _, name, ct, _)) = files.iter().find(|f| f.0 == aid) else {
-                    return Err(Fallback::NOT_FOUND);
-                };
-                let Some(ct) = ct else {
-                    return Err(Fallback::nil_method("starts_with?"));
-                };
-                r.attachment_file = Some((
-                    uuid.clone().unwrap_or_default(),
-                    name.clone().unwrap_or_default(),
-                    ct.starts_with("image"),
-                ));
-            }
+        for section in sections.iter_mut().filter(|s| s.kind.as_deref() == Some("attachment")) {
+            let raw = section.attachment.as_deref().unwrap_or_default();
+            let aid = crate::api::find::find_id(raw)?.ok_or(Fallback::NOT_FOUND)?;
+            let (_, uuid, _, name, ct, _) = files.iter().find(|f| f.0 == aid).ok_or(Fallback::NOT_FOUND)?;
+            let ct = ct.as_deref().ok_or_else(|| Fallback::nil_method("match"))?;
+            section.attachment_file = Some((
+                uuid.clone().unwrap_or_default(),
+                name.clone().unwrap_or_default(),
+                ct.starts_with("image"),
+            ));
         }
     }
-    // a submission section's preview iframe, for the owner's own submission
-    for sec in &mut sections {
-        if let Section::Rich(r) = sec
-            && let Some((_, sid)) = r.submission
+    for section in &mut sections {
+        if section.kind.as_deref() == Some("submission")
+            && let Some(sid) = section.submission.as_deref().and_then(crate::api::find::where_id)
             && let Some(title) = store::owner_submission_assignment_title(e.pool, ep.user_id, sid).await?
         {
-            r.submission_assignment_title = Some(title.unwrap_or_default());
-        }
-    }
-    if !owner_view {
-        // `page_section["content"]` on a String is a substring lookup
-        if sections.iter().any(|s| match s {
-            Section::Text(t) => ["section_type", "content", "attachment_id", "submission_id"].iter().any(|k| t.contains(k)),
-            Section::Rich(_) => false,
-        }) {
-            return Err(Fallback("eportfolio string section lookup"));
+            section.preview = Some((sid, title.unwrap_or_default()));
         }
     }
     let comments = if owner_view { vec![] } else { store::entry_page_comments(e.pool, page.id).await? };
     let entry_count = store::list_entries_for_eportfolio(e.pool, ep.id).await?.len();
     // the page renders the loaded flash, which then goes
-    let session_cookie = verified.then(|| {
+    let session_cookie = session.take().map(|mut sess| {
         sess.delete("flash");
         sess.to_set_cookie(&call.ctx.app.cookie_key, call.ctx.clock.now().timestamp())
     });
@@ -311,6 +320,7 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<LoadOut, Fallback> 
         env_owner_view,
         first_pick: matches!(pick, Pick::First),
         entry_pick: matches!(pick, Pick::Entry(..) | Pick::EntryId(..)),
+        category_pick: matches!(pick, Pick::CategoryId(..)),
         manage,
         update,
         moderate,
@@ -357,21 +367,27 @@ async fn editing_templates(
         t.file_list = format!("<b>{no_files}</b>");
     } else {
         let folders = store::user_active_folders(pool, me).await?;
-        if folders.iter().any(|f| f.3 == Some(true) || f.4.is_some() || f.5.is_some()) {
-            return Err(Fallback("eportfolio owner folder lock"));
-        }
+        use canvas_policy::files_facts::{FilesScope, load_files};
+        let scope = FilesScope { folders: folders.iter().map(|f| f.0).collect(), ..Default::default() };
+        let facts = load_files(pool, &scope).await?;
+        let locked: std::collections::HashSet<i64> = facts.files.folders.values()
+            .filter(|folder| folder.currently_locked(*now))
+            .map(|folder| folder.id)
+            .collect();
         let roots: Vec<_> = folders.iter().filter(|f| f.2.is_none()).collect();
         fn tree(
             out: &mut String,
             items: &[(bool, i64, String, String)],
-            folders: &[(i64, Option<String>, Option<i64>, Option<bool>, Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>)],
+            folders: &[(i64, Option<String>, Option<i64>)],
+            locked: &std::collections::HashSet<i64>,
             files: &[OwnerFile],
         ) {
             out.push_str("<ul>\n");
             for (is_file, id, name, mime) in items {
                 let kind = if *is_file { "file" } else { "folder" };
+                let lock_class = if !*is_file && locked.contains(id) { "folder_locked" } else { "" };
                 out.push_str(&format!(
-                    "<li class=\"{kind}  {mime} {kind}_{id}\">\n<span class=\"id\" style=\"display: none;\">{id}</span>\n<span class=\"text name\">{}</span>\n",
+                    "<li class=\"{kind} {lock_class} {mime} {kind}_{id}\">\n<span class=\"id\" style=\"display: none;\">{id}</span>\n<span class=\"text name\">{}</span>\n",
                     h(name)
                 ));
                 if !*is_file {
@@ -382,7 +398,7 @@ async fn editing_templates(
                     children.extend(fs.iter().map(|f| {
                         (true, f.0, f.3.clone().unwrap_or_default(), canvas_serializers::attachment::mime_class(f.4.as_deref()).to_string())
                     }));
-                    tree(out, &children, folders, files);
+                    tree(out, &children, folders, locked, files);
                 }
                 out.push_str("</li>\n");
             }
@@ -391,23 +407,26 @@ async fn editing_templates(
         let items: Vec<(bool, i64, String, String)> =
             roots.iter().map(|f| (false, f.0, f.1.clone().unwrap_or_default(), "folder".to_string())).collect();
         t.file_list = "<b></b>\n".into();
-        tree(&mut t.file_list, &items, &folders, &files);
+        tree(&mut t.file_list, &items, &folders, &locked, &files);
     }
     let subs = store::user_recent_submissions(pool, me).await?;
-    if subs.iter().any(|s| s.5.as_deref().is_some_and(|a| !a.trim().is_empty())) {
-        return Err(Fallback("eportfolio recent submission attachments"));
-    }
     if !subs.is_empty() {
         let click_to_select = h(&crate::i18n::t_inferred(l, "click to select", &[]));
         let mut out = String::new();
-        for (sid, title, course, submitted, updated, _, _) in &subs {
+        for (sid, title, course, submitted, updated, ids, _) in &subs {
+            let count = super::attachment_count(pool, *sid, ids.as_deref()).await?;
+            let attachments = if count > 0 {
+                h(&crate::i18n::t_count(l, "eportfolios.show.attachment_count", "1 Attachment", "%{count} Attachments", count, &[]))
+            } else {
+                String::new()
+            };
             let label = format!("{}, {}", h(title.as_deref().unwrap_or("")), h(course.as_deref().unwrap_or("")));
             out += &format!(
                 "<li class=\"submission \" id=\"submission_{sid}\">
-  <a href=\"/eportfolios/{ep_id}/entries/{{PAGE}}/submissions/{sid}\" style=\"display: none;\" class=\"submission_info\">{label}</a>
-  <span role=\"button\" class=\"Button Button--link\" style=\"font-size: 1.2em;\" tabindex=\"0\">{label}<span class=\"screenreader-only\">{click_to_select}</span></span>
+  <a href=\"/eportfolios/{ep_id}/entries/{{PAGE}}/submissions/{sid}\" style=\"display: none;\" class=\"submission_info\"> {label} </a>
+  <span role=\"button\" class=\"Button Button--link\" style=\"font-size: 1.2em;\" tabindex=\"0\"> {label} <span class=\"screenreader-only\"> {click_to_select} </span> </span>
   <div style=\"float: {right}; font-size: 0.8em; color: #aaa; margin-{right}: 20px; margin-top: 0.5em;\">{}</div>
-  <div style=\"font-size: 0.8em; color #aaa; margin-{left}: 20px;\"></div>
+  <div style=\"font-size: 0.8em; color #aaa; margin-{left}: 20px;\"> {attachments}</div>
   <div class=\"clear\"></div>
 </li>\n",
                 crate::i18n::datetime_string_event(l, submitted.unwrap_or(*updated), *now),
@@ -430,9 +449,9 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
         v.templates = editing_templates(pool, shell.user.id, &now, v.ep.id, l, rtl).await?;
     }
     let assets = page::assets::get().map_err(Fallback)?;
-    let img = |p: &str| assets.url_for(p).ok_or(Fallback("eportfolio image asset"));
+    let img = |p: &str| assets.path_to_asset(p);
     let (move_png, delete_png, loader_gif) =
-        (img("images/move.png")?, img("images/delete.png")?, img("images/ajax-loader-bar.gif")?);
+        (img("images/move.png"), img("images/delete.png"), img("images/ajax-loader-bar.gif"));
     let ep = &v.ep;
     let ep_name = ep.name.clone().unwrap_or_default();
     let page_name = v.page.name.clone().unwrap_or_default();
@@ -477,7 +496,7 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
     }
     let uuid = ep.uuid.clone().unwrap_or_default();
     let feed_title = h(&crate::i18n::t(l, "eportfolios.titles.feed", "Eportfolio Atom Feed", &[]));
-    let head_extra = if v.entry_pick {
+    let head_extra = if v.entry_pick || v.category_pick {
         String::new()
     } else if v.update {
         format!(
@@ -555,9 +574,9 @@ fn right_side(v: &View, csrf: &str, l: &str) -> String {
     let mut s = String::from("<div id=\"page_sidebar\">\n");
     if editing {
         let help = help_link_text(l);
-        s += &format!("<div class=\"rs-margin-bottom\"><a href=\"#\" class=\"wizard_popup_link\">{help}</a></div>\n");
+        s += &format!("<div class=\"rs-margin-bottom\">\n<a href=\"#\" class=\"wizard_popup_link\">{help}</a>\n</div>\n");
     }
-    s += "<div id=\"section_pages\">";
+    s += "<div id=\"section_pages\">\n";
     if v.moderate {
         let id = v.ep.id;
         let is_possible = v.ep.spam_status.as_deref() == Some("flagged_as_possible_spam");
@@ -580,7 +599,7 @@ fn right_side(v: &View, csrf: &str, l: &str) -> String {
             );
         }
     }
-    s += "<div id='page_list_mount'></div></div>\n";
+    s += "<div id='page_list_mount'></div>\n</div>\n";
     if editing {
         let edit = edit_link_text(l);
         let back = h(&crate::i18n::t(l, "eportfolios.show.links.back", "Back to Portfolio Dashboard", &[]));
@@ -751,14 +770,14 @@ fn section_html(idx: &str, section: Option<&Section>, move_png: &str, ep_id: i64
     let left = if rtl { "right" } else { "left" };
     let right = if rtl { "left" } else { "right" };
     let default_body = h(&crate::i18n::t(l, "eportfolios.page_section.rich_text.default_content", "Nothing Entered Yet", &[]));
+    let section = section.filter(|s| !s.blank);
     let (type_name, body) = match section {
         None => (
             h(&crate::i18n::t(l, "eportfolios.page_section.section_types.rich_text", "Rich Text Content", &[])),
             String::new(),
         ),
-        Some(Section::Text(_)) => (String::new(), default_body),
-        Some(Section::Rich(r)) => {
-            let tn = match r.type_kind {
+        Some(r) => {
+            let tn = match r.kind.as_deref().unwrap_or_default() {
                 "" => String::new(),
                 "rich_text" => h(&crate::i18n::t(l, "eportfolios.page_section.section_types.rich_text", "Rich Text Content", &[])),
                 "html" => h(&crate::i18n::t(l, "eportfolios.page_section.section_types.html", "HTML/Embedded Content", &[])),
@@ -781,7 +800,7 @@ fn section_html(idx: &str, section: Option<&Section>, move_png: &str, ep_id: i64
                     format!("<a href=\"{href}\">\n              {text}\n            </a>")
                 };
                 format!("\n        <div style=\"text-align: center;\" class=\"attachment\">\n          \n            {inner}\n          \n        </div>\n      ")
-            } else if let (Some((_, sid)), Some(asg_title)) = (&r.submission, &r.submission_assignment_title) {
+            } else if let Some((sid, asg_title)) = &r.preview {
                 let title = h(&crate::i18n::t_inferred(l, "%{assignment} preview", &[("assignment", asg_title)]));
                 format!(
                     "<iframe class=\"submission_preview\" src=\"/eportfolios/{ep_id}/entries/{page_id}/submissions/{sid}\" style=\"border: 1px solid #aaa; width: 100%; height: 300px; display: block; margin-{left}: auto; margin-{right}: auto;\" title=\"{title}\">\n          </iframe>"
@@ -792,26 +811,23 @@ fn section_html(idx: &str, section: Option<&Section>, move_png: &str, ep_id: i64
             (tn, b)
         }
     };
-    let stype = match section {
-        Some(Section::Rich(r)) => r.stype.as_str(),
-        _ => "rich_text",
-    };
-    let (read_only, submission_id, attachment_id) = match section {
-        Some(Section::Rich(RichSection { submission: Some((raw, _)), .. })) => ("read_only", h(raw), "&nbsp;".to_string()),
-        Some(Section::Rich(RichSection { attachment: Some((raw, _)), .. })) => ("read_only", "&nbsp;".to_string(), h(raw)),
-        _ => ("", "&nbsp;".to_string(), "&nbsp;".to_string()),
-    };
+    let stype = h(section.and_then(|s| s.kind.as_deref()).unwrap_or("rich_text"));
+    let attachment = section.and_then(|s| s.attachment.as_deref());
+    let submission = section.and_then(|s| s.submission.as_deref());
+    let read_only = if submission.is_some() || attachment.is_some() { "read_only" } else { "" };
+    let attachment_id = attachment.map(h).unwrap_or_else(|| "&nbsp;".into());
+    let submission_id = submission.map(h).unwrap_or_else(|| "&nbsp;".into());
     let move_title = h(&crate::i18n::t(l, "eportfolios.page_section.titles.move_section", "Drag to rearrange sections", &[]));
     let move_alt = h(&crate::i18n::t_inferred(l, "Drag to rearrange sections", &[]));
     let del_title = h(&crate::i18n::t(l, "eportfolios.page_section.titles.delete_section", "Delete this section", &[]));
     format!(
         "<div class=\"section {read_only}\" id=\"page_section_{idx}\">
   <a href=\"#\" class=\"move_link no-hover\" title=\"{move_title}\"><img alt=\"{move_alt}\" src=\"{move_png}\" /></a>
-  <div class=\"section_type_name\">{type_name}</div>
+  <div class=\"section_type_name\"> {type_name} </div>
   <div class=\"links\">
     <a href=\"#\" class=\"delete_page_section_link no-hover\" title=\"{del_title}\"><i class=\"icon-trash standalone-icon\"></i></a>
   </div>
-  <div class=\"section_content\">{body}</div>
+  <div class=\"section_content\"> {body} </div>
   <div style=\"display: none;\">
     <span class=\"section_type\">{stype}</span>
     <span class=\"attachment_id\">{attachment_id}</span>
@@ -910,8 +926,8 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
     {bl_sub}<br/>
 {submissions}
     <div class='button-container button-container-right-aligned clearfix'>
-      <button type=\"button\" class=\"cancel_content_button btn button-secondary btn-small\">{b_cancel}</button>
-      <button type=\"button\" class=\"select_submission_button btn btn-primary btn-small\">{b_sel_sub}</button>
+      <button type=\"button\" class=\"cancel_content_button btn button-secondary btn-small\"> {b_cancel} </button>
+      <button type=\"button\" class=\"select_submission_button btn btn-primary btn-small\"> {b_sel_sub} </button>
     </div>
   </div>
   <div class=\"edit_attachment_content form_content\" style=\"display: none;\">
@@ -922,7 +938,7 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
       </div><br/>
       {bl_upload}<br/>
       <input class=\"file_upload\" style=\"padding-{left}: 50px;\" type=\"file\" name=\"attachment[uploaded_data]\" id=\"attachment_uploaded_data\" />
-      <div style=\"font-size: 0.8em; margin-{left}: 20px;\">{quota_msg}</div>
+      <div style=\"font-size: 0.8em; margin-{left}: 20px;\"> {quota_msg} </div>
     </div>
     <div class='button-container button-container-right-aligned'>
       <button type=\"button\" class=\"upload_file_button btn btn-small\">{b_up_file}</button>
@@ -1124,6 +1140,10 @@ fn wizard_box(owner_view: bool, ep_id: i64, delete_png: &str, l: &str) -> String
         "              You can rename any section by clicking \"Rename\", rearrange sections by clicking \"Move To...\",\n              or delete sections by clicking \"Delete\" in the popup menu.\n",
         &[],
     ));
+    let secs_b1 = secs_b1.trim();
+    let secs_b2 = secs_b2.trim();
+    let pages_b1 = pages_b1.trim();
+    let pages_b2 = pages_b2.trim();
     s += &format!(
         "<li class=\"option information_step\">
   <a href=\"#\" class=\"header icon-info\">{h_intro}</a>
@@ -1175,6 +1195,9 @@ fn wizard_box(owner_view: bool, ep_id: i64, delete_png: &str, l: &str) -> String
             "                To add new subsections, find and click the type of content you\n                want to add in the options list on the right side of the page\n                (%{showme}).\n",
             &[("showme", &show_me("page_add_subsection_hover"))],
         );
+        let pc_b2 = pc_b2.trim();
+        let pc_b3 = pc_b3.trim();
+        let pc_b4 = pc_b4.trim();
         s += &format!(
             "<li class=\"option edit_step\">
   <a href=\"#\" class=\"header\">{h_pc}</a>
@@ -1273,24 +1296,51 @@ fn wizard_box(owner_view: bool, ep_id: i64, delete_png: &str, l: &str) -> String
 }
 
 /// One of `EportfolioEntry#content_sections`.
-enum Section {
-    /// A bare string (`Array(content)` of a String).
-    Text(String),
-    /// A `rich_text` or `html` hash section, its content already `Sanitize.clean`ed.
-    Rich(RichSection),
+struct Section {
+    blank: bool,
+    kind: Option<String>,
+    body: Option<String>,
+    submission: Option<String>,
+    preview: Option<(i64, String)>,
+    attachment: Option<String>,
+    attachment_file: Option<(String, String, bool)>,
 }
 
-struct RichSection {
-    stype: String,
-    type_kind: &'static str,
-    body: Option<String>,
-    /// A submission section's `submission_id` as stored and as an id.
-    submission: Option<(String, i64)>,
-    submission_assignment_title: Option<String>,
-    /// An attachment section's `attachment_id` as stored and as an id, and
-    /// the owner's file it names: `(uuid, display_name, image?)`.
-    attachment: Option<(String, i64)>,
-    attachment_file: Option<(String, String, bool)>,
+impl Section {
+    /// The partial displays both raw IDs, but only looks up the resource
+    /// selected by section_type. String#[] returns its matching substring.
+    fn load(item: &canvas_core::yaml::Value) -> Result<Self, Fallback> {
+        use canvas_core::yaml::Value as Yaml;
+        let get = |name: &str| {
+            if let Yaml::Str(text) = item {
+                return text.contains(name).then(|| name.to_owned());
+            }
+            match item.get(name)? {
+                Yaml::Nil | Yaml::Bool(false) => None,
+                Yaml::Str(t) => Some(t.clone()),
+                v => Some(crate::api::raised::ruby_inspect_yaml(v)),
+            }
+        };
+        let kind = get("section_type");
+        let body = match kind.as_deref() {
+            None | Some("rich_text" | "html") => get("content")
+                .map(|c| crate::user_content::sanitize(&c)).transpose()?,
+            _ => Some(String::new()),
+        };
+        Ok(Self {
+            blank: matches!(item, Yaml::Nil | Yaml::Bool(false)),
+            kind,
+            body,
+            submission: get("submission_id"),
+            attachment: get("attachment_id"),
+            preview: None,
+            attachment_file: None,
+        })
+    }
+}
+
+fn section_error(message: String) -> Fallback {
+    Fallback::raised("ActionView::Template::Error", format!("{message} caused by {message}"))
 }
 
 /// `content_sections` and the textarea's `content.to_s` (Ruby 3.4 `inspect`).
@@ -1299,96 +1349,34 @@ fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback>
     use canvas_core::yaml::Value as Yaml;
     let Some(raw) = raw else { return Ok((vec![], String::new())) };
     if !raw.starts_with("---") {
-        return Ok((vec![Section::Text(raw.to_string())], raw.to_string()));
+        return Ok((vec![Section::load(&Yaml::Str(raw.to_string()))?], raw.to_string()));
     }
     match crate::api::raised::yaml(raw)? {
         Yaml::Nil => Ok((vec![], String::new())),
-        Yaml::Str(t) => Ok((vec![Section::Text(t.clone())], t)),
+        Yaml::Bool(false) => Ok((vec![], "false".into())),
+        Yaml::Str(t) => Ok((vec![Section::load(&Yaml::Str(t.clone()))?], t)),
         Yaml::Array(items) => {
             let mut sections = Vec::with_capacity(items.len());
             let mut inspected = Vec::with_capacity(items.len());
             for item in items {
-                inspected.push(ruby_inspect_yaml(&item));
+                inspected.push(crate::api::raised::ruby_inspect_yaml(&item));
                 match item {
-                    Yaml::Str(t) => {
-                        sections.push(Section::Text(t));
+                    Yaml::Nil | Yaml::Bool(false) | Yaml::Str(_) | Yaml::Hash(_) | Yaml::HashWithIndifferentAccess(_) => {
+                        sections.push(Section::load(&item)?);
                     }
-                    Yaml::Hash(map) | Yaml::HashWithIndifferentAccess(map) => {
-                        let mut fields: Vec<(String, Option<String>)> = Vec::new();
-                        for (k, v) in map {
-                            let name = match k {
-                                Yaml::Symbol(n) | Yaml::Str(n) => n,
-                                _ => continue,
-                            };
-                            let val = match &v {
-                                Yaml::Str(t) => Some(t.clone()),
-                                Yaml::Int(i) => Some(i.to_string()),
-                                Yaml::Bool(b) => Some(b.to_string()),
-                                Yaml::Nil => None,
-                                _ => Some(ruby_inspect_yaml(&v)),
-                            };
-                            fields.push((name, val));
-                        }
-                        let get = |k: &str| fields.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.clone());
-                        let stype = get("section_type");
-                        if let Some(att) = get("attachment_id") {
-                            if stype.as_deref() != Some("attachment") || get("submission_id").is_some() {
-                                return Err(Fallback("eportfolio page section HTML"));
-                            }
-                            let id = att.parse::<i64>().map_err(|_| Fallback("eportfolio page section HTML"))?;
-                            sections.push(Section::Rich(RichSection {
-                                stype: "attachment".into(),
-                                type_kind: "attachment",
-                                body: Some(String::new()),
-                                submission: None,
-                                submission_assignment_title: None,
-                                attachment: Some((att, id)),
-                                attachment_file: None,
-                            }));
-                            continue;
-                        }
-                        if let Some(sub) = get("submission_id") {
-                            if stype.as_deref() != Some("submission") {
-                                return Err(Fallback("eportfolio page section HTML"));
-                            }
-                            let id = sub.parse::<i64>().map_err(|_| Fallback("eportfolio page section HTML"))?;
-                            sections.push(Section::Rich(RichSection {
-                                stype: "submission".into(),
-                                type_kind: "submission",
-                                body: Some(String::new()),
-                                submission: Some((sub, id)),
-                                submission_assignment_title: None,
-                                attachment: None,
-                                attachment_file: None,
-                            }));
-                            continue;
-                        }
-                        let type_kind = match stype.as_deref() {
-                            // `page_section["section_type"] == "rich_text"`; a hash without one names nothing
-                            None => "",
-                            Some("rich_text") => "rich_text",
-                            Some("html") => "html",
-                            _ => return Err(Fallback("eportfolio page section HTML")),
-                        };
-                        let body = match get("content") {
-                            Some(c) => Some(crate::user_content::sanitize(&c)?),
-                            None => None,
-                        };
-                        sections.push(Section::Rich(RichSection {
-                            stype: stype.unwrap_or_else(|| "rich_text".into()),
-                            type_kind,
-                            body,
-                            submission: None,
-                            submission_assignment_title: None,
-                            attachment: None,
-                            attachment_file: None,
-                        }));
+                    // The partial indexes each section with a string key.
+                    Yaml::Array(_) | Yaml::Int(_) => {
+                        return Err(section_error("no implicit conversion of String into Integer".into()));
                     }
-                    _ => return Err(Fallback("eportfolio page section HTML")),
+                    _ => return Err(section_error(format!("undefined method '[]' for {}", crate::api::raised::ruby_inspect_yaml(&item)))),
                 }
             }
             Ok((sections, format!("[{}]", inspected.join(", "))))
         }
-        _ => Err(Fallback("eportfolio page content shape")),
+        Yaml::Hash(pairs) | Yaml::HashWithIndifferentAccess(pairs) if pairs.is_empty() => Ok((vec![], "{}".into())),
+        Yaml::Hash(_) | Yaml::HashWithIndifferentAccess(_) => {
+            Err(section_error("no implicit conversion of String into Integer".into()))
+        }
+        value => Err(section_error(format!("undefined method 'map' for {}", crate::api::raised::ruby_inspect_yaml(&value)))),
     }
 }

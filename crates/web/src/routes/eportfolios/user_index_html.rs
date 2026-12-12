@@ -27,7 +27,7 @@ struct View {
 async fn user_index_page(req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
-    let view = match load(&call, &headers).await {
+    let view = match load(&call, &headers, &fullpath).await {
         Ok(Err(res)) => return Ok(res),
         Ok(Ok(v)) => Ok(v),
         Err(f) => Err(f),
@@ -38,15 +38,18 @@ async fn user_index_page(req: Req, headers: axum::http::HeaderMap) -> Result<Res
     render(&req, view?).await
 }
 
-async fn load(call: &Call, headers: &axum::http::HeaderMap) -> Result<Result<View, Response>, Fallback> {
+async fn load(call: &Call, headers: &axum::http::HeaderMap, fullpath: &str) -> Result<Result<View, Response>, Fallback> {
     let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback::LOGIN_REQUIRED)?;
     // `before_action :verified_user_check`
     let e = Env::new(call, true, false).await?;
     if let Some(res) = e.unverified_page(headers).await? {
         return Ok(Err(res));
     }
-    if e.root_settings.truthy("horizon_account") {
-        return Err(Fallback("eportfolios load_canvas_career"));
+    if !crate::routes::submissions::value_to_boolean(call.params.get("force_classic"))
+        && call.params.get("invitation").is_none_or(|s| s.trim().is_empty())
+        && crate::routes::gated::career_apps(call, me, headers).await?.0 != "academic"
+    {
+        return Ok(Err(crate::redirect::found(&format!("{}/career{fullpath}", call.origin))));
     }
     let show_deprecation = e.deprecation_notice().await?;
     let facts = e.load_facts(&[me]).await?;
@@ -72,7 +75,7 @@ async fn load(call: &Call, headers: &axum::http::HeaderMap) -> Result<Result<Vie
 }
 
 async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
-    let shell = Shell::load(req).await?;
+    let shell = Shell::load_after_career(req).await?;
     let pool = req.ctx.app.db.default_pool();
     // `datetime_string` prints in `Time.zone`
     let zone = crate::time_parse::request_zone(&req.ctx).await?;

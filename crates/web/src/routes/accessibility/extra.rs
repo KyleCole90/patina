@@ -392,14 +392,17 @@ pub(super) async fn generate_table_caption(
 }
 
 async fn generate_table_caption_action(call: Call, x: Extra) -> Outcome {
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     if !ai_feature_enabled(&c, "a11y_checker_ai_table_caption_generation").await? {
         return super::missing_template(&call, &x, c.course).await;
     }
     let bad = || call.enc.render(StatusCode::BAD_REQUEST, json!({ "error": "Table not found" }));
-    let content_type = param_opt_str(call.params.value("content_type"))?.unwrap_or_default();
-    let raw_id = param_opt_str(call.params.value("content_id"))?.unwrap_or_default();
-    let path = param_opt_str(call.params.value("path"))?.unwrap_or_default();
+    let content_type = param_opt_str(call.params.value("content_type")).unwrap_or_default();
+    let raw_id = param_opt_str(call.params.value("content_id")).unwrap_or_default();
+    let path = param_opt_str(call.params.value("path")).unwrap_or_default();
     if content_type.trim().is_empty()
         || raw_id.trim().is_empty()
         || path.trim().is_empty()
@@ -438,14 +441,17 @@ pub(super) async fn generate_alt_text(
 }
 
 async fn generate_alt_text_action(call: Call, x: Extra) -> Outcome {
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     if !ai_feature_enabled(&c, "a11y_checker_ai_alt_text_generation").await? {
         return super::missing_template(&call, &x, c.course).await;
     }
     let invalid = || call.enc.render(StatusCode::BAD_REQUEST, json!({ "error": "Invalid or missing parameters" }));
-    let content_type = param_opt_str(call.params.value("content_type"))?.unwrap_or_default();
-    let raw_id = param_opt_str(call.params.value("content_id"))?.unwrap_or_default();
-    let path = param_opt_str(call.params.value("path"))?.unwrap_or_default();
+    let content_type = param_opt_str(call.params.value("content_type")).unwrap_or_default();
+    let raw_id = param_opt_str(call.params.value("content_id")).unwrap_or_default();
+    let path = param_opt_str(call.params.value("path")).unwrap_or_default();
     if content_type.trim().is_empty()
         || raw_id.trim().is_empty()
         || path.trim().is_empty()
@@ -606,12 +612,15 @@ pub(super) async fn issues_create(
 }
 
 async fn issues_create_action(call: Call, x: Extra) -> Outcome {
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     if !check_issues_tab(&call, &c).await? {
         return super::missing_template(&call, &x, c.course).await;
     }
     let pool = c.env.pool;
-    let search = param_opt_str(call.params.value("search"))?.filter(|s| !s.trim().is_empty());
+    let search = param_opt_str(call.params.value("search")).filter(|s| !s.trim().is_empty());
     let pages_rows = db::list_course_wiki_pages_for_issues(pool, c.course).await?;
     let assign_rows = db::list_course_assignments_for_issues(pool, c.course).await?;
     let ann_rows = db::list_course_announcements_for_issues(pool, c.course).await?;
@@ -722,15 +731,18 @@ pub(super) async fn issues_update(
 }
 
 async fn issues_update_action(call: Call, x: Extra) -> Outcome {
-    let c = check(&call, &x).await?;
+    let c = match check(&call, &x).await? {
+        Ok(c) => c,
+        Err(response) => return Ok(response),
+    };
     if !check_issues_tab(&call, &c).await? {
         return super::missing_template(&call, &x, c.course).await;
     }
-    let rule = param_opt_str(call.params.value("rule"))?.unwrap_or_default();
-    let content_type = param_opt_str(call.params.value("content_type"))?.unwrap_or_default();
+    let rule = param_opt_str(call.params.value("rule")).unwrap_or_default();
+    let content_type = param_opt_str(call.params.value("content_type")).unwrap_or_default();
     let content_id = call.params.value("content_id");
-    let path = param_opt_str(call.params.value("path"))?;
-    let value = param_opt_str(call.params.value("value"))?;
+    let path = param_opt_str(call.params.value("path"));
+    let value = param_opt_str(call.params.value("value"));
     let id = match content_type.as_str() {
         "Syllabus" => c.course,
         "Page" | "Assignment" | "DiscussionTopic" | "Announcement" => {

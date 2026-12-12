@@ -42,6 +42,9 @@ pub fn unknown_email() -> String {
 /// (`render_unauthorized_action` sets `path_parameters[:format] = nil`).
 pub const NIL: &str = "\0nil";
 
+/// An explicit `defaults: { format: :csv }` is a Symbol in path_parameters.
+const CSV_DEFAULT: &str = "\0:csv";
+
 /// Ruby 3.4 `String#inspect` for the plain strings request params hold.
 pub fn ruby_str(s: &str) -> String {
     let mut out = String::from("\"");
@@ -245,6 +248,10 @@ fn mime(path: &str, json: bool, js: bool, accept: Option<&str>, path_parameters:
     let s = |v: &str| Y::Str(v.into());
     let (symbol, synonyms, string) = if path_parameters.contains(&("format", "mp4")) {
         (Some("mp4"), vec![], "video/mp4")
+    } else if path_parameters.contains(&("format", "zip")) {
+        (Some("zip"), vec![], "application/zip")
+    } else if path_parameters.contains(&("format", CSV_DEFAULT)) {
+        (Some("csv"), vec![], "text/csv")
     } else if path.ends_with(".atom") || path_parameters.contains(&("format", "atom")) {
         (Some("atom"), vec![], "application/atom+xml")
     } else if js {
@@ -468,7 +475,11 @@ fn push_request_env(data: &mut Vec<(Y, Y)>, parts: &Parts, path_parameters: &[(&
     let path_params: Vec<String> =
         path_parameters
             .iter()
-            .map(|(k, v)| if *v == NIL { format!("{k}: nil") } else { format!("{k}: {}", ruby_str(v)) })
+            .map(|&(k, v)| match (k, v) {
+                (_, NIL) => format!("{k}: nil"),
+                ("format", CSV_DEFAULT) => "format: :csv".into(),
+                _ => format!("{k}: {}", ruby_str(v)),
+            })
             .collect();
     data.push((s("path_parameters"), Y::Str(format!("{{{}}}", path_params.join(", ")))));
     data.push((s("query_parameters"), Y::Str(inspect_form(query.as_bytes()))));
@@ -755,7 +766,11 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
     // `ApiRouteSet`'s `format: :json` default; `/api/graphql` is routed
     // outside it
     if api && raw != "/api/graphql" {
-        out.push(("format".to_string(), "json".to_string()));
+        let format = match (controller, action) {
+            ("group_categories", "export" | "export_tags") => CSV_DEFAULT,
+            _ => "json",
+        };
+        out.push(("format".to_string(), format.to_string()));
     }
     out.push(("controller".into(), controller.into()));
     out.push(("action".into(), action.into()));

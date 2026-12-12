@@ -278,7 +278,7 @@ async fn entry_attachment_action(
     if call.ctx.login.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);
     }
-    let mut e = Env::new(&call, false, xhr).await?;
+    let e = Env::new(&call, false, xhr).await?;
     let ep_id = e.local_id(&raw_ep)?;
     let entry_id = e.local_id(&raw_entry)?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
@@ -288,7 +288,6 @@ async fn entry_attachment_action(
         let req = super::page_req_from_call(&call, &headers, &uri, true);
         return super::not_found_after_rce(&req, &headers, true).await;
     };
-    e.session_ep_ids = Some(super::session_eportfolio_ids(&call)?.1);
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
         if !xhr {
