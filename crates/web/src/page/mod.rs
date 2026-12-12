@@ -35,7 +35,7 @@ pub use context::{AccountShell, CourseShell, GroupShell, LoadOpts, sis_grade_exp
 pub use env::stringify_ids;
 pub use nav::{Crumb, Tab};
 pub use shell::{Owner, Shell};
-pub(crate) use shell::english_only;
+pub(crate) use shell::{english_only, root_service_enabled};
 
 use crate::api::{Fallback, Params};
 use crate::ctx::{Ctx, CtxError};
@@ -116,6 +116,8 @@ pub struct Page {
     pub env: Map<String, Value>,
     /// Extra entries merged into `ENV.FEATURES` before `new_math_equation_handling`.
     pub extra_features: Vec<(&'static str, Value)>,
+    /// FEATURES added by an action after the course before_action ran.
+    pub action_features: Vec<(&'static str, Value)>,
     /// `use_new_math_equation_handling?` is false (`quizzes#edit`, the
     /// `question_banks` and `eportfolio_entries` controllers).
     pub legacy_math: bool,
@@ -535,7 +537,7 @@ fn renders_html_for_any_format(path: &str) -> bool {
 /// search.
 fn answers_json_itself(path: &str) -> bool {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    matches!(segs.as_slice(), ["accounts", _, "sub_accounts" | "sub_accounts.json"])
+    matches!(segs.as_slice(), ["help_links"] | ["accounts", _, "sub_accounts" | "sub_accounts.json"])
 }
 
 /// Actions whose handler answers every format itself (`media_objects#show`

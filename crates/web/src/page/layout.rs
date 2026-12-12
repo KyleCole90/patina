@@ -494,6 +494,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     for (k, v) in course.iter().flat_map(|c| c.features.iter()) {
         js_env["FEATURES"][*k] = v.clone();
     }
+    let show_notebook = page.action_features.iter().any(|(k, v)| *k == "notebook" && *v == true);
+    for (k, v) in page.action_features {
+        js_env["FEATURES"][k] = v;
+    }
     let minimal_layout = page.borderless_lti || page.mobile_embed || page.in_rce_lti;
     if top_nav && !minimal_layout {
         js_env.insert("INIT_DRAWER_LAYOUT_MUTEX".into(), json!("init-drawer-layout"));
@@ -916,6 +920,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 },
                 top_nav,
                 immersive_reader,
+                show_notebook => show_notebook,
+                show_study_assist => page.js_bundles.contains(&"study_assist"),
                 tutorials_enabled,
                 instui_topnav,
                 crumbs,

@@ -99,6 +99,9 @@
 {% if top_nav %}
   <div id="drawer-layout-mount-point"></div>
 {%- endif %}
+{%- if show_study_assist %}
+  <div id="study_assist_drawer_layout_mount_point"></div>
+{%- endif %}
 <div id="application" class="ic-app ">
 {%- if not no_headers %}
 {% include "nav_header.html" %}
@@ -151,6 +154,12 @@
             <a class="btn btn-top-nav" id="easy_student_view" aria-label="{{ student_view_text }}" rel="nofollow" data-method="post" href="{{ student_view_href }}">
               <i class="icon-student-view"></i> {{ student_view_text }}
 </a>
+{%- endif %}
+{%- if show_notebook %}
+              <div id="notebook_mount_point"></div>
+{%- endif %}
+{%- if show_study_assist %}
+              <div id="study_assist_mount_point"></div>
 {%- endif %}
 {%- if immersive_reader %}
               <div id="immersive_reader_mount_point"></div>
