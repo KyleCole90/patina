@@ -406,7 +406,7 @@ impl<'a> Policy<'a> {
     }
 
     /// `DiscussionTopic#low_level_locked_for?(user, check_policies:)`
-    pub(crate) fn topic_locked_for(
+    pub fn topic_locked_for(
         &self,
         dt: &DiscussionTopic,
         user: Option<UserId>,
