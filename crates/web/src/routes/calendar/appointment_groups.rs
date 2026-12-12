@@ -25,7 +25,7 @@ use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::events_api::load_render_data;
-use super::json::{EventJsonOpts, appointment_group_json, calendar_event_json};
+use super::json::{EventJsonOpts, EventRenderData, appointment_group_json, calendar_event_json};
 use super::{
     CalPerm, ContextRef, Outcome, ag_participant_type, ag_rights, icu_ranks,
     course_concluded, ensure_single_shard, invalid_page, param_strings, parse_id,
@@ -518,6 +518,47 @@ async fn ag_sub_parts(pool: &canvas_db::PgPool, subs: &[cdb::AppointmentGroupSub
     Ok(AgSubParts { section_ids, group_category: gc, nil_sub_context })
 }
 
+/// `get_appointment_group` sets @context before any changes to the group's
+/// contexts. Course.where(id: ...).to_a.first uses the query's own order.
+pub(super) async fn first_course(
+    pool: &canvas_db::PgPool,
+    data: &EventRenderData,
+    id: i64,
+) -> Result<Option<i64>, Fallback> {
+    let ids: Vec<i64> = data.ag_common_codes.get(&id).into_iter().flatten()
+        .filter_map(|code| code.strip_prefix("course_")?.parse().ok())
+        .collect();
+    let first = cdb::course_ids_heap_order(pool, &ids).await?.into_iter().next();
+    if let Some(cid) = first {
+        crate::after_write::note_context("Course", cid);
+    } else {
+        crate::after_write::note_no_context();
+    }
+    Ok(first)
+}
+
+/// Context.find_by_asset_string permits only Context::CONTEXT_TYPES.
+/// A missing object stays nil for create and is compacted by contexts=.
+async fn group_context(pool: &canvas_db::PgPool, code: &str) -> Result<Option<ContextRef>, Fallback> {
+    let normalized;
+    let code = if let Some(id) = code.strip_prefix("course_syllabus_") {
+        normalized = format!("course_{id}");
+        &normalized
+    } else {
+        code
+    };
+    let Some(ctx) = ContextRef::parse(code)? else { return Ok(None) };
+    let exists = match ctx {
+        ContextRef::Course(_) => true, // fetched in bulk below
+        ContextRef::CourseSection(id) => !cdb::sections_by_ids(pool, &[id]).await?.is_empty(),
+        ContextRef::Account(id) => cdb::account_cal_by_id(pool, id).await?.is_some(),
+        ContextRef::User(id) => !cdb::users_by_ids(pool, &[id]).await?.is_empty(),
+        ContextRef::Group(id) => !cdb::groups_by_ids(pool, &[id]).await?.is_empty(),
+        ContextRef::AppointmentGroup(_) => false,
+    };
+    Ok(exists.then_some(ctx))
+}
+
 async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let viewer_id = match require_user(&call)? {
@@ -532,17 +573,16 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         return Ok(call.error(ApiError::NotFound));
     }
 
+    let mut contexts = Vec::new();
     let mut course_ids = Vec::new();
     for code in &context_codes {
-        match ContextRef::parse(code)? {
-            Some(ContextRef::Course(cid)) => course_ids.push(cid),
-            _ => return Err(Fallback("non-course appointment_group context")),
+        let ctx = group_context(pool, code).await?;
+        if let Some(ContextRef::Course(cid)) = ctx {
+            course_ids.push(cid);
         }
+        contexts.push(ctx);
     }
     let courses = cdb::courses_by_ids(pool, &course_ids).await?;
-    if courses.len() != course_ids.iter().collect::<HashSet<_>>().len() {
-        return Ok(call.error(ApiError::NotFound));
-    }
     let term_ids: Vec<i64> = courses
         .iter()
         .map(|c| c.enrollment_term_id)
@@ -555,20 +595,48 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         .map(|t| (t.id, t))
         .collect();
     let now = call.ctx.clock.now_naive();
-    if courses
-        .iter()
-        .any(|c| course_concluded(c, terms.get(&c.enrollment_term_id), now))
-    {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "cannot create an appointment group for a concluded course" }),
-        )));
+    // These are two separate any? passes, in parameter order.
+    for ctx in &contexts {
+        let concluded = match ctx {
+            None => return Err(Fallback::nil_method("concluded?")),
+            Some(ContextRef::Course(cid)) => {
+                let course = courses.iter().find(|c| c.id == *cid)
+                    .ok_or_else(|| Fallback::nil_method("concluded?"))?;
+                course_concluded(course, terms.get(&course.enrollment_term_id), now)
+            }
+            Some(ContextRef::CourseSection(sid)) => {
+                let section = canvas_db::enrollments_store::section_by_id(pool, *sid).await?
+                    .ok_or_else(|| Fallback::nil_method("concluded?"))?;
+                if let Some(end) = section.end_at.filter(|_| section.restrict_enrollments_to_section_dates == Some(true)) {
+                    end < now
+                } else {
+                    let course = cdb::courses_by_ids(pool, &[section.course_id]).await?.pop()
+                        .ok_or_else(|| Fallback::nil_method("concluded?"))?;
+                    let term = cdb::terms_by_ids(pool, &[course.enrollment_term_id]).await?.pop();
+                    course_concluded(&course, term.as_ref(), now)
+                }
+            }
+            _ => false,
+        };
+        if concluded {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "cannot create an appointment group for a concluded course" }),
+            )));
+        }
     }
-    if courses.iter().any(|c| c.horizon_course.unwrap_or(false)) {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "cannot create an appointment group for a Canvas Career course" }),
-        )));
+    for ctx in contexts.into_iter().flatten() {
+        let ContextRef::Course(cid) = ctx else {
+            return Err(Fallback::raised("NoMethodError", format!(
+                "undefined method 'horizon_course?' for an instance of {}", ctx.context_type()
+            )));
+        };
+        if courses.iter().any(|c| c.id == cid && c.horizon_course.unwrap_or(false)) {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "cannot create an appointment group for a Canvas Career course" }),
+            )));
+        }
     }
 
     let allow_observer = call.params.boolean("appointment_group[allow_observer_signup]");
@@ -741,7 +809,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     }
 
     // Parse & validate new_appointments
-    let new_slots = parse_new_appointments(&call).await?;
+    let new_slots = parse_new_appointments(&call, false).await?;
     if let Some(err_resp) = validate_appointments(&call, &[], &new_slots) {
         return Ok(err_resp);
     }
@@ -757,7 +825,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     } else {
         None
     };
-    let inserted = cdb::insert_appointment_group(pool, &ag_row, now).await?;
+    let inserted = cdb::insert_appointment_group(pool, &ag_row, now).await.map_err(Fallback::after_write)?;
     for c in &courses {
         cdb::insert_appointment_group_context(
             pool,
@@ -767,10 +835,10 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             &format!("course_{}", c.id),
             now,
         )
-        .await?;
+        .await.map_err(Fallback::after_write)?;
     }
     for (st, sid, sc) in &ag_sub_rows {
-        cdb::insert_appointment_group_sub_context(pool, inserted.id, *st, *sid, sc, now).await?;
+        cdb::insert_appointment_group_sub_context(pool, inserted.id, *st, *sid, sc, now).await.map_err(Fallback::after_write)?;
     }
 
     let ecc = courses
@@ -813,7 +881,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 now,
             },
         )
-        .await?;
+        .await.map_err(Fallback::after_write)?;
         created_slots.push(slot);
     }
     // the group's after_save broadcast, once its autosaved appointments exist
@@ -840,7 +908,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 Some(&created_slots),
             )
         })
-        .await??;
+        .await.map_err(Fallback::after_write)?.map_err(Fallback::after_write)?;
     Ok(call.enc.render(StatusCode::CREATED, body))
 }
 
@@ -863,6 +931,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     };
 
     let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
+    first_course(pool, &data, ag.id).await?;
     let orig_ag = ag.clone();
     let ag_r = data.ag_rights.get(&ag.id);
     if !ag_r.is_some_and(|r| r.update) {
@@ -887,25 +956,29 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     let old_ctxs = data.ag_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
     let old_subs = data.ag_sub_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
     let old_codes: Vec<&str> = old_ctxs.iter().filter_map(|c| c.context_code.as_deref()).collect();
-    let mut new_course_ids: Vec<i64> = Vec::new();
-    for code in param_strings(&call.params, "appointment_group[context_codes]") {
-        match ContextRef::parse(&code)? {
-            Some(ContextRef::Course(cid)) => {
-                if !old_codes.contains(&code.as_str()) && !new_course_ids.contains(&cid) {
-                    new_course_ids.push(cid);
-                }
-            }
-            None => {}
-            Some(_) => return Err(Fallback("non-course appointment_group context")),
-        }
-    }
-    let found: HashSet<i64> = cdb::courses_by_ids(pool, &new_course_ids).await?.iter().map(|c| c.id).collect();
-    new_course_ids.retain(|cid| found.contains(cid));
     let group_category_only =
         old_subs.len() == 1 && old_subs[0].sub_context_type.as_deref() == Some("GroupCategory");
-    if group_category_only {
-        new_course_ids.clear();
+    let mut additions = Vec::new();
+    if !group_category_only {
+        for code in param_strings(&call.params, "appointment_group[context_codes]") {
+            let Some(ctx) = group_context(pool, &code).await? else { continue };
+            if !matches!(ctx, ContextRef::Course(_) | ContextRef::CourseSection(_)) {
+                return Err(Fallback::raised("ActiveRecord::AssociationTypeMismatch", format!(
+                    "one of Course, CourseSection expected, got {}", ctx.context_type()
+                )));
+            }
+            if !old_codes.contains(&ctx.asset_string().as_str()) && !additions.contains(&ctx) {
+                additions.push(ctx);
+            }
+        }
     }
+    let course_ids: Vec<_> = additions.iter().filter_map(|ctx| match ctx {
+        ContextRef::Course(cid) => Some(*cid),
+        _ => None,
+    }).collect();
+    let new_course_ids: Vec<_> = cdb::courses_by_ids(pool, &course_ids).await?
+        .into_iter().map(|c| c.id).collect();
+    additions.retain(|ctx| !matches!(ctx, ContextRef::Course(id) if !new_course_ids.contains(id)));
     let old_course_ids: Vec<i64> = old_ctxs
         .iter()
         .filter(|c| c.context_type.as_deref() == Some("Course"))
@@ -1012,7 +1085,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         .get(&ag.id)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let new_slots = parse_new_appointments(&call).await?;
+    let new_slots = parse_new_appointments(&call, !existing_appts.is_empty()).await?;
     if let Some(err_resp) = validate_appointments(&call, existing_appts, &new_slots) {
         return Ok(err_resp);
     }
@@ -1045,28 +1118,19 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         }
         None => None,
     };
-    // Both raise after the update saved, and the report names `@context`
-    // (`get_appointment_group`'s first of `contexts_for_user`); nothing is
-    // written yet
-    if publish && !was_pending {
-        return Err(Fallback("appointment_group publish! outside pending"));
-    }
-    if matches!(notice, Some(AgPublished::NilSubContext)) {
-        return Err(Fallback("appointment_group broadcast to a missing sub_context"));
-    }
-
     let now = call.ctx.clock.now_naive();
     let ag_ctxs = old_ctxs;
-    for cid in &new_course_ids {
-        cdb::insert_appointment_group_context(pool, ag.id, "Course", *cid, &format!("course_{cid}"), now).await?;
+    for ctx in &additions {
+        cdb::insert_appointment_group_context(pool, ag.id, ctx.context_type(), ctx.id(), &ctx.asset_string(), now)
+            .await.map_err(Fallback::after_write)?;
     }
     for (st, sid, sc) in &new_sub_rows {
-        cdb::insert_appointment_group_sub_context(pool, ag.id, *st, *sid, sc, now).await?;
+        cdb::insert_appointment_group_sub_context(pool, ag.id, *st, *sid, sc, now).await.map_err(Fallback::after_write)?;
     }
     let ecc = old_codes
         .iter()
         .map(|c| c.to_string())
-        .chain(new_course_ids.iter().map(|cid| format!("course_{cid}")))
+        .chain(additions.iter().map(|ctx| ctx.asset_string()))
         .collect::<Vec<_>>()
         .join(",");
     let root_acct = ag_ctxs
@@ -1109,7 +1173,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
                 now,
             },
         )
-        .await?;
+        .await.map_err(Fallback::after_write)?;
         created_slots.push(slot);
     }
 
@@ -1142,13 +1206,21 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         ag
     };
     // update_appointments: a context change rewrites every slot's root account and contexts
-    if new_course_ids.is_empty() {
-        cdb::sync_appointment_group_events(pool, &updated, None, None).await?;
+    if additions.is_empty() {
+        cdb::sync_appointment_group_events(pool, &updated, None, None).await.map_err(Fallback::after_write)?;
     } else {
-        cdb::sync_appointment_group_events(pool, &updated, root_acct, Some(&ecc)).await?;
+        cdb::sync_appointment_group_events(pool, &updated, root_acct, Some(&ecc)).await.map_err(Fallback::after_write)?;
     }
     if let Some(b) = &notice {
         b.send(&call, &updated, now).await.map_err(Fallback::after_write)?;
+    }
+
+    // The update and its callbacks commit before the controller's publish!.
+    if publish && !was_pending {
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "Workflow::NoTransitionAllowed",
+            message: format!("There is no event publish defined for the {} state", updated.workflow_state),
+        }));
     }
 
     let (data2, mut perm2) =
@@ -1170,7 +1242,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
                 Some(&created_slots),
             )
         })
-        .await??;
+        .await.map_err(Fallback::after_write)?.map_err(Fallback::after_write)?;
     Ok(call.json(body))
 }
 
@@ -1192,6 +1264,7 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
     };
 
     let (data, mut perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
+    first_course(pool, &data, ag.id).await?;
     if !data.ag_rights.get(&ag.id).is_some_and(|r| r.delete) {
         return Ok(unauthorized(&call));
     }
@@ -1214,10 +1287,6 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
     } else {
         None
     };
-    if matches!(notice, Some(AgPublished::NilSubContext)) {
-        // raised after the delete saved, reported with `@context`; nothing is written yet
-        return Err(Fallback("appointment_group broadcast to a missing sub_context"));
-    }
     let mut reservations = Vec::new();
     for a in data.ag_appointments.get(&ag.id).into_iter().flatten() {
         for c in data.child_events.get(&a.id).into_iter().flatten() {
@@ -1229,16 +1298,16 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
 
     let now = call.ctx.clock.now_naive();
     ag.workflow_state = "deleted".into();
-    let deleted = cdb::update_appointment_group(pool, &ag, now).await?;
+    let deleted = cdb::update_appointment_group(pool, &ag, now).await.map_err(Fallback::after_write)?;
     if let Some(appts) = data.ag_appointments.get(&ag.id) {
         for a in appts {
             // `a.updating_user = updating_user`; children get it too
-            cdb::fill_calendar_event_user(pool, a.id, viewer_id).await?;
-            cdb::soft_delete_calendar_event(pool, a.id, now).await?;
+            cdb::fill_calendar_event_user(pool, a.id, viewer_id).await.map_err(Fallback::after_write)?;
+            cdb::soft_delete_calendar_event(pool, a.id, now).await.map_err(Fallback::after_write)?;
             if let Some(children) = data.child_events.get(&a.id) {
                 for c in children {
-                    cdb::fill_calendar_event_user(pool, c.id, viewer_id).await?;
-                    cdb::soft_delete_calendar_event(pool, c.id, now).await?;
+                    cdb::fill_calendar_event_user(pool, c.id, viewer_id).await.map_err(Fallback::after_write)?;
+                    cdb::soft_delete_calendar_event(pool, c.id, now).await.map_err(Fallback::after_write)?;
                 }
             }
         }
@@ -1267,7 +1336,7 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
                 None,
             )
         })
-        .await??;
+        .await.map_err(Fallback::after_write)?.map_err(Fallback::after_write)?;
     Ok(call.json(body))
 }
 
@@ -1381,18 +1450,6 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         Err(res) => return Ok(res),
     };
     ensure_single_shard(&call).await?;
-    // possible_participants(context_code:): one code filters through
-    // normalize_recipients in that context; several codes or none skip it
-    let context_code: Option<String> = match call.params.value("context_code") {
-        None | Some(Param::Null) => None,
-        Some(Param::Str(c)) => Some(c.clone()),
-        Some(Param::List(l)) if l.len() == 1 => match &l[0] {
-            Param::Str(c) => Some(c.clone()),
-            _ => return Err(Fallback("appointment_group users context_code")),
-        },
-        Some(Param::List(_)) => None,
-        Some(_) => return Err(Fallback("appointment_group users context_code")),
-    };
     let id = parse_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
@@ -1459,7 +1516,19 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         .into_iter()
         .zip(kept_users.iter().map(|u| u.id))
         .collect();
-    if let Some(code) = context_code.as_deref().filter(|_| !keyed.is_empty()) {
+    // A single context is passed to AddressBook.valid_context? even when
+    // the list of participants is empty. Several contexts skip filtering.
+    let context_code = match call.params.value("context_code") {
+        Some(Param::List(list)) if list.len() == 1 => list.first(),
+        Some(Param::List(_) | Param::Null) | None => None,
+        value => value,
+    };
+    if let Some(code) = context_code {
+        let Some(code) = code.text() else {
+            first_course(pool, &data, ag.id).await?;
+            crate::after_write::note_team("vice");
+            return Err(Fallback::no_method_on("=~", code));
+        };
         use crate::routes::inbox::address_book::AddressBook;
         use crate::routes::inbox::conversations::normalize_recipients;
         let site_admin = crate::site_admin::id(&call.ctx).await?;
@@ -1470,7 +1539,9 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
                 .await?
             {
                 Ok(users) => users.iter().map(|u| u.id).collect(),
-                Err(_) => return Err(Fallback("appointment_group users normalize_recipients error")),
+                // AddressBook.load_context calls find, which raises
+                // RecordNotFound before the conversations controller rescue.
+                Err(_) => return Ok(call.error(ApiError::NotFound)),
             };
         keyed.retain(|(_, id)| kept.contains(id));
     }
@@ -1685,7 +1756,7 @@ fn opt_i32(call: &Call, key: &str) -> Option<i32> {
 
 /// `new_appointments=`: each pair builds an appointment, whose `start_at`/`end_at`
 /// cast in `Time.zone`.
-async fn parse_new_appointments(call: &Call) -> Result<Vec<(NaiveDateTime, NaiveDateTime)>, Fallback> {
+async fn parse_new_appointments(call: &Call, has_existing: bool) -> Result<Vec<(NaiveDateTime, NaiveDateTime)>, Fallback> {
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let now = call.ctx.clock.now_naive();
     let Some(param) = call.params.value("appointment_group[new_appointments]") else {
@@ -1705,12 +1776,24 @@ async fn parse_new_appointments(call: &Call) -> Result<Vec<(NaiveDateTime, Naive
         ) else {
             continue;
         };
-        // a time that casts to nil fails the appointment's validation
-        let cast = |raw| crate::time_parse::ar_cast(&zone, raw, now).ok_or(Fallback("new_appointments nil timestamp"));
-        let (s, e) = (cast(s_raw)?, cast(e_raw)?);
-        out.push((s, e));
+        let cast = |raw| crate::time_parse::ar_cast(&zone, raw, now);
+        out.push((cast(s_raw), cast(e_raw)));
     }
-    Ok(out)
+    // validates_each sorts by start_at first and only then compares end_at.
+    let nil_starts = out.iter().filter(|(start, _)| start.is_none()).count();
+    if nil_starts > 0 && (has_existing || nil_starts != out.len()) {
+        let first_nil = !has_existing && out[0].0.is_none();
+        let (lhs, rhs) = if first_nil { ("nil", "ActiveSupport::TimeWithZone") }
+                         else { ("ActiveSupport::TimeWithZone", "nil") };
+        return Err(Fallback::raised("ArgumentError", format!("comparison of {lhs} with {rhs} failed")));
+    }
+    out.into_iter().map(|(start, end)| {
+        let end = end.ok_or_else(|| Fallback::nil_method("<"))?;
+        let start = start.ok_or_else(|| Fallback::raised(
+            "ArgumentError", "comparison of ActiveSupport::TimeWithZone with nil failed".into(),
+        ))?;
+        Ok((start, end))
+    }).collect()
 }
 
 fn validate_appointments(

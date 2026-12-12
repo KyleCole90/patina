@@ -13,7 +13,6 @@ use super::events_api::load_render_data;
 use super::tz::CalTz;
 use super::{
     Outcome, calendar_event_grants, ensure_single_shard, parse_id, user_appointment_context_codes,
-    user_manageable_appointment_context_codes,
 };
 use crate::AppState;
 use crate::api::params::Param;
@@ -111,19 +110,8 @@ async fn web_show_action(call: Call, raw_id: String) -> Outcome {
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    // `before_action :get_appointment_group`: `@context = @group.contexts_for_user(@current_user).first`
-    let manageable = user_manageable_appointment_context_codes(&call, me).await?;
-    let primary = user_appointment_context_codes(pool, me, true).await?.primary;
-    let user_codes: Vec<&String> = primary.iter().chain(&manageable.full).chain(&manageable.limited).collect();
-    let ag_ctxs = cdb::appointment_group_contexts_for_groups(pool, &[ag.id]).await?;
-    let course_ids: Vec<i64> = ag_ctxs
-        .iter()
-        .filter(|c| c.context_code.as_ref().is_some_and(|code| user_codes.contains(&code)))
-        .filter_map(|c| c.context_id)
-        .collect();
-    let first_course = cdb::course_ids_heap_order(pool, &course_ids).await?.into_iter().next();
-
     let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(me), &[]).await?;
+    let first_course = super::appointment_groups::first_course(pool, &data, ag.id).await?;
     if !data.ag_rights.get(&ag.id).is_some_and(|r| r.read) {
         let at = match first_course {
             Some(cid) => crate::page::error_pages::ErrorAt {
@@ -138,7 +126,6 @@ async fn web_show_action(call: Call, raw_id: String) -> Outcome {
         return Err(Fallback::nil_method("id"));
     };
     let note_course_ctx = || {
-        crate::after_write::note_context("Course", course);
         crate::after_write::note_error_at(crate::page::error_pages::ErrorAt {
             no_badge: true,
             ..crate::page::error_pages::ErrorAt::new("Course", course, None)
