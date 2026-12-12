@@ -9,6 +9,15 @@ use sqlx::{FromRow, PgPool};
 // GetModuleItemsQuery rows & batch loaders
 // ============================================================================
 
+/// Only needed when GraphQL reports a tag as an unresolved interface
+/// value. Rails includes every model attribute, in column order.
+pub async fn module_tag_attributes(pool: &PgPool, tag_id: i64) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("SELECT row_to_json(t)::text FROM public.content_tags t WHERE id = $1")
+        .bind(tag_id)
+        .fetch_one(pool)
+        .await
+}
+
 #[derive(Clone, Debug, FromRow)]
 pub struct ModuleItemFileRow {
     pub id: i64,
@@ -23,8 +32,9 @@ pub struct ModuleItemFileRow {
     pub visibility_level: String,
     pub migration_id: Option<String>,
     pub instfs_uuid: Option<String>,
-    pub media_entry_id: Option<String>,
-    pub has_thumbnail: bool,
+    pub has_media: bool,
+    pub thumb_id: Option<i64>,
+    pub thumb_uuid: Option<String>,
 }
 
 pub async fn module_item_files(
@@ -38,11 +48,12 @@ pub async fn module_item_files(
         "SELECT a.id, a.display_name, a.content_type, a.size, a.uuid,
                 a.file_state, COALESCE(a.locked, false) AS locked,
                 a.lock_at, a.unlock_at, a.visibility_level, a.migration_id,
-                a.instfs_uuid, a.media_entry_id,
-                EXISTS (
-                  SELECT 1 FROM thumbnails th WHERE th.parent_id = a.id
-                ) AS has_thumbnail
+                a.instfs_uuid, th.id AS thumb_id, th.uuid AS thumb_uuid,
+                EXISTS (SELECT 1 FROM public.media_objects mo WHERE mo.attachment_id = a.id AND mo.media_id IS NOT NULL) AS has_media
          FROM attachments a
+         LEFT JOIN LATERAL (
+           SELECT id, uuid FROM public.thumbnails WHERE parent_id = a.id AND thumbnail = 'thumb' ORDER BY id LIMIT 1
+         ) th ON true
          WHERE a.id = ANY($1)",
     )
     .bind(ids)
@@ -448,12 +459,12 @@ pub async fn teacher_submissions_for_assignments(
     course_id: i64,
     assignment_ids: &[i64],
     section_ids: Option<&[i64]>,
-    only_user_id: Option<i64>,
+    only_user_ids: Option<&[i64]>,
 ) -> Result<Vec<TeacherModuleSubmissionRow>, sqlx::Error> {
     if assignment_ids.is_empty() {
         return Ok(vec![]);
     }
-    if let Some(uid) = only_user_id {
+    if let Some(users) = only_user_ids {
         return sqlx::query_as(
             "SELECT s.id, s.assignment_id, s.cached_due_date, s.excused,
                     s.custom_grade_status_id, s.grader_id, s.late_policy_status,
@@ -470,12 +481,12 @@ pub async fn teacher_submissions_for_assignments(
              FROM submissions s
              INNER JOIN assignments a ON a.id = s.assignment_id
              WHERE s.assignment_id = ANY($1)
-               AND s.user_id = $2
+               AND s.user_id = ANY($2)
                AND s.workflow_state IN ('submitted', 'pending_review', 'graded', 'unsubmitted')
              ORDER BY s.user_id ASC, s.id ASC",
         )
         .bind(assignment_ids)
-        .bind(uid)
+        .bind(users)
         .fetch_all(pool)
         .await;
     }

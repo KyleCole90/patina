@@ -28,7 +28,7 @@ use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, encode_relay_id, root_field_error, parse_relay_or_legacy_id};
+use super::helpers::{data_response, encode_relay_id, root_field_error};
 use super::ops_discussions::{
     PREFERRED_LANGUAGES, compute_subscription_hold, resolve_topic_context, view_entries,
 };
@@ -1772,19 +1772,6 @@ async fn update_entry_participant(req: &GqlRequest, apollo: bool) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-pub(super) fn parse_id_var(
-    val: Option<&Value>,
-    expected_type: &str,
-    err_reason: &'static str,
-) -> Result<Option<i64>, Fallback> {
-    // an `ID`, already coerced: a string or an integer's digits
-    let Some(raw) = val.filter(|v| !v.is_null()).map(super::helpers::id_text) else { return Ok(None) };
-    if raw.trim().is_empty() {
-        return Ok(None);
-    }
-    parse_relay_or_legacy_id(&raw, expected_type).map(Some).map_err(|_| Fallback(err_reason))
-}
-
 /// `Nokogiri::HTML.fragment(message).search("[data-mention]").pluck("data-mention")`
 /// on the sanitized message, as `User.where(id:)` casts them: a value that
 /// doesn't start like a number, or is past the integer range, matches no user.
@@ -2177,123 +2164,113 @@ pub(crate) fn build_topic_stream_item_yaml_keyed(
     times: StreamTimes<'_>,
     updated: bool,
 ) -> String {
+    // An assignment save touches these before serializing its topic.
+    const ASSIGNMENT: &[&str] = &[
+        "assignment_id", "message", "title", "updated_at", "workflow_state",
+        "reply_to_entry_required_count", "context_type", "context_code", "discussion_type",
+        "old_assignment_id", "lock_at", "delayed_post_at", "unlock_at", "edited_at",
+    ];
+    let leading: &[&str] = match (times, updated) {
+        (StreamTimes::Assignment, _) => ASSIGNMENT,
+        (_, true) => &["context_id", "unlock_at", "lock_at"],
+        _ => &[],
+    };
+    topic_stream_yaml_ordered(topic, extra, total_root_entries, entries, context_short_name,
+        user_ids_can_see, attachment, times, leading)
+}
+
+/// Active Record emits attributes accessed before the save first, then
+/// the remaining columns in schema order. Order before rendering so
+/// Psych's shared Time.zone anchor is attached to the first time value.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn topic_stream_yaml_ordered(
+    topic: &gdisc::DiscussionTopicFullRow,
+    extra: &gw7::StreamTopicExtraRow,
+    total_root_entries: i64,
+    entries: &[gw7::StreamEntryRow],
+    context_short_name: &str,
+    user_ids_can_see: Option<&[i64]>,
+    attachment: Option<(i64, Option<&str>)>,
+    times: StreamTimes<'_>,
+    leading: &[&str],
+) -> String {
     let shared_stamp = Some(topic.created_at).filter(|c| *c == topic.updated_at);
     let mut tw = TimeWriter { style: times, zone_written: false, shared_stamp, anchors: 0, zone_anchor: 0, stamp_anchor: 0 };
     let mut out = String::with_capacity(2048);
     out.push_str("---\n");
-    let from_assignment = matches!(times, StreamTimes::Assignment);
-    if from_assignment {
-        push_yaml_opt_i64(&mut out, "", "assignment_id", topic.assignment_id);
-        push_yaml_opt_str(&mut out, "", "message", topic.message.as_deref());
-        push_yaml_opt_str(&mut out, "", "title", topic.title.as_deref());
-        tw.push(&mut out, "", "updated_at", Some(topic.updated_at));
-        let _ = writeln!(out, "workflow_state: {}", yaml_quote_str(&topic.workflow_state));
-        let _ = writeln!(
-            out,
-            "reply_to_entry_required_count: {}",
-            topic.reply_to_entry_required_count
-        );
-        let _ = writeln!(out, "context_type: {}", yaml_quote_str(&topic.context_type));
-        push_yaml_opt_str(&mut out, "", "context_code", extra.context_code.as_deref());
-        push_yaml_opt_str(&mut out, "", "discussion_type", topic.discussion_type.as_deref());
-        push_yaml_opt_i64(&mut out, "", "old_assignment_id", extra.old_assignment_id);
-        tw.push(&mut out, "", "lock_at", topic.lock_at);
-        tw.push(&mut out, "", "delayed_post_at", topic.delayed_post_at);
-        tw.push(&mut out, "", "unlock_at", topic.unlock_at);
-        tw.push(&mut out, "", "edited_at", topic.edited_at);
+    enum Field<'a> {
+        Text(Option<&'a str>),
+        Number(Option<i64>),
+        Flag(bool),
+        Time(Option<NaiveDateTime>),
     }
-    if updated {
-        let _ = writeln!(out, "context_id: {}", topic.context_id);
-        tw.push(&mut out, "", "unlock_at", topic.unlock_at);
-        tw.push(&mut out, "", "lock_at", topic.lock_at);
+    use Field::*;
+    let kind = if topic.is_announcement() { "Announcement" } else { "DiscussionTopic" };
+    let mut fields = [
+        ("id", Number(Some(topic.id))),
+        ("title", Text(topic.title.as_deref())),
+        ("message", Text(topic.message.as_deref())),
+        ("context_id", Number(Some(topic.context_id))),
+        ("context_type", Text(Some(&topic.context_type))),
+        ("type", Text(Some(kind))),
+        ("user_id", Number(topic.user_id)),
+        ("workflow_state", Text(Some(&topic.workflow_state))),
+        ("last_reply_at", Time(topic.last_reply_at)),
+        ("created_at", Time(Some(topic.created_at))),
+        ("updated_at", Time(Some(topic.updated_at))),
+        ("delayed_post_at", Time(topic.delayed_post_at)),
+        ("posted_at", Time(topic.posted_at)),
+        ("assignment_id", Number(topic.assignment_id)),
+        ("attachment_id", Number(topic.attachment_id)),
+        ("deleted_at", Time(topic.deleted_at)),
+        ("root_topic_id", Number(topic.root_topic_id)),
+        ("could_be_locked", Flag(topic.could_be_locked)),
+        ("cloned_item_id", Number(topic.cloned_item_id)),
+        ("context_code", Text(extra.context_code.as_deref())),
+        ("position", Number(extra.position.map(i64::from))),
+        ("migration_id", Text(extra.migration_id.as_deref())),
+        ("old_assignment_id", Number(extra.old_assignment_id)),
+        ("subtopics_refreshed_at", Time(extra.subtopics_refreshed_at)),
+        ("last_assignment_id", Number(extra.last_assignment_id)),
+        ("external_feed_id", Number(extra.external_feed_id)),
+        ("editor_id", Number(topic.editor_id)),
+        ("podcast_enabled", Flag(topic.podcast_enabled)),
+        ("podcast_has_student_posts", Flag(topic.podcast_has_student_posts)),
+        ("require_initial_post", Flag(topic.require_initial_post)),
+        ("discussion_type", Text(topic.discussion_type.as_deref())),
+        ("lock_at", Time(topic.lock_at)),
+        ("pinned", Flag(topic.pinned)),
+        ("locked", Flag(topic.locked)),
+        ("group_category_id", Number(topic.group_category_id)),
+        ("allow_rating", Flag(topic.allow_rating)),
+        ("only_graders_can_rate", Flag(topic.only_graders_can_rate)),
+        ("sort_by_rating", Flag(topic.sort_by_rating)),
+        ("todo_date", Time(topic.todo_date)),
+        ("is_section_specific", Flag(topic.is_section_specific)),
+        ("root_account_id", Number(Some(topic.root_account_id))),
+        ("anonymous_state", Text(topic.anonymous_state.as_deref())),
+        ("is_anonymous_author", Flag(topic.is_anonymous_author)),
+        ("reply_to_entry_required_count", Number(Some(i64::from(topic.reply_to_entry_required_count)))),
+        ("unlock_at", Time(topic.unlock_at)),
+        ("only_visible_to_overrides", Flag(topic.only_visible_to_overrides)),
+        ("summary_enabled", Flag(topic.summary_enabled)),
+        ("edited_at", Time(topic.edited_at)),
+        ("sort_order", Text(Some(&topic.sort_order))),
+        ("sort_order_locked", Flag(topic.sort_order_locked)),
+        ("expanded", Flag(topic.expanded)),
+        ("expanded_locked", Flag(topic.expanded_locked)),
+    ];
+    if !leading.is_empty() {
+        fields.sort_by_key(|(key, _)| leading.iter().position(|k| k == key).unwrap_or(usize::MAX));
     }
-    let _ = writeln!(out, "id: {}", topic.id);
-    if !from_assignment {
-        push_yaml_opt_str(&mut out, "", "title", topic.title.as_deref());
-        push_yaml_opt_str(&mut out, "", "message", topic.message.as_deref());
+    for (key, field) in fields {
+        match field {
+            Text(v) => push_yaml_opt_str(&mut out, "", key, v),
+            Number(v) => push_yaml_opt_i64(&mut out, "", key, v),
+            Time(v) => tw.push(&mut out, "", key, v),
+            Flag(v) => { let _ = writeln!(out, "{key}: {v}"); }
+        }
     }
-    if !updated {
-        let _ = writeln!(out, "context_id: {}", topic.context_id);
-    }
-    if !from_assignment {
-        let _ = writeln!(out, "context_type: {}", yaml_quote_str(&topic.context_type));
-    }
-    let kind_str = if topic.is_announcement() {
-        "Announcement"
-    } else {
-        "DiscussionTopic"
-    };
-    let _ = writeln!(out, "type: {}", yaml_quote_str(kind_str));
-    push_yaml_opt_i64(&mut out, "", "user_id", topic.user_id);
-    if !from_assignment {
-        let _ = writeln!(out, "workflow_state: {}", yaml_quote_str(&topic.workflow_state));
-    }
-    tw.push(&mut out, "", "last_reply_at", topic.last_reply_at);
-    tw.push(&mut out, "", "created_at", Some(topic.created_at));
-    if !from_assignment {
-        tw.push(&mut out, "", "updated_at", Some(topic.updated_at));
-        tw.push(&mut out, "", "delayed_post_at", topic.delayed_post_at);
-    }
-    tw.push(&mut out, "", "posted_at", topic.posted_at);
-    if !from_assignment {
-        push_yaml_opt_i64(&mut out, "", "assignment_id", topic.assignment_id);
-    }
-    push_yaml_opt_i64(&mut out, "", "attachment_id", topic.attachment_id);
-    tw.push(&mut out, "", "deleted_at", topic.deleted_at);
-    push_yaml_opt_i64(&mut out, "", "root_topic_id", topic.root_topic_id);
-    let _ = writeln!(out, "could_be_locked: {}", topic.could_be_locked);
-    push_yaml_opt_i64(&mut out, "", "cloned_item_id", topic.cloned_item_id);
-    if !from_assignment {
-        push_yaml_opt_str(&mut out, "", "context_code", extra.context_code.as_deref());
-    }
-    push_yaml_opt_i32(&mut out, "", "position", extra.position);
-    push_yaml_opt_str(&mut out, "", "migration_id", extra.migration_id.as_deref());
-    if !from_assignment {
-        push_yaml_opt_i64(&mut out, "", "old_assignment_id", extra.old_assignment_id);
-    }
-    tw.push(&mut out, "", "subtopics_refreshed_at", extra.subtopics_refreshed_at);
-    push_yaml_opt_i64(&mut out, "", "last_assignment_id", extra.last_assignment_id);
-    push_yaml_opt_i64(&mut out, "", "external_feed_id", extra.external_feed_id);
-    push_yaml_opt_i64(&mut out, "", "editor_id", topic.editor_id);
-    let _ = writeln!(out, "podcast_enabled: {}", topic.podcast_enabled);
-    let _ = writeln!(out, "podcast_has_student_posts: {}", topic.podcast_has_student_posts);
-    let _ = writeln!(out, "require_initial_post: {}", topic.require_initial_post);
-    if !from_assignment {
-        push_yaml_opt_str(&mut out, "", "discussion_type", topic.discussion_type.as_deref());
-    }
-    if !updated && !from_assignment {
-        tw.push(&mut out, "", "lock_at", topic.lock_at);
-    }
-    let _ = writeln!(out, "pinned: {}", topic.pinned);
-    let _ = writeln!(out, "locked: {}", topic.locked);
-    push_yaml_opt_i64(&mut out, "", "group_category_id", topic.group_category_id);
-    let _ = writeln!(out, "allow_rating: {}", topic.allow_rating);
-    let _ = writeln!(out, "only_graders_can_rate: {}", topic.only_graders_can_rate);
-    let _ = writeln!(out, "sort_by_rating: {}", topic.sort_by_rating);
-    tw.push(&mut out, "", "todo_date", topic.todo_date);
-    let _ = writeln!(out, "is_section_specific: {}", topic.is_section_specific);
-    let _ = writeln!(out, "root_account_id: {}", topic.root_account_id);
-    push_yaml_opt_str(&mut out, "", "anonymous_state", topic.anonymous_state.as_deref());
-    let _ = writeln!(out, "is_anonymous_author: {}", topic.is_anonymous_author);
-    if !from_assignment {
-        let _ = writeln!(
-            out,
-            "reply_to_entry_required_count: {}",
-            topic.reply_to_entry_required_count
-        );
-    }
-    if !updated && !from_assignment {
-        tw.push(&mut out, "", "unlock_at", topic.unlock_at);
-    }
-    let _ = writeln!(out, "only_visible_to_overrides: {}", topic.only_visible_to_overrides);
-    let _ = writeln!(out, "summary_enabled: {}", topic.summary_enabled);
-    if !from_assignment {
-        tw.push(&mut out, "", "edited_at", topic.edited_at);
-    }
-    let _ = writeln!(out, "sort_order: {}", yaml_quote_str(&topic.sort_order));
-    let _ = writeln!(out, "sort_order_locked: {}", topic.sort_order_locked);
-    let _ = writeln!(out, "expanded: {}", topic.expanded);
-    let _ = writeln!(out, "expanded_locked: {}", topic.expanded_locked);
     match extra.ordered_pinned_posts.as_deref() {
         Some(posts) if !posts.is_empty() => {
             out.push_str("ordered_pinned_posts:\n");

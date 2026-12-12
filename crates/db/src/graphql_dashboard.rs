@@ -36,8 +36,7 @@ pub struct InvitedEnrollmentRow {
     pub role_name: String,
     pub role_base_role_type: String,
     pub role_workflow_state: String,
-    pub role_account_settings: Option<String>,
-    pub role_root_account_settings: Option<String>,
+    pub role_context_id: Option<i64>,
 }
 
 /// `user.enrollments.invited_by_date.joins(:course).where.not(courses: { workflow_state: 'deleted' })`.
@@ -45,7 +44,8 @@ pub async fn invited_enrollments_for_user(
     pool: &PgPool,
     user_id: i64,
 ) -> Result<Vec<InvitedEnrollmentRow>, sqlx::Error> {
-    sqlx::query_as(
+    let temporary = crate::dashboard_rows::TEMPORARY_INVITATIONS;
+    sqlx::query_as(&format!(
         "SELECT e.id,
                 e.uuid,
                 e.course_id,
@@ -53,48 +53,26 @@ pub async fn invited_enrollments_for_user(
                 r.name AS role_name,
                 r.base_role_type AS role_base_role_type,
                 r.workflow_state AS role_workflow_state,
-                ra.settings AS role_account_settings,
-                rra.settings AS role_root_account_settings
-         FROM public.enrollments e
-         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+                COALESCE(r.account_id, r.root_account_id) AS role_context_id
+         FROM (
+             SELECT e.id, 0 AS source, 0 AS channel
+             FROM public.enrollments e
+             JOIN public.enrollment_states es ON es.enrollment_id = e.id
+             JOIN public.courses c ON c.id = e.course_id
+             WHERE e.user_id = $1 AND es.restricted_access = FALSE
+               AND es.state IN ('invited', 'pending_invited')
+               AND c.workflow_state <> 'deleted'
+             UNION ALL
+             -- User#temporary_invitations / Enrollment.invited.for_email
+             SELECT id, 1, channel FROM ({temporary}) pending
+         ) invitations
+         JOIN public.enrollments e ON e.id = invitations.id
          JOIN public.courses c ON c.id = e.course_id
          JOIN public.roles r ON r.id = e.role_id
-         LEFT JOIN public.accounts ra ON ra.id = r.account_id
-         LEFT JOIN public.accounts rra ON rra.id = r.root_account_id
-         WHERE e.user_id = $1
-           AND es.restricted_access = FALSE
-           AND es.state IN ('invited', 'pending_invited')
-           AND c.workflow_state <> 'deleted'
-         ORDER BY e.id ASC",
-    )
+         ORDER BY invitations.source, invitations.channel, e.id",
+    ))
     .bind(user_id)
     .fetch_all(pool)
-    .await
-}
-
-/// Checks if another user shares an active email address with `user_id` and has an
-/// invited enrollment (`User#temporary_invitations`).
-pub async fn has_temporary_invitations(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1
-            FROM public.communication_channels cc1
-            JOIN public.communication_channels cc2
-              ON LOWER(cc2.path) = LOWER(cc1.path)
-             AND cc2.path_type = 'email'
-             AND cc2.workflow_state IN ('active', 'unconfirmed')
-             AND cc2.user_id <> cc1.user_id
-            JOIN public.enrollments e ON e.user_id = cc2.user_id
-            JOIN public.enrollment_states es ON es.enrollment_id = e.id
-            WHERE cc1.user_id = $1
-              AND cc1.path_type = 'email'
-              AND cc1.workflow_state = 'active'
-              AND es.restricted_access = FALSE
-              AND es.state IN ('invited', 'pending_invited')
-         )",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
     .await
 }
 
@@ -416,7 +394,7 @@ pub async fn course_work_submissions(
          LEFT JOIN LATERAL (
              SELECT d.id, d.title
              FROM public.discussion_topics d
-             WHERE d.assignment_id = a.id AND d.root_topic_id IS NULL
+             WHERE d.assignment_id = COALESCE(a.parent_assignment_id, a.id) AND d.root_topic_id IS NULL
              ORDER BY d.created_at ASC
              LIMIT 1
          ) dt ON TRUE
@@ -526,6 +504,7 @@ pub struct CurrentCourseEnrollmentRow {
 }
 
 /// `Loaders::UserCourseEnrollmentLoader.for(current_only: true, exclude_pending_enrollments: true)`.
+/// UserCourseEnrollmentLoader preserves the physical order of unordered enrollment rows.
 pub async fn current_course_enrollments(
     pool: &PgPool,
     user_id: i64,
@@ -545,7 +524,7 @@ pub async fn current_course_enrollments(
                AND e.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')
              )
            )
-         ORDER BY e.id ASC",
+         ORDER BY e.ctid",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -588,6 +567,8 @@ pub async fn observed_students_in_courses(
 
 #[derive(Clone, Debug, FromRow)]
 pub struct StatSubmissionRow {
+    pub user_id: i64,
+    pub parent_assignment_id: Option<i64>,
     pub course_id: i64,
     pub cached_due_date: Option<NaiveDateTime>,
     pub submitted_at: Option<NaiveDateTime>,
@@ -617,7 +598,7 @@ pub async fn stat_submissions_for_user_courses(
         return Ok(Vec::new());
     }
     sqlx::query_as(
-        "SELECT a.context_id AS course_id,
+        "SELECT a.context_id AS course_id, s.user_id, a.parent_assignment_id,
                 s.cached_due_date,
                 s.submitted_at,
                 s.workflow_state,
@@ -724,6 +705,7 @@ pub struct InboxEnrollmentRow {
 }
 
 /// `Loaders::UserCourseEnrollmentLoader.for(horizon_courses:, exclude_pending_enrollments: true)`.
+/// UserCourseEnrollmentLoader preserves the physical order of unordered enrollment rows.
 pub async fn inbox_user_enrollments(
     pool: &PgPool,
     user_id: i64,
@@ -753,7 +735,7 @@ pub async fn inbox_user_enrollments(
            AND c.workflow_state <> 'deleted'
            AND es.state NOT IN ('pending_active', 'pending_invited', 'creation_pending')
            AND ($2::boolean IS NULL OR c.horizon_course = $2)
-         ORDER BY e.id ASC",
+         ORDER BY e.ctid",
     )
     .bind(user_id)
     .bind(horizon_courses)

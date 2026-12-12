@@ -435,6 +435,8 @@ pub(super) struct Plan {
     pub known_text: String,
     pub known_hash: String,
     pub mutation: bool,
+    /// Field names after flattening fragments and evaluating include/skip.
+    pub selected: HashSet<String>,
     root: Vec<Group>,
     /// Position in the known document -> position in the incoming one.
     locs: HashMap<(usize, usize), (usize, usize)>,
@@ -617,6 +619,7 @@ pub(super) fn plan(
                 known_text: text.clone(),
                 known_hash: hash.clone(),
                 mutation: inc.mutation,
+                selected: needed,
                 root: p.0,
                 locs: p.1,
             });
@@ -934,6 +937,8 @@ mod tests {
         let q = "query Q($courseId: ID!, $b: Boolean!) { legacyNode(_id: $courseId, type: Course) { ... on Course { _id name @include(if: $b) } } }";
         let p = plan(q, "Q", &v, &k, None).expect("plan");
         assert_eq!(p.reshape(&ans).unwrap(), json!({"data": {"legacyNode": {"_id": "1"}}}));
+        assert!(!p.selected.contains("name"));
+        assert!(p.selected.contains("_id"));
         // Selecting `name` where the known document skips it isn't a projection.
         let q = "query Q($courseId: ID!, $b: Boolean!) { legacyNode(_id: $courseId, type: Course) { ... on Course { _id name @skip(if: $b) } } }";
         assert!(plan(q, "Q", &v, &k, None).is_none());

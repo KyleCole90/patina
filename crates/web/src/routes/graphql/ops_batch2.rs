@@ -19,7 +19,6 @@ use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{CourseId, UserId};
 use canvas_policy::modules_facts;
 
-use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
@@ -771,7 +770,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "moduleId") else {
         return super::variables::required_variable(req, "moduleId");
     };
-    let mod_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_module)?;
+    let mod_id = super::helpers::node_row_id(req, &raw_id, "Module", super::helpers::missing_module).await?;
     let pool = req.call.ctx.app.db.default_pool();
     let Some(cm) = gdb::find_module(pool, mod_id)
         .await
@@ -799,7 +798,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
-    let (can_read, can_manage_content, can_view_all_grades, can_read_grades) = flags
+    let (can_read, is_admin, can_view_all_grades, can_read_grades, roster, admin_visibility, is_student, mastery_enabled) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let u = viewer_uid;
@@ -809,21 +808,15 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
                 .get(&cm.id)
                 .is_some_and(|m| p.grants(m, u, "read"));
             let Some(c) = facts.courses.get(&CourseId(cm.context_id)) else {
-                return (mod_read, false, false, false);
+                return (mod_read, false, false, false, false, false, false, false);
             };
-            let mc = grants_any(
-                &p,
-                c,
-                u,
-                &[
-                    "manage_course_content_edit",
-                    "manage_course_content_add",
-                    "manage_course_content_delete",
-                ],
-            );
+            let is_admin = p.grants(c, u, "read_as_admin");
             let vag = grants_any(&p, c, u, &["manage_grades", "view_all_grades"]);
             let rg = p.grants(c, u, "read_grades");
-            (mod_read, mc, vag, rg)
+            let admin = is_admin || vag || grants_any(&p, c, u, &["manage_students", "allow_course_admin_actions"]);
+            let mastery = super::ops_discussions::course_conditional_release(&p, &facts, Some(cm.context_id));
+            (mod_read, is_admin, vag, rg, p.grants(c, u, "read_roster"), admin,
+             p.grants(c, u, "participate_as_student"), mastery)
         })
         .await
         .map_err(super::raised::db_err)?;
@@ -832,49 +825,57 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
         return null_field(req, "legacyNode");
     }
 
-    if gdb::course_has_conditional_release_rules(pool, cm.context_id)
-        .await
-        .map_err(super::raised::db_err)?
-    {
-        return Err(Fallback("graphql: module items with mastery paths"));
-    }
-    if let Some(uid) = req.viewer_id()
-        && gdb::has_observer_enrollments(pool, cm.context_id, uid)
-            .await
-            .map_err(super::raised::db_err)?
-    {
-        return Err(Fallback("graphql: observer student module items"));
-    }
-
-    let raw_tags = gdb::module_content_tags(pool, &[cm.id])
-        .await
-        .map_err(super::raised::db_err)?;
+    let visible_tags = super::ops_modules::visible_module_tags(req, &facts, cm.context_id, &[cm.id], is_admin).await?;
+    let page = paginate_connection(
+        &visible_tags,
+        var_i64(&req.variables, "first"),
+        var_str(&req.variables, "cursor"),
+        None,
+        None,
+        DEFAULT_MAX_PAGE_SIZE,
+    );
 
     // Collect content IDs by type
     let mut assignment_ids = vec![];
     let mut page_ids = vec![];
     let mut discussion_ids = vec![];
+    let mut file_ids = vec![];
+    let mut tool_ids = vec![];
     let mut quiz_ids = vec![];
 
-    for t in &raw_tags {
-        if !can_manage_content && t.workflow_state != "active" {
-            continue;
-        }
+    for (_, t) in &page.edges {
         match (t.content_type.as_deref(), t.content_id) {
             (Some("ContextModuleSubHeader"), _)
             | (Some("ExternalUrl"), _)
             | (Some("ContextExternalTool"), None | Some(0)) => {}
-            (Some("Assignment"), Some(id)) if id > 0 => assignment_ids.push(id),
-            (Some("WikiPage"), Some(id)) if id > 0 => page_ids.push(id),
-            (Some("DiscussionTopic"), Some(id)) if id > 0 => discussion_ids.push(id),
-            (Some("Quizzes::Quiz"), Some(id)) if id > 0 => quiz_ids.push(id),
-            (Some("Attachment"), _) | (Some("ContextExternalTool"), Some(_)) => {
-                return Err(Fallback("graphql: file or lti student module item"));
-            }
-            _ => return Err(Fallback("graphql: unsupported student module item type")),
+            (Some("Assignment"), Some(id)) if id != 0 => assignment_ids.push(id),
+            (Some("WikiPage"), Some(id)) if id != 0 => page_ids.push(id),
+            (Some("DiscussionTopic"), Some(id)) if id != 0 => discussion_ids.push(id),
+            (Some("Quizzes::Quiz"), Some(id)) if id != 0 => quiz_ids.push(id),
+            (Some("Attachment"), Some(id)) if id != 0 => file_ids.push(id),
+            (Some("ContextExternalTool"), Some(id)) => tool_ids.push(id),
+            _ => return Err(super::ops_modules::module_content_error(req, t).await),
         }
     }
 
+    let files = canvas_db::graphql_modules_rows::module_item_files(pool, &file_ids)
+        .await.map_err(super::raised::db_err)?.into_iter().map(|file| (file.id, file)).collect();
+    let file_content = super::ops_modules::module_file_content(req, &files).await?;
+    let mut tools = HashMap::new();
+    for tool in canvas_db::lti_rows::find_external_tools_by_ids(pool, &tool_ids).await.map_err(super::raised::db_err)? {
+        // ExternalToolType#url calls login_or_launch_url without a placement.
+        let settings = crate::routes::lti::settings::parse_settings(tool.settings.as_deref())?;
+        let mut url = settings.get("url").and_then(Value::as_str).or(tool.url.as_deref());
+        let key;
+        if tool.lti_version == "1.3" {
+            url = settings.get("target_link_uri").and_then(Value::as_str).or(url);
+            if let Some(id) = tool.developer_key_id {
+                key = canvas_db::lti_rows::find_developer_key(pool, id).await.map_err(super::raised::db_err)?;
+                url = key.as_ref().and_then(|k| k.oidc_initiation_url.as_deref()).or(url);
+            }
+        }
+        tools.insert(tool.id, json!({"type": "ExternalTool", "url": url}));
+    }
     let assignments_map: HashMap<i64, gdb::ModuleItemAssignmentRow> =
         gdb::module_item_assignments(pool, &assignment_ids)
             .await
@@ -910,18 +911,12 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
             .map(|r| (r.id, r))
             .collect()
     };
-    let disc_checkpoints_enabled = if disc_asgn_ids.is_empty() {
-        false
-    } else if let Some(target) = canvas_flags::Target::load(
-        &env,
-        canvas_db::feature_flags::ContextRef::Course(cm.context_id),
-    )
-    .await
-    .map_err(super::raised::db_err)?
+    let disc_checkpoints_enabled = if let Some(course) = facts.courses.get(&CourseId(cm.context_id))
+        && !disc_asgn_ids.is_empty()
     {
-        env.feature_enabled(&target, "discussion_checkpoints")
-            .await
-            .unwrap_or(false)
+        let account = canvas_flags::Target::account(&env, course.account.0)
+            .await.map_err(super::raised::db_err)?;
+        env.feature_enabled(&account, "discussion_checkpoints").await.unwrap_or(false)
     } else {
         false
     };
@@ -933,170 +928,85 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
             .map(|r| (r.id, r))
             .collect();
 
-    // Preload student DA visibility sets if `!can_manage_content` and any item has `only_visible_to_overrides`.
-    let needs_page_vis = !can_manage_content && pages_map.values().any(|p| p.only_visible_to_overrides);
-    let needs_disc_vis = !can_manage_content && discussions_map.values().any(|d| d.only_visible_to_overrides);
-    let needs_quiz_vis = !can_manage_content && quizzes_map.values().any(|q| q.only_visible_to_overrides);
-    let da_uids: Vec<i64> = req.viewer_id().into_iter().collect();
-    let vis_pages = if needs_page_vis {
-        canvas_db::modules_rows::visible_wiki_page_ids_for_students(pool, cm.context_id, &da_uids)
-            .await
-            .map_err(super::raised::db_err)?
+    let checkpoints = if disc_checkpoints_enabled {
+        let ids: Vec<i64> = disc_asgns_map.values().filter(|a| a.has_sub_assignments).map(|a| a.id).collect();
+        super::ops_modules::module_checkpoints(req, &mut facts, &ids).await?
     } else {
-        std::collections::HashSet::new()
+        Vec::new()
     };
-    let vis_discs = if needs_disc_vis {
-        let vis_asgns =
-            canvas_db::modules_rows::visible_assignment_ids_for_students(pool, cm.context_id, &da_uids)
-                .await
-                .map_err(super::raised::db_err)?;
-        canvas_db::modules_rows::visible_discussion_ids_for_students(
-            pool,
-            cm.context_id,
-            &da_uids,
-            &vis_asgns,
-        )
-        .await
-        .map_err(super::raised::db_err)?
-    } else {
-        std::collections::HashSet::new()
-    };
-    let vis_quizzes = if needs_quiz_vis {
-        canvas_db::modules_rows::visible_quiz_ids_for_students(pool, cm.context_id, &da_uids)
-            .await
-            .map_err(super::raised::db_err)?
-    } else {
-        std::collections::HashSet::new()
-    };
-
-    // Filter tags visible to the user (students only see published tags with visible content)
-    let mut visible_tags = Vec::with_capacity(raw_tags.len());
-    let mut graded_assignment_ids: Vec<i64> = vec![];
-    for t in &raw_tags {
-        if !can_manage_content && t.workflow_state != "active" {
-            continue;
-        }
-        match (t.content_type.as_deref(), t.content_id) {
-            (Some("Assignment"), Some(id)) => {
-                let Some(a) = assignments_map.get(&id) else {
-                    return Err(Fallback("graphql: missing assignment content"));
-                };
-                if a.only_visible_to_overrides || a.has_sub_assignments {
-                    return Err(Fallback("graphql: override-only or checkpoint assignment"));
-                }
-                if !can_manage_content && a.workflow_state != "published" {
-                    continue;
-                }
-                if can_view_all_grades && a.has_submissions {
-                    return Err(Fallback("graphql: teacher student-query with submissions"));
-                }
-                graded_assignment_ids.push(a.id);
-            }
-            (Some("WikiPage"), Some(id)) => {
-                let Some(pg) = pages_map.get(&id) else {
-                    return Err(Fallback("graphql: missing page content"));
-                };
-                if !can_manage_content && pg.only_visible_to_overrides && !vis_pages.contains(&id) {
-                    continue;
-                }
-                if !can_manage_content && pg.workflow_state != "active" {
-                    continue;
-                }
-            }
-            (Some("DiscussionTopic"), Some(id)) => {
-                let Some(d) = discussions_map.get(&id) else {
-                    return Err(Fallback("graphql: missing discussion content"));
-                };
-                if !can_manage_content && d.only_visible_to_overrides && !vis_discs.contains(&id) {
-                    continue;
-                }
-                if !can_manage_content && d.workflow_state != "active" {
-                    continue;
-                }
-                if let Some(aid) = d.assignment_id {
-                    let Some(a) = disc_asgns_map.get(&aid) else {
-                        return Err(Fallback("graphql: missing graded discussion assignment"));
-                    };
-                    if a.only_visible_to_overrides || a.has_sub_assignments {
-                        return Err(Fallback("graphql: graded discussion checkpoints or overrides"));
-                    }
-                    if !can_manage_content && a.workflow_state != "published" {
-                        continue;
-                    }
-                    if can_view_all_grades && a.has_submissions {
-                        return Err(Fallback("graphql: teacher student-query discussion submissions"));
-                    }
-                    graded_assignment_ids.push(aid);
-                }
-            }
-            (Some("Quizzes::Quiz"), Some(id)) => {
-                let Some(q) = quizzes_map.get(&id) else {
-                    return Err(Fallback("graphql: missing quiz content"));
-                };
-                if !can_manage_content && q.only_visible_to_overrides && !vis_quizzes.contains(&id) {
-                    continue;
-                }
-                if !can_manage_content && q.workflow_state != "available" {
-                    continue;
-                }
-                if let Some(aid) = q.assignment_id {
-                    if can_view_all_grades && q.has_quiz_submissions {
-                        return Err(Fallback("graphql: teacher student-query quiz submissions"));
-                    }
-                    graded_assignment_ids.push(aid);
-                }
-            }
-            _ => {}
-        }
-        visible_tags.push(t);
-    }
-
-    // Load current student's own submissions for graded items (when not teacher)
-    let mut subs_by_assignment: HashMap<i64, Vec<gdb::StudentModuleSubmissionRow>> = HashMap::new();
-    if let Some(uid) = req.viewer_id()
-        && !graded_assignment_ids.is_empty()
-        && !can_view_all_grades
-        && can_read_grades
+    let mastery = if mastery_enabled && req.authenticated
+        && gdb::course_has_conditional_release_rules(pool, cm.context_id).await.map_err(super::raised::db_err)?
     {
-        let rows = gdb::student_submissions_for_assignments(
-            pool,
-            uid,
-            &graded_assignment_ids,
-        )
-        .await
-        .map_err(super::raised::db_err)?;
-        for r in rows {
-            subs_by_assignment.entry(r.assignment_id).or_default().push(r);
+        let items: Vec<_> = page.edges.iter().map(|(_, t)| {
+            let assignment = match (t.content_type.as_deref(), t.content_id) {
+                (Some("Assignment"), id) => id,
+                (Some("DiscussionTopic"), Some(id)) => discussions_map.get(&id).and_then(|d| d.assignment_id),
+                (Some("Quizzes::Quiz"), Some(id)) => quizzes_map.get(&id).and_then(|q| q.assignment_id),
+                (Some("WikiPage"), Some(id)) => pages_map.get(&id).and_then(|p| p.assignment_id),
+                _ => None,
+            };
+            (t.id, assignment)
+        }).collect();
+        crate::routes::modules::sequence_mastery_paths(
+            &req.call.ctx, &req.call.origin, cm.context_id, req.user_id, is_student, &items,
+        ).await?
+    } else {
+        HashMap::new()
+    };
+    let mut graded_assignment_ids = assignment_ids;
+    graded_assignment_ids.extend(disc_asgn_ids);
+    graded_assignment_ids.extend(quizzes_map.values().filter_map(|q| q.assignment_id));
+
+    // SubmissionSearch uses all visible users for graders and participating
+    // observers. Only progression and statistics use the selected student.
+    let mut subs_by_assignment: HashMap<i64, Vec<gdb::StudentModuleSubmissionRow>> = HashMap::new();
+    if let Some(uid) = req.viewer_id() && !graded_assignment_ids.is_empty() {
+        let users = if can_view_all_grades
+            || canvas_db::graphql_grading::is_participating_observer(pool, cm.context_id, uid)
+                .await.map_err(super::raised::db_err)?
+        {
+            let visibility = super::helpers::EnrollmentVisibility::load(pool, cm.context_id, uid, roster, admin_visibility).await?;
+            gdb::course_current_user_enrollments(pool, cm.context_id).await.map_err(super::raised::db_err)?
+                .into_iter()
+                .filter(|e| e.workflow_state != "inactive" && visibility.user_scope_admits(
+                    e.course_section_id, &e.enrollment_type, &e.workflow_state, e.id,
+                ))
+                .map(|e| e.id)
+                .collect()
+        } else if can_read_grades {
+            vec![uid]
+        } else {
+            vec![]
+        };
+        for row in gdb::student_submissions_for_assignments(pool, &users, &graded_assignment_ids)
+            .await.map_err(super::raised::db_err)?
+        {
+            subs_by_assignment.entry(row.assignment_id).or_default().push(row);
         }
     }
 
-    let first = var_i64(&req.variables, "first");
-    let cursor = var_str(&req.variables, "cursor");
-    let page = paginate_connection(
-        &visible_tags,
-        first,
-        cursor,
-        None,
-        None,
-        DEFAULT_MAX_PAGE_SIZE,
-    );
     let origin = &req.call.origin;
 
     let edges: Vec<Value> = page
         .edges
         .into_iter()
         .map(|(idx, t)| {
-            let content = build_student_module_item_content(
-                t,
-                &assignments_map,
-                &pages_map,
-                &discussions_map,
-                &quizzes_map,
-                &subs_by_assignment,
-                disc_checkpoints_enabled,
-                req.viewer_id().is_some(),
-                now,
-            );
+            let content = match (t.content_type.as_deref(), t.content_id) {
+                (Some("Attachment"), Some(id)) => file_content.get(&id).cloned().map(Value::Object).unwrap_or(Value::Null),
+                (Some("ContextExternalTool"), Some(id)) if id != 0 => tools.get(&id).cloned().unwrap_or(Value::Null),
+                _ => build_student_module_item_content(
+                    t,
+                    &assignments_map,
+                    &pages_map,
+                    &discussions_map,
+                    &quizzes_map,
+                    &subs_by_assignment,
+                    disc_checkpoints_enabled,
+                    &checkpoints,
+                    req.viewer_id().is_some(),
+                    now,
+                ),
+            };
             let mut node = Map::new();
             node.insert("_id".into(), Value::String(t.id.to_string()));
             node.insert(
@@ -1127,7 +1037,17 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
                 "position".into(),
                 t.position.map(|v| json!(v)).unwrap_or(Value::Null),
             );
-            node.insert("masteryPaths".into(), Value::Null);
+            let path = match mastery.get(&t.id) {
+                Some(data @ Value::Object(_)) => json!({
+                    "locked": data["locked"],
+                    "chooseUrl": data["choose_url"],
+                    "awaitingChoice": data["awaiting_choice"],
+                    "stillProcessing": data["still_processing"],
+                    "assignmentSetCount": data["assignment_sets"].as_array().map(Vec::len),
+                }),
+                _ => Value::Null,
+            };
+            node.insert("masteryPaths".into(), path);
             node.insert("content".into(), content);
 
             let mut em = Map::new();
@@ -1196,7 +1116,7 @@ fn build_subs_conn(
     }
     let nodes: Vec<Value> = subs
         .map(|list| {
-            list.iter()
+            list.iter().take(DEFAULT_MAX_PAGE_SIZE)
                 .map(|s| {
                     let mut m = Map::new();
                     m.insert("_id".into(), Value::String(s.id.to_string()));
@@ -1218,13 +1138,14 @@ fn build_subs_conn(
 }
 
 fn build_student_module_item_content(
-    t: &gdb::ModuleTagRow,
+    t: &canvas_db::modules_rows::ContentTagRow,
     assignments: &HashMap<i64, gdb::ModuleItemAssignmentRow>,
     pages: &HashMap<i64, gdb::ModuleItemPageRow>,
     discussions: &HashMap<i64, gdb::ModuleItemDiscussionRow>,
     quizzes: &HashMap<i64, gdb::ModuleItemQuizRow>,
     subs_by_assignment: &HashMap<i64, Vec<gdb::StudentModuleSubmissionRow>>,
     disc_checkpoints_enabled: bool,
+    checkpoints: &[super::ops_modules::ModuleCheckpoint],
     has_viewer: bool,
     now: NaiveDateTime,
 ) -> Value {
@@ -1269,7 +1190,7 @@ fn build_student_module_item_content(
             Value::Object(m)
         }
         (Some("WikiPage"), Some(id)) => {
-            let pg = &pages[&id];
+            let Some(pg) = pages.get(&id) else { return Value::Null };
             let mut m = Map::new();
             m.insert("_id".into(), Value::String(pg.id.to_string()));
             m.insert("id".into(), Value::String(encode_relay_id("Page", pg.id)));
@@ -1281,7 +1202,7 @@ fn build_student_module_item_content(
             Value::Object(m)
         }
         (Some("Assignment"), Some(id)) => {
-            let a = &assignments[&id];
+            let Some(a) = assignments.get(&id) else { return Value::Null };
             let is_nq = a.quiz_lti
                 && a.submission_types
                     .as_deref()
@@ -1309,7 +1230,7 @@ fn build_student_module_item_content(
             Value::Object(m)
         }
         (Some("DiscussionTopic"), Some(id)) => {
-            let d = &discussions[&id];
+            let Some(d) = discussions.get(&id) else { return Value::Null };
             let mut m = Map::new();
             m.insert("_id".into(), Value::String(d.id.to_string()));
             m.insert(
@@ -1354,8 +1275,9 @@ fn build_student_module_item_content(
             );
             m.insert(
                 "checkpoints".into(),
-                if d.assignment_id.is_some() && disc_checkpoints_enabled {
-                    Value::Array(vec![])
+                if let Some(id) = d.assignment_id.filter(|_| disc_checkpoints_enabled) {
+                    Value::Array(checkpoints.iter().filter(|cp| cp.row.parent_assignment_id == id)
+                        .map(super::ops_modules::checkpoint_fields).collect())
                 } else {
                     Value::Null
                 },
@@ -1363,7 +1285,7 @@ fn build_student_module_item_content(
             Value::Object(m)
         }
         (Some("Quizzes::Quiz"), Some(id)) => {
-            let q = &quizzes[&id];
+            let Some(q) = quizzes.get(&id) else { return Value::Null };
             let mut m = Map::new();
             m.insert("_id".into(), Value::String(q.id.to_string()));
             m.insert("id".into(), Value::String(encode_relay_id("Quiz", q.id)));
@@ -1397,7 +1319,7 @@ async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -1518,7 +1440,7 @@ async fn get_discussion_entry_count(req: &GqlRequest, with_typename: bool) -> Ou
     let Some(raw_id) = var_id(&req.variables, "discussionTopicId") else {
         return super::variables::required_variable(req, "discussionTopicId");
     };
-    let topic_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_discussion)?;
+    let topic_id = super::helpers::node_row_id(req, &raw_id, "Discussion", super::helpers::missing_discussion).await?;
     let pool = req.call.ctx.app.db.default_pool();
     let Some((id, ctx_type, ctx_id, ws)) = gdb::find_discussion_topic_for_node(pool, topic_id)
         .await

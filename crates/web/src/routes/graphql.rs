@@ -9,6 +9,7 @@
 //!   body, or unsupported edge case returns `Err(Fallback(...))` so the exact
 //!   original request is proxied to Rails unchanged.
 
+mod assets;
 mod doc;
 mod exec;
 mod helpers;
@@ -36,7 +37,7 @@ mod ops_w13;
 mod ops_w16_notif;
 mod ops_w16_mentions;
 pub(crate) use ops_discussions::compute_subscription_hold;
-pub(crate) use ops_wave7::{StreamTimes, build_topic_stream_item_yaml_ext, build_topic_stream_item_yaml_keyed};
+pub(crate) use ops_wave7::{StreamTimes, build_topic_stream_item_yaml_keyed};
 pub(crate) use ops_wave10::regenerate_topic_stream_item;
 pub(crate) use ops_w12_writes::{finish_graded_remove, plan_graded_remove};
 
@@ -80,13 +81,34 @@ async fn execute(State(app): State<AppState>, req: Request) -> Response {
     api::serve_json(app, req, move |call| execute_action(call, accept_json, raw, activity)).await
 }
 
-fn parse_subject_id(v: Option<&Value>) -> Result<Option<i64>, Fallback> {
-    match v {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(api::find::where_id(s)),
-        Some(Value::Number(n)) => Ok(n.as_i64()),
-        Some(Value::Bool(b)) => Ok(Some(i64::from(*b))),
-        _ => Err(Fallback("graphql: CreateDiscussionEntry subject id")),
+fn subject_param<'a>(call: &Call, variables: &'a Map<String, Value>) -> Option<&'a Value> {
+    let key = match call.params.get("operationName") {
+        Some("CreateDiscussionEntry") => "discussionTopicId",
+        Some("CreateSubmission") => "assignmentLid",
+        _ => return None,
+    };
+    Some(variables.get(key).unwrap_or(&Value::Null))
+}
+
+async fn subject_row(call: &Call, raw: &Value) -> Result<Option<(String, i64)>, Fallback> {
+    let id = match raw {
+        Value::String(s) => api::find::where_id(s),
+        Value::Number(n) => n.as_i64(),
+        Value::Bool(b) => Some(i64::from(*b)),
+        _ => None,
+    };
+    let Some(id) = id else { return Ok(None) };
+    let pool = call.ctx.app.db.default_pool();
+    match call.params.get("operationName") {
+        Some("CreateDiscussionEntry") => canvas_db::graphql_w17_discussions::topic_context(pool, id)
+            .await
+            .map_err(raised::db_err),
+        Some("CreateSubmission") => Ok(canvas_db::graphql_rows::find_assignment_for_lti(pool, id)
+            .await
+            .map_err(raised::db_err)?
+            .filter(|a| a.workflow_state != "deleted")
+            .map(|a| (a.context_type, a.context_id))),
+        _ => Ok(None),
     }
 }
 
@@ -100,27 +122,15 @@ async fn subject_context(
     slot: Option<ActivitySlot>,
 ) -> Result<Option<Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let ctx_pair = match call.params.get("operationName") {
-        Some("CreateDiscussionEntry") => {
-            let Some(id) = parse_subject_id(variables.get("discussionTopicId"))? else {
-                return Ok(None);
-            };
-            canvas_db::graphql_w17_discussions::topic_context(pool, id)
-                .await
-                .map_err(raised::db_err)?
+    let Some(raw) = subject_param(call, variables) else { return Ok(None) };
+    // The before action picks one matching row, even for an array.
+    let mut ctx_pair = None;
+    for key in raw.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(raw)) {
+        ctx_pair = subject_row(call, key).await?;
+        if ctx_pair.is_some() {
+            break;
         }
-        Some("CreateSubmission") => {
-            let Some(id) = parse_subject_id(variables.get("assignmentLid"))? else {
-                return Ok(None);
-            };
-            canvas_db::graphql_rows::find_assignment_for_lti(pool, id)
-                .await
-                .map_err(raised::db_err)?
-                .filter(|a| a.workflow_state != "deleted")
-                .map(|a| (a.context_type, a.context_id))
-        }
-        _ => return Ok(None),
-    };
+    }
     let Some((context_type, context_id)) = ctx_pair else {
         return Ok(None);
     };
@@ -218,9 +228,14 @@ pub(crate) struct GqlRequest {
     /// projection of `raw_query` (a known document); `None` when the
     /// request is the known document.
     pub incoming_query: Option<String>,
+    projected_fields: Option<std::collections::HashSet<String>>,
 }
 
 impl GqlRequest {
+    fn selects_field(&self, name: &str) -> bool {
+        self.projected_fields.as_ref().is_none_or(|fields| fields.contains(name))
+    }
+
     pub(crate) fn viewer_id(&self) -> Option<i64> {
         self.authenticated.then_some(self.user_id)
     }
@@ -390,33 +405,15 @@ async fn prep_page_view_missing_subject(
     call: &Call,
     variables: &Map<String, Value>,
 ) -> Result<Option<Response>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    match call.params.get("operationName") {
-        Some("CreateSubmission") => {
-            let found = match parse_subject_id(variables.get("assignmentLid"))? {
-                Some(id) => canvas_db::graphql_rows::find_assignment_for_lti(pool, id)
-                    .await
-                    .map_err(raised::db_err)?
-                    .is_some_and(|a| a.workflow_state != "deleted"),
-                None => false,
-            };
-            if !found {
-                return Ok(Some(call.error(ApiError::NotFound)));
-            }
+    let Some(raw) = subject_param(call, variables) else { return Ok(None) };
+    // Unlike the before action, find requires every supplied key.
+    for key in raw.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(raw)) {
+        if subject_row(call, key).await?.is_none() {
+            return Ok(Some(call.error(ApiError::NotFound)));
         }
-        Some("CreateDiscussionEntry") => {
-            let found = match parse_subject_id(variables.get("discussionTopicId"))? {
-                Some(id) => canvas_db::graphql_w17_discussions::topic_context(pool, id)
-                    .await
-                    .map_err(raised::db_err)?
-                    .is_some(),
-                None => false,
-            };
-            if !found {
-                return Ok(Some(call.error(ApiError::NotFound)));
-            }
-        }
-        _ => {}
+    }
+    if raw.as_array().is_some_and(|a| !a.is_empty()) {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'shard' for nil".into()));
     }
     Ok(None)
 }
@@ -460,7 +457,7 @@ async fn execute_request(
     }
     // graphql-ruby reads a list, number or boolean as no variables until
     // the document declares one
-    let non_hash_vars = matches!(vars_param, Some(Param::List(_) | Param::Num(_) | Param::Bool(_)));
+    let non_hash_vars = vars_param.filter(|p| matches!(p, Param::List(_) | Param::Num(_) | Param::Bool(true)));
     let variables = extract_variables(&call);
     if let Some(res) = subject_context(&call, &variables, activity).await? {
         return Ok(res);
@@ -495,8 +492,18 @@ async fn execute_request(
             }
         }
     };
-    if non_hash_vars && query.contains('$') {
-        return Err(Fallback("graphql: non-object variables"));
+    // params[:variables] || {} treats false as empty. Other non-hashes
+    // fail when graphql-ruby indexes them by their first variable name.
+    if let Some(raw) = non_hash_vars
+        && async_graphql_parser::parse_query(&query).is_ok_and(|doc| {
+            doc.operations.iter().any(|(_, op)| !op.node.variable_definitions.is_empty())
+        })
+    {
+        return Err(match ruby_class(raw) {
+            "TrueClass" => Fallback::raised("NoMethodError", "undefined method '[]' for true".into()),
+            "Float" => Fallback::raised("NoMethodError", "undefined method '[]' for an instance of Float".into()),
+            _ => Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()),
+        });
     }
     let op_name = call
         .params
@@ -527,6 +534,7 @@ async fn execute_request(
         authenticated: viewer_id.is_some(),
         cookie_header,
         incoming_query: None,
+        projected_fields: None,
     };
 
     // 3. Per-operation dispatch (checks BOTH operationName and normalized
@@ -556,7 +564,7 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
         .await
         .map_err(raised::db_err)?;
     let limits = (!overridden).then_some(exec::Limits::DEFAULT);
-    let Some(plan) = exec::plan(&gql.raw_query, &gql.op_name, &gql.variables, &doc::known_docs(), limits) else {
+    let Some(mut plan) = exec::plan(&gql.raw_query, &gql.op_name, &gql.variables, &doc::known_docs(), limits) else {
         tracing::info!(op = %gql.op_name, why = %exec::why(), "graphql document outside the ported fields");
         return Err(Fallback("graphql: document outside the ported fields"));
     };
@@ -574,6 +582,7 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
         authenticated: gql.authenticated,
         cookie_header: gql.cookie_header,
         incoming_query: Some(gql.raw_query),
+        projected_fields: Some(std::mem::take(&mut plan.selected)),
     };
     let res = dispatch(&known).await?;
     if res.status() != axum::http::StatusCode::OK {
@@ -600,20 +609,27 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
 /// errors for a document Rails validates as valid. Every resolver can then
 /// trust each variable to fit its declared type (`variables` module).
 async fn variable_errors(call: &Call, doc: &str, vars: &Map<String, Value>) -> Result<Option<Response>, Fallback> {
-    let errors = match variables::coerce(doc, vars) {
+    let mut result = variables::coerce(doc, vars);
+    if matches!(result, variables::Coerced::Errors(_)) {
+        let pool = call.ctx.app.db.default_pool();
+        if let Some((true, Some(raw))) = canvas_db::gradebook_rows::plugin_setting_with_yaml(pool, "graphql_tuning")
+            .await.map_err(raised::db_err)?
+        {
+            let settings = api::raised::yaml(&raw)?;
+            let limit = settings.get("validate_max_errors").and_then(|v| {
+                v.as_i64().or_else(|| v.as_str().map(api::paginate::ruby_to_i))
+            }).unwrap_or_default().max(0);
+            result = variables::coerce_with_op(doc, None, vars, limit as usize);
+        }
+    }
+    let errors = match result {
         variables::Coerced::Valid => return Ok(None),
         variables::Coerced::Errors(errors) => errors,
+        variables::Coerced::DateTypeError(kind) => return Err(variables::date_type_error(kind)),
         variables::Coerced::Unknown => return Err(Fallback("graphql: variables Rust can't coerce")),
     };
-    let unanswered = Err(Fallback("graphql: invalid variables Rails answers otherwise"));
-    // these find their row by a variable after executing (a 404 when missing)
-    if matches!(call.params.get("operationName"), Some("CreateSubmission" | "CreateDiscussionEntry")) {
-        return unanswered;
-    }
-    // `validate_max_errors` comes from the graphql_tuning plugin
-    let pool = call.ctx.app.db.default_pool();
-    if canvas_db::graphql_tuning::graphql_tuning_overridden(pool).await.map_err(raised::db_err)? {
-        return unanswered;
+    if let Some(response) = prep_page_view_missing_subject(call, vars).await? {
+        return Ok(Some(response));
     }
     Ok(Some(call.json(serde_json::json!({ "errors": errors }))))
 }

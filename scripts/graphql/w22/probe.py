@@ -3,6 +3,7 @@
 Rust server is up, on Rust; print both. CASES.py defines CASES = [(label, rsfile, DOCCONST, vars, pid)]
 and may use S (gx_7.json) and O (oc/seed.json)."""
 import json, re, sys, subprocess, urllib.request, urllib.error, os
+from datetime import datetime, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 from served import rust_served
 import gate_db
@@ -27,7 +28,7 @@ def doc(f, name):
     return _docs[(f, name)]
 def send(base, pid, d, v, op=None):
     body = {"query": d, "variables": v}
-    if op: body["operationName"] = op
+    if op or OP_NAME: body["operationName"] = op or OP_NAME
     h = {"Host": "www.example.com", "Content-Type": "application/json", "Accept": "application/json", "X-Canvas-Test-Reset": "1", "X-Canvas-Test-Forgery": "0",
          "X-Canvas-Test-Now": "2026-05-04T12:00:00.000000Z", "X-Canvas-Test-Time-Frozen": "1"}
     if pid: h["X-Canvas-Test-Pseudonym"] = str(pid)
@@ -58,21 +59,37 @@ def run_write(base, pid, d, v):
     gate_db.restore(DB, snap, REDIS); psql(PRE)
     r = send(base, pid, d, v)
     return r, rows()
-SEED_TS = __import__("datetime").datetime.fromtimestamp(os.path.getmtime(SNAP), __import__("datetime").timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if os.path.exists(SNAP) else "9"
+SEED_TS = datetime.fromtimestamp(os.path.getmtime(SNAP), timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if os.path.exists(SNAP) else "9"
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TS = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")
-def mask(row):
+seed_rows = gate_db.tables(snap or "")
+seed_submission_ids = {r.split("\t", 1)[0] for r in seed_rows.get("submissions", ("", []))[1]}
+def mask(table, cols, row):
+    # Assignment creation chooses a fresh 5-character submission anonymous_id.
+    # Preserve existing ids and check the shape of each generated one.
+    if table == "submissions":
+        fields = row.split("\t")
+        anon = cols.split(", ").index("anonymous_id")
+        if fields[0] not in seed_submission_ids and re.fullmatch("[A-Za-z0-9]{5}", fields[anon]):
+            fields[anon] = "<anonymous_id>"
+            row = "\t".join(fields)
     # random uuids, and wall-clock times written after the seed (each side runs at its own moment)
-    return TS.sub(lambda m: "<now>" if m.group(0)[:19] > SEED_TS else m.group(0), UUID.sub("<uuid>", row))
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return TS.sub(lambda m: "<now>" if SEED_TS < m.group(0)[:19] <= now else m.group(0), UUID.sub("<uuid>", row).replace("'<uuid>'", "<uuid>"))
 def db_diff(a, b):
-    a = {t: (c, sorted(map(mask, r))) for t, (c, r) in a.items()}
-    b = {t: (c, sorted(map(mask, r))) for t, (c, r) in b.items()}
+    a = {t: (c, sorted(mask(t, c, row) for row in r)) for t, (c, r) in a.items()}
+    b = {t: (c, sorted(mask(t, c, row) for row in r)) for t, (c, r) in b.items()}
     out = []
     for t in sorted(set(a) | set(b)):
         if a.get(t) != b.get(t):
             ra, rb = set(a.get(t, ("", []))[1]), set(b.get(t, ("", []))[1])
             if os.environ.get("FULL"):
                 import difflib
+                if t == "error_reports":
+                    for source, db, delta in (("rails", a, ra - rb), ("rust", b, rb - ra)):
+                        for row in sorted(delta):
+                            report = dict(zip(db[t][0].split(", "), row.split("\t")))
+                            out.append(f"    {source} error: {report.get('category')} {report.get('message')}")
                 for x, y in zip(sorted(ra - rb), sorted(rb - ra)):
                     xs, ys = x.split("\t"), y.split("\t")
                     out.append(f"  table {t} row {xs[0]}:")
@@ -96,27 +113,28 @@ for c in ns["CASES"]:
     d = doc(f, name) if f else name
     write = len(c) > 5 and c[5] == "w"
     PRE = c[6] if len(c) > 6 else ""
+    OP_NAME = c[7] if len(c) > 7 else None
     if write and not rust:
         gate_db.restore(DB, snap, REDIS); psql(PRE)
         rs, rb, _ = send(rails, pid, d, v); gate_db.restore(DB, snap, REDIS)
         print(f"RAILS {label}: {rs} {norm(rb)[:int(os.environ.get('W','500'))]}"); continue
     if write:
-        (rs, rb, _), ra = run_write(rails, pid, d, v)
+        (rs, rb, rh), ra = run_write(rails, pid, d, v)
         (us, ub, uh), ua = run_write(rust, pid, d, v)
         gate_db.restore(DB, snap, REDIS)
         dd = db_diff(ra, ua)
         by = rust_served(uh); served += bool(by)
-        if rs != us or norm(rb) != norm(ub) or dd:
+        if rs != us or rh.get("Content-Type") != uh.get("Content-Type") or norm(rb) != norm(ub) or dd:
             bad += 1; print(f"DIFF {label} ({'rust' if by else 'rails'}): {rs} vs {us}\n  rails {norm(rb)[:int(os.environ.get("W","500"))]}\n  rust  {norm(ub)[:int(os.environ.get("W","500"))]}"); print("\n".join(dd))
         else:
             ok += 1; print(f"OK   {label} ({'rust' if by else 'rails'}) {rs} DB same {norm(rb)[:int(os.environ.get("OKW","160"))]}")
         continue
-    rs, rb, _ = send(rails, pid, d, v)
+    rs, rb, rh = send(rails, pid, d, v)
     if not rust:
         print(f"RAILS {label}: {rs} {norm(rb)[:int(os.environ.get("W","500"))]}"); continue
     us, ub, uh = send(rust, pid, d, v)
     by = rust_served(uh); served += bool(by)
-    if rs != us or norm(rb) != norm(ub):
+    if rs != us or rh.get("Content-Type") != uh.get("Content-Type") or norm(rb) != norm(ub):
         bad += 1; print(f"DIFF {label} ({'rust' if by else 'rails'}): {rs} vs {us}\n  rails {norm(rb)[:int(os.environ.get("W","500"))]}\n  rust  {norm(ub)[:int(os.environ.get("W","500"))]}")
     else:
         ok += 1; print(f"OK   {label} ({'rust' if by else 'rails'}) {rs} {norm(rb)[:int(os.environ.get("OKW","160"))]}")

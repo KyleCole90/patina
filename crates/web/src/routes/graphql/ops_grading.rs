@@ -45,12 +45,86 @@ use super::{GqlRequest, Outcome, flag_env};
 // Constants matching Rails GraphQL schema enums
 // ============================================================================
 
+struct CheckpointSubmission {
+    row: ggdb::SubAssignmentSubRow,
+    entered_grade: Option<String>,
+    entered_score: Option<f64>,
+}
+
+/// Checkpoints::SubAssignmentSubmissionSerializer.find_single_sub_assignment_submission.
+/// A deleted submission is omitted. A checkpoint which never had a row raises.
+async fn checkpoint_submissions(
+    req: &GqlRequest,
+    page: &super::helpers::ConnectionSlice<'_, ggdb::GradebookSubmissionRow>,
+) -> Result<HashMap<(i64, i64), Vec<CheckpointSubmission>>, Fallback> {
+    use canvas_db::submissions_grading as grading;
+    let mut by_parent = HashMap::new();
+    if !req.selects_field("subAssignmentSubmissions") {
+        return Ok(by_parent);
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let pairs: Vec<_> = page.edges.iter()
+        .filter(|(_, s)| s.asgn_has_sub_assignments)
+        .map(|(_, s)| (s.assignment_id, s.user_id)).collect();
+    if pairs.is_empty() {
+        return Ok(by_parent);
+    }
+    let (parents, users): (Vec<_>, Vec<_>) = pairs.iter().copied().unzip();
+    let checkpoints = ggdb::checkpoints_for_assignments(pool, &parents)
+        .await.map_err(super::raised::db_err)?;
+    let rows = ggdb::sub_assignment_submissions_for_parents(pool, &parents, &users)
+        .await.map_err(super::raised::db_err)?;
+    let present: HashSet<_> = rows.iter().map(|r| (r.assignment_id, r.user_id)).collect();
+    for (parent, user) in &pairs {
+        for cp in checkpoints.iter().filter(|cp| cp.parent_assignment_id == *parent) {
+            if !present.contains(&(cp.id, *user)) {
+                return Err(Fallback::raised(
+                    "Checkpoints::SubAssignmentSubmissionSerializer::MissingSubAssignmentSubmissionError",
+                    format!("Submission is missing for SubAssignment {} and user {user}", cp.id),
+                ));
+            }
+        }
+    }
+    let mut schemes = HashMap::new();
+    for row in rows {
+        let key = (row.parent_assignment_id, row.user_id);
+        if row.workflow_state == "deleted" || !pairs.contains(&key) {
+            continue;
+        }
+        let entered_score = row.score.map(|score| score + row.points_deducted.unwrap_or_default());
+        let mut entered_grade = row.grade.clone();
+        if let Some(score) = entered_score.filter(|_| entered_score != row.score) {
+            if !schemes.contains_key(&row.assignment_id) {
+                let Some(a) = grading::load_grading_assignment(pool, row.assignment_id)
+                    .await.map_err(super::raised::db_err)? else { continue };
+                let Some(course) = grading::load_grading_course(pool, a.context_id)
+                    .await.map_err(super::raised::db_err)? else { continue };
+                let scheme = grading::resolve_grading_standard_or_default(
+                    pool, &a, &course, req.call.ctx.clock.now_naive(),
+                ).await.map_err(super::raised::db_err)?;
+                schemes.insert(row.assignment_id, (a, scheme));
+            }
+            let (a, scheme) = &schemes[&row.assignment_id];
+            if let Some(kind @ ("points" | "percent" | "letter_grade" | "gpa_scale")) = a.grading_type.as_deref() {
+                entered_grade = Some(grading::score_to_grade(
+                    score, row.grade.as_deref(), a.points_possible, kind, scheme,
+                ));
+            }
+        }
+        by_parent.entry(key).or_insert_with(Vec::new).push(CheckpointSubmission {
+            row, entered_grade, entered_score,
+        });
+    }
+    Ok(by_parent)
+}
+
 fn build_sub_assignment_submission_json(
-    sr: &ggdb::SubAssignmentSubRow,
+    checkpoint: &CheckpointSubmission,
     can_manage_or_view: bool,
     viewer_id: i64,
     post_manually: bool,
 ) -> Value {
+    let sr = &checkpoint.row;
     let hidden = if sr.posted_at.is_some() {
         false
     } else {
@@ -112,7 +186,7 @@ fn build_sub_assignment_submission_json(
     m.insert(
         "enteredGrade".into(),
         if can_read {
-            sr.grade.clone().map(Value::String).unwrap_or(Value::Null)
+            checkpoint.entered_grade.clone().map(Value::String).unwrap_or(Value::Null)
         } else {
             Value::Null
         },
@@ -120,7 +194,7 @@ fn build_sub_assignment_submission_json(
     m.insert(
         "enteredScore".into(),
         if can_read {
-            json_f64(sr.score)
+            json_f64(checkpoint.entered_score)
         } else {
             Value::Null
         },
@@ -2958,14 +3032,6 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
         false
     };
 
-    if lti_enabled
-        && ggdb::any_assignment_has_lti_asset_processors(pool, &page_asgn_ids)
-            .await
-            .map_err(super::raised::db_err)?
-    {
-        return Err(Fallback("graphql: active lti asset processors"));
-    }
-
     let mut subs_by_asgn: HashMap<i64, Vec<ggdb::AssetReportSubmissionRow>> = HashMap::new();
     if !page_asgn_ids.is_empty() {
         let is_part_obs = if !can_manage_or_view_grades {
@@ -3015,6 +3081,23 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
         }
     }
 
+    let mut processors = if lti_enabled {
+        super::assets::processors(req, &page_asgn_ids, with_typename, false).await?
+    } else {
+        HashMap::new()
+    };
+    let submission_ids: Vec<i64> = subs_by_asgn.values().flatten().map(|s| s.id).collect();
+    let rows = if lti_enabled {
+        canvas_db::graphql_reads::lti_asset_reports_for_submissions(pool, &submission_ids, !can_manage_or_view_grades)
+            .await.map_err(super::raised::db_err)?
+    } else {
+        Vec::new()
+    };
+    let mut reports = HashMap::<i64, Vec<_>>::new();
+    for row in &rows {
+        reports.entry(row.submission_id).or_default().push(row);
+    }
+
     let nodes: Vec<Value> = page
         .edges
         .into_iter()
@@ -3022,15 +3105,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
             let proc_conn = if !lti_enabled {
                 Value::Null
             } else {
-                let mut m = Map::new();
-                m.insert("nodes".into(), Value::Array(vec![]));
-                if with_typename {
-                    m.insert(
-                        "__typename".into(),
-                        Value::String("LtiAssetProcessorConnection".into()),
-                    );
-                }
-                Value::Object(m)
+                super::assets::processor_connection(processors.remove(&a.id), with_typename)
             };
 
             let sub_nodes: Vec<Value> = subs_by_asgn
@@ -3041,19 +3116,13 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
                 .map(|s| {
                     let disc_blocked = s.submission_type.as_deref() == Some("discussion_topic")
                         && !lti_disc_enabled;
-                    let reports_conn = if !lti_enabled || disc_blocked || !can_manage_or_view_grades
-                    {
+                    let reports_conn = if !lti_enabled || disc_blocked {
                         Value::Null
                     } else {
-                        let mut rm = Map::new();
-                        rm.insert("nodes".into(), Value::Array(vec![]));
-                        if with_typename {
-                            rm.insert(
-                                "__typename".into(),
-                                Value::String("LtiAssetReportConnection".into()),
-                            );
-                        }
-                        Value::Object(rm)
+                        super::assets::reports(
+                            reports.get(&s.id).into_iter().flatten().copied(),
+                            !can_manage_or_view_grades, super::assets::View::Course, with_typename,
+                        )
                     };
 
                     let mut sm = Map::new();
@@ -3141,7 +3210,7 @@ async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) ->
     let Some(raw_sub_id) = var_id(&req.variables, "submissionId") else {
         return super::variables::required_variable(req, "submissionId");
     };
-    let sub_id = match super::helpers::root_id_arg(req, &raw_sub_id, "Submission", "submission") {
+    let sub_id = match super::helpers::root_id_arg(req, &raw_sub_id, "Submission", "submission").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -3214,46 +3283,19 @@ async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) ->
             .await
             .unwrap_or(false);
 
-    if lti_enabled
-        && gdb::assignment_has_lti_asset_processors(pool, row.assignment_id)
-            .await
-            .map_err(super::raised::db_err)?
-    {
-        return Err(Fallback("graphql: active lti asset processors"));
-    }
-
-    let reports_conn = if !lti_enabled || disc_blocked || !is_grader {
+    let reports_conn = if !lti_enabled || disc_blocked {
         Value::Null
     } else {
-        let mut pi = Map::new();
-        pi.insert("hasNextPage".into(), Value::Bool(false));
-        if with_typename {
-            pi.insert("__typename".into(), Value::String("PageInfo".into()));
-        }
-        let mut conn = Map::new();
-        conn.insert("nodes".into(), Value::Array(vec![]));
-        conn.insert("pageInfo".into(), Value::Object(pi));
-        if with_typename {
-            conn.insert(
-                "__typename".into(),
-                Value::String("LtiAssetReportConnection".into()),
-            );
-        }
-        Value::Object(conn)
+        let rows = canvas_db::graphql_reads::lti_asset_reports_for_submissions(pool, &[row.submission_id], !is_grader)
+            .await.map_err(super::raised::db_err)?;
+        super::assets::reports(rows.iter(), !is_grader, super::assets::View::Student, with_typename)
     };
 
-    let proc_conn = if !lti_enabled {
-        Value::Null
+    let proc_conn = if lti_enabled {
+        let mut processors = super::assets::processors(req, &[row.assignment_id], with_typename, false).await?;
+        super::assets::processor_connection(processors.remove(&row.assignment_id), with_typename)
     } else {
-        let mut conn = Map::new();
-        conn.insert("nodes".into(), Value::Array(vec![]));
-        if with_typename {
-            conn.insert(
-                "__typename".into(),
-                Value::String("LtiAssetProcessorConnection".into()),
-            );
-        }
-        Value::Object(conn)
+        Value::Null
     };
 
     let mut asgn_obj = Map::new();
@@ -3289,7 +3331,7 @@ async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -3437,7 +3479,7 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -3501,70 +3543,12 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     let include_pr =
         course_feature_enabled(&env, course.id, "peer_review_allocation_and_grading").await?;
 
-    let mut rows = ggdb::gradebook_course_submissions(pool, course.id, &allowed_user_ids, include_pr)
+    let rows = ggdb::gradebook_course_submissions(pool, course.id, &allowed_user_ids, include_pr)
         .await
         .map_err(super::raised::db_err)?;
-    rails_order_for_moderated(pool, course.id, &allowed_user_ids, include_pr, cursor.is_none(), &mut rows).await?;
-    let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
+    let page = submission_page(pool, course.id, &allowed_user_ids, include_pr, cursor, &rows).await?;
 
-    let sub_parent_ids: Vec<i64> = page
-        .edges
-        .iter()
-        .filter(|(_, s)| s.asgn_has_sub_assignments)
-        .map(|(_, s)| s.assignment_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let sub_user_ids: Vec<i64> = page
-        .edges
-        .iter()
-        .filter(|(_, s)| s.asgn_has_sub_assignments)
-        .map(|(_, s)| s.user_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let mut expected_cp_counts: HashMap<i64, usize> = HashMap::new();
-    let mut sub_asgn_subs_map: HashMap<(i64, i64), Vec<ggdb::SubAssignmentSubRow>> = HashMap::new();
-    if !sub_parent_ids.is_empty() {
-        let cps = ggdb::checkpoints_for_assignments(pool, &sub_parent_ids)
-            .await
-            .map_err(super::raised::db_err)?;
-        for cp in &cps {
-            *expected_cp_counts.entry(cp.parent_assignment_id).or_insert(0) += 1;
-        }
-        let srows = ggdb::sub_assignment_submissions_for_parents(pool, &sub_parent_ids, &sub_user_ids)
-            .await
-            .map_err(super::raised::db_err)?;
-        for sr in srows {
-            if sr.points_deducted.is_some_and(|d| d != 0.0) {
-                return Err(Fallback("graphql: gradebook sub-assignment points_deducted"));
-            }
-            sub_asgn_subs_map
-                .entry((sr.parent_assignment_id, sr.user_id))
-                .or_default()
-                .push(sr);
-        }
-        for (_, s) in &page.edges {
-            if s.asgn_has_sub_assignments {
-                let exp = expected_cp_counts.get(&s.assignment_id).copied().unwrap_or(0);
-                let got = sub_asgn_subs_map
-                    .get(&(s.assignment_id, s.user_id))
-                    .map(|v| v.len())
-                    .unwrap_or(0);
-                if got < exp {
-                    return Err(Fallback("graphql: gradebook missing sub-assignment submission"));
-                }
-            }
-        }
-    }
-    if page
-        .edges
-        .iter()
-        .any(|(_, s)| s.asgn_quiz_lti && s.asgn_anonymous_grading)
-    {
-        return Err(Fallback("graphql: gradebook anonymous quiz_lti submission"));
-    }
-
+    let sub_asgn_subs_map = checkpoint_submissions(req, &page).await?;
     let honor_anon = if let Some(sa_id) = env.site_admin_id {
         let sa_target = Target::account(&env, sa_id)
             .await
@@ -3631,7 +3615,8 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
                     unposted_anon.contains(&s.assignment_id)
                 });
             let hide_user = honor_anon
-                && ((s.user_id != req.user_id && anonymize)
+                && ((s.user_id != req.user_id
+                    && (anonymize || super::helpers::anonymous_participants(s.asgn_settings.as_deref())))
                     || (s.asgn_anonymous_peer_reviews
                         && s.user_id != req.user_id
                         && !can_view_all_grades));
@@ -3725,7 +3710,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -4174,13 +4159,13 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userId") else {
         return super::variables::required_variable(req, "userId");
     };
-    let course_id = match super::helpers::root_id_arg(req, &raw_course_id, "Course", "course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw_course_id, "Course", "course").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
     // `usersConnection(filter: {userIds:})` and `submissionsConnection(studentIds:)`
     // each prepare `[$userId]` once the course resolves
-    let student = super::helpers::list_id(&raw_user_id, "User")?;
+    let student = super::helpers::list_id(&raw_user_id, "User");
     let cursor = var_str(&req.variables, "cursor");
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -4250,11 +4235,10 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
         ListId::WrongType => return Err(super::helpers::prepared_list_error()),
         ListId::InvalidInput => {
             let doc = &req.raw_query;
-            let errors: Option<Vec<Value>> = ["usersConnection", "submissionsConnection"]
+            let errors: Vec<Value> = ["usersConnection", "submissionsConnection"]
                 .iter()
                 .map(|f| super::helpers::invalid_input_error(doc, &["course", f], &raw_user_id))
                 .collect();
-            let errors = errors.ok_or(Fallback("graphql: GradebookStudentQuery error position"))?;
             return Ok(req.call.json(json!({
                 "errors": errors,
                 "data": {"course": {"usersConnection": null, "submissionsConnection": null}},
@@ -4506,54 +4490,12 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     let include_pr =
         course_feature_enabled(&env, course.id, "peer_review_allocation_and_grading").await?;
 
-    let mut rows = ggdb::gradebook_course_submissions(pool, course.id, &allowed_user_ids, include_pr)
+    let rows = ggdb::gradebook_course_submissions(pool, course.id, &allowed_user_ids, include_pr)
         .await
         .map_err(super::raised::db_err)?;
-    rails_order_for_moderated(pool, course.id, &allowed_user_ids, include_pr, cursor.is_none(), &mut rows).await?;
-    let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
+    let page = submission_page(pool, course.id, &allowed_user_ids, include_pr, cursor, &rows).await?;
 
-    let sub_parent_ids: Vec<i64> = page
-        .edges
-        .iter()
-        .filter(|(_, s)| s.asgn_has_sub_assignments)
-        .map(|(_, s)| s.assignment_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let mut expected_cp_counts: HashMap<i64, usize> = HashMap::new();
-    let mut sub_asgn_subs_map: HashMap<(i64, i64), Vec<ggdb::SubAssignmentSubRow>> = HashMap::new();
-    if !sub_parent_ids.is_empty() {
-        let cps = ggdb::checkpoints_for_assignments(pool, &sub_parent_ids)
-            .await
-            .map_err(super::raised::db_err)?;
-        for cp in &cps {
-            *expected_cp_counts.entry(cp.parent_assignment_id).or_insert(0) += 1;
-        }
-        let srows = ggdb::sub_assignment_submissions_for_parents(pool, &sub_parent_ids, &[student_id])
-            .await
-            .map_err(super::raised::db_err)?;
-        for sr in srows {
-            if sr.points_deducted.is_some_and(|d| d != 0.0) {
-                return Err(Fallback("graphql: gradebook student sub-assignment points_deducted"));
-            }
-            sub_asgn_subs_map
-                .entry((sr.parent_assignment_id, sr.user_id))
-                .or_default()
-                .push(sr);
-        }
-        for (_, s) in &page.edges {
-            if s.asgn_has_sub_assignments {
-                let exp = expected_cp_counts.get(&s.assignment_id).copied().unwrap_or(0);
-                let got = sub_asgn_subs_map
-                    .get(&(s.assignment_id, s.user_id))
-                    .map(|v| v.len())
-                    .unwrap_or(0);
-                if got < exp {
-                    return Err(Fallback("graphql: gradebook student missing sub-assignment submission"));
-                }
-            }
-        }
-    }
+    let sub_asgn_subs_map = checkpoint_submissions(req, &page).await?;
     // Precompute `Submission#entered_grade` for rows with late policy deductions.
     let mut entered_grade_map: HashMap<i64, Option<String>> = HashMap::new();
     let mut asgn_gs_cache: HashMap<i64, canvas_db::submissions_grading::GradingStandardData> =
@@ -4696,7 +4638,8 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
                     unposted_anon.contains(&s.assignment_id)
                 });
             let hide_user = honor_anon
-                && ((s.user_id != req.user_id && anonymize)
+                && ((s.user_id != req.user_id
+                    && (anonymize || super::helpers::anonymous_participants(s.asgn_settings.as_deref())))
                     || (s.asgn_anonymous_peer_reviews
                         && s.user_id != req.user_id
                         && !can_view_all_grades));
@@ -4855,29 +4798,47 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
 // 7. GradebookSubmissionCommentsQuery
 // ============================================================================
 
-async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
-    let Some(raw_course_id) = var_id(&req.variables, "courseId") else {
-        return super::variables::required_variable(req, "courseId");
-    };
-    let Some(raw_sub_id) = var_id(&req.variables, "submissionId") else {
-        return super::variables::required_variable(req, "submissionId");
-    };
-    let course_id_var = parse_relay_or_legacy_id(&raw_course_id, "Course").ok();
-    let sub_id = match super::helpers::root_id_arg(req, &raw_sub_id, "Submission", "submission") {
-        Ok(id) => id,
-        Err(answer) => return answer,
-    };
+struct CommentAccess {
+    comments: Vec<ggdb::SubmissionCommentRow>,
+    rights: CommentRights,
+    viewer_can_grade: bool,
+    grader_authors: HashMap<i64, bool>,
+    anonymize_students: bool,
+}
 
+impl CommentAccess {
+    /// SubmissionCommentType#author checks moderation before
+    /// SubmissionComment#can_read_author? checks anonymity and rights.
+    fn can_read_author(&self, viewer: i64, sub: &ggdb::SubmissionForCommentsRow, comment: &ggdb::SubmissionCommentRow) -> bool {
+        let Some(author) = comment.author_id else { return false };
+        if sub.moderated_grading && viewer != sub.submission_user_id {
+            return false;
+        }
+        if author != viewer && author == sub.submission_user_id && self.anonymize_students {
+            return false;
+        }
+        author == viewer || (!comment.anonymous && !sub.anonymous_peer_reviews)
+            || self.viewer_can_grade || self.grader_authors.get(&author).copied().unwrap_or(false)
+    }
+}
+
+async fn load_comment_access(req: &GqlRequest, sub: &ggdb::SubmissionForCommentsRow) -> Result<CommentAccess, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
-    let Some(sub) = ggdb::find_submission_for_comments(pool, sub_id)
+    let raw_comments = ggdb::submission_comments_for_submission(pool, sub.submission_id, req.user_id)
         .await
-        .map_err(super::raised::db_err)?
-    else {
-        return null_field(req, "submission");
-    };
+        .map_err(super::raised::db_err)?;
+
+    let mut scope_users: Vec<UserId> = vec![UserId(req.user_id)];
+    for c in &raw_comments {
+        if let Some(aid) = c.author_id {
+            if !scope_users.contains(&UserId(aid)) {
+                scope_users.push(UserId(aid));
+            }
+        }
+    }
 
     let scope = GroupScope {
-        users: vec![UserId(req.user_id)],
+        users: scope_users,
         courses: vec![CourseId(sub.course_id)],
         ..Default::default()
     };
@@ -4896,87 +4857,142 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_read_sub, can_view_all_grades, can_update_asgn, permits_moderation) = flags
+    let (rights, can_view_all_grades, author_view_all_map) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let u = Some(UserId(req.user_id));
-            let s_read = facts
-                .coursework
-                .submissions
-                .get(&sub.submission_id)
-                .is_some_and(|s| p.grants(s, u, "read"));
-            let vag = facts
-                .courses
-                .get(&CourseId(sub.course_id))
-                .is_some_and(|c| p.grants(c, u, "view_all_grades"));
-            let pa = facts.coursework.assignments.get(&sub.assignment_id);
-            let a_upd = pa.is_some_and(|a| p.grants(a, u, "update"));
-            let moderates = pa.is_some_and(|a| p.permits_moderation(a, u));
-            (s_read, vag, a_upd, moderates)
+            let c_ref = facts.courses.get(&CourseId(sub.course_id));
+            let vag = c_ref.is_some_and(|c| p.grants(c, u, "view_all_grades"));
+            let mut amap = HashMap::new();
+            if let Some(c) = c_ref {
+                for cm in &raw_comments {
+                    if let Some(aid) = cm.author_id {
+                        amap.entry(aid)
+                            .or_insert_with(|| p.grants(c, Some(UserId(aid)), "view_all_grades"));
+                    }
+                }
+            }
+            (submission_comment_rights(&p, &facts, sub, UserId(req.user_id)), vag, amap)
         })
         .await
         .map_err(super::raised::db_err)?;
 
-    if !can_read_sub {
-        return null_field(req, "submission");
-    }
-    // `SubmissionComment#can_view_comment?` on a moderated assignment: the
-    // moderator sees every comment; provisional graders need the grader rules.
-    // Provisional graders: `grader_comments_visible_to_graders?`, else the
-    // student, final grader and chosen grader once grades are published, else
-    // only the student (plus their own comments).
-    let mut grader_authors: Option<Vec<Option<i64>>> = None;
-    if sub.moderated_grading && !permits_moderation {
-        if !can_update_asgn || req.user_id == sub.submission_user_id {
-            return Err(Fallback("graphql: moderated submission comments"));
-        }
-        let (visible_to_graders, final_grader, published, grader) =
-            canvas_db::graphql_reads::moderation_facts(pool, sub.submission_id)
-                .await
-                .map_err(super::raised::db_err)?
-                .ok_or(Fallback("graphql: moderated submission comments"))?;
-        if !visible_to_graders {
-            grader_authors = Some(if published {
-                vec![Some(sub.submission_user_id), final_grader, grader, Some(req.user_id)]
-            } else {
-                vec![Some(sub.submission_user_id), Some(req.user_id)]
-            });
-        }
-    }
-    let can_update_asgn = if sub.moderated_grading { permits_moderation || grader_authors.is_none() } else { can_update_asgn };
+    let anonymize_students = sub.anonymous_grading
+        && !ggdb::unposted_anonymous_assignment_ids(pool, &[sub.assignment_id])
+            .await.map_err(super::raised::db_err)?.is_empty();
+    Ok(CommentAccess {
+        comments: raw_comments, rights, anonymize_students,
+        viewer_can_grade: can_view_all_grades, grader_authors: author_view_all_map,
+    })
+}
 
-    let raw_comments = ggdb::submission_comments_for_submission(pool, sub.submission_id)
-        .await
-        .map_err(super::raised::db_err)?;
+struct CommentRights {
+    read: bool,
+    read_grade: bool,
+    read_all_comments: bool,
+}
 
-    let target_attempt = sub.submission_attempt.unwrap_or(0);
-    let mut visible: Vec<&ggdb::SubmissionCommentRow> = Vec::new();
-    for c in &raw_comments {
-        if c.draft {
-            continue;
+fn submission_comment_rights(
+    p: &Policy,
+    facts: &canvas_policy::facts::Facts,
+    sub: &ggdb::SubmissionForCommentsRow,
+    viewer: UserId,
+) -> CommentRights {
+    let u = Some(viewer);
+    let submission = facts.coursework.submissions.get(&sub.submission_id);
+    let assignment = facts.coursework.assignments.get(&sub.assignment_id);
+    CommentRights {
+        read: submission.is_some_and(|s| p.grants(s, u, "read")),
+        read_grade: submission.is_some_and(|s| p.submission_user_can_read_grade(s, u, false)),
+        read_all_comments: assignment.is_some_and(|a| if sub.moderated_grading {
+            p.permits_moderation(a, u)
+        } else {
+            p.grants(a, u, "update")
+        }),
+    }
+}
+
+/// Both documents use SubmissionInterface#comments_connection with no
+/// drafts or provisional comments. It applies the association scope before
+/// checking each comment's read permission and paginating.
+async fn visible_submission_comments<'a>(
+    req: &GqlRequest,
+    sub: &ggdb::SubmissionForCommentsRow,
+    rights: &CommentRights,
+    comments: &'a [ggdb::SubmissionCommentRow],
+    attempt: i32,
+    peer_review: bool,
+) -> Result<Vec<&'a ggdb::SubmissionCommentRow>, Fallback> {
+    use super::raised::db_err;
+    let pool = req.call.ctx.app.db.default_pool();
+    let viewer = req.user_id;
+    let owner = viewer == sub.submission_user_id;
+    let student = rights.read_grade && canvas_db::graphql_w12_writes::participating_student(pool, sub.course_id, viewer)
+        .await.map_err(db_err)?;
+    let student_or_observer = owner || (!rights.read_all_comments
+        && canvas_db::graphql_dashboard::observed_students_in_courses(pool, viewer, &[sub.course_id])
+            .await.map_err(db_err)?.iter().any(|(_, user)| *user == sub.submission_user_id));
+    Ok(comments.iter().filter(|c| {
+        if c.draft || (c.hidden && (!rights.read_grade || student)) {
+            return false;
         }
-        let att_ok = if target_attempt <= 1 {
+        let matches_attempt = if attempt <= 1 {
             matches!(c.attempt, None | Some(0) | Some(1))
         } else {
-            c.attempt == Some(target_attempt)
+            c.attempt == Some(attempt)
         };
-        if !att_ok {
-            continue;
+        if !matches_attempt || (peer_review && c.author_id != Some(viewer)) {
+            return false;
         }
-        // If current user isn't an assignment updater (teacher), fall back on non-trivial
-        // student/peer-review visibility when there are comments.
-        if let Some(authors) = &grader_authors {
-            if !authors.contains(&c.author_id) {
-                continue;
-            }
-            visible.push(c);
-            continue;
+        if c.author_id == Some(viewer) || rights.read_all_comments || c.assessment_recipient
+            || (owner && sub.pending_external_review)
+        {
+            return true;
         }
-        if !can_update_asgn && c.author_id != Some(req.user_id) {
-            return Err(Fallback("graphql: non-teacher submission comment visibility"));
+        if student_or_observer {
+            return sub.submission_posted_comments_at.is_some() || (!c.hidden && sub.submission_posted_at.is_some());
         }
-        visible.push(c);
+        if !sub.moderated_grading {
+            return rights.read_grade;
+        }
+        crate::routes::speedgrader::common::provisional_grader_can_view_comment(
+            sub.grader_comments_visible_to_graders,
+            sub.grades_published_at.is_some(),
+            c.author_id,
+            sub.submission_user_id,
+            sub.final_grader_id,
+            sub.grader_id,
+        )
+    }).collect())
+}
+
+async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
+    let Some(raw_course_id) = var_id(&req.variables, "courseId") else {
+        return super::variables::required_variable(req, "courseId");
+    };
+    let Some(raw_sub_id) = var_id(&req.variables, "submissionId") else {
+        return super::variables::required_variable(req, "submissionId");
+    };
+    let course_id_var = parse_relay_or_legacy_id(&raw_course_id, "Course").ok();
+    let sub_id = match super::helpers::root_id_arg(req, &raw_sub_id, "Submission", "submission").await {
+        Ok(id) => id,
+        Err(answer) => return answer,
+    };
+
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(sub) = ggdb::find_submission_for_comments(pool, sub_id)
+        .await
+        .map_err(super::raised::db_err)?
+    else {
+        return null_field(req, "submission");
+    };
+
+    let access = load_comment_access(req, &sub).await?;
+    if !access.rights.read {
+        return null_field(req, "submission");
     }
+    let env = flag_env(&req.call).await?;
+    let visible = visible_submission_comments(req, &sub, &access.rights, &access.comments, sub.submission_attempt.unwrap_or(0), false).await?;
 
     let page = paginate_connection(&visible, Some(100), None, None, None, DEFAULT_MAX_PAGE_SIZE);
     let mut all_att_ids: Vec<i64> = Vec::new();
@@ -5035,37 +5051,11 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
         HashMap::new()
     };
 
-    let anonymize_students = if sub.anonymous_grading {
-        let anon_ids = ggdb::unposted_anonymous_assignment_ids(pool, &[sub.assignment_id])
-            .await
-            .map_err(super::raised::db_err)?;
-        !anon_ids.is_empty()
-    } else {
-        false
-    };
-
     let origin = &req.call.origin;
     let mut nodes: Vec<Value> = Vec::with_capacity(page.edges.len());
     let mut comment_errors: Vec<Value> = Vec::new();
     for (idx, (_, c)) in page.edges.into_iter().enumerate() {
-        // `SubmissionCommentType#author`: hidden on moderated assignments
-        // unless the viewer owns the submission.
-        let moderated_hidden = sub.moderated_grading && req.user_id != sub.submission_user_id;
-        let can_read_author = match c.author_id {
-            None => false,
-            Some(_) if moderated_hidden => false,
-            Some(aid) => {
-                let hidden_anon_student =
-                    aid != req.user_id && aid == sub.submission_user_id && anonymize_students;
-                if hidden_anon_student {
-                    false
-                } else {
-                    aid == req.user_id
-                        || (!c.anonymous && !sub.anonymous_peer_reviews)
-                        || can_view_all_grades
-                }
-            }
-        };
+        let can_read_author = access.can_read_author(req.user_id, &sub, c);
         let author_val = if can_read_author {
             let aid = c.author_id.unwrap();
             let avatar_url = super::helpers::resolve_avatar_url(
@@ -5200,7 +5190,7 @@ async fn peer_review_configuration(req: &GqlRequest, with_typename: bool) -> Out
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
         return super::variables::required_variable(req, "assignmentId");
     };
-    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment") {
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -5340,7 +5330,7 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
         return super::variables::required_variable(req, "assignmentId");
     };
-    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment") {
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -5601,7 +5591,7 @@ pub(super) struct ParsedRubricCriterion {
     pub(super) learning_outcome_id: Option<String>,
     pub(super) ignore_for_scoring: bool,
     pub(super) criterion_use_range: bool,
-    pub(super) ratings: Vec<ParsedRubricRating>,
+    pub(super) ratings: Option<Vec<ParsedRubricRating>>,
 }
 
 fn yaml_as_id_str(v: &Yaml) -> Option<String> {
@@ -5612,43 +5602,80 @@ fn yaml_as_id_str(v: &Yaml) -> Option<String> {
     }
 }
 
+/// GraphQL::Types::Float.coerce_result uses Ruby #to_f, including
+/// String's numeric prefix and zero for an empty or non-numeric string.
 fn yaml_as_opt_f64(v: &Yaml) -> Result<Option<f64>, Fallback> {
+    use crate::api::raised::{ruby_inspect_yaml, yaml_class};
     match v {
         Yaml::Nil => Ok(None),
-        Yaml::Float(f) => Ok(Some(*f)),
-        Yaml::Int(i) => Ok(Some(*i as f64)),
-        Yaml::BigDecimal(s) => yaml::parse_bigdecimal(s)
-            .map(Some)
-            .map_err(|_| Fallback("graphql: rubric BigDecimal decode")),
-        Yaml::Str(s) if s.trim().is_empty() => Ok(None),
-        Yaml::Str(s) => s
-            .trim()
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| Fallback("graphql: rubric numeric string decode")),
-        _ => Err(Fallback("graphql: rubric non-numeric points")),
+        Yaml::Str(s) => Ok(Some(crate::routes::outcomes_rubrics::ruby_to_f(s))),
+        Yaml::BigDecimal(s) => yaml::parse_bigdecimal(s).map(Some).map_err(|_| {
+            Fallback::raised("TypeError", "load failed: invalid character in the marshaled string".into())
+        }),
+        Yaml::Int(_) | Yaml::Float(_) => Ok(v.as_f64()),
+        _ => {
+            let target = match v {
+                Yaml::Bool(_) | Yaml::Symbol(_) => ruby_inspect_yaml(v),
+                _ => format!("an instance of {}", yaml_class(v)),
+            };
+            Err(Fallback::raised("NoMethodError", format!("undefined method 'to_f' for {target}")))
+        }
+    }
+}
+
+/// Explicit RubricCriterionType methods read object[:key]. GraphQL's
+/// default field reader also tries a string key.
+fn criterion_field<'a>(v: &'a Yaml, key: &str) -> Option<&'a Yaml> {
+    match v {
+        Yaml::HashWithIndifferentAccess(_) => v.get(key),
+        Yaml::Hash(fields) => fields.iter().find_map(|(k, value)| {
+            matches!(k, Yaml::Symbol(s) if s == key).then_some(value)
+        }),
+        _ => None,
     }
 }
 
 fn yaml_as_truthy(v: &Yaml) -> bool {
-    match v {
-        Yaml::Bool(b) => *b,
-        Yaml::Int(i) => *i != 0,
-        Yaml::Str(s) => !s.is_empty() && s != "false" && s != "0",
-        _ => false,
-    }
+    !matches!(v, Yaml::Nil | Yaml::Bool(false))
 }
 
 pub(super) fn parse_rubric_criteria(data: Option<&str>) -> Result<Vec<ParsedRubricCriterion>, Fallback> {
+    Ok(rubric_criteria(data, "rubric.criteria", false)?.unwrap_or_default())
+}
+
+pub(super) fn rubric_criteria(data: Option<&str>, path: &str, count: bool) -> Result<Option<Vec<ParsedRubricCriterion>>, Fallback> {
+    use crate::api::raised::{ruby_inspect_yaml, yaml_class};
     let Some(raw) = data.filter(|s| !s.trim().is_empty()) else {
-        return Ok(vec![]);
+        return Ok(None);
     };
     let cleaned = raw.replace(": !str ", ": ");
     let doc = crate::api::raised::yaml(&cleaned)?;
     let Some(arr) = doc.as_array() else {
+        // Rubric#data is untyped. A Hash iterates as [key, value]
+        // pairs, which lack the id method requested by the query.
+        if let Some(pairs) = doc.as_hash() {
+            let Some((key, value)) = pairs.first() else { return Ok(Some(vec![])) };
+            let pair = format!("[{}, {}]", ruby_inspect_yaml(key), ruby_inspect_yaml(value));
+            return Err(Fallback::raised("RuntimeError", format!(
+                "              Failed to implement LegacyIDInterface._id, tried:\n\n              - `Types::RubricCriterionType#_id`, which did not exist\n              - `Array#id`, which did not exist\n              - Looking up hash key `:id` or `\"id\"` on `{pair}`, but it wasn't a Hash\n\n              To implement this field, define one of the methods above (and check for typos), or supply a `fallback_value`.\n"
+            )));
+        }
         return match doc {
-            Yaml::Nil => Ok(vec![]),
-            _ => Err(Fallback("graphql: non-array rubric data")),
+            Yaml::Nil => Ok(None),
+            // CourseRubricsQuery resolves criteriaCount before criteria.
+            Yaml::Str(_) if count => Err(Fallback::raised(
+                "ArgumentError", "wrong number of arguments (given 0, expected 1+)".into(),
+            )),
+            _ if count => Err(Fallback::raised(
+                "NoMethodError", format!("undefined method 'count' for an instance of {}", yaml_class(&doc)),
+            )),
+            _ => Err(Fallback::raised(
+                "GraphQL::Execution::Interpreter::ListResultFailedError",
+                format!(
+                    "Failed to build a GraphQL list result for field `Rubric.criteria` at path `{path}`.\nExpected `{}` ({}) to implement `.each` to satisfy the GraphQL return type `[RubricCriterion!]!`.\n caused by undefined method 'each' for an instance of {}",
+                    ruby_inspect_yaml(&doc), yaml_class(&doc), yaml_class(&doc),
+                ),
+            )),
         };
     };
     let mut out = Vec::with_capacity(arr.len());
@@ -5668,10 +5695,11 @@ pub(super) fn parse_rubric_criteria(data: Option<&str>) -> Result<Vec<ParsedRubr
             None => None,
         };
         let learning_outcome_id = c.get("learning_outcome_id").and_then(yaml_as_id_str);
-        let ignore_for_scoring = c.get("ignore_for_scoring").is_some_and(yaml_as_truthy);
-        let criterion_use_range = c.get("criterion_use_range").is_some_and(yaml_as_truthy);
+        let ignore_for_scoring = criterion_field(c, "ignore_for_scoring").is_some_and(yaml_as_truthy);
+        let criterion_use_range = criterion_field(c, "criterion_use_range").is_some_and(yaml_as_truthy);
         let mut ratings = Vec::new();
-        if let Some(rarr) = c.get("ratings").and_then(Yaml::as_array) {
+        let ratings_input = criterion_field(c, "ratings").and_then(Yaml::as_array);
+        if let Some(rarr) = ratings_input {
             for r in rarr {
                 let rid = r.get("id").and_then(yaml_as_id_str).unwrap_or_default();
                 let rdesc = r
@@ -5704,10 +5732,10 @@ pub(super) fn parse_rubric_criteria(data: Option<&str>) -> Result<Vec<ParsedRubr
             learning_outcome_id,
             ignore_for_scoring,
             criterion_use_range,
-            ratings,
+            ratings: ratings_input.map(|_| ratings),
         });
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn simple_val_opt_str(pairs: &[(String, SimpleVal)], key: &str) -> Option<String> {
@@ -5969,7 +5997,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return super::variables::required_variable(req, "userId");
     };
-    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment") {
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -6214,6 +6242,8 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
             .map(|c| {
                 let r_vals: Vec<Value> = c
                     .ratings
+                    .as_deref()
+                    .unwrap_or_default()
                     .iter()
                     .map(|r| {
                         let mut rm = Map::new();
@@ -6251,7 +6281,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
                 );
                 cm.insert("points".into(), json_f64(c.points));
                 cm.insert("criterionUseRange".into(), Value::Bool(c.criterion_use_range));
-                cm.insert("ratings".into(), Value::Array(r_vals));
+                cm.insert("ratings".into(), c.ratings.as_ref().map_or(Value::Null, |_| Value::Array(r_vals)));
                 cm.insert("ignoreForScoring".into(), Value::Bool(c.ignore_for_scoring));
                 cm.insert("masteryPoints".into(), json_f64(c.mastery_points));
                 cm.insert(
@@ -6610,11 +6640,11 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return super::variables::required_variable(req, "userId");
     };
-    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "submission") {
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "submission").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
-    let target_uid = match super::helpers::root_id_arg(req, &raw_uid, "User", "submission") {
+    let target_uid = match super::helpers::root_id_arg(req, &raw_uid, "User", "submission").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -6847,7 +6877,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     let cursor = var_str(&req.variables, "cursor");
     let peer_review = var_bool(&req.variables, "peerReview").unwrap_or(false);
 
-    let sub_id = match super::helpers::node_id(req, &raw_sid, "Submission", "submissionComments") {
+    let sub_id = match super::helpers::node_id(req, &raw_sid, "Submission", "submissionComments", with_typename).await {
         Ok(Some(id)) => id,
         Ok(None) => return null_field(req, "submissionComments"),
         Err(out) => return out,
@@ -6860,124 +6890,13 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     else {
         return null_field(req, "submissionComments");
     };
-    if sub.moderated_grading {
-        return Err(Fallback("graphql: moderated submission comments"));
-    }
-
-    let raw_comments = ggdb::submission_comments_for_submission(pool, sub.submission_id)
-        .await
-        .map_err(super::raised::db_err)?;
-
-    let mut scope_users: Vec<UserId> = vec![UserId(req.user_id)];
-    for c in &raw_comments {
-        if let Some(aid) = c.author_id {
-            if !scope_users.contains(&UserId(aid)) {
-                scope_users.push(UserId(aid));
-            }
-        }
-    }
-
-    let scope = GroupScope {
-        users: scope_users,
-        courses: vec![CourseId(sub.course_id)],
-        ..Default::default()
-    };
-    let mut facts = load_groups(pool, &scope)
-        .await
-        .map_err(super::raised::db_err)?;
-    let cw_scope = CourseworkScope {
-        submissions: vec![sub.submission_id],
-        assignments: vec![sub.assignment_id],
-        ..Default::default()
-    };
-    coursework_facts::load(pool, &mut facts, &cw_scope)
-        .await
-        .map_err(super::raised::db_err)?;
-    let env = flag_env(&req.call).await?;
-    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
-    let now = req.call.ctx.clock.now_naive();
-
-    let (can_read_sub, can_view_all_grades, can_manage_grades, author_view_all_map) = flags
-        .settle(&env, |f| {
-            let p = Policy::new(&facts, f, now);
-            let u = Some(UserId(req.user_id));
-            let sr = facts
-                .coursework
-                .submissions
-                .get(&sub.submission_id)
-                .is_some_and(|s| p.grants(s, u, "read"));
-            let c_ref = facts.courses.get(&CourseId(sub.course_id));
-            let vag = c_ref.is_some_and(|c| p.grants(c, u, "view_all_grades"));
-            let mg = c_ref.is_some_and(|c| p.grants(c, u, "manage_grades"));
-            let mut amap = HashMap::new();
-            if let Some(c) = c_ref {
-                for cm in &raw_comments {
-                    if let Some(aid) = cm.author_id {
-                        amap.entry(aid)
-                            .or_insert_with(|| p.grants(c, Some(UserId(aid)), "view_all_grades"));
-                    }
-                }
-            }
-            (sr, vag, mg, amap)
-        })
-        .await
-        .map_err(super::raised::db_err)?;
-
-    if !can_read_sub {
+    let access = load_comment_access(req, &sub).await?;
+    if !access.rights.read {
         return null_field(req, "submissionComments");
     }
-
-    let is_teacher_grader = can_manage_grades || can_view_all_grades;
-    let posted = sub.submission_posted_at.is_some() || sub.submission_posted_comments_at.is_some();
-    let post_manually = if !is_teacher_grader && !posted {
-        let pps = ggdb::course_post_policies(pool, sub.course_id, &[sub.assignment_id])
-            .await
-            .map_err(super::raised::db_err)?;
-        let mut c_pm = false;
-        let mut a_pm = None;
-        for pp in pps {
-            match pp.assignment_id {
-                Some(_) => a_pm = Some(pp.post_manually),
-                None => c_pm = pp.post_manually,
-            }
-        }
-        a_pm.unwrap_or(c_pm)
-    } else {
-        false
-    };
-
-    let target_attempt = for_attempt as i32;
-    let mut visible: Vec<&ggdb::SubmissionCommentRow> = Vec::new();
-    for c in &raw_comments {
-        if c.draft {
-            continue;
-        }
-        // Teacher-only / hidden comments visibility for non-teachers
-        if !is_teacher_grader {
-            if c.teacher_only_comment {
-                continue;
-            }
-            if c.hidden && c.author_id != Some(req.user_id) {
-                continue;
-            }
-            if post_manually && !posted && c.author_id != Some(req.user_id) {
-                // Hidden until comments/grades posted
-                continue;
-            }
-        }
-        let att_ok = if target_attempt <= 1 {
-            matches!(c.attempt, None | Some(0) | Some(1))
-        } else {
-            c.attempt == Some(target_attempt)
-        };
-        if !att_ok {
-            continue;
-        }
-        if peer_review && c.author_id != Some(req.user_id) {
-            continue;
-        }
-        visible.push(c);
-    }
+    let env = flag_env(&req.call).await?;
+    let now = req.call.ctx.clock.now_naive();
+    let visible = visible_submission_comments(req, &sub, &access.rights, &access.comments, for_attempt as i32, peer_review).await?;
 
     let page = paginate_connection(&visible, None, None, Some(20), cursor, DEFAULT_MAX_PAGE_SIZE);
     let mut all_att_ids: Vec<i64> = Vec::new();
@@ -7069,7 +6988,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     } else if sub.submission_grade.is_some() || sub.submission_score.is_some() {
         false
     } else {
-        !raw_comments.iter().any(|c| {
+        !access.comments.iter().any(|c| {
             !c.draft
                 && !c.hidden
                 && !c.teacher_only_comment
@@ -7088,27 +7007,9 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
         HashSet::new()
     };
 
-    let anonymize_students = sub.anonymous_grading
-        && !ggdb::unposted_anonymous_assignment_ids(pool, &[sub.assignment_id])
-            .await
-            .map_err(super::raised::db_err)?
-            .is_empty();
-
     let mut nodes = Vec::with_capacity(page.edges.len());
     for (_, c) in page.edges {
-        let can_read_author = match c.author_id {
-            None => false,
-            Some(aid) => {
-                if aid != req.user_id && aid == sub.submission_user_id && anonymize_students {
-                    false
-                } else {
-                    aid == req.user_id
-                        || (!c.anonymous && !sub.anonymous_peer_reviews)
-                        || can_view_all_grades
-                        || author_view_all_map.get(&aid).copied().unwrap_or(false)
-                }
-            }
-        };
+        let can_read_author = access.can_read_author(req.user_id, &sub, c);
         let author_val = if can_read_author && let Some(aid) = c.author_id {
             let avatar_url = super::helpers::resolve_avatar_url(
                 req,
@@ -7128,6 +7029,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
                 "shortName".into(),
                 c.author_short_name
                     .clone()
+                    .or_else(|| c.author_name.clone())
                     .map(Value::String)
                     .unwrap_or(Value::Null),
             );
@@ -7313,7 +7215,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     // `usersConnection(filter: {userIds: [$studentId]})` prepares it once
     // the course resolves
-    let student = super::helpers::list_id(&raw_student_id, "User")?;
+    let student = super::helpers::list_id(&raw_student_id, "User");
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
@@ -7770,8 +7672,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
         Some(id) => id,
         None => {
             errors.push(
-                super::helpers::invalid_input_error(&req.raw_query, &["legacyNode", "usersConnection"], &raw_student_id)
-                    .ok_or(Fallback("graphql: GetGradeSummary error position"))?,
+                super::helpers::invalid_input_error(&req.raw_query, &["legacyNode", "usersConnection"], &raw_student_id),
             );
             crate::api::find::NO_ROW
         }
@@ -7901,11 +7802,126 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
 // 14. NextSubmission
 // ============================================================================
 
+fn omit_typenames(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|key, _| key != "__typename");
+            for (key, child) in fields {
+                if key != "originalityData" {
+                    omit_typenames(child);
+                }
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(omit_typenames),
+        _ => {}
+    }
+}
+
+/// SubmissionType#submission_histories_connection delegates the interface
+/// fields to the version model. Association-backed fields still belong to
+/// the current submission. A draft only belongs to its own attempt.
+async fn submission_history_nodes(
+    req: &GqlRequest,
+    sub: &ggdb::SubmissionForCommentsRow,
+    facts: &canvas_policy::facts::Facts,
+    with_typename: bool,
+) -> Result<Vec<Value>, Fallback> {
+    use super::raised::db_err;
+    use canvas_db::graphql_reads as rdb;
+    let pool = req.call.ctx.app.db.default_pool();
+    let id = sub.submission_id;
+    let versions = submissions_rows::submission_versions_for_submissions(pool, &[id]).await.map_err(db_err)?;
+    if versions.len() < 2 {
+        return Ok(vec![]);
+    }
+    let Some(base) = canvas_db::serializer_assignment_rows::submissions(pool, &[id]).await.map_err(db_err)?.pop()
+        else { return Ok(vec![]) };
+    let mut history = canvas_serializers::submissions_ext::submission_history(&base, &versions)?;
+    history.pop();
+    if history.is_empty() {
+        return Ok(vec![]);
+    }
+    let Some(assignment) = rdb::student_assignment(pool, sub.assignment_id).await.map_err(db_err)?
+        else { return Err(Fallback::nil_method("context")) };
+    let Some(current) = rdb::student_submission(pool, id).await.map_err(db_err)? else { return Ok(vec![]) };
+    let statuses = if history.iter().any(|(s, _)| s.custom_grade_status_id.is_some()) {
+        ggdb::account_custom_grade_statuses(pool, sub.root_account_id).await.map_err(db_err)?
+    } else {
+        vec![]
+    };
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    let mut nodes = vec![];
+    for (model, version) in history.into_iter().filter(|(s, _)| {
+        matches!(s.workflow_state.as_str(), "deleted" | "graded" | "pending_review" | "submitted" | "ungraded" | "unsubmitted")
+    }).take(100) {
+        let Some(mut policy_row) = facts.coursework.submissions.get(&id).cloned() else { break };
+        policy_row.workflow_state.clone_from(&model.workflow_state);
+        policy_row.submission_type.clone_from(&model.submission_type);
+        policy_row.score = model.score;
+        policy_row.submitted_at = model.submitted_at;
+        policy_row.graded_at = model.graded_at;
+        policy_row.posted_at = model.posted_at;
+        policy_row.excused = model.excused == Some(true);
+        policy_row.grade_matches_current_submission = model.grade_matches_current_submission;
+        let can_read_grade = flags.settle(&env, |f| {
+            Policy::new(facts, f, now).submission_user_can_read_grade(&policy_row, Some(UserId(req.user_id)), false)
+        }).await.map_err(db_err)?;
+        // Two GraphQL-only attributes are absent from the REST version model.
+        let attrs = version.and_then(|v| v.yaml.as_deref()).map(crate::api::raised::yaml).transpose()?;
+        let row = rdb::StudentSubRow {
+            attempt: model.attempt,
+            body: model.body,
+            grade: model.grade,
+            score: model.score,
+            points_deducted: model.points_deducted,
+            graded_anonymously: attrs.as_ref().and_then(|a| a.get("graded_anonymously")?.as_bool()),
+            extra_attempts: model.extra_attempts,
+            workflow_state: model.workflow_state,
+            custom_grade_status_id: model.custom_grade_status_id,
+            custom_status_name: statuses.iter().find(|status| Some(status.id) == model.custom_grade_status_id)
+                .map(|status| status.name.clone()),
+            late_policy_status: model.late_policy_status,
+            media_comment_id: model.media_comment_id,
+            attachment_id: model.attachment_id,
+            attachment_ids: model.attachment_ids,
+            proxy_submitter_id: model.proxy_submitter_id,
+            resource_link_lookup_uuid: attrs.as_ref().and_then(|a| a.get("resource_link_lookup_uuid")?.as_str()).map(str::to_owned),
+            sticker: model.sticker,
+            submission_type: model.submission_type,
+            submitted_at: model.submitted_at,
+            turnitin_data: model.turnitin_data,
+            url: model.url,
+            posted_at: model.posted_at,
+            posted_comments_at: model.posted_comments_at,
+            excused: model.excused,
+            grade_matches_current_submission: model.grade_matches_current_submission,
+            cached_due_date: model.cached_due_date,
+            cached_quiz_lti: Some(model.cached_quiz_lti),
+            seconds_late_override: model.seconds_late_override,
+            grader_id: model.grader_id,
+            has_drafts: current.has_drafts && current.attempt == model.attempt,
+            ..current.clone()
+        };
+        let mut node = super::ops_reads::student_submission_json(req, &assignment, &row, can_read_grade).await?;
+        if let Some(fields) = node.as_object_mut() {
+            fields.retain(|key, _| !matches!(key.as_str(), "id" | "_id" | "autoGradeResultPresent"));
+            fields.insert("__typename".into(), json!("SubmissionHistory"));
+        }
+        if !with_typename {
+            omit_typenames(&mut node);
+        }
+        nodes.push(node);
+    }
+    Ok(nodes)
+}
+
 async fn next_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_sid) = var_id(&req.variables, "submissionID") else {
         return super::variables::required_variable(req, "submissionID");
     };
-    let sub_id = match super::helpers::node_id(req, &raw_sid, "Submission", "node") {
+    let sub_id = match super::helpers::node_id(req, &raw_sid, "Submission", "node", with_typename).await {
         Ok(Some(id)) => id,
         Ok(None) => return null_field(req, "node"),
         Err(out) => return out,
@@ -7954,15 +7970,9 @@ async fn next_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
         return null_field(req, "node");
     }
 
-    let ver_count = ggdb::submission_version_count(pool, sub.submission_id)
-        .await
-        .map_err(super::raised::db_err)?;
-    if ver_count > 1 {
-        return Err(Fallback("graphql: multi-version submission history"));
-    }
-
+    let nodes = submission_history_nodes(req, &sub, &facts, with_typename).await?;
     let mut conn = Map::new();
-    conn.insert("nodes".into(), Value::Array(vec![]));
+    conn.insert("nodes".into(), Value::Array(nodes));
     if with_typename {
         conn.insert(
             "__typename".into(),
@@ -7988,7 +7998,7 @@ async fn assignment_scheduled_post(req: &GqlRequest) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
         return super::variables::required_variable(req, "assignmentId");
     };
-    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment") {
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -8094,7 +8104,7 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
         return super::variables::required_variable(req, "submissionAttempt");
     };
     // `assignment: legacyNode(...)` is null for an id `IDLoader` loads nil for
-    let asgn_id = super::helpers::loader_id(&raw_aid)?;
+    let asgn_id = super::helpers::loader_id(req, &raw_aid, "Assignment").await?;
     let sub_id_opt = parse_relay_or_legacy_id(&raw_sid, "Submission").ok();
     let course_id_var = parse_relay_or_legacy_id(&raw_cid, "Course").ok();
 
@@ -8206,6 +8216,8 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
                 .map(|c| {
                     let r_vals: Vec<Value> = c
                         .ratings
+                        .as_deref()
+                        .unwrap_or_default()
                         .iter()
                         .map(|r| {
                             let mut rm = Map::new();
@@ -8269,7 +8281,7 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
                         },
                     );
                     cm.insert("points".into(), json_f64(c.points));
-                    cm.insert("ratings".into(), Value::Array(r_vals));
+                    cm.insert("ratings".into(), c.ratings.as_ref().map_or(Value::Null, |_| Value::Array(r_vals)));
                     if with_typename {
                         cm.insert("__typename".into(), Value::String("RubricCriterion".into()));
                     }
@@ -8545,11 +8557,8 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
         (Value::Object(sm), ra_errors)
     } else {
         let mut errs = Vec::new();
-        if sub_id_opt.is_none()
-            && let Some(err) =
-                super::helpers::invalid_input_error(&req.raw_query, &["submission"], &raw_sid)
-        {
-            errs.push(err);
+        if sub_id_opt.is_none() {
+            errs.push(super::helpers::invalid_input_error(&req.raw_query, &["submission"], &raw_sid));
         }
         (Value::Null, errs)
     };
@@ -8663,7 +8672,7 @@ async fn account_grading_status(req: &GqlRequest, with_typename: bool) -> Outcom
     let Some(raw_aid) = var_id(&req.variables, "accountId") else {
         return super::variables::required_variable(req, "accountId");
     };
-    let acct_id = match super::helpers::root_id_arg(req, &raw_aid, "Account", "account") {
+    let acct_id = match super::helpers::root_id_arg(req, &raw_aid, "Account", "account").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -8816,7 +8825,7 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
         return super::variables::required_variable(req, "assignmentId");
     };
-    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment") {
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -8863,7 +8872,7 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_read, can_grade, can_manage_grades) = flags
+    let (can_read, can_grade, can_manage_grades, everyone) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let u = Some(UserId(req.user_id));
@@ -8874,7 +8883,7 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
                 .courses
                 .get(&CourseId(asgn.context_id))
                 .is_some_and(|c| p.grants(c, u, "manage_grades"));
-            (ar, ag, mg)
+            (ar, ag, mg, a.is_some_and(|a| p.assignment_visible_to_everyone(a)))
         })
         .await
         .map_err(super::raised::db_err)?;
@@ -8889,17 +8898,16 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
         // `apply_enrollment_visibility(participating_students_by_date, current_user)`;
         // `manage_grades` is an admin right
         let vis = super::helpers::EnrollmentVisibility::load(pool, asgn.context_id, req.user_id, false, true).await?;
-        if asgn.only_visible_to_overrides
-            || ggdb::course_has_module_or_cr_overrides(pool, asgn.context_id)
-                .await
-                .map_err(super::raised::db_err)?
-        {
-            return Err(Fallback("graphql: differentiated assigned students"));
-        }
-        let students =
+        let mut students =
             ggdb::assigned_students_for_course(pool, asgn.context_id, search_term.as_deref(), vis.student_sections())
                 .await
                 .map_err(super::raised::db_err)?;
+        if !everyone {
+            let ids: Vec<_> = students.iter().map(|(id, _)| *id).collect();
+            let visible = canvas_db::modules_rows::visible_students_for_assignment(pool, asgn.context_id, &ids, asgn.id)
+                .await.map_err(super::raised::db_err)?;
+            students.retain(|(id, _)| visible.contains(id));
+        }
         let page = paginate_connection(&students, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
         // `UserType#peer_review_status`: nil unless the user can grade, the
         // course has the allocation flag, and the assignment has peer reviews.
@@ -8972,33 +8980,31 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-/// Course `submissionsConnection` has no ORDER BY. Rust lists rows by id,
-/// which is heap order until rows are rewritten; provisional grades rewrite
-/// submissions on an unpublished moderated assignment, so there the first
-/// page takes the order of the SQL Rails issues.
-async fn rails_order_for_moderated(
+/// Provisional grades rewrite submissions. With no ORDER BY in Rails
+/// the database plan can depend on LIMIT and OFFSET. Read just the
+/// requested page in that order and attach the preloaded rows by ID.
+async fn submission_page<'a>(
     pool: &canvas_db::PgPool,
     course_id: i64,
     user_ids: &[i64],
     include_pr: bool,
-    first_page: bool,
-    rows: &mut Vec<ggdb::GradebookSubmissionRow>,
-) -> Result<(), Fallback> {
-    if !rows.iter().any(|s| s.asgn_moderated_grading && s.asgn_grades_published_at.is_none()) {
-        return Ok(());
+    cursor: Option<&str>,
+    rows: &'a [ggdb::GradebookSubmissionRow],
+) -> Result<super::helpers::ConnectionSlice<'a, ggdb::GradebookSubmissionRow>, Fallback> {
+    let mut page = paginate_connection(rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
+    if rows.iter().any(|s| s.asgn_moderated_grading && s.asgn_grades_published_at.is_none())
+        && let Some(&(start, _)) = page.edges.first()
+    {
+        let order = ggdb::rails_order_submission_ids(pool, course_id, user_ids, include_pr, start - 1)
+            .await.map_err(super::raised::db_err)?;
+        let by_id: HashMap<_, _> = rows.iter().map(|s| (s.id, s)).collect();
+        page.edges = order.into_iter().enumerate().filter_map(|(i, id)| {
+            by_id.get(&id).map(|row| (start + i, *row))
+        }).collect();
+        page.start_cursor = page.edges.first().map(|(i, _)| super::helpers::encode_cursor(*i));
+        page.end_cursor = page.edges.last().map(|(i, _)| super::helpers::encode_cursor(*i));
     }
-    if !first_page || rows.len() > 100 {
-        return Err(Fallback("graphql: gradebook moderated submission past the first page"));
-    }
-    let order = ggdb::rails_order_submission_ids(pool, course_id, user_ids, include_pr)
-        .await
-        .map_err(super::raised::db_err)?;
-    let ours: HashSet<i64> = rows.iter().map(|s| s.id).collect();
-    if order.len() != rows.len() || order.iter().any(|id| !ours.contains(id)) {
-        return Err(Fallback("graphql: gradebook moderated submission set"));
-    }
-    rows.sort_by_key(|s| order.iter().position(|id| *id == s.id));
-    Ok(())
+    Ok(page)
 }
 
 // ============================================================================

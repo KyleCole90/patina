@@ -2775,6 +2775,7 @@ async fn batch_update_write(
 // ---------------------------------------------------------------------------
 
 pub(crate) struct PreparedOverrideSync {
+    course_id: i64,
     pub(super) to_delete: Vec<i64>,
     pub(super) to_update: Vec<(i64, adb::AssignmentOverride, ParsedOverrideInput)>,
     pub(super) to_create: Vec<ParsedOverrideInput>,
@@ -3068,6 +3069,7 @@ async fn prepare_sync_object_overrides_inner(
 
     if items.is_empty() && existing.is_empty() {
         return Ok(Ok(PreparedOverrideSync {
+            course_id,
             to_delete: vec![],
             to_update: vec![],
             to_create: vec![],
@@ -3231,6 +3233,7 @@ async fn prepare_sync_object_overrides_inner(
     }
 
     Ok(Ok(PreparedOverrideSync {
+        course_id,
         to_delete,
         to_update,
         to_create,
@@ -3249,6 +3252,14 @@ pub(super) async fn apply_sync_object_overrides(
     if plan.affected_count() == 0 {
         return Ok((0, vec![]));
     }
+    // AssignmentOverride#update_due_date_smart_alerts runs for published
+    // assignments in an active course when the cached due date changes.
+    let alert_root = match target {
+        store::OverrideObjectTarget::Assignment { id, .. }
+            if canvas_db::checkpoint_writes::assignment_workflow_state(pool, id).await?.as_deref() == Some("published")
+                && canvas_db::quizzes_store::course_active_now(pool, plan.course_id, now).await? => root_account_id,
+        _ => None,
+    };
     let mut saves = Vec::new();
 
     // `perform_batch_update_assignment_overrides` saves each override, so each
@@ -3301,6 +3312,11 @@ pub(super) async fn apply_sync_object_overrides(
             },
         )
         .await?;
+        if let Some(root) = alert_root
+            && (ex.due_at_overridden != parsed.due_at_overridden || (parsed.due_at_overridden && ex.due_at != due_at))
+        {
+            store::sync_due_date_smart_alert_for_type(pool, "AssignmentOverride", *ov_id, root, due_at, now).await?;
+        }
         saves.push(OverrideSave { id: *ov_id, before: Some((before, &DATES_LEAD[..])), zone: plan.zone.clone(), precise: parsed.precise() });
     }
 
@@ -3335,6 +3351,9 @@ pub(super) async fn apply_sync_object_overrides(
             },
         )
         .await?;
+        if let Some(root) = alert_root {
+            store::sync_due_date_smart_alert_for_type(pool, "AssignmentOverride", created.id, root, due_at, now).await?;
+        }
         saves.push(OverrideSave { id: created.id, before: None, zone: plan.zone.clone(), precise: parsed.precise() });
     }
 

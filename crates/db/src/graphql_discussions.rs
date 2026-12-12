@@ -1329,6 +1329,16 @@ pub async fn sub_assignments_for_parent(
     .await
 }
 
+/// DiscussionEntry.unread_for_user_before binds a String to a PostgreSQL
+/// timestamp comparison. Offsets are ignored and PostgreSQL accepts date-only
+/// values, relative dates and other forms that are not RFC 3339.
+pub async fn unread_cutoff(pool: &PgPool, value: &str) -> Result<NaiveDateTime, sqlx::Error> {
+    sqlx::query_scalar("SELECT $1::text::timestamp without time zone")
+        .bind(value)
+        .fetch_one(pool)
+        .await
+}
+
 pub async fn active_overrides_for_assignments(
     pool: &PgPool,
     assignment_ids: &[i64],
@@ -1347,6 +1357,28 @@ pub async fn active_overrides_for_assignments(
          ORDER BY id ASC",
     )
     .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn overrides_by_priority(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<AssignmentOverrideFullRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT id, assignment_id, discussion_topic_id, set_type, set_id, title, \
+                due_at, COALESCE(due_at_overridden, false) AS due_at_overridden, \
+                unlock_at, COALESCE(unlock_at_overridden, false) AS unlock_at_overridden, \
+                lock_at, COALESCE(lock_at_overridden, false) AS lock_at_overridden, \
+                unassign_item, context_module_id \
+         FROM public.assignment_overrides \
+         WHERE id = ANY($1) AND workflow_state = 'active' \
+         ORDER BY array_position($1::bigint[], id)",
+    )
+    .bind(ids)
     .fetch_all(pool)
     .await
 }

@@ -582,6 +582,8 @@ pub struct TopicUpdate<'a> {
     pub title: &'a str,
     pub message: Option<&'a str>,
     pub discussion_type: &'a str,
+    pub anonymous_state: Option<&'a str>,
+    pub only_visible_to_overrides: bool,
     pub require_initial_post: bool,
     pub allow_rating: bool,
     pub only_graders_can_rate: bool,
@@ -599,7 +601,7 @@ pub struct TopicUpdate<'a> {
     pub workflow_state: &'a str,
     pub last_reply_at: Option<NaiveDateTime>,
     pub edited_at: Option<NaiveDateTime>,
-    pub editor_id: i64,
+    pub editor_id: Option<i64>,
     pub now: NaiveDateTime,
 }
 
@@ -613,7 +615,7 @@ pub async fn update_topic(pool: &PgPool, u: &TopicUpdate<'_>, course_id: i64) ->
            podcast_enabled = $8, podcast_has_student_posts = $9, expanded = $10, expanded_locked = $11, \
            sort_order = $12, sort_order_locked = $13, todo_date = $14, delayed_post_at = $15, \
            lock_at = $16, locked = $17, workflow_state = $18, last_reply_at = $19, edited_at = $20, \
-           editor_id = $21, updated_at = $22, unlock_at = $23 \
+           editor_id = $21, updated_at = $22, unlock_at = $23, anonymous_state = $24, only_visible_to_overrides = $25 \
          WHERE id = $1",
     )
     .bind(u.id)
@@ -639,6 +641,8 @@ pub async fn update_topic(pool: &PgPool, u: &TopicUpdate<'_>, course_id: i64) ->
     .bind(u.editor_id)
     .bind(u.now)
     .bind(u.unlock_at)
+    .bind(u.anonymous_state)
+    .bind(u.only_visible_to_overrides)
     .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE courses SET updated_at = $2 WHERE id = $1")
@@ -812,6 +816,7 @@ pub async fn submission_grade_score(
 
 #[derive(Clone, Debug, FromRow)]
 pub struct TopicAssignment {
+    pub due_at: Option<NaiveDateTime>,
     pub id: i64,
     pub context_id: i64,
     pub title: Option<String>,
@@ -835,7 +840,7 @@ pub struct TopicAssignment {
 
 pub async fn topic_assignment(pool: &PgPool, assignment_id: i64) -> Result<Option<TopicAssignment>, Error> {
     sqlx::query_as(
-        "SELECT a.id, a.context_id, a.title, a.workflow_state, a.points_possible, a.grading_type, \
+        "SELECT a.id, a.due_at, a.context_id, a.title, a.workflow_state, a.points_possible, a.grading_type, \
            COALESCE(a.important_dates, FALSE) AS important_dates, a.assignment_group_id, a.grading_standard_id, a.group_category_id, \
            a.sis_source_id, COALESCE(a.suppress_assignment, FALSE) AS suppress_assignment, \
            COALESCE(a.peer_reviews, FALSE) AS peer_reviews, COALESCE(a.automatic_peer_reviews, FALSE) AS automatic_peer_reviews, \
@@ -1010,6 +1015,20 @@ pub async fn course_restricts_quantitative_data(pool: &PgPool, course_id: i64) -
         .fetch_one(pool)
         .await?;
     Ok(settings.is_some_and(|s| s.contains("restrict_quantitative_data: true")))
+}
+
+/// An invalid association rejects the topic save and rolls back the
+/// nested assignment. Resolve the actual FK name before either write.
+pub async fn missing_topic_group_constraint(pool: &PgPool, category_id: i64) -> Result<Option<String>, Error> {
+    sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint
+         WHERE conrelid = 'public.discussion_topics'::regclass
+           AND confrelid = 'public.group_categories'::regclass AND contype = 'f'
+           AND NOT EXISTS (SELECT FROM public.group_categories WHERE id = $1)",
+    )
+    .bind(category_id)
+    .fetch_optional(pool)
+    .await
 }
 
 /// A course group category's active groups, by id (`category.groups.active.order(:id)`);

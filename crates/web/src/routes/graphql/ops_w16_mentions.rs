@@ -559,7 +559,7 @@ async fn mentionable(req: &GqlRequest) -> Outcome {
         data.insert("legacyNode".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     };
-    let topic_id = super::helpers::node_row_id(&raw, super::helpers::missing_discussion)?;
+    let topic_id = super::helpers::node_row_id(req, &raw, "Discussion", super::helpers::missing_discussion).await?;
     let topic = ddb::find_topic(pool, topic_id).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
     let connection = if topic.anonymous_state.is_some() {
         // `return nil if object.anonymous?`

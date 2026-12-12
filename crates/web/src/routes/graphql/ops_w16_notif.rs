@@ -607,7 +607,7 @@ async fn get(req: &GqlRequest) -> Outcome {
     };
 
     // `legacyNode(_id: $userId, type: User)` resolves via `GraphQLNodeLoader.load("User", raw_uid)`.
-    let user_id = match super::helpers::loader_id(&raw_uid)? {
+    let user_id = match super::helpers::loader_id(req, &raw_uid, "User").await? {
         Some(id) => id,
         None => {
             let mut data = Map::new();

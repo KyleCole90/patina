@@ -1136,23 +1136,6 @@ pub async fn enrollment_ids_in_sections(pool: &PgPool, course_id: i64, section_i
         .await
 }
 
-/// Moderation facts for `SubmissionComment#can_view_comment?`:
-/// (grader_comments_visible_to_graders, final_grader_id, grades published, submission grader_id).
-pub async fn moderation_facts(
-    pool: &PgPool,
-    submission_id: i64,
-) -> Result<Option<(bool, Option<i64>, bool, Option<i64>)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT COALESCE(a.grader_comments_visible_to_graders, FALSE), a.final_grader_id,
-                a.grades_published_at IS NOT NULL, s.grader_id
-         FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
-         WHERE s.id = $1",
-    )
-    .bind(submission_id)
-    .fetch_optional(pool)
-    .await
-}
-
 /// One submission in the `ViewableSubRow` shape.
 pub async fn viewable_submission_by_id(pool: &PgPool, id: i64) -> Result<Option<ViewableSubRow>, sqlx::Error> {
     sqlx::query_as(
@@ -1167,97 +1150,6 @@ pub async fn viewable_submission_by_id(pool: &PgPool, id: i64) -> Result<Option<
     .bind(id)
     .fetch_optional(pool)
     .await
-}
-
-/// Active `lti_asset_processors` of an assignment: (id, title, icon jsonb as text, tool id).
-pub async fn active_asset_processors(
-    pool: &PgPool,
-    assignment_id: i64,
-) -> Result<Vec<(i64, Option<String>, Option<String>, Option<i64>)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT id, title, icon::text, context_external_tool_id FROM public.lti_asset_processors
-         WHERE assignment_id = $1 AND workflow_state = 'active'",
-    )
-    .bind(assignment_id)
-    .fetch_all(pool)
-    .await
-}
-
-/// `Lti::AssetProcessor#discussion_ap?` (the assignment takes discussion submissions).
-pub async fn assignment_is_discussion(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
-    let v: Option<Option<String>> = sqlx::query_scalar("SELECT submission_types FROM public.assignments WHERE id = $1")
-        .bind(assignment_id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(v.flatten().is_some_and(|t| t.contains("discussion_topic")))
-}
-
-/// Any active LTI asset report for the submission (from an active processor),
-/// or a group assignment (whose mates' reports Rails merges in).
-pub async fn submission_has_asset_reports_or_group(pool: &PgPool, submission_id: i64) -> Result<bool, sqlx::Error> {
-    let found: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 WHERE EXISTS (
-           SELECT 1 FROM public.lti_asset_reports r
-           JOIN public.lti_assets la ON la.id = r.lti_asset_id
-           JOIN public.lti_asset_processors p ON p.id = r.lti_asset_processor_id AND p.workflow_state = 'active'
-           WHERE la.submission_id = $1 AND r.workflow_state = 'active')
-         OR EXISTS (SELECT 1 FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
-                    WHERE s.id = $1 AND a.group_category_id IS NOT NULL)",
-    )
-    .bind(submission_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(found.is_some())
-}
-
-#[derive(Clone, Debug, FromRow)]
-pub struct AssetReportRow {
-    pub id: i64,
-    pub comment: Option<String>,
-    pub error_code: Option<String>,
-    pub indication_alt: Option<String>,
-    pub indication_color: Option<String>,
-    pub priority: i32,
-    pub processing_progress: Option<String>,
-    pub processor_id: i64,
-    pub result: Option<String>,
-    pub title: Option<String>,
-    pub visible_to_owner: Option<bool>,
-    pub attachment_id: Option<i64>,
-    pub submission_attempt: Option<i32>,
-    pub discussion_entry_version_id: Option<i64>,
-    pub asset_created_at: NaiveDateTime,
-}
-
-/// `Lti::AssetReport.active.for_active_processors.for_submissions([id])`,
-/// ordered by `lti_assets.created_at DESC` (ties resolved by the caller).
-pub async fn submission_asset_reports(pool: &PgPool, submission_id: i64) -> Result<Vec<AssetReportRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT r.id, r.comment, r.error_code, r.indication_alt, r.indication_color, r.priority,
-                r.processing_progress, r.lti_asset_processor_id AS processor_id, r.result, r.title,
-                r.visible_to_owner, la.attachment_id, la.submission_attempt, la.discussion_entry_version_id,
-                la.created_at AS asset_created_at
-         FROM public.lti_asset_reports r
-         JOIN public.lti_assets la ON la.id = r.lti_asset_id
-         JOIN public.lti_asset_processors p ON p.id = r.lti_asset_processor_id AND p.workflow_state = 'active'
-         WHERE la.submission_id = $1 AND r.workflow_state = 'active'
-         ORDER BY la.created_at DESC",
-    )
-    .bind(submission_id)
-    .fetch_all(pool)
-    .await
-}
-
-/// The submission is on a group assignment (Rails merges group mates' reports).
-pub async fn submission_in_group_assignment(pool: &PgPool, submission_id: i64) -> Result<bool, sqlx::Error> {
-    let found: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
-         WHERE s.id = $1 AND (a.group_category_id IS NOT NULL OR s.group_id IS NOT NULL)",
-    )
-    .bind(submission_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(found.is_some())
 }
 
 /// Any of the courses may have an `alt_name` setting (`friendly_name`
@@ -1501,8 +1393,10 @@ pub struct LtiAssetProcessorRow {
     pub title: Option<String>,
     pub icon_url: Option<String>,
     pub cet_id: i64,
-    pub cet_name: Option<String>,
-    pub cet_settings: Option<String>,
+    pub text: Option<String>,
+    pub iframe: Option<String>,
+    pub window_settings: Option<String>,
+    pub discussion: bool,
 }
 
 pub async fn lti_asset_processors_for_assignments(
@@ -1514,10 +1408,11 @@ pub async fn lti_asset_processors_for_assignments(
     }
     sqlx::query_as(
         "SELECT lap.id, lap.assignment_id, lap.title,
-                lap.icon->>'url' AS icon_url,
-                cet.id AS cet_id, cet.name AS cet_name, cet.settings AS cet_settings
+                CASE WHEN jsonb_typeof(lap.icon->'url') = 'string' THEN lap.icon->>'url' END AS icon_url,
+                lap.context_external_tool_id AS cet_id, lap.text, lap.iframe::text, lap.window::text AS window_settings,
+                COALESCE(a.submission_types LIKE '%discussion_topic%', false) AS discussion
          FROM public.lti_asset_processors lap
-         INNER JOIN public.context_external_tools cet ON cet.id = lap.context_external_tool_id
+         JOIN public.assignments a ON a.id = lap.assignment_id
          WHERE lap.assignment_id = ANY($1)
            AND lap.workflow_state <> 'deleted'
          ORDER BY lap.id",
@@ -1561,7 +1456,9 @@ pub async fn lti_asset_reports_for_submissions(
         return Ok(Vec::new());
     }
     sqlx::query_as(
-        "SELECT r.id, la.submission_id, r.comment, r.error_code, r.indication_alt,
+        // The loader concatenates the primary submission's reports before
+        // each group mate's, preserving newest asset first within a submission.
+        "SELECT r.id, requested.id AS submission_id, r.comment, r.error_code, r.indication_alt,
                 r.indication_color, r.priority, r.processing_progress,
                 r.lti_asset_processor_id, r.result, r.title, r.visible_to_owner,
                 la.attachment_id, att.display_name AS attachment_name,
@@ -1572,17 +1469,19 @@ pub async fn lti_asset_reports_for_submissions(
          INNER JOIN public.lti_assets la ON la.id = r.lti_asset_id
          INNER JOIN public.lti_asset_processors lap ON lap.id = r.lti_asset_processor_id
          INNER JOIN public.submissions s ON s.id = la.submission_id
+         INNER JOIN public.submissions requested ON requested.id = s.id OR
+              (requested.group_id = s.group_id AND requested.assignment_id = s.assignment_id)
          LEFT JOIN public.attachments att ON att.id = la.attachment_id
          LEFT JOIN public.discussion_entry_versions dev ON dev.id = la.discussion_entry_version_id
          WHERE r.workflow_state <> 'deleted'
            AND lap.workflow_state <> 'deleted'
-           AND la.submission_id = ANY($1)
+           AND requested.id = ANY($1)
            AND (NOT $2 OR r.visible_to_owner = true)
            AND (la.discussion_entry_version_id IS NULL OR NOT EXISTS (
                 SELECT 1 FROM public.discussion_entry_versions dev2
                 WHERE dev2.discussion_entry_id = dev.discussion_entry_id
                   AND dev2.version > dev.version))
-         ORDER BY la.created_at DESC, r.id",
+         ORDER BY requested.id, (s.id = requested.id) DESC, s.id, la.created_at DESC, r.id",
     )
     .bind(submission_ids)
     .bind(for_student)

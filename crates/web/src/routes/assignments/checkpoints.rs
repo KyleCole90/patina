@@ -171,7 +171,8 @@ pub(crate) async fn create_discussion_checkpoint(
     // the services assign the dates as given (no `infer_times`)
     let due_at = input.due_at;
     let lock_at = input.lock_at;
-    let (all_day, all_day_date) = super::all_day_interpretation(due_at, None, false, None);
+    let (zone, _) = super::assignment_zone(call).await.map_err(crate::api::Fallback::after_write)?;
+    let (all_day, all_day_date) = super::all_day_interpretation(due_at.map(|d| zone.utc_to_local(d)), None, false, None);
     let lti = super::random_uuid_v4()?;
     let id = cdb::insert_checkpoint(
         pool,
@@ -190,7 +191,10 @@ pub(crate) async fn create_discussion_checkpoint(
         },
     )
     .await?;
-    let attrs = av::load_attrs(pool, id).await.map_err(crate::api::Fallback::after_write)?;
+    let mut attrs = av::load_attrs(pool, id).await.map_err(crate::api::Fallback::after_write)?;
+    if !zone.is_utc() {
+        attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+    }
     let mut tx = pool.begin().await?;
     av::insert_version(&mut tx, id, &attrs.new_record_version_yaml(), now).await?;
     tx.commit().await?;
@@ -220,7 +224,16 @@ pub(crate) async fn create_discussion_checkpoint(
         cdb::update_checkpoint_parent(pool, parent_id, input.only_visible, all_day, all_day_date, now).await?;
         let attrs = av::load_attrs(pool, parent_id).await.map_err(crate::api::Fallback::after_write)?;
         let mut tx = pool.begin().await?;
-        av::insert_version(&mut tx, parent_id, &attrs.version_yaml(&lead), now).await?;
+        // DiscussionCheckpointCommonService#assignment_attributes sets
+        // these three parent fields together for a restricted checkpoint.
+        let leading: &[&str] = if input.only_visible {
+            &["only_visible_to_overrides", "has_sub_assignments", "due_at"]
+        } else if sub_was && ov_was == Some(true) && due_was.is_none() {
+            &[]
+        } else {
+            &lead
+        };
+        av::insert_version(&mut tx, parent_id, &attrs.version_yaml(leading), now).await?;
         tx.commit().await?;
         store::touch_assignment_group_of(pool, parent_id, now).await?;
         if due_was.is_some() {
@@ -382,7 +395,13 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
     }
     let due_changed = has_due && secs(c.due_at) != secs(due_at);
     if due_changed {
-        let (all_day, all_day_date) = super::all_day_interpretation(due_at, c.due_at, c.all_day, c.all_day_date);
+        let (zone, _) = super::assignment_zone(call).await.map_err(crate::api::Fallback::after_write)?;
+        let (all_day, all_day_date) = super::all_day_interpretation(
+            due_at.map(|d| zone.utc_to_local(d)),
+            c.due_at.map(|d| zone.utc_to_local(d)),
+            c.all_day,
+            c.all_day_date,
+        );
         ch.due_at = Some((due_at, all_day, all_day_date));
         lead.push("due_at");
     }
@@ -589,7 +608,7 @@ async fn create_checkpoint_override(
     let (set_id, title, students) = match o.set_type {
         "ADHOC" => {
             let ids = cdb::course_student_ids(pool, course_id, &o.student_ids).await?;
-            if ids.is_empty() {
+            if o.student_ids.is_empty() {
                 return Err(Fallback::raised(
                     "Checkpoints::StudentIdsRequiredError",
                     "student_ids is required, but was not provided".to_string(),
@@ -701,7 +720,7 @@ async fn insert_override(
 }
 
 /// Pre-write checks for the override dates: the services raise on a date
-/// with no valid students or a section the course doesn't have.
+/// with no supplied students or a section the course doesn't have.
 pub(crate) async fn check_checkpoint_overrides(
     pool: &canvas_db::PgPool,
     course_id: i64,
@@ -719,7 +738,7 @@ pub(crate) async fn check_checkpoint_overrides(
 async fn check_new_overrides(pool: &canvas_db::PgPool, course_id: i64, inputs: &[CheckpointInput]) -> Result<(), Fallback> {
     for o in inputs.iter().flat_map(|i| &i.overrides).filter(|o| o.id.is_none()) {
         match o.set_type {
-            "ADHOC" if cdb::course_student_ids(pool, course_id, &o.student_ids).await?.is_empty() => {
+            "ADHOC" if o.student_ids.is_empty() => {
                 return Err(Fallback::raised(
                     "Checkpoints::StudentIdsRequiredError",
                     "student_ids is required, but was not provided".to_string(),

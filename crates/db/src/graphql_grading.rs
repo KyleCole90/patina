@@ -408,6 +408,7 @@ pub struct GradebookSubmissionRow {
     pub cached_quiz_lti: bool,
     pub asgn_has_sub_assignments: bool,
     pub asgn_anonymous_grading: bool,
+    pub asgn_settings: Option<String>,
     pub asgn_moderated_grading: bool,
     pub asgn_grades_published_at: Option<NaiveDateTime>,
     pub asgn_anonymous_peer_reviews: bool,
@@ -453,6 +454,7 @@ pub async fn gradebook_course_submissions(
                 COALESCE(s.cached_quiz_lti, false) AS cached_quiz_lti,
                 COALESCE(a.has_sub_assignments, false) AS asgn_has_sub_assignments,
                 COALESCE(a.anonymous_grading, false) AS asgn_anonymous_grading,
+                a.settings::text AS asgn_settings,
                 COALESCE(a.moderated_grading, false) AS asgn_moderated_grading,
                 a.grades_published_at AS asgn_grades_published_at,
                 COALESCE(a.anonymous_peer_reviews, false) AS asgn_anonymous_peer_reviews,
@@ -839,6 +841,10 @@ pub struct SubmissionForCommentsRow {
     pub course_id: i64,
     pub root_account_id: i64,
     pub moderated_grading: bool,
+    pub grader_comments_visible_to_graders: bool,
+    pub final_grader_id: Option<i64>,
+    pub grader_id: Option<i64>,
+    pub pending_external_review: bool,
     pub anonymous_grading: bool,
     pub anonymous_peer_reviews: bool,
     pub grades_published_at: Option<NaiveDateTime>,
@@ -861,6 +867,10 @@ pub async fn find_submission_for_comments(
                 a.context_id AS course_id,
                 a.root_account_id,
                 COALESCE(a.moderated_grading, false) AS moderated_grading,
+                COALESCE(a.grader_comments_visible_to_graders, false) AS grader_comments_visible_to_graders,
+                a.final_grader_id, s.grader_id,
+                COALESCE(s.workflow_state = 'pending_review' AND s.submitted_at IS NOT NULL
+                    AND a.submission_types = 'external_tool', false) AS pending_external_review,
                 COALESCE(a.anonymous_grading, false) AS anonymous_grading,
                 COALESCE(a.anonymous_peer_reviews, false) AS anonymous_peer_reviews,
                 a.grades_published_at,
@@ -890,6 +900,7 @@ pub struct SubmissionCommentRow {
     pub anonymous: bool,
     pub teacher_only_comment: bool,
     pub assessment_request_id: Option<i64>,
+    pub assessment_recipient: bool,
     pub media_comment_id: Option<String>,
     pub attachment_ids: Option<String>,
     pub created_at: NaiveDateTime,
@@ -899,6 +910,7 @@ pub struct SubmissionCommentRow {
 pub async fn submission_comments_for_submission(
     pool: &PgPool,
     submission_id: i64,
+    viewer: i64,
 ) -> Result<Vec<SubmissionCommentRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT sc.id,
@@ -915,11 +927,17 @@ pub async fn submission_comments_for_submission(
                 COALESCE(sc.anonymous, false) AS anonymous,
                 COALESCE(sc.teacher_only_comment, false) AS teacher_only_comment,
                 sc.assessment_request_id,
+                COALESCE(ar.user_id = $2 OR (sc.group_comment_id IS NOT NULL
+                    AND ar.assessor_id = sc.author_id AND EXISTS (
+                        SELECT FROM submissions s JOIN group_memberships gm ON gm.group_id = s.group_id
+                        WHERE s.id = sc.submission_id AND gm.user_id = $2 AND gm.workflow_state = 'accepted'
+                    )), false) AS assessment_recipient,
                 sc.media_comment_id,
                 sc.attachment_ids,
                 sc.created_at,
                 sc.updated_at
          FROM submission_comments sc
+         LEFT JOIN assessment_requests ar ON ar.id = sc.assessment_request_id
          LEFT JOIN users u ON u.id = sc.author_id
          WHERE sc.submission_id = $1
            AND sc.provisional_grade_id IS NULL
@@ -927,6 +945,7 @@ pub async fn submission_comments_for_submission(
          ORDER BY sc.created_at ASC, sc.id ASC",
     )
     .bind(submission_id)
+    .bind(viewer)
     .fetch_all(pool)
     .await
 }
@@ -1461,19 +1480,6 @@ pub async fn assigned_assessments_for_submission(
 // ScheduledPost, CommentBankItems, AccountGradingStatus
 // ============================================================================
 
-pub async fn submission_version_count(
-    pool: &PgPool,
-    submission_id: i64,
-) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint
-         FROM versions
-         WHERE versionable_type = 'Submission' AND versionable_id = $1",
-    )
-    .bind(submission_id)
-    .fetch_one(pool)
-    .await
-}
 
 pub async fn submission_participation_state(
     pool: &PgPool,
@@ -2163,7 +2169,7 @@ pub struct SubAssignmentSubRow {
     pub grader_id: Option<i64>,
 }
 
-/// Active `SubAssignment` submissions for `(parent_assignment_id, user_id)` pairs.
+/// Include deleted rows to distinguish a missing submission from an inactive one for `(parent_assignment_id, user_id)` pairs.
 pub async fn sub_assignment_submissions_for_parents(
     pool: &PgPool,
     parent_ids: &[i64],
@@ -2194,7 +2200,6 @@ pub async fn sub_assignment_submissions_for_parents(
          INNER JOIN public.submissions s
            ON s.assignment_id = a.id
           AND s.user_id = ANY($2)
-          AND s.workflow_state <> 'deleted'
          WHERE a.parent_assignment_id = ANY($1)
            AND a.type = 'SubAssignment'
            AND a.workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'failed_to_migrate')
@@ -2311,7 +2316,7 @@ pub async fn kaltura_plugin_enabled(pool: &PgPool) -> Result<bool, sqlx::Error> 
     Ok(found.is_some())
 }
 
-/// The submission ids of `CourseType#submissions_connection`'s first page in
+/// The submission ids of a page of `CourseType#submissions_connection` in
 /// the order Rails reads them: its own SQL (no ORDER BY) with the user and
 /// assignment ids inlined as ActiveRecord inlines them.
 pub async fn rails_order_submission_ids(
@@ -2319,6 +2324,7 @@ pub async fn rails_order_submission_ids(
     course_id: i64,
     user_ids: &[i64],
     include_peer_review_sub_assignments: bool,
+    offset: usize,
 ) -> Result<Vec<i64>, sqlx::Error> {
     use sqlx::Row;
     let types = if include_peer_review_sub_assignments { "'Assignment', 'PeerReviewSubAssignment'" } else { "'Assignment'" };
@@ -2343,7 +2349,7 @@ pub async fn rails_order_submission_ids(
         "SELECT \"submissions\".* FROM \"public\".\"submissions\" INNER JOIN \"public\".\"assignments\" \
          ON \"assignments\".\"id\" = \"submissions\".\"assignment_id\" WHERE (submissions.workflow_state <> 'deleted') \
          AND {} AND {} AND \"submissions\".\"workflow_state\" IN ('graded', 'pending_review', 'submitted', 'ungraded', 'unsubmitted') \
-         LIMIT 100 OFFSET 0",
+         LIMIT 100 OFFSET {offset}",
         cond("user_id", user_ids),
         cond("assignment_id", &aids)
     );

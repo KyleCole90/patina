@@ -453,7 +453,7 @@ async fn gradebook_sections(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -533,7 +533,7 @@ async fn gradebook_assignment_groups(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };

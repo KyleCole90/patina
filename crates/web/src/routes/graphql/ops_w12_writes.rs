@@ -29,7 +29,7 @@ use crate::routes::outcomes_rubrics::common::{ContextObj, Perm, scope_for_contex
 
 use super::doc::doc_hash;
 use super::helpers::{
-    IdArg, Prepared, data_response, encode_relay_id, field_invalid_input, id_arg, parse_relay_or_legacy_id,
+    IdArg, Prepared, data_response, date_time_input, encode_relay_id, field_invalid_input, id_arg,
     prepare_relay_or_legacy_id, prepared_list_error, root_field_error, root_field_error_t,
 };
 use super::variables::required_variable;
@@ -360,13 +360,7 @@ fn prepared_id_for(req: &GqlRequest, field: &str, raw: Option<&Value>, ty: &str)
     let Some(s) = raw.filter(|v| !v.is_null()).map(super::helpers::id_text) else { return Ok(None) };
     match id_arg(&s, ty) {
         Some(IdArg::InvalidInput) => {
-            let body = field_invalid_input(&req.raw_query, field, &s).unwrap_or_else(|| {
-                let msg = format!("Invalid input: {}", super::helpers::ruby_inspect(&s).unwrap_or_else(|| format!("{s:?}")));
-                json!({
-                    "errors": [{ "message": msg, "locations": [{ "line": 1, "column": 1 }], "path": [field] }],
-                    "data": { field: Value::Null },
-                })
-            });
+            let body = field_invalid_input(&req.raw_query, field, &s);
             Err(Ok(req.call.json(body)))
         }
         Some(a) => Ok(Some(a)),
@@ -393,13 +387,7 @@ fn prepared_id_list_for(
             }
             Prepared::WrongType => return Err(Err(prepared_list_error())),
             Prepared::InvalidInput => {
-                let body = field_invalid_input(&req.raw_query, field, &s).unwrap_or_else(|| {
-                    let msg = format!("Invalid input: {}", super::helpers::ruby_inspect(&s).unwrap_or_else(|| format!("{s:?}")));
-                    json!({
-                        "errors": [{ "message": msg, "locations": [{ "line": 1, "column": 1 }], "path": [field] }],
-                        "data": { field: Value::Null },
-                    })
-                });
+                let body = field_invalid_input(&req.raw_query, field, &s);
                 return Err(Ok(req.call.json(body)));
             }
         }
@@ -1162,35 +1150,72 @@ pub(super) struct GradedTopicPlan {
     group_category: Option<i64>,
 }
 
-pub(super) fn graded_dt(v: Option<&Value>) -> Result<Option<NaiveDateTime>, Fallback> {
-    match v {
-        None | Some(Value::Null) => Ok(None),
-        // a `DateTime`, already coerced: only forms other than RFC 3339 go to Rails
-        Some(v) => chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap_or_default())
-            .map(|d| Some(d.naive_utc()))
-            .map_err(|_| Fallback("graphql: UpdateDiscussionTopic assignment date form")),
+/// `prepare_dates!` passes the coerced DateTime to REST as an ISO string,
+/// without subseconds.
+fn graded_iso(v: Option<&Value>) -> Value {
+    super::helpers::opt_iso8601(date_time_input(v))
+}
+
+/// AssignmentBase calls the ID parser directly. A malformed encoding
+/// raises a field error, but a different type raises InvalidIDError.
+/// Do this before the REST write, only for the graded mutation paths.
+pub(super) fn prepare_assignment(
+    req: &GqlRequest,
+    input: &Map<String, Value>,
+    field: &str,
+) -> Result<Map<String, Value>, Outcome> {
+    let decode = |v: &mut Value, kind: &str| -> Result<(), Outcome> {
+        if v.is_null() {
+            return Ok(());
+        }
+        let raw = super::helpers::id_text(v);
+        match prepare_relay_or_legacy_id(&raw, kind) {
+            Prepared::Id(s) => *v = Value::String(s),
+            Prepared::WrongType => return Err(Err(Fallback::raised(
+                "GraphQLHelpers::InvalidIDError", format!("expected an id for {kind}"),
+            ))),
+            Prepared::InvalidInput => return Err(super::helpers::path_invalid_input(req, &[field], &raw)),
+        }
+        Ok(())
+    };
+    let mut input = input.clone();
+    if let Some(value) = input.get_mut("assignmentOverrides").filter(|v| !v.is_null()) {
+        let mut rows = super::helpers::list_items(Some(value)).to_vec();
+        rows.retain(|row| !row.is_null());
+        for row in &mut rows {
+            for (key, kind) in [("id", "AssignmentOverride"), ("groupId", "Group")] {
+                if let Some(v) = row.get_mut(key).filter(|v| !v.as_str().is_some_and(|s| s.trim().is_empty())) {
+                    decode(v, kind)?;
+                }
+            }
+            if let Some(ids) = row.get_mut("studentIds").filter(|v| !v.is_null()) {
+                let mut items = super::helpers::list_items(Some(ids)).to_vec();
+                for v in &mut items {
+                    decode(v, "User")?;
+                }
+                *ids = Value::Array(items);
+            }
+        }
+        *value = Value::Array(rows);
     }
+    if let Some(v) = input.get_mut("assignmentGroupId") {
+        decode(v, "AssignmentGroup")?;
+    }
+    Ok(input)
 }
 
-/// `GraphQL DateTime` -> `iso8601` string, as `prepare_dates!` passes it on.
-fn graded_iso(v: Option<&Value>) -> Result<Value, Fallback> {
-    Ok(match graded_dt(v)? {
-        Some(t) => Value::String(t.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-        None => Value::Null,
-    })
-}
-
-fn graded_override(o: &Value) -> Result<Value, Fallback> {
-    let fb = Fallback("graphql: UpdateDiscussionTopic assignment override");
-    let Value::Object(m) = o else { return Err(fb) };
+/// Graded IDs have already been prepared. Ungraded overrides go
+/// directly to the batch API.
+fn override_params(o: &Value) -> Value {
+    let Value::Object(m) = o else { return Value::Null };
     let mut out = Map::new();
     for (k, v) in m {
         let key = match k.as_str() {
             "id" => {
-                if !v.is_null() {
-                    return Err(Fallback("graphql: UpdateDiscussionTopic existing override id"));
+                if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                    continue;
                 }
-                continue;
+                "id"
             }
             "dueAt" => "due_at",
             "lockAt" => "lock_at",
@@ -1210,32 +1235,27 @@ fn graded_override(o: &Value) -> Result<Value, Fallback> {
             "studentIds" => "student_ids",
             "noopId" => "noop_id",
             "title" => "title",
-            _ => return Err(fb),
+            _ => continue,
         };
         let v = match (key, v) {
-            ("due_at" | "lock_at" | "unlock_at", v) => graded_iso(Some(v))?,
+            ("student_ids", v) if !v.is_null() => Value::Array(
+                super::helpers::list_items(Some(v)).iter().map(|id| match id {
+                    Value::Number(n) => Value::String(n.to_string()),
+                    other => other.clone(),
+                }).collect(),
+            ),
+            ("due_at" | "lock_at" | "unlock_at", v) => graded_iso(Some(v)),
             (_, Value::Number(n)) => Value::String(n.to_string()),
             (_, v) => v.clone(),
         };
         out.insert(key.into(), v);
     }
-    Ok(Value::Object(out))
+    Value::Object(out)
 }
 
 /// `Mutations::AssignmentBase#prepare_input_params!` for an `AssignmentCreate`
-/// or `AssignmentUpdate` input, as API params; anything unported falls back.
-fn map_assignment_input(input: &Map<String, Value>, create: bool, existing_suppress: bool) -> Result<Map<String, Value>, Fallback> {
-    map_assignment_input_with(input, create, existing_suppress, false)
-}
-
-/// [`map_assignment_input`]; `for_checkpoints` accepts `forCheckpoints: true`.
-fn map_assignment_input_with(
-    input: &Map<String, Value>,
-    create: bool,
-    existing_suppress: bool,
-    for_checkpoints: bool,
-) -> Result<Map<String, Value>, Fallback> {
-    let fb = |r: &'static str| Fallback(r);
+/// or `AssignmentUpdate` input, as API params.
+fn map_assignment_input(input: &Map<String, Value>, create: bool) -> Map<String, Value> {
     let mut ap = Map::new();
     for (k, v) in input {
         match k.as_str() {
@@ -1244,29 +1264,22 @@ fn map_assignment_input_with(
             "name" if create => {
                 ap.insert("name".into(), v.clone());
             }
-            "setAssignment" if !create => {
-                if !matches!(v, Value::Bool(true) | Value::Null) {
-                    return Err(fb("graphql: UpdateDiscussionTopic remove assignment"));
-                }
-            }
-            "forCheckpoints" => {
-                if !matches!(v, Value::Bool(false) | Value::Null) && !(for_checkpoints && matches!(v, Value::Bool(true))) {
-                    return Err(fb("graphql: UpdateDiscussionTopic checkpoints"));
-                }
-            }
+            // The topic mutation handles removal and checkpoint creation.
+            "setAssignment" | "forCheckpoints" => {}
             // `update_api_assignment` only reads it for a new record
-            "secureParams" => {}
-            // `suppress_assignment` isn't in the ported update
-            "suppressAssignment" => {
-                if v.as_bool().unwrap_or(false) != existing_suppress {
-                    return Err(fb("graphql: UpdateDiscussionTopic suppressAssignment"));
-                }
+            "secureParams" | "intraReviews" => {}
+            "abGuid" => {
+                ap.insert("ab_guid".into(), v.clone());
             }
+            // The discussion owns the category. The mutation checks for a
+            // conflicting assignment category before removing this key.
+            "groupCategoryId" => {}
+            "suppressAssignment" => {
+                ap.insert("suppress_from_gradebook".into(), v.clone());
+            }
+            "assetProcessors" if v.is_null() => {}
             "assetProcessors" => {
-                if !matches!(v, Value::Array(a) if a.is_empty()) {
-                    return Err(fb("graphql: UpdateDiscussionTopic asset processors"));
-                }
-                ap.insert("asset_processors".into(), v.clone());
+                ap.insert("asset_processors".into(), Value::Array(super::helpers::list_items(Some(v)).to_vec()));
             }
             "peerReviews" => match v {
                 Value::Null => {
@@ -1297,39 +1310,19 @@ fn map_assignment_input_with(
                             ap.insert(rk.into(), x.clone());
                         }
                     }
-                    ap.insert("peer_reviews_assign_at".into(), graded_iso(pr.get("dueAt"))?);
-                    if pr.keys().any(|k| {
-                        !matches!(
-                            k.as_str(),
-                            "enabled" | "count" | "anonymousReviews" | "automaticReviews" | "intraReviews"
-                                | "submissionRequired" | "acrossSections" | "dueAt"
-                        )
-                    }) {
-                        return Err(fb("graphql: UpdateDiscussionTopic peer review input"));
-                    }
+                    ap.insert("peer_reviews_assign_at".into(), graded_iso(pr.get("dueAt")));
                 }
-                _ => return Err(fb("graphql: UpdateDiscussionTopic peer review input")),
+                // GraphQL has already validated the nested input object.
+                _ => continue,
             },
             "assignmentGroupId" => {
-                let v = match v {
-                    Value::String(s) => Value::String(
-                        parse_relay_or_legacy_id(s, "AssignmentGroup")
-                            .map_err(|_| fb("graphql: UpdateDiscussionTopic assignment group id"))?
-                            .to_string(),
-                    ),
-                    Value::Null => Value::Null,
-                    _ => return Err(fb("graphql: UpdateDiscussionTopic assignment group id")),
-                };
-                ap.insert("assignment_group_id".into(), v);
+                ap.insert("assignment_group_id".into(), v.clone());
             }
             "assignmentOverrides" => {
                 // `overrides = [] if !overrides && assignment_params.key?(:assignment_overrides)`
-                let v = match v {
-                    Value::Null => Value::Array(vec![]),
-                    Value::Array(a) if a.is_empty() => Value::Array(vec![]),
-                    Value::Array(a) => Value::Array(a.iter().map(graded_override).collect::<Result<_, _>>()?),
-                    _ => return Err(fb("graphql: UpdateDiscussionTopic assignment override")),
-                };
+                let v = Value::Array(
+                    super::helpers::list_items(Some(v)).iter().map(override_params).collect(),
+                );
                 ap.insert("assignment_overrides".into(), v);
             }
             "dueAt" | "lockAt" | "unlockAt" => {
@@ -1338,7 +1331,7 @@ fn map_assignment_input_with(
                     "lockAt" => "lock_at",
                     _ => "unlock_at",
                 };
-                ap.insert(key.into(), graded_iso(Some(v))?);
+                ap.insert(key.into(), graded_iso(Some(v)));
             }
             "postToSis" => {
                 ap.insert("post_to_sis".into(), v.clone());
@@ -1362,22 +1355,24 @@ fn map_assignment_input_with(
             "pointsPossible" => {
                 ap.insert("points_possible".into(), v.clone());
             }
-            _ => return Err(fb("graphql: UpdateDiscussionTopic assignment input")),
+            // Unknown input fields are rejected by the schema coercer.
+            _ => continue,
         }
     }
-    Ok(ap)
+    ap
 }
 
 /// Check the input and shape the API params, before anything is written.
 pub(super) async fn plan_graded_topic(
     req: &GqlRequest,
-    input: &Map<String, Value>,
+    input: Option<&Map<String, Value>>,
     assignment_id: i64,
     title: &str,
     message: Option<&str>,
     checkpointed: bool,
     deleting_checkpoints: bool,
     group_category: Option<i64>,
+    published: bool,
 ) -> Result<GradedTopicPlan, Fallback> {
     let grouped = group_category.is_some();
     let pool = req.call.ctx.app.db.default_pool();
@@ -1386,22 +1381,19 @@ pub(super) async fn plan_graded_topic(
         .await
         .map_err(db_err)?
         .ok_or(fb("graphql: UpdateDiscussionTopic assignment type"))?;
-    if assignment.sis_source_id.is_some() {
-        return Err(fb("graphql: UpdateDiscussionTopic sis id"));
-    }
     // checkpoints on an unchecked assignment convert it (`DiscussionCheckpointCreatorService`)
     let converting = checkpointed && !assignment.has_sub_assignments;
-    if (assignment.has_sub_assignments && !checkpointed && !deleting_checkpoints)
+    if (input.is_some() && assignment.has_sub_assignments && !checkpointed && !deleting_checkpoints)
         || (deleting_checkpoints && (checkpointed || !assignment.has_sub_assignments))
         || assignment.workflow_state == "deleted"
     {
         return Err(fb("graphql: UpdateDiscussionTopic assignment state"));
     }
-    let mut ap = map_assignment_input_with(input, false, assignment.suppress_assignment, checkpointed)?;
+    let mut ap = input.map(|v| map_assignment_input(v, false)).unwrap_or_default();
     // `set_discussion_assignment_association`
-    ap.insert("published".into(), Value::Bool(true));
+    ap.insert("published".into(), Value::Bool(published));
     ap.insert("name".into(), Value::String(title.to_string()));
-    if !grouped && !assignment.has_submitted_submissions {
+    if input.is_some() && !grouped && !assignment.has_submitted_submissions {
         ap.insert("group_category_id".into(), Value::Null);
     }
     let mut params = Map::new();
@@ -1414,52 +1406,45 @@ pub(super) async fn plan_graded_topic(
 /// the create (the topic's sync save then publishes it with the topic).
 pub(super) fn plan_graded_create(
     input: &Map<String, Value>,
-    course_id: i64,
     published: bool,
     for_checkpoints: bool,
-) -> Result<(Map<String, Value>, Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
-    let fb = |r: &'static str| Fallback(r);
-    match input.get("courseId") {
-        Some(Value::String(c)) if parse_relay_or_legacy_id(c, "Course").ok() == Some(course_id) => {}
-        _ => return Err(fb("graphql: CreateDiscussionTopic assignment course")),
-    }
-    let mut ap = map_assignment_input_with(input, true, false, for_checkpoints)?;
+) -> Result<Map<String, Value>, Fallback> {
+    let mut ap = map_assignment_input(input, true);
     if for_checkpoints {
         // a checkpointed parent has no points of its own until they aggregate
-        if ap.contains_key("points_possible") || ap.contains_key("due_at") || ap.contains_key("assignment_overrides") {
-            return Err(fb("graphql: CreateDiscussionTopic checkpoint parent dates"));
-        }
         ap.insert("points_possible".into(), json!(0));
-    }
-    if !matches!(ap.get("name"), Some(Value::String(n)) if !n.trim().is_empty()) {
-        return Err(fb("graphql: CreateDiscussionTopic assignment name"));
     }
     ap.insert("submission_types".into(), json!(["discussion_topic"]));
     ap.insert("published".into(), Value::Bool(published));
     let mut params = Map::new();
     params.insert("assignment".into(), Value::Object(ap));
-    Ok((params, graded_dt(input.get("lockAt"))?, graded_dt(input.get("unlockAt"))?))
+    Ok(params)
 }
 
-/// `create_api_assignment` through the ported REST create; returns its JSON.
+/// `create_api_assignment` through the ported REST create.
 pub(super) async fn run_graded_create(
     req: &GqlRequest,
     params: Map<String, Value>,
     course_id: i64,
     description: Option<String>,
     for_checkpoints: bool,
-) -> Result<Value, Fallback> {
-    super::ops_w12_inbox::rest_json(req, params, |call| {
-        crate::routes::assignments::create_for_topic(call, course_id, description, for_checkpoints)
+    deferred_refreshes: usize,
+) -> Result<super::ops_w12_inbox::RestResult, Fallback> {
+    super::ops_w12_inbox::rest_call(req, params, |call| {
+        crate::routes::assignments::create_for_topic(call, course_id, description, for_checkpoints, deferred_refreshes)
     })
-        .await
+    .await
 }
 
-/// `update_api_assignment` through the ported REST update; returns its JSON.
-pub(super) async fn run_graded_update(req: &GqlRequest, plan: &GradedTopicPlan, topic_id: i64) -> Result<Value, Fallback> {
+/// `update_api_assignment` through the ported REST update.
+pub(super) async fn run_graded_update(req: &GqlRequest, plan: &GradedTopicPlan, topic_id: i64) -> Result<super::ops_w12_inbox::RestResult, Fallback> {
     let (course_id, asg_id) = (plan.assignment.context_id, plan.assignment.id);
-    super::ops_w12_inbox::rest_json(req, plan.params.clone(), |call| {
-        crate::routes::assignments::update_for_topic(call, course_id, asg_id, topic_id, plan.description.clone(), plan.checkpointed, plan.group_category)
+    let early_save = req.variables.contains_key("groupCategoryId")
+        || !req.variables.get("assignment").is_some_and(Value::is_object);
+    super::ops_w12_inbox::rest_call(req, plan.params.clone(), |call| {
+        crate::routes::assignments::update_for_topic(
+            call, course_id, asg_id, topic_id, plan.description.clone(), plan.checkpointed, plan.group_category, early_save,
+        )
     })
     .await
 }
@@ -1476,9 +1461,18 @@ pub(super) async fn graded_topic_assignment_json(
     let pool = req.call.ctx.app.db.default_pool();
     let a = wdb::topic_assignment(pool, asg_id)
         .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: UpdateDiscussionTopic assignment vanished"))?;
+        .map_err(Fallback::after_write)?
+        .ok_or(Fallback::AFTER_WRITE)?;
     let api_bool = |k: &str| api.get(k).and_then(Value::as_bool);
+    // The REST serializer only includes unpublishable for managers.
+    // GraphQL calls Assignment#can_unpublish? for every viewer.
+    let can_unpublish = match api_bool("unpublishable") {
+        Some(can) => can,
+        None => !canvas_db::assignments_store::assignment_has_student_submissions(pool, asg_id)
+            .await.map_err(Fallback::after_write)?
+            && !canvas_db::assignments_store::assignment_subs_have_student_submissions(pool, asg_id)
+                .await.map_err(Fallback::after_write)?,
+    };
     let description = match a.description.as_deref() {
         None => Value::Null,
         Some(d) if d.trim().is_empty() => Value::Null,
@@ -1496,6 +1490,12 @@ pub(super) async fn graded_topic_assignment_json(
         }
     };
     let iso = |t: Option<NaiveDateTime>| super::helpers::opt_iso8601(t);
+    let sis_id = if a.sis_source_id.is_some() {
+        let (read, manage) = super::ops_reads::course_rights_pair(req, a.context_id, "read_sis", "manage_sis").await?;
+        a.sis_source_id.filter(|_| read || manage)
+    } else {
+        None
+    };
     let grading_standard = a
         .grading_standard_id
         .map_or(Value::Null, |g| json!({"_id": g.to_string(), "__typename": "GradingStandard"}));
@@ -1506,19 +1506,18 @@ pub(super) async fn graded_topic_assignment_json(
         "gradingType": a.grading_type,
         "importantDates": a.important_dates,
         "assignmentGroupId": a.assignment_group_id.map(|g| g.to_string()),
-        "canDuplicate": api_bool("can_duplicate").ok_or(Fallback("graphql: UpdateDiscussionTopic can_duplicate"))?,
-        "canUnpublish": api_bool("unpublishable").ok_or(Fallback("graphql: UpdateDiscussionTopic unpublishable"))?,
+        "canDuplicate": api["can_duplicate"],
+        "canUnpublish": can_unpublish,
         "courseId": a.context_id.to_string(),
         "description": description,
-        // the API's overridden due_at, printed in `Time.zone` as GraphQL does
-        "dueAt": iso(api.get("due_at").and_then(Value::as_str).and_then(|t| {
-            chrono::DateTime::parse_from_rfc3339(t).ok().map(|t| t.naive_utc())
-        })),
+        // The mutation returns the assignment as seen by its editor. A
+        // student-specific override does not change the teacher's due date.
+        "dueAt": iso(a.due_at),
         "groupCategoryId": a.group_category_id,
         "id": encode_relay_id("Assignment", asg_id),
         "published": a.workflow_state == "published",
         "restrictQuantitativeData": api_bool("restrict_quantitative_data").unwrap_or(false),
-        "sisId": null,
+        "sisId": sis_id,
         "state": a.workflow_state,
         "suppressAssignment": a.suppress_assignment,
         "peerReviews": {
@@ -1553,11 +1552,11 @@ pub(super) async fn graded_topic_assignment_json(
         } else {
             Value::Null
         },
-        "__typename": "Assignment",
     });
     if with_grading_standard {
         out["gradingStandard"] = grading_standard;
     }
+    out["__typename"] = json!("Assignment");
     Ok(out)
 }
 
@@ -1568,6 +1567,7 @@ pub(super) async fn graded_topic_assignment_json(
 /// still applies the input (including any override batch) to the deleted row.
 pub(crate) struct GradedRemovePlan {
     asg_id: i64,
+    dates: Option<RemovedAssignmentDates>,
     course_id: i64,
     group_id: Option<i64>,
     root_account_id: Option<i64>,
@@ -1575,6 +1575,20 @@ pub(crate) struct GradedRemovePlan {
     /// `DiscussionCheckpointDeleterService` runs before the destroy
     pub checkpointed: bool,
     override_plan: Option<crate::routes::assignments::PreparedOverrideSync>,
+}
+
+/// UpdateAssignment still assigns the dates after DiscussionTopic has
+/// destroyed its assignment. The earlier sync and destroy versions keep
+/// the original dates.
+struct RemovedAssignmentDates {
+    due: Option<NaiveDateTime>,
+    unlock: Option<NaiveDateTime>,
+    lock: Option<NaiveDateTime>,
+    all_day: bool,
+    all_day_date: Option<chrono::NaiveDate>,
+    only_visible: bool,
+    zone_name: Option<String>,
+    zone: crate::routes::calendar::tz::CalTz,
 }
 
 pub(crate) async fn plan_graded_remove(
@@ -1597,7 +1611,7 @@ pub(crate) async fn plan_graded_remove(
     let checkpointed = a.has_sub_assignments;
     let mut rest = input.clone();
     rest.remove("setAssignment");
-    let ap = map_assignment_input(&rest, false, a.suppress_assignment)?;
+    let ap = map_assignment_input(&rest, false);
     let has_ov_batch = !checkpointed && ap.contains_key("assignment_overrides");
     let remove_blocked = if has_ov_batch {
         wdb::assignment_remove_blockers_besides_overrides(pool, assignment_id).await.map_err(db_err)?
@@ -1626,49 +1640,63 @@ pub(crate) async fn plan_graded_remove(
     let pre = av::load_attrs(pool, assignment_id)
         .await
         .map_err(|_| fb("graphql: UpdateDiscussionTopic assignment version"))?;
-    // the input `UpdateAssignment` applies must leave the deleted row's own columns as they are
+    // Other assignment changes may require a separate grading or policy update.
     let num = |y: Option<&Y>| match y {
         Some(Y::Float(f)) => Some(*f),
         Some(Y::Int(i)) => Some(*i as f64),
         _ => None,
     };
-    let same_time = |k: &str| match (ap.get(k), pre.get(k)) {
-        (None | Some(Value::Null), Some(Y::Nil) | None) => true,
-        (Some(Value::String(s)), Some(Y::Time(_))) => graded_dt(Some(&Value::String(s.clone())))
-            .ok()
-            .flatten()
-            .map(canvas_db::assignment_versions::yaml_time)
-            .as_ref()
-            == pre.get(k),
-        _ => false,
+    let Some(asg_meta) = canvas_db::assignments_store::find_active_assignment_meta(pool, a.context_id, assignment_id)
+        .await.map_err(db_err)?
+    else {
+        return Err(fb("graphql: UpdateDiscussionTopic remove assignment state"));
     };
+    let dates = if ["due_at", "unlock_at", "lock_at", "only_visible_to_overrides"].iter().any(|k| ap.contains_key(*k)) {
+        use crate::routes::assignments::{self, api_crud};
+        let (zone, name) = assignments::assignment_zone(call).await?;
+        let assigned = |key: &str, current, fancy| {
+            let input = ap.get(key).map_or(current, |v| date_time_input(Some(v)));
+            api_crud::assigned_date(&zone, input, current, fancy)
+        };
+        let due = assigned("due_at", asg_meta.due_at, true);
+        let unlock = assigned("unlock_at", asg_meta.unlock_at, false);
+        let lock = assigned("lock_at", asg_meta.lock_at, true);
+        let (all_day, all_day_date) = assignments::all_day_interpretation(
+            due.map(|t| zone.utc_to_local(t)), asg_meta.due_at.map(|t| zone.utc_to_local(t)),
+            asg_meta.all_day, asg_meta.all_day_date,
+        );
+        let only_visible = ap.get("only_visible_to_overrides").and_then(Value::as_bool)
+            .unwrap_or(asg_meta.only_visible_to_overrides);
+        let zone_name = (ap.contains_key("due_at") && due.is_some()).then_some(name);
+        Some(RemovedAssignmentDates { due, unlock, lock, all_day, all_day_date, only_visible, zone_name, zone })
+    } else {
+        None
+    };
+    let invalid_dates = dates.as_ref().is_some_and(|d| {
+        crate::routes::assignments::api_crud::due_outside_availability(d.due, d.unlock, d.lock)
+    });
     for (k, v) in &ap {
         let ok = match k.as_str() {
             "points_possible" => v.as_f64() == num(pre.get("points_possible")),
             "grading_type" => pre.get("grading_type") == Some(&Y::Str(v.as_str().unwrap_or("").into())),
             "assignment_group_id" => v.as_str().and_then(|s| s.parse::<i64>().ok()) == a.assignment_group_id,
-            "post_to_sis" | "only_visible_to_overrides" | "important_dates" => {
+            "post_to_sis" | "important_dates" => {
                 pre.get(k) == Some(&Y::Bool(v.as_bool().unwrap_or(false)))
             }
-            "due_at" | "lock_at" | "unlock_at" => same_time(k),
+            "due_at" | "lock_at" | "unlock_at" | "only_visible_to_overrides" => true,
+            "suppress_from_gradebook" => v.as_bool().unwrap_or(false) == a.suppress_assignment,
             "grading_standard_id" => v.is_null() && matches!(pre.get(k), Some(Y::Nil)),
             "peer_reviews" => v.is_null() && !a.peer_reviews,
             "asset_processors" => v.as_array().is_some_and(Vec::is_empty),
             "assignment_overrides" => v.is_array() && (!checkpointed || v.as_array().is_some_and(Vec::is_empty)),
             _ => false,
         };
-        if !ok {
+        if !ok || invalid_dates {
             return Err(fb("graphql: UpdateDiscussionTopic remove assignment with changes"));
         }
     }
     let (override_plan, root_account_id) = if has_ov_batch {
         let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(fb("graphql: UpdateDiscussionTopic no user"))?;
-        let Some(asg_meta) = canvas_db::assignments_store::find_active_assignment_meta(pool, a.context_id, assignment_id)
-            .await
-            .map_err(db_err)?
-        else {
-            return Err(fb("graphql: UpdateDiscussionTopic remove assignment state"));
-        };
         let sec_ids = canvas_db::assignments_store::active_course_section_ids(pool, a.context_id)
             .await
             .map_err(db_err)?;
@@ -1704,6 +1732,7 @@ pub(crate) async fn plan_graded_remove(
         (None, None)
     };
     Ok(GradedRemovePlan {
+        dates,
         asg_id: assignment_id,
         course_id: a.context_id,
         group_id: a.assignment_group_id,
@@ -1714,27 +1743,9 @@ pub(crate) async fn plan_graded_remove(
     })
 }
 
-/// The payload still carries the destroyed assignment (`discussion_topic.assignment
-/// = assignment_result[:assignment]`), applying any active overrides to `dueAt`.
+/// The mutation returns the reloaded, deleted assignment.
 pub(super) async fn removed_assignment_json(req: &GqlRequest, plan: &GradedRemovePlan, checkpoints_enabled: bool) -> Result<Value, Fallback> {
-    use canvas_core::yaml::Value as Y;
-    let pool = req.call.ctx.app.db.default_pool();
-    let a = wdb::topic_assignment(pool, plan.asg_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: UpdateDiscussionTopic assignment vanished"))?;
-    let base_due = match plan.pre.get("due_at") {
-        Some(Y::Time(t)) => chrono::NaiveDate::from_ymd_opt(t.year, t.month as u32, t.day as u32)
-            .and_then(|d| d.and_hms_opt(t.hour as u32, t.min as u32, t.sec as u32)),
-        _ => None,
-    };
-    let due = super::helpers::opt_iso8601(base_due);
-    let api = json!({
-        "due_at": due,
-        "can_duplicate": true,
-        "unpublishable": !a.has_submitted_submissions,
-        "restrict_quantitative_data": false,
-    });
+    let api = json!({"can_duplicate": true, "restrict_quantitative_data": false});
     graded_topic_assignment_json(req, plan.asg_id, &api, checkpoints_enabled, false).await
 }
 
@@ -1797,9 +1808,28 @@ pub(crate) async fn finish_graded_remove(
         return Ok(());
     }
     // `UpdateAssignment`'s save of the deleted row
-    let post = av::load_attrs(pool, plan.asg_id)
+    if let Some(dates) = &plan.dates {
+        use crate::routes::assignments::micros;
+        canvas_db::assignments_store::update_assignment_dates_only(
+            pool, plan.asg_id, dates.due.map(micros), dates.unlock.map(micros), dates.lock.map(micros),
+            dates.all_day, dates.all_day_date, dates.only_visible, now,
+        ).await.map_err(Fallback::after_write)?;
+        if let Some(zone) = &dates.zone_name {
+            canvas_db::assignments_store::set_assignment_time_zone_edited(pool, plan.asg_id, zone)
+                .await.map_err(Fallback::after_write)?;
+        }
+    }
+    let mut post = av::load_attrs(pool, plan.asg_id)
         .await
         .map_err(crate::api::Fallback::after_write)?;
+    if let Some(dates) = &plan.dates {
+        for (k, v) in crate::routes::assignments::api_crud::precise_times(&[
+            ("due_at", dates.due), ("unlock_at", dates.unlock), ("lock_at", dates.lock),
+        ]) {
+            post.set(k, v);
+        }
+        post.in_zone(&dates.zone.iana, |t| dates.zone.utc_to_local(t));
+    }
     av::insert_version_now(pool, plan.asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now)
         .await
         .map_err(db_err)?;
@@ -1864,7 +1894,7 @@ pub(super) async fn apply_ungraded_overrides(
 ) -> Result<Vec<(i64, Option<NaiveDateTime>)>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let before = canvas_db::assignment_versions::topic_override_stamps(pool, topic_id).await.map_err(db_err)?;
-    let list = overrides.iter().map(graded_override).collect::<Result<Vec<_>, _>>()?;
+    let list = overrides.iter().map(override_params).collect();
     let mut params = Map::new();
     params.insert("assignment_overrides".into(), Value::Array(list));
     let call = crate::api::Call {
@@ -1915,7 +1945,7 @@ pub(super) async fn version_ungraded_overrides(
 
 /// A Call carrying `assignment_overrides` shaped like the date details API's.
 fn overrides_call(req: &GqlRequest, overrides: &[Value]) -> Result<crate::api::Call, Fallback> {
-    let list = overrides.iter().map(graded_override).collect::<Result<Vec<_>, _>>()?;
+    let list = overrides.iter().map(override_params).collect();
     let mut params = Map::new();
     params.insert("assignment_overrides".into(), Value::Array(list));
     Ok(crate::api::Call {
@@ -1938,95 +1968,130 @@ pub(super) async fn check_create_ungraded_overrides(
 
 // ---- Discussion checkpoints ----
 
-/// The `checkpoints` input, when the port covers it: a reply-to-topic and a
-/// reply-to-entry checkpoint, each with one "everyone" date.
-pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignments::checkpoints::CheckpointInput>, Fallback> {
-    use crate::routes::assignments::checkpoints::{CheckpointInput, REPLY_TO_ENTRY, REPLY_TO_TOPIC};
-    let fb = |r: &'static str| Fallback(r);
-    let Value::Array(items) = v else { return Err(fb("graphql: checkpoints input")) };
-    let mut out = Vec::new();
+/// Both mutations declare `[DiscussionCheckpoints!]`. The schema coercer
+/// has checked required fields, integer bounds, enum labels and object keys.
+/// Lists still accept a single input object or student ID.
+pub(super) async fn parse_checkpoints(
+    req: &GqlRequest,
+    items: &[Value],
+    course_id: i64,
+    parent: Option<i64>,
+    creating: bool,
+) -> Result<Vec<crate::routes::assignments::checkpoints::CheckpointInput>, Outcome> {
+    use canvas_db::checkpoint_writes as cdb;
+    let pool = req.call.ctx.app.db.default_pool();
+    let field = if creating { "createDiscussionTopic" } else { "updateDiscussionTopic" };
+    use super::helpers::{id_text, list_items};
+    use crate::routes::assignments::checkpoints::{CheckpointInput, CheckpointOverride, REPLY_TO_ENTRY, REPLY_TO_TOPIC};
+
+    let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Value::Object(m) = item else { return Err(fb("graphql: checkpoints input")) };
-        if m.keys().any(|k| !matches!(k.as_str(), "checkpointLabel" | "pointsPossible" | "dates" | "repliesRequired")) {
-            return Err(fb("graphql: checkpoints input"));
-        }
-        let tag = match m.get("checkpointLabel").and_then(Value::as_str) {
-            Some(REPLY_TO_TOPIC) => REPLY_TO_TOPIC,
+        let tag = match item["checkpointLabel"].as_str() {
             Some(REPLY_TO_ENTRY) => REPLY_TO_ENTRY,
-            _ => return Err(fb("graphql: checkpoints label")),
+            Some(REPLY_TO_TOPIC) => REPLY_TO_TOPIC,
+            _ => unreachable!("DiscussionCheckpoints.checkpointLabel was schema-validated"),
         };
-        let points_possible = match m.get("pointsPossible") {
-            Some(Value::Number(n)) => n.as_f64(),
-            None | Some(Value::Null) => None,
-            _ => return Err(fb("graphql: checkpoints points")),
-        };
-        let Some(Value::Array(dates)) = m.get("dates") else { return Err(fb("graphql: checkpoints dates")) };
         let mut everyone = None;
         let mut course_date = None;
         let mut overrides = Vec::new();
-        for d in dates {
-            let Value::Object(d) = d else { return Err(fb("graphql: checkpoints dates")) };
-            if d.keys().any(|k| !matches!(k.as_str(), "type" | "dueAt" | "unlockAt" | "lockAt" | "id" | "setId" | "setType" | "studentIds")) {
-                return Err(fb("graphql: checkpoints dates"));
+        for d in list_items(item.get("dates")) {
+            let due_at = date_time_input(d.get("dueAt"));
+            let unlock_at = date_time_input(d.get("unlockAt"));
+            let lock_at = date_time_input(d.get("lockAt"));
+            if d["type"] == "everyone" {
+                everyone.get_or_insert((due_at, unlock_at, lock_at));
+                continue;
             }
-            let due_at = graded_dt(d.get("dueAt"))?;
-            let unlock_at = graded_dt(d.get("unlockAt"))?;
-            let lock_at = graded_dt(d.get("lockAt"))?;
-            let present = [d.contains_key("dueAt"), d.contains_key("unlockAt"), d.contains_key("lockAt")];
-            match d.get("type").and_then(Value::as_str) {
-                Some("everyone") => {
-                    everyone.get_or_insert(((due_at, unlock_at, lock_at), present));
+            let id = d["id"].as_i64();
+            let mut kind = d["setType"].as_str().map(str::to_owned);
+            if kind.is_none() && let Some(oid) = id {
+                // DateOverrideCommonService looks up the override through
+                // this checkpoint. A newly created one has no prior rows.
+                if let Some(parent_id) = parent
+                    && let Some(cp) = cdb::checkpoint_pair(pool, parent_id, tag).await.map_err(|e| Err(super::raised::db_err(e)))?
+                    && let Some(row) = cdb::override_dates(pool, oid).await.map_err(|e| Err(super::raised::db_err(e)))?
+                    && row.assignment_id == Some(cp.id)
+                {
+                    kind = row.set_type;
+                } else {
+                    return Err(root_field_error(req, field, if creating { "Not found" } else { "not found" }));
                 }
-                Some("override") => {
-                    let set_type = match d.get("setType").and_then(Value::as_str) {
-                        Some("ADHOC") => "ADHOC",
-                        Some("CourseSection") => "CourseSection",
-                        Some("Course") => "Course",
-                        _ => return Err(fb("graphql: checkpoints override set type")),
-                    };
-                    if set_type == "Course" {
-                        course_date.get_or_insert(((due_at, unlock_at, lock_at), present));
-                    }
-                    let int = |v: Option<&Value>| -> Result<Option<i64>, Fallback> {
-                        match v {
-                            None | Some(Value::Null) => Ok(None),
-                            Some(Value::Number(n)) => n.as_i64().map(Some).ok_or(fb("graphql: checkpoints dates")),
-                            Some(Value::String(x)) => x.parse().map(Some).map_err(|_| fb("graphql: checkpoints dates")),
-                            _ => Err(fb("graphql: checkpoints dates")),
-                        }
-                    };
-                    let student_ids = match d.get("studentIds") {
-                        None | Some(Value::Null) => vec![],
-                        Some(Value::Array(a)) => a.iter().map(|x| int(Some(x))?.ok_or(fb("graphql: checkpoints dates"))).collect::<Result<_, _>>()?,
-                        _ => return Err(fb("graphql: checkpoints dates")),
-                    };
-                    overrides.push(crate::routes::assignments::checkpoints::CheckpointOverride {
-                        id: int(d.get("id"))?,
-                        set_type,
-                        set_id: int(d.get("setId"))?,
-                        student_ids,
-                        due_at,
-                        unlock_at,
-                        lock_at,
-                        unassign_item: false,
-                        absent: [!present[0], !present[1], !present[2]],
-                    });
-                }
-                _ => return Err(fb("graphql: checkpoints dates")),
             }
+            let set_type = match kind.as_deref() {
+                Some("ADHOC") => "ADHOC",
+                Some("CourseSection") => "CourseSection",
+                Some("Course") => {
+                    course_date.get_or_insert((due_at, unlock_at, lock_at));
+                    "Course"
+                }
+                Some("Group") => "Group",
+                _ if creating => return Err(root_field_error(req, field, "set_type is required, but was not provided")),
+                _ => return Err(Err(Fallback::raised(
+                    "Checkpoints::SetTypeRequiredError",
+                    "set_type is required, but was not provided".into(),
+                ))),
+            };
+            // all_students.where(id: desired_student_ids) uses AR integer
+            // casting rather than the GraphQL Relay ID prepare proc.
+            let student_ids: Vec<_> = list_items(d.get("studentIds"))
+                .iter()
+                .map(|v| super::ops_wave7::ruby_integer_cast(&id_text(v)).unwrap_or(crate::api::find::NO_ROW))
+                .collect();
+            if creating && set_type == "ADHOC" && student_ids.is_empty() {
+                return Err(root_field_error(req, field, "student_ids is required, but was not provided"));
+            }
+            let set_id = d["setId"].as_i64();
+            if creating && set_type == "CourseSection" {
+                let Some(sid) = set_id else {
+                    return Err(root_field_error(req, field, "set_id is required, but was not provided"));
+                };
+                if cdb::active_section_name(pool, course_id, sid).await.map_err(|e| Err(super::raised::db_err(e)))?.is_none() {
+                    return Err(root_field_error(req, field, "Not found"));
+                }
+            }
+            overrides.push(CheckpointOverride {
+                // DateOverrideCreatorService only reads an id to infer set_type.
+                id: if creating { None } else { id },
+                set_type,
+                set_id,
+                student_ids,
+                due_at,
+                unlock_at,
+                lock_at,
+                unassign_item: false,
+                absent: ["dueAt", "unlockAt", "lockAt"].map(|key| d.get(key).is_none()),
+            });
         }
-        // `everyone_date`: a course override's date, else the "everyone" one
+        // DiscussionCheckpointCommonService#everyone_date
         let only_visible = everyone.is_none() && !overrides.is_empty();
-        let ((due_at, unlock_at, lock_at), _dates_present) =
-            course_date.or(everyone).unwrap_or(((None, None, None), [true; 3]));
-        let replies_required = match m.get("repliesRequired") {
-            None | Some(Value::Null) => 1,
-            Some(Value::Number(n)) => n.as_i64().filter(|r| *r >= 1).ok_or(fb("graphql: checkpoints replies"))? as i32,
-            _ => return Err(fb("graphql: checkpoints replies")),
-        };
+        let (due_at, unlock_at, lock_at) = course_date.or(everyone).unwrap_or_default();
+        let replies = item["repliesRequired"].as_i64();
+        let replies_required = replies.unwrap_or(1) as i32;
+        // The updater propagates RecordInvalid out of the mutation's
+        // transaction. The creator rescues it inside the transaction.
+        if !creating && tag == REPLY_TO_ENTRY && !matches!(replies, Some(1..=10)) {
+            let error = |message: &str, code: &str| json!({
+                "field": "reply_to_entry_required_count",
+                "message": message,
+                "error_code": code
+            });
+            let mut errors = match replies {
+                None => vec![error("can't be blank", "blank"), error("is not a number", "not_a_number")],
+                Some(n) if n < 0 => vec![error("must be greater than or equal to 0", "greater_than_or_equal_to")],
+                Some(0) => vec![],
+                _ => vec![error("must be less than or equal to 10", "less_than_or_equal_to")],
+            };
+            if replies == Some(0) {
+                errors.push(error("must be greater than 0", "greater_than"));
+            }
+            return Err(Ok(req.call.error(crate::api::ApiError::Json(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "errors": errors }),
+            ))));
+        }
         out.push(CheckpointInput {
             tag,
-            points_possible,
+            points_possible: item["pointsPossible"].as_f64(),
             due_at,
             unlock_at,
             lock_at,
@@ -2034,10 +2099,6 @@ pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignme
             only_visible,
             overrides,
         });
-    }
-    let tags: Vec<&str> = out.iter().map(|c| c.tag).collect();
-    if tags.len() != 2 || !tags.contains(&REPLY_TO_TOPIC) || !tags.contains(&REPLY_TO_ENTRY) {
-        return Err(fb("graphql: checkpoints count"));
     }
     Ok(out)
 }

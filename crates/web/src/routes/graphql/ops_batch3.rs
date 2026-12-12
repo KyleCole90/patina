@@ -331,18 +331,11 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     if req.doc_hash == h.get_modules_student
         && (op.is_empty() || op == "GetModulesStudentQuery")
     {
-        return Some(get_modules_student(req).await);
+        return Some(get_modules(req, true).await);
     }
     None
 }
 
-fn parse_legacy_id(raw: &str) -> Option<i64> {
-    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-        raw.parse::<i64>().ok()
-    } else {
-        None
-    }
-}
 
 fn null_field(req: &GqlRequest, key: &str) -> Outcome {
     let mut data = Map::new();
@@ -358,8 +351,9 @@ async fn comment_bank_count(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let Some(user_id) = parse_legacy_id(&raw_id) else {
-        return null_field(req, "legacyNode");
+    let user_id = match super::helpers::legacy_node_id(req, &raw_id, "User").await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     // `UserType#comment_bank_items_connection` is `nil` for anyone but
     // `current_user`; `GraphQLNodeLoader` decides whether the node shows.
@@ -426,7 +420,7 @@ async fn lti_asset_processors(req: &GqlRequest, with_typename: bool) -> Outcome 
     let Some(raw_id) = var_id(&req.variables, "assignmentId") else {
         return required_variable(req, "assignmentId");
     };
-    let asgn_id = match super::helpers::root_id_arg(req, &raw_id, "Assignment", "assignment") {
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_id, "Assignment", "assignment").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -485,16 +479,8 @@ async fn lti_asset_processors(req: &GqlRequest, with_typename: bool) -> Outcome 
     let conn_val = if !enabled {
         Value::Null
     } else {
-        let nodes = asset_processor_nodes(pool, asgn.id, with_typename).await?;
-        let mut conn = Map::new();
-        conn.insert("nodes".into(), Value::Array(nodes));
-        if with_typename {
-            conn.insert(
-                "__typename".into(),
-                Value::String("LtiAssetProcessorConnection".into()),
-            );
-        }
-        Value::Object(conn)
+        let mut nodes = super::assets::processors(req, &[asgn.id], with_typename, false).await?;
+        super::assets::processor_connection(nodes.remove(&asgn.id), with_typename)
     };
 
     let mut a_obj = Map::new();
@@ -636,20 +622,7 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
             } else {
                 false
             };
-            let nq_anon = asgn
-                .settings
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| v.get("new_quizzes")?.get("anonymous_participants").cloned())
-                .is_some_and(|v| match v {
-                    Value::Bool(b) => b,
-                    Value::String(s) => !matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "" | "0" | "f" | "false" | "off"
-                    ),
-                    Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
-                    _ => false,
-                });
+            let nq_anon = super::helpers::anonymous_participants(asgn.settings.as_deref());
             let can_read_name = !(anonymize || nq_anon)
                 && (!asgn.anonymous_peer_reviews || can_view_all_grades);
             if !can_read_name {
@@ -678,70 +651,9 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     let conn_val = if !enabled || disc_blocked {
         Value::Null
     } else {
-        // `SubmissionLtiAssetReportsLoader#raw_asset_reports` (latest: false).
-        let rows = if gdb::assignment_has_lti_asset_processors(pool, asgn.id)
-            .await
-            .map_err(db_err)?
-        {
-            if canvas_db::graphql_reads::submission_in_group_assignment(pool, sub.id)
-                .await
-                .map_err(db_err)?
-            {
-                return Err(Fallback("graphql: group submission lti asset reports"));
-            }
-            canvas_db::graphql_reads::submission_asset_reports(pool, sub.id)
-                .await
-                .map_err(db_err)?
-        } else {
-            vec![]
-        };
-        if rows.iter().any(|r| r.discussion_entry_version_id.is_some()) {
-            return Err(Fallback("graphql: discussion lti asset reports"));
-        }
-        // Ordered by `lti_assets.created_at DESC` only: equal timestamps have no order.
-        let mut stamps = HashSet::new();
-        if rows.iter().any(|r| !stamps.insert(r.asset_created_at)) {
-            return Err(Fallback("graphql: lti asset reports created_at tie"));
-        }
-        let reports: Option<Vec<&canvas_db::graphql_reads::AssetReportRow>> = if is_grader {
-            Some(rows.iter().collect())
-        } else {
-            let visible: Vec<_> = rows.iter().filter(|r| r.visible_to_owner == Some(true)).collect();
-            let processed: Vec<_> = visible
-                .iter()
-                .copied()
-                .filter(|r| r.processing_progress.as_deref() == Some("Processed"))
-                .collect();
-            if !processed.is_empty() {
-                Some(processed)
-            } else if !visible.is_empty() {
-                Some(vec![])
-            } else {
-                None
-            }
-        };
-        match reports {
-            None => Value::Null,
-            Some(list) => {
-                let nodes: Vec<Value> = list.iter().map(|r| asset_report_json(r, with_typename)).collect();
-                let mut pi = Map::new();
-                pi.insert("hasNextPage".into(), Value::Bool(nodes.len() > 100));
-                if with_typename {
-                    pi.insert("__typename".into(), Value::String("PageInfo".into()));
-                }
-                let nodes: Vec<Value> = nodes.into_iter().take(100).collect();
-                let mut conn = Map::new();
-                conn.insert("nodes".into(), Value::Array(nodes));
-                conn.insert("pageInfo".into(), Value::Object(pi));
-                if with_typename {
-                    conn.insert(
-                        "__typename".into(),
-                        Value::String("LtiAssetReportConnection".into()),
-                    );
-                }
-                Value::Object(conn)
-            }
-        }
+        let rows = canvas_db::graphql_reads::lti_asset_reports_for_submissions(pool, &[sub.id], !is_grader)
+            .await.map_err(db_err)?;
+        super::assets::reports(rows.iter(), !is_grader, super::assets::View::SpeedGrader, with_typename)
     };
 
     let mut s_obj = Map::new();
@@ -758,12 +670,15 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
 // 29. GetModulesStudentQuery (read-only when progressions are up to date)
 // ============================================================================
 
-async fn get_modules_student(req: &GqlRequest) -> Outcome {
+/// Both module lists use the same visibility and progression loaders.
+/// The student document also selects statistics and progression detail.
+pub(super) async fn get_modules(req: &GqlRequest, student_fields: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_field(req, "legacyNode");
+    let course_id = match super::helpers::legacy_node_id(req, &raw_id, "Course").await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
@@ -804,13 +719,10 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     if !can_read {
         return null_field(req, "legacyNode");
     }
-    if let Some(uid) = req.viewer_id()
-        && gdb::has_observer_enrollments(pool, course.id, uid)
-            .await
-            .map_err(db_err)?
-    {
-        return Err(Fallback("graphql: GetModulesStudentQuery observer path"));
-    }
+    // Observer loaders read the selected student's saved data without
+    // evaluating progressions on their behalf. Visibility uses the viewer.
+    let observed = super::ops_modules::observed_module_student(req, course.id).await?;
+    let target = observed.or_else(|| req.viewer_id());
 
     let Some(course_row) = mdb::find_course(pool, course.id)
         .await
@@ -850,9 +762,31 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     );
     let mod_ids: Vec<i64> = page.edges.iter().map(|(_, m)| m.id).collect();
 
+    let tags = super::ops_modules::visible_module_tags(req, &facts, course.id, &mod_ids, is_admin).await?;
+    let mut visible_tag_ids_by_mod: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for tag in tags {
+        if let Some(mid) = tag.context_module_id {
+            visible_tag_ids_by_mod.entry(mid).or_default().insert(tag.id);
+        }
+    }
+
+    let mut override_ids = HashSet::new();
+    let mut stats_by_mod: HashMap<i64, (Option<NaiveDateTime>, i64)> = HashMap::new();
+    if !student_fields {
+        override_ids.extend(gdb::modules_with_active_overrides(pool, &mod_ids).await.map_err(db_err)?);
+    } else if let Some(uid) = target {
+        for r in gdb::student_module_submission_stats(pool, uid, &mod_ids, observed.is_some()).await.map_err(db_err)? {
+            let entry = stats_by_mod.entry(r.context_module_id).or_insert((None, 0));
+            entry.0 = entry.0.max(r.cached_due_date);
+            if mod_stat_is_missing(&r, now) {
+                entry.1 += 1;
+            }
+        }
+    }
+
     // Load progressions; for students evaluate any missing or outdated progression
     // matching `ModuleProgressionLoader` (`app/graphql/types/module_type.rb`).
-    let mut progs: HashMap<i64, mdb::ProgressionRow> = if let Some(uid) = req.viewer_id() {
+    let mut progs: HashMap<i64, mdb::ProgressionRow> = if let Some(uid) = target {
         mdb::progressions_for_user(pool, uid, &mod_ids)
             .await
             .map_err(db_err)?
@@ -863,7 +797,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
         HashMap::new()
     };
 
-    if is_student && let Some(uid) = req.viewer_id() {
+    if is_student && observed.is_none() && let Some(uid) = target {
         for (_, m) in &page.edges {
             if let Some(existing) = progs.get(&m.id).cloned() {
                 if crate::routes::modules::progression_is_outdated(&existing, m, now) {
@@ -893,65 +827,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
         }
     }
 
-    // Load visible tags for counts and completion requirements
-    let tags = gdb::module_content_tags(pool, &mod_ids)
-        .await
-        .map_err(db_err)?;
-    let mut visible_tag_ids_by_mod: HashMap<i64, HashSet<i64>> = HashMap::new();
-    let mut visible_count_by_mod: HashMap<i64, usize> = HashMap::new();
-    let mut has_graded_items = false;
-    for t in &tags {
-        if !is_admin && t.workflow_state != "active" {
-            continue;
-        }
-        if matches!(
-            t.content_type.as_deref(),
-            Some("Assignment" | "DiscussionTopic" | "Quizzes::Quiz")
-        ) {
-            has_graded_items = true;
-        }
-        if let Some(mid) = t.context_module_id {
-            visible_tag_ids_by_mod.entry(mid).or_default().insert(t.id);
-            *visible_count_by_mod.entry(mid).or_insert(0) += 1;
-        }
-    }
-
-    // Check if any module item has unpublished content or overrides for student visibility;
-    // also load submissionStatistics per module.
-    let mut stats_by_mod: HashMap<i64, (Option<NaiveDateTime>, i64)> = HashMap::new();
-    if has_graded_items && let Some(uid) = req.viewer_id() {
-        // Fall back if any assignment has sub_assignments (discussion checkpoints) or student visibility differs
-        let sub_rows = gdb::student_module_submission_stats(pool, uid, &mod_ids)
-            .await
-            .map_err(db_err)?;
-        if sub_rows.iter().any(|r| r.has_sub_assignments || r.only_visible_to_overrides) {
-            return Err(Fallback("graphql: module stats checkpoints or overrides"));
-        }
-        for r in sub_rows {
-            let entry = stats_by_mod.entry(r.context_module_id).or_insert((None, 0));
-            if let Some(due) = r.cached_due_date {
-                entry.0 = Some(match entry.0 {
-                    Some(prev) => prev.max(due),
-                    None => due,
-                });
-            }
-            if mod_stat_is_missing(&r, now) {
-                entry.1 += 1;
-            }
-        }
-    }
-
-    // For student visibility, if there are non-subheader items whose underlying content could be unpublished,
-    // verify none are unpublished/override-only.
-    if !is_admin && !tags.is_empty() {
-        let has_hidden = gdb::module_tags_have_hidden_content(pool, &mod_ids)
-            .await
-            .map_err(db_err)?;
-        if has_hidden {
-            return Err(Fallback("graphql: student module has hidden content items"));
-        }
-    }
-
+    let mut errors = Vec::new();
     let mut edges = Vec::with_capacity(page.edges.len());
     for (idx, m) in page.edges {
         let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
@@ -994,10 +870,16 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
             .collect();
 
         let prog_val = match progs.get(&m.id) {
+            Some(p) if !student_fields => json!({
+                "id": encode_relay_id("ModuleProgression", p.id),
+                "_id": p.id.to_string(),
+                "collapsed": p.collapsed,
+            }),
             Some(p) => {
-                // Parse requirements_met / incomplete_requirements via modules_rows helper
-                let met_vals = parse_prog_reqs(p.requirements_met.as_deref())?;
-                let inc_vals = parse_prog_reqs(p.incomplete_requirements.as_deref())?;
+                let met_vals = parse_prog_reqs(req, edges.len(), "requirementsMet", "requirements_met",
+                    p.requirements_met.as_deref(), &mut errors)?;
+                let inc_vals = parse_prog_reqs(req, edges.len(), "incompleteRequirements", "incomplete_requirements",
+                    p.incomplete_requirements.as_deref(), &mut errors)?;
                 let mut pm = Map::new();
                 pm.insert(
                     "id".into(),
@@ -1032,8 +914,8 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
                         .map(|v| Value::Number(v.into()))
                         .unwrap_or(Value::Null),
                 );
-                pm.insert("requirementsMet".into(), Value::Array(met_vals));
-                pm.insert("incompleteRequirements".into(), Value::Array(inc_vals));
+                pm.insert("requirementsMet".into(), met_vals);
+                pm.insert("incompleteRequirements".into(), inc_vals);
                 Value::Object(pm)
             }
             None => Value::Null,
@@ -1049,7 +931,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
         );
         stats.insert("missingAssignmentCount".into(), json!(missing_cnt));
 
-        let items_count = *visible_count_by_mod.get(&m.id).unwrap_or(&0) as i64;
+        let items_count = visible_set.map_or(0, HashSet::len);
         let mut n = Map::new();
         n.insert("id".into(), Value::String(encode_relay_id("Module", m.id)));
         n.insert("_id".into(), Value::String(m.id.to_string()));
@@ -1057,6 +939,9 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
             "name".into(),
             m.name.clone().map(Value::String).unwrap_or(Value::Null),
         );
+        if !student_fields {
+            n.insert("moduleItemsTotalCount".into(), json!(items_count));
+        }
         n.insert(
             "position".into(),
             m.position
@@ -1077,11 +962,16 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
                 .map(Value::Bool)
                 .unwrap_or(Value::Null),
         );
+        if !student_fields {
+            n.insert("hasActiveOverrides".into(), json!(override_ids.contains(&m.id)));
+        }
         n.insert("prerequisites".into(), Value::Array(prereq_vals));
         n.insert("completionRequirements".into(), Value::Array(req_vals));
         n.insert("progression".into(), prog_val);
-        n.insert("submissionStatistics".into(), Value::Object(stats));
-        n.insert("moduleItemsTotalCount".into(), json!(items_count));
+        if student_fields {
+            n.insert("submissionStatistics".into(), Value::Object(stats));
+            n.insert("moduleItemsTotalCount".into(), json!(items_count));
+        }
 
         let mut e = Map::new();
         e.insert("cursor".into(), Value::String(encode_cursor(idx)));
@@ -1103,25 +993,29 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     cobj.insert("modulesConnection".into(), Value::Object(conn));
     let mut data = Map::new();
     data.insert("legacyNode".into(), Value::Object(cobj));
-    Ok(req.call.json(data_response(data)))
+    if errors.is_empty() {
+        Ok(req.call.json(data_response(data)))
+    } else {
+        Ok(req.call.json(json!({"errors": errors, "data": data})))
+    }
 }
 
-fn parse_prog_reqs(raw: Option<&str>) -> Result<Vec<Value>, Fallback> {
-    let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
-        return Ok(vec![]);
-    };
-    let val = crate::api::raised::yaml(text)?;
-    let items = match val {
-        canvas_core::yaml::Value::Nil => return Ok(vec![]),
-        canvas_core::yaml::Value::Array(arr) => arr,
-        _ => return Err(Fallback("graphql: progression requirements shape")),
-    };
+fn parse_prog_reqs(
+    req: &GqlRequest,
+    edge: usize,
+    field: &str,
+    column: &str,
+    raw: Option<&str>,
+    errors: &mut Vec<Value>,
+) -> Result<Value, Fallback> {
+    let items = crate::api::raised::yaml_array(column, raw)?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let pairs = match item {
             canvas_core::yaml::Value::Hash(p)
             | canvas_core::yaml::Value::HashWithIndifferentAccess(p) => p,
-            _ => return Err(Fallback("graphql: progression requirement entry shape")),
+            // ModuleProgressionType maps legacy scalar entries to a nil id.
+            _ => vec![],
         };
         let mut id_val: Option<String> = None;
         let mut min_pct: Option<f64> = None;
@@ -1173,11 +1067,22 @@ fn parse_prog_reqs(raw: Option<&str>) -> Result<Vec<Value>, Fallback> {
                 _ => {}
             }
         }
+        let (Some(id), Some(kind)) = (&id_val, &kind) else {
+            // Both fields are non-null. GraphQL bubbles the error through
+            // the list's non-null elements to the nullable list itself.
+            let leaf = if id_val.is_none() { "id" } else { "type" };
+            let path = ["legacyNode", "modulesConnection", "edges", "node", "progression", field, leaf];
+            let doc = req.incoming_query.as_deref().unwrap_or(&req.raw_query);
+            let (line, column) = super::helpers::field_path_pos(doc, &path).unwrap_or((1, 1));
+            errors.push(json!({
+                "message": format!("Cannot return null for non-nullable field Requirement.{leaf}"),
+                "locations": [{"line": line, "column": column}],
+                "path": ["legacyNode", "modulesConnection", "edges", edge, "node", "progression", field, out.len(), leaf],
+            }));
+            return Ok(Value::Null);
+        };
         let mut rm = Map::new();
-        rm.insert(
-            "id".into(),
-            Value::String(id_val.ok_or(Fallback("graphql: prog req missing id"))?),
-        );
+        rm.insert("id".into(), json!(id));
         rm.insert(
             "minPercentage".into(),
             min_pct
@@ -1199,10 +1104,10 @@ fn parse_prog_reqs(raw: Option<&str>) -> Result<Vec<Value>, Fallback> {
                 .map(Value::Number)
                 .unwrap_or(Value::Null),
         );
-        rm.insert("type".into(), Value::String(kind.unwrap_or_default()));
+        rm.insert("type".into(), json!(kind));
         out.push(Value::Object(rm));
     }
-    Ok(out)
+    Ok(Value::Array(out))
 }
 
 fn mod_stat_is_missing(s: &gdb::ModuleSubmissionStatRow, now: NaiveDateTime) -> bool {
@@ -1235,122 +1140,4 @@ fn mod_stat_is_missing(s: &gdb::ModuleSubmissionStatRow, now: NaiveDateTime) -> 
     let st = s.assignment_submission_types.as_deref().unwrap_or("");
     let types: Vec<&str> = st.split(',').map(str::trim).filter(|x| !x.is_empty()).collect();
     !types.is_empty() && !types.iter().all(|x| matches!(*x, "none" | "not_graded" | "on_paper"))
-}
-
-/// `assignment.lti_asset_processors` (`LtiAssetProcessorType`). The association
-/// has no ORDER BY, so only zero or one processor is served.
-async fn asset_processor_nodes(pool: &canvas_db::PgPool, assignment_id: i64, with_typename: bool) -> Result<Vec<Value>, Fallback> {
-    use crate::routes::lti::settings as lti_settings;
-    let procs = canvas_db::graphql_reads::active_asset_processors(pool, assignment_id)
-        .await
-        .map_err(db_err)?;
-    if procs.len() > 1 {
-        return Err(Fallback("graphql: several lti asset processors"));
-    }
-    let mut out = Vec::new();
-    for (id, title, icon, tool_id) in procs {
-        if canvas_db::graphql_reads::assignment_is_discussion(pool, assignment_id)
-            .await
-            .map_err(db_err)?
-        {
-            return Err(Fallback("graphql: discussion lti asset processor"));
-        }
-        let tool_id = tool_id.ok_or(Fallback("graphql: asset processor without tool"))?;
-        let tool = canvas_db::lti_rows::find_external_tool(pool, tool_id)
-            .await
-            .map_err(db_err)?
-            .ok_or(Fallback("graphql: asset processor tool missing"))?;
-        if tool.settings.as_deref().is_some_and(|s| s.contains("environments")) {
-            return Err(Fallback("graphql: asset processor tool environment overrides"));
-        }
-        let settings = lti_settings::parse_settings(tool.settings.as_deref())?;
-        let placement = "ActivityAssetProcessor";
-        // `icon_url`: `icon["url"].presence`
-        let icon_url = icon
-            .as_deref()
-            .and_then(|i| serde_json::from_str::<Value>(i).ok())
-            .and_then(|v| v.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
-        let icon_val = match icon_url {
-            Some(u) => Value::String(u),
-            None => lti_settings::extension_setting_prop(&tool, &settings, placement, "icon_url"),
-        };
-        let mut et = Map::new();
-        et.insert("_id".into(), Value::String(tool.id.to_string()));
-        et.insert("name".into(), Value::String(tool.name.clone()));
-        et.insert(
-            "labelFor".into(),
-            Value::String(lti_settings::label_for(&tool, &settings, Some(placement), "en")),
-        );
-        if with_typename {
-            et.insert("__typename".into(), Value::String("ExternalTool".into()));
-        }
-        let mut m = Map::new();
-        m.insert("_id".into(), Value::String(id.to_string()));
-        m.insert("title".into(), title.map(Value::String).unwrap_or(Value::Null));
-        m.insert("iconOrToolIconUrl".into(), icon_val);
-        m.insert("externalTool".into(), Value::Object(et));
-        if with_typename {
-            m.insert("__typename".into(), Value::String("LtiAssetProcessor".into()));
-        }
-        out.push(Value::Object(m));
-    }
-    Ok(out)
-}
-
-const REPORT_PROGRESSES: &[&str] =
-    &["Processed", "Processing", "Pending", "PendingManual", "Failed", "NotProcessed", "NotReady"];
-
-/// `LtiAssetReportType` for the `LtiAssetReportCommonFields` fragment.
-fn asset_report_json(r: &canvas_db::graphql_reads::AssetReportRow, with_typename: bool) -> Value {
-    let progress = r.processing_progress.as_deref().unwrap_or_default();
-    let opt = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
-    let mut asset = Map::new();
-    asset.insert("attachmentId".into(), r.attachment_id.map(|a| Value::String(a.to_string())).unwrap_or(Value::Null));
-    asset.insert("submissionAttempt".into(), r.submission_attempt.map(|a| json!(a)).unwrap_or(Value::Null));
-    asset.insert("discussionEntryVersion".into(), Value::Null);
-    if with_typename {
-        asset.insert("__typename".into(), Value::String("LtiAsset".into()));
-    }
-    let truncated = match r.result.as_deref() {
-        Some(res) if !res.trim().is_empty() && res.chars().count() > 16 => {
-            Value::String(format!("{}\u{2026}", res.chars().take(15).collect::<String>()))
-        }
-        _ => Value::Null,
-    };
-    let mut m = Map::new();
-    m.insert("_id".into(), Value::String(r.id.to_string()));
-    m.insert("comment".into(), opt(&r.comment));
-    m.insert("errorCode".into(), opt(&r.error_code));
-    m.insert("indicationAlt".into(), opt(&r.indication_alt));
-    m.insert("indicationColor".into(), opt(&r.indication_color));
-    m.insert(
-        "launchUrlPath".into(),
-        if progress == "Processed" {
-            Value::String(format!("/asset_processors/{}/reports/{}/launch", r.processor_id, r.id))
-        } else {
-            Value::Null
-        },
-    );
-    m.insert("priority".into(), json!(r.priority));
-    m.insert(
-        "processingProgress".into(),
-        Value::String(if REPORT_PROGRESSES.contains(&progress) { progress } else { "NotReady" }.into()),
-    );
-    m.insert("processorId".into(), Value::String(r.processor_id.to_string()));
-    m.insert(
-        "resubmitAvailable".into(),
-        Value::Bool(
-            progress == "PendingManual"
-                || (progress == "Failed"
-                    && matches!(r.error_code.as_deref(), Some("EULA_NOT_ACCEPTED" | "DOWNLOAD_FAILED"))),
-        ),
-    );
-    m.insert("result".into(), opt(&r.result));
-    m.insert("resultTruncated".into(), truncated);
-    m.insert("title".into(), opt(&r.title));
-    m.insert("asset".into(), Value::Object(asset));
-    if with_typename {
-        m.insert("__typename".into(), Value::String("LtiAssetReport".into()));
-    }
-    Value::Object(m)
 }

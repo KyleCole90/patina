@@ -395,6 +395,7 @@ pub async fn module_item_assignments(
 #[derive(Clone, Debug, FromRow)]
 pub struct ModuleItemPageRow {
     pub id: i64,
+    pub assignment_id: Option<i64>,
     pub title: Option<String>,
     pub workflow_state: String,
     pub front_page: bool,
@@ -409,7 +410,7 @@ pub async fn module_item_pages(
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT wp.id, wp.title, wp.workflow_state,
+        "SELECT wp.id, wp.assignment_id, wp.title, wp.workflow_state,
                 EXISTS (
                   SELECT 1 FROM wikis w
                   WHERE w.id = wp.wiki_id AND w.front_page_url = wp.url
@@ -692,26 +693,39 @@ pub async fn course_files(
     pool: &PgPool,
     course_id: i64,
     search_like: Option<&str>,
+    visible_to: Option<i64>,
 ) -> Result<Vec<FileRow>, sqlx::Error> {
     let mut sql = String::from(
-        "SELECT a.id, a.display_name, a.content_type, a.size,
-                COALESCE(a.locked, false) AS locked,
-                a.file_state, a.workflow_state, a.folder_id,
+        "SELECT attachments.id, attachments.display_name, attachments.content_type, attachments.size,
+                COALESCE(attachments.locked, false) AS locked,
+                attachments.file_state, attachments.workflow_state, attachments.folder_id,
                 f.name AS folder_name, f.full_name AS folder_full_name,
-                a.visibility_level AS visibility, a.user_id, a.lock_at, a.unlock_at
-         FROM attachments a
-         LEFT JOIN folders f ON f.id = a.folder_id
-         WHERE a.context_type = 'Course' AND a.context_id = $1
-           AND a.workflow_state <> 'deleted'",
+                attachments.visibility_level AS visibility, attachments.user_id, attachments.lock_at, attachments.unlock_at
+         FROM attachments
+         LEFT JOIN folders f ON f.id = attachments.folder_id
+         WHERE attachments.context_type = 'Course' AND attachments.context_id = $1
+           AND attachments.workflow_state <> 'deleted'",
     );
     if search_like.is_some() {
-        sql.push_str(" AND LOWER(COALESCE(a.display_name, '')) LIKE LOWER($2) ESCAPE '\\'");
+        sql.push_str(" AND LOWER(COALESCE(attachments.display_name, '')) LIKE LOWER($2) ESCAPE '\\'");
     }
-    sql.push_str(" ORDER BY a.id ASC");
+    if visible_to.is_some() {
+        // FilesConnectionInterface filters on attachments.visibility.
+        // On schemas without that column
+        // Postgres raises UndefinedColumn just as in the Rails resolver.
+        let param = if search_like.is_some() { "$3" } else { "$2" };
+        sql.push_str(" AND (attachments.visibility IN ('public','institution','course') OR attachments.user_id = ");
+        sql.push_str(param);
+        sql.push(')');
+    }
+    sql.push_str(" ORDER BY attachments.id ASC");
 
     let mut q = sqlx::query_as::<_, FileRow>(&sql).bind(course_id);
     if let Some(pat) = search_like {
         q = q.bind(pat);
+    }
+    if let Some(uid) = visible_to {
+        q = q.bind(uid);
     }
     q.fetch_all(pool).await
 }
@@ -1200,25 +1214,6 @@ pub async fn touch_course(
     Ok(())
 }
 
-pub async fn module_tags_with_could_be_locked(
-    conn: &mut PgConnection,
-    tag_ids: &[i64],
-) -> Result<bool, sqlx::Error> {
-    // Check if any moved tag references an assignment/quiz/page/discussion/attachment
-    // whose `could_be_locked` might need recomputation (if the target module has prereqs or unlock_at).
-    let exists: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM content_tags ct
-         INNER JOIN context_modules cm ON cm.id = ct.context_module_id
-         WHERE ct.id = ANY($1)
-           AND (cm.unlock_at IS NOT NULL OR cm.prerequisites IS NOT NULL AND cm.prerequisites <> '' AND cm.prerequisites <> '--- []\n')
-         LIMIT 1",
-    )
-    .bind(tag_ids)
-    .fetch_optional(conn)
-    .await?;
-    Ok(exists.is_some())
-}
-
 /// Escapes `%`, `_`, `\` for a SQL `LIKE ... ESCAPE '\'` substring match.
 pub fn wildcard_like(term: &str) -> String {
     let mut out = String::with_capacity(term.len() + 2);
@@ -1478,10 +1473,10 @@ pub struct StudentModuleSubmissionRow {
 
 pub async fn student_submissions_for_assignments(
     pool: &PgPool,
-    user_id: i64,
+    user_ids: &[i64],
     assignment_ids: &[i64],
 ) -> Result<Vec<StudentModuleSubmissionRow>, sqlx::Error> {
-    if assignment_ids.is_empty() {
+    if user_ids.is_empty() || assignment_ids.is_empty() {
         return Ok(vec![]);
     }
     sqlx::query_as(
@@ -1499,12 +1494,12 @@ pub async fn student_submissions_for_assignments(
                 )) AS assignment_quiz_lti
          FROM submissions s
          INNER JOIN assignments a ON a.id = s.assignment_id
-         WHERE s.user_id = $1
+         WHERE s.user_id = ANY($1)
            AND s.assignment_id = ANY($2)
            AND s.workflow_state IN ('submitted', 'pending_review', 'graded', 'unsubmitted')
-         ORDER BY s.id ASC",
+         ORDER BY s.user_id, s.id",
     )
-    .bind(user_id)
+    .bind(user_ids)
     .bind(assignment_ids)
     .fetch_all(pool)
     .await
@@ -1739,20 +1734,33 @@ pub struct ModuleSubmissionStatRow {
     pub submitted_at: Option<NaiveDateTime>,
     pub assignment_submission_types: Option<String>,
     pub assignment_quiz_lti: bool,
-    pub has_sub_assignments: bool,
-    pub only_visible_to_overrides: bool,
 }
 
+/// ModuleStatisticsLoader goes through User#submissions (active).
+/// ObserverModuleStatisticsLoader queries Submission directly.
 pub async fn student_module_submission_stats(
     pool: &PgPool,
     user_id: i64,
     module_ids: &[i64],
+    observer: bool,
 ) -> Result<Vec<ModuleSubmissionStatRow>, sqlx::Error> {
     if module_ids.is_empty() {
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT ct.context_module_id,
+        "WITH module_assignments AS (
+           SELECT DISTINCT ct.context_module_id,
+             CASE ct.content_type
+               WHEN 'Assignment' THEN ct.content_id
+               WHEN 'DiscussionTopic' THEN dt.assignment_id
+               WHEN 'Quizzes::Quiz' THEN q.assignment_id
+             END AS assignment_id
+           FROM content_tags ct
+           LEFT JOIN discussion_topics dt ON ct.content_type = 'DiscussionTopic' AND dt.id = ct.content_id
+           LEFT JOIN quizzes q ON ct.content_type = 'Quizzes::Quiz' AND q.id = ct.content_id
+           WHERE ct.context_module_id = ANY($2) AND ct.workflow_state <> 'deleted'
+         )
+         SELECT ma.context_module_id,
                 s.cached_due_date, s.excused, s.custom_grade_status_id,
                 s.grader_id, s.late_policy_status, s.submitted_at,
                 a.submission_types AS assignment_submission_types,
@@ -1763,59 +1771,37 @@ pub async fn student_module_submission_stats(
                     AND ct_ext.context_id = a.id
                     AND ct_ext.content_type = 'ContextExternalTool'
                     AND cet.tool_id = 'Quizzes 2'
-                )) AS assignment_quiz_lti,
-                COALESCE(a.has_sub_assignments, false) AS has_sub_assignments,
-                COALESCE(a.only_visible_to_overrides, false) AS only_visible_to_overrides
-         FROM content_tags ct
-         LEFT JOIN discussion_topics dt ON ct.content_type = 'DiscussionTopic' AND dt.id = ct.content_id
-         LEFT JOIN quizzes q ON ct.content_type = 'Quizzes::Quiz' AND q.id = ct.content_id
-         INNER JOIN assignments a ON a.id = CASE
-           WHEN ct.content_type = 'Assignment' THEN ct.content_id
-           WHEN ct.content_type = 'DiscussionTopic' THEN dt.assignment_id
-           WHEN ct.content_type = 'Quizzes::Quiz' THEN q.assignment_id
-           ELSE NULL
-         END
+                )) AS assignment_quiz_lti
+         FROM module_assignments ma
+         INNER JOIN assignments a ON (a.id = ma.assignment_id AND NOT a.has_sub_assignments)
+                                   OR a.parent_assignment_id = ma.assignment_id
          INNER JOIN submissions s ON s.assignment_id = a.id AND s.user_id = $1
-         WHERE ct.context_module_id = ANY($2)
-           AND ct.tag_type = 'context_module'
-           AND ct.workflow_state <> 'deleted'
-           AND a.workflow_state = 'published'",
+         WHERE a.workflow_state = 'published' AND ($3 OR s.workflow_state <> 'deleted')",
     )
     .bind(user_id)
     .bind(module_ids)
+    .bind(observer)
     .fetch_all(pool)
     .await
 }
 
-pub async fn module_tags_have_hidden_content(
-    pool: &PgPool,
-    module_ids: &[i64],
-) -> Result<bool, sqlx::Error> {
-    if module_ids.is_empty() {
-        return Ok(false);
-    }
-    let exists: Option<i32> = sqlx::query_scalar(
-        "SELECT 1
-         FROM content_tags ct
-         LEFT JOIN assignments a ON ct.content_type = 'Assignment' AND a.id = ct.content_id
-         LEFT JOIN wiki_pages wp ON ct.content_type = 'WikiPage' AND wp.id = ct.content_id
-         LEFT JOIN discussion_topics dt ON ct.content_type = 'DiscussionTopic' AND dt.id = ct.content_id
-         LEFT JOIN quizzes q ON ct.content_type = 'Quizzes::Quiz' AND q.id = ct.content_id
-         LEFT JOIN attachments att ON ct.content_type = 'Attachment' AND att.id = ct.content_id
-         WHERE ct.context_module_id = ANY($1)
-           AND ct.tag_type = 'context_module'
-           AND ct.workflow_state = 'active'
-           AND (
-             (ct.content_type = 'Assignment' AND (a.id IS NULL OR a.workflow_state <> 'published' OR COALESCE(a.only_visible_to_overrides, false)))
-             OR (ct.content_type = 'WikiPage' AND (wp.id IS NULL OR wp.workflow_state <> 'active' OR COALESCE(wp.only_visible_to_overrides, false)))
-             OR (ct.content_type = 'DiscussionTopic' AND (dt.id IS NULL OR dt.workflow_state <> 'active' OR COALESCE(dt.only_visible_to_overrides, false)))
-             OR (ct.content_type = 'Quizzes::Quiz' AND (q.id IS NULL OR q.workflow_state <> 'available' OR COALESCE(q.only_visible_to_overrides, false)))
-             OR (ct.content_type = 'Attachment' AND (att.id IS NULL OR att.workflow_state = 'deleted' OR COALESCE(att.locked, false) OR COALESCE(att.only_visible_to_overrides, false)))
-           )
-         LIMIT 1",
-    )
-    .bind(module_ids)
-    .fetch_optional(pool)
-    .await?;
-    Ok(exists.is_some())
+/// Loaders::IDLoader can cast its WHERE id differently from its batch
+/// key. Only that uncommon path needs a separate existence query.
+pub async fn cast_id_exists(pool: &PgPool, kind: &str, id: i64) -> Result<bool, sqlx::Error> {
+    let query = match kind {
+        "Account" => "SELECT EXISTS (SELECT FROM public.accounts WHERE id = $1)",
+        "Assignment" => "SELECT EXISTS (SELECT FROM public.assignments WHERE id = $1)",
+        "Conversation" => "SELECT EXISTS (SELECT FROM public.conversations WHERE id = $1)",
+        "Course" => "SELECT EXISTS (SELECT FROM public.courses WHERE id = $1)",
+        "Discussion" => "SELECT EXISTS (SELECT FROM public.discussion_topics WHERE id = $1)",
+        "LearningOutcomeGroup" => "SELECT EXISTS (SELECT FROM public.learning_outcome_groups WHERE id = $1)",
+        "Module" => "SELECT EXISTS (SELECT FROM public.context_modules WHERE id = $1)",
+        "Rubric" => "SELECT EXISTS (SELECT FROM public.rubrics WHERE id = $1)",
+        "Submission" => "SELECT EXISTS (SELECT FROM public.submissions WHERE id = $1)",
+        "User" => "SELECT EXISTS (SELECT FROM public.users WHERE id = $1)",
+        // A dynamic node type outside the outcome query's fragments is
+        // handled by the resolver's node-type check.
+        _ => return Ok(false),
+    };
+    sqlx::query_scalar(query).bind(id).fetch_one(pool).await
 }

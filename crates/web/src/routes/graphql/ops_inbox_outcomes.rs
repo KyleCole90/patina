@@ -9,11 +9,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use canvas_core::yaml::{self, Value as Yaml};
+use canvas_core::yaml::Value as Yaml;
+use super::ops_grading::{ParsedRubricCriterion, rubric_criteria};
 use canvas_db::PgPool;
 use canvas_db::graphql_inbox_outcomes as gio;
 use canvas_db::inbox_store::{
-    self, AccountBrief, ConversationParticipantRow, ConversationRow, ConversationScope,
+    self, AccountBrief, ConversationRow, ConversationScope,
     FilterMode, UserBrief,
 };
 use canvas_db::outcomes_rubrics_rows::{self as or_db, LearningOutcomeGroupRow};
@@ -2849,7 +2850,7 @@ async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userID") else {
         return required_variable(req, "userID");
     };
-    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id) {
+    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -3111,19 +3112,22 @@ pub(super) async fn build_message_nodes(
     apollo: bool,
 ) -> Result<Vec<Value>, Fallback> {
     let msg_ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
-    if messages.iter().any(|m| {
-        m.media_comment_id.as_deref().is_some_and(|s| !s.is_empty())
-            || m.has_media_objects == Some(true)
-            || m.has_attachments == Some(true)
-    }) {
-        return Err(Fallback("graphql: conversation message with attachments or media"));
+    // MediaObjectLoader indexes only current media ids. Cached flags may
+    // still be set after the media object or attachment has gone away.
+    let media_ids: Vec<_> = messages.iter().filter_map(|m| m.media_comment_id.clone()).collect();
+    if !canvas_db::graphql_grading::media_objects_by_media_ids(pool, &media_ids)
+        .await.map_err(super::raised::db_err)?.is_empty()
+    {
+        let settings = canvas_db::graphql_w12_inbox::kaltura_plugin_settings(pool)
+            .await.map_err(super::raised::db_err)?;
+        if super::ops_w12_inbox::kaltura_has_partner(settings.as_deref()) {
+            return Err(Fallback("graphql: conversation mediaSources from Kaltura"));
+        }
+        return Err(Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()));
     }
     let with_att = gio::messages_with_attachment_associations(pool, &msg_ids)
         .await
         .map_err(super::raised::db_err)?;
-    if !with_att.is_empty() {
-        return Err(Fallback("graphql: conversation message attachment_associations"));
-    }
 
     let cmp_rows = gio::message_participant_user_ids(pool, &msg_ids)
         .await
@@ -3160,7 +3164,12 @@ pub(super) async fn build_message_nodes(
             "body".into(),
             Value::String(m.body.clone().unwrap_or_default()),
         );
-        mm.insert("attachments".into(), Value::Array(vec![]));
+        let attachments = if with_att.contains(&m.id) {
+            super::ops_w12_inbox::message_attachments(req, m.id, root.id, apollo).await?
+        } else {
+            Vec::new()
+        };
+        mm.insert("attachments".into(), Value::Array(attachments));
         let author_v = match m.author_id.and_then(|aid| user_map.get(&aid)) {
             Some(u) => inbox_user_json(req, u, origin, root, can_add_pronouns, apollo).await?,
             None => Value::Null,
@@ -3195,7 +3204,7 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_conv_id) = var_id(&req.variables, "conversationID") else {
         return required_variable(req, "conversationID");
     };
-    let conv_id = match super::helpers::legacy_node_id(req, &raw_conv_id) {
+    let conv_id = match super::helpers::legacy_node_id(req, &raw_conv_id, "Conversation").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -3316,11 +3325,11 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
         "conversationParticipantsConnection".into(),
         Value::Object(parts_conn),
     );
+    add_typename(&mut cm, apollo, "Conversation");
     cm.insert(
         "conversationMessagesConnection".into(),
         Value::Object(msgs_conn),
     );
-    add_typename(&mut cm, apollo, "Conversation");
 
     let mut data = Map::new();
     data.insert("legacyNode".into(), Value::Object(cm));
@@ -3365,28 +3374,10 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
         _ => None,
     };
 
-    // an `ISO8601DateTime` already: parse RFC 3339 or fall back to UTC zone_parse
-    let created_before: Option<NaiveDateTime> = match var_str(&req.variables, "createdBefore") {
-        Some(s) => Some(
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.naive_utc())
-                .ok()
-                .or_else(|| {
-                    crate::time_parse::zone_parse(
-                        &crate::routes::calendar::tz::CalTz::utc(),
-                        s,
-                        req.call.ctx.clock.now_naive(),
-                    )
-                    .ok()
-                    .flatten()
-                })
-                .ok_or(Fallback("graphql: ReplyConversationQuery createdBefore form"))?,
-        ),
-        None => None,
-    };
+    let created_before = super::helpers::date_time_input(req.variables.get("createdBefore"));
 
     // variables are coerced before `legacyNode` resolves
-    let conv_id = match super::helpers::legacy_node_id(req, &raw_conv_id) {
+    let conv_id = match super::helpers::legacy_node_id(req, &raw_conv_id, "Conversation").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -3495,8 +3486,7 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
     let mut data = Map::new();
     data.insert("legacyNode".into(), Value::Object(cm));
     if let Some(raw) = participants_invalid {
-        let err = super::helpers::invalid_input_error(&req.raw_query, &["legacyNode", "conversationMessagesConnection"], &raw)
-            .ok_or(Fallback("graphql: id argument position"))?;
+        let err = super::helpers::invalid_input_error(&req.raw_query, &["legacyNode", "conversationMessagesConnection"], &raw);
         return Ok(req.call.json(json!({ "errors": [err], "data": Value::Object(data) })));
     }
     Ok(req.call.json(data_response(data)))
@@ -3547,18 +3537,7 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
     // `Boolean`s, already coerced
     let starred = var_bool(&req.variables, "starred");
     let subscribed = var_bool(&req.variables, "subscribed");
-    let workflow_state = match req.variables.get("workflowState") {
-        Some(Value::String(s)) => {
-            if !matches!(s.as_str(), "read" | "unread" | "archived") {
-                return Err(Fallback(
-                    "graphql: UpdateConversationParticipants invalid workflowState",
-                ));
-            }
-            Some(s.as_str())
-        }
-        // a `String`, already coerced
-        _ => None,
-    };
+    let workflow_state = var_str(&req.variables, "workflowState");
 
     let pool = req.call.ctx.app.db.default_pool();
     let found_convs = inbox_store::find_conversations(pool, &conv_ids)
@@ -3616,34 +3595,17 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
     }
 
     let now = req.call.ctx.clock.now_naive();
-    let mut updated_cps: Vec<ConversationParticipantRow> = Vec::with_capacity(cps.len());
+    let mut changes = Vec::with_capacity(cps.len());
     for mut cp in cps {
         let old_ws = cp.workflow_state.clone();
-        if let Some(ws) = workflow_state {
-            cp.workflow_state = ws.to_string();
-        }
-        if let Some(st) = starred {
-            cp.label = if st { Some("starred".into()) } else { None };
-        }
-        if let Some(sub_val) = subscribed {
-            let is_private = conv_is_private.get(&cp.conversation_id).copied().unwrap_or(false);
-            if !is_private {
-                let was_sub = cp.subscribed.unwrap_or(false);
-                if sub_val != was_sub {
-                    if sub_val {
-                        // Subscribing from unsubscribed triggers `update_cached_data` in Rails.
-                        return Err(Fallback(
-                            "graphql: UpdateConversationParticipants resubscribe",
-                        ));
-                    } else {
-                        cp.subscribed = Some(false);
-                        if cp.workflow_state == "unread" {
-                            cp.workflow_state = "read".into();
-                        }
-                    }
-                }
-            }
-        }
+        let private = conv_is_private.get(&cp.conversation_id).copied().unwrap_or(false);
+        crate::routes::inbox::conversations::apply_participant_update(
+            pool, &mut cp, private, subscribed, workflow_state, starred,
+        ).await?;
+        changes.push((cp, old_ws));
+    }
+    let mut updated_cps = Vec::with_capacity(changes.len());
+    for (cp, old_ws) in changes {
         let saved = inbox_store::save_participant(pool, &cp, now)
             .await
             .map_err(crate::api::Fallback::after_write)?;
@@ -3695,7 +3657,7 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
                 can_add_pronouns,
                 apollo,
             )
-            .await?);
+            .await.map_err(Fallback::after_write)?);
         }
         payload.insert("conversationParticipants".into(), Value::Array(nodes));
     }
@@ -3722,7 +3684,7 @@ async fn get_user_inbox_labels(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userID") else {
         return required_variable(req, "userID");
     };
-    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id) {
+    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -3734,23 +3696,47 @@ async fn get_user_inbox_labels(req: &GqlRequest, apollo: bool) -> Outcome {
     let prefs_raw = or_db::user_preferences(pool, req.user_id)
         .await
         .map_err(super::raised::db_err)?;
-    let mut labels: Vec<Value> = Vec::new();
+    let mut labels = Vec::new();
     if let Some(raw) = prefs_raw.as_deref().filter(|s| !s.trim().is_empty()) {
+        use crate::api::raised::{ruby_inspect_yaml, yaml_class};
         let doc = crate::api::raised::yaml(raw)?;
-        if let Some(val) = doc.get("inbox_labels") {
-            match val {
-                Yaml::Array(arr) => {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            labels.push(Value::String(s.to_string()));
-                        } else {
-                            return Err(Fallback("graphql: non-string inbox_label"));
-                        }
+        match doc.get("inbox_labels") {
+            // User#inbox_labels returns preferences[:inbox_labels] || [].
+            None | Some(Yaml::Nil | Yaml::Bool(false)) => {}
+            Some(Yaml::Array(items)) => {
+                for (index, item) in items.iter().enumerate() {
+                    if matches!(item, Yaml::Nil) {
+                        let (line, column) = super::helpers::field_path_pos(&req.raw_query, &["legacyNode", "inboxLabels"])
+                            .expect("known inbox label document");
+                        let mut user = json!({"id": encode_relay_id("User", req.user_id), "inboxLabels": null});
+                        if apollo { user["__typename"] = json!("User"); }
+                        return Ok(req.call.json(json!({
+                            "errors": [{
+                                "message": "Cannot return null for non-nullable element of type 'String' for User.inboxLabels",
+                                "locations": [{"line": line, "column": column}],
+                                "path": ["legacyNode", "inboxLabels", index]
+                            }],
+                            "data": {"legacyNode": user}
+                        })));
                     }
+                    labels.push(Value::String(match item {
+                        Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+                        _ => ruby_inspect_yaml(item),
+                    }));
                 }
-                Yaml::Nil => {}
-                _ => return Err(Fallback("graphql: non-array inbox_labels")),
             }
+            Some(Yaml::Hash(pairs) | Yaml::HashWithIndifferentAccess(pairs)) => {
+                for (k, v) in pairs {
+                    labels.push(Value::String(format!("[{}, {}]", ruby_inspect_yaml(k), ruby_inspect_yaml(v))));
+                }
+            }
+            Some(value) => return Err(Fallback::raised(
+                "GraphQL::Execution::Interpreter::ListResultFailedError",
+                format!(
+                    "Failed to build a GraphQL list result for field `User.inboxLabels` at path `legacyNode.inboxLabels`.\nExpected `{}` ({}) to implement `.each` to satisfy the GraphQL return type `[String!]`.\n caused by undefined method 'each' for an instance of {}",
+                    ruby_inspect_yaml(value), yaml_class(value), yaml_class(value),
+                ),
+            )),
         }
     }
 
@@ -3886,18 +3872,14 @@ async fn learning_outcomes_child_groups(req: &GqlRequest, apollo: bool) -> Outco
     let Some(node_type) = var_str(&req.variables, "type") else {
         return required_variable(req, "type");
     };
-    let Some(id) = super::helpers::loader_id(&raw_id)? else {
-        // `GraphQLNodeLoader` loads nil for the types this handler serves
-        return match node_type {
-            "Account" | "Course" | "LearningOutcomeGroup" => null_field(req, "context"),
-            _ => Err(Fallback("graphql: LearningOutcomesGroupQuery node type")),
-        };
-    };
+    let id = super::helpers::loader_id(req, &raw_id, node_type).await?
+        .unwrap_or(crate::api::find::NO_ROW);
     let cursor = var_str(&req.variables, "childGroupsCursor");
     let pool = req.call.ctx.app.db.default_pool();
     let me = UserId(req.user_id);
 
     let ctx_val = match node_type {
+        _ if id == crate::api::find::NO_ROW => Value::Null,
         "Account" => {
             let Some(acct) = or_db::find_account(pool, id)
                 .await
@@ -4004,11 +3986,7 @@ async fn learning_outcomes_child_groups(req: &GqlRequest, apollo: bool) -> Outco
             add_typename(&mut m, apollo, "LearningOutcomeGroup");
             Value::Object(m)
         }
-        _ => {
-            return Err(Fallback(
-                "graphql: LearningOutcomesGroupQuery unexpected NodeType",
-            ));
-        }
+        _ => super::helpers::other_node(req, node_type, id, apollo).await?,
     };
 
     let mut data = Map::new();
@@ -4081,17 +4059,14 @@ async fn learning_outcomes_find_groups(req: &GqlRequest, apollo: bool) -> Outcom
     let Some(raw_rg_id) = var_id(&req.variables, "rootGroupId") else {
         return required_variable(req, "rootGroupId");
     };
-    let Some(id) = super::helpers::loader_id(&raw_id)? else {
-        return match node_type {
-            "Account" | "Course" => null_field(req, "context"),
-            _ => Err(Fallback("graphql: LearningOutcomesGroupQuery(find) node type")),
-        };
-    };
+    let id = super::helpers::loader_id(req, &raw_id, node_type).await?
+        .unwrap_or(crate::api::find::NO_ROW);
     let cursor = var_str(&req.variables, "parentAccountsCursor");
     let pool = req.call.ctx.app.db.default_pool();
     let me = UserId(req.user_id);
 
     let ctx_val = match node_type {
+        _ if id == crate::api::find::NO_ROW => Value::Null,
         "Account" => {
             if let Some(acct) = or_db::find_account(pool, id)
                 .await
@@ -4174,20 +4149,23 @@ async fn learning_outcomes_find_groups(req: &GqlRequest, apollo: bool) -> Outcom
                 Value::Null
             }
         }
-        _ => {
-            return Err(Fallback(
-                "graphql: LearningOutcomesGroupQuery(find) unexpected NodeType",
-            ));
-        }
+        _ => super::helpers::other_node(req, node_type, id, apollo).await?,
     };
 
     let mut data = Map::new();
     data.insert("context".into(), ctx_val);
 
     if include_global {
-        let rg_id = parse_relay_or_legacy_id(&raw_rg_id, "LearningOutcomeGroup").map_err(|_| {
-            Fallback("graphql: LearningOutcomesGroupQuery(find) invalid rootGroupId")
-        })?;
+        use super::helpers::{Prepared, prepare_relay_or_legacy_id};
+        let rg_id = match prepare_relay_or_legacy_id(&raw_rg_id, "LearningOutcomeGroup") {
+            Prepared::Id(raw) => super::helpers::loader_id(req, &raw, "LearningOutcomeGroup").await?,
+            Prepared::WrongType => None,
+            Prepared::InvalidInput => {
+                data.insert("globalRootGroup".into(), Value::Null);
+                let error = super::helpers::invalid_input_error(&req.raw_query, &["globalRootGroup"], &raw_rg_id);
+                return Ok(req.call.json(json!({"errors": [error], "data": data})));
+            }
+        }.unwrap_or(crate::api::find::NO_ROW);
         let global_val = match gio::find_outcome_group_by_id(pool, rg_id)
             .await
             .map_err(super::raised::db_err)?
@@ -4281,7 +4259,7 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
     let Some(outcomes_ctx_type) = var_str(&req.variables, "outcomesContextType") else {
         return required_variable(req, "outcomesContextType");
     };
-    let Some(group_id) = super::helpers::loader_id(&raw_id)? else {
+    let Some(group_id) = super::helpers::loader_id(req, &raw_id, "LearningOutcomeGroup").await? else {
         return null_field(req, "group");
     };
     let outcomes_ctx_id = outcomes_ctx_id_raw.parse::<i64>().unwrap_or(0);
@@ -4803,122 +4781,23 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
 // 7. CourseRubricsQuery (53 reqs), SharedCourseRubricQuery (17), RubricQuery (1)
 // ============================================================================
 
-fn yaml_as_f64(v: &Yaml) -> Result<Option<f64>, Fallback> {
-    match v {
-        Yaml::Nil => Ok(None),
-        Yaml::Int(n) => Ok(Some(*n as f64)),
-        Yaml::Float(f) => Ok(Some(*f)),
-        Yaml::BigDecimal(s) => yaml::parse_bigdecimal(s)
-            .map(Some)
-            .map_err(|_| Fallback("graphql: rubric BigDecimal parse")),
-        Yaml::Str(s) => Ok(s.parse::<f64>().ok()),
-        _ => Ok(None),
-    }
-}
-
-fn yaml_as_id_str(v: &Yaml) -> Option<String> {
-    match v {
-        Yaml::Str(s) | Yaml::Symbol(s) => Some(s.clone()),
-        Yaml::Int(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-fn yaml_as_truthy(v: &Yaml) -> bool {
-    match v {
-        Yaml::Bool(b) => *b,
-        Yaml::Nil => false,
-        _ => true,
-    }
-}
-
-struct ParsedRubricRating {
-    id: String,
-    description: String,
-    long_description: Option<String>,
-    points: f64,
-}
-
-struct ParsedRubricCriterion {
-    id: String,
-    description: Option<String>,
-    long_description: Option<String>,
-    points: Option<f64>,
-    mastery_points: Option<f64>,
-    learning_outcome_id: Option<String>,
-    ignore_for_scoring: bool,
-    criterion_use_range: bool,
-    ratings: Vec<ParsedRubricRating>,
-}
-
-fn parse_rubric_criteria(data: Option<&str>) -> Result<Vec<ParsedRubricCriterion>, Fallback> {
-    let Some(raw) = data.filter(|s| !s.trim().is_empty()) else {
-        return Ok(vec![]);
+/// Rubric.criteria is non-null, but individual connection nodes are
+/// nullable. Null just the affected rubric and retain siblings and cursors.
+fn null_criteria_error(req: &GqlRequest, index: Option<usize>) -> Value {
+    let (path, fields): (_, &[&str]) = match index {
+        Some(i) => (
+            json!(["course", "rubricsConnection", "nodes", i, "criteria"]),
+            &["course", "rubricsConnection", "nodes", "criteria"],
+        ),
+        None => (json!(["rubric", "criteria"]), &["rubric", "criteria"]),
     };
-    let doc = crate::api::raised::yaml(raw)?;
-    let Some(arr) = doc.as_array() else {
-        return match doc {
-            Yaml::Nil => Ok(vec![]),
-            _ => Err(Fallback("graphql: non-array rubric data")),
-        };
-    };
-    let mut out = Vec::with_capacity(arr.len());
-    for c in arr {
-        let id = c.get("id").and_then(yaml_as_id_str).unwrap_or_default();
-        let description = c.get("description").and_then(Yaml::as_str).map(str::to_string);
-        let long_description = c
-            .get("long_description")
-            .and_then(Yaml::as_str)
-            .map(str::to_string);
-        let points = match c.get("points") {
-            Some(v) => yaml_as_f64(v)?,
-            None => None,
-        };
-        let mastery_points = match c.get("mastery_points") {
-            Some(v) => yaml_as_f64(v)?,
-            None => None,
-        };
-        let learning_outcome_id = c.get("learning_outcome_id").and_then(yaml_as_id_str);
-        let ignore_for_scoring = c.get("ignore_for_scoring").is_some_and(yaml_as_truthy);
-        let criterion_use_range = c.get("criterion_use_range").is_some_and(yaml_as_truthy);
-        let mut ratings = Vec::new();
-        if let Some(rarr) = c.get("ratings").and_then(Yaml::as_array) {
-            for r in rarr {
-                let rid = r.get("id").and_then(yaml_as_id_str).unwrap_or_default();
-                let rdesc = r
-                    .get("description")
-                    .and_then(Yaml::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let rldesc = r
-                    .get("long_description")
-                    .and_then(Yaml::as_str)
-                    .map(str::to_string);
-                let rpts = match r.get("points") {
-                    Some(v) => yaml_as_f64(v)?.unwrap_or(0.0),
-                    None => 0.0,
-                };
-                ratings.push(ParsedRubricRating {
-                    id: rid,
-                    description: rdesc,
-                    long_description: rldesc,
-                    points: rpts,
-                });
-            }
-        }
-        out.push(ParsedRubricCriterion {
-            id,
-            description,
-            long_description,
-            points,
-            mastery_points,
-            learning_outcome_id,
-            ignore_for_scoring,
-            criterion_use_range,
-            ratings,
-        });
-    }
-    Ok(out)
+    let (line, column) = super::helpers::field_path_pos(&req.raw_query, fields)
+        .expect("known rubric document contains criteria");
+    json!({
+        "message": "Cannot return null for non-nullable field Rubric.criteria",
+        "locations": [{"line": line, "column": column}],
+        "path": path,
+    })
 }
 
 fn rubric_criterion_json(
@@ -4929,6 +4808,8 @@ fn rubric_criterion_json(
 ) -> Value {
     let ratings_v: Vec<Value> = c
         .ratings
+        .as_deref()
+        .unwrap_or_default()
         .iter()
         .map(|r| {
             let mut rm = Map::new();
@@ -4958,7 +4839,7 @@ fn rubric_criterion_json(
 
     let mut cm = Map::new();
     cm.insert("id".into(), Value::String(c.id.clone()));
-    cm.insert("ratings".into(), Value::Array(ratings_v));
+    cm.insert("ratings".into(), c.ratings.as_ref().map_or(Value::Null, |_| Value::Array(ratings_v)));
     if mode == 1 {
         cm.insert("outcome".into(), outcome_v());
         cm.insert(
@@ -5057,7 +4938,7 @@ async fn course_rubrics(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_cid) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course") {
+    let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -5076,9 +4957,15 @@ async fn course_rubrics(req: &GqlRequest, apollo: bool) -> Outcome {
         .await
         .map_err(super::raised::db_err)?;
 
+    let mut errors = Vec::new();
     let mut nodes: Vec<Value> = Vec::with_capacity(page.edges.len());
     for (_, r) in &page.edges {
-        let criteria = parse_rubric_criteria(r.data.as_deref())?;
+        let path = format!("course.rubricsConnection.nodes.{}.criteria", nodes.len());
+        let Some(criteria) = rubric_criteria(r.data.as_deref(), &path, true)? else {
+            errors.push(null_criteria_error(req, Some(nodes.len())));
+            nodes.push(Value::Null);
+            continue;
+        };
         let criteria_v: Vec<Value> = criteria
             .iter()
             .map(|c| rubric_criterion_json(c, None, 0, apollo))
@@ -5127,7 +5014,11 @@ async fn course_rubrics(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let mut data = Map::new();
     data.insert("course".into(), Value::Object(cm));
-    Ok(req.call.json(data_response(data)))
+    if errors.is_empty() {
+        Ok(req.call.json(data_response(data)))
+    } else {
+        Ok(req.call.json(json!({"errors": errors, "data": data})))
+    }
 }
 
 async fn load_criterion_outcomes(
@@ -5190,7 +5081,7 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
         let missing = if var_id(&req.variables, "courseId").is_none() { "courseId" } else { "rubricId" };
         return required_variable(req, missing);
     };
-    let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course") {
+    let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -5206,13 +5097,12 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
         let mut data = Map::new();
         data.insert("course".into(), Value::Object(course_obj));
         let mut body = Map::new();
-        if let Some(err) = super::helpers::invalid_input_error(
+        let err = super::helpers::invalid_input_error(
             &req.raw_query,
             &["course", "rubricsConnection"],
             &raw_rid,
-        ) {
-            body.insert("errors".into(), Value::Array(vec![err]));
-        }
+        );
+        body.insert("errors".into(), Value::Array(vec![err]));
         body.insert("data".into(), Value::Object(data));
         return Ok(req.call.json(Value::Object(body)));
     };
@@ -5245,6 +5135,7 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
     )
     .await?;
 
+    let mut errors = Vec::new();
     let mut nodes: Vec<Value> = Vec::with_capacity(rubrics.len());
     for r in &rubrics {
         let has_assoc = gio::rubric_ids_with_assignment_associations(pool, &[r.id])
@@ -5301,7 +5192,12 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
                 .map_err(super::raised::db_err)?
         };
         let can_update = check_rubric_update_right(req, r, &mut perm).await?;
-        let criteria = parse_rubric_criteria(r.data.as_deref())?;
+        let path = format!("course.rubricsConnection.nodes.{}.criteria", nodes.len());
+        let Some(criteria) = rubric_criteria(r.data.as_deref(), &path, false)? else {
+            errors.push(null_criteria_error(req, Some(nodes.len())));
+            nodes.push(Value::Null);
+            continue;
+        };
         let outcomes_map = load_criterion_outcomes(pool, &criteria).await?;
         let criteria_v: Vec<Value> = criteria
             .iter()
@@ -5344,14 +5240,18 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let mut data = Map::new();
     data.insert("course".into(), Value::Object(cm));
-    Ok(req.call.json(data_response(data)))
+    if errors.is_empty() {
+        Ok(req.call.json(data_response(data)))
+    } else {
+        Ok(req.call.json(json!({"errors": errors, "data": data})))
+    }
 }
 
 async fn rubric_preview(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "id") else {
         return required_variable(req, "id");
     };
-    let rid = match super::helpers::root_id_arg(req, &raw_id, "Rubric", "rubric") {
+    let rid = match super::helpers::root_id_arg(req, &raw_id, "Rubric", "rubric").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -5417,7 +5317,9 @@ async fn rubric_preview(req: &GqlRequest, apollo: bool) -> Outcome {
         return null_field(req, "rubric");
     }
 
-    let criteria = parse_rubric_criteria(r.data.as_deref())?;
+    let Some(criteria) = rubric_criteria(r.data.as_deref(), "rubric.criteria", false)? else {
+        return Ok(req.call.json(json!({"errors": [null_criteria_error(req, None)], "data": {"rubric": null}})));
+    };
     let outcomes_map = load_criterion_outcomes(pool, &criteria).await?;
     let criteria_v: Vec<Value> = criteria
         .iter()
@@ -5445,7 +5347,7 @@ async fn get_course_proficiency_ratings(req: &GqlRequest, apollo: bool) -> Outco
     let Some(raw_cid) = var_id(&req.variables, "courseID") else {
         return required_variable(req, "courseID");
     };
-    let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course") {
+    let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -5561,6 +5463,60 @@ async fn get_course_proficiency_ratings(req: &GqlRequest, apollo: bool) -> Outco
 //        GetInboxAddressBookRecipients (2), GetTotalRecipients (10)
 // ============================================================================
 
+/// ContextBookmarker uses the second argument to Array#[] as a length.
+/// It passes page_end there, so the second page can contain 40 entries.
+fn context_page(items: &mut Vec<Value>, bookmark: Option<Value>) -> Result<Option<String>, Fallback> {
+    let index = bookmark.and_then(|v| v.as_i64()).unwrap_or(-1).saturating_add(1);
+    let start = if index < 0 { items.len() as i64 + index } else { index };
+    if start < 0 || start as usize > items.len() || index < -20 {
+        return Err(Fallback::raised("TypeError", "no implicit conversion of nil into Array".into()));
+    }
+    let more = items.len() as i64 > index + 20;
+    items.drain(..start as usize);
+    items.truncate((index + 20) as usize);
+    Ok(more.then(|| crate::routes::inbox::address_book::encode_bookmark(&json!(start + items.len() as i64 - 1))))
+}
+
+/// AddressBook uses a [sortable_name, id] bookmark. Searches outside a
+/// context merge collections, wrapping that leaf in [source, leaf].
+async fn recipient_page(
+    req: &GqlRequest,
+    users: &mut Vec<crate::routes::inbox::address_book::MessageableUserEntry>,
+    bookmark: Option<Value>,
+    merged: bool,
+) -> Result<Option<String>, Fallback> {
+    let leaf = bookmark.as_ref().and_then(Value::as_array).filter(|a| a.len() == 2);
+    let leaf = if merged { leaf.and_then(|a| a[1].as_array()).filter(|a| a.len() == 2) } else { leaf };
+    if let Some(pair) = leaf && let (Some(name), Some(id)) = (pair[0].as_str(), pair[1].as_i64()) {
+        // Keep paging stable when the bookmarked user has left the course.
+        // Insert the cursor into the same ICU order as AddressBook.
+        let mut names: Vec<String> = users.iter().map(|e| e.user.sortable_name.clone().unwrap_or_default()).collect();
+        let insert = users.iter().position(|u| u.user.id > id && u.user.sortable_name.as_deref() == Some(name))
+            .unwrap_or(users.len());
+        names.insert(insert, name.to_string());
+        let order = inbox_store::icu_sort_order(req.call.ctx.app.db.default_pool(), &names)
+            .await.map_err(super::raised::db_err)?;
+        let start = order.iter().position(|&i| i == insert).unwrap_or(0);
+        users.drain(..start);
+    }
+    // WrapProxy counts enrollment rows without GROUP BY when computing
+    // next_page. The result can have fewer distinct users than the count.
+    let more = users.len() > 20 || users.iter()
+        .map(|e| e.common.courses.iter().filter(|(cid, _)| **cid > 0).map(|(_, types)| types.len()).sum::<usize>())
+        .sum::<usize>() > 20;
+    users.truncate(20);
+    let Some(last) = users.last().filter(|_| more) else { return Ok(None) };
+    let leaf = json!([last.user.sortable_name, last.user.id]);
+    let bookmark = if merged {
+        let source = if last.user.id == req.user_id { "self" }
+            else if last.common.courses.keys().any(|id| *id > 0) { "courses:default" }
+            else if !last.common.groups.is_empty() { "groups:default" }
+            else { "accounts:default" };
+        json!([source, leaf])
+    } else { leaf };
+    Ok(Some(crate::routes::inbox::address_book::encode_bookmark(&bookmark)))
+}
+
 async fn get_address_book_recipients(
     req: &GqlRequest,
     with_common_courses: bool,
@@ -5573,7 +5529,7 @@ async fn get_address_book_recipients(
     let Some(course_context_code) = var_str(&req.variables, "courseContextCode") else {
         return required_variable(req, "courseContextCode");
     };
-    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id) {
+    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -5583,14 +5539,10 @@ async fn get_address_book_recipients(
 
     let after_user = var_str(&req.variables, "afterUser").filter(|s| !s.is_empty());
     let after_context = var_str(&req.variables, "afterContext").filter(|s| !s.is_empty());
-    if after_user.is_some() || after_context.is_some() {
-        return Err(Fallback("graphql: address book paginated cursor"));
-    }
-
     let raw_context = var_str(&req.variables, "context");
     let raw_search = var_str(&req.variables, "search");
 
-    let Some(res) = crate::routes::inbox::address_book::search_for_graphql(
+    let Some(mut res) = crate::routes::inbox::address_book::search_for_graphql(
         &req.call,
         req.user_id,
         raw_context,
@@ -5607,9 +5559,30 @@ async fn get_address_book_recipients(
         return Ok(req.call.json(data_response(data)));
     };
 
-    if res.contexts.len() > 20 || res.users.len() > 20 {
-        return Err(Fallback("graphql: address book >20 items"));
+    use crate::routes::inbox::address_book::decode_bookmark;
+    if after_context.is_some_and(crate::api::paginate::bookmark_page_invalid)
+        || (!res.skip_users && after_user.is_some_and(crate::api::paginate::bookmark_page_invalid))
+    {
+        return Ok(crate::api::paginate::invalid_page().render(req.call.enc));
     }
+    let context_next = context_page(&mut res.contexts, decode_bookmark(after_context.unwrap_or_default())?)?;
+    let mut errors = Vec::new();
+    let user_next = if res.skip_users {
+        if let Some(raw) = after_user.filter(|s| super::helpers::relay_id_invalid_input(s)) {
+            let doc = req.incoming_query.as_deref().unwrap_or(&req.raw_query);
+            for suffix in [&["nodes"][..], &["pageInfo", "endCursor"], &["pageInfo", "hasNextPage"]] {
+                let mut path = vec!["legacyNode", "recipients", "usersConnection"];
+                path.extend_from_slice(suffix);
+                let error = super::helpers::invalid_input_error(doc, &path, raw);
+                if error.get("locations").is_some() {
+                    errors.push(error);
+                }
+            }
+        }
+        None
+    } else {
+        recipient_page(req, &mut res.users, decode_bookmark(after_user.unwrap_or_default())?, raw_context.is_none()).await?
+    };
 
     let pool = req.call.ctx.app.db.default_pool();
     let user_ids: Vec<i64> = res.users.iter().map(|u| u.user.id).collect();
@@ -5634,7 +5607,7 @@ async fn get_address_book_recipients(
         if !flag_on {
             HashMap::new()
         } else {
-            let found = or_db::active_sis_user_ids(pool, res.root.id, &user_ids)
+            let mut found = or_db::active_sis_user_ids(pool, res.root.id, &user_ids)
                 .await
                 .map_err(super::raised::db_err)?;
             if found.is_empty() {
@@ -5642,7 +5615,7 @@ async fn get_address_book_recipients(
             } else {
                 let mut perm = GqlPerm::load(
                     &req.call,
-                    GroupScope::default(),
+                    GroupScope { users: found.keys().copied().map(UserId).collect(), ..Default::default() },
                     &OutcomesRubricsScope::default(),
                 )
                 .await?;
@@ -5653,7 +5626,17 @@ async fn get_address_book_recipients(
                         .account_grants(res.root.id, UserId(req.user_id), "manage_sis")
                         .await?;
                 if !can_root_sis {
-                    return Err(Fallback("graphql: address book sisId non-root check"));
+                    // MessageableUserType#sis_id checks the target user's
+                    // courses when the viewer lacks root SIS permissions.
+                    let granted = perm.ask(|p| {
+                        found.keys().copied().filter(|id| {
+                            p.facts.users.get(&UserId(*id)).is_some_and(|u| {
+                                let me = Some(UserId(req.user_id));
+                                p.grants(u, me, "read_sis") || p.grants(u, me, "manage_sis")
+                            })
+                        }).collect::<std::collections::HashSet<_>>()
+                    }).await?;
+                    found.retain(|id, _| granted.contains(id));
                 }
                 found
             }
@@ -5753,8 +5736,8 @@ async fn get_address_book_recipients(
         })
         .collect();
     let mut ctx_pi = Map::new();
-    ctx_pi.insert("endCursor".into(), Value::Null);
-    ctx_pi.insert("hasNextPage".into(), Value::Bool(false));
+    ctx_pi.insert("endCursor".into(), json!(context_next));
+    ctx_pi.insert("hasNextPage".into(), Value::Bool(context_next.is_some()));
     add_typename(&mut ctx_pi, apollo, "PageInfo");
     let mut ctx_conn = Map::new();
     ctx_conn.insert("nodes".into(), Value::Array(ctx_nodes));
@@ -5861,8 +5844,8 @@ async fn get_address_book_recipients(
         .collect();
 
     let mut usr_pi = Map::new();
-    usr_pi.insert("endCursor".into(), Value::Null);
-    usr_pi.insert("hasNextPage".into(), Value::Bool(false));
+    usr_pi.insert("endCursor".into(), json!(user_next));
+    usr_pi.insert("hasNextPage".into(), Value::Bool(user_next.is_some()));
     add_typename(&mut usr_pi, apollo, "PageInfo");
     let mut usr_conn = Map::new();
     usr_conn.insert("nodes".into(), Value::Array(user_nodes));
@@ -5872,7 +5855,7 @@ async fn get_address_book_recipients(
     let mut rec = Map::new();
     rec.insert("sendMessagesAll".into(), Value::Bool(res.send_messages_all));
     rec.insert("contextsConnection".into(), Value::Object(ctx_conn));
-    rec.insert("usersConnection".into(), Value::Object(usr_conn));
+    rec.insert("usersConnection".into(), if errors.is_empty() { Value::Object(usr_conn) } else { Value::Null });
     add_typename(&mut rec, apollo, "Recipients");
 
     let mut um = Map::new();
@@ -5882,14 +5865,18 @@ async fn get_address_book_recipients(
 
     let mut data = Map::new();
     data.insert("legacyNode".into(), Value::Object(um));
-    Ok(req.call.json(data_response(data)))
+    if errors.is_empty() {
+        Ok(req.call.json(data_response(data)))
+    } else {
+        Ok(req.call.json(json!({"errors": errors, "data": data})))
+    }
 }
 
 async fn get_total_recipients(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userID") else {
         return required_variable(req, "userID");
     };
-    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id) {
+    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -5898,14 +5885,12 @@ async fn get_total_recipients(req: &GqlRequest, apollo: bool) -> Outcome {
         if !other_user_loads(req, target_user_id).await? {
             return null_field(req, "legacyNode");
         }
-        let (line, column) = super::helpers::field_path_pos(&req.raw_query, &["legacyNode", "totalRecipients"])
-            .ok_or(Fallback("graphql: id argument position"))?;
+        let error = super::helpers::error_at(
+            &req.raw_query, &["legacyNode", "totalRecipients"],
+            "Cannot return null for non-nullable field User.totalRecipients",
+        );
         return Ok(req.call.json(json!({
-            "errors": [{
-                "message": "Cannot return null for non-nullable field User.totalRecipients",
-                "locations": [{"line": line, "column": column}],
-                "path": ["legacyNode", "totalRecipients"],
-            }],
+            "errors": [error],
             "data": {"legacyNode": null},
         })));
     }

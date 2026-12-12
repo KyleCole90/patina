@@ -406,7 +406,7 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     let Some(raw_course) = var_id_str(req, "courseID")? else {
         return required_variable(req, "courseID");
     };
-    let course_id = match super::helpers::legacy_node_id(req, &raw_course) {
+    let course_id = match super::helpers::legacy_node_id(req, &raw_course, "Course").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -539,12 +539,8 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
             .into_iter()
             .collect()
     };
-    let lti_procs_by_asg: HashMap<i64, Vec<rdb::LtiAssetProcessorRow>> = if lti_ap && !aids.is_empty() {
-        let mut map: HashMap<i64, Vec<rdb::LtiAssetProcessorRow>> = HashMap::new();
-        for p in rdb::lti_asset_processors_for_assignments(pool, &aids).await.map_err(db_err)? {
-            map.entry(p.assignment_id).or_default().push(p);
-        }
-        map
+    let mut lti_procs_by_asg = if lti_ap {
+        super::assets::processors(req, &aids, false, false).await?
     } else {
         HashMap::new()
     };
@@ -721,40 +717,9 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
             (Value::Null, Value::Null, HashSet::new())
         };
         let lti_procs_val = if lti_ap {
-            let procs = lti_procs_by_asg.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
-            let list: Vec<Value> = procs
-                .iter()
-                .take(20)
-                .map(|p| {
-                    let cet_settings = p.cet_settings.as_deref().and_then(|s| yaml::decode(s).ok());
-                    let tool_icon = cet_settings
-                        .as_ref()
-                        .and_then(|v| v.get("icon_url"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    let placement_label = cet_settings
-                        .as_ref()
-                        .and_then(|v| v.get("activity_asset_processor"))
-                        .and_then(|v| v.get("text"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .or_else(|| p.cet_name.clone());
-                    let mut et = Map::new();
-                    et.insert("_id".into(), Value::String(p.cet_id.to_string()));
-                    et.insert("name".into(), str_val(p.cet_name.as_deref()));
-                    et.insert("labelFor".into(), str_val(placement_label.as_deref()));
-                    let mut pm_obj = Map::new();
-                    pm_obj.insert("_id".into(), Value::String(p.id.to_string()));
-                    pm_obj.insert("title".into(), str_val(p.title.as_deref()));
-                    pm_obj.insert(
-                        "iconOrToolIconUrl".into(),
-                        str_val(p.icon_url.as_deref().or(tool_icon.as_deref())),
-                    );
-                    pm_obj.insert("externalTool".into(), Value::Object(et));
-                    Value::Object(pm_obj)
-                })
-                .collect();
-            nodes(list)
+            let mut procs = lti_procs_by_asg.remove(&a.id).unwrap_or_default();
+            procs.truncate(20);
+            nodes(procs)
         } else {
             Value::Null
         };
@@ -1105,80 +1070,7 @@ fn submission_json(
     {
         Value::Null
     } else {
-        let latest_reports: Vec<&&rdb::LtiAssetReportRow> = lti_reports
-            .iter()
-            .filter(|r| {
-                if r.discussion_entry_version_id.is_some() {
-                    return true;
-                }
-                let att_match = r.attachment_id.is_some_and(|aid| {
-                    let aid_s = aid.to_string();
-                    r.sub_attachment_ids
-                        .as_deref()
-                        .is_some_and(|ids| ids.split(',').any(|p| p.trim() == aid_s))
-                });
-                att_match || r.submission_attempt == r.sub_attempt
-            })
-            .collect();
-        let chosen: Option<Vec<&&rdb::LtiAssetReportRow>> = if for_student_lti {
-            let processed: Vec<&&rdb::LtiAssetReportRow> = latest_reports
-                .iter()
-                .copied()
-                .filter(|r| r.processing_progress == "Processed")
-                .collect();
-            if !processed.is_empty() {
-                Some(processed)
-            } else if !latest_reports.is_empty() || !lti_reports.is_empty() {
-                Some(Vec::new())
-            } else {
-                None
-            }
-        } else {
-            Some(latest_reports)
-        };
-        match chosen {
-            None => Value::Null,
-            Some(list) => {
-                let items: Vec<Value> = list
-                    .into_iter()
-                    .take(10)
-                    .map(|r| {
-                        let dev = match r.discussion_entry_version_id {
-                            Some(dev_id) => {
-                                let mut dm = Map::new();
-                                dm.insert("_id".into(), Value::String(dev_id.to_string()));
-                                dm.insert("messageIntro".into(), plain_comment(r.dev_message.as_deref()));
-                                dm.insert("createdAt".into(), opt_iso8601(r.dev_created_at));
-                                Value::Object(dm)
-                            }
-                            None => Value::Null,
-                        };
-                        let mut asset = Map::new();
-                        asset.insert("attachmentId".into(), id_val(r.attachment_id));
-                        asset.insert("submissionAttempt".into(), r.submission_attempt.map(|n| json!(n)).unwrap_or(Value::Null));
-                        asset.insert("discussionEntryVersion".into(), dev);
-                        asset.insert("attachmentName".into(), str_val(r.attachment_name.as_deref()));
-                        let mut rm = Map::new();
-                        rm.insert("_id".into(), Value::String(r.id.to_string()));
-                        rm.insert("comment".into(), str_val(r.comment.as_deref()));
-                        rm.insert("errorCode".into(), str_val(r.error_code.as_deref()));
-                        rm.insert("indicationAlt".into(), str_val(r.indication_alt.as_deref()));
-                        rm.insert("indicationColor".into(), str_val(r.indication_color.as_deref()));
-                        rm.insert("launchUrlPath".into(), Value::Null);
-                        rm.insert("priority".into(), json!(r.priority));
-                        rm.insert("processingProgress".into(), Value::String(r.processing_progress.clone()));
-                        rm.insert("processorId".into(), Value::String(r.lti_asset_processor_id.to_string()));
-                        rm.insert("resubmitAvailable".into(), Value::Bool(false));
-                        rm.insert("result".into(), str_val(r.result.as_deref()));
-                        rm.insert("resultTruncated".into(), str_val(r.result.as_deref()));
-                        rm.insert("title".into(), str_val(r.title.as_deref()));
-                        rm.insert("asset".into(), Value::Object(asset));
-                        Value::Object(rm)
-                    })
-                    .collect();
-                nodes(items)
-            }
-        }
+        super::assets::reports(lti_reports.iter().copied(), for_student_lti, super::assets::View::Course, false)
     };
 
     let mut m = Map::new();
@@ -1226,21 +1118,11 @@ async fn get_progress_overview(req: &GqlRequest) -> Outcome {
     let mut course_ids = Vec::new();
     for v in ids {
         let raw = &super::helpers::id_text(v);
-        let id = match super::helpers::list_id(raw, "Course")? {
+        let id = match super::helpers::list_id(raw, "Course") {
             ListId::Id(id) => id,
             ListId::WrongType => return Err(super::helpers::prepared_list_error()),
             ListId::InvalidInput => {
-                let body = super::helpers::field_invalid_input(&req.raw_query, "courses", raw)
-                    .unwrap_or_else(|| {
-                        let msg = format!(
-                            "Invalid input: {}",
-                            super::helpers::ruby_inspect(raw).unwrap_or_else(|| format!("{raw:?}"))
-                        );
-                        json!({
-                            "errors": [{ "message": msg, "locations": [{ "line": 1, "column": 1 }], "path": ["courses"] }],
-                            "data": { "courses": Value::Null },
-                        })
-                    });
+                let body = super::helpers::field_invalid_input(&req.raw_query, "courses", raw);
                 return Ok(req.call.json(body));
             }
         };
@@ -1318,7 +1200,7 @@ async fn progress_course(
     name: Option<String>,
     code: Option<String>,
 ) -> Result<Value, Fallback> {
-    use super::ops_dashboard::{submission_is_graded, submission_is_missing, submission_seconds_late};
+    use super::ops_dashboard::{submission_is_graded, submission_is_missing, stat_seconds_late};
     use canvas_db::graphql_dashboard as gdash;
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
@@ -1364,17 +1246,7 @@ async fn progress_course(
                 .copied()
                 .flatten();
             for s in &subs {
-                let secs = submission_seconds_late(
-                    s.cached_due_date,
-                    s.submitted_at,
-                    s.late_policy_status.as_deref(),
-                    s.seconds_late_override,
-                    s.submission_type.as_deref(),
-                    s.cached_quiz_lti,
-                    s.assignment_kind.as_deref(),
-                    s.sub_assignment_tag.as_deref(),
-                    now,
-                )?;
+                let secs = stat_seconds_late(req, s, now).await?;
                 let missing = submission_is_missing(
                     s.excused,
                     s.custom_grade_status_id,
@@ -1526,7 +1398,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
         Some(id) => gdb::find_course(pool, id).await.map_err(super::raised::db_err)?,
         None => None,
     };
-    let node_student = loader_id(&raw_sid)?;
+    let node_student = loader_id(req, &raw_sid, "User").await?;
     let student_row = match node_student {
         Some(id) => gw6::find_context_card_user(pool, id).await.map_err(super::raised::db_err)?,
         None => None,
@@ -1623,15 +1495,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
         .await
         .map_err(super::raised::db_err)?;
 
-    let mk_invalid = |path: &[&str], raw: &str| -> Value {
-        invalid_input_error(doc, path, raw).unwrap_or_else(|| {
-            let msg = format!(
-                "Invalid input: {}",
-                super::helpers::ruby_inspect(raw).unwrap_or_else(|| format!("{raw:?}"))
-            );
-            json!({ "message": msg, "locations": [{ "line": 1, "column": 1 }], "path": path })
-        })
-    };
+    let mk_invalid = |path: &[&str], raw: &str| invalid_input_error(doc, path, raw);
     let mut errors: Vec<Value> = Vec::new();
     if course_invalid {
         errors.push(mk_invalid(&["course"], &raw_cid));
@@ -1935,23 +1799,13 @@ fn obj(pairs: Vec<(&str, Value)>, typename: &str) -> Value {
 /// `assignment(id:)` / `submission(id:)` (`GraphQLNodeLoader.load(ty)` of the
 /// prepared id): `Ok(Some(id))` to load, `Ok(None)` for a null field (including
 /// wrong Relay type), or `Err(error)` for `Invalid input` on field `key`.
-fn node_id_arg(doc: &str, raw: &str, ty: &str, key: &str) -> Result<Result<Option<i64>, Value>, Fallback> {
+async fn node_id_arg(req: &GqlRequest, doc: &str, raw: &str, ty: &str, key: &str) -> Result<Result<Option<i64>, Value>, Fallback> {
     use super::helpers::{Prepared, invalid_input_error, loader_id, prepare_relay_or_legacy_id};
     Ok(match prepare_relay_or_legacy_id(raw, ty) {
-        Prepared::Id(t) => Ok(loader_id(&t)?),
+        Prepared::Id(t) => Ok(loader_id(req, &t, ty).await?),
         Prepared::WrongType => Ok(None),
         Prepared::InvalidInput => {
-            let err = invalid_input_error(doc, &[key], raw).unwrap_or_else(|| {
-                let msg = format!(
-                    "Invalid input: {}",
-                    super::helpers::ruby_inspect(raw).unwrap_or_else(|| format!("{raw:?}"))
-                );
-                json!({
-                    "message": msg,
-                    "locations": [{"line": 1, "column": 1}],
-                    "path": [key],
-                })
-            });
+            let err = invalid_input_error(doc, &[key], raw);
             Err(err)
         }
     })
@@ -1997,7 +1851,7 @@ const ALLOWED_GRADING_TYPES: &[&str] =
     &["pass_fail", "percent", "letter_grade", "gpa_scale", "points", "not_graded"];
 const LATE_POLICY_STATUSES: &[&str] = &["late", "missing", "extended", "none"];
 
-async fn assignment_can_read(
+pub(super) async fn assignment_can_read(
     req: &GqlRequest,
     a: &rdb::StudentAsgRow,
 ) -> Result<(bool, bool), Fallback> {
@@ -2225,7 +2079,7 @@ async fn resolve_student_submission_node(
     if !sub_readable {
         return Ok(Value::Null);
     }
-    student_submission_json(req, a, s, s.user_id == req.user_id || sub_read_grade).await
+    student_submission_json(req, a, s, sub_read_grade).await
 }
 
 async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcome {
@@ -2238,11 +2092,11 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
         return required_variable(req, "submissionID");
     };
     let mut errors: Vec<Value> = Vec::new();
-    let aid = node_id_arg(&req.raw_query, &raw_aid, "Assignment", "assignment")?.unwrap_or_else(|e| {
+    let aid = node_id_arg(req, &req.raw_query, &raw_aid, "Assignment", "assignment").await?.unwrap_or_else(|e| {
         errors.push(e);
         None
     });
-    let sid = node_id_arg(&req.raw_query, &raw_sid, "Submission", "submission")?.unwrap_or_else(|e| {
+    let sid = node_id_arg(req, &req.raw_query, &raw_sid, "Submission", "submission").await?.unwrap_or_else(|e| {
         errors.push(e);
         None
     });
@@ -2250,7 +2104,7 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
         let Some(raw) = var_id_str(req, "reviewerSubmissionID")? else {
             return required_variable(req, "reviewerSubmissionID");
         };
-        node_id_arg(&req.raw_query, &raw, "Submission", "reviewerSubmission")?.unwrap_or_else(|e| {
+        node_id_arg(req, &req.raw_query, &raw, "Submission", "reviewerSubmission").await?.unwrap_or_else(|e| {
             errors.push(e);
             None
         })
@@ -2512,13 +2366,13 @@ fn media_object_json(mo: &rdb::MediaObjectBasicRow, tracks: &[rdb::MediaTrackBas
     )
 }
 
-/// `grants_right?(read_grade)` is `may_read_grade` (always true for the owner);
-/// `user_can_read_grade?` additionally hides grades not yet posted.
-async fn student_submission_json(
+/// Shared SubmissionInterface fields. The caller applies user_can_read_grade?
+/// to the current row or to the particular historical attempt.
+pub(super) async fn student_submission_json(
     req: &GqlRequest,
     a: &rdb::StudentAsgRow,
     s: &rdb::StudentSubRow,
-    may_read_grade: bool,
+    can_read_grade: bool,
 ) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
@@ -2548,7 +2402,6 @@ async fn student_submission_json(
     let graded = excused || (s.score.is_some() && s.workflow_state == "graded");
     let resubmitted = student_needs_grading(s) && s.grade_matches_current_submission == Some(false);
     let hidden = if pm { s.posted_at.is_none() } else { (graded || resubmitted) && s.posted_at.is_none() };
-    let can_read_grade = !hidden && may_read_grade;
     let protect = |v: Value| if can_read_grade { v } else { Value::Null };
 
     // `entered_grade`
@@ -2575,10 +2428,9 @@ async fn student_submission_json(
         s.seconds_late_override,
         s.submission_type.as_deref(),
         s.cached_quiz_lti == Some(true),
-        a.kind.as_deref(),
         None,
         now,
-    )?;
+    );
     let missing = super::ops_dashboard::submission_is_missing(
         s.excused,
         s.custom_grade_status_id,
@@ -2990,7 +2842,7 @@ async fn submission_rights(
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             match facts.coursework.submissions.get(&s.id) {
-                Some(sf) => (p.grants(sf, Some(me), "read"), p.grants(sf, Some(me), "read_grade")),
+                Some(sf) => (p.grants(sf, Some(me), "read"), p.submission_user_can_read_grade(sf, Some(me), false)),
                 None => (false, false),
             }
         })
@@ -3045,6 +2897,8 @@ async fn assignment_rubric_json(
         .map(|c| {
             let ratings: Vec<Value> = c
                 .ratings
+                .as_deref()
+                .unwrap_or_default()
                 .iter()
                 .map(|r| {
                     make_obj(
@@ -3075,7 +2929,7 @@ async fn assignment_rubric_json(
                         },
                     ),
                     ("points", f64_val(c.points)),
-                    ("ratings", Value::Array(ratings)),
+                    ("ratings", c.ratings.as_ref().map_or(Value::Null, |_| Value::Array(ratings))),
                 ],
                 "RubricCriterion",
             )
@@ -3123,7 +2977,7 @@ async fn get_course_alignment_stats(req: &GqlRequest) -> Outcome {
     let Some(raw) = var_id_str(req, "id")? else {
         return required_variable(req, "id");
     };
-    let course_id = match super::helpers::root_id_arg(req, &raw, "Course", "course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw, "Course", "course").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -3204,7 +3058,7 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
     let Some(raw) = var_id_str(req, "id")? else {
         return required_variable(req, "id");
     };
-    let Some(group_id) = super::helpers::loader_id(&raw)? else {
+    let Some(group_id) = super::helpers::loader_id(req, &raw, "LearningOutcomeGroup").await? else {
         let mut data = Map::new();
         data.insert("group".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
@@ -3405,7 +3259,7 @@ async fn outcomes_service_provisioned(req: &GqlRequest, root_account_id: i64) ->
 }
 
 /// True when `legacyNode(_id: target_id, type: User)` is visible to `req.user_id`.
-async fn legacy_user_visible(req: &GqlRequest, target_id: i64) -> Result<bool, Fallback> {
+pub(super) async fn legacy_user_visible(req: &GqlRequest, target_id: i64) -> Result<bool, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
     if !canvas_db::graphql_dashboard::user_exists(pool, target_id).await.map_err(db_err)? {
@@ -3445,7 +3299,7 @@ async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
     let Some(raw_uid) = var_id_str(req, "userID")? else {
         return required_variable(req, "userID");
     };
-    let Some(target_uid) = super::helpers::loader_id(&raw_uid)? else {
+    let Some(target_uid) = super::helpers::loader_id(req, &raw_uid, "User").await? else {
         let mut data = Map::new();
         data.insert("legacyNode".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
@@ -3549,7 +3403,7 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
     let Some(raw_uid) = var_id_str(req, "userID")? else {
         return required_variable(req, "userID");
     };
-    let Some(target_uid) = super::helpers::loader_id(&raw_uid)? else {
+    let Some(target_uid) = super::helpers::loader_id(req, &raw_uid, "User").await? else {
         let mut data = Map::new();
         data.insert("legacyNode".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
@@ -3675,7 +3529,7 @@ async fn get_external_tools(req: &GqlRequest) -> Outcome {
     let Some(raw) = var_id_str(req, "courseId")? else {
         return required_variable(req, "courseId");
     };
-    let Some(course_id) = super::helpers::loader_id(&raw)? else {
+    let Some(course_id) = super::helpers::loader_id(req, &raw, "Course").await? else {
         let mut data = Map::new();
         data.insert("course".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
@@ -4019,7 +3873,7 @@ async fn inbox_submission_comments(req: &GqlRequest) -> Outcome {
     let Some(raw) = var_id_str(req, "submissionID")? else {
         return required_variable(req, "submissionID");
     };
-    let sid = match super::helpers::legacy_node_id(req, &raw) {
+    let sid = match super::helpers::legacy_node_id(req, &raw, "Submission").await {
         Ok(id) => id,
         Err(out) => return out,
     };

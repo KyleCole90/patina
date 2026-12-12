@@ -1554,7 +1554,7 @@ async fn enrollment_state_based_on_date(
     state_based_on_date(req.call.ctx.app.db.default_pool(), enrollment_id, wf_state, stored, now).await
 }
 
-async fn current_course_ids_for_dashboard(
+pub(super) async fn current_course_ids_for_dashboard(
     req: &GqlRequest,
     user_id: i64,
     now: NaiveDateTime,
@@ -1873,7 +1873,7 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -2189,7 +2189,7 @@ async fn handle_get_user_groups(req: &GqlRequest, include_typename: bool) -> Out
     let Some(raw_uid) = var_id(&req.variables, "userID") else {
         return required_variable(req, "userID");
     };
-    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -2294,7 +2294,7 @@ async fn handle_external_tools(req: &GqlRequest, include_typename: bool) -> Outc
     let Some(raw_cid) = var_id(&req.variables, "courseID") else {
         return required_variable(req, "courseID");
     };
-    let course_id = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -2371,7 +2371,7 @@ async fn handle_get_user_enrollments(req: &GqlRequest, include_typename: bool) -
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -2451,7 +2451,7 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -2666,7 +2666,7 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
     let Some(raw_cid) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let course_id = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };
@@ -2690,11 +2690,7 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
                     super::helpers::Prepared::WrongType => return Err(super::helpers::prepared_list_error()),
                     super::helpers::Prepared::InvalidInput => {
                         // the prepare runs before the connection's own checks
-                        let err = super::helpers::invalid_input_error(&req.raw_query, &["course", "enrollmentsConnection"], &s)
-                            .unwrap_or_else(|| json!({
-                                "message": format!("Invalid input: {}", serde_json::to_string(&s).unwrap_or_default()),
-                                "path": ["course", "enrollmentsConnection"],
-                            }));
+                        let err = super::helpers::invalid_input_error(&req.raw_query, &["course", "enrollmentsConnection"], &s);
                         let mut course_obj = Map::new();
                         course_obj.insert("enrollmentsConnection".into(), Value::Null);
                         add_typename(&mut course_obj, include_typename, "Course");
@@ -4337,17 +4333,7 @@ async fn handle_create_student_submission_comment(
                     },
                     super::helpers::Prepared::WrongType => return Err(super::helpers::prepared_list_error()),
                     super::helpers::Prepared::InvalidInput => {
-                        let body = super::helpers::field_invalid_input(&req.raw_query, "createSubmissionComment", &raw)
-                            .unwrap_or_else(|| {
-                                let msg = format!(
-                                    "Invalid input: {}",
-                                    super::helpers::ruby_inspect(&raw).unwrap_or_else(|| format!("{raw:?}"))
-                                );
-                                json!({
-                                    "errors": [{ "message": msg, "locations": [{ "line": 1, "column": 1 }], "path": ["createSubmissionComment"] }],
-                                    "data": { "createSubmissionComment": Value::Null },
-                                })
-                            });
+                        let body = super::helpers::field_invalid_input(&req.raw_query, "createSubmissionComment", &raw);
                         return Ok(req.call.json(body));
                     }
                 }
@@ -4888,7 +4874,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
         return Ok(req.call.json(data_response(data)));
     };
 
-    let raw_comments = ggdb::submission_comments_for_submission(pool, sub.submission_id)
+    let raw_comments = ggdb::submission_comments_for_submission(pool, sub.submission_id, req.user_id)
         .await
         .map_err(db_err)?;
 

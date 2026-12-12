@@ -804,7 +804,7 @@ pub(crate) async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             return None
         }),
         "GetModulesQuery" => Some(if req.doc_hash == h.get_modules {
-            get_modules(req).await
+            super::ops_batch3::get_modules(req, false).await
         } else {
             return None
         }),
@@ -840,13 +840,6 @@ pub(crate) async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
 // Policy / course helpers
 // ============================================================================
 
-fn parse_legacy_id(raw: &str) -> Option<i64> {
-    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-        raw.parse::<i64>().ok()
-    } else {
-        None
-    }
-}
 
 async fn load_readable_course(
     req: &GqlRequest,
@@ -1003,8 +996,9 @@ async fn get_course_teacher(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "legacyNode");
+    let course_id = match super::helpers::legacy_node_id(req, &raw_id, "Course").await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let Some((course, _facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "legacyNode");
@@ -1040,8 +1034,9 @@ async fn get_course_name(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "legacyNode");
+    let course_id = match super::helpers::legacy_node_id(req, &raw_id, "Course").await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let Some((course, _facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "legacyNode");
@@ -1067,8 +1062,9 @@ async fn get_course_folders(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "legacyNode");
+    let course_id = match super::helpers::legacy_node_id(req, &raw_id, "Course").await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let Some((course, _facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "legacyNode");
@@ -1160,8 +1156,9 @@ async fn get_assignment_groups(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "course");
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let Some((course, _facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "course");
@@ -1219,8 +1216,9 @@ async fn get_pages(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "course");
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let Some((course, facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "course");
@@ -1320,8 +1318,9 @@ async fn get_discussions(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "course");
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let Some((course, facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "course");
@@ -1463,24 +1462,22 @@ async fn get_files(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "course");
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let Some((course, facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "course");
     };
 
     let can_admin = course_has_any_right(req, &facts, course.id, &["read_as_admin"]).await?;
-    if !can_admin {
-        return Err(Fallback("graphql: GetFilesQuery non-admin visibility"));
-    }
     let search_like = var_str(&req.variables, "searchTerm")
         .filter(|s| !s.is_empty())
         .map(gdb::wildcard_like);
     let after = var_str(&req.variables, "after");
 
     let pool = req.call.ctx.app.db.default_pool();
-    let files = gdb::course_files(pool, course.id, search_like.as_deref())
+    let files = gdb::course_files(pool, course.id, search_like.as_deref(), (!can_admin).then_some(req.user_id))
         .await
         .map_err(db_err)?;
 
@@ -1566,8 +1563,9 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "course");
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let Some((course, facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "course");
@@ -1730,8 +1728,9 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "course");
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let Some((course, mut facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "course");
@@ -1941,201 +1940,208 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
 // 10. GetModulesQuery
 // ============================================================================
 
-async fn get_modules(req: &GqlRequest) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return required_variable(req, "courseId");
-    };
-    let Some(course_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "legacyNode");
-    };
-    let Some((course, facts)) = load_readable_course(req, course_id).await? else {
-        return null_legacy_node(req, "legacyNode");
-    };
-
-    let pool = req.call.ctx.app.db.default_pool();
-    // Teachers/admins do not trigger `ModuleProgressionLoader#evaluate!` writes
-    // and see all non-deleted module items (`view_unpublished_items` + `read_as_admin`).
-    let is_teacher_admin =
-        course_has_any_right(req, &facts, course.id, &["read_as_admin"]).await?;
-    let is_student =
-        course_has_any_right(req, &facts, course.id, &["participate_as_student"]).await?;
-    if is_student || !is_teacher_admin {
-        return Err(Fallback("graphql: GetModulesQuery non-admin student/observer path"));
+/// The two module item documents select the same File fields. Access
+/// to the containing module does not grant access to download a file.
+pub(super) async fn module_file_content(
+    req: &GqlRequest,
+    files: &HashMap<i64, gmdb::ModuleItemFileRow>,
+) -> Result<HashMap<i64, Map<String, Value>>, Fallback> {
+    let mut out = HashMap::new();
+    if files.is_empty() {
+        return Ok(out);
     }
-    if gdb::has_observer_enrollments(pool, course.id, req.user_id)
-        .await
-        .map_err(db_err)?
-    {
-        return Err(Fallback("graphql: GetModulesQuery observer path"));
-    }
-
-    let modules = gdb::course_modules(pool, course.id, true)
-        .await
-        .map_err(db_err)?;
-    let cursor = var_str(&req.variables, "cursor");
-    let page = paginate_connection(
-        &modules,
-        Some(100),
-        cursor,
-        None,
-        None,
-        DEFAULT_MAX_PAGE_SIZE,
-    );
-
-    let mod_ids: Vec<i64> = page.edges.iter().map(|(_, m)| m.id).collect();
-    let override_ids: HashSet<i64> = gdb::modules_with_active_overrides(pool, &mod_ids)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .collect();
-    let progs: HashMap<i64, gdb::ModuleProgressionRow> =
-        gdb::module_progressions_for_user(pool, &mod_ids, req.user_id)
+    let env = flag_env(&req.call).await?;
+    let origin = &req.call.origin;
+    let root = Target::account(&env, req.call.ctx.domain_root_account.id).await.map_err(db_err)?;
+    let file_association = env.feature_enabled(&root, "file_association_access").await.unwrap_or(false);
+    let in_app = req
+        .call
+        .ctx
+        .login
+        .as_ref()
+        .is_some_and(|l| matches!(l.source, crate::Source::Session));
+    let disable_uuid_verifier = if in_app {
+        env.feature_enabled(&root, "disable_adding_uuid_verifier_in_api")
             .await
-            .map_err(db_err)?
-            .into_iter()
-            .map(|p| (p.context_module_id, p))
-            .collect();
-    let tags = gdb::module_content_tags(pool, &mod_ids)
-        .await
-        .map_err(db_err)?;
-
-    let mut tag_ids_by_mod: HashMap<i64, HashSet<i64>> = HashMap::new();
-    let mut tag_count_by_mod: HashMap<i64, usize> = HashMap::new();
-    for t in &tags {
-        if let Some(mid) = t.context_module_id {
-            tag_ids_by_mod.entry(mid).or_default().insert(t.id);
-            *tag_count_by_mod.entry(mid).or_insert(0) += 1;
-        }
-    }
-
-    let mut edges = Vec::with_capacity(page.edges.len());
-    for (idx, m) in page.edges {
-        let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
-        let prereq_vals: Vec<Value> = prereqs
-            .into_iter()
-            .map(|p| {
-                let mut pm = Map::new();
-                pm.insert("id".into(), Value::String(p.id.to_string()));
-                pm.insert("name".into(), Value::String(p.name.unwrap_or_default()));
-                pm.insert("type".into(), Value::String(p.kind));
-                Value::Object(pm)
-            })
-            .collect();
-
-        let reqs = mdb::parse_completion_requirements(m.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
-        let visible_set = tag_ids_by_mod.get(&m.id);
-        let req_vals: Vec<Value> = reqs
-            .into_iter()
-            .filter(|r| visible_set.is_some_and(|s| s.contains(&r.id)))
-            .map(|r| {
-                let mut rm = Map::new();
-                rm.insert("id".into(), Value::String(r.id.to_string()));
-                rm.insert("type".into(), Value::String(r.kind));
-                rm.insert(
-                    "minScore".into(),
-                    r.min_score
-                        .and_then(serde_json::Number::from_f64)
-                        .map(Value::Number)
-                        .unwrap_or(Value::Null),
-                );
-                rm.insert(
-                    "minPercentage".into(),
-                    r.min_percentage
-                        .and_then(serde_json::Number::from_f64)
-                        .map(Value::Number)
-                        .unwrap_or(Value::Null),
-                );
-                Value::Object(rm)
-            })
-            .collect();
-
-        let prog_val = match progs.get(&m.id) {
-            Some(p) => {
-                let mut pm = Map::new();
-                pm.insert(
-                    "id".into(),
-                    Value::String(encode_relay_id("ModuleProgression", p.id)),
-                );
-                pm.insert("_id".into(), Value::String(p.id.to_string()));
-                pm.insert(
-                    "collapsed".into(),
-                    p.collapsed.map(Value::Bool).unwrap_or(Value::Null),
-                );
-                Value::Object(pm)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    for f in files.values() {
+        let blocked = super::ops_discussions::attachment_locked_for_user(req, f.id, req.call.ctx.clock.now_naive()).await?;
+        let mut dl_url = format!("{origin}/files/{}/download?download_frd=1", f.id);
+        if in_app && !disable_uuid_verifier {
+            if let Some(ref uuid) = f.uuid {
+                if !uuid.is_empty() {
+                    dl_url.push_str("&verifier=");
+                    dl_url.push_str(uuid);
+                }
             }
-            None => Value::Null,
+        }
+        let mut m = Map::new();
+        m.insert("_id".into(), Value::String(f.id.to_string()));
+        m.insert("id".into(), Value::String(encode_relay_id("File", f.id)));
+        m.insert(
+            "title".into(),
+            f.display_name
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        m.insert("type".into(), Value::String("File".into()));
+        m.insert(
+            "contentType".into(),
+            f.content_type
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        m.insert(
+            "size".into(),
+            f.size
+                .map(|sz| Value::String(number_to_human_size(sz)))
+                .unwrap_or(Value::Null),
+        );
+        let thumbnail = if blocked {
+            Value::Null
+        } else if f.instfs_uuid.is_some() {
+            return Err(Fallback("graphql: module file InstFS thumbnail"));
+        } else if let Some(id) = f.thumb_id {
+            let host = crate::routes::modules::default_host(&req.call.ctx).unwrap_or_default();
+            let mut url = format!("http://{host}/images/thumbnails/show/{id}");
+            if !file_association {
+                url.push('/');
+                url.push_str(f.thumb_uuid.as_deref().unwrap_or_default());
+            }
+            Value::String(url)
+        } else if f.has_media {
+            return Err(Fallback("graphql: module file Kaltura thumbnail"));
+        } else {
+            Value::Null
         };
-
-        let items_count = *tag_count_by_mod.get(&m.id).unwrap_or(&0) as i64;
-        // Exact selection order of GetModulesQuery.graphql:
-        let mut n = Map::new();
-        n.insert("id".into(), Value::String(encode_relay_id("Module", m.id)));
-        n.insert("_id".into(), Value::String(m.id.to_string()));
-        n.insert(
-            "name".into(),
-            m.name.clone().map(Value::String).unwrap_or(Value::Null),
-        );
-        n.insert(
-            "moduleItemsTotalCount".into(),
-            Value::Number(items_count.into()),
-        );
-        n.insert(
-            "position".into(),
-            m.position
-                .map(|p| Value::Number(p.into()))
-                .unwrap_or(Value::Null),
-        );
-        n.insert("published".into(), Value::Bool(m.workflow_state == "active"));
-        n.insert("unlockAt".into(), opt_iso8601(m.unlock_at));
-        n.insert(
-            "requirementCount".into(),
-            m.requirement_count
-                .map(|c| Value::Number(c.into()))
-                .unwrap_or(Value::Null),
-        );
-        n.insert(
-            "requireSequentialProgress".into(),
-            m.require_sequential_progress
-                .map(Value::Bool)
-                .unwrap_or(Value::Null),
-        );
-        n.insert(
-            "hasActiveOverrides".into(),
-            Value::Bool(override_ids.contains(&m.id)),
-        );
-        n.insert("prerequisites".into(), Value::Array(prereq_vals));
-        n.insert("completionRequirements".into(), Value::Array(req_vals));
-        n.insert("progression".into(), prog_val);
-
-        let mut e = Map::new();
-        e.insert("cursor".into(), Value::String(encode_cursor(idx)));
-        e.insert("node".into(), Value::Object(n));
-        edges.push(Value::Object(e));
+        m.insert("thumbnailUrl".into(), thumbnail);
+        m.insert("url".into(), if blocked { Value::Null } else { Value::String(dl_url) });
+        out.insert(f.id, m);
     }
+    Ok(out)
+}
 
-    let mut conn = Map::new();
-    conn.insert("edges".into(), Value::Array(edges));
-    conn.insert(
-        "pageInfo".into(),
-        build_page_info_next(page.has_next_page, page.end_cursor),
-    );
+/// ModuleItemType#content returns the tag itself for nil/zero IDs. Only
+/// external links, external tools and subheaders resolve that way. Other
+/// tags must name a polymorphic association for the association loader.
+pub(super) async fn module_content_error(req: &GqlRequest, tag: &mdb::ContentTagRow) -> Fallback {
+    let kind = tag.content_type.as_deref().unwrap_or_default();
+    if tag.content_id.is_some_and(|id| id != 0) {
+        return Fallback::raised("NameError", format!("uninitialized constant {kind}"));
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let raw = match gmdb::module_tag_attributes(pool, tag.id).await {
+        Ok(raw) => raw,
+        Err(e) => return db_err(e),
+    };
+    let attrs = match serde_json::from_str::<Map<String, Value>>(&raw) {
+        Ok(attrs) => attrs,
+        Err(e) => return db_err(e),
+    };
+    let fields = attrs.iter().map(|(key, value)| {
+        let inspected = match value {
+            Value::Null => "nil".to_owned(),
+            Value::String(_) if key == "created_at" || key == "updated_at" => {
+                let time = if key == "created_at" { tag.created_at } else { tag.updated_at };
+                format!("\"{} +0000\"", time.format("%Y-%m-%d %H:%M:%S%.9f"))
+            }
+            Value::String(text) => crate::api::raised::ruby_inspect_str(text),
+            _ => value.to_string(),
+        };
+        format!("{key}: {inspected}")
+    }).collect::<Vec<_>>().join(", ");
+    Fallback::raised("Interfaces::ModuleItemInterface::UnresolvedTypeError", format!(
+        "The value from \"content\" on \"ModuleItem\" could not be resolved to \"ModuleItemInterface\". \
+         (Received: `nil`, Expected: [File, ExternalTool, Discussion, Quiz, Page, PeerReviewSubAssignment, Assignment, ExternalUrl, ModuleExternalTool, SubHeader]) \
+         Make sure you have defined a `resolve_type` proc on your schema and that value `#<ContentTag {fields}>` \
+         gets resolved to a valid type. You may need to add your type to `orphan_types` if it implements an \
+         interface but isn't a return type of any other field."
+    ))
+}
 
-    let mut node = Map::new();
-    node.insert("modulesConnection".into(), Value::Object(conn));
-    let mut data = Map::new();
-    data.insert("legacyNode".into(), Value::Object(node));
-    Ok(req.call.json(data_response(data)))
+pub(super) struct ModuleCheckpoint {
+    pub row: canvas_db::graphql_grading::CheckpointRow,
+    due_at: Option<NaiveDateTime>,
+}
+
+/// Both module item documents request the ordered checkpoint list with
+/// applyOverrides: true, including for instructors. Only the teacher
+/// document additionally selects assignedToDates.
+pub(super) async fn module_checkpoints(
+    req: &GqlRequest,
+    facts: &mut canvas_policy::facts::Facts,
+    parent_ids: &[i64],
+) -> Result<Vec<ModuleCheckpoint>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let rows = canvas_db::graphql_grading::checkpoints_for_assignments(pool, parent_ids)
+        .await.map_err(db_err)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scope = CourseworkScope {
+        assignments: rows.iter().map(|cp| cp.id).collect(),
+        ..Default::default()
+    };
+    coursework_facts::load(pool, facts, &scope).await.map_err(db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    let dates = flags.settle(&env, |f| {
+        let p = Policy::new(facts, f, now);
+        rows.iter().map(|row| {
+            facts.coursework.assignments.get(&row.id)
+                .map_or(row.due_at, |a| p.assignment_overridden_dates(a, req.viewer_id().map(UserId)).2)
+        }).collect::<Vec<_>>()
+    }).await.map_err(db_err)?;
+    Ok(rows.into_iter().zip(dates).map(|(row, due_at)| ModuleCheckpoint { row, due_at }).collect())
+}
+
+pub(super) fn checkpoint_fields(cp: &ModuleCheckpoint) -> Value {
+    json!({"dueAt": opt_iso8601(cp.due_at), "name": cp.row.title, "tag": cp.row.sub_assignment_tag})
+}
+
+/// ModuleItemsVisibleLoader calls ContextModule#content_tags_visible_to
+/// before pagination and before filtering completion requirements.
+pub(super) async fn visible_module_tags(
+    req: &GqlRequest,
+    facts: &canvas_policy::facts::Facts,
+    course_id: i64,
+    module_ids: &[i64],
+    is_admin: bool,
+) -> Result<Vec<mdb::ContentTagRow>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let mut tags = mdb::context_module_tags_for_modules(pool, module_ids, is_admin)
+        .await.map_err(db_err)?;
+    if !is_admin && req.viewer_id().is_some()
+        && let Some(users) = da_filter_user_ids(req, facts, course_id).await?
+    {
+        crate::routes::modules::progression::filter_tags_for_da(pool, course_id, &users, &mut tags, false).await?;
+    }
+    Ok(tags)
+}
+
+pub(super) async fn observed_module_student(req: &GqlRequest, course_id: i64) -> Result<Option<i64>, Fallback> {
+    let Some(viewer) = req.viewer_id() else { return Ok(None) };
+    let students = canvas_db::graphql_dashboard::observed_students_in_courses(
+        req.call.ctx.app.db.default_pool(), viewer, &[course_id],
+    ).await.map_err(db_err)?;
+    let ids: Vec<i64> = students.into_iter().map(|(_, id)| id).collect();
+    Ok(super::helpers::selected_observed_student(req.cookie_header.as_deref(), viewer, &ids))
 }
 
 // ============================================================================
 // 11. GetModuleItemTitlesQuery
 // ============================================================================
 
-async fn get_module_item_titles(req: &GqlRequest) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "moduleId") else {
-        return required_variable(req, "moduleId");
-    };
-    let mod_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_module)?;
+pub(super) async fn readable_module(
+    req: &GqlRequest,
+    mod_id: i64,
+) -> Result<Option<(gdb::ModuleRow, canvas_policy::facts::Facts, bool)>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(cm) = gdb::find_module(pool, mod_id)
         .await
@@ -2144,7 +2150,7 @@ async fn get_module_item_titles(req: &GqlRequest) -> Outcome {
         return Err(super::helpers::missing_module());
     };
     if cm.context_type != "Course" || cm.workflow_state == "deleted" {
-        return null_legacy_node(req, "legacyNode");
+        return Ok(None);
     }
 
     // Authorize `ContextModule#grants_right?(user, :read)` via `canvas_policy::modules_facts`.
@@ -2179,16 +2185,19 @@ async fn get_module_item_titles(req: &GqlRequest) -> Outcome {
         })
         .await
         .map_err(db_err)?;
-    if !can_read {
-        return null_legacy_node(req, "legacyNode");
-    }
-    if !is_admin {
-        return Err(Fallback("graphql: GetModuleItemTitlesQuery non-admin visibility"));
-    }
+    Ok(can_read.then_some((cm, facts, is_admin)))
+}
 
-    let tags = gdb::module_content_tags(pool, &[cm.id])
-        .await
-        .map_err(db_err)?;
+async fn get_module_item_titles(req: &GqlRequest) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "moduleId") else {
+        return required_variable(req, "moduleId");
+    };
+    let mod_id = super::helpers::node_row_id(req, &raw_id, "Module", super::helpers::missing_module).await?;
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some((cm, facts, is_admin)) = readable_module(req, mod_id).await? else {
+        return null_legacy_node(req, "legacyNode");
+    };
+    let tags = visible_module_tags(req, &facts, cm.context_id, &[cm.id], is_admin).await?;
     // `first: 1000` is capped at `DEFAULT_MAX_PAGE_SIZE` (100) by `CanvasSchema`.
     let page = paginate_connection(&tags, Some(1000), None, None, None, DEFAULT_MAX_PAGE_SIZE);
 
@@ -2371,21 +2380,10 @@ async fn reorder_module_items(req: &GqlRequest) -> Outcome {
         return Ok(reorder_exec_error(req, "not found"));
     }
 
-    // Check `update_could_be_locked` complexity: if moving between modules where
-    // unlock_at/prerequisites exist, fall back to Rails so `could_be_locked` updates match.
     let mut tx = pool
         .begin()
         .await
         .map_err(db_err)?;
-    if source_mod.id != target_mod.id
-        && gdb::module_tags_with_could_be_locked(&mut tx, &item_ids)
-            .await
-            .map_err(db_err)?
-    {
-        let _ = tx.rollback().await;
-        return Err(Fallback("graphql: ReorderModuleItems could_be_locked"));
-    }
-
     let items = gdb::tags_by_ids_in_course(&mut tx, course.id, &item_ids)
         .await
         .map_err(db_err)?;
@@ -2449,6 +2447,24 @@ async fn reorder_module_items(req: &GqlRequest) -> Outcome {
         gdb::reindex_module_tags(&mut tx, mid, now)
             .await
             .map_err(crate::api::Fallback::after_write)?;
+    }
+    // skip_touch suppresses the per-item callback. Rails runs it once
+    // for every affected asset, including moves within the same module.
+    let mut assets = std::collections::BTreeMap::<_, Vec<i64>>::new();
+    for item in by_id.values() {
+        if let (Some(kind), Some(id)) = (item.content_type.as_deref(), item.content_id)
+            && let Some(table) = crate::routes::modules::asset_table(kind)
+        {
+            assets.entry(table).or_default().push(id);
+        }
+    }
+    for (table, mut ids) in assets {
+        ids.sort_unstable();
+        ids.dedup();
+        for batch in ids.chunks(1000) {
+            mdb::mark_could_be_locked_conn(&mut tx, table, batch)
+                .await.map_err(Fallback::after_write)?;
+        }
     }
     gdb::touch_context_modules(&mut tx, &touched_ids, now)
         .await
@@ -3044,7 +3060,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "moduleId") else {
         return required_variable(req, "moduleId");
     };
-    let mod_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_module)?;
+    let mod_id = super::helpers::node_row_id(req, &raw_id, "Module", super::helpers::missing_module).await?;
     let pool = req.call.ctx.app.db.default_pool();
     let Some(cm) = gdb::find_module(pool, mod_id)
         .await
@@ -3112,13 +3128,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     if !can_read {
         return null_legacy_node(req, "legacyNode");
     }
-    if !is_admin {
-        return Err(Fallback("graphql: GetModuleItemsQuery non-admin visibility"));
-    }
-
-    let tags = gdb::module_content_tags(pool, &[cm.id])
-        .await
-        .map_err(db_err)?;
+    let tags = visible_module_tags(req, &facts, cm.context_id, &[cm.id], is_admin).await?;
     let first = var_i64(&req.variables, "first");
     let cursor = var_str(&req.variables, "cursor");
     let page = paginate_connection(&tags, first, cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
@@ -3170,7 +3180,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 }
             }
             Some("ContextModuleSubHeader") | Some("ExternalUrl") => {}
-            _ => return Err(Fallback("graphql: GetModuleItemsQuery unknown item type")),
+            _ => return Err(module_content_error(req, t).await),
         }
     }
 
@@ -3226,27 +3236,9 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
             .map(|r| (r.id, r))
             .collect();
 
-    // Check narrow fallbacks for truly complex cases
-    for f in files.values() {
-        if f.has_thumbnail || f.instfs_uuid.is_some() || f.media_entry_id.is_some() {
-            return Err(Fallback("graphql: GetModuleItemsQuery File with thumbnail/media"));
-        }
-    }
-    for a in asgns.values() {
-        if a.has_sub_assignments || a.has_peer_review_sub_assignment {
-            return Err(Fallback("graphql: GetModuleItemsQuery assignment sub_assignments"));
-        }
-    }
-    for d in discs.values() {
-        if d.group_category_id.is_some() && d.assignment_id.is_none() {
-            return Err(Fallback("graphql: GetModuleItemsQuery group discussion canUnpublish"));
-        }
-        if let Some(aid) = d.assignment_id {
-            if asgns.get(&aid).is_some_and(|a| a.has_sub_assignments) {
-                return Err(Fallback("graphql: GetModuleItemsQuery checkpoint discussion"));
-            }
-        }
-    }
+    let checkpoint_parents: Vec<_> = discs.values().filter_map(|d| d.assignment_id)
+        .filter(|id| asgns.get(id).is_some_and(|a| a.has_sub_assignments)).collect();
+    let checkpoint_rows = module_checkpoints(req, &mut facts, &checkpoint_parents).await?;
 
     // Collect all assignment IDs whose submissionsConnection is queried
     let mut sub_asgn_ids: Vec<i64> = all_asgn_ids.clone();
@@ -3287,18 +3279,18 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 )
                 .await
                 .map_err(db_err)?
-            } else if can_read_grades {
-                gmdb::teacher_submissions_for_assignments(
-                    pool,
-                    course.id,
-                    &sub_asgn_ids,
-                    None,
-                    Some(req.user_id),
-                )
-                .await
-                .map_err(db_err)?
             } else {
-                Vec::new()
+                let users = if canvas_db::graphql_grading::is_participating_observer(pool, course.id, req.user_id)
+                    .await.map_err(db_err)?
+                {
+                    mdb::observed_student_ids(pool, course.id, req.user_id).await.map_err(db_err)?
+                } else if can_read_grades {
+                    vec![req.user_id]
+                } else {
+                    Vec::new()
+                };
+                gmdb::teacher_submissions_for_assignments(pool, course.id, &sub_asgn_ids, None, Some(&users))
+                    .await.map_err(db_err)?
             };
             for s in sub_rows {
                 subs_by_asgn.entry(s.assignment_id).or_default().push(s);
@@ -3317,9 +3309,11 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
         }
         let all_mod_ids: Vec<i64> = all_mod_ids_set.into_iter().collect();
 
+        let mut override_targets = sub_asgn_ids.clone();
+        override_targets.extend(checkpoint_rows.iter().map(|cp| cp.row.id));
         all_overrides = gmdb::active_overrides_for_targets(
             pool,
-            &sub_asgn_ids,
+            &override_targets,
             &quiz_ids,
             &disc_ids,
             &all_mod_ids,
@@ -3474,23 +3468,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
         }
     };
 
-    // Flags needed for File download URL verifier and Discussion checkpoints
-    let in_app = req
-        .call
-        .ctx
-        .login
-        .as_ref()
-        .is_some_and(|l| matches!(l.source, crate::Source::Session));
-    let disable_uuid_verifier = if !file_ids.is_empty() && in_app {
-        let root_target = Target::account(&env, req.call.ctx.domain_root_account.id)
-            .await
-            .map_err(db_err)?;
-        env.feature_enabled(&root_target, "disable_adding_uuid_verifier_in_api")
-            .await
-            .unwrap_or(false)
-    } else {
-        false
-    };
+    let file_content = module_file_content(req, &files).await?;
     let discussion_checkpoints_enabled = if !disc_ids.is_empty() {
         let acct_target = Target::account(&env, course.account_id)
             .await
@@ -3515,7 +3493,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 Some("Attachment" | "WikiPage" | "Assignment" | "DiscussionTopic" | "Quizzes::Quiz")
             )
         {
-            return Err(Fallback("graphql: GetModuleItemsQuery item without content_id"));
+            return Err(module_content_error(req, t).await);
         }
         let content_val = match t.content_type.as_deref() {
             Some("ContextModuleSubHeader") => {
@@ -3576,41 +3554,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                     && f.lock_at.is_none()
                     && f.unlock_at.is_none()
                     && (f.visibility_level.is_empty() || f.visibility_level == "inherit");
-                let mut dl_url = format!("{origin}/files/{}/download?download_frd=1", f.id);
-                if in_app && !disable_uuid_verifier {
-                    if let Some(ref uuid) = f.uuid {
-                        if !uuid.is_empty() {
-                            dl_url.push_str("&verifier=");
-                            dl_url.push_str(uuid);
-                        }
-                    }
-                }
-                let mut m = Map::new();
-                m.insert("_id".into(), Value::String(f.id.to_string()));
-                m.insert("id".into(), Value::String(encode_relay_id("File", f.id)));
-                m.insert(
-                    "title".into(),
-                    f.display_name
-                        .clone()
-                        .map(Value::String)
-                        .unwrap_or(Value::Null),
-                );
-                m.insert("type".into(), Value::String("File".into()));
-                m.insert(
-                    "contentType".into(),
-                    f.content_type
-                        .clone()
-                        .map(Value::String)
-                        .unwrap_or(Value::Null),
-                );
-                m.insert(
-                    "size".into(),
-                    f.size
-                        .map(|sz| Value::String(number_to_human_size(sz)))
-                        .unwrap_or(Value::Null),
-                );
-                m.insert("thumbnailUrl".into(), Value::Null);
-                m.insert("url".into(), Value::String(dl_url));
+                let mut m = file_content.get(&f.id).cloned().unwrap_or_default();
                 m.insert("canUnpublish".into(), Value::Bool(can_unpub));
                 m.insert(
                     "isLockedByMasterCourse".into(),
@@ -3761,6 +3705,10 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                     Some(a) => {
                         !a.has_submitted_submissions && !a.has_sub_assignment_submitted_submissions
                     }
+                    None if d.group_category_id.is_some() => {
+                        canvas_db::discussions_store::topic_can_unpublish(pool, course.id, d.id, None, true)
+                            .await.map_err(db_err)?
+                    }
                     None => !d.has_student_entries,
                 };
                 let can_manage_at = if graded {
@@ -3849,8 +3797,23 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 m.insert("submissionsConnection".into(), subs_val);
                 m.insert(
                     "checkpoints".into(),
-                    if linked_a.is_some() && discussion_checkpoints_enabled {
-                        Value::Array(vec![])
+                    if let Some(a) = linked_a.filter(|_| discussion_checkpoints_enabled) {
+                        let mut values = Vec::new();
+                        for checkpoint in checkpoint_rows.iter().filter(|cp| cp.row.parent_assignment_id == a.id) {
+                            let cp = &checkpoint.row;
+                            let direct = ovs_by_asgn.get(&cp.id).unwrap_or(&empty_ovs);
+                            let filtered = admin_overrides_for_object(
+                                direct, &empty_mids, &ovs_by_mod, &visible_adhoc_students, has_conditional_release,
+                            );
+                            let mut fields = checkpoint_fields(checkpoint);
+                            fields["assignedToDates"] = build_assigned_to_dates(
+                                direct, &filtered, &empty_mids, &modules_with_overrides,
+                                cp.only_visible_to_overrides, cp.due_at, cp.unlock_at, cp.lock_at,
+                                &visible_adhoc_students, active_sections_count,
+                            );
+                            values.push(fields);
+                        }
+                        Value::Array(values)
                     } else {
                         Value::Null
                     },
@@ -4031,7 +3994,7 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course").await {
         Ok(id) => id,
         Err(answer) => return answer,
     };

@@ -14,7 +14,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use canvas_core::yaml::{self, Value as YVal};
-use canvas_db::accounts_ext_rows::{self as edb, AccountNotificationRow, NotificationRoleRow};
 use canvas_db::accounts_rows as adb;
 use canvas_db::dashboard_rows as ddb;
 use canvas_db::graphql_dashboard as gdb_dash;
@@ -774,92 +773,7 @@ async fn enrollment_state_based_on_date(
     state_based_on_date(req.call.ctx.app.db.default_pool(), enrollment_id, wf_state, stored, now).await
 }
 
-/// `User#current_course_ids_for_dashboard(domain_root_account:)`
-async fn current_course_ids_for_dashboard(
-    req: &GqlRequest,
-    user_id: i64,
-    now: NaiveDateTime,
-) -> Result<Vec<i64>, Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
-    let rows = gdb_dash::dashboard_enrollments_for_user(pool, user_id)
-        .await
-        .map_err(db_err)?;
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let root_id = req.call.ctx.domain_root_account.id;
-    let student_only = !gdb_dash::user_has_non_student_role_in_root(pool, user_id, root_id)
-        .await
-        .map_err(db_err)?;
-
-    let mut course_ids = Vec::new();
-    let mut seen = HashSet::new();
-    // before any row's state is recalculated (saved)
-    if student_only && rows.iter().any(|r| r.course_horizon != Some(true) && r.course_homeroom == Some(true)) {
-        return Err(Fallback("graphql: dashboard homeroom course"));
-    }
-    for r in &rows {
-        if student_only && r.course_horizon == Some(true) {
-            continue;
-        }
-        let based = enrollment_state_based_on_date(
-            req,
-            r.enrollment_id,
-            &r.enrollment_workflow_state,
-            r.es_state.as_deref(),
-            r.es_restricted_access,
-            r.es_state_is_current,
-            r.es_access_is_current,
-            r.es_state_valid_until,
-            now,
-        ).await?;
-let state = based.effective.as_str();
-        if r.course_workflow_state != "available" {
-            continue;
-        }
-        // Course#concluded? = completed? || soft_concluded?
-        let course_concluded = if r.course_workflow_state == "completed" {
-            true
-        } else if r.course_restrict_to_dates == Some(true) && r.course_conclude_at.is_some() {
-            r.course_conclude_at.unwrap() < now
-        } else if let Some(term_end) = r.term_end_at {
-            term_end < now
-        } else {
-            false
-        };
-        if course_concluded {
-            continue;
-        }
-        if matches!(state, "completed" | "rejected") {
-            continue;
-        }
-        let es_pending = matches!(
-            based.state.as_deref(),
-            Some("pending_active" | "pending_invited" | "creation_pending")
-        );
-        if r.enrollment_workflow_state == "invited" || es_pending || state == "creation_pending" {
-            continue;
-        }
-        let section_or_course_past = if let Some(sec_end) = r.section_end_at {
-            sec_end < now
-        } else if let Some(c_end) = r.course_conclude_at {
-            c_end < now
-        } else {
-            false
-        };
-        if state == "active" && section_or_course_past {
-            continue;
-        }
-        if r.enrollment_workflow_state == "inactive" || state == "inactive" {
-            continue;
-        }
-        if seen.insert(r.course_id) {
-            course_ids.push(r.course_id);
-        }
-    }
-    Ok(course_ids)
-}
+use super::ops_wave6::current_course_ids_for_dashboard;
 
 /// `AvatarHelper.avatar_url_for_user(user, request, root_account:, use_fallback: false)`
 async fn avatar_url_no_fallback(
@@ -880,6 +794,53 @@ async fn avatar_url_no_fallback(
     .await
 }
 
+/// Submission#fetch_checkpoint_completion_time uses the Nth non-top-level
+/// reply, which can be earlier than the submission's most recent edit.
+async fn checkpoint_completion(
+    req: &GqlRequest,
+    topic: Option<(i64, Option<i64>, i32)>,
+    user_id: i64,
+    submission_type: Option<&str>,
+    tag: Option<&str>,
+) -> Result<Option<NaiveDateTime>, Fallback> {
+    if let (Some((topic_id, _, count)), Some("discussion_topic"), Some("reply_to_entry")) =
+        (topic, submission_type, tag)
+    {
+        return canvas_db::submissions_rows::reply_to_entry_completion_time(
+            req.call.ctx.app.db.default_pool(), topic_id, user_id, count,
+        ).await.map_err(db_err);
+    }
+    Ok(None)
+}
+
+async fn parent_topic(
+    req: &GqlRequest,
+    kind: Option<&str>,
+    parent: Option<i64>,
+) -> Result<Option<(i64, Option<i64>, i32)>, Fallback> {
+    if let (Some("SubAssignment"), Some(parent_id)) = (kind, parent) {
+        return canvas_db::submissions_checkpoints::assignment_root_topic(
+            req.call.ctx.app.db.default_pool(), parent_id,
+        ).await.map_err(db_err);
+    }
+    Ok(None)
+}
+
+pub(super) async fn stat_seconds_late(
+    req: &GqlRequest,
+    s: &gdb_dash::StatSubmissionRow,
+    now: NaiveDateTime,
+) -> Result<i64, Fallback> {
+    let topic = parent_topic(req, s.assignment_kind.as_deref(), s.parent_assignment_id).await?;
+    let completion = checkpoint_completion(
+        req, topic, s.user_id, s.submission_type.as_deref(), s.sub_assignment_tag.as_deref(),
+    ).await?;
+    Ok(submission_seconds_late(
+        s.cached_due_date, s.submitted_at, s.late_policy_status.as_deref(),
+        s.seconds_late_override, s.submission_type.as_deref(), s.cached_quiz_lti, completion, now,
+    ))
+}
+
 /// `Submission::Tardiness#seconds_late`, `#late?`, `#missing?`, `#graded?`
 pub(super) fn submission_seconds_late(
     cached_due_date: Option<NaiveDateTime>,
@@ -888,31 +849,18 @@ pub(super) fn submission_seconds_late(
     seconds_late_override: Option<i64>,
     submission_type: Option<&str>,
     cached_quiz_lti: bool,
-    assignment_kind: Option<&str>,
-    sub_assignment_tag: Option<&str>,
+    completion: Option<NaiveDateTime>,
     now: NaiveDateTime,
-) -> Result<i64, Fallback> {
+) -> i64 {
     if late_policy_status == Some("late") {
-        return Ok(seconds_late_override.unwrap_or(0));
+        return seconds_late_override.unwrap_or(0);
     }
-    let Some(due) = cached_due_date else {
-        return Ok(0);
-    };
-    if submission_type == Some("discussion_topic")
-        && assignment_kind == Some("SubAssignment")
-        && sub_assignment_tag == Some("reply_to_entry")
-    {
-        return Err(Fallback("graphql: discussion checkpoint seconds_late"));
-    }
+    let Some(due) = cached_due_date else { return 0 };
     let mut t = submitted_at.unwrap_or(now);
     if submission_type == Some("online_quiz") || cached_quiz_lti {
         t -= TimeDelta::seconds(60);
     }
-    if t <= due {
-        Ok(0)
-    } else {
-        Ok((t - due).num_seconds())
-    }
+    (completion.unwrap_or(t) - due).num_seconds().max(0)
 }
 
 fn submission_is_late(
@@ -1028,7 +976,7 @@ async fn handle_get_dashboard_notifications(req: &GqlRequest, include_typename: 
         .await
         .map_err(db_err)?
     else {
-        return Err(Fallback("graphql: missing domain root account"));
+        return Err(Fallback::raised("ActiveRecord::RecordNotFound", format!("Couldn't find Account with 'id'={}", req.call.ctx.domain_root_account.id)));
     };
 
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
@@ -1036,35 +984,36 @@ async fn handle_get_dashboard_notifications(req: &GqlRequest, include_typename: 
         .map_err(db_err)?
         .map(|s| s.id);
 
-    let notifications =
-        load_notifications_for_user_and_account(req, &root_account, site_admin_id).await?;
-
-    let notif_account_ids: Vec<i64> = {
-        let mut ids: Vec<i64> = notifications.iter().map(|n| n.account_id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    };
-    let account_names: HashMap<i64, Option<String>> =
-        gdb_dash::account_names_by_ids(pool, &notif_account_ids)
-            .await
-            .map_err(db_err)?
-            .into_iter()
-            .map(|r| (r.id, r.name))
-            .collect();
-
-    if gdb_dash::has_temporary_invitations(pool, req.user_id)
-        .await
-        .map_err(db_err)?
-    {
-        return Err(Fallback(
-            "graphql: GetDashboardNotifications temporary invitations",
-        ));
-    }
-
     let invitations = gdb_dash::invited_enrollments_for_user(pool, req.user_id)
         .await
         .map_err(db_err)?;
+    let role_accounts: Vec<_> = invitations.iter()
+        .filter_map(|inv| inv.role_context_id.map(AccountId)).collect();
+    let career_accounts: HashSet<AccountId> = if role_accounts.is_empty() {
+        HashSet::new()
+    } else {
+        let scope = GroupScope { accounts: role_accounts.clone(), ..Default::default() };
+        let facts = load_groups(pool, &scope).await.map_err(db_err)?;
+        let env = flag_env(&req.call).await?;
+        let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+        flags.settle(&env, |f| {
+            let p = Policy::new(&facts, f, req.call.ctx.clock.now_naive());
+            role_accounts.iter().copied().filter(|&id| p.horizon_account(id)).collect()
+        }).await.map_err(db_err)?
+    };
+
+    // The shared loader also drops expired closed-notification ids.
+    let notifications = crate::routes::accounts::notifications_for_user_and_account(
+        &req.call.ctx, req.user_id, &root_account, false,
+    ).await?;
+    let ids: Vec<_> = notifications.iter().map(|n| n.account_id).collect();
+    let account_names: HashMap<i64, Option<String>> =
+        gdb_dash::account_names_by_ids(pool, &ids)
+            .await
+            .map_err(Fallback::after_write)?
+            .into_iter()
+            .map(|r| (r.id, r.name))
+            .collect();
 
     let mut notif_json = Vec::with_capacity(notifications.len());
     for n in &notifications {
@@ -1118,7 +1067,8 @@ async fn handle_get_dashboard_notifications(req: &GqlRequest, include_typename: 
 
     let mut inv_json = Vec::with_capacity(invitations.len());
     for inv in &invitations {
-        let role_label = compute_role_label(inv)?;
+        let career = inv.role_context_id.is_some_and(|id| career_accounts.contains(&AccountId(id)));
+        let role_label = compute_role_label(inv, career);
         let mut course_obj = Map::new();
         course_obj.insert(
             "id".into(),
@@ -1168,368 +1118,16 @@ async fn handle_get_dashboard_notifications(req: &GqlRequest, include_typename: 
     Ok(req.call.json(data_response(data)))
 }
 
-fn compute_role_label(inv: &gdb_dash::InvitedEnrollmentRow) -> Result<String, Fallback> {
+fn compute_role_label(inv: &gdb_dash::InvitedEnrollmentRow, career: bool) -> String {
     if inv.role_workflow_state != "built_in" {
-        return Ok(inv.role_name.clone());
+        return inv.role_name.clone();
     }
-    let has_horizon = |settings: Option<&str>| -> bool {
-        settings.is_some_and(|s| s.contains("horizon_account"))
-    };
-    if has_horizon(inv.role_account_settings.as_deref())
-        || has_horizon(inv.role_root_account_settings.as_deref())
-    {
-        return Err(Fallback(
-            "graphql: GetDashboardNotifications horizon role label",
-        ));
-    }
-    let label = match inv.role_name.as_str() {
-        "StudentEnrollment" => "Student",
-        "TeacherEnrollment" => "Teacher",
-        "TaEnrollment" => "TA",
-        "DesignerEnrollment" => "Designer",
-        "ObserverEnrollment" => "Observer",
-        "AccountAdmin" => "Account Admin",
-        other => other,
-    };
-    Ok(label.to_string())
-}
-
-async fn load_notifications_for_user_and_account(
-    req: &GqlRequest,
-    root_account: &adb::AccountRow,
-    site_admin_id: Option<i64>,
-) -> Result<Vec<AccountNotificationRow>, Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
-    let user_id = req.user_id;
-    let is_site_admin = site_admin_id == Some(root_account.id);
-
-    let enrollments = edb::user_active_or_pending_enrollment_contexts(pool, user_id)
-        .await
-        .map_err(db_err)?;
-    let account_users = edb::user_active_account_roles(pool, user_id)
-        .await
-        .map_err(db_err)?;
-
-    let mut account_ids: Vec<i64> = adb::account_chain(pool, root_account.id)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|a| a.id)
-        .collect();
-    if let Some(sa) = site_admin_id {
-        if !account_ids.contains(&sa) {
-            account_ids.push(sa);
-        }
-    }
-    if !is_site_admin {
-        let mut seed_ids: Vec<i64> = Vec::new();
-        for e in &enrollments {
-            if !seed_ids.contains(&e.course_account_id) {
-                seed_ids.push(e.course_account_id);
-            }
-            if !seed_ids.contains(&e.course_root_account_id) {
-                seed_ids.push(e.course_root_account_id);
-            }
-        }
-        for au in &account_users {
-            if !seed_ids.contains(&au.account_id) {
-                seed_ids.push(au.account_id);
-            }
-        }
-        for sid in seed_ids {
-            for a in adb::account_chain(pool, sid)
-                .await
-                .map_err(db_err)?
-            {
-                if !account_ids.contains(&a.id) {
-                    account_ids.push(a.id);
-                }
-            }
-        }
-    }
-
-    let now = req.call.ctx.clock.now_naive();
-    let start_at_max = now.date().and_hms_opt(23, 59, 59).unwrap();
-    let end_at_min = now.date().and_hms_opt(0, 0, 0).unwrap();
-
-    let mut current = edb::load_notifications_for_accounts(
-        pool,
-        &account_ids,
-        root_account.resolved_root_account_id(),
-        false,
-        start_at_max,
-        end_at_min,
-    )
-    .await
-    .map_err(db_err)?;
-
-    let allowed_services = parse_allowed_services(root_account.allowed_services.as_deref());
-    current.retain(|n| match &n.required_account_service {
-        None => true,
-        Some(svc) => allowed_services.contains(svc),
-    });
-    current.retain(|n| now >= n.start_at && now <= n.end_at);
-
-    if current.is_empty() {
-        return Ok(current);
-    }
-
-    let notif_ids: Vec<i64> = current.iter().map(|n| n.id).collect();
-    let role_rows = edb::load_notification_roles(pool, &notif_ids)
-        .await
-        .map_err(db_err)?;
-    let mut roles_by_notif: HashMap<i64, Vec<NotificationRoleRow>> = HashMap::new();
-    for r in role_rows {
-        roles_by_notif
-            .entry(r.account_notification_id)
-            .or_default()
-            .push(r);
-    }
-
-    let mut all_role_ids: Vec<i64> = enrollments.iter().map(|e| e.role_id).collect();
-    all_role_ids.extend(account_users.iter().map(|au| au.role_id));
-    all_role_ids.sort_unstable();
-    all_role_ids.dedup();
-    let role_map: HashMap<i64, edb::SimpleRoleRow> =
-        edb::find_simple_roles_by_ids(pool, &all_role_ids)
-            .await
-            .map_err(db_err)?
-            .into_iter()
-            .map(|r| (r.id, r))
-            .collect();
-
-    let mut sub_account_cache: HashMap<i64, HashSet<i64>> = HashMap::new();
-    let mut filtered = Vec::with_capacity(current.len());
-    for ann in current {
-        if ann.months_in_display_cycle.is_some() {
-            return Err(Fallback(
-                "graphql: GetDashboardNotifications display cycle",
-            ));
-        }
-        let ann_roles = roles_by_notif
-            .get(&ann.id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if !ann_roles.is_empty() {
-            let ann_is_site_admin = site_admin_id == Some(ann.account_id);
-            let ann_is_root = ann.account_root_account_id.is_none_or(|id| id == 0);
-            let ann_root = match ann.account_root_account_id {
-                Some(r) if r != 0 => r,
-                _ => ann.account_id,
-            };
-
-            let sub_set = if !ann_is_root {
-                if let Some(s) = sub_account_cache.get(&ann.account_id) {
-                    Some(s.clone())
-                } else {
-                    let mut subs = adb::all_sub_accounts_recursive_ids(pool, ann.account_id)
-                        .await
-                        .map_err(db_err)?;
-                    subs.push(ann.account_id);
-                    let set: HashSet<i64> = subs.into_iter().collect();
-                    sub_account_cache.insert(ann.account_id, set.clone());
-                    Some(set)
-                }
-            } else {
-                None
-            };
-
-            let mut user_match_keys: HashSet<Option<String>> = HashSet::new();
-            let mut has_any_enrollment = false;
-            for e in &enrollments {
-                let in_scope = if ann_is_site_admin {
-                    true
-                } else if ann_is_root {
-                    e.course_root_account_id == ann_root
-                } else {
-                    e.course_root_account_id == ann_root
-                        && sub_set
-                            .as_ref()
-                            .is_some_and(|s| s.contains(&e.course_account_id))
-                };
-                if in_scope {
-                    has_any_enrollment = true;
-                    if let Some(r) = role_map.get(&e.role_id) {
-                        user_match_keys.insert(Some(simple_role_match_key(r)));
-                    }
-                }
-            }
-            if !has_any_enrollment {
-                user_match_keys.insert(None);
-            }
-            for au in &account_users {
-                if ann_is_site_admin || au.root_account_id == ann_root {
-                    if let Some(r) = role_map.get(&au.role_id) {
-                        user_match_keys.insert(Some(simple_role_match_key(r)));
-                    }
-                }
-            }
-
-            let matched = ann_roles.iter().any(|ar| {
-                let key = match (ar.role_id, &ar.role_name) {
-                    (None, _) => None,
-                    (Some(_), Some(name)) if is_built_in_role_name(name) => {
-                        Some(format!("builtin:{name}"))
-                    }
-                    (Some(rid), _) => Some(format!("id:{rid}")),
-                };
-                user_match_keys.contains(&key)
-            });
-            if !matched {
-                continue;
-            }
-        }
-        filtered.push(ann);
-    }
-    current = filtered;
-
-    let closed = load_closed_notification_ids(pool, user_id).await?;
-    if !closed.is_empty() {
-        let current_ids: HashSet<i64> = current.iter().map(|n| n.id).collect();
-        if closed.iter().any(|id| !current_ids.contains(id)) {
-            let kept: Vec<i64> = closed
-                .iter()
-                .copied()
-                .filter(|id| current_ids.contains(id))
-                .collect();
-            save_closed_notification_ids(pool, user_id, &kept, now).await?;
-        }
-        let closed_set: HashSet<i64> = closed.into_iter().collect();
-        current.retain(|n| !closed_set.contains(&n.id));
-    }
-
-    if current
-        .iter()
-        .any(|a| a.required_account_service.as_deref() == Some("account_survey_notifications"))
-    {
-        let include_students = root_account
-            .settings
-            .as_deref()
-            .and_then(|s| yaml::decode(s).ok())
-            .and_then(|v| {
-                v.get("include_students_in_global_survey")
-                    .and_then(|inner| inner.get("value"))
-                    .and_then(YVal::as_bool)
-            })
-            .unwrap_or(false);
-        if !include_students {
-            let mut types: Vec<&str> = enrollments
-                .iter()
-                .map(|e| e.enrollment_type.as_str())
-                .collect();
-            types.sort_unstable();
-            types.dedup();
-            if types == ["StudentEnrollment"] {
-                current.retain(|a| {
-                    a.required_account_service.as_deref() != Some("account_survey_notifications")
-                });
-            }
-        }
-    }
-
-    current.sort_by(|a, b| a.end_at.cmp(&b.end_at));
-    current.reverse();
-    Ok(current)
-}
-
-fn simple_role_match_key(r: &edb::SimpleRoleRow) -> String {
-    if r.workflow_state == "built_in" {
-        format!("builtin:{}", r.name)
-    } else {
-        format!("id:{}", r.id)
-    }
-}
-
-fn is_built_in_role_name(name: &str) -> bool {
-    matches!(
-        name,
-        "AccountAdmin"
-            | "StudentEnrollment"
-            | "TeacherEnrollment"
-            | "TaEnrollment"
-            | "ObserverEnrollment"
-            | "DesignerEnrollment"
-            | "StudentViewEnrollment"
-            | "RootAccountAdmin"
-    )
-}
-
-fn parse_allowed_services(raw: Option<&str>) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let Some(s) = raw else { return out };
-    for part in s.split(',') {
-        let trimmed = part.trim().trim_start_matches('+').trim_start_matches('-');
-        if !trimmed.is_empty() && !part.trim().starts_with('-') {
-            out.insert(trimmed.to_string());
-        }
-    }
-    out
-}
-
-async fn load_closed_notification_ids(
-    pool: &canvas_db::PgPool,
-    user_id: i64,
-) -> Result<Vec<i64>, Fallback> {
-    let Some(raw) = edb::user_preferences_yaml(pool, user_id)
-        .await
-        .map_err(db_err)?
-    else {
-        return Ok(Vec::new());
-    };
-    if raw.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let parsed = crate::api::raised::yaml(&raw)?;
-    let Some(val) = parsed.get("closed_notifications") else {
-        return Ok(Vec::new());
-    };
-    if matches!(val, YVal::Symbol(s) | YVal::Str(s) if s == "external") {
-        let Some(ext_raw) = edb::get_user_preference_value(pool, user_id, "closed_notifications")
-            .await
-            .map_err(db_err)?
-        else {
-            return Ok(Vec::new());
-        };
-        let ext_val =
-            crate::api::raised::yaml(&ext_raw)?;
-        let Some(items) = ext_val.as_array() else {
-            return Ok(Vec::new());
-        };
-        return Ok(items.iter().filter_map(YVal::as_i64).collect());
-    }
-    let Some(items) = val.as_array() else {
-        return Ok(Vec::new());
-    };
-    Ok(items.iter().filter_map(YVal::as_i64).collect())
-}
-
-// write-safety: drops ids of expired notifications; Rails' rerun finds them dropped
-async fn save_closed_notification_ids(
-    pool: &canvas_db::PgPool,
-    user_id: i64,
-    ids: &[i64],
-    now: NaiveDateTime,
-) -> Result<(), Fallback> {
-    let raw = edb::user_preferences_yaml(pool, user_id)
-        .await
-        .map_err(db_err)?;
-    let mut pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(raw.as_deref())?;
-    let seq = YVal::Array(ids.iter().map(|&id| YVal::Int(id)).collect());
-    let pref_val = if ids.is_empty() {
-        seq
-    } else {
-        let ext_yaml = yaml::encode(&seq);
-        edb::upsert_user_preference_value(pool, user_id, "closed_notifications", &ext_yaml)
-            .await
-            .map_err(crate::api::Fallback::after_write)?;
-        YVal::Symbol("external".into())
-    };
-    set_yaml_pref_key(&mut pairs, "closed_notifications", pref_val);
-    let dumped = yaml::encode(&YVal::Hash(pairs));
-    edb::update_user_preferences_yaml(pool, user_id, &dumped, now)
-        .await
-        .map_err(crate::api::Fallback::after_write)?;
-    Ok(())
+    match inv.role_name.as_str() {
+        "StudentEnrollment" | "StudentViewEnrollment" if career => "Learner",
+        "TeacherEnrollment" if career => "Instructor",
+        "TaEnrollment" if career => "Facilitator",
+        name => dashboard::role_label(Some(name)),
+    }.to_string()
 }
 
 // ============================================================================
@@ -1559,7 +1157,7 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -1755,6 +1353,10 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
 
     let mut nodes_json = Vec::with_capacity(slice.edges.len());
     for (_, r) in &slice.edges {
+        let topic = parent_topic(req, r.assignment_kind.as_deref(), r.parent_assignment_id).await?;
+        let completion = checkpoint_completion(
+            req, topic, user_for_submissions, r.submission_type.as_deref(), r.sub_assignment_tag.as_deref(),
+        ).await?;
         let secs_late = submission_seconds_late(
             r.cached_due_date,
             r.submitted_at,
@@ -1762,10 +1364,9 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
             r.seconds_late_override,
             r.submission_type.as_deref(),
             r.cached_quiz_lti,
-            r.assignment_kind.as_deref(),
-            r.sub_assignment_tag.as_deref(),
+            completion,
             now,
-        )?;
+        );
         let is_late = submission_is_late(
             r.excused,
             r.custom_grade_status_id,
@@ -1785,11 +1386,7 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
             r.submission_types.as_deref(),
         );
 
-        let url_asgn_id = if r.assignment_kind.as_deref() == Some("SubAssignment") {
-            return Err(Fallback("graphql: GetUserCourseWork SubAssignment"));
-        } else {
-            r.assignment_id
-        };
+        let url_asgn_id = topic.and(r.parent_assignment_id).unwrap_or(r.assignment_id);
         let html_url = format!("{origin}/courses/{}/assignments/{url_asgn_id}", r.course_id);
 
         let sub_types: Vec<Value> = {
@@ -2051,7 +1648,7 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
     let Some(raw_uid) = var_id(&req.variables, "userID") else {
         return required_variable(req, "userID");
     };
-    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -2204,7 +1801,7 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
         }
 
         // 4. Favorite courses (`UserType#favorite_courses_connection` -> `User#menu_courses`)
-        let menu_courses = load_menu_courses_for_user(req, req.user_id, now).await?;
+        let (menu_courses, _) = dashboard::load_menu_courses(&req.call, req.user_id, None, None).await?;
         let courses_page = paginate_connection(
             &menu_courses,
             None,
@@ -2412,112 +2009,6 @@ fn inbox_course_json(
     Value::Object(obj)
 }
 
-/// Computes `User#menu_courses` (matching `app/models/user.rb:3384`).
-async fn load_menu_courses_for_user(
-    req: &GqlRequest,
-    user_id: i64,
-    now: NaiveDateTime,
-) -> Result<Vec<ddb::MenuCourseRow>, Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
-    if gdb_dash::has_temporary_invitations(pool, user_id)
-        .await
-        .map_err(db_err)?
-    {
-        return Err(Fallback("graphql: GetUserCourses temporary invitations"));
-    }
-    let limit: usize = canvas_db::settings::get(pool, "menu_course_limit")
-        .await
-        .map_err(db_err)?
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(20);
-    let fav_ids = ddb::favorite_context_ids(pool, user_id, "Course")
-        .await
-        .map_err(db_err)?;
-    let mut courses = ddb::courses_with_primary_enrollment(pool, user_id, None, None)
-        .await
-        .map_err(db_err)?;
-    let favorites = if fav_ids.is_empty() {
-        Vec::new()
-    } else {
-        ddb::courses_with_primary_enrollment(pool, user_id, Some(&fav_ids), None)
-            .await
-            .map_err(db_err)?
-    };
-
-    courses.sort_by(|a, b| {
-        a.primary_enrollment_rank
-            .cmp(&b.primary_enrollment_rank)
-            .then_with(|| {
-                let da = now - a.primary_enrollment_date.unwrap_or(now);
-                let db_ = now - b.primary_enrollment_date.unwrap_or(now);
-                da.cmp(&db_)
-            })
-    });
-    courses.truncate(limit);
-    crate::routes::calendar::collate_by(
-        &mut courses,
-        |c| c.name.as_deref().unwrap_or(""),
-        |_, _| std::cmp::Ordering::Equal,
-        false,
-        "graphql: GetUserCourses ICU sort key",
-    )?;
-    courses.sort_by_key(|c| c.primary_enrollment_rank);
-
-    let all_cids: Vec<i64> = courses
-        .iter()
-        .chain(favorites.iter())
-        .map(|c| c.id)
-        .collect();
-    if all_cids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let scope = GroupScope {
-        users: vec![UserId(user_id)],
-        courses: all_cids.iter().copied().map(CourseId).collect(),
-        ..Default::default()
-    };
-    let facts = load_groups(pool, &scope)
-        .await
-        .map_err(db_err)?;
-    let env = flag_env(&req.call).await?;
-    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
-    let (any_k5, horizon_admin): (bool, HashMap<i64, bool>) = flags
-        .settle(&env, |f| {
-            let p = Policy::new(&facts, f, now);
-            let mut k5 = false;
-            let mut hadmin = HashMap::new();
-            for c in courses.iter().chain(favorites.iter()) {
-                if p.inherited_setting(AccountId(c.account_id), "enable_as_k5_account", false)
-                    .0
-                {
-                    k5 = true;
-                }
-                if c.horizon_course {
-                    let is_admin = facts
-                        .courses
-                        .get(&CourseId(c.id))
-                        .is_some_and(|fc| p.grants(fc, Some(UserId(user_id)), "read_as_admin"));
-                    hadmin.insert(c.id, is_admin);
-                }
-            }
-            (k5, hadmin)
-        })
-        .await
-        .map_err(db_err)?;
-
-    if any_k5 {
-        return Err(Fallback("graphql: GetUserCourses K5 menu_courses"));
-    }
-
-    let mut menu = if favorites.is_empty() {
-        courses
-    } else {
-        favorites
-    };
-    menu.retain(|c| !c.horizon_course || *horizon_admin.get(&c.id).unwrap_or(&false));
-    Ok(menu)
-}
-
 // ============================================================================
 // 4. GetUserAnnouncements
 // ============================================================================
@@ -2598,7 +2089,7 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -2867,9 +2358,7 @@ async fn handle_get_course_instructors(req: &GqlRequest, include_typename: bool)
         match super::helpers::prepare_relay_or_legacy_id(&raw, "Course") {
             Prepared::Id(s) => req_course_ids.extend(s.parse::<i64>().ok().filter(|id| id.to_string() == s)),
             Prepared::InvalidInput => {
-                return super::helpers::field_invalid_input(&req.raw_query, "courseInstructorsConnection", &raw)
-                    .map(|b| req.call.json(b))
-                    .ok_or(Fallback("graphql: GetCourseInstructorsPaginated id argument position"));
+                return super::helpers::path_invalid_input(req, &["courseInstructorsConnection"], &raw);
             }
             Prepared::WrongType => return Err(super::helpers::prepared_list_error()),
         }
@@ -3166,7 +2655,7 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
     };
     let (start_date, end_date) = (iso8601_value(req, start_str).await?, iso8601_value(req, end_str).await?);
     // variables are coerced before `legacyNode` resolves
-    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid, "User").await {
         Ok(id) => id,
         Err(out) => return out,
     };
@@ -3331,17 +2820,7 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
         let mut submitted_count: i64 = 0;
 
         for s in subs {
-            let secs_late = submission_seconds_late(
-                s.cached_due_date,
-                s.submitted_at,
-                s.late_policy_status.as_deref(),
-                s.seconds_late_override,
-                s.submission_type.as_deref(),
-                s.cached_quiz_lti,
-                s.assignment_kind.as_deref(),
-                s.sub_assignment_tag.as_deref(),
-                now,
-            )?;
+            let secs_late = stat_seconds_late(req, s, now).await?;
             let is_missing = submission_is_missing(
                 s.excused,
                 s.custom_grade_status_id,
@@ -3451,6 +2930,28 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
 // 7. UpdateWidgetDashboardConfig
 // ============================================================================
 
+/// Ruby reads config["filters"] and then assigns filters[widget_id].
+/// A stale preference of a different type can fail at either step.
+fn invalid_widget_config(value: &YVal, widget_id: Option<&str>) -> Fallback {
+    use crate::api::raised::yaml_class;
+    match value {
+        YVal::Array(_) => Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()),
+        YVal::Int(_) if widget_id.is_none() =>
+            Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()),
+        YVal::Str(s) if widget_id.is_some_and(|id| s.contains(id)) =>
+            Fallback::raised("TypeError", "no implicit conversion of Hash into String".into()),
+        YVal::Str(_) => Fallback::raised("IndexError", "string not matched".into()),
+        _ => {
+            let method = if widget_id.is_some() || matches!(value, YVal::Symbol(_)) { "[]=" } else { "[]" };
+            let receiver = match value {
+                YVal::Bool(true) => "true".to_string(),
+                _ => format!("an instance of {}", yaml_class(value)),
+            };
+            Fallback::raised("NoMethodError", format!("undefined method '{method}' for {receiver}"))
+        }
+    }
+}
+
 async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(widget_id) = req.variables.get("widgetId").and_then(Value::as_str) else {
         return required_variable(req, "widgetId");
@@ -3500,57 +3001,48 @@ async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typenam
 
     let mut prefs_pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(user_prefs_raw.as_deref())?;
 
-    let existing_val = get_pref_from_pairs(pool, req.user_id, &prefs_pairs, pref_key).await?;
-    let mut config_pairs: Vec<(YVal, YVal)> = match existing_val {
-        None | Some(YVal::Nil) => Vec::new(),
-        Some(YVal::Hash(h)) | Some(YVal::HashWithIndifferentAccess(h)) => h,
-        Some(_) => return Err(Fallback("graphql: non-hash widget_dashboard_config")),
+    let mut config = match get_pref_from_pairs(pool, req.user_id, &prefs_pairs, pref_key).await? {
+        None | Some(YVal::Nil | YVal::Bool(false)) => YVal::Hash(Vec::new()),
+        Some(value) => value,
     };
-
     if let Some(fmap) = filters_obj {
-        let new_filter_yaml = json_object_to_yaml(fmap)?;
-        let filters_pos = config_pairs
-            .iter()
-            .position(|(k, _)| matches!(k, YVal::Str(s) if s == "filters"));
-        match filters_pos {
-            Some(pos) => match &mut config_pairs[pos].1 {
+        let new_filter = json_object_to_yaml(fmap)?;
+        let pairs = match &mut config {
+            YVal::Hash(h) | YVal::HashWithIndifferentAccess(h) => h,
+            value => return Err(invalid_widget_config(value, None)),
+        };
+        if let Some((_, filters)) = pairs.iter_mut().find(|(k, _)| matches!(k, YVal::Str(s) if s == "filters")) {
+            match filters {
                 YVal::Hash(inner) | YVal::HashWithIndifferentAccess(inner) => {
-                    set_yaml_str_key(inner, widget_id, new_filter_yaml);
+                    set_yaml_str_key(inner, widget_id, new_filter);
                 }
-                YVal::Nil => {
-                    config_pairs[pos].1 =
-                        YVal::Hash(vec![(YVal::Str(widget_id.to_string()), new_filter_yaml)]);
+                YVal::Nil | YVal::Bool(false) => {
+                    *filters = YVal::Hash(vec![(YVal::Str(widget_id.into()), new_filter)]);
                 }
-                _ => {
-                    return Err(Fallback(
-                        "graphql: non-hash filters in widget_dashboard_config",
-                    ));
-                }
-            },
-            None => {
-                config_pairs.push((
-                    YVal::Str("filters".into()),
-                    YVal::Hash(vec![(YVal::Str(widget_id.to_string()), new_filter_yaml)]),
-                ));
+                value => return Err(invalid_widget_config(value, Some(widget_id))),
             }
+        } else {
+            pairs.push((YVal::Str("filters".into()), YVal::Hash(vec![(YVal::Str(widget_id.into()), new_filter)])));
         }
     }
 
     let now = req.call.ctx.clock.now_naive();
-    if config_pairs.is_empty() {
-        let already_empty = matches!(
-            get_pref_raw_entry(&prefs_pairs, pref_key),
-            Some(YVal::Hash(h)) if h.is_empty()
-        );
-        if !already_empty {
-            set_yaml_pref_key(&mut prefs_pairs, pref_key, YVal::Hash(Vec::new()));
+    let blank = match &config {
+        YVal::Hash(h) | YVal::HashWithIndifferentAccess(h) => h.is_empty(),
+        YVal::Array(values) => values.is_empty(),
+        YVal::Str(s) => s.trim().is_empty(),
+        _ => false,
+    };
+    if blank {
+        if get_pref_raw_entry(&prefs_pairs, pref_key) != Some(&config) {
+            set_yaml_pref_key(&mut prefs_pairs, pref_key, config);
             let dumped = yaml::encode(&YVal::Hash(prefs_pairs));
             ddb::update_user_preferences(pool, req.user_id, &dumped, now)
                 .await
                 .map_err(crate::api::Fallback::after_write)?;
         }
     } else {
-        let encoded = yaml::encode(&YVal::Hash(config_pairs));
+        let encoded = yaml::encode(&config);
         ddb::upsert_pref_value(pool, req.user_id, pref_key, None, &encoded)
             .await
             .map_err(crate::api::Fallback::after_write)?;

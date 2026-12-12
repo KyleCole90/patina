@@ -21,7 +21,7 @@ pub fn encode_relay_id(type_name: &str, id: impl std::fmt::Display) -> String {
 
 /// `GraphQL::Schema::UniqueWithinType.decode(relay_id)`.
 pub fn decode_relay_id(relay_id: &str) -> Option<(String, String)> {
-    let bytes = STANDARD.decode(relay_id).ok()?;
+    let bytes = decode_relay_bytes(relay_id)?;
     let decoded = String::from_utf8(bytes).ok()?;
     let (ty, id) = decoded.split_once('-')?;
     Some((ty.to_string(), id.to_string()))
@@ -31,13 +31,17 @@ pub fn decode_relay_id(relay_id: &str) -> Option<(String, String)> {
 /// on this id: Ruby's `Base64.urlsafe_decode64` (`-_` to `+/`, padded to a
 /// multiple of 4 when it has no `=`, then strict) fails.
 pub fn relay_id_invalid_input(relay_id: &str) -> bool {
-    let mut s: String = relay_id.chars().map(|c| match c { '-' => '+', '_' => '/', c => c }).collect();
-    if !s.ends_with('=') && s.len() % 4 != 0 {
-        while s.len() % 4 != 0 {
-            s.push('=');
+    decode_relay_bytes(relay_id).is_none()
+}
+
+fn decode_relay_bytes(raw: &str) -> Option<Vec<u8>> {
+    let mut padded = raw.replace('-', "+").replace('_', "/");
+    if !padded.ends_with('=') {
+        while padded.len() % 4 != 0 {
+            padded.push('=');
         }
     }
-    STANDARD.decode(&s).is_err()
+    STANDARD.decode(padded).ok()
 }
 
 /// The types `GraphQLNodeLoader.load` knows; any other raises
@@ -47,11 +51,7 @@ const NODE_LOADER_TYPES: &[&str] = &["Account", "AccountBySis", "AccountNotifica
 /// The type `CanvasSchema.object_from_id` reads from a base64-valid relay id:
 /// the decoded bytes up to the first `-` (all of them without one).
 pub fn relay_id_type(relay_id: &str) -> Option<Vec<u8>> {
-    let mut s: String = relay_id.chars().map(|c| match c { '-' => '+', '_' => '/', c => c }).collect();
-    while !s.ends_with('=') && s.len() % 4 != 0 {
-        s.push('=');
-    }
-    let bytes = STANDARD.decode(&s).ok()?;
+    let bytes = decode_relay_bytes(relay_id)?;
     Some(bytes.split(|b| *b == b'-').next().unwrap_or_default().to_vec())
 }
 
@@ -102,11 +102,22 @@ pub fn field_path_pos(doc: &str, path: &[&str]) -> Option<(usize, usize)> {
     pos
 }
 
-/// The `Invalid input` error an id argument's prepare raises on the field
-/// at `path` (that field is null).
-pub fn invalid_input_error(doc: &str, path: &[&str], raw: &str) -> Option<Value> {
-    let (line, column) = field_path_pos(doc, path)?;
-    Some(json!({"message": invalid_input_message(raw)?, "locations": [{"line": line, "column": column}], "path": path}))
+/// GraphQL::ExecutionError#to_h includes locations when the error
+/// has a source node. An error with only a path still belongs to that
+/// field and must not be attributed to an invented line or column.
+pub fn error_at(doc: &str, path: &[&str], message: &str) -> Value {
+    let mut err = Map::new();
+    err.insert("message".into(), json!(message));
+    if let Some((line, column)) = field_path_pos(doc, path) {
+        err.insert("locations".into(), json!([{"line": line, "column": column}]));
+    }
+    err.insert("path".into(), json!(path));
+    Value::Object(err)
+}
+
+pub fn invalid_input_error(doc: &str, path: &[&str], raw: &str) -> Value {
+    let message = format!("Invalid input: {}", crate::api::raised::ruby_inspect_str(raw));
+    error_at(doc, path, &message)
 }
 
 /// One id in a list argument (`userIds: [$id]`) through
@@ -123,39 +134,25 @@ pub enum ListId {
     InvalidInput,
 }
 
-/// [`ListId`] for `raw`; an id `where` and `Shard.global_id_for` would
-/// read differently goes to Rails.
-pub fn list_id(raw: &str, expected: &str) -> Result<ListId, crate::api::Fallback> {
-    use crate::api::find::{NO_ROW, find_id, where_id};
-    Ok(match prepare_relay_or_legacy_id(raw, expected) {
-        Prepared::Id(t) => {
-            let id = where_id(&t);
-            if find_id(&t).ok().flatten() != id {
-                return Err(crate::api::Fallback("graphql: list id read two ways"));
-            }
-            ListId::Id(id.unwrap_or(NO_ROW))
-        }
+/// List arguments feed Active Record WHERE predicates, not IDLoader.
+pub fn list_id(raw: &str, expected: &str) -> ListId {
+    use crate::api::find::{NO_ROW, where_id};
+    match prepare_relay_or_legacy_id(raw, expected) {
+        Prepared::Id(t) => ListId::Id(where_id(&t).unwrap_or(NO_ROW)),
         Prepared::WrongType => ListId::WrongType,
         Prepared::InvalidInput => ListId::InvalidInput,
-    })
+    }
 }
 
 /// `Invalid input` raised by an id argument's prepare on the field at
 /// `path`: that field is null, its parents are objects.
 pub fn path_invalid_input(req: &super::GqlRequest, path: &[&str], raw: &str) -> super::Outcome {
-    let body = (|| {
-        let (line, column) = field_path_pos(&req.raw_query, path)?;
-        let (leaf, parents) = path.split_last()?;
-        let mut data = Map::new();
-        data.insert((*leaf).into(), Value::Null);
-        for p in parents.iter().rev() {
-            let mut outer = Map::new();
-            outer.insert((*p).into(), Value::Object(data));
-            data = outer;
-        }
-        Some(execution_error_response(&invalid_input_message(raw)?, line, column, path, data))
-    })();
-    body.map(|b| req.call.json(b)).ok_or(crate::api::Fallback("graphql: id argument position"))
+    let mut data = Value::Null;
+    for field in path.iter().rev() {
+        data = json!({(*field): data});
+    }
+    let error = invalid_input_error(&req.raw_query, path, raw);
+    Ok(req.call.json(json!({"errors": [error], "data": data})))
 }
 
 /// `raise GraphQL::ExecutionError, message` in root field `field`, which is
@@ -163,11 +160,8 @@ pub fn path_invalid_input(req: &super::GqlRequest, path: &[&str], raw: &str) -> 
 /// (`PostgresTimeoutFieldExtension` runs each mutation in a transaction), so
 /// answer it before any write.
 pub fn root_field_error(req: &super::GqlRequest, field: &str, message: &str) -> super::Outcome {
-    let (line, column) =
-        root_field_pos(&req.raw_query, field).ok_or(crate::api::Fallback("graphql: error location"))?;
-    let mut data = Map::new();
-    data.insert(field.into(), Value::Null);
-    Ok(req.call.json(execution_error_response(message, line, column, &[field], data)))
+    let error = error_at(&req.raw_query, &[field], message);
+    Ok(req.call.json(json!({"errors": [error], "data": {field: null}})))
 }
 
 /// [`root_field_error`] with `I18n.t(default, vars)`, in the request's
@@ -201,22 +195,54 @@ pub fn missing_discussion() -> crate::api::Fallback {
 /// `GraphQLNodeLoader` branch raises `missing` when nothing loads
 /// (a relay id, a non-numeric id, an id with no row is checked by the
 /// caller): [`missing_discussion`], [`missing_module`].
-pub fn node_row_id(raw: &str, missing: fn() -> crate::api::Fallback) -> Result<i64, crate::api::Fallback> {
-    loader_id(raw)?.ok_or_else(missing)
+pub async fn node_row_id(
+    req: &super::GqlRequest,
+    raw: &str,
+    kind: &str,
+    missing: fn() -> crate::api::Fallback,
+) -> Result<i64, crate::api::Fallback> {
+    loader_id(req, raw, kind).await?.ok_or_else(missing)
+}
+
+/// A node outside the inline fragment still has to load and authorize.
+/// Only the Apollo document selects __typename outside that fragment.
+pub(super) async fn other_node(
+    req: &super::GqlRequest,
+    kind: &str,
+    id: i64,
+    with_typename: bool,
+) -> Result<Value, crate::api::Fallback> {
+    use super::raised::db_err;
+    let pool = req.call.ctx.app.db.default_pool();
+    let visible = match kind {
+        "Course" => super::ops_reads::course_rights_pair(req, id, "read", "read_as_admin").await?.0,
+        "User" => super::ops_reads::legacy_user_visible(req, id).await?,
+        "Assignment" => match canvas_db::graphql_reads::student_assignment(pool, id).await.map_err(db_err)? {
+            Some(a) => super::ops_reads::assignment_can_read(req, &a).await?.0,
+            None => false,
+        },
+        "Discussion" => {
+            let topic = canvas_db::graphql_discussions::find_topic(pool, id)
+                .await.map_err(db_err)?.ok_or_else(missing_discussion)?;
+            topic.workflow_state != "deleted"
+                && super::ops_discussions::topic_node_rights(req, &topic).await?.1
+        }
+        "Module" => super::ops_modules::readable_module(req, id).await?.is_some(),
+        _ => return Err(crate::api::Fallback("graphql: node of another type")),
+    };
+    let node = if !visible { Value::Null } else if with_typename { json!({"__typename": kind}) } else { json!({}) };
+    Ok(node)
 }
 
 /// The row id `key: node(id: raw)` loads (`CanvasSchema.object_from_id`)
 /// in a document that reads it only as `... on <expected>`: `Ok(None)`
 /// where the field is null, else Rails' answer for an id that isn't
 /// base64 (`Invalid input` on the field) or names a type
-/// `GraphQLNodeLoader` doesn't know (a 500). A row of another known type
-/// goes to Rails.
-pub fn node_id(req: &super::GqlRequest, raw: &str, expected: &str, key: &str) -> Result<Option<i64>, super::Outcome> {
+/// `GraphQLNodeLoader` doesn't know (a 500).
+pub async fn node_id(req: &super::GqlRequest, raw: &str, expected: &str, key: &str, with_typename: bool) -> Result<Option<i64>, super::Outcome> {
     use crate::api::Fallback;
     if relay_id_invalid_input(raw) {
-        return Err(field_invalid_input(&req.raw_query, key, raw)
-            .map(|b| req.call.json(b))
-            .ok_or(Fallback("graphql: node position")));
+        return Err(path_invalid_input(req, &[key], raw));
     }
     if relay_id_unsupported_type(raw) {
         let ty = relay_id_type(raw).unwrap_or_default();
@@ -225,77 +251,30 @@ pub fn node_id(req: &super::GqlRequest, raw: &str, expected: &str, key: &str) ->
             message: format!("don't know how to load {}", String::from_utf8_lossy(&ty)),
         })));
     }
-    let mut s: String = raw.chars().map(|c| match c { '-' => '+', '_' => '/', c => c }).collect();
-    while !s.ends_with('=') && s.len() % 4 != 0 {
-        s.push('=');
-    }
-    // `relay_id_invalid_input(raw)` already checked this exact base64 decode.
-    let Ok(bytes) = STANDARD.decode(&s) else {
-        return Ok(None);
+    let Some(bytes) = decode_relay_bytes(raw) else {
+        return Err(path_invalid_input(req, &[key], raw));
     };
     let mut parts = bytes.splitn(2, |b| *b == b'-');
-    if parts.next() != Some(expected.as_bytes()) {
-        return Err(Err(Fallback("graphql: node of another type")));
+    let kind = parts.next().unwrap_or_default();
+    if kind != expected.as_bytes() {
+        let kind = String::from_utf8_lossy(kind);
+        let id = std::str::from_utf8(parts.next().unwrap_or_default()).unwrap_or_default();
+        let id = loader_id(req, id, &kind).await.map_err(Err)?.unwrap_or(crate::api::find::NO_ROW);
+        let node = other_node(req, &kind, id, with_typename).await.map_err(Err)?;
+        return Err(Ok(req.call.json(json!({"data": {key: node}}))));
     }
     match parts.next() {
         None => Ok(None),
         Some(id) => match std::str::from_utf8(id) {
-            Ok(text) => loader_id(text).map_err(Err),
+            Ok(text) => loader_id(req, text, expected).await.map_err(Err),
             Err(_) => Ok(None),
         },
     }
 }
 
-/// Whether the request's own document selects a field named `name`
-/// anywhere (fragments too): always for a known document; for a
-/// projection ([`super::GqlRequest::incoming_query`]), only if it names
-/// it. A field under `@skip`/`@include` goes to Rails.
-pub fn selects_field(req: &super::GqlRequest, name: &str) -> Result<bool, crate::api::Fallback> {
-    use async_graphql_parser::Positioned;
-    use async_graphql_parser::types::{DocumentOperations, Selection, SelectionSet};
-    fn walk(set: &Positioned<SelectionSet>, name: &str, found: &mut bool, directive: &mut bool) {
-        for item in &set.node.items {
-            match &item.node {
-                Selection::Field(f) => {
-                    if f.node.name.node.as_str() == name {
-                        *found = true;
-                        *directive |= !f.node.directives.is_empty();
-                    }
-                    walk(&f.node.selection_set, name, found, directive);
-                }
-                Selection::InlineFragment(fr) => walk(&fr.node.selection_set, name, found, directive),
-                Selection::FragmentSpread(_) => {}
-            }
-        }
-    }
-    let Some(incoming) = req.incoming_query.as_deref() else {
-        return Ok(true);
-    };
-    let doc = async_graphql_parser::parse_query(incoming).map_err(|_| crate::api::Fallback("graphql: projection parse"))?;
-    let (mut found, mut directive) = (false, false);
-    match &doc.operations {
-        DocumentOperations::Single(op) => walk(&op.node.selection_set, name, &mut found, &mut directive),
-        DocumentOperations::Multiple(ops) => {
-            for op in ops.values() {
-                walk(&op.node.selection_set, name, &mut found, &mut directive);
-            }
-        }
-    }
-    for fr in doc.fragments.values() {
-        walk(&fr.node.selection_set, name, &mut found, &mut directive);
-    }
-    if directive {
-        return Err(crate::api::Fallback("graphql: projected field under a directive"));
-    }
-    Ok(found)
-}
-
-/// graphql-ruby's `Invalid input` error on root field `field`, which is null.
-pub fn field_invalid_input(doc: &str, field: &str, relay_id: &str) -> Option<Value> {
-    let (line, column) = root_field_pos(doc, field)?;
-    let mut data = Map::new();
-    data.insert(field.into(), Value::Null);
-    Some(execution_error_response(&invalid_input_message(relay_id)?, line, column, &[field], data))
+pub fn field_invalid_input(doc: &str, field: &str, relay_id: &str) -> Value {
+    let error = invalid_input_error(doc, &[field], relay_id);
+    json!({"errors": [error], "data": {field: null}})
 }
 
 /// `Base64Encoder.decode`'s `"Invalid input: #{encoded_text.inspect}"`.
@@ -303,43 +282,8 @@ pub fn invalid_input_message(relay_id: &str) -> Option<String> {
     Some(format!("Invalid input: {}", ruby_inspect(relay_id)?))
 }
 
-/// `String#inspect` for UTF-8 strings (ASCII escapes + printable chars).
 pub fn ruby_inspect(s: &str) -> Option<String> {
-    let mut out = String::from("\"");
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        match c {
-            b'"' => { out.push_str("\\\""); i += 1; }
-            b'\\' => { out.push_str("\\\\"); i += 1; }
-            b'#' if matches!(b.get(i + 1), Some(b'{' | b'$' | b'@')) => { out.push_str("\\#"); i += 1; }
-            b'\x07' => { out.push_str("\\a"); i += 1; }
-            b'\x08' => { out.push_str("\\b"); i += 1; }
-            b'\t' => { out.push_str("\\t"); i += 1; }
-            b'\n' => { out.push_str("\\n"); i += 1; }
-            b'\x0b' => { out.push_str("\\v"); i += 1; }
-            b'\x0c' => { out.push_str("\\f"); i += 1; }
-            b'\r' => { out.push_str("\\r"); i += 1; }
-            b'\x1b' => { out.push_str("\\e"); i += 1; }
-            0x20..=0x7e => { out.push(c as char); i += 1; }
-            0x00..=0x1f | 0x7f => {
-                use std::fmt::Write as _;
-                let _ = write!(&mut out, "\\u{:04X}", c);
-                i += 1;
-            }
-            _ => {
-                let ch = s[i..].chars().next()?;
-                if ch.is_control() {
-                    return None;
-                }
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out.push('"');
-    Some(out)
+    Some(crate::api::raised::ruby_inspect_str(s))
 }
 
 /// What `GraphQLHelpers.relay_or_legacy_id_prepare_func(expected)` gives a
@@ -389,9 +333,7 @@ pub fn prepared_root_id(
     match prepare_relay_or_legacy_id(raw, expected) {
         Prepared::Id(s) => Ok(Some(s)),
         Prepared::WrongType => Ok(None),
-        Prepared::InvalidInput => Err(field_invalid_input(&req.raw_query, field, raw)
-            .map(|b| req.call.json(b))
-            .ok_or(crate::api::Fallback("graphql: id argument position"))),
+        Prepared::InvalidInput => Err(path_invalid_input(req, &[field], raw)),
     }
 }
 
@@ -418,14 +360,7 @@ pub fn prepare_relay_or_legacy_id(raw: &str, expected: &str) -> Prepared {
     if !legacy.is_empty() && legacy.bytes().all(|b| b.is_ascii_digit()) {
         return Prepared::Id(raw.to_string());
     }
-    if relay_id_invalid_input(raw) {
-        return Prepared::InvalidInput;
-    }
-    let mut s: String = raw.chars().map(|c| match c { '-' => '+', '_' => '/', c => c }).collect();
-    while !s.ends_with('=') && s.len() % 4 != 0 {
-        s.push('=');
-    }
-    let Ok(bytes) = STANDARD.decode(&s) else { return Prepared::InvalidInput };
+    let Some(bytes) = decode_relay_bytes(raw) else { return Prepared::InvalidInput };
     let mut parts = bytes.splitn(2, |b| *b == b'-');
     match (parts.next(), parts.next()) {
         (Some(ty), Some(id)) if ty == expected.as_bytes() => Prepared::Id(String::from_utf8_lossy(id).into_owned()),
@@ -448,29 +383,28 @@ pub enum IdArg {
 /// a legacy id is `/\A\d+\Z/` (so `"12\n"` is one); anything else is a
 /// relay id whose decoded id goes to `Loaders::IDLoader` ([`loader_id`]).
 pub fn id_arg(raw: &str, expected_type: &str) -> Option<IdArg> {
-    let loaded = |id: &str| loader_id(id).ok().map(|id| id.map_or(IdArg::Null, IdArg::Id));
-    let legacy = raw.strip_suffix('\n').unwrap_or(raw);
-    if !legacy.is_empty() && legacy.bytes().all(|b| b.is_ascii_digit()) {
-        return loaded(raw);
+    match prepare_relay_or_legacy_id(raw, expected_type) {
+        Prepared::Id(text) => match loader_key(&text).ok()? {
+            LoaderKey::Exact(id) => Some(id.map_or(IdArg::Null, IdArg::Id)),
+            LoaderKey::Cast(_) => None,
+        },
+        Prepared::WrongType => Some(IdArg::Null),
+        Prepared::InvalidInput => Some(IdArg::InvalidInput),
     }
-    if relay_id_invalid_input(raw) {
-        return Some(IdArg::InvalidInput);
-    }
-    let mut s: String = raw.chars().map(|c| match c { '-' => '+', '_' => '/', c => c }).collect();
-    while !s.ends_with('=') && s.len() % 4 != 0 {
-        s.push('=');
-    }
-    let bytes = STANDARD.decode(&s).ok()?;
-    let mut parts = bytes.splitn(2, |b| *b == b'-');
-    let ty = parts.next().unwrap_or_default();
-    let id = parts.next();
-    if ty != expected_type.as_bytes() {
-        return Some(IdArg::Null);
-    }
-    match id {
-        None | Some([]) => Some(IdArg::Null),
-        Some(id) => loaded(std::str::from_utf8(id).ok()?),
-    }
+}
+
+#[derive(Debug, PartialEq)]
+enum LoaderKey {
+    Exact(Option<i64>),
+    Cast(i64),
+}
+
+fn loader_key(raw: &str) -> Result<LoaderKey, crate::api::Fallback> {
+    use crate::api::find::{find_id, where_id};
+    Ok(match find_id(raw)? {
+        Some(id) => LoaderKey::Exact(Some(id)),
+        None => where_id(raw).map_or(LoaderKey::Exact(None), LoaderKey::Cast),
+    })
 }
 
 /// The row `Loaders::IDLoader` loads for a raw id (`legacyNode(_id:)`, the
@@ -481,22 +415,29 @@ pub fn id_arg(raw: &str, expected_type: &str) -> Option<IdArg> {
 ///   full id no row has; `-12` loads nil.
 /// - Other strings load nil, unless `where(id:)` casts them to an id
 ///   (`12abc`, ` 12`): a row found that way is fulfilled under its own id,
-///   not the key, and graphql-batch raises `KeyError` (a 500, left to Rails).
-pub fn loader_id(raw: &str) -> Result<Option<i64>, crate::api::Fallback> {
-    use crate::api::find::{find_id, where_id};
-    match find_id(raw)? {
-        Some(id) => Ok(Some(id)),
-        None if where_id(raw).is_some() => {
-            Err(crate::api::Fallback("graphql: IDLoader KeyError on a cast id"))
+///   not the key, and graphql-batch raises `KeyError` (a 500).
+pub async fn loader_id(
+    req: &super::GqlRequest,
+    raw: &str,
+    kind: &str,
+) -> Result<Option<i64>, crate::api::Fallback> {
+    match loader_key(raw)? {
+        LoaderKey::Exact(id) => Ok(id),
+        LoaderKey::Cast(id) => {
+            if canvas_db::graphql_rows::cast_id_exists(req.call.ctx.app.db.default_pool(), kind, id)
+                .await.map_err(super::raised::db_err)?
+            {
+                return Err(crate::api::Fallback::raised("KeyError", format!("key not found: {id}")));
+            }
+            Ok(None)
         }
-        None => Ok(None),
     }
 }
 
 /// [`loader_id`] for `legacyNode(_id: $raw, type: ...)` as the document's
 /// only root field: the id, or `{"data":{"legacyNode":null}}`.
-pub fn legacy_node_id(req: &super::GqlRequest, raw: &str) -> Result<i64, super::Outcome> {
-    match loader_id(raw) {
+pub async fn legacy_node_id(req: &super::GqlRequest, raw: &str, kind: &str) -> Result<i64, super::Outcome> {
+    match loader_id(req, raw, kind).await {
         Ok(Some(id)) => Ok(id),
         Ok(None) => Err(Ok(req.call.json(json!({ "data": { "legacyNode": null } })))),
         Err(f) => Err(Err(f)),
@@ -505,20 +446,18 @@ pub fn legacy_node_id(req: &super::GqlRequest, raw: &str) -> Result<i64, super::
 
 /// The id for root field `field` (`course(id: $x)`), or Rails' answer
 /// when the id names nothing: `{"data":{field:null}}` or `Invalid input`.
-pub fn root_id_arg(
+pub async fn root_id_arg(
     req: &super::GqlRequest,
     raw: &str,
     expected_type: &str,
     field: &str,
 ) -> Result<i64, super::Outcome> {
-    match id_arg(raw, expected_type) {
-        Some(IdArg::Id(id)) => Ok(id),
-        Some(IdArg::Null) => Err(Ok(req.call.json(json!({ "data": { field: null } })))),
-        Some(IdArg::InvalidInput) => Err(field_invalid_input(&req.raw_query, field, raw)
-            .map(|b| req.call.json(b))
-            .ok_or(crate::api::Fallback("graphql: id argument position"))),
-        None => Err(Err(crate::api::Fallback("graphql: id argument Rails 500s on (KeyError, past i64)"))),
-    }
+    let id = match prepare_relay_or_legacy_id(raw, expected_type) {
+        Prepared::Id(text) => loader_id(req, &text, expected_type).await.map_err(Err)?,
+        Prepared::WrongType => None,
+        Prepared::InvalidInput => return Err(path_invalid_input(req, &[field], raw)),
+    };
+    id.ok_or_else(|| Ok(req.call.json(json!({ "data": { field: null } }))))
 }
 
 /// `GraphQLHelpers.parse_relay_or_legacy_id(raw, expected_type)`.
@@ -656,6 +595,15 @@ pub async fn with_time_zone<F: std::future::Future>(zone: crate::routes::calenda
     TIME_ZONE.scope(zone, f).await
 }
 
+/// `Types::DateTimeType.coerce_input`: a date or offset-less time is local
+/// to the request. Variable validation runs before the request zone is set.
+pub(super) fn date_time_input(value: Option<&Value>) -> Option<NaiveDateTime> {
+    let raw = value?.as_str()?;
+    TIME_ZONE
+        .try_with(|zone| crate::time_parse::zone_iso8601(zone, raw))
+        .unwrap_or_else(|_| crate::time_parse::zone_iso8601(&crate::routes::calendar::tz::CalTz::utc(), raw))
+}
+
 /// A UTC `NaiveDateTime` as `Types::DateTimeType.coerce_result`
 /// (`time.iso8601`) prints it: in `Time.zone`, `Z` only for UTC (and
 /// outside a request).
@@ -759,6 +707,11 @@ mod tests {
     #[test]
     fn invalid_input_matches_ruby_urlsafe_decode64() {
         assert!(relay_id_invalid_input("4"));
+        assert_eq!(decode_relay_id("VXNlci0yNjU4Ng"), Some(("User".into(), "26586".into())));
+        assert_eq!(relay_id_type("VXNlci0yNjU4Ng"), Some(b"User".to_vec()));
+        assert_eq!(list_id("VXNlci0yNjU4Ng", "User"), ListId::Id(26586));
+        assert_eq!(list_id(&encode_relay_id("Course", "12extra"), "Course"), ListId::Id(12));
+        assert!(relay_id_invalid_input("VXNlci0yNjU4Ng="));
         assert!(!relay_id_invalid_input("U3VibWlzc2lvbi00"));
         assert!(!relay_id_invalid_input("Q291cnNlLTEyMw=="));
         assert!(relay_id_invalid_input("44"));
@@ -783,13 +736,15 @@ mod tests {
         assert_eq!(id_arg(&relay("abc"), "Assignment"), Some(IdArg::Null));
         assert_eq!(id_arg(&relay("12abc"), "Assignment"), None);
         assert_eq!(id_arg(&relay(" 12"), "Assignment"), None);
-        assert_eq!(loader_id("12\n").ok(), Some(Some(12)));
-        assert_eq!(loader_id("-12").ok(), Some(None));
-        assert!(loader_id("12abc").is_err());
+        assert_eq!(loader_key("12\n").ok(), Some(LoaderKey::Exact(Some(12))));
+        assert_eq!(loader_key("-12").ok(), Some(LoaderKey::Exact(None)));
+        assert_eq!(loader_key("12abc").ok(), Some(LoaderKey::Cast(12)));
         assert!(!relay_id_unsupported_type("U3VibWlzc2lvbi00"));
         assert_eq!(relay_id_type("U3VibWlzc2lvbi00").as_deref(), Some(&b"Submission"[..]));
-        let r = field_invalid_input("query Q($id: ID!) {\n  node(id: $id) { id }\n}", "node", "4").unwrap();
-        let aliased = field_invalid_input("query Q($id: ID!) {\n  n: node(id: $id) { id }\n}", "n", "4").unwrap();
+        let r = field_invalid_input("query Q($id: ID!) {\n  node(id: $id) { id }\n}", "node", "4");
+        assert_eq!(error_at("query Q { course { id } }", &["course", "name"], "oops"),
+                   json!({"message": "oops", "path": ["course", "name"]}));
+        let aliased = field_invalid_input("query Q($id: ID!) {\n  n: node(id: $id) { id }\n}", "n", "4");
         assert_eq!(aliased["errors"][0]["path"], json!(["n"]));
         assert_eq!(aliased["errors"][0]["locations"], json!([{"line": 2, "column": 3}]));
         assert_eq!(
@@ -1179,4 +1134,20 @@ pub async fn resolve_avatar_url(
         *u = format!("{origin}{u}");
     }
     Ok(url.filter(|s| !s.is_empty()))
+}
+
+/// AbstractAssignment#new_quizzes_anonymous_participants?
+pub(super) fn anonymous_participants(settings: Option<&str>) -> bool {
+    settings
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("new_quizzes")?.get("anonymous_participants").cloned())
+        .is_some_and(|v| match v {
+            Value::Bool(b) => b,
+            Value::String(s) => !matches!(
+                s.to_ascii_lowercase().as_str(),
+                "" | "0" | "f" | "false" | "off"
+            ),
+            Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+            _ => false,
+        })
 }

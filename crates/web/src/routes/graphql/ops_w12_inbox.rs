@@ -265,14 +265,14 @@ fn truthy(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Bool(true)))
 }
 
-enum RestResult {
+pub(super) enum RestResult {
     Ok(Value),
     Err { status: StatusCode, body: Value },
 }
 
 /// Runs a ported REST handler with `params` as its request parameters,
 /// returning `RestResult::Err` on non-2xx instead of falling back.
-async fn rest_call<F, Fut>(req: &GqlRequest, params: Map<String, Value>, handler: F) -> Result<RestResult, Fallback>
+pub(super) async fn rest_call<F, Fut>(req: &GqlRequest, params: Map<String, Value>, handler: F) -> Result<RestResult, Fallback>
 where
     F: FnOnce(Call) -> Fut,
     Fut: std::future::Future<Output = Outcome>,
@@ -293,18 +293,6 @@ where
         Ok(RestResult::Ok(body))
     } else {
         Ok(RestResult::Err { status, body })
-    }
-}
-
-/// Runs a ported REST handler with `params` as its request parameters (for graded-topic callers).
-pub(super) async fn rest_json<F, Fut>(req: &GqlRequest, params: Map<String, Value>, handler: F) -> Result<Value, Fallback>
-where
-    F: FnOnce(Call) -> Fut,
-    Fut: std::future::Future<Output = Outcome>,
-{
-    match rest_call(req, params, handler).await? {
-        RestResult::Ok(v) => Ok(v),
-        RestResult::Err { .. } => Err(Fallback("graphql: rest delegation error")),
     }
 }
 
@@ -809,7 +797,7 @@ fn prepare_id_list(
     }
 }
 
-fn kaltura_has_partner(settings_yaml: Option<&str>) -> bool {
+pub(super) fn kaltura_has_partner(settings_yaml: Option<&str>) -> bool {
     let Some(s) = settings_yaml else { return false };
     let Ok(canvas_core::yaml::Value::Hash(pairs)) = canvas_core::yaml::decode(s) else {
         return false;
@@ -823,44 +811,20 @@ fn kaltura_has_partner(settings_yaml: Option<&str>) -> bool {
     has("partner_id") && has("subpartner_id")
 }
 
-/// Renders the `InboxConversationMessage` payload for `AddConversationMessage`,
-/// supporting `attachments` (`File`) and unconfigured-Kaltura `mediaComment` errors.
-async fn render_added_message(
+/// The InboxAttachment fragment is shared by reads and AddConversationMessage.
+pub(super) async fn message_attachments(
     req: &GqlRequest,
-    m: &canvas_db::graphql_inbox_outcomes::VisibleConversationMessageRow,
-    r: &Render,
-) -> Result<Value, Fallback> {
+    message_id: i64,
+    root_id: i64,
+    apollo: bool,
+) -> Result<Vec<Value>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
-    if m.media_comment_id.as_deref().is_some_and(|s| !s.is_empty()) {
-        // Kaltura is checked before the write; reaching here means Kaltura is
-        // unconfigured, so `MediaObject#media_sources` raises `NoMethodError`.
-        return Err(Fallback::after_write(RubyError {
-            class: "NoMethodError",
-            message: "undefined method '[]' for nil".into(),
-        }));
-    }
-    let cmp_rows = canvas_db::graphql_inbox_outcomes::message_participant_user_ids(pool, &[m.id])
-        .await
-        .map_err(db_err)?;
-    let mut cmps: Vec<i64> = cmp_rows.into_iter().map(|(_, uid)| uid).collect();
-    let mut user_ids = cmps.clone();
-    if let Some(aid) = m.author_id {
-        user_ids.push(aid);
-    }
-    user_ids.sort_unstable();
-    user_ids.dedup();
-    let users: HashMap<i64, UserBrief> = inbox_store::users_by_ids(pool, &user_ids)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|u| (u.id, u))
-        .collect();
-    let atts = idb::message_attachments(pool, m.id).await.map_err(db_err)?;
+    let atts = idb::message_attachments(pool, message_id).await.map_err(db_err)?;
     let origin = &req.call.origin;
     let mut att_vals = Vec::with_capacity(atts.len());
     if !atts.is_empty() {
         let env = flag_env(&req.call).await?;
-        let target = canvas_flags::Target::account(&env, r.root.id).await.map_err(db_err)?;
+        let target = canvas_flags::Target::account(&env, root_id).await.map_err(db_err)?;
         let use_loc = env
             .feature_enabled(&target, "file_association_access_conversation")
             .await
@@ -881,7 +845,7 @@ async fn render_added_message(
             .is_some_and(|l| matches!(l.source, crate::Source::Session));
         let include_verifier = in_app && !no_verifier;
         let loc = if use_loc {
-            Some(format!("conversation_message_{}", m.id))
+            Some(format!("conversation_message_{}", message_id))
         } else {
             None
         };
@@ -925,17 +889,56 @@ async fn render_added_message(
             } else {
                 Value::Null
             };
-            att_vals.push(json!({
+            let mut value = json!({
                 "_id": att.id.to_string(),
                 "displayName": att.display_name.clone().or_else(|| att.filename.clone()),
                 "id": encode_relay_id("File", att.id),
                 "mimeClass": canvas_serializers::attachment::mime_class(att.content_type.as_deref()),
                 "url": url,
                 "thumbnailUrl": thumb_url,
-                "__typename": "File",
-            }));
+            });
+            if apollo {
+                value["__typename"] = json!("File");
+            }
+            att_vals.push(value);
         }
     }
+    Ok(att_vals)
+}
+
+/// Renders the `InboxConversationMessage` payload for `AddConversationMessage`,
+/// supporting `attachments` (`File`) and unconfigured-Kaltura `mediaComment` errors.
+async fn render_added_message(
+    req: &GqlRequest,
+    m: &canvas_db::graphql_inbox_outcomes::VisibleConversationMessageRow,
+    r: &Render,
+) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    if m.media_comment_id.as_deref().is_some_and(|s| !s.is_empty()) {
+        // Kaltura is checked before the write; reaching here means Kaltura is
+        // unconfigured, so `MediaObject#media_sources` raises `NoMethodError`.
+        return Err(Fallback::after_write(RubyError {
+            class: "NoMethodError",
+            message: "undefined method '[]' for nil".into(),
+        }));
+    }
+    let cmp_rows = canvas_db::graphql_inbox_outcomes::message_participant_user_ids(pool, &[m.id])
+        .await
+        .map_err(db_err)?;
+    let mut cmps: Vec<i64> = cmp_rows.into_iter().map(|(_, uid)| uid).collect();
+    let mut user_ids = cmps.clone();
+    if let Some(aid) = m.author_id {
+        user_ids.push(aid);
+    }
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    let users: HashMap<i64, UserBrief> = inbox_store::users_by_ids(pool, &user_ids)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|u| (u.id, u))
+        .collect();
+    let att_vals = message_attachments(req, m.id, r.root.id, true).await?;
     let author_v = match m.author_id.and_then(|aid| users.get(&aid)) {
         Some(u) => inbox_user_json_resolved(req, u, r).await?,
         None => Value::Null,

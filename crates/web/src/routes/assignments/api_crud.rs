@@ -891,7 +891,7 @@ fn parse_ab_guid(ap: &indexmap::IndexMap<String, Param>) -> Option<Vec<String>> 
 }
 
 /// Compute `AssignmentUtil` SIS rules from the account chain.
-async fn load_sis_account_rules(
+pub(crate) async fn load_sis_account_rules(
     call: &Call,
     pool: &canvas_db::PgPool,
     course_id: i64,
@@ -1221,20 +1221,20 @@ pub(crate) enum CreateCaller<'a> {
     /// `bare`: `DiscussionTopicsController`'s `@context.assignments.build` saved by
     /// the topic's sync save (no `points_possible` default, no submission recompute);
     /// the caller then runs `update_api_assignment`.
-    Topic { description: Option<&'a str>, for_checkpoints: bool, bare: bool },
+    Topic { description: Option<&'a str>, for_checkpoints: bool, bare: bool, deferred_refreshes: usize },
 }
 
 /// `create_api_assignment` for a new graded topic, with API-shaped params
 /// (`assignment[submission_types]` is `["discussion_topic"]`).
-pub(crate) async fn create_for_topic(call: Call, course_id: i64, description: Option<String>, for_checkpoints: bool) -> Outcome {
-    let caller = CreateCaller::Topic { description: description.as_deref(), for_checkpoints, bare: false };
+pub(crate) async fn create_for_topic(call: Call, course_id: i64, description: Option<String>, for_checkpoints: bool, deferred_refreshes: usize) -> Outcome {
+    let caller = CreateCaller::Topic { description: description.as_deref(), for_checkpoints, bare: false, deferred_refreshes };
     create_action_as(call, course_id.to_string(), None, caller).await
 }
 
 /// The bare assignment a REST topic save creates before `update_api_assignment`
 /// (`apply_assignment_parameters`), with only the synced attributes in the params.
 pub(crate) async fn create_bare_for_rest_topic(call: Call, course_id: i64, description: Option<String>) -> Outcome {
-    let caller = CreateCaller::Topic { description: description.as_deref(), for_checkpoints: false, bare: true };
+    let caller = CreateCaller::Topic { description: description.as_deref(), for_checkpoints: false, bare: true, deferred_refreshes: 0 };
     create_action_as(call, course_id.to_string(), None, caller).await
 }
 
@@ -1749,7 +1749,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     };
 
     if !invalid.is_empty() {
-        if !matches!(caller, CreateCaller::Rest) {
+        if matches!(caller, CreateCaller::Topic { bare: true, .. }) {
             return Err(Fallback("discussions topic assignment create validation errors"));
         }
         // Rails copies the source during attribute assignment, before validation.
@@ -1837,6 +1837,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     });
 
     // Validate & plan `assignment_overrides` BEFORE inserting the assignment.
+    let mut topic_batch_error = None;
     let ov_plan = if let Some(ov_param) = ap.get("assignment_overrides") {
         if is_empty_collection_param(ov_param) {
             None
@@ -1911,11 +1912,17 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             {
                 Ok(plan) => Some(plan),
                 Err(err_json) => {
-                    if !matches!(caller, CreateCaller::Rest) {
+                    if matches!(caller, CreateCaller::Topic { bare: true, .. }) {
                         return Err(Fallback("discussions topic assignment create override validation"));
                     }
                     let body = super::overrides::invalid_record_errors_from_override_json(&err_json);
-                    return Ok(call.enc.render(StatusCode::BAD_REQUEST, body));
+                    if matches!(caller, CreateCaller::Rest) {
+                        return Ok(call.enc.render(StatusCode::BAD_REQUEST, body));
+                    }
+                    // The nested mutation returns the batch error after the
+                    // parent and its discussion have been saved.
+                    topic_batch_error = Some(body);
+                    None
                 }
             }
         }
@@ -2274,7 +2281,8 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     // "published"; from a topic, its sync save publishes and both saves see it
     let refreshes = match caller {
         CreateCaller::Rest => usize::from(!published) + usize::from(submission_types_str == "not_graded"),
-        CreateCaller::Topic { .. } => if published { 2 } else { 0 },
+        // A delayed topic can schedule its own job between these saves.
+        CreateCaller::Topic { deferred_refreshes, .. } => if published { 2 - deferred_refreshes } else { 0 },
     };
     super::refresh_participation_counts(pool, course.id, refreshes, now).await?;
     // `broadcast_notifications` after the save commits, before `SubmissionLifecycleManager.recompute`
@@ -2288,6 +2296,10 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         b.send(pool, &crate::notifications::base_url(&call.ctx), &msg, now).await.map_err(Fallback::after_write)?;
     }
 
+    if let Some(mut body) = topic_batch_error {
+        body["id"] = json!(new_id);
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, body));
+    }
     if bare {
         // the topic's sync save doesn't recompute submissions
     } else if has_students && call.ctx.app.test_mode {
@@ -2384,7 +2396,7 @@ pub(crate) enum UpdateCaller<'a> {
     ///
     /// `group_category`: the topic's group set after its early save, for
     /// `effective_group_category_id` (`group_category_id || discussion_topic&.group_category_id`).
-    Topic { topic_id: i64, description: Option<&'a str>, rest: bool, checkpointed: bool, publish: bool, group_category: Option<i64> },
+    Topic { topic_id: i64, description: Option<&'a str>, rest: bool, checkpointed: bool, publish: bool, group_category: Option<i64>, override_batch: bool, early_save: bool },
 }
 
 /// `update_api_assignment` for a graded topic's assignment, with the params
@@ -2397,8 +2409,12 @@ pub(crate) async fn update_for_topic(
     description: Option<String>,
     checkpointed: bool,
     group_category: Option<i64>,
+    early_save: bool,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: false, checkpointed, publish: false, group_category };
+    let override_batch = call.params.value("assignment").is_some_and(|a| a.get("assignment_overrides").is_some());
+    let caller = UpdateCaller::Topic {
+        topic_id, description: description.as_deref(), rest: false, checkpointed, publish: false, group_category, override_batch, early_save,
+    };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, UpdateEntry::Nested).await
 }
 
@@ -2412,7 +2428,7 @@ pub(crate) async fn update_for_rest_topic(
     topic_id: i64,
     description: Option<String>,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: false, group_category: None };
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: false, group_category: None, override_batch: false, early_save: true };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, UpdateEntry::Nested).await
 }
 
@@ -2425,7 +2441,7 @@ pub(crate) async fn publish_for_rest_topic(
     topic_id: i64,
     description: Option<String>,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: true, group_category: None };
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: true, group_category: None, override_batch: false, early_save: true };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, UpdateEntry::Nested).await
 }
 
@@ -2910,18 +2926,7 @@ async fn update_action_as(
             },
         }
     };
-    // `CanvasTime.fancy_midnight` at midnight in `Time.zone`, when the value
-    // changes; to the nanosecond until the save, the columns keep microseconds
-    let zoned_midnight = |d: chrono::NaiveDateTime| zone.local_to_utc(super::fancy_midnight_mem(zone.utc_to_local(d)));
-    let assigned = |mem: Option<chrono::NaiveDateTime>, cur: Option<chrono::NaiveDateTime>, fancy: bool| {
-        if mem.map(super::micros) == cur {
-            cur
-        } else if fancy {
-            mem.map(zoned_midnight)
-        } else {
-            mem
-        }
-    };
+    let assigned = |mem, cur, fancy| assigned_date(&zone, mem, cur, fancy);
     // `infer_times` runs in `update_api_assignment`, not in the calendar's plain `update`
     let infer = entry != UpdateEntry::Calendar;
     let due_mem = assigned(parse_opt_date_update("due_at", existing.due_at)?, existing.due_at, infer);
@@ -2946,6 +2951,7 @@ async fn update_action_as(
     }
 
     // Validate & plan `assignment_overrides` BEFORE mutating anything.
+    let mut topic_batch_error = None;
     let ov_plan = if ap.contains_key("assignment_overrides") {
         let uid = me.expect("require_user");
         match super::overrides::try_prepare_sync_assignment_overrides(
@@ -2966,11 +2972,17 @@ async fn update_action_as(
         {
             Ok(plan) => Some(plan),
             Err(err_json) => {
-                if !api_update || !matches!(caller, UpdateCaller::Rest) {
+                if !(api_update && matches!(caller, UpdateCaller::Rest))
+                    && !matches!(caller, UpdateCaller::Topic { rest: false, .. })
+                {
                     return Err(Fallback("discussions topic assignment update override validation"));
                 }
                 let body = super::overrides::invalid_record_errors_from_override_json(&err_json);
-                return Ok(call.enc.render(StatusCode::BAD_REQUEST, body));
+                if matches!(caller, UpdateCaller::Rest) {
+                    return Ok(call.enc.render(StatusCode::BAD_REQUEST, body));
+                }
+                topic_batch_error = Some(body);
+                None
             }
         }
     } else {
@@ -4194,6 +4206,10 @@ async fn update_action_as(
             .await
             .map_err(Fallback::after_write)?;
     }
+    if let Some(mut body) = topic_batch_error {
+        body["id"] = json!(asg_id);
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, body));
+    }
     if inline_slm {
         // `SubmissionLifecycleManager.recompute(assignment, update_grades: true, executing_user: user)`
         super::slm::recompute(
@@ -4357,9 +4373,26 @@ pub(super) async fn write_create_versions_in(
     Ok(())
 }
 
+/// `CanvasTime.fancy_midnight` runs only for a changed due/lock time.
+/// Keep nanoseconds in memory until the database write.
+pub(crate) fn assigned_date(
+    zone: &crate::routes::calendar::tz::CalTz,
+    mem: Option<chrono::NaiveDateTime>,
+    current: Option<chrono::NaiveDateTime>,
+    fancy: bool,
+) -> Option<chrono::NaiveDateTime> {
+    if mem.map(super::micros) == current {
+        current
+    } else if fancy {
+        mem.map(|t| zone.local_to_utc(super::fancy_midnight_mem(zone.utc_to_local(t))))
+    } else {
+        mem
+    }
+}
+
 /// The times a save assigned with more than the column's microseconds: the
 /// version records them as Ruby held them.
-pub(super) fn precise_times(times: &[(&'static str, Option<chrono::NaiveDateTime>)]) -> Vec<(&'static str, canvas_core::yaml::Value)> {
+pub(crate) fn precise_times(times: &[(&'static str, Option<chrono::NaiveDateTime>)]) -> Vec<(&'static str, canvas_core::yaml::Value)> {
     times
         .iter()
         .filter_map(|(k, t)| t.filter(|t| super::micros(*t) != *t).map(|t| (*k, av::yaml_time(t))))
@@ -4384,7 +4417,7 @@ pub(crate) enum RestLead {
 
 /// The versions an update's saves create. `UpdateAssignment` from a topic
 /// first versions the topic's sync save (when it changes something) and then
-/// always versions its own; the API versions a change to any column. The
+/// versions its own changes and override batches. The
 /// overrides the update saved record that version and are versioned too.
 pub(super) async fn write_update_versions(
     pool: &canvas_db::PgPool,
@@ -4430,12 +4463,29 @@ pub(super) async fn write_update_versions_in(
                 av::insert_version(&mut tx, asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now).await?;
             }
         }
-        UpdateCaller::Topic { rest, .. } => {
+        UpdateCaller::Topic { rest, override_batch, early_save, .. } => {
+            // Without the mutation's initial topic save the description
+            // still comes from the persisted discussion until its final sync.
+            let final_description = if !early_save && pre.get("description") != post.get("description") {
+                let value = post.get("description").cloned().unwrap_or(Y::Nil);
+                post.set("description", pre.get("description").cloned().unwrap_or(Y::Nil));
+                Some(value)
+            } else {
+                None
+            };
             let mut synced = pre.clone();
+            if !rest && matches!(post.get("workflow_state"), Some(Y::Str(ws)) if ws == "unpublished")
+                && pre.get("workflow_state") != post.get("workflow_state")
+            {
+                // GraphQL unpublish! runs before editing the topic's fields.
+                synced.set("workflow_state", Y::Str("unpublished".into()));
+                synced.set("updated_at", av::yaml_time(now));
+                av::insert_version(&mut tx, asg_id, &synced.version_yaml(&[]), now).await?;
+            }
             let mut changed = false;
             for k in ["title", "description", "submission_types", "workflow_state"] {
                 let v = post.get(k).cloned().unwrap_or(Y::Nil);
-                if pre.get(k) != Some(&v) {
+                if synced.get(k) != Some(&v) {
                     changed = true;
                     synced.set(k, v);
                 }
@@ -4444,9 +4494,9 @@ pub(super) async fn write_update_versions_in(
                 synced.set("updated_at", av::yaml_time(now));
                 av::insert_version(&mut tx, asg_id, &synced.version_yaml(&[]), now).await?;
             }
-            // GraphQL's `UpdateAssignment` always saves a version; REST's
-            // `update_api_assignment` only when it changes more than the sync did
-            if !rest || !post.same_except_updated_at(&synced) {
+            // update_api_assignment_with_overrides saves the parent before
+            // the batch, even when the sync already wrote the same values.
+            if override_batch || virtual_change || !post.same_except_updated_at(&synced) {
                 // REST's `update_api_assignment` writes a new `due_at` first, then
                 // `only_visible_to_overrides`
                 let due_changed = pre.get("due_at") != post.get("due_at");
@@ -4455,7 +4505,18 @@ pub(super) async fn write_update_versions_in(
                 } else {
                     &["only_visible_to_overrides", "due_at"]
                 };
+                for (k, v) in precise {
+                    post.set(k, v.clone());
+                }
+                if let Some(z) = zone {
+                    post.in_zone(&z.iana, |t| z.utc_to_local(t));
+                }
                 av::insert_version(&mut tx, asg_id, &post.version_yaml(lead), now).await?;
+            }
+            if let Some(description) = final_description {
+                post.set("description", description);
+                let lead = ["only_visible_to_overrides", "due_at"];
+                av::insert_version(&mut tx, asg_id, &post.version_yaml(&lead), now).await?;
             }
         }
         UpdateCaller::Rest => {
@@ -4504,6 +4565,14 @@ pub(super) async fn write_update_versions_in(
         }
         let body = if before.is_none() {
             attrs.new_record_version_yaml()
+        } else if matches!(caller, UpdateCaller::Topic { rest: false, .. })
+            && matches!(attrs.get("workflow_state"), Some(Y::Str(state)) if state == "active")
+        {
+            attrs.version_yaml(&[
+                "assignment_id", "set_id", "set_type", "title", "due_at_overridden", "due_at",
+                "all_day", "all_day_date", "unlock_at_overridden", "unlock_at", "lock_at_overridden",
+                "lock_at", "workflow_state", "assignment_version", "quiz_id",
+            ])
         } else {
             // `destroy`'s save; `set_title_if_needed` writes `title = set.name` for a set
             let adhoc = matches!(attrs.get("set_type"), Some(canvas_core::yaml::Value::Str(t)) if t == "ADHOC");
@@ -4933,7 +5002,7 @@ pub(super) async fn incoming_description(call: &Call, raw: &str) -> Result<Strin
 
 /// `AssignmentUtil.in_date_range?` failing for `due_date_ok?`: dates compare
 /// to the minute (`due_date_compare_value`), and only a set due date is checked.
-pub(super) fn due_outside_availability(
+pub(crate) fn due_outside_availability(
     due: Option<chrono::NaiveDateTime>,
     unlock: Option<chrono::NaiveDateTime>,
     lock: Option<chrono::NaiveDateTime>,
