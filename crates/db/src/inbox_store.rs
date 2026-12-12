@@ -982,6 +982,22 @@ pub async fn users_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<UserBrief>, 
     .await
 }
 
+/// MessageableUser.where(id: visible_user_ids) builds a fresh relation
+/// after discussion visibility checks, dropping the enrollment ORDER BY.
+pub async fn discussion_recipients(pool: &PgPool, ids: &[i64]) -> Result<Vec<UserBrief>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, short_name, sortable_name, uuid, pronouns,
+                avatar_image_url, avatar_image_source, avatar_state, workflow_state, updated_at
+         FROM public.users WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
 /// `AddressBook.available(user_ids)`: registered/pre_registered users sorted by sortable_name, id.
 pub async fn available_users_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<UserBrief>, Error> {
     if ids.is_empty() {
@@ -1524,6 +1540,7 @@ pub async fn insert_conversation_message(
     has_attachments: bool,
     has_media_objects: bool,
     root_account_ids: Option<&str>,
+    ooo_hash: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<ConversationMessageRow, Error> {
     sqlx::query_as(&format!(
@@ -1531,8 +1548,8 @@ pub async fn insert_conversation_message(
          (conversation_id, author_id, created_at, generated, body, forwarded_message_ids, \
           attachment_ids, media_comment_id, media_comment_type, \
           context_id, context_type, has_attachments, has_media_objects, root_account_ids, \
-          automated, updated_at) \
-         VALUES ($1, $2, $16, $3, $4, $5, $6, $7, $8, $10, $9, $11, $12, $13, $14, $15) \
+          automated, updated_at, inbox_settings_ooo_hash) \
+         VALUES ($1, $2, $16, $3, $4, $5, $6, $7, $8, $10, $9, $11, $12, $13, $14, $15, $17) \
          RETURNING {MSG_COLS}"
     ))
     .bind(conversation_id)
@@ -1551,6 +1568,7 @@ pub async fn insert_conversation_message(
     .bind(automated)
     .bind(now)
     .bind(now)
+    .bind(ooo_hash)
     .fetch_one(pool)
     .await
 }
@@ -1587,11 +1605,11 @@ pub struct MessageParticipantInsert {
     pub root_account_ids: String,
 }
 
+// Rails bulk_insert omits both timestamps, using the database defaults.
 pub async fn upsert_message_participants(
     pool: &PgPool,
     message_id: i64,
     rows: &[MessageParticipantInsert],
-    now: NaiveDateTime,
 ) -> Result<(), Error> {
     if rows.is_empty() {
         return Ok(());
@@ -1611,15 +1629,14 @@ pub async fn upsert_message_participants(
         sqlx::query(
             "INSERT INTO public.conversation_message_participants \
              (conversation_message_id, conversation_participant_id, user_id, tags, \
-              workflow_state, root_account_ids, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, 'active', $5, $6, $6)",
+              workflow_state, root_account_ids) \
+             VALUES ($1, $2, $3, $4, 'active', $5)",
         )
         .bind(r.conversation_message_id)
         .bind(r.conversation_participant_id)
         .bind(r.user_id)
         .bind(r.tags.as_deref())
         .bind(&r.root_account_ids)
-        .bind(now)
         .execute(&mut *tx)
         .await?;
     }
@@ -2307,6 +2324,7 @@ pub async fn enrollments_in_courses(
     course_ids: &[i64],
     only_user_ids: Option<&[i64]>,
     strict_checks: bool,
+    exclude_pending_temporary: bool,
 ) -> Result<Vec<CourseEnrollmentRow>, Error> {
     if course_ids.is_empty() {
         return Ok(vec![]);
@@ -2315,6 +2333,16 @@ pub async fn enrollments_in_courses(
         "u.workflow_state IN ('registered', 'pre_registered')"
     } else {
         "TRUE"
+    };
+    // Enrollment.pending_temporary_enrollment_exclusion_sql. Filter each
+    // enrollment, since the same user may have a regular enrollment too.
+    let temporary_filter = if exclude_pending_temporary {
+        " AND (e.temporary_enrollment_source_user_id IS NULL OR EXISTS (
+            SELECT 1 FROM public.enrollment_states es
+            WHERE es.enrollment_id = e.id AND es.state = 'active'
+        ))"
+    } else {
+        ""
     };
     let only_clause = if only_user_ids.is_some() {
         " AND e.user_id = ANY($2)"
@@ -2335,7 +2363,7 @@ pub async fn enrollments_in_courses(
          JOIN public.users u ON u.id = e.user_id \
          WHERE e.course_id = ANY($1) AND e.type <> 'StudentViewEnrollment' \
            AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed') \
-           AND c.workflow_state <> 'deleted' AND {user_filter}{only_clause} \
+           AND c.workflow_state <> 'deleted' AND {user_filter}{only_clause}{temporary_filter} \
          ORDER BY (u.sortable_name COLLATE public.\"und-u-kn-true\"), u.id, e.id"
     );
     let mut q = sqlx::query_as::<_, CourseEnrollmentRow>(&sql).bind(course_ids);
@@ -2726,4 +2754,57 @@ pub async fn request_zone_name(pool: &PgPool, user_id: i64, root_account_id: i64
     .bind(root_account_id)
     .fetch_one(pool)
     .await
+}
+
+/// `conversation.update(context:)` after initiating a private response
+/// without a context (so its private hash remains unscoped).
+pub async fn change_reply_course(
+    pool: &PgPool, id: i64, course: i64, now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query("UPDATE public.conversations SET context_type = 'Course', context_id = $2, updated_at = $3
+                 WHERE id = $1 AND (context_type IS DISTINCT FROM 'Course' OR context_id IS DISTINCT FROM $2)")
+        .bind(id).bind(course).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+#[derive(FromRow)]
+pub struct InboxSettings {
+    pub user_id: String,
+    pub use_signature: Option<bool>,
+    pub signature: Option<String>,
+    pub out_of_office_first_date: Option<NaiveDateTime>,
+    pub out_of_office_last_date: Option<NaiveDateTime>,
+    pub out_of_office_subject: Option<String>,
+    pub out_of_office_message: Option<String>,
+}
+
+/// InboxSettingsRepository uses string user IDs. A date selects just
+/// participants whose out-of-office period includes the new message.
+pub async fn inbox_settings(
+    pool: &PgPool,
+    root: i64,
+    users: &[i64],
+    date: Option<NaiveDateTime>,
+) -> Result<Vec<InboxSettings>, Error> {
+    let ids: Vec<_> = users.iter().map(ToString::to_string).collect();
+    sqlx::query_as(
+        "SELECT user_id, use_signature, signature, out_of_office_first_date,
+                out_of_office_last_date, out_of_office_subject, out_of_office_message
+         FROM public.inbox_settings WHERE root_account_id = $1 AND user_id = ANY($2)
+           AND ($3::timestamp IS NULL OR (use_out_of_office AND $3 BETWEEN
+                out_of_office_first_date AND out_of_office_last_date))"
+    ).bind(root).bind(ids).bind(date).fetch_all(pool).await
+}
+
+/// The most recent automated response since the absence began.
+pub async fn last_auto_response(
+    pool: &PgPool, author: i64, recipient: i64, roots: &str, since: NaiveDateTime,
+) -> Result<Option<(Option<String>,)>, Error> {
+    sqlx::query_as(
+        "SELECT cm.inbox_settings_ooo_hash FROM public.conversation_messages cm
+         JOIN public.conversation_participants cp ON cp.conversation_id = cm.conversation_id
+         WHERE cm.automated AND cm.author_id = $1 AND cp.user_id = $2
+           AND cm.root_account_ids = $3 AND cm.created_at >= $4
+         ORDER BY cm.created_at DESC LIMIT 1"
+    ).bind(author).bind(recipient).bind(roots).bind(since).fetch_optional(pool).await
 }

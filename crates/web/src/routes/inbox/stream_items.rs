@@ -38,6 +38,7 @@ pub(super) async fn generate(
     conversation_id: i64,
     message_id: i64,
     author_id: i64,
+    participants: &[store::ParticipantUserRow],
     zone: &Zone,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
@@ -103,7 +104,7 @@ pub(super) async fn generate(
         (None, _) | (_, None) => None,
         _ => return Err(Fallback("conversation stream item context type")),
     };
-    let data = data_yaml(pool, &conv, context, zone, now).await?;
+    let data = data_yaml(pool, &conv, context, participants, zone, now).await?;
     store::upsert_conversation_stream_item(pool, conv.id, context, &data, &recipients, now).await?;
     Ok(())
 }
@@ -120,7 +121,8 @@ pub(crate) async fn regenerate(pool: &PgPool, conversation_id: i64, zone: &Zone,
         (None, _) | (_, None) => None,
         _ => return Err(Fallback("conversation stream item context type")),
     };
-    let data = data_yaml(pool, &conv, context, zone, now).await?;
+    let participants = store::preload_participants(pool, &[conv.id]).await?;
+    let data = data_yaml(pool, &conv, context, &participants, zone, now).await?;
     // `save` writes nothing when the data is unchanged
     if store::conversation_stream_item_data(pool, conv.id).await?.as_deref() == Some(data.as_str()) {
         return Ok(());
@@ -158,10 +160,10 @@ async fn data_yaml(
     pool: &PgPool,
     conv: &store::ConversationRow,
     context: Option<(&str, i64)>,
+    users: &[store::ParticipantUserRow],
     zone: &Zone,
     now: NaiveDateTime,
 ) -> Result<String, Fallback> {
-    let users = store::preload_participants(pool, &[conv.id]).await?;
     let mut h: Vec<(R, R)> = vec![
         (s("id"), R::Int(conv.id)),
         (s("has_attachments"), R::Bool(conv.has_attachments)),

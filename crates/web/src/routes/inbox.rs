@@ -328,17 +328,13 @@ async fn search_recipients(State(app): State<AppState>, req: Request) -> Respons
 }
 
 /// `GET /conversations/find_recipients`: the same `search#recipients`
-/// outside `/api`. Its errors differ there (a login redirect, the HTML 404
-/// page), so those requests go to Rails.
+/// outside `/api`. The shared not-found rescue chooses the page or XHR body.
 async fn web_find_recipients(State(app): State<AppState>, req: Request) -> Response {
     let lang = accept_language(&req);
     let xhr = is_xhr(&req);
     api::serve(app, req, move |call| async move {
         if call.ctx.login.is_none() {
             return Err(Fallback::LOGIN_REQUIRED);
-        }
-        if call.params.get("user_id").is_some_and(|s| !s.is_empty()) {
-            return Err(Fallback("find_recipients outside /api user_id lookup"));
         }
         let res = address_book::recipients_action(call, lang, xhr).await?;
         Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))

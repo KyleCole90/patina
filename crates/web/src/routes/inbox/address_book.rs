@@ -121,6 +121,10 @@ pub struct MessageableUserEntry {
 /// Precomputed visibility & context tables for one request's `AddressBook` (`@current_user`).
 pub struct AddressBook {
     pub me: i64,
+    app: crate::AppState,
+    site_admin: i64,
+    root_account: i64,
+    exclude_pending_temporary: bool,
     pub now: NaiveDateTime,
     pub all_courses: HashMap<i64, CourseBrief>,
     pub course_vis: HashMap<i64, CourseVisibility>,
@@ -170,9 +174,7 @@ impl AddressBook {
         };
         let root_target = Target::existing(&fenv, ContextRef::Account(call.ctx.domain_root_account.id))
             .await?;
-        if fenv.feature_enabled(&root_target, "temporary_enrollments").await? {
-            return Err(Fallback("temporary_enrollments feature flag"));
-        }
+        let exclude_pending_temporary = fenv.feature_enabled(&root_target, "temporary_enrollments").await?;
 
         let my_enrollments = inbox_store::user_enrollments_with_course_state(pool, &[me]).await?;
         let my_groups = inbox_store::user_group_memberships(pool, &[me]).await?;
@@ -360,6 +362,10 @@ impl AddressBook {
 
         Ok(AddressBook {
             me,
+            app: call.ctx.app.clone(),
+            site_admin,
+            root_account: call.ctx.domain_root_account.id,
+            exclude_pending_temporary,
             now,
             all_courses,
             course_vis,
@@ -444,6 +450,7 @@ impl AddressBook {
                     &course_ids,
                     Some(&other_ids),
                     strict_checks,
+                    self.exclude_pending_temporary,
                 )
                 .await?;
                 for row in &rows {
@@ -479,6 +486,7 @@ impl AddressBook {
                             &[cid],
                             Some(&missing),
                             strict_checks,
+                            self.exclude_pending_temporary,
                         )
                         .await?;
                         for row in &rows {
@@ -646,7 +654,8 @@ impl AddressBook {
                     .await?
             }
             "discussion_topic" => {
-                return Err(Fallback("discussion_topic recipient search"));
+                self.users_in_discussion(pool, parsed.id, admin_context, include_concluded, strict_checks)
+                    .await?
             }
             _ => vec![],
         };
@@ -655,6 +664,76 @@ impl AddressBook {
             self.cache.insert(entry.user.id, entry.common.clone());
         }
         Ok(result)
+    }
+
+    /// `MessageableUser::Calculator#messageable_users_in_discussion_scope`.
+    async fn users_in_discussion(
+        &self,
+        pool: &PgPool,
+        id: i64,
+        admin: bool,
+        concluded: bool,
+        strict: bool,
+    ) -> Result<Vec<MessageableUserEntry>, Fallback> {
+        let Some((kind, context)) = canvas_db::graphql_w17_discussions::topic_context(pool, id).await? else {
+            return Err(Fallback::nil_method("address_book_context_for"));
+        };
+        let mut scope = GroupScope {
+            accounts: vec![AccountId(self.root_account), AccountId(self.site_admin)],
+            ..Default::default()
+        };
+        let mut candidates = match kind.as_str() {
+            "Course" => {
+                scope.courses.push(CourseId(context));
+                self.users_in_course(pool, context, None, admin, concluded, strict).await?
+            }
+            "Group" => {
+                scope.groups.push(context);
+                self.users_in_group(pool, context, admin, strict).await?
+            }
+            _ => return Ok(vec![]),
+        };
+        if candidates.is_empty() {
+            return Ok(vec![]);
+        }
+        scope.users = candidates.iter().map(|e| UserId(e.user.id)).collect();
+        scope.users.push(UserId(self.me));
+        let mut facts = load_groups(pool, &scope).await?;
+        let cw = canvas_policy::coursework_facts::CourseworkScope {
+            discussion_topics: vec![id],
+            ..Default::default()
+        };
+        canvas_policy::coursework_facts::load(pool, &mut facts, &cw).await?;
+        let Some(topic) = facts.coursework.discussion_topics.get(&id) else {
+            return Ok(vec![]);
+        };
+        let env = Env {
+            pool,
+            registry: &self.app.flags,
+            site_admin_id: Some(self.site_admin),
+            domain_root_account_id: Some(self.root_account),
+            local: self.app.test_mode,
+        };
+        let (sections, visible) = PolicyFlags::new(&self.app.flags)
+            .settle(&env, |features| {
+                let p = Policy::new(&facts, features, self.now);
+                let sections = p.topic_address_book_sections(topic, UserId(self.me));
+                let visible: HashSet<_> = candidates.iter().map(|e| e.user.id)
+                    .filter(|&uid| p.topic_visible(topic, Some(UserId(uid)))).collect();
+                (sections, visible)
+            }).await?;
+        if let Some(ids) = sections {
+            let mut allowed = HashSet::new();
+            for sid in ids {
+                let users = self.users_in_section(pool, sid, None, admin, concluded, strict).await?;
+                allowed.extend(users.into_iter().map(|e| e.user.id));
+            }
+            candidates.retain(|e| allowed.contains(&e.user.id));
+        }
+        let ids: Vec<_> = candidates.iter().map(|e| e.user.id).filter(|id| visible.contains(id)).collect();
+        Ok(inbox_store::discussion_recipients(pool, &ids).await?.into_iter()
+            .map(|user| MessageableUserEntry { user, common: CommonContexts::empty() })
+            .collect())
     }
 
     async fn users_in_course(
@@ -687,15 +766,15 @@ impl AddressBook {
                 (false, false)
             };
 
-        let rows = inbox_store::enrollments_in_courses(pool, &[course.id], None, strict_checks).await?;
-        let vis = if admin_context {
+        let rows = inbox_store::enrollments_in_courses(pool, &[course.id], None, strict_checks, self.exclude_pending_temporary).await?;
+        // admin_context bypasses the course_index check, not the
+        // enrollment visibility clause. A section-limited moderator
+        // still sees only their sections when searching a topic.
+        let vis = self.course_vis.get(&course.id).copied().unwrap_or(if admin_context {
             CourseVisibility::Full
         } else {
-            self.course_vis
-                .get(&course.id)
-                .copied()
-                .unwrap_or(CourseVisibility::Restricted)
-        };
+            CourseVisibility::Restricted
+        });
 
         let mut map: IndexMap<i64, MessageableUserEntry> = IndexMap::new();
         for row in rows {
@@ -763,6 +842,7 @@ impl AddressBook {
             &[section.course_id],
             None,
             strict_checks,
+            self.exclude_pending_temporary,
         )
         .await?;
         let mut map: IndexMap<i64, MessageableUserEntry> = IndexMap::new();
@@ -853,6 +933,7 @@ impl AddressBook {
                 &[group.context_id],
                 Some(&member_ids),
                 strict_checks,
+                self.exclude_pending_temporary,
             )
             .await?;
             let mut map: IndexMap<i64, MessageableUserEntry> = IndexMap::new();
@@ -976,7 +1057,7 @@ impl AddressBook {
         let course_ids: Vec<i64> = self.all_courses.keys().copied().collect();
         if !course_ids.is_empty() {
             let rows =
-                inbox_store::enrollments_in_courses(pool, &course_ids, None, strict_checks).await?;
+                inbox_store::enrollments_in_courses(pool, &course_ids, None, strict_checks, self.exclude_pending_temporary).await?;
             for row in rows {
                 if exclude_ids.contains(&row.user_id) {
                     continue;
@@ -1117,9 +1198,9 @@ pub async fn recipients_action(call: Call, lang: Option<String>, _xhr: bool) -> 
         None => None,
         Some(raw) => {
             let found = crate::api::find::user_id(pool, root.id, Some(me), raw).await?;
-            let Some(id) = found else { return Ok(call.error(ApiError::NotFound)) };
+            let Some(id) = found else { return Err(Fallback::NOT_FOUND) };
             if inbox_store::users_by_ids(pool, &[id]).await?.is_empty() {
-                return Ok(call.error(ApiError::NotFound));
+                return Err(Fallback::NOT_FOUND);
             }
             Some(id)
         }
@@ -1137,7 +1218,8 @@ pub async fn recipients_action(call: Call, lang: Option<String>, _xhr: bool) -> 
                 "group" | "differentiation_tag" => {
                     inbox_store::find_group(pool, parsed.id).await?.is_some()
                 }
-                "discussion_topic" => return Err(Fallback("discussion_topic recipient search")),
+                "discussion_topic" => canvas_db::graphql_w17_discussions::topic_context(pool, parsed.id)
+                    .await?.is_some(),
                 _ => false,
             };
             if exists {
@@ -1218,11 +1300,11 @@ pub async fn recipients_action(call: Call, lang: Option<String>, _xhr: bool) -> 
             out.push(recipient_user_json(
                 &e.user,
                 &e.common,
-                &call.origin,
+                &call,
                 &root,
                 can_add_pronouns,
                 true,
-            )?);
+            ).await?);
         }
         return Ok(call.json(Value::Array(out)));
     }
@@ -1390,11 +1472,11 @@ pub async fn recipients_action(call: Call, lang: Option<String>, _xhr: bool) -> 
                 rendered.push(recipient_user_json(
                     &u.user,
                     &u.common,
-                    &call.origin,
+                    &call,
                     &root,
                     can_add_pronouns,
                     include_avatars,
-                )?);
+                ).await?);
             }
         }
     }
@@ -1591,6 +1673,11 @@ async fn is_admin_in_context(
             None,
         ),
         "group" | "differentiation_tag" => (None, Some(*id)),
+        "discussion_topic" => match canvas_db::graphql_w17_discussions::topic_context(pool, *id).await? {
+            Some((kind, cid)) if kind == "Course" => (Some(cid), None),
+            Some((kind, gid)) if kind == "Group" => (None, Some(gid)),
+            _ => return Ok(false),
+        },
         _ => return Ok(false),
     };
     let scope = GroupScope {
@@ -1600,7 +1687,14 @@ async fn is_admin_in_context(
         groups: group_id.into_iter().collect(),
         ..Default::default()
     };
-    let facts = load_groups(pool, &scope).await?;
+    let mut facts = load_groups(pool, &scope).await?;
+    if kind == "discussion_topic" {
+        let cw = canvas_policy::coursework_facts::CourseworkScope {
+            discussion_topics: vec![*id],
+            ..Default::default()
+        };
+        canvas_policy::coursework_facts::load(pool, &mut facts, &cw).await?;
+    }
     let fenv = Env {
         pool,
         registry: &call.ctx.app.flags,
@@ -1613,7 +1707,11 @@ async fn is_admin_in_context(
     let allowed = pflags
         .settle(&fenv, |features| {
             let p = Policy::new(&facts, features, now);
-            if let Some(cid) = course_id {
+            if kind == "discussion_topic" {
+                // AddressBook#admin_context? checks the topic itself.
+                facts.coursework.discussion_topics.get(id)
+                    .is_some_and(|topic| p.grants(topic, Some(UserId(me)), "read_as_admin"))
+            } else if let Some(cid) = course_id {
                 facts
                     .courses
                     .get(&CourseId(cid))
@@ -2336,10 +2434,10 @@ async fn synthetic_contexts_for(
     Ok(out)
 }
 
-fn recipient_user_json(
+async fn recipient_user_json(
     user: &UserBrief,
     common: &CommonContexts,
-    origin: &str,
+    call: &Call,
     root: &AccountBrief,
     can_add_pronouns: bool,
     include_avatar: bool,
@@ -2357,7 +2455,7 @@ fn recipient_user_json(
     if include_avatar {
         obj.insert(
             "avatar_url".into(),
-            json!(avatar_url_for_user(user, origin, root)?),
+            json!(avatar_url_for_user(user, call, root).await?),
         );
     }
     Ok(Value::Object(obj))
@@ -2564,9 +2662,8 @@ pub(crate) async fn search_for_graphql(
                 "group" | "differentiation_tag" => {
                     inbox_store::find_group(pool, parsed.id).await?.is_some()
                 }
-                "discussion_topic" => {
-                    return Err(Fallback("graphql: discussion_topic recipient search"));
-                }
+                "discussion_topic" => canvas_db::graphql_w17_discussions::topic_context(pool, parsed.id)
+                    .await?.is_some(),
                 _ => false,
             };
             if exists {
@@ -2710,82 +2807,14 @@ pub(crate) async fn total_recipients_for_graphql(
     let Some(ctx_str) = context.filter(|s| !s.is_empty()) else {
         return Ok(0);
     };
-    if ctx_str.contains(',') || ctx_str.starts_with("uuid:") {
-        return Err(Fallback("graphql: GetTotalRecipients multi/uuid context"));
-    }
-    let Some(parsed) = parse_context_recipient(ctx_str) else {
-        return Err(Fallback("graphql: GetTotalRecipients non-context recipient"));
-    };
     let pool = call.ctx.app.db.default_pool();
-    let mut extra_courses = Vec::new();
-    let mut extra_groups = Vec::new();
-    match parsed.kind.as_str() {
-        "course" => {
-            if inbox_store::find_course(pool, parsed.id).await?.is_none() {
-                return Err(Fallback("graphql: GetTotalRecipients missing course"));
-            }
-            extra_courses.push(parsed.id);
-        }
-        "section" => {
-            let Some(sec) = inbox_store::find_section(pool, parsed.id).await? else {
-                return Err(Fallback("graphql: GetTotalRecipients missing section"));
-            };
-            extra_courses.push(sec.course_id);
-        }
-        "group" | "differentiation_tag" => {
-            let Some(g) = inbox_store::find_group(pool, parsed.id).await? else {
-                return Err(Fallback("graphql: GetTotalRecipients missing group"));
-            };
-            if g.non_collaborative {
-                // `normalize_recipients` raises unless the sender can manage tags in the course.
-                if g.context_type != "Course" || !can_manage_tags(call, me, g.context_id).await? {
-                    return Err(Fallback("graphql: GetTotalRecipients differentiation tag"));
-                }
-            }
-            extra_groups.push(parsed.id);
-            if g.context_type == "Course" {
-                extra_courses.push(g.context_id);
-            }
-        }
-        _ => return Err(Fallback("graphql: GetTotalRecipients unsupported context")),
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
+    let mut ab = AddressBook::load(call, me, &[], &[]).await?;
+    let raw: Vec<_> = ctx_str.trim_end_matches(',').split(',').map(str::to_owned).collect();
+    match super::conversations::normalize_for_action(
+        call, pool, &mut ab, me, &raw, Some(ctx_str), None, false, false, site_admin,
+    ).await? {
+        Ok(users) => Ok(users.len() as i64),
+        Err(_) => Err(Fallback::NOT_FOUND),
     }
-    let mut ab = AddressBook::load(call, me, &extra_courses, &extra_groups).await?;
-    let users = ab
-        .users_in_context(pool, ctx_str, false, false, true, false)
-        .await?;
-    let mut ids: HashSet<i64> = users.into_iter().map(|u| u.user.id).collect();
-    if !(ids.len() == 1 && ids.contains(&me)) {
-        ids.remove(&me);
-    }
-    Ok(ids.len() as i64)
-}
-
-/// `course.grants_any_right?(user, *RoleOverride::GRANULAR_MANAGE_TAGS_PERMISSIONS)`.
-async fn can_manage_tags(call: &Call, me: i64, course_id: i64) -> Result<bool, Fallback> {
-    use canvas_policy::Policy;
-    use canvas_policy::enrollment_facts::{GroupScope, load_groups};
-    use canvas_policy::ids::{CourseId, UserId};
-    let pool = call.ctx.app.db.default_pool();
-    let scope = GroupScope { users: vec![UserId(me)], courses: vec![CourseId(course_id)], ..Default::default() };
-    let facts = load_groups(pool, &scope).await?;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-    let env = canvas_flags::Env {
-        pool,
-        registry: &call.ctx.app.flags,
-        site_admin_id: site_admin,
-        domain_root_account_id: Some(call.ctx.domain_root_account.id),
-        local: call.ctx.app.test_mode,
-    };
-    let mut flags = crate::policy_flags::PolicyFlags::new(&call.ctx.app.flags);
-    let now = call.ctx.clock.now_naive();
-    Ok(flags
-        .settle(&env, |f| {
-            let p = Policy::new(&facts, f, now);
-            facts.courses.get(&CourseId(course_id)).is_some_and(|c| {
-                ["manage_tags_add", "manage_tags_manage", "manage_tags_delete"]
-                    .iter()
-                    .any(|r| p.grants(c, Some(UserId(me)), r))
-            })
-        })
-        .await?)
 }

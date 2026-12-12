@@ -151,9 +151,8 @@ async fn infer_scope(call: &Call) -> Result<Result<ScopeSpec, Response>, Fallbac
     // Rails' `tagged` handlers (`relative_id_for` keeps an id of a shard
     // that doesn't exist; `users_by_conversation_shard` is the current
     // shard), so it matches no tag or participant, as in the query.
-    if raw_filters.iter().any(|f| f.starts_with("uuid:")) {
-        return Err(Fallback("uuid filter in conversations"));
-    }
+    // SimpleTags treats uuid:... as a literal tag. Only recipients go
+    // through convert_uuid_recipients_to_regular_recipients.
     let masquerade_roots = masquerade_allowed_roots(call).await?;
     Ok(Ok(ScopeSpec {
         scope,
@@ -383,9 +382,15 @@ pub async fn show(
         return Ok(crate::redirect::found(&format!("{}/conversations?", call.origin)));
     }
 
+    let msgs_wt = inbox_store::participant_messages(pool, conv_id, me).await?;
     // auto_mark_as_read?
     let auto_mark = param_bool(&call.params, "auto_mark_as_read", call.ctx.api);
     if cp.workflow_state == "unread" && auto_mark {
+        // An unsupported stored YAML value has to go to Rails before the
+        // read receipt. Ruby event formatter exceptions still follow the save.
+        for message in msgs_wt.iter().filter(|m| m.generated == Some(true)) {
+            crate::api::raised::yaml(message.body.as_deref().unwrap_or(""))?;
+        }
         cp.workflow_state = "read".into();
         let now = call.ctx.clock.now_naive();
         cp = inbox_store::save_participant(pool, &cp, now).await?;
@@ -399,7 +404,6 @@ pub async fn show(
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
 
-    let msgs_wt = inbox_store::participant_messages(pool, conv_id, me).await?;
     let msgs: Vec<ConversationMessageRow> = msgs_wt.iter().map(msg_from_with_tags).collect();
     let latest = if cp.last_message_at.is_some() {
         msgs_wt.iter().find(|m| !m.generated.unwrap_or(false))
@@ -490,6 +494,27 @@ pub(crate) async fn create_recipient_ids(
     Ok(recipients.ok().map(|r| r.iter().map(|u| u.id).collect()))
 }
 
+/// Only course instructors are forced to send individual messages.
+async fn individual_messages(
+    env: &Env<'_>,
+    ab: &AddressBook,
+    kind: Option<&str>,
+    id: Option<i64>,
+) -> Result<bool, Fallback> {
+    let (Some("Course"), Some(course)) = (kind, id) else {
+        return Ok(false);
+    };
+    if !ab.my_enrollments.iter().any(|e| e.course_id == course
+        && e.date_state.as_deref() == Some("active")
+        && matches!(e.kind.as_str(), "TeacherEnrollment" | "TaEnrollment"))
+    {
+        return Ok(false);
+    }
+    let Some(c) = inbox_store::find_course(env.pool, course).await? else { return Ok(false) };
+    let root = Target::existing(env, ContextRef::Account(c.root_account_id)).await?;
+    Ok(env.feature_enabled(&root, "restrict_student_access").await?)
+}
+
 /// `conversations#create`; `graphql` is the `CreateConversation` mutation,
 /// which doesn't mark bulk messages `automated` and goes async whenever
 /// the batch has more recipients than `max_group_conversation_size`.
@@ -521,16 +546,6 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
         domain_root_account_id: Some(root.id),
         local: call.ctx.app.test_mode,
     };
-    let sa_target = Target::existing(&fenv, ContextRef::Account(site_admin))
-        .await?;
-    if fenv.feature_enabled(&sa_target, "inbox_settings").await? {
-        return Err(Fallback("inbox_settings feature flag (OOO auto-response)"));
-    }
-    let root_target = Target::existing(&fenv, ContextRef::Account(root.id))
-        .await?;
-    if fenv.feature_enabled(&root_target, "restrict_student_access").await? {
-        return Err(Fallback("restrict_student_access feature flag"));
-    }
 
     // Raw recipients param
     let raw_recipients: Vec<String> = match params.value("recipients") {
@@ -568,7 +583,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
 
     // Normalize recipients (`ConversationsHelper#normalize_recipients`)
     let mut ab = AddressBook::load(&call, me, &[], &[]).await?;
-    let recipients = match normalize_recipients(
+    let recipients = match normalize_for_action(
         &call,
         pool,
         &mut ab,
@@ -655,7 +670,9 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
         }
     }
 
-    let batch_private_messages = !group_conversation && recipients.len() > 1;
+    // CreateConversation uses its own batch selection.
+    let batch_private_messages = (!group_conversation && recipients.len() > 1)
+        || (!graphql && individual_messages(&fenv, &ab, context_type.as_deref(), context_id).await?);
     let batch_group_messages = (group_conversation && bulk_message) || force_new;
 
     let max_group_size: usize = canvas_db::settings::get(pool, "max_group_conversation_size")
@@ -706,7 +723,9 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
 
     if batch_private_messages || batch_group_messages {
         // Synchronous ConversationBatch creation + delivery
-        let root_id_str = root.id.to_string();
+        // The batch template has no conversation. Root ids are set on
+        // delivery, and relativize_attachment_ids joins even an empty list.
+        let snapshot = message_snapshot(&call, me, root.id).await.map_err(Fallback::after_write)?;
         let root_msg = inbox_store::insert_conversation_message(
             pool,
             None,
@@ -717,12 +736,13 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
             Some("Account"),
             Some(root.id),
             forwarded_ids_str.as_deref(),
-            extras.attachment_ids_csv.as_deref(),
+            Some(extras.attachment_ids_csv.as_deref().unwrap_or("")),
             extras.media_comment_id.as_deref(),
             extras.media_comment_type.as_deref(),
             extras.has_attachments,
             extras.has_media_objects,
-            Some(&root_id_str),
+            None,
+            snapshot.hash.as_deref(),
             now,
         )
         .await?;
@@ -1051,7 +1071,7 @@ pub async fn update(call: Call, raw_id: String, lang: Option<String>) -> Outcome
         inbox_store::bump_unread_count(pool, me, delta, now).await?;
     }
 
-    render_single_cp(&call, pool, &cp, &conv, &spec, None, None)
+    render_single_cp(&call, pool, &cp, &conv, &spec, None, None, None)
         .await
         .map_err(crate::api::Fallback::after_write)
 }
@@ -1119,7 +1139,7 @@ pub async fn destroy(call: Call, raw_id: String, lang: Option<String>) -> Outcom
         filter_mode: FilterMode::Or,
         masquerade_roots: None,
     };
-    render_single_cp(&call, pool, &cp, &conv, &spec, Some(false), None)
+    render_single_cp(&call, pool, &cp, &conv, &spec, Some(false), None, None)
         .await
         .map_err(crate::api::Fallback::after_write)
 }
@@ -1144,7 +1164,7 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
     let pool = call.ctx.app.db.default_pool();
     let params = &call.params;
 
-    let Some(_cp) = inbox_store::find_participant(pool, me, conv_id, true).await? else {
+    let Some(cp) = inbox_store::find_participant(pool, me, conv_id, true).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(conv) = inbox_store::find_conversation(pool, conv_id).await? else {
@@ -1162,16 +1182,6 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         domain_root_account_id: Some(root.id),
         local: call.ctx.app.test_mode,
     };
-    let sa_target = Target::existing(&fenv, ContextRef::Account(site_admin))
-        .await?;
-    if fenv.feature_enabled(&sa_target, "inbox_settings").await? {
-        return Err(Fallback("inbox_settings feature flag (OOO auto-response)"));
-    }
-    let root_target = Target::existing(&fenv, ContextRef::Account(root.id))
-        .await?;
-    if fenv.feature_enabled(&root_target, "restrict_student_access").await? {
-        return Err(Fallback("restrict_student_access feature flag"));
-    }
 
     let existing_pids = inbox_store::conversation_participant_user_ids(pool, conv_id).await?;
     let raw_recipients_opt = if params.has("recipients") {
@@ -1235,7 +1245,7 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         None => None,
         Some(raw) => {
             let conv_id_str = conv_id.to_string();
-            match normalize_recipients(
+            match normalize_for_action(
                 &call,
                 pool,
                 &mut ab,
@@ -1364,12 +1374,9 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
     let max_imm = canvas_db::settings::get(pool, "max_immediate_conversation_participants")
         .await?
         .map_or(100i64, |v| crate::api::paginate::ruby_to_i(&v));
-    if (existing_pids.len() as i64) >= max_imm {
-        return Err(Fallback("delayed add_message (> max_immediate_conversation_participants)"));
-    }
 
     let now = call.ctx.clock.now_naive();
-    let rec_id_list: Option<Vec<i64>> = normalized_recipients
+    let mut rec_id_list: Option<Vec<i64>> = normalized_recipients
         .as_ref()
         .map(|rs| rs.iter().map(|u| u.id).collect());
 
@@ -1377,6 +1384,78 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
     let (forwarded_ids_str, fwd_has_att, fwd_has_media) =
         validate_forwarded_messages(pool, me, &param_array(params, "forwarded_message_ids"))
             .await?;
+
+    if rec_id_list.as_ref().is_some_and(|ids| !ids.is_empty())
+        && individual_messages(&fenv, &ab, conv.context_type.as_deref(), conv.context_id).await?
+    {
+        let ids = rec_id_list.take().expect("nonempty recipients");
+        // An existing group reply still goes to all participants. Adding
+        // anyone new instead starts one private reply per requested user.
+        if ids.iter().any(|uid| *uid == me || !existing_pids.contains(uid)) {
+            let course = conv.context_id.expect("course context");
+            let mut first = None;
+            for uid in ids {
+                let users = if uid == me { vec![me] } else { vec![me, uid] };
+                let mut private = initiate_conversation(
+                    pool, &users, true, None, None, None, None, None, now,
+                ).await.map_err(Fallback::after_write)?;
+                inbox_store::change_reply_course(pool, private.id, course, now)
+                    .await.map_err(Fallback::after_write)?;
+                private.context_type = Some("Course".into());
+                private.context_id = Some(course);
+                let pids: Vec<_> = users.iter().map(ToString::to_string).collect();
+                let tags = infer_tags(pool, &[], &pids, &param_array(params, "context_code"))
+                    .await.map_err(Fallback::after_write)?;
+                let extras = resolve_message_media_and_attachments(
+                    pool, me, root.id, &param_array(params, "attachment_ids"),
+                    params.get("media_comment_id"), params.get("media_comment_type"),
+                    fwd_has_att, fwd_has_media, now,
+                ).await.map_err(Fallback::after_write)?;
+                if users.len() as i64 >= max_imm {
+                    let recipient = inbox_store::find_participant(pool, me, private.id, true)
+                        .await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+                    let msg = queue_reply(
+                        &call, &recipient, body, None, &tags, forwarded_ids_str.as_deref(), &extras,
+                    ).await.map_err(Fallback::after_write)?;
+                    first.get_or_insert(msg);
+                    continue;
+                }
+                for &mid in included_msg_ids.iter().flatten() {
+                    share_existing_message(pool, &private, mid, me, None)
+                        .await.map_err(Fallback::after_write)?;
+                }
+                let msg = add_message_to_conversation(
+                    &call, pool, &private, me, body, false, false, root.id, forwarded_ids_str.as_deref(),
+                    &extras, &tags, false, None, now,
+                ).await.map_err(Fallback::after_write)?;
+                first.get_or_insert(msg);
+            }
+            let cp = inbox_store::find_participant(pool, me, conv_id, true)
+                .await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+            let messages = [first.expect("nonempty recipients")];
+            return render_single_cp(&call, pool, &cp, &conv, &spec, None, Some(&messages), Some(ab))
+                .await.map_err(Fallback::after_write);
+        }
+    }
+
+    if existing_pids.len() as i64 >= max_imm {
+        let tags = infer_tags(
+            pool, &param_array(params, "tags"), &param_array(params, "recipients"),
+            &param_array(params, "context_code"),
+        ).await?;
+        let extras = resolve_message_media_and_attachments(
+            pool, me, root.id, &param_array(params, "attachment_ids"),
+            params.get("media_comment_id"), params.get("media_comment_type"),
+            fwd_has_att, fwd_has_media, now,
+        ).await?;
+        let msg = queue_reply(
+            &call, &cp, body, rec_id_list.as_deref(), &tags, forwarded_ids_str.as_deref(), &extras,
+        ).await.map_err(Fallback::after_write)?;
+        let mut response = render_single_cp(&call, pool, &cp, &conv, &spec, None, Some(&[msg]), Some(ab))
+            .await.map_err(Fallback::after_write)?;
+        *response.status_mut() = StatusCode::ACCEPTED;
+        return Ok(response);
+    }
 
     // `process_new_message`:
     // 1. Add new participants (no_messages: true) if group conversation
@@ -1408,7 +1487,7 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
     // 2. Share `included_messages` with recipients (or all participants)
     if let Some(ref inc_ids) = included_msg_ids {
         for &mid in inc_ids {
-            share_existing_message(pool, &conv, mid, me, rec_id_list.as_deref(), now).await?;
+            share_existing_message(pool, &conv, mid, me, rec_id_list.as_deref()).await?;
         }
     }
 
@@ -1457,7 +1536,7 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
     let _ = cp.id;
 
     let msgs = [msg];
-    render_single_cp(&call, pool, &cp, &conv, &spec, None, Some(&msgs))
+    render_single_cp(&call, pool, &cp, &conv, &spec, None, Some(&msgs), Some(ab))
         .await
         .map_err(crate::api::Fallback::after_write)
 }
@@ -1488,10 +1567,6 @@ pub async fn add_recipients(call: Call, raw_id: String, lang: Option<String>) ->
     let Some(conv) = inbox_store::find_conversation(pool, conv_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if conv.private_hash.is_some() {
-        return Err(Fallback("add_recipients on private conversation"));
-    }
-
     let raw_recipients: Vec<String> = match params.value("recipients") {
         None | Some(Param::Null) => vec![],
         Some(Param::List(items)) => items
@@ -1510,7 +1585,7 @@ pub async fn add_recipients(call: Call, raw_id: String, lang: Option<String>) ->
 
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let mut ab = AddressBook::load(&call, me, &[], &[]).await?;
-    let recipients = match normalize_recipients(
+    let recipients = match normalize_for_action(
         &call,
         pool,
         &mut ab,
@@ -1545,6 +1620,15 @@ pub async fn add_recipients(call: Call, raw_id: String, lang: Option<String>) ->
             "recipients",
             "too many participants for group conversation",
             StatusCode::BAD_REQUEST,
+        ));
+    }
+
+    // Conversation#add_participants raises after the controller has checked
+    // the recipients and group size, before dropping existing participants.
+    if conv.private_hash.is_some() {
+        return Err(Fallback::raised(
+            "RuntimeError",
+            "can't add participants to a private conversation".into(),
         ));
     }
 
@@ -1616,7 +1700,7 @@ pub async fn add_recipients(call: Call, raw_id: String, lang: Option<String>) ->
         .map(|m| vec![msg_from_with_tags(m)])
         .unwrap_or_default();
 
-    render_single_cp(&call, pool, &cp, &conv, &spec, None, Some(&first_msg))
+    render_single_cp(&call, pool, &cp, &conv, &spec, None, Some(&first_msg), None)
         .await
         .map_err(crate::api::Fallback::after_write)
 }
@@ -1679,7 +1763,7 @@ pub async fn remove_messages(call: Call, raw_id: String, lang: Option<String>) -
     // `remove_or_delete_messages` ends with `StreamItem.generate_or_update(conversation)`
     regenerate_stream_item(pool, conv_id, &zone, now).await?;
 
-    render_single_cp(&call, pool, &cp, &conv, &spec, None, None)
+    render_single_cp(&call, pool, &cp, &conv, &spec, None, None, None)
         .await
         .map_err(crate::api::Fallback::after_write)
 }
@@ -1766,13 +1850,10 @@ pub async fn batch_update(call: Call, lang: Option<String>) -> Outcome {
     }
 
     // ConversationParticipant.batch_update (`app/models/conversation_participant.rb:614`)
-    let mut conv_ids: Vec<canvas_jobs::ruby::RubyValue> = Vec::with_capacity(ids.len());
-    for item in ids {
-        let Some(s) = item.text() else {
-            return Err(Fallback("non-scalar conversation_id in batch_update"));
-        };
-        conv_ids.push(canvas_jobs::ruby::RubyValue::Str(s.to_string()));
-    }
+    // The job receives the original parameter types. A nested hash is
+    // ActionController::Parameters, whose encode_with raises after the
+    // Progress is saved (config/initializers/strong_parameters.rb).
+    let conv_ids = ids.iter().map(job_param).collect::<Option<Vec<_>>>();
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
@@ -1781,14 +1862,24 @@ pub async fn batch_update(call: Call, lang: Option<String>) -> Outcome {
         "conversation_batch_update",
         "User",
         me,
-        Some(me),
+        conv_ids.as_ref().map(|_| me),
         now,
     )
     .await?;
     progress.completion = Some(0.0);
 
-    let update_params = canvas_jobs::ruby::RubyValue::Hash(vec![(
-        canvas_jobs::ruby::RubyValue::Symbol("event".into()),
+    let Some(conv_ids) = conv_ids else {
+        inbox_store::update_progress_completion_and_job(&mut tx, progress.id, 0.0, None, now)
+            .await.map_err(Fallback::after_write)?;
+        tx.commit().await.map_err(Fallback::after_write)?;
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "RuntimeError",
+            message: "Strong parameters should not be dumped to YAML".into(),
+        }));
+    };
+
+    let update_params = canvas_jobs::ruby::RubyValue::HashWithIndifferentAccess(vec![(
+        canvas_jobs::ruby::RubyValue::Str("event".into()),
         canvas_jobs::ruby::RubyValue::Str(event.to_string()),
     )]);
     let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
@@ -1796,6 +1887,11 @@ pub async fn batch_update(call: Call, lang: Option<String>) -> Outcome {
             "ConversationParticipant",
             "do_batch_update",
         )
+        .sender(if call.ctx.app.test_mode {
+            canvas_jobs::ruby::Sender::SelfObject
+        } else {
+            canvas_jobs::ruby::Sender::Bypass
+        })
         .arg(canvas_jobs::ruby::RubyValue::ActiveRecord {
             class: "Progress".into(),
             id: progress.id,
@@ -2000,6 +2096,7 @@ async fn render_single_cp(
     spec: &ScopeSpec,
     force_visible: Option<bool>,
     messages: Option<&[ConversationMessageRow]>,
+    mut ab: Option<AddressBook>,
 ) -> Outcome {
     let me = cp.user_id;
     let root = inbox_store::find_account(pool, call.ctx.domain_root_account.id)
@@ -2025,7 +2122,6 @@ async fn render_single_cp(
     let me_admin = inbox_store::user_has_active_account_user(pool, me).await?;
     let inc_uuid = include_list(&call.params).iter().any(|s| s == "uuid");
 
-    let mut ab: Option<AddressBook> = None;
     let opts = ConvJsonOpts {
         include_participant_avatars: true,
         include_participant_uuid: inc_uuid,
@@ -2070,6 +2166,45 @@ pub(crate) async fn normalize_recipients(
     bulk_message: bool,
     site_admin: i64,
 ) -> Result<Result<Vec<UserBrief>, Response>, Fallback> {
+    normalize_inner(
+        call, pool, ab, me, raw_recipients, context_code, conversation_id_raw,
+        group_conversation, bulk_message, site_admin, true,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn normalize_for_action(
+    call: &Call,
+    pool: &PgPool,
+    ab: &mut AddressBook,
+    me: i64,
+    raw_recipients: &[String],
+    context_code: Option<&str>,
+    conversation_id_raw: Option<&str>,
+    group_conversation: bool,
+    bulk_message: bool,
+    site_admin: i64,
+) -> Result<Result<Vec<UserBrief>, Response>, Fallback> {
+    normalize_inner(
+        call, pool, ab, me, raw_recipients, context_code, conversation_id_raw,
+        group_conversation, bulk_message, site_admin, false,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn normalize_inner(
+    call: &Call,
+    pool: &PgPool,
+    ab: &mut AddressBook,
+    me: i64,
+    raw_recipients: &[String],
+    context_code: Option<&str>,
+    conversation_id_raw: Option<&str>,
+    group_conversation: bool,
+    bulk_message: bool,
+    site_admin: i64,
+    rescue_tag_errors: bool,
+) -> Result<Result<Vec<UserBrief>, Response>, Fallback> {
     // Convert `uuid:<uuid>` recipients to numeric user IDs
     let uuids: Vec<String> = raw_recipients
         .iter()
@@ -2097,20 +2232,6 @@ pub(crate) async fn normalize_recipients(
         })
         .collect();
 
-    // Check cross-shard IDs
-    for r in &resolved {
-        let num_part = if let Some(p) = parse_context_recipient(r) {
-            Some(p.id)
-        } else {
-            r.parse::<i64>().ok()
-        };
-        if let Some(id) = num_part {
-            if id >= 10_000_000_000_000 {
-                return Err(Fallback("cross-shard recipient id"));
-            }
-        }
-    }
-
     // Load optional `context_code`
     let mut admin_ctx: Option<(String, i64)> = None;
     let mut ctx_str_for_ab: Option<String> = None;
@@ -2122,6 +2243,8 @@ pub(crate) async fn normalize_recipients(
                 "group" | "differentiation_tag" => {
                     inbox_store::find_group(pool, parsed.id).await?.is_some()
                 }
+                "discussion_topic" => canvas_db::graphql_w17_discussions::topic_context(pool, parsed.id)
+                    .await?.is_some(),
                 _ => false,
             };
             if !exists {
@@ -2135,7 +2258,18 @@ pub(crate) async fn normalize_recipients(
         }
     }
 
-    let (user_ids, context_strs) = partition_recipients(&resolved);
+    let (mut user_ids, context_strs) = partition_recipients(&resolved);
+    // Switchman translates a global id on the current shard to its local id.
+    // IDs on other shards cannot match any rows in a single-shard install.
+    if user_ids.iter().any(|id| canvas_core::id::GlobalId(*id).shard() != 0) {
+        let shard = canvas_db::default_shard_id(pool).await?;
+        for id in &mut user_ids {
+            let gid = canvas_core::id::GlobalId(*id);
+            if gid.shard() == shard {
+                *id = gid.local();
+            }
+        }
+    }
     let conv_id = conversation_id_raw
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<i64>().ok());
@@ -2208,6 +2342,10 @@ pub(crate) async fn normalize_recipients(
                     }
                 }
             }
+            // The context lookup is restricted to the requested IDs in
+            // Rails. Other participants need the full common context lookup
+            // when this address book is reused for the conversation JSON.
+            ab.cache.retain(|id, _| uid_set.contains(id));
         } else {
             let entries = ab
                 .load_messageable_users(pool, &user_ids, None, conv_id, !site_admin_can_send)
@@ -2249,8 +2387,6 @@ pub(crate) async fn normalize_recipients(
             if parsed.kind == "group" || parsed.kind == "differentiation_tag" {
                 if let Some(g) = inbox_store::find_group(pool, parsed.id).await? {
                     if g.non_collaborative {
-                        // `grants_any_right?(*GRANULAR_MANAGE_TAGS_PERMISSIONS)`; the
-                        // two error cases stay with Rails.
                         let mut may_tag = false;
                         if g.context_type == "Course" {
                             for right in ["manage_tags_add", "manage_tags_manage", "manage_tags_delete"] {
@@ -2261,7 +2397,18 @@ pub(crate) async fn normalize_recipients(
                             }
                         }
                         if !may_tag || (group_conversation && !bulk_message) {
-                            return Err(Fallback("differentiation_tag group recipient"));
+                            let (class, message) = if !may_tag {
+                                ("ConversationsHelper::InsufficientPermissionsForDifferentiationTagsError",
+                                 "Insufficient permissions for differentiation tags")
+                            } else {
+                                ("ConversationsHelper::GroupConversationForDifferentiationTagsNotAllowedError",
+                                 "Group conversation for differentiation tags not allowed")
+                            };
+                            if rescue_tag_errors {
+                                return Ok(Err(call.enc.render(StatusCode::BAD_REQUEST, json!({"message": message}))));
+                            }
+                            crate::after_write::note_team("vice");
+                            return Err(Fallback::raised(class, class.into()));
                         }
                     }
                 }
@@ -2501,6 +2648,7 @@ async fn group_grants_right(
 
 #[derive(Default)]
 struct MessageMediaExtras {
+    media_object_id: Option<i64>,
     attachment_ids: Vec<i64>,
     attachment_ids_csv: Option<String>,
     media_comment_id: Option<String>,
@@ -2547,6 +2695,7 @@ async fn resolve_message_media_and_attachments(
         attachment_ids = valid;
     }
 
+    let mut media_object_id = None;
     let mut resolved_mc_id: Option<String> = None;
     let mut resolved_mc_type: Option<String> = None;
     if let (Some(mid), Some(mtype)) = (
@@ -2570,6 +2719,7 @@ async fn resolve_message_media_and_attachments(
                 .await?
             }
         };
+        media_object_id = Some(mo.id);
         resolved_mc_id = Some(mo.media_id);
         resolved_mc_type = mo.media_type;
     }
@@ -2577,6 +2727,7 @@ async fn resolve_message_media_and_attachments(
     let has_attachments = !attachment_ids.is_empty() || forwarded_has_attachments;
     let has_media_objects = resolved_mc_id.is_some() || forwarded_has_media_objects;
     Ok(MessageMediaExtras {
+        media_object_id,
         attachment_ids,
         attachment_ids_csv,
         media_comment_id: resolved_mc_id,
@@ -2753,6 +2904,82 @@ async fn initiate_conversation(
     Ok(conv)
 }
 
+#[derive(Default)]
+struct MessageSnapshot {
+    hash: Option<String>,
+    auto_response: bool,
+    signature: bool,
+}
+
+/// `InboxSettingsRepository.create_inbox_settings_ooo_hash`.
+fn settings_hash(row: &inbox_store::InboxSettings, zone: &crate::routes::calendar::tz::CalTz) -> String {
+    let date = |t: Option<NaiveDateTime>| t.map(|t| {
+        crate::time_parse::oj_time(zone, t).replace('Z', "+00:00")
+    }).unwrap_or_default();
+    let input = format!("{}{}{}{}{}", row.user_id, date(row.out_of_office_first_date),
+        date(row.out_of_office_last_date), row.out_of_office_subject.as_deref().unwrap_or(""),
+        row.out_of_office_message.as_deref().unwrap_or(""));
+    super::sha1_hex(input.as_bytes())
+}
+
+async fn message_snapshot(call: &Call, author: i64, root: i64) -> Result<MessageSnapshot, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let sa = crate::site_admin::id(&call.ctx).await?;
+    let env = Env {
+        pool, registry: &call.ctx.app.flags, site_admin_id: Some(sa),
+        domain_root_account_id: Some(root), local: call.ctx.app.test_mode,
+    };
+    let target = Target::existing(&env, ContextRef::Account(sa)).await?;
+    if !env.feature_enabled(&target, "inbox_settings").await? {
+        return Ok(MessageSnapshot::default());
+    }
+    let author_settings = inbox_store::inbox_settings(pool, root, &[author], None).await?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let account = inbox_store::find_account(pool, root).await?.ok_or(Fallback::NOT_FOUND)?;
+    let settings = canvas_policy::facts::Settings::parse(account.settings.as_deref());
+    Ok(MessageSnapshot {
+        hash: author_settings.first().map(|s| settings_hash(s, &zone)),
+        auto_response: settings.truthy("enable_inbox_auto_response"),
+        signature: settings.truthy("enable_inbox_signature_block"),
+    })
+}
+
+/// `ConversationMessage#check_for_out_of_office_participants` runs after
+/// the message insert, before the sender's participant rows are updated.
+async fn auto_responses(
+    call: &Call, participants: &[i64], sender: i64, root: i64, roots: &str,
+    signature: bool, now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    for row in inbox_store::inbox_settings(pool, root, participants, Some(now)).await? {
+        let (Ok(author), Some(since)) = (row.user_id.parse::<i64>(), row.out_of_office_first_date) else { continue };
+        if author == sender {
+            continue;
+        }
+        if let Some((Some(previous),)) = inbox_store::last_auto_response(pool, author, sender, roots, since).await? {
+            if previous == settings_hash(&row, &zone) {
+                continue;
+            }
+        }
+        let response = initiate_conversation(
+            pool, &[author, sender], false, row.out_of_office_subject.as_deref(),
+            Some("Account"), Some(root), Some(root), None, now,
+        ).await?;
+        let mut body = row.out_of_office_message.unwrap_or_default();
+        if signature && row.use_signature == Some(true) {
+            body.push_str("\n\n---\n");
+            body.push_str(row.signature.as_deref().unwrap_or_default());
+        }
+        let tags = infer_tags(pool, &[], &[sender.to_string(), author.to_string()], &[format!("account_{root}")]).await?;
+        Box::pin(add_message_to_conversation(
+            call, pool, &response, author, &body, false, true, root, None,
+            &MessageMediaExtras::default(), &tags, false, Some(&[sender]), now,
+        )).await.map_err(Fallback::after_write)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn add_message_to_conversation(
     call: &Call,
@@ -2770,6 +2997,7 @@ async fn add_message_to_conversation(
     only_users: Option<&[i64]>,
     now: NaiveDateTime,
 ) -> Result<ConversationMessageRow, Fallback> {
+    let snapshot = message_snapshot(call, author_id, root_account_id).await?;
     let cps = inbox_store::participants_for_conversation(pool, conv.id).await?;
     let all_uids: Vec<i64> = cps.iter().map(|cp| cp.user_id).collect();
     let is_private = conv.private_hash.is_some();
@@ -2857,9 +3085,21 @@ async fn add_message_to_conversation(
         extras.has_attachments,
         extras.has_media_objects,
         Some(&root_ids_csv),
+        snapshot.hash.as_deref(),
         now,
     )
     .await?;
+    // check_for_out_of_office_participants reads and memoizes participants
+    // before update_participants changes last_authored_at. Automated
+    // messages skip the callback and first load participants at broadcast.
+    let cached_participants = if !automated && snapshot.auto_response {
+        let users = inbox_store::preload_participants(pool, &[conv.id]).await?;
+        auto_responses(call, &all_uids, author_id, root_account_id, &root_ids_csv, snapshot.signature, now)
+            .await.map_err(Fallback::after_write)?;
+        Some(users)
+    } else {
+        None
+    };
     inbox_store::insert_message_attachment_associations(
         pool,
         msg.id,
@@ -2942,7 +3182,7 @@ async fn add_message_to_conversation(
             root_account_ids: root_ids_csv.clone(),
         });
     }
-    inbox_store::upsert_message_participants(pool, msg.id, &cmp_inserts, now).await?;
+    inbox_store::upsert_message_participants(pool, msg.id, &cmp_inserts).await?;
 
     if !generated {
         let msg_time = msg.created_at.unwrap_or(now);
@@ -2961,7 +3201,11 @@ async fn add_message_to_conversation(
         inbox_store::reset_unread_counts_for_users(pool, &all_uids).await?;
     }
     // `after_participants_created_broadcast` -> `queue_create_stream_items`
-    super::stream_items::generate(call, pool, conv.id, msg.id, author_id, &zone, now)
+    let participants = match cached_participants {
+        Some(users) => users,
+        None => inbox_store::preload_participants(pool, &[conv.id]).await?,
+    };
+    super::stream_items::generate(call, pool, conv.id, msg.id, author_id, &participants, &zone, now)
         .await
         .map_err(Fallback::after_write)?;
 
@@ -2974,7 +3218,6 @@ async fn share_existing_message(
     message_id: i64,
     author_id: i64,
     only_users: Option<&[i64]>,
-    now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let existing_active: HashSet<i64> =
         inbox_store::active_message_participant_user_ids(pool, message_id)
@@ -3008,7 +3251,7 @@ async fn share_existing_message(
             root_account_ids: root_ids.to_string(),
         })
         .collect();
-    inbox_store::upsert_message_participants(pool, message_id, &inserts, now).await?;
+    inbox_store::upsert_message_participants(pool, message_id, &inserts).await?;
     Ok(())
 }
 
@@ -3138,4 +3381,97 @@ async fn recalculate_cached_data(
 #[allow(dead_code)]
 fn _unused(_: &AccountBrief, _: &str) {
     let _ = strip_json;
+}
+
+fn job_param(value: &Param) -> Option<canvas_jobs::ruby::RubyValue> {
+    use canvas_jobs::ruby::RubyValue as R;
+    Some(match value {
+        Param::Null => R::Nil,
+        Param::Str(s) => R::Str(s.clone()),
+        Param::Bool(b) => R::Bool(*b),
+        Param::Num(n) => n.parse().map(R::Int)
+            .or_else(|_| n.parse().map(R::Float)).ok()?,
+        Param::List(items) => R::Array(items.iter().map(job_param).collect::<Option<_>>()?),
+        Param::Hash(_) => return None,
+    })
+}
+
+/// A delayed reply queues the original Ruby arguments. The response uses
+/// an unsaved ConversationMessage, so it has id 0 and no participants.
+async fn queue_reply(
+    call: &Call,
+    cp: &ConversationParticipantRow,
+    body: &str,
+    recipients: Option<&[i64]>,
+    tags: &[String],
+    forwarded: Option<&str>,
+    extras: &MessageMediaExtras,
+) -> Result<ConversationMessageRow, Fallback> {
+    use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions, RubyValue as R};
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let root = call.ctx.domain_root_account.id;
+    let param = |key: &str| match call.params.value(key) {
+        None => Ok(R::Nil),
+        Some(value) => job_param(value).ok_or_else(|| Fallback::after_write(
+            crate::after_write::RubyError {
+                class: "RuntimeError",
+                message: "Strong parameters should not be dumped to YAML".into(),
+            },
+        )),
+    };
+    let args = R::Array(vec![
+        R::ActiveRecord { class: "User".into(), id: cp.user_id },
+        R::Str(body.into()),
+        R::Hash(vec![
+            (R::Symbol("attachment_ids".into()), param("attachment_ids")?),
+            (R::Symbol("forwarded_message_ids".into()), param("forwarded_message_ids")?),
+            (R::Symbol("automated".into()), R::Bool(false)),
+            (R::Symbol("root_account_id".into()), R::Int(root)),
+            (R::Symbol("media_comment".into()), extras.media_object_id.map_or(R::Nil, |id|
+                R::ActiveRecord { class: "MediaObject".into(), id }
+            )),
+        ]),
+    ]);
+    let users = recipients.map_or(R::Nil, |ids| {
+        R::Array(ids.iter().map(|&id| R::ActiveRecord { class: "MessageableUser".into(), id }).collect())
+    });
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_record("ConversationParticipant", cp.id, "process_new_message")
+            .sender(if call.ctx.app.test_mode { ruby::Sender::Other } else { ruby::Sender::Bypass })
+            .arg(args)
+            .arg(users)
+            .arg(param("included_messages")?)
+            .arg(R::Array(tags.iter().cloned().map(R::Str).collect())),
+    );
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let global = crate::routes::gradebook::global_id(shard, cp.conversation_id);
+    let opts = RubyOptions {
+        strand: canvas_jobs::queue::Strand::One(format!("add_message_{global}")),
+        shard_id: ruby::shard_id_from_default(shard),
+        ..Default::default()
+    };
+    let mut conn = pool.acquire().await?;
+    ruby::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+    Ok(ConversationMessageRow {
+        id: 0,
+        conversation_id: Some(cp.conversation_id),
+        author_id: Some(cp.user_id),
+        created_at: Some(now),
+        generated: Some(false),
+        body: Some(body.into()),
+        forwarded_message_ids: forwarded.map(str::to_string),
+        media_comment_id: extras.media_comment_id.clone(),
+        media_comment_type: extras.media_comment_type.clone(),
+        context_type: Some("Account".into()),
+        context_id: Some(root),
+        asset_id: None,
+        asset_type: None,
+        attachment_ids: extras.attachment_ids_csv.clone(),
+        has_attachments: Some(extras.has_attachments),
+        has_media_objects: Some(extras.has_media_objects),
+        root_account_ids: None,
+        automated: false,
+        inbox_settings_ooo_hash: None,
+    })
 }

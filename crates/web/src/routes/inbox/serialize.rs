@@ -21,7 +21,6 @@ use canvas_serializers::attachment::{
 };
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
-use yaml_rust2::{Yaml, YamlLoader};
 
 use super::address_book::{AddressBook, CommonContexts, common_map_json};
 use super::format_pronouns;
@@ -61,96 +60,72 @@ pub fn avatar_url_for_group(origin: &str) -> String {
 }
 
 /// `AvatarHelper.avatar_url_for_user(user, request, root_account:)`.
-pub fn avatar_url_for_user(
+pub async fn avatar_url_for_user(
     u: &UserBrief,
-    origin: &str,
+    call: &Call,
     root: &AccountBrief,
-) -> Result<String, Fallback> {
-    avatar_url_parts(
-        u.avatar_image_url.as_deref(),
-        u.avatar_image_source.as_deref(),
-        u.avatar_state.as_deref(),
-        origin,
-        root,
-    )
-}
-
-pub fn avatar_url_parts(
-    image_url: Option<&str>,
-    source: Option<&str>,
-    state: Option<&str>,
-    origin: &str,
-    root: &AccountBrief,
-) -> Result<String, Fallback> {
-    let fallback = format!("{origin}/images/messages/avatar-50.png");
-    let avatars_service_on = root
-        .allowed_services
-        .as_deref()
-        .map_or(true, |s| s.is_empty() || s.contains("avatars"));
-    if !avatars_service_on {
-        return Ok(fallback);
-    }
+) -> Result<Option<String>, Fallback> {
+    let origin = &call.origin;
+    let fallback = (!call.params.boolean("no_avatar_fallback"))
+        .then(|| format!("{origin}/images/messages/avatar-50.png"));
+    let avatars_service_on =
+        canvas_serializers::submissions_ext::avatars_service_enabled(root.allowed_services.as_deref());
     let settings = Settings::parse(root.settings.as_deref());
     let setting = settings.str("avatars").unwrap_or("enabled");
-    if setting == "disabled" {
+    if !avatars_service_on || setting == "disabled" {
         return Ok(fallback);
     }
-    let approved = state == Some("approved");
-    let mut url: Option<String> = None;
+
+    let pool = call.ctx.app.db.default_pool();
+    let source = u.avatar_image_source.as_deref();
+    let approved = u.avatar_state.as_deref() == Some("approved");
     if setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only" {
-        if let Some(img) = image_url.filter(|s| !s.is_empty()) {
-            if matches!(source, Some("attachment" | "external")) {
-                return Err(Fallback("custom attachment/external user avatar"));
+        if let Some(image) = u.avatar_image_url.as_deref() {
+            let url = if matches!(source, Some("attachment" | "external"))
+                && crate::routes::users::profile_api::file_association_access_any_ctx(&call.ctx, u.id).await?
+            {
+                canvas_serializers::avatar::avatar_location(u.id, image).unwrap_or_else(|| image.into())
+            } else {
+                image.to_string()
+            };
+            // Account.find_by_domain resolves the default host only.
+            if let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) {
+                if let Some((host, path)) = rest.split_once('/') {
+                    if host == call.ctx.test_host.as_deref().unwrap_or("localhost")
+                        && path.strip_prefix("images/thumbnails/").is_some_and(|p| !p.is_empty())
+                        && canvas_db::accounts::special(pool, "default").await?.is_some_and(|a| a.id == root.id)
+                    {
+                        return Ok(Some(format!("{origin}/{path}")));
+                    }
+                }
+                return Ok(Some(url));
             }
-            url = Some(img.to_string());
+            return Ok(Some(if url.trim().is_empty() { url } else { format!("{origin}{url}") }));
         }
     }
-    if url.is_none() && setting == "enabled" && source == Some("gravatar") {
-        return Err(Fallback("gravatar avatar"));
+    if setting == "enabled" && source == Some("gravatar") {
+        if let Some((_, email)) = canvas_db::serializer_rows::emails(pool, &[u.id]).await?.pop() {
+            return Ok(Some(canvas_serializers::avatar::gravatar_url(
+                Some(&email), 50, fallback.as_deref(), origin,
+            )));
+        }
     }
-    let url = url.unwrap_or(fallback);
-    if url.starts_with("http://") || url.starts_with("https://") {
-        Ok(url)
-    } else if url.is_empty() {
-        Ok(url)
-    } else {
-        Ok(format!("{origin}{url}"))
-    }
+    Ok(fallback)
 }
 
 /// `AvatarHelper#avatar_url_for(conversation, explicit_participants)`.
-pub fn avatar_url_for_conversation(
+async fn avatar_url_for_conversation(
     cp_user_id: i64,
     participants: &[ParticipantUserRow],
-    origin: &str,
+    call: &Call,
     root: &AccountBrief,
-) -> Result<String, Fallback> {
-    match participants.len() {
-        1 => {
-            let u = &participants[0];
-            avatar_url_parts(
-                u.avatar_image_url.as_deref(),
-                u.avatar_image_source.as_deref(),
-                u.avatar_state.as_deref(),
-                origin,
-                root,
-            )
-        }
-        2 => {
-            let other = participants
-                .iter()
-                .find(|u| u.id != cp_user_id)
-                .unwrap_or(&participants[0]);
-            avatar_url_parts(
-                other.avatar_image_url.as_deref(),
-                other.avatar_image_source.as_deref(),
-                other.avatar_state.as_deref(),
-                origin,
-                root,
-            )
-        }
-        _ => Ok(avatar_url_for_group(origin)),
-    }
+) -> Result<Option<String>, Fallback> {
+    let other = match participants {
+        [u] => u,
+        [a, b] => if a.id == cp_user_id { b } else { a },
+        _ => return Ok(Some(avatar_url_for_group(&call.origin))),
+    };
+    avatar_url_for_user(&user_brief_from_participant(other), call, root).await
 }
 
 /// `ConversationMessage#format_event_message` for generated YAML event messages.
@@ -159,27 +134,39 @@ pub async fn format_message_body(
     generated: bool,
     raw_body: Option<&str>,
     author_id: Option<i64>,
-) -> Result<String, Fallback> {
-    let raw = raw_body.unwrap_or("");
+) -> Result<Option<String>, Fallback> {
+    use canvas_core::yaml::Value as Y;
     if !generated {
-        return Ok(raw.to_string());
+        return Ok(raw_body.map(str::to_string));
     }
-    let docs = YamlLoader::load_from_str(raw).map_err(|_| Fallback("generated message YAML"))?;
-    let Some(Yaml::Hash(map)) = docs.first() else {
-        return Err(Fallback("generated message YAML shape"));
+    let data = crate::api::raised::yaml(raw_body.unwrap_or(""))?;
+    // ConversationMessage#format_event_message indexes with symbols and
+    // returns nil when no event formatter matches.
+    let get = |key: &str| match &data {
+        Y::Hash(entries) => entries.iter().find_map(|(k, v)| {
+            matches!(k, Y::Symbol(s) if s == key).then_some(v)
+        }),
+        Y::HashWithIndifferentAccess(_) => data.get(key),
+        _ => None,
     };
-    let get_sym = |key: &str| {
-        map.get(&Yaml::String(key.to_string()))
-            .or_else(|| map.get(&Yaml::String(format!(":{key}"))))
-    };
-    let event_type = get_sym("event_type").and_then(|v| v.as_str()).unwrap_or("");
-    if event_type != "users_added" && event_type != ":users_added" {
-        return Err(Fallback("unknown generated event_type"));
+    match &data {
+        Y::Hash(_) | Y::HashWithIndifferentAccess(_) => {}
+        Y::Nil => return Err(Fallback::nil_method("[]")),
+        Y::Bool(value) => return Err(Fallback::raised(
+            "NoMethodError", format!("undefined method '[]' for {value}"),
+        )),
+        _ => return Err(Fallback::raised(
+            "TypeError", "no implicit conversion of Symbol into Integer".into(),
+        )),
     }
-    let user_ids: Vec<i64> = match get_sym("user_ids") {
-        Some(Yaml::Array(arr)) => arr.iter().filter_map(|v| v.as_i64()).collect(),
-        _ => vec![],
-    };
+    if !matches!(get("event_type"), Some(Y::Symbol(event)) if event == "users_added") {
+        return Ok(None);
+    }
+    let user_ids: Vec<i64> = match get("user_ids") {
+        Some(Y::Array(ids)) => ids.as_slice(),
+        Some(id) => std::slice::from_ref(id),
+        None => &[],
+    }.iter().filter_map(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).collect();
     let mut fetch_ids = user_ids.clone();
     if let Some(aid) = author_id {
         if !fetch_ids.contains(&aid) {
@@ -194,7 +181,7 @@ pub async fn format_message_body(
     let author_name = author_id
         .and_then(|aid| users.get(&aid))
         .map(user_short_name)
-        .unwrap_or("");
+        .ok_or_else(|| Fallback::nil_method("short_name"))?;
     let mut sorted_ids = user_ids;
     sorted_ids.sort_unstable();
     sorted_ids.dedup();
@@ -202,17 +189,11 @@ pub async fn format_message_body(
         .iter()
         .filter_map(|id| users.get(id).map(|u| user_short_name(u).to_string()))
         .collect();
-    if names.len() == 1 {
-        Ok(format!(
-            "{} was added to the conversation by {author_name}",
-            names[0]
-        ))
+    Ok(Some(if names.len() == 1 {
+        format!("{} was added to the conversation by {author_name}", names[0])
     } else {
-        Ok(format!(
-            "{} were added to the conversation by {author_name}",
-            to_sentence(&names)
-        ))
-    }
+        format!("{} were added to the conversation by {author_name}", to_sentence(&names))
+    }))
 }
 
 fn to_sentence(items: &[String]) -> String {
@@ -912,14 +893,14 @@ pub async fn conversation_json(
     let last_message_str = match latest {
         Some(m) => {
             let b = format_message_body(pool, m.generated.unwrap_or(false), m.body.as_deref(), m.author_id).await?;
-            Some(truncate_text(&b, 100))
+            b.map(|text| truncate_text(&text, 100))
         }
         None => None,
     };
     let last_authored_str = match latest_authored {
         Some(m) => {
             let b = format_message_body(pool, m.generated.unwrap_or(false), m.body.as_deref(), m.author_id).await?;
-            Some(truncate_text(&b, 100))
+            b.map(|text| truncate_text(&text, 100))
         }
         None => None,
     };
@@ -982,7 +963,7 @@ pub async fn conversation_json(
         build_audience_contexts(pool, &audience_ids, &local_tags, opts.include_private_enrollments)
             .await?;
 
-    let avatar_url = avatar_url_for_conversation(me, explicit_participants, &call.origin, root)?;
+    let avatar_url = avatar_url_for_conversation(me, explicit_participants, call, root).await?;
 
     let include_avatars =
         opts.include_participant_avatars && all_participants.len() <= AVATAR_INCLUDE_LIMIT;
@@ -1015,7 +996,7 @@ pub async fn conversation_json(
         if include_avatars {
             uo.insert(
                 "avatar_url".into(),
-                json!(avatar_url_for_user(u, &call.origin, root)?),
+                json!(avatar_url_for_user(u, call, root).await?),
             );
         }
         participants_json.push(Value::Object(uo));
