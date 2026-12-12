@@ -226,7 +226,7 @@ fn career_account_ids_from_settings(settings: &Settings) -> Vec<i64> {
     }
 }
 
-async fn career_config_yaml(pool: &canvas_db::PgPool, test_mode: bool) -> Yaml {
+pub(super) async fn career_config_yaml(pool: &canvas_db::PgPool, test_mode: bool) -> Yaml {
     let raw = crate::dynamic_settings::find(None)
         .tree("private")
         .get_failsafe(Some(pool), test_mode, "canvas_career.yml")

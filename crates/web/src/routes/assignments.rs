@@ -1136,6 +1136,21 @@ impl NewAssignmentSave {
         canvas_db::assignments_store::touch_assignment_group_of(pool, assignment_id, now).await?;
         canvas_db::assignments_store::touch_course(pool, course_id, now).await?;
         canvas_db::assignments_store::create_default_post_policy(pool, course_id, assignment_id, root_account_id, now).await?;
+        self.refresh_students(call, course_id, root_account_id, assignment_id, executing_user_id, caller, now).await
+    }
+
+    /// Creation and restore both refresh participation and student submissions.
+    pub(crate) async fn refresh_students(
+        &self,
+        call: &Call,
+        course_id: i64,
+        root_account_id: i64,
+        assignment_id: i64,
+        executing_user_id: Option<i64>,
+        caller: &str,
+        now: NaiveDateTime,
+    ) -> Result<(), Fallback> {
+        let pool = call.ctx.app.db.default_pool();
         refresh_participation_counts(pool, course_id, 1, now).await?;
         if !self.has_students {
             return Ok(());

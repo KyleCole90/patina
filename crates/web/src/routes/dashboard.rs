@@ -298,8 +298,20 @@ pub(crate) async fn resolve_course_image(
     settings: &canvas_policy::facts::Settings,
     origin: &str,
 ) -> Result<Option<String>, Fallback> {
+    resolve_course_image_setting(pool, course_id, settings, origin, "image_id", "image_url").await
+}
+
+/// Course#image and #banner_image apply the same attachment lookup.
+pub(crate) async fn resolve_course_image_setting(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    settings: &canvas_policy::facts::Settings,
+    origin: &str,
+    id_key: &str,
+    url_key: &str,
+) -> Result<Option<String>, Fallback> {
     if let Some(raw_img_id) = settings
-        .get("image_id")
+        .get(id_key)
         .filter(|v| !v.is_null() && v.as_str() != Some(""))
     {
         let Some(att_id) = raw_img_id
@@ -321,7 +333,7 @@ pub(crate) async fn resolve_course_image(
         }));
     }
     Ok(settings
-        .get("image_url")
+        .get(url_key)
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string))
