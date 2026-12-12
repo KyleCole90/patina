@@ -346,6 +346,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(w16_routes::course_media_download)),
         )
         .route(
+            "/courses/{course_id}/media_download.mp4",
+            ported(get(w16_routes::course_media_download)),
+        )
+        .route(
             "/groups/{group_id}/media_download",
             ported(get(w16_routes::group_media_download)),
         )

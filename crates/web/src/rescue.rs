@@ -98,6 +98,7 @@ enum Format {
     Html,
     Json,
     Js,
+    Mp4,
     All,
 }
 
@@ -117,6 +118,7 @@ fn request_format(f: &RequestFacts, act: &Action<'_>) -> Result<Format, Fallback
     if let Some(last) = path_suffix(f, act) {
         return match crate::api::format::split(last)? {
             (_, crate::api::format::Format::Html) => Ok(Format::Html),
+            (_, crate::api::format::Format::Other("mp4")) => Ok(Format::Mp4),
             _ => Err(Fallback("rescue format from a non-HTML path extension")),
         };
     }
@@ -174,8 +176,8 @@ async fn log_exception(
     }
     path_params.extend([("controller", act.controller), ("action", act.action)]);
     path_params.extend(act.path_params.iter().copied().filter(|(k, _)| !(act.format_json && *k == "format")));
-    if path_suffix(f, act).is_some() {
-        path_params.push(("format", "html"));
+    if let Some((_, ext)) = path_suffix(f, act).and_then(|last| last.rsplit_once('.')) {
+        path_params.push(("format", ext));
     }
     let fmt = request_format(f, act)?;
     // `fix_xhr_requests`: `request.format = :js if request.xhr? && request.format == :html && !params[:html_xhr]`
@@ -276,7 +278,11 @@ pub(crate) async fn server_error(
         p.body_classes.push("full-width");
         // `js_env(SENTRY_BOOT_MESSAGE: ...) if ActionController::InvalidAuthenticityToken` (always true)
         // (before `request.format = :html`, so a JSON request's `js_env` drops it)
-        if format != Some(Format::Json) {
+        if format == Some(Format::Mp4) {
+            // Rails switches to HTML only after the first js_env call.
+            p.js_env_from_view = true;
+            p.force_html_format = true;
+        } else if format != Some(Format::Json) {
             p.env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
         }
         p.js_bundles.push("error_form");

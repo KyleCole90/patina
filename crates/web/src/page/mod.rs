@@ -558,7 +558,8 @@ fn handles_any_format(path: &str) -> bool {
             | ["courses" | "groups" | "accounts" | "users", _, "external_content", "success", _, _]
     );
     let groups_new = matches!(segs.as_slice(), ["courses", _, "groups", "new"]);
-    media || external_content || groups_new
+    let course_download = matches!(segs.as_slice(), ["courses", _, "media_download.mp4"]);
+    media || course_download || external_content || groups_new
 }
 
 /// `ApplicationController#mobile_device?`: a `mobile` param (any value),

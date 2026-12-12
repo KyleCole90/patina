@@ -241,51 +241,26 @@ fn hostname() -> String {
     std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
-fn mime(json: bool, js: bool, accept: Option<&str>) -> Y {
+fn mime(json: bool, js: bool, accept: Option<&str>, path_parameters: &[(&str, &str)]) -> Y {
     let s = |v: &str| Y::Str(v.into());
-    if js {
-        return Y::Object {
-            class: "Mime::Type".into(),
-            ivars: vec![
-                (s("symbol"), Y::Symbol("js".into())),
-                (s("synonyms"), Y::Array(vec![s("application/javascript"), s("application/x-javascript")])),
-                (s("string"), s("text/javascript")),
-                (s("hash"), Y::Int(0)),
-            ],
-        };
-    }
-    if accept.is_some_and(|a| a.starts_with("text/plain")) {
-        return Y::Object {
-            class: "Mime::Type".into(),
-            ivars: vec![
-                (s("symbol"), Y::Symbol("text".into())),
-                (s("synonyms"), Y::Array(vec![])),
-                (s("string"), s("text/plain")),
-                (s("hash"), Y::Int(0)),
-            ],
-        };
-    }
-    // `Accept: */*` alone is `Mime::ALL`: no symbol, no synonyms
-    if !json && accept.map(str::trim) == Some("*/*") {
-        return Y::Object {
-            class: "Mime::Type".into(),
-            ivars: vec![
-                (s("symbol"), Y::Nil),
-                (s("synonyms"), Y::Array(vec![])),
-                (s("string"), s("*/*")),
-                (s("hash"), Y::Int(0)),
-            ],
-        };
-    }
-    let (symbol, synonyms, string) = if json {
-        ("json", vec!["text/x-json", "application/jsonrequest", "application/problem+json"], "application/json")
+    let (symbol, synonyms, string) = if path_parameters.contains(&("format", "mp4")) {
+        (Some("mp4"), vec![], "video/mp4")
+    } else if js {
+        (Some("js"), vec!["application/javascript", "application/x-javascript"], "text/javascript")
+    } else if accept.is_some_and(|a| a.starts_with("text/plain")) {
+        (Some("text"), vec![], "text/plain")
+    } else if !json && accept.map(str::trim) == Some("*/*") {
+        // `Mime::ALL`: no symbol or synonyms
+        (None, vec![], "*/*")
+    } else if json {
+        (Some("json"), vec!["text/x-json", "application/jsonrequest", "application/problem+json"], "application/json")
     } else {
-        ("html", vec!["application/xhtml+xml"], "text/html")
+        (Some("html"), vec!["application/xhtml+xml"], "text/html")
     };
     Y::Object {
         class: "Mime::Type".into(),
         ivars: vec![
-            (s("symbol"), Y::Symbol(symbol.into())),
+            (s("symbol"), symbol.map_or(Y::Nil, |sym| Y::Symbol(sym.into()))),
             (s("synonyms"), Y::Array(synonyms.into_iter().map(s).collect())),
             (s("string"), s(string)),
             // `Object#hash`: per Ruby process
@@ -387,7 +362,7 @@ async fn log_for_team_fmt(
         // request came with, not the session it loads
         (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
         (s("meta_headers"), s(raised.meta_headers)),
-        (s("format"), mime(raised.json, js, header("accept").as_deref())),
+        (s("format"), mime(raised.json, js, header("accept").as_deref(), raised.path_parameters)),
     ];
     push_request_env(&mut data, parts, raised.path_parameters, raised.request_parameters);
     data.push((s("exception_message"), s(&truncate(raised.message))));
@@ -511,7 +486,7 @@ pub async fn log_captured(
         (s("request_id"), s(request_context_id)),
         (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
         (s("meta_headers"), s(c.meta_headers)),
-        (s("format"), mime(parts.uri.path().starts_with("/api/"), false, header("accept").as_deref())),
+        (s("format"), mime(parts.uri.path().starts_with("/api/"), false, header("accept").as_deref(), &[])),
     ];
     let path_parameters = route_path_parameters(parts);
     let path_parameters: Vec<(&str, &str)> = path_parameters.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
