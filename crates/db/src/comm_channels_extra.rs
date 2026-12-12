@@ -232,29 +232,3 @@ pub async fn bulk_confirm_channels(pool: &PgPool, f: &BulkFilter<'_>) -> Result<
     let res = qb.build().execute(pool).await?;
     Ok(res.rows_affected())
 }
-
-/// Enqueues a raw `delayed_jobs` row (`CommunicationChannel::BulkActions::ResetBounceCounts#reset_bounce_counts!`).
-pub async fn enqueue_raw_delayed_job(
-    pool: &PgPool,
-    handler: &str,
-    tag: &str,
-    now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    let shard_id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.switchman_shards WHERE \"default\" = TRUE LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO public.delayed_jobs
-            (priority, attempts, handler, run_at, queue, created_at, updated_at, tag, max_attempts, shard_id)
-         VALUES (0, 0, $1, $2, 'canvas_queue', $2, $2, $3, NULL, $4)",
-    )
-    .bind(handler)
-    .bind(now)
-    .bind(tag)
-    .bind(shard_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}

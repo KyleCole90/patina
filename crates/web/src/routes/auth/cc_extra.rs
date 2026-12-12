@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use canvas_db::auth_rows::{self as db, AuthCommChannelRow};
 use canvas_db::comm_channels_extra::{self as cdb, BulkFilter, BulkKind};
 use canvas_policy::ids::{AccountId, UserId};
-use chrono::{NaiveDateTime, Timelike};
+use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::communication_channels::{
@@ -27,7 +27,7 @@ use super::{
 use crate::AppState;
 use crate::page::env_helpers::iso8601_in;
 use crate::routes::calendar::tz::CalTz;
-use crate::api::{self, ApiError, Call, Fallback};
+use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::routes::auth::login_redirect::no_cache;
 
 fn is_xhr(req: &Request) -> bool {
@@ -115,7 +115,10 @@ async fn index_web_action(call: Call, json_fmt: bool, xhr: bool) -> Outcome {
     .await?;
     if !allowed {
         if !json_fmt && !xhr {
-            return Err(Fallback("communication_channels web index unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+                no_context: true,
+                ..Default::default()
+            }));
         }
         return Ok(finish_web(
             crate::routes::courses::unauthorized(&call),
@@ -123,7 +126,11 @@ async fn index_web_action(call: Call, json_fmt: bool, xhr: bool) -> Outcome {
         ));
     }
     // Rails calls `api_v1_communication_channels_url` without `:user_id` -> 500
-    Err(Fallback("communication_channels web index Rails UrlGenerationError 500"))
+    crate::after_write::note_no_context();
+    Err(Fallback::raised(
+        "ActionController::UrlGenerationError",
+        r#"No route matches {action: "index", controller: "communication_channels", format: "json"}, missing required keys: [:user_id]"#.into(),
+    ))
 }
 
 pub async fn destroy_web(
@@ -144,20 +151,15 @@ async fn destroy_web_action(call: Call, raw_id: String, json_fmt: bool, xhr: boo
         Ok(id) => id,
         Err(res) => return res,
     };
-    if call.params.has("type") && call.params.has("address") {
-        // Rails finds the channel by type and path, not by id
-        return Err(Fallback("communication_channels web destroy by type and address"));
-    }
     let pool = call.ctx.app.db.default_pool();
-    let Some(cc_id) = parse_local_id(&raw_id)? else {
-        return Err(Fallback::NOT_FOUND);
-    };
-    let Some(cc) = db::find_comm_channel_by_id_for_user(pool, actor_id, cc_id, true)
-        .await
-        .map_err(crate::api::raised::db_err)?
-    else {
-        return Err(Fallback::NOT_FOUND);
-    };
+    // `destroy` gives the type/address pair precedence over the route id.
+    let cc = match (call.params.get("type"), call.params.get("address")) {
+        (Some(kind), Some(path)) => db::find_comm_channel_by_path_type(pool, actor_id, path, kind, true).await,
+        _ => {
+            let Some(id) = parse_local_id(&raw_id)? else { return Err(Fallback::NOT_FOUND) };
+            db::find_comm_channel_by_id_for_user(pool, actor_id, id, true).await
+        }
+    }.map_err(crate::api::raised::db_err)?.ok_or(Fallback::NOT_FOUND)?;
 
     let manage_details = can_manage_user_details(&call.ctx, actor_id, actor_id).await?;
     let allowed = if manage_details {
@@ -183,7 +185,10 @@ async fn destroy_web_action(call: Call, raw_id: String, json_fmt: bool, xhr: boo
     };
     if !allowed {
         if !json_fmt && !xhr {
-            return Err(Fallback("communication_channels web destroy unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+                no_context: true,
+                ..Default::default()
+            }));
         }
         return Ok(finish_web(call.error(ApiError::Unauthorized), xhr));
     }
@@ -201,12 +206,7 @@ async fn destroy_web_action(call: Call, raw_id: String, json_fmt: bool, xhr: boo
         return Ok(finish_web(res, xhr));
     }
 
-    let now = call.ctx.clock.now_naive();
-    let retired = db::retire_comm_channel(pool, cc.id, now)
-        .await
-        .map_err(Fallback::after_write)?;
-    let _ = db::touch_user(pool, actor_id, now).await;
-
+    let retired = super::communication_channels::retire_channel(&call, &cc).await?;
     Ok(finish_web(call.json(comm_channel_as_json(&retired)), xhr))
 }
 
@@ -248,6 +248,9 @@ async fn reset_bounce_count_action(call: Call, raw_user_id: String, raw_id: Stri
     let updated = cdb::reset_comm_channel_bounce_count(pool, cc.id, now)
         .await
         .map_err(Fallback::after_write)?;
+    if cc.bounce_count.unwrap_or(0) >= 1 {
+        super::communication_channels::update_bouncing_message(&call, &updated).await.map_err(Fallback::after_write)?;
+    }
     Ok(call.json(communication_channel_json(&updated, can_current)))
 }
 
@@ -464,7 +467,7 @@ fn parse_bulk_ts(call: &Call, zone: &CalTz, raw: Option<&str>) -> Result<Option<
     // `CommunicationChannelsController` has no `get_context`
     crate::after_write::note_no_context();
     let t = crate::time_parse::zone_parse(zone, s, call.ctx.clock.now_naive())?;
-    Ok(t.and_then(|t| t.with_nanosecond(t.nanosecond() / 1000 * 1000)))
+    Ok(t)
 }
 
 fn path_description<'a>(path_type: &str, path: &'a str) -> &'a str {
@@ -679,11 +682,15 @@ async fn bulk_action_perform(call: Call, raw_account: String, kind: BulkKind) ->
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let after = parse_bulk_ts(&call, &zone, call.params.get("after"))?;
     let before = parse_bulk_ts(&call, &zone, call.params.get("before"))?;
-    let raw_pattern = call.params.get("pattern").filter(|s| !s.is_empty());
+    let raw_pattern = call.params.get("pattern");
     let pattern_owned = raw_pattern.map(|s| s.replace('*', "%"));
-    let path_type = call.params.get("path_type").filter(|s| !s.is_empty());
-    let with_invalid_paths = call.params.has("with_invalid_paths")
-        && call.params.get("with_invalid_paths").is_some_and(|v| !v.is_empty() && v != "false" && v != "0");
+    let path_type = call.params.get("path_type");
+    // `unless @with_invalid_paths` tests Ruby truthiness, including "0".
+    let with_invalid_paths = match call.params.value("with_invalid_paths") {
+        Some(Param::Bool(b)) => *b,
+        Some(Param::Str(_) | Param::Num(_)) => true,
+        _ => false,
+    };
     let desc = call
         .params
         .get("order")
@@ -711,8 +718,49 @@ async fn bulk_action_perform(call: Call, raw_account: String, kind: BulkKind) ->
             Ok(call.json(json!({ "confirmed_count": count })))
         }
         BulkKind::Bounced => {
-            if after.is_some() || before.is_some() || raw_pattern.is_some() || path_type.is_some() {
-                return Err(Fallback::after_write(Fallback("bulk_reset_bounce_counts with filter YAML")));
+            use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyValue as R};
+
+            let string = |s: &str| R::Str(s.to_string());
+            let invalid = match call.params.value("with_invalid_paths") {
+                Some(Param::Str(s)) => string(s),
+                Some(Param::Num(n)) => n.parse::<i64>().map_or_else(|_| string(n), R::Int),
+                Some(Param::Null) => R::Nil,
+                _ => R::Bool(with_invalid_paths),
+            };
+            let mut ivars = vec![
+                (string("account"), R::ActiveRecord { class: "Account".into(), id: account_id }),
+                (string("pattern"), raw_pattern.map_or(R::Nil, string)),
+                (string("path_type"), path_type.map_or(R::Nil, string)),
+                (string("with_invalid_paths"), invalid),
+            ];
+            // Psych emits an anchor when the two timestamps share Time.zone.
+            for (key, time) in [("after", after), ("before", before)] {
+                if call.params.get(key).is_none() {
+                    continue;
+                }
+                let mut value = time.map_or(R::Nil, |t| crate::routes::quizzes::common::time_with_zone_in(&zone, t).into());
+                if after.is_some() && before.is_some()
+                    && let R::Object { ivars, .. } = &mut value
+                    && let Some((_, tz)) = ivars.iter_mut().find(|(k, _)| *k == string("zone"))
+                {
+                    *tz = if key == "after" { R::Anchor(1, Box::new(tz.clone())) } else { R::Alias(1) };
+                }
+                ivars.push((string(key), value));
+            }
+            ivars.push((string("order"), R::Symbol(if desc { "desc" } else { "asc" }.into())));
+            let method = PerformableMethod::on_object(
+                "CommunicationChannel::BulkActions::ResetBounceCounts", ivars, "reset_bounce_counts!",
+            ).sender(canvas_jobs::ruby::Sender::SelfObject);
+            let job = RubyJob::PerformableMethod(method);
+            let opts = canvas_jobs::ruby::RubyOptions {
+                shard_id: canvas_jobs::ruby::shard_id_from_default(canvas_db::default_shard_id(pool).await?),
+                ..Default::default()
+            };
+            {
+                let mut conn = pool.acquire().await?;
+                canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, call.ctx.clock.now_naive())
+                    .await
+                    .map_err(Fallback::after_write)?;
             }
             let count = cdb::count_bulk_channels(
                 pool,
@@ -721,39 +769,12 @@ async fn bulk_action_perform(call: Call, raw_account: String, kind: BulkKind) ->
                     kind,
                     after,
                     before,
-                    pattern: None,
-                    path_type: None,
+                    pattern: pattern_owned.as_deref(),
+                    path_type,
                     with_invalid_paths,
                     desc,
                     limit: 1000,
                 },
-            )
-            .await
-            .map_err(Fallback::after_write)?;
-            let order_sym = if desc { ":desc" } else { ":asc" };
-            let handler = format!(
-                "--- !ruby/struct:Delayed::PerformableMethod\n\
-object: !ruby/object:CommunicationChannel::BulkActions::ResetBounceCounts\n\
-  account: !ruby/ActiveRecord:Account {account_id}\n\
-  pattern: \n\
-  path_type: \n\
-  with_invalid_paths: {with_invalid_paths}\n\
-  order: {order_sym}\n\
-method: :reset_bounce_counts!\n\
-args: []\n\
-kwargs: {{}}\n\
-fail_cb: \n\
-permanent_fail_cb: \n\
-sender: \n\
-sender_is_object: true\n\
-sender_is_class: false\n"
-            );
-            let now = call.ctx.clock.now_naive();
-            cdb::enqueue_raw_delayed_job(
-                pool,
-                &handler,
-                "CommunicationChannel::BulkActions::ResetBounceCounts#reset_bounce_counts!",
-                now,
             )
             .await
             .map_err(Fallback::after_write)?;

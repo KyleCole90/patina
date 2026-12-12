@@ -180,7 +180,11 @@ async fn index_action(call: Call, raw_user_id: String) -> Outcome {
         Err(res) => return res,
     };
     let pool = call.ctx.app.db.default_pool();
-    let Some(target_user_id) = resolve_user_id(pool, &raw_user_id, actor_id).await? else {
+    let raw_seg = strip_json_ext(&raw_user_id);
+    let Some(target_user_id) = api::find::user_id(pool, call.ctx.domain_root_account.id, Some(actor_id), raw_seg).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if db::find_active_user(pool, target_user_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     };
 
@@ -207,12 +211,8 @@ async fn index_action(call: Call, raw_user_id: String) -> Outcome {
         .iter()
         .map(|cc| communication_channel_json(cc, show_bounce))
         .collect();
-    // `api_v1_communication_channels_url` keeps the raw `user_id` param
-    // (`self`, a SIS id); one that needs escaping goes to Rails
-    let raw_seg = strip_json_ext(&raw_user_id);
-    if !raw_seg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:@!$&'()*+,;=".contains(&b)) {
-        return Err(Fallback("communication_channels link with an escaped user_id"));
-    }
+    // The link retains the original SIS identifier, encoded as one segment.
+    let raw_seg = crate::routes::pages::json::escape_url_segment(raw_seg);
     let base = format!("{}/api/v1/users/{raw_seg}/communication_channels", call.origin);
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(items)), &link))
@@ -242,7 +242,14 @@ async fn create_action(
     let cc_opt = match call.params.value("communication_channel") {
         Some(Param::Hash(h)) => Some(h),
         None | Some(Param::Null) => None,
-        Some(_) => return Err(Fallback("non-hash communication_channel param")),
+        Some(p) => {
+            crate::after_write::note_no_context();
+            return Err(match p {
+                Param::Str(_) | Param::List(_) => Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()),
+                Param::Num(n) if !n.contains(['.', 'e', 'E']) => Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()),
+                _ => Fallback::no_method_on("[]", p),
+            });
+        }
     };
     let nil_cc = || {
         // the controller never runs `get_context`
@@ -287,8 +294,9 @@ async fn create_action(
         return Err(nil_cc());
     };
 
-    // Handle push channels
-    if path_type == "push" {
+    // Resolve push credentials now and defer endpoint creation until all
+    // fallible channel reads are complete.
+    let push = if path_type == "push" {
         let Some(crate::Source::Token(tok)) = call.ctx.login.as_ref().map(|l| &l.source) else {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
@@ -304,17 +312,11 @@ async fn create_action(
                 json!({ "errors": { "type": "SNS is not configured for this developer key" } }),
             )));
         };
-        if let Some(res) = push_endpoint(&call, tok, &sns_arn, cc_param.get("token").and_then(Param::text), raw).await? {
-            return Ok(res);
-        }
-        // `skip_confirmation = true; params[:communication_channel][:address] = "push"`
         address = "push".into();
-    }
-
-    let build_pseudonym = !is_api && path_type != "push" && call.params.boolean("build_pseudonym");
-    if build_pseudonym {
-        return Err(Fallback::after_write(Fallback("communication_channel build_pseudonym")));
-    }
+        Some((tok, sns_arn))
+    } else {
+        None
+    };
 
     let mut skip_confirmation = call.params.boolean("skip_confirmation");
     if path_type == "push" {
@@ -343,15 +345,26 @@ async fn create_action(
         skip_confirmation = can_skip;
     }
 
-    // Validate path & type
-    if address.trim().is_empty() || path_type.trim().is_empty() {
-        return Err(Fallback("communication_channel validation error"));
-    }
-    if !matches!(
-        path_type.as_str(),
-        "email" | "sms" | "twitter" | "push" | "slack" | "personal_email"
-    ) {
-        return Err(Fallback("communication_channel unknown path_type"));
+    // Rails validates the unsaved login even when the eventual checkbox
+    // value is "0" (a non-nil string). Only a true value persists the flag.
+    let check_login = !is_api && path_type != "push"
+        && !matches!(call.params.value("build_pseudonym"), None | Some(Param::Null | Param::Bool(false)));
+    let build_pseudonym = check_login && call.params.boolean("build_pseudonym");
+    if check_login {
+        let Some(id) = super::crypto::normalize_unique_id_ascii(&address) else {
+            return Err(Fallback("non-ASCII unique_id normalization"));
+        };
+        if db::exists_pseudonym_unique_id(pool, call.ctx.domain_root_account.id, &id, None, false, None).await? {
+            return Ok(super::pseudonyms::model_errors(&call, vec![("unique_id", super::pseudonyms::TAKEN.into(), Some("taken"))]));
+        }
+        let errors = super::pseudonyms::unique_id_errors(&address);
+        if !errors.is_empty() {
+            return Ok(super::pseudonyms::model_errors(&call, errors));
+        }
+        if build_pseudonym && skip_confirmation {
+            // `consider_building_pseudonym` saves a second model in this transaction.
+            return Err(Fallback("active channel with a new pseudonym"));
+        }
     }
 
     // Check existing channel for (user, path, type)
@@ -363,44 +376,67 @@ async fn create_action(
         && cc.workflow_state != "retired"
         && path_type != "push"
     {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "path": ["unique!"] }),
-        )));
+        return Ok(super::pseudonyms::model_errors(&call, vec![("path", "unique!".into(), None)]));
     }
 
-    // Validate email for new record
-    if existing.is_none() && (path_type == "email" || path_type == "personal_email") {
-        // Check MAX_CCS_PER_USER
-        let total = db::count_comm_channels_for_user(pool, target_user_id)
-            .await
-            .map_err(crate::api::raised::db_err)?;
-        if total > MAX_CCS_PER_USER {
-            return Err(Fallback("user communication_channels limit exceeded"));
+    // Presence, under_user_cc_limit and validate_email run in this order,
+    // before the before_save callback maps unknown path types to "email".
+    let mut errors = Vec::new();
+    for (attr, value) in [("path", &address), ("path_type", &path_type)] {
+        if value.trim().is_empty() {
+            errors.push((attr, "can't be blank".to_string(), Some("blank")));
         }
-        // `validate_email`: `EmailAddressValidator`, then the associated
-        // root accounts' `banned_email_domains`
+    }
+    if existing.is_none() && db::count_comm_channels_for_user(pool, target_user_id).await? > MAX_CCS_PER_USER {
+        errors.push(("user_id", "user communication_channels limit exceeded".into(), None));
+    }
+    if existing.is_none() && matches!(path_type.as_str(), "email" | "personal_email") {
         match crate::routes::users::email_address_valid(&address) {
             None => return Err(Fallback("email validation by Mail")),
-            Some(false) => {
-                return Ok(call.error(ApiError::Json(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "errors": { "email": [{ "attribute": "email", "message": "is invalid", "type": "invalid" }] } }),
-                )));
-            }
+            Some(false) => errors.push(("email", "is invalid".into(), Some("invalid"))),
             Some(true) => {
-                for root in db::user_associated_root_account_ids(pool, target_user_id)
-                    .await
-                    .map_err(crate::api::raised::db_err)?
-                {
-                    let settings = db::find_account(pool, root).await.map_err(crate::api::raised::db_err)?.and_then(|a| a.settings);
-                    if settings.is_some_and(|s| s.contains("banned_email_domains")) {
-                        return Err(Fallback("banned_email_domains"));
+                let domain = address.rsplit_once('@').expect("validated email").1.to_ascii_lowercase();
+                for root in db::user_associated_root_account_ids(pool, target_user_id).await? {
+                    let Some(raw) = db::find_account(pool, root).await?.and_then(|a| a.settings) else { continue };
+                    let settings = api::raised::yaml(&raw)?;
+                    let banned = match settings.get("banned_email_domains") {
+                        Some(Yaml::Array(values)) => values.iter().any(|v| matches!(v, Yaml::Str(s) if *s == domain)),
+                        Some(Yaml::Str(s)) => s.contains(&domain),
+                        _ => false,
+                    };
+                    if banned {
+                        let locale = api::locale::infer(&call.ctx, api::locale::Context::None).await?;
+                        let msg = format!(
+                            "Translation missing. Options considered were:\n\
+                             - {locale}.activerecord.errors.models.communication_channel.attributes.email.forbidden\n\
+                             - {locale}.activerecord.errors.models.communication_channel.forbidden\n\
+                             - {locale}.activerecord.errors.messages.forbidden\n\
+                             - {locale}.errors.attributes.email.forbidden\n\
+                             - {locale}.errors.messages.forbidden"
+                        );
+                        errors.push(("email", msg, Some("forbidden")));
+                        break;
                     }
                 }
             }
         }
     }
+    // `set_root_account_ids`: the user's own `root_account_ids` column
+    let root_account_ids = canvas_db::feature_flag_writes::user_root_account_ids(pool, target_user_id)
+        .await
+        .map_err(crate::api::raised::db_err)?;
+    if let Some((tok, sns_arn)) = push
+        && let Some(res) = push_endpoint(&call, tok, &sns_arn, cc_param.get("token").and_then(Param::text), raw).await?
+    {
+        return Ok(res);
+    }
+    if !errors.is_empty() {
+        return Ok(super::pseudonyms::model_errors(&call, errors));
+    }
+    let path_type = match path_type.as_str() {
+        "email" | "sms" | "twitter" | "push" | "slack" | "personal_email" => path_type.as_str(),
+        _ => "email",
+    };
 
     let workflow_state = if skip_confirmation {
         "active"
@@ -408,20 +444,12 @@ async fn create_action(
         "unconfirmed"
     };
     let now = call.ctx.clock.now_naive();
-    // `set_root_account_ids`: the user's own `root_account_ids` column
-    let root_account_ids = canvas_db::feature_flag_writes::user_root_account_ids(pool, target_user_id)
-        .await
-        .map_err(crate::api::raised::db_err)?;
     let conf_code = random_hex(20);
 
     let saved = match existing {
         // an active push channel saves with nothing changed: no write
-        Some(cc) if cc.workflow_state == "active" && path_type == "push" => {
-            if cc.root_account_ids.as_deref().unwrap_or_default() != root_account_ids.as_slice() {
-                return Err(Fallback("push channel root_account_ids"));
-            }
-            cc
-        }
+        Some(cc) if cc.workflow_state == "active" && path_type == "push"
+            && cc.root_account_ids.as_deref().unwrap_or_default() == root_account_ids.as_slice() => cc,
         Some(cc) => db::update_comm_channel_reactivate(
             pool,
             cc.id,
@@ -432,7 +460,7 @@ async fn create_action(
             } else {
                 None
             },
-            false,
+            build_pseudonym,
             &root_account_ids,
             now,
         )
@@ -442,10 +470,10 @@ async fn create_action(
             pool,
             target_user_id,
             &address,
-            &path_type,
+            path_type,
             workflow_state,
             &conf_code,
-            false,
+            build_pseudonym,
             &root_account_ids,
             now,
         )
@@ -470,6 +498,47 @@ async fn create_action(
         .await
         .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(communication_channel_json(&saved, show_bounce)))
+}
+
+/// `CommunicationChannel#destroy` retires the channel. Its after_commit
+/// checks a previously bouncing channel even though it is now retired.
+pub(super) async fn retire_channel(call: &Call, cc: &AuthCommChannelRow) -> Result<AuthCommChannelRow, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let retired = db::retire_comm_channel(pool, cc.id, now).await.map_err(Fallback::after_write)?;
+    db::touch_user(pool, cc.user_id, now).await.map_err(Fallback::after_write)?;
+    if cc.bounce_count.unwrap_or(0) >= 1 && cc.workflow_state != "retired" {
+        update_bouncing_message(call, &retired).await.map_err(Fallback::after_write)?;
+    }
+    Ok(retired)
+}
+
+/// `User#update_bouncing_channel_message!`: a non-SIS bounce overrides a
+/// dismissal. Otherwise only the remaining unretired, non-SIS channels count.
+pub(super) async fn update_bouncing_message(call: &Call, cc: &AuthCommChannelRow) -> Result<(), Fallback> {
+    use crate::routes::users::{decode_prefs_hash, pref_hash_get, pref_hash_set, yaml_truthy};
+
+    let pool = call.ctx.app.db.default_pool();
+    let user = db::find_user(pool, cc.user_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
+    let key = "show_bouncing_channel_message";
+    let previous = pref_hash_get(&prefs, key);
+    let force = cc.bounce_count.unwrap_or(0) >= 1 && !db::comm_channel_is_imported(pool, cc.id).await?;
+    let mut show = force;
+    if !force {
+        for other in db::list_unretired_comm_channels(pool, cc.user_id).await? {
+            if other.bounce_count.unwrap_or(0) >= 1 && !db::comm_channel_is_imported(pool, other.id).await? {
+                show = !matches!(previous, Some(Yaml::Bool(false)));
+                break;
+            }
+        }
+    }
+    if show != yaml_truthy(previous) {
+        pref_hash_set(&mut prefs, key, Yaml::Bool(show));
+        let raw = canvas_core::yaml::encode(&Yaml::Hash(prefs));
+        canvas_db::users_rows::update_user_preferences(pool, cc.user_id, &raw, call.ctx.clock.now_naive()).await?;
+    }
+    Ok(())
 }
 
 async fn destroy_id_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome {
@@ -563,11 +632,7 @@ async fn finish_destroy(
         )));
     }
 
-    let now = call.ctx.clock.now_naive();
-    let retired = db::retire_comm_channel(pool, cc.id, now)
-        .await
-        .map_err(Fallback::after_write)?;
-    let _ = db::touch_user(pool, target_user_id, now).await;
+    let retired = retire_channel(&call, &cc).await?;
 
     let show_bounce = can_read_bounce_details(&call.ctx, actor_id)
         .await
@@ -747,8 +812,9 @@ async fn push_endpoint(
             // write-safety: SNS CreatePlatformEndpoint is idempotent for one token
             match super::sns::create_platform_endpoint(&creds, region, sns_arn, token, &global.to_string()).await? {
                 super::sns::SnsResult::Arn(arn) => {
-                    // write-safety: endpoint_exists above: Rails' rerun finds it
-                    canvas_db::auth_push::insert_endpoint(pool, tok.id, token, &arn, call.ctx.clock.now_naive()).await?;
+                    canvas_db::auth_push::insert_endpoint(pool, tok.id, token, &arn, call.ctx.clock.now_naive())
+                        .await
+                        .map_err(Fallback::after_write)?;
                     return Ok(None);
                 }
                 // write-safety-reset: the write above is in the other arm
