@@ -545,43 +545,10 @@ enum BedrockResult {
     OtherError(String),
 }
 
-async fn invoke_bedrock(creds: &BedrockCreds, model_id: &str, prompt: &str, options: &Map<String, Value>) -> BedrockResult {
-    // Build body per `InstLLM::Client` / `ClaudeParameters`
-    let mut payload = Map::new();
-    if model_id.starts_with("anthropic.") {
-        payload.insert("messages".into(), json!([{ "role": "user", "content": prompt }]));
-        payload.insert("anthropic_version".into(), json!("bedrock-2023-05-31"));
-        payload.insert("max_tokens".into(), json!(2000));
-        for key in ["anthropic_version", "max_tokens", "stop_sequences", "temperature", "top_k", "top_p", "system"] {
-            if let Some(v) = options.get(key).filter(|v| !v.is_null()) {
-                payload.insert(key.into(), v.clone());
-            }
-        }
-    } else if model_id.starts_with("meta.llama3") {
-        let p = format!(
-            "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
-        );
-        payload.insert("prompt".into(), json!(p));
-        for key in ["max_gen_len", "temperature", "top_p"] {
-            if let Some(v) = options.get(key).filter(|v| !v.is_null()) {
-                payload.insert(key.into(), v.clone());
-            }
-        }
-    } else if model_id.starts_with("mistral.") {
-        payload.insert("prompt".into(), json!(format!("<s>[INST] {prompt} [/INST]")));
-        for key in ["max_tokens", "stop", "temperature", "top_p", "top_k"] {
-            if let Some(v) = options.get(key).filter(|v| !v.is_null()) {
-                payload.insert(key.into(), v.clone());
-            }
-        }
-    } else {
-        return BedrockResult::OtherError(format!("InstLLM::UnknownArgumentError: {model_id}"));
-    }
-    let body_bytes = match serde_json::to_vec(&Value::Object(payload)) {
-        Ok(b) => b,
-        Err(e) => return BedrockResult::OtherError(e.to_string()),
-    };
-
+/// Shared SigV4 request for Bedrock Runtime's InvokeModel API.
+async fn post_model(
+    creds: &BedrockCreds, model_id: &str, body_bytes: &[u8],
+) -> Result<canvas_http::HttpFullResponse, canvas_http::HttpError> {
     let endpoint_base = std::env::var("AWS_ENDPOINT_URL_BEDROCK_RUNTIME")
         .ok()
         .filter(|s| !s.is_empty())
@@ -605,7 +572,7 @@ async fn invoke_bedrock(creds: &BedrockCreds, model_id: &str, prompt: &str, opti
     let now_utc = chrono::Utc::now();
     let amz_date = now_utc.format("%Y%m%dT%H%M%SZ").to_string();
     let date_stamp = now_utc.format("%Y%m%d").to_string();
-    let payload_hash = sha256_hex(&body_bytes);
+    let payload_hash = sha256_hex(body_bytes);
 
     let mut sig_headers: Vec<(&str, &str)> = vec![
         ("content-type", "application/json"),
@@ -648,7 +615,67 @@ async fn invoke_bedrock(creds: &BedrockCreds, model_id: &str, prompt: &str, opti
     }
 
     tracing::info!(url = %url, "bedrock invoke_model call");
-    let res = match canvas_http::post_with_headers(&url, &req_headers, &body_bytes).await {
+    canvas_http::post_with_headers(&url, &req_headers, body_bytes).await
+}
+
+pub(crate) async fn embed_search_query(input: &str) -> Result<Value, Fallback> {
+    let CredsLookup::Present(creds) = load_bedrock_creds()? else {
+        return Err(Fallback::UNAUTHORIZED);
+    };
+    let body = json!({"texts":[input], "input_type":"search_query"}).to_string();
+    let res = post_model(&creds, "cohere.embed-multilingual-v3", body.as_bytes()).await
+        .map_err(|e| Fallback::raised("Seahorse::Client::NetworkingError", format!("{e:?}")))?;
+    let response: Value = serde_json::from_slice(&res.body)
+        .map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?;
+    if !(200..300).contains(&res.status) {
+        return Err(Fallback::raised("Aws::BedrockRuntime::Errors::ServiceError",
+            response["message"].as_str().unwrap_or_default().to_owned()));
+    }
+    if !response["embeddings"][0].is_array() {
+        return Err(Fallback::raised("SmartSearch::EmbeddingError",
+            format!("bedrock response missing embeddings: {}", String::from_utf8_lossy(&res.body))));
+    }
+    Ok(response["embeddings"][0].clone())
+}
+
+async fn invoke_bedrock(creds: &BedrockCreds, model_id: &str, prompt: &str, options: &Map<String, Value>) -> BedrockResult {
+    // Build body per `InstLLM::Client` / `ClaudeParameters`
+    let mut payload = Map::new();
+    if model_id.starts_with("anthropic.") {
+        payload.insert("messages".into(), json!([{ "role": "user", "content": prompt }]));
+        payload.insert("anthropic_version".into(), json!("bedrock-2023-05-31"));
+        payload.insert("max_tokens".into(), json!(2000));
+        for key in ["anthropic_version", "max_tokens", "stop_sequences", "temperature", "top_k", "top_p", "system"] {
+            if let Some(v) = options.get(key).filter(|v| !v.is_null()) {
+                payload.insert(key.into(), v.clone());
+            }
+        }
+    } else if model_id.starts_with("meta.llama3") {
+        let p = format!(
+            "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+        payload.insert("prompt".into(), json!(p));
+        for key in ["max_gen_len", "temperature", "top_p"] {
+            if let Some(v) = options.get(key).filter(|v| !v.is_null()) {
+                payload.insert(key.into(), v.clone());
+            }
+        }
+    } else if model_id.starts_with("mistral.") {
+        payload.insert("prompt".into(), json!(format!("<s>[INST] {prompt} [/INST]")));
+        for key in ["max_tokens", "stop", "temperature", "top_p", "top_k"] {
+            if let Some(v) = options.get(key).filter(|v| !v.is_null()) {
+                payload.insert(key.into(), v.clone());
+            }
+        }
+    } else {
+        return BedrockResult::OtherError(format!("InstLLM::UnknownArgumentError: {model_id}"));
+    }
+    let body_bytes = match serde_json::to_vec(&Value::Object(payload)) {
+        Ok(b) => b,
+        Err(e) => return BedrockResult::OtherError(e.to_string()),
+    };
+
+    let res = match post_model(creds, model_id, &body_bytes).await {
         Ok(r) => r,
         Err(e) => return BedrockResult::OtherError(format!("Bedrock HTTP error: {e:?}")),
     };

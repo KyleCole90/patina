@@ -1,11 +1,6 @@
 //! `SmartSearchController#search` (`GET /api/v1/courses/:course_id/smartsearch`).
-//!
-//! In Rails, `SmartSearch.smart_search_available?(@context)` requires both the
-//! `:smart_search` feature flag and configured AWS Bedrock credentials. In this
-//! test setup Bedrock is not configured, so after `require_user`, `require_context`,
-//! and `@context.grants_right?(@current_user, :read)`, Rails always answers 403
-//! (`render_unauthorized_action`).
 
+use serde_json::json;
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
@@ -58,26 +53,19 @@ async fn index_status(State(app): State<AppState>, Path(course_id): Path<String>
         let Some(course) = active_course(&call, &course_id).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
-        let pool = call.ctx.app.db.default_pool();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-        let env = canvas_flags::Env {
-            pool,
-            registry: &call.ctx.app.flags,
-            site_admin_id: site_admin,
-            domain_root_account_id: Some(call.ctx.domain_root_account.id),
-            local: call.ctx.app.test_mode,
+        let e = match Env::new(&call).await? {
+            Ok(e) => e,
+            Err(err) => return Ok(call.error(err)),
         };
-        let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course.id))
-            .await
-            .map_err(crate::api::raised::db_err)?;
-        let on = match target {
-            Some(t) => env.feature_enabled(&t, "smart_search").await.map_err(crate::api::raised::db_err)?,
-            None => false,
-        };
-        if on && !crate::routes::discussions::llm_summary::bedrock_creds_missing()? {
-            return Err(Fallback("smart_search index_status Bedrock client"));
+        if !available(&e, course.id).await? {
+            return Ok(call.error(ApiError::Unauthorized));
         }
-        Ok(call.error(ApiError::Unauthorized))
+        let version = embedding_version(&e, course.id).await?;
+        let progress = check_course(&e, course.id, version).await?;
+        Ok(call.json(json!({
+            "status": if version.is_some() { "indexed" } else { "indexing" },
+            "progress":progress
+        })))
     })
     .await
 }
@@ -109,10 +97,66 @@ async fn handle_search(e: &Env<'_>, course_id_raw: &str) -> Outcome {
     if !e.course_grants(course.id, &["read"]).await?[0] {
         return Ok(e.call.error(ApiError::Unauthorized));
     }
-    if !e.course_feature_enabled(course.id, "smart_search").await? {
+    if !available(e, course.id).await? {
         return Ok(e.call.error(ApiError::Unauthorized));
     }
-    // AWS Bedrock credentials are not configured in this test environment, so
-    // `SmartSearch.bedrock_client` is nil and `smart_search_available?` is false.
-    Ok(e.call.error(ApiError::Unauthorized))
+    let Some(query) = e.call.params.value("q") else {
+        return Ok(e.call.enc.render(axum::http::StatusCode::BAD_REQUEST, json!({"error":"missing 'q' param"})));
+    };
+    let version = embedding_version(e, course.id).await?;
+    let text = query.ruby_to_s();
+    let (results, link) = if text.trim().is_empty() {
+        (Vec::new(), String::new())
+    } else {
+        if e.call.params.get("page").is_some_and(api::paginate::bookmark_page_invalid) {
+            return Ok(e.call.error(api::paginate::invalid_page()));
+        }
+        super::search_results::query(e, course.id, version.unwrap_or(2), &text).await?
+    };
+    let progress = check_course(e, course.id, version).await?;
+    let mut response = json!({"results":results});
+    if version.is_none() {
+        response["status"] = json!("index_incomplete");
+        response["indexing_progress"] = json!(progress);
+    }
+    let response = e.call.json(response);
+    Ok(if link.is_empty() {response} else {api::with_link(response, &link)})
+}
+
+async fn available(e: &Env<'_>, course: i64) -> Result<bool, Fallback> {
+    Ok(e.course_feature_enabled(course, "smart_search").await?
+        && !crate::routes::discussions::llm_summary::bedrock_creds_missing()?)
+}
+
+async fn embedding_version(e: &Env<'_>, course: i64) -> Result<Option<i64>, Fallback> {
+    let Some(settings) = canvas_db::module_events::course_settings_yaml(e.pool, course).await? else {
+        return Ok(None);
+    };
+    let settings = api::raised::yaml(&settings)?;
+    Ok(settings.get("search_embedding_version").and_then(|v| v.as_i64()))
+}
+
+async fn check_course(e: &Env<'_>, course: i64, version: Option<i64>) -> Result<i64, Fallback> {
+    use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, RubyValue, Sender};
+    if version == Some(2) {
+        return Ok(100);
+    }
+    let gid = crate::routes::speedgrader::common::global_id(e.pool, course).await?;
+    let (total, indexed) = db::embedding_counts(e.pool, course).await?;
+    let method = PerformableMethod::on_module("SmartSearch", "index_course")
+        .arg(RubyValue::ActiveRecord {class:"Course".into(), id: course})
+        .sender(Sender::SelfObject);
+    let options = RubyOptions {
+        singleton: Some(format!("smart_search_index_course_{gid}")),
+        ..RubyOptions::default()
+    };
+    let mut conn = e.pool.acquire().await?;
+    canvas_jobs::ruby::enqueue(&mut conn, &RubyJob::PerformableMethod(method), &options, e.call.ctx.clock.now_naive())
+        .await.map_err(Fallback::after_write)?;
+    if total == 0 {
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "FloatDomainError", message: "NaN".into(),
+        }));
+    }
+    Ok(indexed*100/total)
 }

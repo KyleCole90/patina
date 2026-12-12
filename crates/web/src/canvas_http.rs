@@ -301,6 +301,62 @@ async fn send(
     open_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
+    send_with_tls(u, addrs, head, body, open_timeout, read_timeout, tls).await
+}
+
+/// Net::HTTP requests to configured service endpoints use VERIFY_PEER.
+/// Keep this separate from CanvasHttp's certificate policy.
+fn verified_tls() -> TlsConnector {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    let config = CONFIG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        let path = std::env::var("SSL_CERT_FILE").unwrap_or_else(|_| "/etc/ssl/certs/ca-certificates.crt".into());
+        if let Ok(certs) = CertificateDer::pem_file_iter(path) {
+            roots.add_parsable_certificates(certs.flatten());
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Arc::new(ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions().expect("TLS versions")
+            .with_root_certificates(roots).with_no_client_auth())
+    });
+    TlsConnector::from(config.clone())
+}
+
+/// One Net::HTTP request to an administrator-configured endpoint. Never
+/// forward its credentials to a redirect target.
+pub(crate) async fn service_request(
+    method: &'static str, url: &str, headers: &[(&str, &str)], body: &[u8],
+) -> Result<HttpFullResponse, HttpError> {
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    if url.bytes().any(|b| b.is_ascii_control() || b == b' ') ||
+        !matches!(method, "GET" | "POST" | "PATCH" | "DELETE") {
+        return Err(HttpError::Url);
+    }
+    let u = parse(url, None).ok_or(HttpError::Url)?;
+    let mut head = format!("{method} {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\n", u.path);
+    if matches!(method, "POST" | "PATCH") {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    for (name, value) in headers {
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') ||
+            value.bytes().any(|b| b.is_ascii_control()) ||
+            matches!(name.to_ascii_lowercase().as_str(), "connection" | "host" | "content-length" | "transfer-encoding") {
+            return Err(HttpError::Url);
+        }
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    let addrs: Vec<_> = tokio::net::lookup_host((u.host.as_str(), u.port))
+        .await.map_err(|_| HttpError::Unresolvable)?.collect();
+    if addrs.is_empty() { return Err(HttpError::Unresolvable); }
+    let (status, _, headers, body) = send_with_tls(&u, &addrs, head, body, TIMEOUT, TIMEOUT, verified_tls).await?;
+    Ok(HttpFullResponse { status, headers, body })
+}
+
+async fn send_with_tls(
+    u: &Url, addrs: &[std::net::SocketAddr], head: String, body: &[u8],
+    open_timeout: Duration, read_timeout: Duration, connector: fn() -> TlsConnector,
+) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
     let tcp = tokio::time::timeout(open_timeout, TcpStream::connect(addrs))
         .await
         .map_err(|_| HttpError::OpenTimeout)?
@@ -315,7 +371,7 @@ async fn send(
     if u.https {
         let name = ServerName::try_from(u.host.clone()).map_err(|_| HttpError::Url)?;
         // `ssl_timeout` is the open timeout
-        let stream = tokio::time::timeout(open_timeout, tls().connect(name, tcp))
+        let stream = tokio::time::timeout(open_timeout, connector().connect(name, tcp))
             .await
             .map_err(|_| HttpError::OpenTimeout)?
             .map_err(|e| HttpError::Io(e.to_string()))?;

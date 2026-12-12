@@ -630,9 +630,12 @@ pub async fn create_ai_experience(
     learning_objective: &str,
     pedagogical_guidance: &str,
     workflow_state: &str,
+    context_files: Option<&[i64]>,
+    sync: ContextSync,
     now: NaiveDateTime,
 ) -> Result<AiExperienceRow, Error> {
-    sqlx::query_as(&format!(
+    let mut tx = pool.begin().await?;
+    let mut experience: AiExperienceRow = sqlx::query_as(&format!(
         "INSERT INTO ai_experiences \
          (root_account_id, account_id, course_id, title, description, facts, \
           learning_objective, pedagogical_guidance, workflow_state, context_index_status, \
@@ -650,8 +653,14 @@ pub async fn create_ai_experience(
     .bind(pedagogical_guidance)
     .bind(workflow_state)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    if let Some(ids) = context_files {
+        sync_context_files(&mut tx, &experience, ids, now).await?;
+    }
+    apply_context_sync(&mut tx, &mut experience, sync).await?;
+    tx.commit().await?;
+    Ok(experience)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -664,12 +673,17 @@ pub async fn update_ai_experience(
     learning_objective: &str,
     pedagogical_guidance: &str,
     workflow_state: &str,
+    context_files: Option<&[i64]>,
+    sync: ContextSync,
     now: NaiveDateTime,
 ) -> Result<AiExperienceRow, Error> {
-    sqlx::query_as(&format!(
+    let mut tx = pool.begin().await?;
+    let mut experience: AiExperienceRow = sqlx::query_as(&format!(
         "UPDATE ai_experiences \
          SET title = $2, description = $3, facts = $4, learning_objective = $5, \
-             pedagogical_guidance = $6, workflow_state = $7, updated_at = $8 \
+             pedagogical_guidance = $6, workflow_state = $7, \
+             updated_at = CASE WHEN (title, description, facts, learning_objective, pedagogical_guidance, workflow_state) \
+                 IS DISTINCT FROM ($2, $3, $4, $5, $6, $7) THEN $8 ELSE updated_at END \
          WHERE id = $1 RETURNING {AI_EXP_COLS}"
     ))
     .bind(id)
@@ -680,8 +694,48 @@ pub async fn update_ai_experience(
     .bind(pedagogical_guidance)
     .bind(workflow_state)
     .bind(now)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    if let Some(ids) = context_files {
+        sync_context_files(&mut tx, &experience, ids, now).await?;
+    }
+    apply_context_sync(&mut tx, &mut experience, sync).await?;
+    tx.commit().await?;
+    Ok(experience)
+}
+
+
+pub async fn context_attachment_ids(pool: &PgPool, experience_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar("SELECT attachment_id FROM ai_experience_context_files WHERE ai_experience_id = $1 ORDER BY position")
+        .bind(experience_id).fetch_all(pool).await
+}
+
+/// `AiExperience#sync_context_files` preserves existing rows (and any
+/// service document id) on reorder, and updates positions without touching
+/// timestamps. New rows are part of the same transaction as the experience.
+async fn sync_context_files(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    exp: &AiExperienceRow,
+    ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query("DELETE FROM ai_experience_context_files WHERE ai_experience_id = $1 AND NOT attachment_id = ANY($2)")
+        .bind(exp.id).bind(ids).execute(&mut **tx).await?;
+    sqlx::query(
+        "INSERT INTO ai_experience_context_files
+         (ai_experience_id, attachment_id, position, root_account_id, created_at, updated_at)
+         SELECT $1, entry.id, entry.position, $3, $4, $4
+         FROM unnest($2::bigint[]) WITH ORDINALITY AS entry(id, position)
+         WHERE NOT EXISTS (SELECT 1 FROM ai_experience_context_files f
+                           WHERE f.ai_experience_id = $1 AND f.attachment_id = entry.id)
+         ORDER BY entry.position"
+    ).bind(exp.id).bind(ids).bind(exp.root_account_id).bind(now).execute(&mut **tx).await?;
+    sqlx::query(
+        "UPDATE ai_experience_context_files f SET position = entry.position
+         FROM unnest($2::bigint[]) WITH ORDINALITY AS entry(id, position)
+         WHERE f.ai_experience_id = $1 AND f.attachment_id = entry.id AND f.position IS DISTINCT FROM entry.position"
+    ).bind(exp.id).bind(ids).execute(&mut **tx).await?;
+    Ok(())
 }
 
 pub async fn soft_delete_ai_experience(
@@ -830,4 +884,135 @@ pub async fn latest_ai_conversations_for_students(
     .bind(student_ids)
     .fetch_all(pool)
     .await
+}
+
+pub async fn create_ai_conversation(
+    pool: &PgPool, exp: &AiExperienceRow, user_id: i64, remote_id: &str, now: NaiveDateTime,
+) -> Result<i64, Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.ai_conversations
+          (ai_experience_id, user_id, course_id, root_account_id, account_id, llm_conversation_id,
+           workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $7) RETURNING id",
+    ).bind(exp.id).bind(user_id).bind(exp.course_id).bind(exp.root_account_id).bind(exp.account_id)
+        .bind(remote_id).bind(now).fetch_one(pool).await
+}
+
+#[derive(Default)]
+pub struct ContextSync {
+    pub created_id: Option<String>,
+    pub documents: Vec<(i64, Option<String>)>,
+}
+
+pub async fn context_documents(pool: &PgPool, experience: i64) -> Result<Vec<(i64, Option<String>)>, Error> {
+    sqlx::query_as(
+        "SELECT attachment_id, llm_conversation_service_document_id FROM ai_experience_context_files
+         WHERE ai_experience_id = $1 ORDER BY id",
+    ).bind(experience).fetch_all(pool).await
+}
+
+pub async fn set_context_status(
+    pool: &PgPool, experience: i64, status: &str, failed: &[String],
+) -> Result<Vec<String>, Error> {
+    sqlx::query("UPDATE ai_experiences SET context_index_status = $2 WHERE id = $1")
+        .bind(experience).bind(status).execute(pool).await?;
+    if failed.is_empty() { return Ok(Vec::new()); }
+    sqlx::query_scalar(
+        "SELECT a.display_name FROM attachments a JOIN ai_experience_context_files f ON a.id = f.attachment_id
+         WHERE f.ai_experience_id = $1 AND f.llm_conversation_service_document_id = ANY($2)
+           AND a.display_name IS NOT NULL ORDER BY f.id",
+    ).bind(experience).bind(failed).fetch_all(pool).await
+}
+
+async fn apply_context_sync(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, experience: &mut AiExperienceRow, sync: ContextSync,
+) -> Result<(), Error> {
+    if let Some(remote) = sync.created_id {
+        sqlx::query("UPDATE ai_experiences SET llm_conversation_context_id = $2 WHERE id = $1")
+            .bind(experience.id).bind(&remote).execute(&mut **tx).await?;
+        experience.llm_conversation_context_id = Some(remote);
+    }
+    if !sync.documents.is_empty() {
+        for (attachment, doc) in sync.documents {
+            if let Some(id) = doc {
+                sqlx::query(
+                    "UPDATE ai_experience_context_files SET llm_conversation_service_document_id = $3
+                     WHERE ai_experience_id = $1 AND attachment_id = $2",
+                ).bind(experience.id).bind(attachment).bind(id).execute(&mut **tx).await?;
+            }
+        }
+        sqlx::query("UPDATE ai_experiences SET context_index_status = 'in_progress' WHERE id = $1")
+            .bind(experience.id).execute(&mut **tx).await?;
+        experience.context_index_status = "in_progress".into();
+    }
+    Ok(())
+}
+
+/// The three index scopes in SmartSearch, counting a record once even if
+/// several chunks of its text have embeddings.
+pub async fn embedding_counts(pool: &PgPool, course: i64) -> Result<(i64, i64), Error> {
+    sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE indexed) FROM (
+           SELECT EXISTS (SELECT 1 FROM public.assignment_embeddings e
+                          WHERE e.assignment_id=a.id AND e.version=2) AS indexed
+           FROM public.assignments a
+           WHERE a.context_type='Course' AND a.context_id=$1 AND a.workflow_state<>'deleted'
+           UNION ALL
+           SELECT EXISTS (SELECT 1 FROM public.discussion_topic_embeddings e
+                          WHERE e.discussion_topic_id=d.id AND e.version=2)
+           FROM public.discussion_topics d
+           WHERE d.context_type='Course' AND d.context_id=$1 AND d.workflow_state<>'deleted'
+           UNION ALL
+           SELECT EXISTS (SELECT 1 FROM public.wiki_page_embeddings e
+                          WHERE e.wiki_page_id=w.id AND e.version=2)
+           FROM public.wiki_pages w
+           WHERE w.context_type='Course' AND w.context_id=$1 AND w.workflow_state<>'deleted'
+         ) AS items"
+    ).bind(course).fetch_one(pool).await
+}
+
+#[derive(Debug, FromRow)]
+pub struct SearchMatch {
+    pub id: i64,
+    pub kind: String,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub slug: Option<String>,
+    pub state: String,
+    pub assignment: Option<i64>,
+    pub distance: f64,
+}
+
+/// One result per content item, regardless of how many chunks matched.
+/// Scope membership (including observed students) is applied before paging.
+pub async fn embedding_matches(
+    pool: &PgPool, course: i64, version: i64, vector: &str, types: &[String],
+) -> Result<Vec<SearchMatch>, Error> {
+    sqlx::query_as(
+        "SELECT * FROM (
+           SELECT a.id, 'Assignment' AS kind, a.title, a.description AS body, NULL::text AS slug,
+                  a.workflow_state AS state, a.id AS assignment,
+                  MIN(e.embedding OPERATOR(public.<=>) $3::text::public.vector) AS distance
+           FROM public.assignments a JOIN public.assignment_embeddings e ON e.assignment_id=a.id
+           WHERE a.context_type='Course' AND a.context_id=$1 AND a.workflow_state<>'deleted'
+             AND e.version=$2 AND 'assignments'=ANY($4)
+           GROUP BY a.id
+           UNION ALL
+           SELECT d.id, COALESCE(d.type,'DiscussionTopic'), d.title, d.message, NULL,
+                  d.workflow_state, d.assignment_id,
+                  MIN(e.embedding OPERATOR(public.<=>) $3::text::public.vector)
+           FROM public.discussion_topics d JOIN public.discussion_topic_embeddings e ON e.discussion_topic_id=d.id
+           WHERE d.context_type='Course' AND d.context_id=$1 AND d.workflow_state<>'deleted'
+             AND e.version=$2 AND ((d.type IS NULL AND 'discussion_topics'=ANY($4))
+               OR (d.type='Announcement' AND 'announcements'=ANY($4)))
+           GROUP BY d.id
+           UNION ALL
+           SELECT w.id, 'WikiPage', w.title, w.body, w.url, w.workflow_state, w.assignment_id,
+                  MIN(e.embedding OPERATOR(public.<=>) $3::text::public.vector)
+           FROM public.wiki_pages w JOIN public.wiki_page_embeddings e ON e.wiki_page_id=w.id
+           WHERE w.context_type='Course' AND w.context_id=$1 AND w.workflow_state<>'deleted'
+             AND e.version=$2 AND 'pages'=ANY($4)
+           GROUP BY w.id
+         ) AS matches ORDER BY distance, id, kind",
+    ).bind(course).bind(version).bind(vector).bind(types).fetch_all(pool).await
 }

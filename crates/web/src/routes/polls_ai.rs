@@ -6,8 +6,10 @@
 //! - `SmartSearchController` (`search`)
 
 mod ai_experiences;
+mod conversation;
 mod polling;
 mod smart_search;
+mod search_results;
 
 use axum::Router;
 use axum::extract::Request;
@@ -250,12 +252,6 @@ pub(super) fn apply_cache_buster(mut res: Response, xhr: bool, api: bool) -> Res
 }
 
 /// Returns `true` if `llm_conversation_base_url` is configured in `settings`.
-pub(super) async fn llm_base_url_configured(pool: &PgPool) -> Result<bool, Fallback> {
-    Ok(canvas_db::settings::get(pool, "llm_conversation_base_url")
-        .await?
-        .is_some())
-}
-
 pub(super) fn format_time(dt: chrono::NaiveDateTime) -> String {
     crate::api::json::time(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
         dt,

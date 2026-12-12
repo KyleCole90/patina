@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Env, Outcome, apply_cache_buster, eval_fallback, format_time, is_xhr,
-    llm_base_url_configured, wants_json,
+    wants_json,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Fallback, Param};
@@ -28,7 +28,15 @@ const MANAGE_RIGHTS: &[&str] = &[
 ];
 
 const CONTEXT_FILE_MAX_SIZE_MB: i64 = 300;
-const LLM_UNCONFIGURED_MSG: &str = "llm_conversation_base_url setting is not configured";
+use super::conversation::{Client, sync_context, sync_status};
+
+fn conversation_error(e: &Env<'_>, message: String) -> Response {
+    e.call.error(ApiError::Json(StatusCode::SERVICE_UNAVAILABLE, json!({"error":message})))
+}
+
+fn messages_json(id: Option<i64>, messages: &Value) -> Value {
+    json!({"id":id, "messages": messages["messages"], "progress": messages["progress"]})
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -124,6 +132,7 @@ async fn web_index(
         })
         .await
     } else {
+        // write-safety-reset: only the JSON branch above polls document status.
         let headers = req.headers().clone();
         page::serve(app, req, move |req| handle_html_index(req, course_id, headers)).await
     }
@@ -146,6 +155,7 @@ async fn web_show(
         })
         .await
     } else {
+        // write-safety-reset: only the JSON branch above polls document status.
         let headers = req.headers().clone();
         page::serve(app, req, move |req| handle_html_show(req, course_id, id, headers)).await
     }
@@ -394,7 +404,7 @@ async fn conv_show(
             Ok(e) => e,
             Err(err) => return Ok(call.error(err)),
         };
-        handle_conv_show_or_eval(&e, &course_id, &exp_id, &id).await
+        handle_conv_show_or_eval(&e, &course_id, &exp_id, &id, false).await
     })
     .await
 }
@@ -424,7 +434,7 @@ async fn conv_evaluation(
             Ok(e) => e,
             Err(err) => return Ok(call.error(err)),
         };
-        handle_conv_show_or_eval(&e, &course_id, &exp_id, &id).await
+        handle_conv_show_or_eval(&e, &course_id, &exp_id, &id, true).await
     })
     .await
 }
@@ -446,7 +456,7 @@ async fn conv_post_message(
 
 async fn conv_create_feedback(
     State(app): State<AppState>,
-    Path((course_id, exp_id, id, _msg_id)): Path<(String, String, String, String)>,
+    Path((course_id, exp_id, id, msg_id)): Path<(String, String, String, String)>,
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| async move {
@@ -454,14 +464,14 @@ async fn conv_create_feedback(
             Ok(e) => e,
             Err(err) => return Ok(call.error(err)),
         };
-        handle_conv_llm_action(&e, &course_id, &exp_id, &id).await
+        handle_conv_llm_action(&e, &course_id, &exp_id, &id, &msg_id, None).await
     })
     .await
 }
 
 async fn conv_delete_feedback(
     State(app): State<AppState>,
-    Path((course_id, exp_id, id, _msg_id, _fb_id)): Path<(String, String, String, String, String)>,
+    Path((course_id, exp_id, id, msg_id, fb_id)): Path<(String, String, String, String, String)>,
     req: Request,
 ) -> Response {
     api::serve(app, req, move |call| async move {
@@ -469,7 +479,7 @@ async fn conv_delete_feedback(
             Ok(e) => e,
             Err(err) => return Ok(call.error(err)),
         };
-        handle_conv_llm_action(&e, &course_id, &exp_id, &id).await
+        handle_conv_llm_action(&e, &course_id, &exp_id, &id, &msg_id, Some(&fb_id)).await
     })
     .await
 }
@@ -566,16 +576,62 @@ async fn indexing_allows_publish_changes(
     Ok(exp.context_index_status == "completed")
 }
 
+fn context_changes(incoming: Option<&Param>, current: &[i64]) -> Option<Vec<i64>> {
+    let Some(Param::List(values)) = incoming else { return None };
+    if values.iter().any(|v| matches!(v, Param::List(_) | Param::Hash(_))) {
+        return None;
+    }
+    let ids: Vec<_> = values.iter().map(|v| crate::api::paginate::ruby_to_i(&v.ruby_to_s())).collect();
+    (ids != current).then_some(ids)
+}
+
+/// Validate new associations and resolve file URLs before the experience
+/// is written. Rails treats a missing array differently from an empty one.
+async fn context_files(
+    e: &Env<'_>, enabled: bool, experience: Option<i64>, incoming: Option<&Param>,
+) -> Result<(Option<Vec<i64>>, Vec<Value>), Fallback> {
+    if !enabled { return Ok((None, Vec::new())); }
+    let current = match experience {
+        Some(id) => db::context_attachment_ids(e.pool, id).await?,
+        None => Vec::new(),
+    };
+    let changes = context_changes(incoming, &current);
+    let ids = changes.as_ref().unwrap_or(&current);
+    let files = canvas_db::files_store::attachments_by_ids(e.pool, ids).await?;
+    let mut out = Vec::new();
+    for (index, &id) in ids.iter().enumerate() {
+        let file = files.iter().find(|a| a.id == id);
+        if !current.contains(&id) {
+            let invalid = if file.is_none() {
+                Some("Attachment can't be blank")
+            } else if ids[..index].contains(&id) {
+                Some("Attachment has already been taken")
+            } else if file.and_then(|f| f.size).is_some_and(|size| size > 314_572_800) {
+                Some("Attachment file size must be less than 300 MB")
+            } else { None };
+            if let Some(message) = invalid {
+                return Err(Fallback::raised("ActiveRecord::RecordInvalid", format!("Validation failed: {message}")));
+            }
+        }
+        if let Some(file) = file.filter(|f| f.file_state.as_deref().is_some_and(|s| s != "deleted")) {
+            let url = crate::routes::files::attachment_public_url(e.call, file).await?;
+            out.push(json!({
+                "id": file.id.to_string(), "display_name": file.display_name, "size": file.size,
+                "content_type": file.content_type, "url": url,
+            }));
+        }
+    }
+    Ok((changes, out))
+}
+
 async fn serialize_ai_experience(
     e: &Env<'_>,
     exp: &AiExperienceRow,
     context_file_upload: bool,
     can_manage_opt: Option<bool>,
     submission_status: Option<&str>,
+    prepared_files: Option<Vec<Value>>,
 ) -> Result<Value, Fallback> {
-    if context_file_upload && db::has_context_files(e.pool, exp.id).await? {
-        return Err(Fallback("ai_experience context_files attachment urls"));
-    }
     let show_teacher_fields = can_manage_opt == Some(true);
     let mut m = Map::new();
     // Exact key order of Api::V1::AiExperience::API_JSON_OPTS
@@ -608,7 +664,11 @@ async fn serialize_ai_experience(
         m.insert("context_ready".into(), json!(indexing_ok));
     }
     if context_file_upload {
-        m.insert("context_files".into(), Value::Array(vec![]));
+        let files = match prepared_files {
+            Some(files) => files,
+            None => context_files(e, true, Some(exp.id), None).await?.1,
+        };
+        m.insert("context_files".into(), Value::Array(files));
     }
     Ok(Value::Object(m))
 }
@@ -630,19 +690,18 @@ async fn handle_json_index(e: &Env<'_>, course_id_raw: &str) -> Outcome {
         .params
         .get("workflow_state")
         .filter(|s| !s.trim().is_empty());
-    let experiences =
+    let mut experiences =
         db::list_ai_experiences(e.pool, ctx.course.id, !ctx.can_manage, ws_filter).await?;
 
-    if ctx.context_file_upload
-        && experiences
-            .iter()
-            .any(|exp| exp.llm_conversation_context_id.is_some() && exp.context_index_status == "in_progress")
-    {
-        return Err(Fallback("sync_in_progress_index_statuses"));
-    }
-
-    let mut out = Vec::with_capacity(experiences.len());
+    let mut prepared = Vec::with_capacity(experiences.len());
     for exp in &experiences {
+        prepared.push(context_files(e, ctx.context_file_upload, Some(exp.id), None).await?.1);
+    }
+    if ctx.context_file_upload {
+        sync_status(&e.call.ctx, ctx.course.account_id, &mut experiences, true).await?;
+    }
+    let mut out = Vec::with_capacity(experiences.len());
+    for (exp, files) in experiences.iter().zip(prepared) {
         let submission_status = if ctx.can_manage {
             None
         } else {
@@ -660,8 +719,9 @@ async fn handle_json_index(e: &Env<'_>, course_id_raw: &str) -> Outcome {
                 ctx.context_file_upload,
                 Some(ctx.can_manage),
                 submission_status,
+                Some(files),
             )
-            .await?,
+            .await.map_err(Fallback::after_write)?,
         );
     }
     Ok(e.call.json(json!({
@@ -678,7 +738,7 @@ async fn handle_json_show(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> Out
     if !(ctx.can_manage || ctx.read_as_member) {
         return Ok(e.call.error(ApiError::Unauthorized));
     }
-    let exp = match load_experience_for_course(e, ctx.course.id, id_raw).await? {
+    let mut exp = match load_experience_for_course(e, ctx.course.id, id_raw).await? {
         Ok(exp) => exp,
         Err(res) => return Ok(res),
     };
@@ -687,17 +747,22 @@ async fn handle_json_show(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> Out
     if !can_read {
         return Ok(e.call.error(ApiError::Unauthorized));
     }
-    if ctx.context_file_upload && exp.llm_conversation_context_id.is_some() {
-        return Err(Fallback("sync_index_status"));
-    }
-    let body = serialize_ai_experience(
+    let (_, files) = context_files(e, ctx.context_file_upload, Some(exp.id), None).await?;
+    let failed = if ctx.context_file_upload {
+        sync_status(&e.call.ctx, ctx.course.account_id, std::slice::from_mut(&mut exp), false).await?
+    } else { Vec::new() };
+    let mut body = serialize_ai_experience(
         e,
         &exp,
         ctx.context_file_upload,
         Some(ctx.can_manage),
         None,
+        Some(files),
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
+    if ctx.can_manage && !failed.is_empty() {
+        body["failed_context_file_names"] = json!(failed);
+    }
     Ok(e.call.json(body))
 }
 
@@ -712,17 +777,6 @@ async fn handle_json_create(e: &Env<'_>, course_id_raw: &str) -> Outcome {
     let Some(exp_param) = e.call.params.value("ai_experience").filter(|p| matches!(p, Param::Hash(_))) else {
         return Ok(e.call.error(ApiError::param_missing("ai_experience")));
     };
-    if ctx.context_file_upload {
-        match exp_param.get("context_file_ids") {
-            None | Some(Param::Null) => {}
-            Some(Param::List(v)) if v.is_empty() => {}
-            Some(_) => return Err(Fallback("ai_experience context_file_ids")),
-        }
-    }
-    if llm_base_url_configured(e.pool).await? {
-        return Err(Fallback("llm_conversation_base_url configured"));
-    }
-
     let title = exp_param
         .get("title")
         .and_then(Param::text)
@@ -761,6 +815,9 @@ async fn handle_json_create(e: &Env<'_>, course_id_raw: &str) -> Outcome {
         return Ok(e.call.error(ApiError::Json(StatusCode::BAD_REQUEST, errs)));
     }
 
+    let (changes, files) = context_files(e, ctx.context_file_upload, None, exp_param.get("context_file_ids")).await?;
+    let sync = sync_context(&e.call.ctx, &ctx.course, None, ctx.context_file_upload,
+        changes.as_deref(), &files, &pedagogical_guidance, facts.as_deref(), &learning_objective).await?;
     let created = db::create_ai_experience(
         e.pool,
         ctx.course.root_account_id,
@@ -772,12 +829,14 @@ async fn handle_json_create(e: &Env<'_>, course_id_raw: &str) -> Outcome {
         &learning_objective,
         &pedagogical_guidance,
         &workflow_state,
+        changes.as_deref(),
+        sync,
         e.call.ctx.clock.now_naive(),
     )
     .await?;
 
     let body =
-        serialize_ai_experience(e, &created, ctx.context_file_upload, None, None).await.map_err(crate::api::Fallback::after_write)?;
+        serialize_ai_experience(e, &created, ctx.context_file_upload, None, None, Some(files)).await.map_err(crate::api::Fallback::after_write)?;
     Ok(e.call.enc.render(StatusCode::CREATED, body))
 }
 
@@ -796,23 +855,6 @@ async fn handle_json_update(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> O
     let Some(exp_param) = e.call.params.value("ai_experience").filter(|p| matches!(p, Param::Hash(_))) else {
         return Ok(e.call.error(ApiError::param_missing("ai_experience")));
     };
-    if ctx.context_file_upload {
-        let non_empty_incoming = match exp_param.get("context_file_ids") {
-            None | Some(Param::Null) => false,
-            Some(Param::List(v)) if v.is_empty() => false,
-            Some(_) => true,
-        };
-        if non_empty_incoming
-            || (exp_param.get("context_file_ids").is_some()
-                && db::has_context_files(e.pool, exp.id).await?)
-        {
-            return Err(Fallback("ai_experience context_file_ids"));
-        }
-    }
-    if exp.llm_conversation_context_id.is_some() && llm_base_url_configured(e.pool).await? {
-        return Err(Fallback("llm_conversation_base_url configured"));
-    }
-
     let title = match exp_param.get("title") {
         None => exp.title.clone(),
         Some(Param::Null) => String::new(),
@@ -873,6 +915,24 @@ async fn handle_json_update(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> O
         )));
     }
 
+    // sync_context_files removes old documents before validating new
+    // associations. A missing service setting aborts the model save.
+    if ctx.context_file_upload && exp.llm_conversation_context_id.as_deref().is_some_and(|s| !s.is_empty())
+        && let Some(incoming) = exp_param.get("context_file_ids")
+    {
+        let current = db::context_attachment_ids(e.pool, exp.id).await?;
+        if let Some(ids) = context_changes(Some(incoming), &current)
+            && (current.iter().any(|id| !ids.contains(id)) || ids.iter().any(|id| !current.contains(id)))
+            && Client::load(&e.call.ctx, ctx.course.account_id).await?.base.is_none()
+        {
+            let msg = "llm_conversation_base_url setting is not configured";
+            return Ok(e.call.error(ApiError::Json(StatusCode::BAD_REQUEST,
+                json!({"errors":{"base":[{"attribute":null,"message":msg,"type":msg}]}}))));
+        }
+    }
+    let (changes, files) = context_files(e, ctx.context_file_upload, Some(exp.id), exp_param.get("context_file_ids")).await?;
+    let sync = sync_context(&e.call.ctx, &ctx.course, Some(&exp), ctx.context_file_upload,
+        changes.as_deref(), &files, &pedagogical_guidance, facts.as_deref(), &learning_objective).await?;
     let updated = db::update_ai_experience(
         e.pool,
         exp.id,
@@ -882,12 +942,14 @@ async fn handle_json_update(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> O
         &learning_objective,
         &pedagogical_guidance,
         &workflow_state,
+        changes.as_deref(),
+        sync,
         e.call.ctx.clock.now_naive(),
     )
     .await?;
 
     let body =
-        serialize_ai_experience(e, &updated, ctx.context_file_upload, None, None).await.map_err(crate::api::Fallback::after_write)?;
+        serialize_ai_experience(e, &updated, ctx.context_file_upload, None, None, Some(files)).await.map_err(crate::api::Fallback::after_write)?;
     Ok(e.call.json(body))
 }
 
@@ -903,11 +965,12 @@ async fn handle_json_destroy(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> 
         Ok(exp) => exp,
         Err(res) => return Ok(res),
     };
+    let (_, files) = context_files(e, ctx.context_file_upload, Some(exp.id), None).await?;
     let deleted = db::soft_delete_ai_experience(e.pool, exp.id)
         .await?
         .unwrap_or(exp);
     let body =
-        serialize_ai_experience(e, &deleted, ctx.context_file_upload, None, None).await.map_err(crate::api::Fallback::after_write)?;
+        serialize_ai_experience(e, &deleted, ctx.context_file_upload, None, None, Some(files)).await.map_err(crate::api::Fallback::after_write)?;
     Ok(e.call.json(body))
 }
 
@@ -1001,15 +1064,6 @@ async fn handle_ai_conversations_index(
     let mut conversations = Vec::with_capacity(students.len());
     for st in &students {
         if let Some(conv) = by_user.get(&st.id) {
-            let mut student_obj = Map::new();
-            student_obj.insert("id".into(), json!(st.id));
-            student_obj.insert("name".into(), json!(st.name));
-            student_obj.insert("created_at".into(), st.created_at.map_or(Value::Null, |t| json!(format_time(t))));
-            student_obj.insert("sortable_name".into(), json!(st.sortable_name.as_deref().or(st.name.as_deref())));
-            student_obj.insert("short_name".into(), json!(st.short_name.as_deref().or(st.name.as_deref())));
-            student_obj.insert("sis_user_id".into(), json!(st.sis_user_id));
-            student_obj.insert("integration_id".into(), json!(st.integration_id));
-            student_obj.insert("login_id".into(), json!(st.login_id));
             let mut row = Map::new();
             row.insert("id".into(), json!(conv.id));
             row.insert("root_account_id".into(), json!(conv.root_account_id));
@@ -1021,7 +1075,7 @@ async fn handle_ai_conversations_index(
             row.insert("workflow_state".into(), json!(conv.workflow_state));
             row.insert("created_at".into(), json!(format_time(conv.created_at)));
             row.insert("updated_at".into(), json!(format_time(conv.updated_at)));
-            row.insert("student".into(), Value::Object(student_obj));
+            row.insert("student".into(), student_json(st));
             conversations.push(Value::Object(row));
         } else {
             conversations.push(json!({
@@ -1037,6 +1091,19 @@ async fn handle_ai_conversations_index(
         }
     }
     Ok(e.call.json(json!({ "conversations": conversations })))
+}
+
+fn student_json(st: &db::AiStudentRow) -> Value {
+    let mut student_obj = Map::new();
+    student_obj.insert("id".into(), json!(st.id));
+    student_obj.insert("name".into(), json!(st.name));
+    student_obj.insert("created_at".into(), st.created_at.map_or(Value::Null, |t| json!(format_time(t))));
+    student_obj.insert("sortable_name".into(), json!(st.sortable_name.as_deref().or(st.name.as_deref())));
+    student_obj.insert("short_name".into(), json!(st.short_name.as_deref().or(st.name.as_deref())));
+    student_obj.insert("sis_user_id".into(), json!(st.sis_user_id));
+    student_obj.insert("integration_id".into(), json!(st.integration_id));
+    student_obj.insert("login_id".into(), json!(st.login_id));
+    Value::Object(student_obj)
 }
 
 async fn handle_ai_conversation_show(
@@ -1066,14 +1133,19 @@ async fn handle_ai_conversation_show(
             json!({ "error": "Conversation not found" }),
         )));
     };
-    let _ = conv;
-    if llm_base_url_configured(e.pool).await? {
-        return Err(Fallback("llm_conversation_base_url configured"));
-    }
-    Ok(e.call.error(ApiError::Json(
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({ "error": LLM_UNCONFIGURED_MSG }),
-    )))
+    let student = db::course_students_for_ai(e.pool, ctx.course.id).await?.iter()
+        .find(|s| s.id == conv.user_id).map(student_json);
+    let mut client = Client::load(&e.call.ctx, ctx.course.account_id).await?;
+    let messages = match client.messages(&conv.llm_conversation_id, true, None).await {
+        Ok(data) => data, Err(error) => return Ok(conversation_error(e,error.message()?)),
+    };
+    let mut body = json!({
+        "id":conv.id, "user_id":conv.user_id, "llm_conversation_id":conv.llm_conversation_id,
+        "workflow_state":conv.workflow_state, "created_at":format_time(conv.created_at),
+        "updated_at":format_time(conv.updated_at), "student":student, "messages":messages["messages"],
+    });
+    if !messages["progress"].is_null() { body["progress"] = messages["progress"].clone(); }
+    Ok(e.call.json(body))
 }
 
 async fn load_conversation_for_action(
@@ -1103,6 +1175,7 @@ async fn handle_conv_show_or_eval(
     course_id_raw: &str,
     exp_id_raw: &str,
     conv_id_raw: &str,
+    evaluation: bool,
 ) -> Outcome {
     let ctx = match load_course_ctx(e, course_id_raw).await? {
         Ok(c) => c,
@@ -1115,19 +1188,28 @@ async fn handle_conv_show_or_eval(
         Ok(exp) => exp,
         Err(res) => return Ok(res),
     };
-    if let Err(res) = load_conversation_for_action(e, &ctx, exp.id, conv_id_raw).await? {
-        return Ok(res);
-    }
+    let conv = match load_conversation_for_action(e, &ctx, exp.id, conv_id_raw).await? {
+        Ok(c) => c, Err(res) => return Ok(res),
+    };
     if !ctx.can_manage {
         return Ok(e.call.error(ApiError::Unauthorized));
     }
-    if llm_base_url_configured(e.pool).await? {
-        return Err(Fallback("llm_conversation_base_url configured"));
+    let mut client = Client::load(&e.call.ctx, ctx.course.account_id).await?;
+    if evaluation {
+        let path = format!("/conversations/{}/evaluate", conv.llm_conversation_id);
+        return Ok(match client.request("POST", &path, None).await {
+            Ok(data) => e.call.json(json!({"id":conv.id, "evaluation":data["data"]})),
+            Err(error) => conversation_error(e,error.message()?),
+        });
     }
-    Ok(e.call.error(ApiError::Json(
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({ "error": LLM_UNCONFIGURED_MSG }),
-    )))
+    Ok(match client.messages(&conv.llm_conversation_id, true, None).await {
+        Ok(data) => e.call.json(json!({
+            "id":conv.id, "user_id":conv.user_id.to_string(), "llm_conversation_id":conv.llm_conversation_id,
+            "workflow_state":conv.workflow_state, "created_at":format_time(conv.created_at),
+            "updated_at":format_time(conv.updated_at), "messages":data["messages"], "progress":data["progress"],
+        })),
+        Err(error) => conversation_error(e,error.message()?),
+    })
 }
 
 async fn handle_conv_destroy(
@@ -1174,22 +1256,25 @@ async fn handle_conv_post_message(
         Ok(exp) => exp,
         Err(res) => return Ok(res),
     };
-    if let Err(res) = load_conversation_for_action(e, &ctx, exp.id, conv_id_raw).await? {
-        return Ok(res);
-    }
+    let conv = match load_conversation_for_action(e, &ctx, exp.id, conv_id_raw).await? {
+        Ok(c) => c, Err(res) => return Ok(res),
+    };
     if e.call.params.get("message").is_none_or(|m| m.trim().is_empty()) {
         return Ok(e.call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
             json!({ "error": "message is required" }),
         )));
     }
-    if llm_base_url_configured(e.pool).await? {
-        return Err(Fallback("llm_conversation_base_url configured"));
-    }
-    Ok(e.call.error(ApiError::Json(
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({ "error": LLM_UNCONFIGURED_MSG }),
-    )))
+    let mut client = Client::load(&e.call.ctx, ctx.course.account_id).await?;
+    let path = format!("/conversations/{}/messages/add", conv.llm_conversation_id);
+    let body = json!({"role":"User", "text":e.call.params.get("message"), "include_progress":true});
+    let response = match client.request("POST", &path, Some(body)).await {
+        Ok(data) => data, Err(error) => return Ok(conversation_error(e,error.message()?)),
+    };
+    Ok(match client.messages(&conv.llm_conversation_id, true, Some(&response["data"]["learning_objective_progress"])).await {
+        Ok(data) => e.call.json(messages_json(Some(conv.id), &data)),
+        Err(error) => conversation_error(e,error.message()?),
+    })
 }
 
 async fn handle_conv_llm_action(
@@ -1197,6 +1282,7 @@ async fn handle_conv_llm_action(
     course_id_raw: &str,
     exp_id_raw: &str,
     conv_id_raw: &str,
+    message_id: &str, feedback_id: Option<&str>,
 ) -> Outcome {
     let ctx = match load_course_ctx(e, course_id_raw).await? {
         Ok(c) => c,
@@ -1209,16 +1295,23 @@ async fn handle_conv_llm_action(
         Ok(exp) => exp,
         Err(res) => return Ok(res),
     };
-    if let Err(res) = load_conversation_for_action(e, &ctx, exp.id, conv_id_raw).await? {
-        return Ok(res);
+    let conv = match load_conversation_for_action(e, &ctx, exp.id, conv_id_raw).await? {
+        Ok(c) => c, Err(res) => return Ok(res),
+    };
+    let mut client = Client::load(&e.call.ctx, ctx.course.account_id).await?;
+    let path = format!("/conversations/{}/messages/{message_id}/feedback", conv.llm_conversation_id);
+    if let Some(id) = feedback_id {
+        return Ok(match client.request("DELETE", &format!("{path}/{id}"), None).await {
+            Ok(_) => e.call.json(json!({"success":true})), Err(error) => conversation_error(e,error.message()?),
+        });
     }
-    if llm_base_url_configured(e.pool).await? {
-        return Err(Fallback("llm_conversation_base_url configured"));
+    let mut body = json!({"user_id":client.user_uuid, "vote":e.call.params.get("vote")});
+    if let Some(comment) = e.call.params.get("feedback_message").filter(|s| !s.trim().is_empty()) {
+        body["feedback_message"] = json!(comment);
     }
-    Ok(e.call.error(ApiError::Json(
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({ "error": LLM_UNCONFIGURED_MSG }),
-    )))
+    Ok(match client.request("POST", &path, Some(body)).await {
+        Ok(data) => e.call.json(json!({"feedback":data["data"]})), Err(error) => conversation_error(e,error.message()?),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1240,14 +1333,12 @@ async fn handle_conv_active(e: &Env<'_>, course_id_raw: &str, exp_id_raw: &str) 
     let existing = db::active_ai_conversation_for_user(e.pool, exp.id, e.user_id).await?;
     match existing {
         None => Ok(e.call.json(json!({}))),
-        Some(_) => {
-            if llm_base_url_configured(e.pool).await? {
-                return Err(Fallback("llm_conversation_base_url configured"));
-            }
-            Ok(e.call.error(ApiError::Json(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({ "error": LLM_UNCONFIGURED_MSG }),
-            )))
+        Some(conv) => {
+            let mut client = Client::load(&e.call.ctx, ctx.course.account_id).await?;
+            Ok(match client.messages(&conv.llm_conversation_id, true, None).await {
+                Ok(data) => e.call.json(messages_json(Some(conv.id), &data)),
+                Err(error) => conversation_error(e,error.message()?),
+            })
         }
     }
 }
@@ -1264,16 +1355,20 @@ async fn handle_conv_create(e: &Env<'_>, course_id_raw: &str, exp_id_raw: &str) 
         Ok(exp) => exp,
         Err(res) => return Ok(res),
     };
-    if llm_base_url_configured(e.pool).await? {
-        return Err(Fallback("llm_conversation_base_url configured"));
-    }
-    if let Some(existing) = db::active_ai_conversation_for_user(e.pool, exp.id, e.user_id).await? {
+    let existing = db::active_ai_conversation_for_user(e.pool, exp.id, e.user_id).await?;
+    let mut client = Client::load(&e.call.ctx, ctx.course.account_id).await?;
+    if let Some(existing) = existing {
         db::complete_ai_conversation(e.pool, existing.id).await?;
     }
-    Ok(e.call.error(ApiError::Json(
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({ "error": LLM_UNCONFIGURED_MSG }),
-    )))
+    let (id, messages) = match client.start(&exp).await {
+        Ok(data) => data, Err(error) => return Ok(conversation_error(e,error.message()?)),
+    };
+    let local = match id {
+        Some(id) => Some(db::create_ai_conversation(e.pool, &exp, e.user_id, &id, e.call.ctx.clock.now_naive())
+            .await.map_err(Fallback::after_write)?),
+        None => None,
+    };
+    Ok(e.call.enc.render(StatusCode::CREATED, messages_json(local, &messages)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,28 +1444,7 @@ async fn html_gate(req: &mut Req, raw: &str, headers: &HeaderMap, manage_only: b
 
 /// `AiExperiencesController#render_404`: `shared/errors/404_message` in the course layout.
 async fn render_404_page(req: &mut Req, shell: &Shell, ctx: CourseShell, headers: &HeaderMap) -> Outcome {
-    // `send_broken_content!` reads the referer
-    if headers.contains_key(axum::http::header::REFERER) {
-        return Err(Fallback("ai_experiences 404 referer send_broken_content"));
-    }
-    let l = shell.locale.as_str();
-    let heading = crate::redirect::html_escape(&crate::i18n::t(
-        l,
-        "shared.errors.404_message.headings.page",
-        "Page Not Found",
-        &[],
-    ));
-    let page = ctx.page(Page {
-        title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
-        js_bundles: vec!["not_found_index"],
-        css_bundles: vec!["not_found_index"],
-        content: format!(
-            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{heading}</h1>\n</div>\n</div>"
-        ),
-        ..Page::default()
-    });
-    let mut res = page::render(req, shell, page).await?;
-    *res.status_mut() = axum::http::StatusCode::NOT_FOUND;
+    let mut res = page::error_pages::render_404_message(req, shell, headers, ctx.page(Page { js_env_from_view: true, ..Page::default() })).await?;
     // a before_action halted the request
     let h = res.headers_mut();
     h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
@@ -1386,15 +1460,7 @@ async fn handle_html_index(mut req: Req, course_id_raw: String, headers: HeaderM
     let course_id = ctx.course.id;
     let context_file_upload =
         page_course_flag(&req, &shell, course_id, "ai_experiences_context_file_upload").await?;
-    if context_file_upload {
-        let pool = req.ctx.app.db.default_pool();
-        let exps = db::list_ai_experiences(pool, course_id, !can_manage, None).await?;
-        if exps.iter().any(|e| {
-            e.llm_conversation_context_id.is_some() && e.context_index_status == "in_progress"
-        }) {
-            return Err(Fallback("sync_in_progress_index_statuses"));
-        }
-    }
+    let account = ctx.course.account_id;
     let l = shell.locale.as_str();
     let mut env = Map::new();
     env.insert("COURSE_ID".into(), json!(course_id));
@@ -1409,7 +1475,13 @@ async fn handle_html_index(mut req: Req, course_id_raw: String, headers: HeaderM
         content: "\n\n<div id=\"ai-experiences-index\"></div>".into(),
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    let res = page::render(&req, &shell, page).await?;
+    if context_file_upload {
+        let pool = req.ctx.app.db.default_pool();
+        let mut exps = db::list_ai_experiences(pool, course_id, !can_manage, None).await?;
+        sync_status(&req.ctx, account, &mut exps, true).await?;
+    }
+    Ok(res)
 }
 
 async fn handle_html_show(mut req: Req, course_id_raw: String, id_raw: String, headers: HeaderMap) -> Outcome {

@@ -4841,6 +4841,17 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
     Ok(res)
 }
 
+/// `Attachment#public_url` for a serializer that has already authorized
+/// its parent resource. No download request or delegated viewer is involved.
+pub(super) async fn attachment_public_url(call: &Call, att: &AttachmentRow) -> Result<String, Fallback> {
+    let mut scope = FilesScope::default();
+    if let Some(root) = att.root_account_id {
+        scope.accounts.push(AccountId(root));
+    }
+    let mut perm = FilePerm::load(call, scope).await?;
+    public_download_url(call, &mut perm, att, None).await
+}
+
 /// `Attachment#public_url` on local storage: the context's download URL
 /// with the file's verifier, on the default host.
 async fn public_download_url(call: &Call, perm: &mut FilePerm<'_>, att: &AttachmentRow, user: Option<i64>) -> Result<String, Fallback> {

@@ -125,3 +125,27 @@ mod tests {
         );
     }
 }
+
+/// Canvas's Oj float encoding (16 significant digits, with the
+/// shortest decimal representation for some rounding boundaries).
+pub(crate) fn oj_round(d: f64) -> f64 {
+    if !d.is_finite() || d.fract() == 0.0 {
+        return d;
+    }
+    let sci = format!("{d:.15e}");
+    let Some((mant, exp)) = sci.split_once('e') else {
+        return d;
+    };
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let g = if !(-4..16).contains(&exp) {
+        let m = mant.trim_end_matches('0').trim_end_matches('.');
+        format!("{m}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+    } else {
+        let fixed = format!("{d:.*}", (15 - exp) as usize);
+        fixed.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    if g.len() >= 17 && (g.ends_with("0001") || g.ends_with("9999")) {
+        return d;
+    }
+    sci.parse().unwrap_or(d)
+}
