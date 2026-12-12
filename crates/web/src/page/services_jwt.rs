@@ -526,7 +526,7 @@ pub(crate) fn validate_standard_claims(
         errs.push("the 'exp' must be a number".into());
         return errs;
     };
-    if exp < (now_secs - 100_000) as f64 {
+    if exp < now_secs as f64 {
         errs.push("the JWT has expired".into());
         return errs;
     }
