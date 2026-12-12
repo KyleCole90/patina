@@ -47,13 +47,18 @@ pub fn back_or(headers: &axum::http::HeaderMap, origin: &str, fallback: String) 
         None => Some(fallback),
         Some(v) => {
             let r = v.to_str().ok().filter(|r| !r.is_empty())?;
-            let scheme = r.split_once(':').is_some_and(|(s, _)| {
-                s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                    && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.'))
-            });
-            Some(if scheme || r.starts_with("//") { r.to_string() } else { format!("{origin}{r}") })
+            Some(location(origin, r))
         }
     }
+}
+
+/// `redirect_to` a String: one with a scheme (or `//`) as is, anything
+/// else appended to `request.protocol + request.host_with_port`.
+pub fn location(origin: &str, url: &str) -> String {
+    let b = url.as_bytes();
+    let scheme_len = b.iter().take_while(|c| c.is_ascii_alphanumeric() || b"+-.".contains(c)).count();
+    let has_scheme = b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(scheme_len) == Some(&b':');
+    if has_scheme || url.starts_with("//") { url.to_string() } else { format!("{origin}{url}") }
 }
 
 #[cfg(test)]

@@ -176,6 +176,8 @@ def confirm(s):
         Case("confirm registered admin", "/register/regunconfirmed", who="admin", accept=HTML),
         Case("confirm registered deprecated", "/pseudonyms/1/register/regunconfirmed", accept=HTML),
         Case("confirm registered own", "/register/regunconfirmed", who="reg", accept=HTML, write=True),
+        Case("confirm registered own return_to", "/register/regunconfirmed", who="reg", accept=HTML, write=True,
+             headers={"x-w22-session-from": "/register/regunconfirmed"}),
         Case("confirm registered no login", "/register/nologinunconfirmed", accept=HTML),
         Case("confirm registered query", "/register/regunconfirmed?x=1", accept=HTML),
     ] if "bad_cc_code" in s else [])
@@ -286,5 +288,54 @@ def web_update(s):
         put("logged out secret", sub, {"account[turnitin_shared_secret]": "x"}, who=None),
     ]
 
-SETS = {"web_update": web_update, "sub_search": sub_search, "sub_create": sub_create, "confirm": confirm, "horizon": horizon, "feeds": feeds, "users_term": users_term, "csp": csp, "progress": progress, "flags": flags,
+
+def admins(s):
+    """seed_au: the admin notices (New Account User, Account User Registration/Notification)."""
+    sub, root = s["sub"], s["root"]
+
+    def add(name, uid, extra=None, acct=None, who="admin"):
+        form = {"user_id": str(uid)}
+        form.update(extra or {})
+        return Case(name, f"/api/v1/accounts/{acct or sub}/admins", who=who, method="POST", form=form, write=True)
+
+    def web_add(name, user_list, acct=None):
+        return Case(name, f"/accounts/{acct or sub}/account_users", who="admin", method="POST",
+                    form={"user_list": user_list}, write=True)
+
+    return [
+        add("pre-registered with login", s["newbie_id"]),
+        add("login same as email", s["same_id"]),
+        add("registered", s["reg_id"]),
+        add("no confirmation", s["newbie_id"], {"send_confirmation": "0"}),
+        add("reactivated", s["old_id"]),
+        add("already active", s["subadmin_id"]),
+        add("root account", s["reg_id"], acct=root),
+        add("teacher", s["reg_id"], who="teacher"),
+        web_add("web existing user", "reg.ular@example.com"),
+        web_add("web pre-registered", "bielogin"),
+        web_add("web new user", "brand.new@example.com"),
+        web_add("web reactivated", "old.admin@example.com"),
+    ]
+
+
+def register(s):
+    """seed_reg: registering a creation_pending user with the registration notifications."""
+    j = "application/json, text/javascript, */*; q=0.01"
+    ok = {"register": "1", "pseudonym[password]": "asdfasdf", "user[time_zone]": "Mountain Time (US & Canada)",
+          "user[subscribe_to_emails]": "1", "user[terms_of_use]": "1"}
+    return [
+        Case("register", f"/register/{s['reg_c1']}", method="POST", form=ok, accept=j, write=True,
+             headers={"X-Canvas-Test-Forgery": "0"}),
+        Case("register new login", f"/register/{s['reg_c2']}", method="POST",
+             form=dict(ok, **{"pseudonym[unique_id]": "other@example.com"}), accept=j, write=True,
+             headers={"X-Canvas-Test-Forgery": "0", "X-Requested-With": "XMLHttpRequest"}),
+        Case("register other login", f"/register/{s['reg_c3']}", method="POST",
+             form=dict(ok, **{"pseudonym[unique_id]": "threelogin"}), accept=j, write=True,
+             headers={"X-Canvas-Test-Forgery": "0", "X-Requested-With": "XMLHttpRequest"}),
+        # the form's XHR; without it Rails reads jQuery's Accept as HTML
+        Case("register xhr", f"/register/{s['reg_c1']}", method="POST", form=ok, accept=j, write=True,
+             headers={"X-Canvas-Test-Forgery": "0", "X-Requested-With": "XMLHttpRequest"}),
+    ]
+
+SETS = {"register": register, "admins": admins, "web_update": web_update, "sub_search": sub_search, "sub_create": sub_create, "confirm": confirm, "horizon": horizon, "feeds": feeds, "users_term": users_term, "csp": csp, "progress": progress, "flags": flags,
         "accounts_api": accounts_api, "branding": branding}

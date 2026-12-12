@@ -558,7 +558,7 @@ async fn login_new_action(
             url.push_str("message=");
             url.push_str(&canvas_serializers::attachment::canvadoc_uri_escape(&msg));
         }
-        let url = rails_location(&origin, &url);
+        let url = crate::redirect::location(&origin, &url);
         // `redirect_to`'s `ILLEGAL_HEADER_VALUE_REGEX`
         if url.bytes().any(|b| b < 0x20 && b != b'\t') {
             return Err(Fallback::raised(
@@ -1746,7 +1746,7 @@ async fn delegated_logout_redirect(
     let pool = ctx.app.db.default_pool();
     let account = db::find_account(pool, ap.account_id).await.map_err(crate::api::raised::db_err)?;
     match auth_discovery_url(account.as_ref().and_then(|a| a.settings.as_deref()))? {
-        Some(Some(url)) => return Ok(rails_location(origin, &url)),
+        Some(Some(url)) => return Ok(crate::redirect::location(origin, &url)),
         Some(None) => return Err(Fallback("auth_discovery_url not a String")),
         None => {}
     }
@@ -1755,15 +1755,6 @@ async fn delegated_logout_redirect(
         Some("canvas" | "ldap") => format!("{origin}/login"),
         _ => format!("{origin}/logout"),
     })
-}
-
-/// `redirect_to` a String: one with a scheme (or `//`) as is, anything
-/// else appended to `request.protocol + request.host_with_port`.
-fn rails_location(origin: &str, url: &str) -> String {
-    let b = url.as_bytes();
-    let scheme_len = b.iter().take_while(|c| c.is_ascii_alphanumeric() || b"+-.".contains(c)).count();
-    let has_scheme = b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(scheme_len) == Some(&b':');
-    if has_scheme || url.starts_with("//") { url.to_string() } else { format!("{origin}{url}") }
 }
 
 /// `PseudonymSession#destroy_cookie`: deletes the `SessionPersistenceToken`

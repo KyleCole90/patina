@@ -102,7 +102,18 @@ def send(base, s, c):
         h["X-Canvas-Test-Pseudonym"] = str(s[c.who + "_p"])
     if getattr(c, "token", None):
         h["Authorization"] = "Bearer " + s[c.token + "_token"]
-    h.update(c.headers)
+    extra = dict(c.headers)
+    pre = extra.pop("x-w22-session-from", None)
+    h.update(extra)
+    if pre:
+        # carry the session a logged-out GET leaves (e.g. `session[:return_to]`)
+        h0 = {k: v for k, v in h.items() if k != "X-Canvas-Test-Pseudonym"}
+        try:
+            r0 = opener.open(urllib.request.Request(base + pre, headers=h0), timeout=120)
+        except urllib.error.HTTPError as e:
+            r0 = e
+        h["Cookie"] = "; ".join(v.split(";")[0] for v in (r0.headers.get_all("Set-Cookie") or [])
+                                if v.startswith("_normandy_session="))
     data = None
     if c.json_body is not None:
         data = json.dumps(c.json_body).encode()
@@ -263,7 +274,9 @@ MASK = {"request_context_id", "backtrace", "uuid", "pid", "hostname", "request_i
         # `"#{uuid}:canvas-lms"`, from the random uuid
         "lti_guid",
         # `encrypt_password` uses a random IV (decrypted and compared separately)
-        "turnitin_crypted_secret", "turnitin_salt"}
+        "turnitin_crypted_secret", "turnitin_salt",
+        # the remember-me token is random (`SessionPersistenceToken.generate`)
+        "token_salt", "crypted_token"}
 
 # (table, column) Rails writes from the wall clock, not the frozen test clock
 # (`UserAccountAssociation` upserts use the database's now()), so two Rails

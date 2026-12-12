@@ -166,7 +166,7 @@ async fn confirm_get_page(req: Req, nonce: String, headers: HeaderMap) -> Result
 /// @user`: confirm the channel, touch the user, and redirect back with a
 /// flash (`redirect_back_or_default(user_profile_url(@current_user))`).
 async fn confirm_own_channel(req: &Req, nonce: &str, headers: &HeaderMap) -> Result<Response, Fallback> {
-    use super::auth::session_cookie::{SessionVal, marshal_hash};
+    use super::auth::session_cookie::SessionVal;
     let pool = req.ctx.app.db.default_pool();
     let login = req.ctx.login.as_ref().expect("called only with a login");
     let Some(cc) = db::channel_by_code(pool, nonce).await? else {
@@ -195,22 +195,23 @@ async fn confirm_own_channel(req: &Req, nonce: &str, headers: &HeaderMap) -> Res
     let key = &req.ctx.app.cookie_key;
     let now_ts = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now_ts);
-    if sess.get("return_to").is_some() {
-        return Err(Fallback("confirm with return_to"));
-    }
+    // `redirect_back_or_default`: `session.delete(:return_to) || default`
+    let dest = match sess.delete("return_to") {
+        None | Some(SessionVal::Nil) => format!("{}/about/{}", req.base_url(), user.id),
+        Some(v) => match v.as_str() {
+            Some(url) => crate::redirect::location(&req.base_url(), &url),
+            None => return Err(Fallback("confirm with non-string return_to")),
+        },
+    };
     let now = req.ctx.clock.now_naive();
-    db::confirm_registered_channel(pool, cc.id, user.id, |c| canvas_db::notify_store::default_frequency(c.unwrap_or("")), now)
+    db::confirm_registered_channel(pool, cc.id, user.id, now)
         .await?
         .ok_or_else(|| Fallback::after_write(Fallback("confirm build_pseudonym_on_confirm")))?;
-    sess.set(
-        "flash",
-        marshal_hash(vec![
-            ("discard", SessionVal::Array(Vec::new())),
-            ("flashes", marshal_hash(vec![("notice", SessionVal::str_utf8("Registration confirmed!"))])),
-        ]),
-    );
-    let mut res = super::modules::redirect_302(&format!("{}/about/{}", req.base_url(), user.id), true).map_err(Fallback::after_write)?;
+    // `redirect_to` keeps the flash this request loaded
+    sess.flash_keep_set("notice", "Registration confirmed!");
+    let mut res = super::modules::redirect_302(&dest, true).map_err(Fallback::after_write)?;
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    res.extensions_mut().insert(page::FlashSwept);
     Ok(frame_ancestors(&req.ctx, res))
 }
 
@@ -438,10 +439,7 @@ async fn confirm_register(
     headers: HeaderMap,
     peer: Option<std::net::IpAddr>,
 ) -> Result<Response, Fallback> {
-    let accepts_json = headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| a.starts_with("application/json"));
+    let accepts_json = crate::api::format::negotiated_accept(&headers).is_some_and(|a| a.starts_with("application/json"));
     if accepts_json && channel_fails(&call.ctx, &nonce).await? {
         // `format.json { render json: {}, status: :bad_request }`
         let mut res = call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({})));
@@ -509,22 +507,14 @@ async fn confirm_register(
     }
     let password = password.unwrap_or_default();
 
-    // notifications the writes would broadcast
-    if canvas_db::users_rows::notifications_exist(
-        pool,
-        &[
-            "Confirm Email Communication Channel",
-            "Confirm Registration",
-            "Pseudonym Registration",
-            "Pseudonym Registration Done",
-            "Merge Email Communication Channel",
-        ],
-    )
-    .await?
-    {
-        return Err(Fallback("confirm registration notification"));
-    }
     let new_cc = unique_id != p.cc.path && plain_email(&unique_id);
+    // only the new login channel broadcasts (`send_confirmation!`)
+    if new_cc
+        && canvas_db::users_rows::notifications_exist(pool, &["Confirm Email Communication Channel", "Confirm Registration"])
+            .await?
+    {
+        return Err(Fallback("confirm new login channel notification"));
+    }
     if new_cc && db::user_email_channel_exists(pool, p.user.id, &unique_id).await? {
         return Err(Fallback("confirm login channel exists"));
     }

@@ -127,7 +127,7 @@ pub async fn register(pool: &PgPool, r: &Registration<'_>) -> Result<i64, sqlx::
     sqlx::query(
         "UPDATE public.users SET time_zone = COALESCE($2, time_zone),
                                  subscribe_to_emails = COALESCE($3, subscribe_to_emails),
-                                 preferences = COALESCE($4, preferences),
+                                 preferences = COALESCE($4, preferences, E'--- {}\n'),
                                  workflow_state = 'registered', updated_at = $5
          WHERE id = $1",
     )
@@ -175,6 +175,7 @@ pub async fn register(pool: &PgPool, r: &Registration<'_>) -> Result<i64, sqlx::
         .bind(r.now)
         .execute(&mut *tx)
         .await?;
+    build_policies_for_channel(&mut tx, r.cc_id, r.now).await?;
     sqlx::query(
         "INSERT INTO public.session_persistence_tokens (token_salt, crypted_token, pseudonym_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $4)",
@@ -198,7 +199,6 @@ pub async fn confirm_registered_channel(
     pool: &PgPool,
     cc_id: i64,
     user_id: i64,
-    frequency: impl Fn(Option<&str>) -> &'static str,
     now: NaiveDateTime,
 ) -> Result<Option<()>, sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -220,27 +220,7 @@ pub async fn confirm_registered_channel(
     .bind(user_id)
     .execute(&mut *tx)
     .await?;
-    let has_policies: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.notification_policies WHERE communication_channel_id = $1)")
-            .bind(cc_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if !has_policies {
-        let notifications: Vec<(i64, Option<String>)> =
-            sqlx::query_as("SELECT id, category FROM public.notifications").fetch_all(&mut *tx).await?;
-        for (id, category) in notifications {
-            sqlx::query(
-                "INSERT INTO public.notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $4) ON CONFLICT DO NOTHING",
-            )
-            .bind(id)
-            .bind(cc_id)
-            .bind(frequency(category.as_deref()))
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        }
-    }
+    build_policies_for_channel(&mut tx, cc_id, now).await?;
     sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
         .bind(user_id)
         .bind(now)
@@ -248,4 +228,36 @@ pub async fn confirm_registered_channel(
         .await?;
     tx.commit().await?;
     Ok(Some(()))
+}
+
+/// `NotificationPolicy.build_policies_for_channel` when a channel goes active:
+/// a default policy per notification (`Notification.all`), unless it has any.
+async fn build_policies_for_channel(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cc_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let has_policies: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.notification_policies WHERE communication_channel_id = $1)")
+            .bind(cc_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    if has_policies {
+        return Ok(());
+    }
+    let notifications: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id, category FROM public.notifications").fetch_all(&mut **tx).await?;
+    for (id, category) in notifications {
+        sqlx::query(
+            "INSERT INTO public.notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $4) ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(cc_id)
+        .bind(crate::notify_store::default_frequency(category.as_deref().unwrap_or("")))
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
