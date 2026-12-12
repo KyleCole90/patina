@@ -1,5 +1,5 @@
 verb	path	controller#action	rust_registered	check_suite_hits	proxied_hits	tier
-POST	/api/graphql	graphql#execute	yes	9226	2	high
+POST	/api/graphql	graphql#execute	yes	9226	0	high
 GET	/api/v1/conversations/unread_count	conversations#unread_count	yes	7684	0	high
 GET	/api/v1/planner/items	planner#index	yes	2695	0	high
 GET	/api/v1/calendar_events	calendar_events_api#index	yes	2552	0	high

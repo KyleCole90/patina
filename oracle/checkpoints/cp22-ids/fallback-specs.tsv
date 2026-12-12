@@ -1,0 +1,2 @@
+1	inline_view with a CSRF token	spec/selenium/grades/speedgrader/speedgrader_teacher_submission_spec.rb
+1	lti 1.3 key without an oidc_initiation_url	spec/selenium/assignments/assignments_external_tool_spec.rb
