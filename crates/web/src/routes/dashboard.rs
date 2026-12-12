@@ -10,6 +10,7 @@
 
 pub(crate) mod activity;
 mod cards;
+pub(crate) use cards::load_menu_courses;
 pub(crate) mod page_views;
 mod planner;
 

@@ -268,6 +268,19 @@ pub struct MenuCourseRow {
     pub primary_enrollment_date: Option<NaiveDateTime>,
 }
 
+/// User#temporary_invitations adds Enrollment.invited.for_email for each
+/// active address. These are pending users, not matching pseudonym logins.
+pub(crate) const TEMPORARY_INVITATIONS: &str = "
+             SELECT e.id, own.id AS channel
+             FROM public.communication_channels own
+             JOIN public.communication_channels invited ON LOWER(invited.path) = LOWER(own.path)
+             JOIN public.users u ON u.id = invited.user_id
+             JOIN public.enrollments e ON e.user_id = u.id
+             WHERE own.user_id = $1 AND own.workflow_state = 'active' AND own.path_type = 'email'
+               AND invited.workflow_state = 'unconfirmed' AND invited.path_type = 'email'
+               AND u.id <> own.user_id AND u.workflow_state = 'creation_pending'
+               AND e.workflow_state = 'invited'";
+
 /// `User#courses_with_primary_enrollment(:current_and_invited_courses | :favorite_courses)`.
 pub async fn courses_with_primary_enrollment(
     pool: &PgPool,
@@ -314,6 +327,13 @@ pub async fn courses_with_primary_enrollment(
     } else {
         ""
     };
+    // Only the current list appends temporary invitations. DISTINCT ON
+    // must keep a real enrollment if the course was already in that list.
+    let temporary = if favorite_ids.is_none() {
+        format!("OR enrollments.id IN (SELECT id FROM ({TEMPORARY_INVITATIONS}) pending)")
+    } else {
+        String::new()
+    };
     let sql = format!(
         "SELECT DISTINCT ON (courses.id)
                 courses.id, courses.name, courses.course_code, courses.workflow_state,
@@ -331,19 +351,20 @@ pub async fn courses_with_primary_enrollment(
                 enrollments.created_at AS primary_enrollment_date
          FROM public.courses
          INNER JOIN public.enrollments ON enrollments.course_id = courses.id
-         INNER JOIN public.enrollment_states es ON es.enrollment_id = enrollments.id
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = enrollments.id
          LEFT JOIN public.enrollment_terms et ON et.id = courses.enrollment_term_id
          LEFT JOIN public.roles r ON r.id = enrollments.role_id
          LEFT JOIN public.wikis w ON w.id = courses.wiki_id
          LEFT JOIN public.wiki_pages wp ON wp.wiki_id = w.id AND wp.url = w.front_page_url AND wp.workflow_state <> 'deleted'
-         WHERE courses.workflow_state <> 'deleted'
+         WHERE (courses.workflow_state <> 'deleted'
            AND enrollments.user_id = $1
            AND es.restricted_access = false
            AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
            AND {current_and_invited}
            {observee_cond}
-           {fav_cond}
-         ORDER BY courses.id, ({type_rank}), ({state_rank}), enrollments.id"
+           {fav_cond})
+           {temporary}
+         ORDER BY courses.id, (enrollments.user_id = $1) DESC, ({type_rank}), ({state_rank}), enrollments.id"
     );
     let mut q = sqlx::query_as(&sql).bind(user_id);
     if observee_user_id.is_some_and(|obs| obs != user_id) {

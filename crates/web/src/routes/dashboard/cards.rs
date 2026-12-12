@@ -66,9 +66,6 @@ async fn menu_courses(
     limit_override: Option<usize>,
 ) -> Result<(Vec<MenuCourseRow>, HashSet<i64>), Fallback> {
     let pool = ctx.app.db.default_pool();
-    if db::has_temporary_invitations(pool, user_id).await? {
-        return Err(Fallback("temporary invitations"));
-    }
     let limit = match limit_override {
         Some(l) => l,
         None => canvas_db::settings::get(pool, "menu_course_limit")
