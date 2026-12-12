@@ -32,7 +32,7 @@ fn is_xhr(req: &Request) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
 }
 
-fn permission_denied_redirect(ctx: &crate::ctx::Ctx, base_url: &str, locale: &str) -> Result<Response, Fallback> {
+pub(in crate::routes) fn permission_denied_redirect(ctx: &crate::ctx::Ctx, base_url: &str, locale: &str) -> Result<Response, Fallback> {
     let msg = crate::i18n::t(
         locale,
         "application.errors.permission_denied",

@@ -9,18 +9,14 @@
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, put};
-use canvas_policy::enrollment_facts::GroupScope;
-use canvas_policy::ids::{AccountId, UserId};
 use serde_json::{Map, json};
 
 use crate::AppState;
 use crate::api::{self, Call, Fallback};
 use crate::page::error_pages::ErrorAt;
 use crate::page::{self, AccountShell, Crumb, Page, Req, Shell};
-use crate::redirect;
 use crate::routes::ported;
 use crate::routes::sis_jobs::require_site_admin_permission;
 
@@ -41,13 +37,14 @@ async fn manage(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
-        manage_page(req, account_id)
+        manage_page(req, account_id, headers)
     })
     .await
 }
 
-async fn manage_page(mut req: Req, account_id_raw: String) -> Result<Response, Fallback> {
+async fn manage_page(mut req: Req, account_id_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     // `get_context` (`api_find(Account.active, ...)`) runs before the permission check
     let found = match crate::api::find::account_id(&req.ctx, &account_id_raw).await? {
@@ -55,65 +52,19 @@ async fn manage_page(mut req: Req, account_id_raw: String) -> Result<Response, F
         None => None,
     };
     let account_id = found.ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?.id;
-    let me = req.ctx.login.as_ref().map(|l| l.user.id);
-    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("release_notes no site_admin"))?
-        .id;
-
-    // `require_site_admin_with_permission(:manage_release_notes)` runs as before_action
-    let scope = GroupScope {
-        users: me.map(UserId).into_iter().collect(),
-        accounts: vec![AccountId(site_admin_id), AccountId(req.ctx.domain_root_account.id)],
-        ..Default::default()
-    };
-    let facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
-    let mut flags = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags);
-    let flag_env = canvas_flags::Env {
-        pool,
-        registry: &req.ctx.app.flags,
-        site_admin_id: Some(site_admin_id),
-        domain_root_account_id: Some(req.ctx.domain_root_account.id),
-        local: req.ctx.app.test_mode,
-    };
-    let now = req.ctx.clock.now_naive();
-    let allowed = flags
-        .settle(&flag_env, |features| {
-            let p = canvas_policy::Policy::new(&facts, features, now);
-            p.grants(p.account(AccountId(site_admin_id)), me.map(UserId), "manage_release_notes")
-        })
-        .await?;
-    if !allowed {
-        return Ok(redirect::found(&format!("{}/", req.base_url())));
-    }
-
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let l = shell.locale.as_str();
-    if account_id != site_admin_id {
-        // the not-site-admin 404 for `self` or a padded id differs from Rails' (cache headers)
-        if account_id_raw != account_id.to_string() {
-            return Err(Fallback("release_notes 404 for a non-canonical account id"));
-        }
-        let nf_title = crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]);
-        let nf_h1 = redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
-        let mut env = Map::new();
-        env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
-        let acct_shell = AccountShell::load(&req, &shell, account_id, &[]).await?;
-        let mut p = acct_shell.page(Page {
-            title: Some(nf_title),
-            js_bundles: vec!["not_found_index"],
-            css_bundles: vec!["not_found_index"],
-            env,
-            skip_translation_preload: true,
-            content: format!("<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{nf_h1}</h1>\n</div>\n</div>\n"),
-            ..Page::default()
-        });
-        p.crumbs.clear();
-        p.crumb_ids.clear();
-        let mut res = page::render(&req, &shell, p).await?;
-        *res.status_mut() = StatusCode::NOT_FOUND;
-        return Ok(res);
+    // `require_site_admin_with_permission` runs even when the requested
+    // account is not Site Admin. Only authorized users reach the 404.
+    let account_shell = AccountShell::load_site_admin(&req, &shell, &["manage_release_notes"]).await?;
+    if !account_shell.can("manage_release_notes") {
+        return super::registration::plugins::permission_denied_redirect(&req.ctx, &req.base_url(), l);
+    }
+    if account_id != shell.site_admin {
+        let account = AccountShell::load_any_root(&req, &shell, account_id, &[]).await?;
+        let page = account.page(Page { skip_translation_preload: true, ..Page::default() });
+        return page::error_pages::not_found_in_context(&req, &shell, &headers, page).await;
     }
 
     let langs: Vec<String> = canvas_db::settings::get(pool, "release_notes_langs")
@@ -134,7 +85,6 @@ async fn manage_page(mut req: Req, account_id_raw: String) -> Result<Response, F
         .map(str::to_string)
         .collect();
 
-    let account_shell = AccountShell::load_site_admin(&req, &shell, &[]).await?;
     let mut env = Map::new();
     env.insert("release_notes_langs".into(), json!(langs));
     env.insert("release_notes_envs".into(), json!(envs));
