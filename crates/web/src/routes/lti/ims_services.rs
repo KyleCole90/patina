@@ -63,6 +63,8 @@ pub struct ServiceCall {
     pub domain_root_account_id: Option<i64>,
     /// `RequestContextGenerator.request_id` (the page view slot's id)
     pub request_id: Option<String>,
+    /// The request's `meta_headers`, for an ErrorReport
+    pub request_context: Option<crate::request_context::RequestContext>,
 }
 
 impl ServiceCall {
@@ -149,9 +151,25 @@ where
         Ok(c) => c,
         Err(Fallback(why)) => return proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
     };
+    if let Some(rc) = &call.request_context {
+        rc.store_request_meta(parts.method.as_str(), parts.uri.path());
+    }
+    let (domain_root, now) = (call.domain_root_account_id, call.clock.now().naive_utc());
     match handler(call).await {
         Ok(res) => res,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
+        Err(Fallback(why)) => {
+            // a token isn't `@current_user`: the ErrorReport names only the domain root account
+            if why == Fallback::RAISED.0 {
+                let root = match domain_root {
+                    Some(id) => Some(id),
+                    None => crate::site_admin::default_at(&app, now).await.ok().map(|a| a.id),
+                };
+                if let Some(root) = root {
+                    crate::after_write::note_who(None, root);
+                }
+            }
+            proxy::forward_parts(&app, parts, Body::from(bytes), why).await
+        }
     }
 }
 
@@ -228,6 +246,7 @@ fn build_service_call(app: &AppState, parts: &Parts, raw_body: Vec<u8>) -> Resul
         params,
         domain_root_account_id,
         request_id: parts.extensions.get::<crate::page_view::Slot>().map(|s| s.request_id()),
+        request_context: parts.extensions.get::<crate::request_context::RequestContext>().cloned(),
     })
 }
 
