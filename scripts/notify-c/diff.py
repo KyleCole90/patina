@@ -10,12 +10,12 @@ sys.path.insert(0, os.environ.get("CASES_DIR") or __file__.rsplit("/", 1)[0])
 import cases as C
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from served import served_by
+import gate_db
 
 SEED_DAY = time.strftime('%Y-%m-%d', time.gmtime())
 caseset, RAILS, RUST, SEED_CMD, DB, RAILS_C = sys.argv[1:7]
 HEADERS = ["content-type", "location", "cache-control", "link", "pragma"]
 REDIS_DB = str(int(DB.rsplit("_", 1)[-1]) + 1) if DB.rsplit("_", 1)[-1].isdigit() else "3"
-SKIP_TABLES = {"schema_migrations", "ar_internal_metadata", "switchman_shards"}
 
 def seed():
     out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=subprocess.DEVNULL)
@@ -32,41 +32,15 @@ def seed():
     return s
 
 def dump_db():
-    raw = subprocess.check_output(
-        ["docker", "exec", "canvas-lms-postgres-1", "pg_dump", "-U", "postgres",
-         "--data-only", "--disable-triggers", "--schema=public",
-         "--exclude-table=public.schema_migrations",
-         "--exclude-table=public.ar_internal_metadata",
-         "--exclude-table=public.switchman_shards", DB],
-        stderr=subprocess.DEVNULL,
-    )
-    return raw
+    return gate_db.snapshot(DB)
+
 
 def restore_db(snap):
-    wipe = (
-        "SET session_replication_role = 'replica'; "
-        "DO $$ DECLARE r record; hit int; BEGIN "
-        "FOR r IN SELECT schemaname, tablename FROM pg_tables WHERE schemaname = 'public' "
-        "AND tablename NOT IN ('schema_migrations','ar_internal_metadata','switchman_shards') LOOP "
-        "EXECUTE format('SELECT 1 FROM %I.%I LIMIT 1', r.schemaname, r.tablename) INTO hit; "
-        "IF hit IS NOT NULL THEN "
-        "  EXECUTE format('DELETE FROM %I.%I', r.schemaname, r.tablename); "
-        "END IF; "
-        "END LOOP; "
-        "END $$; "
-        "SET session_replication_role = 'origin';"
-    )
-    subprocess.run(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q", "-c", wipe],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # DELETE leaves dead tuples whose line pointers later pruning frees in no set
-    # order; vacuum first so the reload lays rows out in dump order on both sides
-    # (`User.where(id:)` broadcasts read users in heap order)
-    subprocess.run(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q", "-c", "VACUUM"],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q"],
-                   input=snap, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", REDIS_DB, "FLUSHDB"],
-                   check=True, stdout=subprocess.DEVNULL)
+    # order. Vacuum before reloading so both servers see the same heap ordering
+    # (User.where(id:) broadcasts read users in heap order).
+    gate_db.restore(DB, "VACUUM;\n" + snap, REDIS_DB)
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k): return None
@@ -119,7 +93,7 @@ def full_rows():
     timestamps written at request time and ErrorReport's backtrace/env."""
     out = []
     table = None
-    for line in dump_db().decode("utf-8", "replace").splitlines():
+    for line in dump_db().splitlines():
         if line.startswith("COPY "):
             table = line.split()[1]
         if line.startswith("\\restrict") or line.startswith("\\unrestrict") or line.startswith("--") or line.startswith("SET ") or line.startswith("SELECT pg_catalog"):
