@@ -568,23 +568,64 @@ pub(crate) async fn capture_at(
     account_id: Option<i64>,
     meta: Option<String>,
 ) -> Result<i64, Fallback> {
-    let rc = parts.extensions.get::<crate::request_context::RequestContext>();
-    let s = |v: &str| Y::Str(v.into());
-    let mut data: Vec<(Y, Y)> = vec![
-        (s("inst.team"), s("unknown")),
-        (s("request_id"), rc.map_or(Y::Nil, |rc| Y::Str(rc.id()))),
-        (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
-        (s("meta_headers"), meta.map_or(Y::Nil, Y::Str)),
-    ];
-    data.extend(extra);
+    capture_in(pool, now, parts, class, message, vec![], extra, account_id, meta).await
+}
+
+/// CanvasErrors merges controller-provided metadata before request facts.
+pub(crate) async fn capture_with_context(
+    ctx: &Ctx,
+    parts: &Parts,
+    class: &str,
+    message: &str,
+    context: Vec<(Y, Y)>,
+    extra: Vec<(Y, Y)>,
+    account_id: Option<i64>,
+) -> Result<i64, Fallback> {
+    let meta = parts.extensions.get::<crate::request_context::RequestContext>().map(|rc| rc.meta());
+    capture_in(ctx.app.db.default_pool(), ctx.clock.now_naive(), parts, class, message, context, extra, account_id, meta).await
+}
+
+async fn capture_in(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    parts: &Parts,
+    class: &str,
+    message: &str,
+    context: Vec<(Y, Y)>,
+    extra: Vec<(Y, Y)>,
+    account_id: Option<i64>,
+    meta: Option<String>,
+) -> Result<i64, Fallback> {
     let message = truncate(message);
-    data.push((s("exception_message"), s(&message)));
-    data.push((s("hostname"), Y::Str(hostname())));
-    data.push((s("pid"), Y::Int(std::process::id().into())));
-    let data = yaml::encode(&Y::Hash(data));
+    let data = capture_data(parts, context, extra, Some(&message), meta);
     canvas_db::auth_error_reports::insert_captured(pool, class, &message, &unknown_email(), account_id, &data, now)
         .await
         .map_err(crate::api::raised::db_err)
+}
+
+/// Captures without an exception omit exception_message.
+pub(crate) fn capture_message_data(parts: &Parts, extra: Vec<(Y, Y)>) -> String {
+    let meta = parts.extensions.get::<crate::request_context::RequestContext>().map(|rc| rc.meta());
+    capture_data(parts, vec![], extra, None, meta)
+}
+
+fn capture_data(parts: &Parts, context: Vec<(Y, Y)>, extra: Vec<(Y, Y)>, exception: Option<&str>, meta: Option<String>) -> String {
+    let rc = parts.extensions.get::<crate::request_context::RequestContext>();
+    let s = |v: &str| Y::Str(v.into());
+    let mut data = vec![(s("inst.team"), s("unknown"))];
+    data.extend(context);
+    data.extend([
+        (s("request_id"), rc.map_or(Y::Nil, |rc| Y::Str(rc.id()))),
+        (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
+        (s("meta_headers"), meta.map_or(Y::Nil, Y::Str)),
+    ]);
+    data.extend(extra);
+    if let Some(message) = exception {
+        data.push((s("exception_message"), s(message)));
+    }
+    data.push((s("hostname"), Y::Str(hostname())));
+    data.push((s("pid"), Y::Int(std::process::id().into())));
+    yaml::encode(&Y::Hash(data))
 }
 
 /// `message.truncate(1024, omission: "...<truncated>")`.

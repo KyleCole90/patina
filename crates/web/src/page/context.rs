@@ -329,7 +329,7 @@ impl CourseShell {
         if horizon && !allow_horizon {
             return Err(Fallback("horizon or homeroom course"));
         }
-        for (c, f) in [(ctx, "smart_search"), (ctx, "youtube_migration"), (ctx, "new_quizzes_native_experience"), (ctx, "canvas_k6_theme"), (root, "ams_root_account_integration"), (root, "allow_limited_access_for_students")] {
+        for (c, f) in [(ctx, "smart_search"), (ctx, "youtube_migration"), (ctx, "canvas_k6_theme"), (root, "ams_root_account_integration"), (root, "allow_limited_access_for_students")] {
             // `smart_search_available?` also needs `SmartSearch.bedrock_client`,
             // and the YouTube Migration tab `has_studio_integration?`.
             let pool = req.ctx.app.db.default_pool();
@@ -427,6 +427,18 @@ impl CourseShell {
         // `sortable_tabs` on the settings page (K-5 subject courses build
         // their own from `course_subject_tabs`; homerooms have none)
         let mut reorder_tabs = (!k5_enabled).then(|| nav::course_tabs_for_reordering(&cf, &can, horizon));
+        // NewQuizzesHelper.override_item_banks_tab replaces only an
+        // existing external tab with the translated Item Banks label.
+        if flags.get(ctx, "new_quizzes_native_experience").await? {
+            let label = crate::i18n::t(shell.locale.as_str(), "tabs.item_banks", "Item Banks", &[]);
+            for list in std::iter::once(&mut tabs).chain(reorder_tabs.iter_mut()) {
+                if let Some(tab) = list.iter_mut().find(|tab| tab.label == label) {
+                    tab.id = TabId::Builtin(23);
+                    tab.external = false;
+                    tab.href = format!("/courses/{id}/banks");
+                }
+            }
+        }
         if !quiz_tools.is_empty()
             && (!flags.get(sa, "new_quizzes_account_course_level_item_banks").await? || !flags.get(ctx, "quizzes_next").await?)
         {
@@ -1415,13 +1427,18 @@ impl<'a> ToolSettings<'a> {
         }
     }
 
+    fn placement_value(&self, key: &str) -> Option<&Yaml> {
+        let settings = self.placement_hash()?;
+        settings.get(&Yaml::String(format!(":{key}"))).or_else(|| settings.get(&Yaml::String(key.into())))
+    }
+
     /// `extension_setting(placement, k)`: the placement's value, else the
     /// top-level one (Ruby `||`, so `false` falls through too); nothing at
     /// all without a placement hash.
     pub(super) fn get(&self, k: &str) -> Option<&Yaml> {
         let truthy = |v: &&Yaml| !matches!(v, Yaml::Null | Yaml::Boolean(false));
-        let p = self.placement_hash()?;
-        p.get(&Yaml::String(k.into())).filter(truthy).or_else(|| self.s.get(k).filter(truthy))
+        self.placement_hash()?;
+        self.placement_value(k).filter(truthy).or_else(|| self.s.get(k).filter(truthy))
     }
 
     pub(super) fn str(&self, k: &str) -> Result<Option<&str>, Fallback> {
@@ -1457,8 +1474,7 @@ impl<'a> ToolSettings<'a> {
             None | Some(Yaml::Null) | Some(Yaml::String(_)) => Ok(None),
             Some(_) => Err(Fallback("tool text not a string")),
         };
-        let p = self.placement_hash();
-        let key = |k: &str| p.and_then(|p| p.get(&Yaml::String(k.into())));
+        let key = |k: &str| self.placement_value(k);
         if let Some(l) = Self::label_in(key("labels"), lang)? {
             return Ok(l);
         }
@@ -1832,6 +1848,8 @@ mod tests {
 
     #[test]
     fn tool_label_follows_label_for() {
+        let symbol = nav_tool(3, "---\n:course_navigation:\n  :text: Label\n", &["course_navigation"]);
+        assert_eq!(ToolSettings::new(&symbol, "course_navigation").label("en").unwrap(), "Label");
         let t = nav_tool(1, "--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess\ntext: Top\nlabels:\n  es: Arriba\ncourse_navigation: !ruby/hash:ActiveSupport::HashWithIndifferentAccess\n  text: ' '\n  labels:\n    en: Course EN\n", &["course_navigation"]);
         let ts = ToolSettings::new(&t, "course_navigation");
         assert_eq!(ts.label("en").unwrap(), "Course EN");

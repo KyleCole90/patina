@@ -249,7 +249,14 @@ async fn raised_page(
     let request_parameters =
         crate::api::error_report::inspect_body(h("content-type").as_deref(), &body).unwrap_or_else(|| "{}".into());
     let before_format = error_at.is_some_and(|a| a.before_format);
+    // The exception page reloads the session. Preserve the action's
+    // anonymous principal when the controller skipped load_user.
+    let anonymous = crate::after_write::who_user() == Some(None);
     crate::page::serve_exception_page(app, parts, body, move |mut req| async move {
+        if anonymous {
+            req.ctx.login = None;
+            crate::after_write::note_who(None, req.ctx.domain_root_account.id);
+        }
         // a registered path extension (`.atom`) decides the format before Accept
         let json_request = !req.html_format || request_format(&req).is_some_and(|f| !f.is_empty() && f != "html");
         if xhr || is_text {
@@ -321,6 +328,7 @@ async fn raised_page(
         page.content = content;
         page.js_env_from_view = json_request;
         if let Some(layout) = layout {
+            let action_tab = page.active_tab.take();
             page = layout(page);
             if json_request {
                 page.env.clear();
@@ -333,7 +341,7 @@ async fn raised_page(
             page.crumbs.clear();
             page.crumb_ids.clear();
             page.context_crumbs = 0;
-            page.active_tab = noted_tab.map(Into::into);
+            page.active_tab = action_tab.or_else(|| noted_tab.map(Into::into));
         }
         let mut res = crate::page::render(&req, &shell, page).await?;
         *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;

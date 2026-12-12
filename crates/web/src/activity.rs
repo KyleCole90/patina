@@ -112,6 +112,13 @@ pub(crate) fn course_context_target(
 ) -> Option<CourseTarget> {
     let trimmed = path.trim_end_matches('/');
 
+    // ExternalToolsController#jwt_token also calls require_context.
+    if let Some(id) = trimmed.strip_prefix("/api/lti/courses/").and_then(|p| p.strip_suffix("/jwt_token"))
+        && !id.is_empty() && !id.contains('/') && matches!(*method, Method::GET | Method::HEAD)
+    {
+        return Some(CourseTarget::Course(percent_decode(id)));
+    }
+
     // 1. `/api/v1/courses/{course_id}/...`
     if let Some(rest) = trimmed.strip_prefix("/api/v1/courses/") {
         let (raw_id, sub) = rest.split_once('/')?;
@@ -268,6 +275,10 @@ mod tests {
 
     #[test]
     fn classifies_course_api_and_web_routes() {
+        assert_eq!(
+            course_context_target(&Method::GET, "/api/lti/courses/42/jwt_token", false),
+            Some(CourseTarget::Course("42".into()))
+        );
         assert_eq!(
             course_context_target(&Method::GET, "/api/v1/courses/42/enrollments", false),
             Some(CourseTarget::Course("42".into()))

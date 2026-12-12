@@ -855,6 +855,16 @@ pub async fn create_assignment(
     input: &NewAssignmentRow<'_>,
 ) -> Result<i64, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let id = create_assignment_in(&mut tx, input).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Keep the assignment and its associated records in one transaction.
+pub async fn create_assignment_in(
+    tx: &mut sqlx::PgConnection,
+    input: &NewAssignmentRow<'_>,
+) -> Result<i64, sqlx::Error> {
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO assignments ( \
            context_id, context_type, root_account_id, assignment_group_id, type, \
@@ -927,7 +937,6 @@ pub async fn create_assignment(
         .execute(&mut *tx)
         .await?;
 
-    tx.commit().await?;
     Ok(id)
 }
 
@@ -5529,6 +5538,20 @@ pub async fn insert_assignment_tool_tag(
     root_account_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    insert_assignment_tool_tag_in(&mut conn, assignment_id, content_id, title, url, new_tab, root_account_id, now).await
+}
+
+pub async fn insert_assignment_tool_tag_in(
+    conn: &mut sqlx::PgConnection,
+    assignment_id: i64,
+    content_id: Option<i64>,
+    title: &str,
+    url: &str,
+    new_tab: Option<bool>,
+    root_account_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "INSERT INTO public.content_tags \
            (content_id, content_type, context_id, context_type, title, url, new_tab, comments, tag_type, \
@@ -5543,7 +5566,7 @@ pub async fn insert_assignment_tool_tag(
     .bind(new_tab)
     .bind(root_account_id)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await
 }
 
