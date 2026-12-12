@@ -886,11 +886,13 @@ async fn course_home_classic_inner(
         IndexOutcome::Unauthorized | IndexOutcome::TabDisabled => return Err(Fallback::UNAUTHORIZED),
     };
     // `_content_next` with `course_home: true` swaps the h1 for these.
-    const H1: &str = r##"<h1 class="context-modules-title screenreader-only">Course Modules</h1>"##;
+    let heading = crate::redirect::html_escape(&crate::i18n::t(
+        &shell.locale, "context_modules.content_next.headings.course_modules", "Course Modules", &[],
+    ));
     page.content = page.content.replacen(
-        H1,
+        &format!(r##"<h1 class="context-modules-title screenreader-only">{heading}</h1>"##),
         &format!(
-            r##"<div class="screenreader-only">{}</div><h2 class="context-modules-title screenreader-only">Course Modules</h2>"##,
+            r##"<div class="screenreader-only">{}</div><h2 class="context-modules-title screenreader-only">{heading}</h2>"##,
             crate::redirect::html_escape(&name)
         ),
         1,
@@ -1563,6 +1565,7 @@ async fn index_build<'a>(
 
         let abs_ctx_url = format!("/courses/{cid}");
         let fc = FragmentCtx {
+            locale: &shell.locale,
             course: &course_row,
             abs_ctx_url: &abs_ctx_url,
             now,
@@ -1680,7 +1683,7 @@ async fn index_build<'a>(
             cb.push("select_content_dialog");
         }
 
-        let kb = (!prefers_no_kb).then(|| MODULES_KEYBOARD_NAV_HTML.to_string());
+        let kb = (!prefers_no_kb).then(|| crate::i18n::resolve(MODULES_KEYBOARD_NAV_HTML, &shell.locale).expect("keyboard navigation translations"));
         let page_title = if course_name.is_empty() {
             "Course Modules".to_string()
         } else {
@@ -1851,6 +1854,8 @@ impl FragmentCtxHolder {
         viewable_module_ids: &'a HashSet<i64>,
     ) -> FragmentCtx<'a> {
         FragmentCtx {
+            // Fragment endpoints check_english before building the session.
+            locale: "en",
             course,
             abs_ctx_url: &self.abs_ctx_url,
             now: self.now,

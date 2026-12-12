@@ -100,6 +100,7 @@ pub(super) struct FragmentData {
 
 /// Shared render context for module & item ERB fragments.
 pub(super) struct FragmentCtx<'a> {
+    pub locale: &'a str,
     pub course: &'a CourseRow,
     pub abs_ctx_url: &'a str,
     pub now: NaiveDateTime,
@@ -820,6 +821,18 @@ pub(super) fn render_items_html(
     Ok(out)
 }
 
+// Translate only template text. Titles and other user data never pass
+// through the translation catalogue.
+fn label(locale: &str, text: &str) -> String {
+    if locale == "en" { return html_escape(text); }
+    html_escape(&crate::i18n::t_inferred(locale, text, &[]))
+}
+
+fn keyed(locale: &str, key: &str, text: &str) -> String {
+    if locale == "en" { return html_escape(text); }
+    html_escape(&crate::i18n::t(locale, key, text, &[]))
+}
+
 /// Renders `app/views/context_modules/_prerequisites_message.html.erb`.
 fn render_prerequisites_message(
     out: &mut String,
@@ -872,9 +885,12 @@ fn render_prerequisites_message(
         }
     }
     let style = if show { "" } else { "display: none;" };
+    let title = label(fc.locale, "Prerequisites:");
+    let heading = crate::i18n::before_label(fc.locale,
+        &keyed(fc.locale, "context_modules.prerequisites_message.prerequisites", "Prerequisites"));
     let _ = write!(
         out,
-        "<div class=\"prerequisites_message\" title='Prerequisites: {esc_list}' style=\"{style}\">Prerequisites: {esc_list}</div>\n</div>\n"
+        "<div class=\"prerequisites_message\" title='{title} {esc_list}' style=\"{style}\">{heading} {esc_list}</div>\n</div>\n"
     );
     Ok(())
 }
@@ -929,6 +945,9 @@ pub(super) fn render_context_module_next(
         "display: none;"
     };
 
+    let locale = fc.locale;
+    let reorder = keyed(locale, "context_modules.context_module_next.reorder_modules", "Drag to reorder modules");
+    let toggle = label(locale, "toggle module visibility");
     let _ = write!(
         out,
         "<div class=\"item-group-condensed context_module {editable_cls} {has_req_cls}\" \
@@ -940,14 +959,14 @@ pub(super) fn render_context_module_next(
          style=\"{style_hidden}\">\n\
          <a id=\"module_{mod_id_opt}\"></a>\n\
          <div class=\"ig-header header\" id=\"{mod_id_opt}\">\n\
-         <span class=\"sortable-handle reorder_module_link\" title=\"Drag to reorder modules\" style=\"{reorder_style}\">\
+         <span class=\"sortable-handle reorder_module_link\" title=\"{reorder}\" style=\"{reorder_style}\">\
          <i aria-hidden=\"true\" class=\"icon-drag-handle\"></i></span>\n\
          <h2 class='screenreader-only'>{mod_name_or_nbsp}</h2>\n\
          <span role=\"button\" tabindex=\"0\" href=\"{abs_ctx_url}/modules/{mod_id_str}/collapse\" \
          class=\"ig-header-title collapse_module_link ellipsis\" \
          aria-controls=\"context_module_content_{mod_id_opt}\" \
          aria-expanded=\"true\" \
-         aria-label=\"{mod_name_or_nbsp} toggle module visibility\" \
+         aria-label=\"{mod_name_or_nbsp} {toggle}\" \
          title=\"{mod_name_or_nbsp}\">\
          <i class=\"icon-mini-arrow-down\"></i>\
          <span class=\"name\">{mod_name_or_nbsp}</span>"
@@ -962,7 +981,7 @@ pub(super) fn render_context_module_next(
          class=\"ig-header-title expand_module_link ellipsis\" \
          aria-controls=\"context_module_content_{mod_id_opt}\" \
          aria-expanded=\"false\" \
-         aria-label=\"{mod_name_or_nbsp} toggle module visibility\" \
+         aria-label=\"{mod_name_or_nbsp} {toggle}\" \
          title=\"{mod_name_or_nbsp}\">\
          <i class=\"icon-mini-arrow-right\"></i>\
          <span class=\"name ellipsis\">{mod_name_or_nbsp}</span>"
@@ -992,11 +1011,11 @@ pub(super) fn render_context_module_next(
     if let Some(m) = cm {
         if !comp_reqs.is_empty() {
             let count = m.requirement_count;
-            let label = if count == Some(1) {
+            let label = label(locale, if count == Some(1) {
                 "Complete One Item"
             } else {
                 "Complete All Items"
-            };
+            });
             let count_str = count.map(|c| c.to_string()).unwrap_or_default();
             let _ = write!(
                 out,
@@ -1014,16 +1033,21 @@ pub(super) fn render_context_module_next(
                     .unlock_at
                     .map(|u| datetime_string_in(u, fc.now, fc.user_tz))
                     .unwrap_or_else(|| "&nbsp;".into());
-                format!("Locked until {u_str}")
+                html_escape(&crate::i18n::t_inferred(locale, "Locked until %{unlock_date}", &[("unlock_date", &u_str)]))
             } else {
-                "Locked".to_string()
+                label(locale, "Locked")
             };
+            let completed = label(locale, "Completed");
+            let module_completed = label(locale, "Module Completed");
+            let in_progress = label(locale, "In Progress");
+            let module_in_progress = label(locale, "Module In Progress");
+            let module_locked = label(locale, "Module Locked");
             let _ = write!(
                 out,
                 "<div class=\"completion_status\">\
-                 <i class=\"icon-check complete_icon\" data-tooltip title=\"Completed\"><span class=\"screenreader-only\">Module Completed</span></i>\
-                 <i class=\"icon-minimize in_progress_icon\" data-tooltip title=\"In Progress\"><span class=\"screenreader-only\">Module In Progress</span></i>\
-                 <i class=\"icon-lock locked_icon\" data-tooltip title=\"{locked_title}\"><span class=\"screenreader-only\">Module Locked</span></i>\
+                 <i class=\"icon-check complete_icon\" data-tooltip title=\"{completed}\"><span class=\"screenreader-only\">{module_completed}</span></i>\
+                 <i class=\"icon-minimize in_progress_icon\" data-tooltip title=\"{in_progress}\"><span class=\"screenreader-only\">{module_in_progress}</span></i>\
+                 <i class=\"icon-lock locked_icon\" data-tooltip title=\"{locked_title}\"><span class=\"screenreader-only\">{module_locked}</span></i>\
                  </div>\n"
             );
         }
@@ -1237,15 +1261,24 @@ pub(super) fn render_context_module_next(
         String::new()
     };
 
+    let student_progress = keyed(locale, "context_modules.context_module_next.links.title.student_progress", "See Student Progress for this Module");
+    let started = crate::i18n::t_wrapped(locale, "context_modules.context_module_next.progression_started_count",
+        "*%{count}* In Progress", &[("count", "0")], &[r#"<span class="progression_started_count">\1</span>"#]);
+    let complete = crate::i18n::t_wrapped(locale, "context_modules.context_module_next.progression_complete_count",
+        "*%{count}* Complete", &[("count", "0")], &[r#"<span class="progression_complete_count">\1</span>"#]);
+    let unlock = crate::i18n::t_wrapped(locale, "context_modules.context_module_next.module_will_unlock_at",
+        "Will unlock *%{unlock_date}*", &[("unlock_date", "\u{0}date\u{0}")],
+        &[&format!(r#"<span class="displayed_unlock_at"{unlock_tooltip}>\1</span>"#)])
+        .replace("\u{0}date\u{0}", &unlock_short);
     let _ = write!(
         out,
         "<div class=\"footer\">\n<div class=\"progression_container\">\n\
-         <a href=\"#\" class=\"progression_details_link\" title=\"See Student Progress for this Module\" style=\"display: none;\">\
-         <span class=\"progression_started\"><span class=\"progression_started_count\">0</span> In Progress</span> \
-         <span class=\"progression_complete\"><span class=\"progression_complete_count\">0</span> Complete</span></a>\n\
+         <a href=\"#\" class=\"progression_details_link\" title=\"{student_progress}\" style=\"display: none;\">\
+         <span class=\"progression_started\">{started}</span> \
+         <span class=\"progression_complete\">{complete}</span></a>\n\
          <div class=\"unlock_details\" style=\"{unlock_style}\">\
          <div class=\"unlock_at\" style=\"display: none;\">{unlock_verbose}</div>\
-         Will unlock <span class=\"displayed_unlock_at\"{unlock_tooltip}>{unlock_short}</span>\
+         {unlock}\
          </div>\n</div>\n</div>\n</div>\n</div>\n"
     );
 
@@ -1356,15 +1389,18 @@ pub(super) fn render_module_item_next(
     row_classes.push("no-estimated-duration");
     let _ = write!(out, "<div class=\"{}\">\n", row_classes.join(" "));
 
+    let locale = fc.locale;
     if fc.can_edit || item.is_none() {
-        out.push_str(
+        let drag = keyed(locale, "context_modules.module_item_next.drag_to_reorder", "Drag to reorder or move item to another module");
+        let _ = write!(out,
             "<div aria-hidden=\"true\" class=\"ig-handle\">\
-             <span class=\"draggable-handle move_item_link\" title=\"Drag to reorder or move item to another module\">\
+             <span class=\"draggable-handle move_item_link\" title=\"{drag}\">\
              <i class=\"icon-drag-handle\" aria-hidden=\"true\"></i></span></div>\n",
         );
     }
 
-    let translated_type = item_translated_content_type(item, data, fc.is_student);
+    let translated_type = label(locale, item_translated_content_type(item, data, fc.is_student));
+    let mastery_connect = label(locale, "Mastery Connect");
     let mc_svg = if is_published {
         "mc-assignment-pub-v2.svg"
     } else {
@@ -1378,7 +1414,7 @@ pub(super) fn render_module_item_next(
          <i class=\"icon-document\"></i><i class=\"icon-paperclip\"></i><i class=\"icon-discussion\"></i>\
          <i class=\"icon-assignment\"></i><i class=\"icon-quiz\"></i><i class=\"icon-quiz icon-Solid\"></i>\
          <i class=\"icon-link\"></i>\
-         <img id=\"mc_icon\" src=\"/images/icons/{mc_svg}\" alt=\"Mastery Connect\" style=\"display: none; width: 1rem; height: 1rem;\"/>\
+         <img id=\"mc_icon\" src=\"/images/icons/{mc_svg}\" alt=\"{mastery_connect}\" style=\"display: none; width: 1rem; height: 1rem;\"/>\
          </span></span>\n<div class=\"ig-info\">\n"
     );
 
@@ -1558,38 +1594,46 @@ pub(super) fn render_module_item_next(
 
     let score_display = format!("<span class=\"min_score\">{crit_min_score}</span>");
     let pct_display = format!("<span class=\"min_percentage\">{crit_min_pct}</span>");
-    let _ = write!(
-        out,
+    let _ = write!(out,
         "<div id=\"module-item-{id_or_tpl}-requirement\" class=\"requirement-description ig-details__item\">\
-         <span class=\"completion_requirement\">\
-         <span class=\"requirement_type min_score_requirement\">\
-         <span class=\"unfulfilled\">Score at least {score_display}<span class=\"screenreader-only\">Must score at least {score_display} to complete this module item</span></span>\
-         <span class=\"fulfilled\">Scored at least {score_display}<span class=\"screenreader-only\">Module item has been completed by scoring at least {score_display}</span></span>\
-         </span>\
-         <span class=\"requirement_type min_percentage_requirement\">\
-         <span class=\"unfulfilled\">Score at least {pct_display}%<span class=\"screenreader-only\">Must score at least {pct_display}% to complete this module item</span></span>\
-         <span class=\"fulfilled\">Scored at least {pct_display}%<span class=\"screenreader-only\">Module item has been completed by scoring at least {pct_display}%</span></span>\
-         </span>\
-         <span class=\"requirement_type must_view_requirement\">\
-         <span class=\"unfulfilled\">View<span class=\"screenreader-only\">Must view in order to complete this module item</span></span>\
-         <span class=\"fulfilled\">Viewed<span class=\"screenreader-only\">Module item has been viewed and is complete</span></span>\
-         </span>\
-         <span class=\"requirement_type must_mark_done_requirement\">\
-         <span class=\"unfulfilled\">Mark done<span class=\"screenreader-only\">Must mark this module item done in order to complete</span></span>\
-         <span class=\"fulfilled\">Marked done<span class=\"screenreader-only\">Module item marked as done and is complete</span></span>\
-         </span>\
-         <span class=\"requirement_type must_contribute_requirement\">\
-         <span class=\"unfulfilled\">Contribute<span class=\"screenreader-only\">Must contribute to this module item to complete it</span></span>\
-         <span class=\"fulfilled\">Contributed<span class=\"screenreader-only\">Contributed to this module item and is complete</span></span>\
-         </span>\
-         <span class=\"requirement_type must_submit_requirement\">\
-         <span class=\"unfulfilled\">Submit<span class=\"screenreader-only\">Must submit this module item to complete it</span></span>\
-         <span class=\"fulfilled\">Submitted<span class=\"screenreader-only\">Module item submitted and is complete</span></span>\
-         </span>\
-         </span></div>\n\
+         <span class=\"completion_requirement\">");
+    // Each score is a safe span. Insert it after translating and escaping
+    // the rest of the text, just like the html_safe argument in the view.
+    for (kind, score, unit) in [("min_score", score_display, ""), ("min_percentage", pct_display, "%")] {
+        let _ = write!(out, "<span class=\"requirement_type {kind}_requirement\">");
+        for (state, action, sr) in [
+            ("unfulfilled", "Score at least", format!("Must score at least %{{score}}{unit} to complete this module item")),
+            ("fulfilled", "Scored at least", format!("Module item has been completed by scoring at least %{{score}}{unit}")),
+        ] {
+            let text = keyed(locale, &format!("context_modules.module_item_next.{kind}.{state}"),
+                             &format!("{action} %{{score}}{unit}")).replace("%{score}", &score);
+            let sr = label(locale, &sr).replace("%{score}", &score);
+            let _ = write!(out, "<span class=\"{state}\">{text}<span class=\"screenreader-only\">{sr}</span></span>");
+        }
+        out.push_str("</span>");
+    }
+    let requirements = [
+        ("must_view", "View", "Must view in order to complete this module item", "Viewed", "Module item has been viewed and is complete"),
+        ("must_mark_done", "Mark done", "Must mark this module item done in order to complete", "Marked done", "Module item marked as done and is complete"),
+        ("must_contribute", "Contribute", "Must contribute to this module item to complete it", "Contributed", "Contributed to this module item and is complete"),
+        ("must_submit", "Submit", "Must submit this module item to complete it", "Submitted", "Module item submitted and is complete"),
+    ];
+    for (kind, todo, todo_sr, done, done_sr) in requirements {
+        let _ = write!(out, "<span class=\"requirement_type {kind}_requirement\">");
+        for (state, text, sr) in [("unfulfilled", todo, todo_sr), ("fulfilled", done, done_sr)] {
+            let text = if matches!(kind, "must_contribute" | "must_submit") {
+                keyed(locale, &format!("context_modules.module_item_next.{kind}.{state}"), text)
+            } else {
+                label(locale, text)
+            };
+            let sr = label(locale, sr);
+            let _ = write!(out, "<span class=\"{state}\">{text}<span class=\"screenreader-only\">{sr}</span></span>");
+        }
+        out.push_str("</span>");
+    }
+    out.push_str("</span></div>\n\
          <div class=\"estimated_duration_display ig-details__item\"></div>\
-         <div class=\"mc_objectives ig-details__item\"></div>\n</div>\n"
-    );
+         <div class=\"mc_objectives ig-details__item\"></div>\n</div>\n");
 
     if is_sub_header {
         out.push_str("</h3>\n");
@@ -1671,17 +1715,26 @@ pub(super) fn render_module_item_next(
             );
         }
 
-        let manage_label = if !title_raw.is_empty() {
-            title_esc.as_str()
-        } else {
-            "item"
-        };
+        let manage_label = html_escape(&crate::i18n::t_inferred(locale, "Manage %{item_name}",
+            &[("item_name", if title_raw.is_empty() { "item" } else { title_raw })]));
+        let details = label(locale, "Edit item details");
+        let edit = label(locale, "Edit");
+        let assign_title = label(locale, "Assign this module");
+        let assign_to = label(locale, "Assign To...");
+        let duplicate_item = label(locale, "Duplicate Item");
+        let duplicate = label(locale, "Duplicate");
+        let move_item = label(locale, "Move this item");
+        let move_to = label(locale, "Move to...");
+        let decrease = label(locale, "Decrease indent");
+        let increase = label(locale, "Increase indent");
+        let remove_item = label(locale, "Remove this item from the module");
+        let remove = label(locale, "Remove");
         let _ = write!(
             out,
             "<div class=\"inline-block cog-menu-container\">\
              <a class=\"al-trigger al-trigger-gray\" role=\"button\" tabindex=\"0\">\
              <i class=\"icon-more\" aria-hidden=\"true\"></i>\
-             <span class=\"screenreader-only\">Manage {manage_label}</span></a>\n<ul class=\"al-options\">\n"
+             <span class=\"screenreader-only\">{manage_label}</span></a>\n<ul class=\"al-options\">\n"
         );
 
         let is_quiz_lti = item.is_some_and(|t| item_quiz_lti(t, data));
@@ -1689,7 +1742,7 @@ pub(super) fn render_module_item_next(
             if fc.can_edit || item.is_none() {
                 let _ = write!(
                     out,
-                    "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"edit_item_link edit_link\" title=\"Edit item details\"><i class='icon-edit'></i> Edit</a></li>\n"
+                    "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"edit_item_link edit_link\" title=\"{details}\"><i class='icon-edit'></i> {edit}</a></li>\n"
                 );
             }
             if (fc.can_add || item.is_none()) && is_quiz_lti {
@@ -1759,30 +1812,30 @@ pub(super) fn render_module_item_next(
             let _ = write!(
                 out,
                 "<li class=\"assign-to-option {assign_cls}\" role=\"presentation\">\
-                 <a class=\"module-item-assign-to-link\" href=\"#{id_or_tpl}\" title=\"Assign this module\">\
+                 <a class=\"module-item-assign-to-link\" href=\"#{id_or_tpl}\" title=\"{assign_title}\">\
                  <span class=\"assign-to-link-resources\" translate=\"no\" \
                  data-item-id=\"{item_id_opt}\" data-item-name=\"{title_esc}\" \
                  data-item-type=\"{item_type_opt}\" data-item-context-id=\"{ctx_id_opt}\" \
                  data-item-content-id=\"{item_cid_opt}\" data-item-has-assignment=\"{has_asg_str}\" \
                  data-item-has-assignment-checkpoint=\"{has_cp_str}\"></span>\
-                 <i class='icon-permissions'></i> Assign To...</a></li>\n"
+                 <i class='icon-permissions'></i> {assign_to}</a></li>\n"
             );
             if fc.can_add || item.is_none() {
                 let _ = write!(
                     out,
-                    "<li class=\"dupe-option\" role=\"presentation\"><a href=\"/api/v1{abs_ctx_url}/modules/items/{id_or_tpl}/duplicate\" class=\"duplicate_item_link\" title=\"Duplicate Item\"><i class='icon-copy-course'></i> Duplicate</a></li>\n"
+                    "<li class=\"dupe-option\" role=\"presentation\"><a href=\"/api/v1{abs_ctx_url}/modules/items/{id_or_tpl}/duplicate\" class=\"duplicate_item_link\" title=\"{duplicate_item}\"><i class='icon-copy-course'></i> {duplicate}</a></li>\n"
                 );
             }
             if fc.can_edit || item.is_none() {
                 let _ = write!(
                     out,
-                    "<li role=\"presentation\"><a href=\"#{id_or_tpl}\" aria-label=\"Move this item\" class=\"move_module_item_link\" title=\"Move this item\"><i class='icon-updown'></i> Move to...</a></li>\n"
+                    "<li role=\"presentation\"><a href=\"#{id_or_tpl}\" aria-label=\"{move_item}\" class=\"move_module_item_link\" title=\"{move_item}\"><i class='icon-updown'></i> {move_to}</a></li>\n"
                 );
                 if !fc.horizon_course {
                     let _ = write!(
                         out,
-                        "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"outdent_item_link\" title=\"Decrease indent\"><i class='icon-arrow-left'></i> Decrease indent</a></li>\n\
-                         <li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"indent_item_link\" title=\"Increase indent\"><i class='icon-arrow-right'></i> Increase indent</a></li>\n"
+                        "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"outdent_item_link\" title=\"{decrease}\"><i class='icon-arrow-left'></i> {decrease}</a></li>\n\
+                         <li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"indent_item_link\" title=\"{increase}\"><i class='icon-arrow-right'></i> {increase}</a></li>\n"
                     );
                 }
             }
@@ -1801,17 +1854,17 @@ pub(super) fn render_module_item_next(
             if (fc.can_delete || item.is_none()) && !(fc.horizon_course && is_published) {
                 let _ = write!(
                     out,
-                    "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"delete_item_link delete_link\" title=\"Remove this item from the module\"><i class=\"icon-trash\"></i> Remove</a></li>\n"
+                    "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"delete_item_link delete_link\" title=\"{remove_item}\"><i class=\"icon-trash\"></i> {remove}</a></li>\n"
                 );
             }
         } else {
             if fc.can_edit || item.is_none() {
                 let _ = write!(
                     out,
-                    "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"edit_item_link edit_link\" title=\"Edit item details\"><i class='icon-edit'></i> Edit</a></li>\n\
-                     <li role=\"presentation\"><a href=\"#{id_or_tpl}\" aria-label=\"Move this item\" class=\"move_module_item_link icon-updown\" title=\"Move this item\">Move to...</a></li>\n\
-                     <li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"outdent_item_link\" title=\"Decrease indent\"><i class='icon-arrow-left'></i> Decrease indent</a></li>\n\
-                     <li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"indent_item_link\" title=\"Increase indent\"><i class='icon-arrow-right'></i> Increase indent</a></li>\n"
+                    "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"edit_item_link edit_link\" title=\"{details}\"><i class='icon-edit'></i> {edit}</a></li>\n\
+                     <li role=\"presentation\"><a href=\"#{id_or_tpl}\" aria-label=\"{move_item}\" class=\"move_module_item_link icon-updown\" title=\"{move_item}\">Move to...</a></li>\n\
+                     <li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"outdent_item_link\" title=\"{decrease}\"><i class='icon-arrow-left'></i> {decrease}</a></li>\n\
+                     <li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"indent_item_link\" title=\"{increase}\"><i class='icon-arrow-right'></i> {increase}</a></li>\n"
                 );
             }
             if fc.can_add || item.is_none() {
@@ -1823,13 +1876,13 @@ pub(super) fn render_module_item_next(
                 }
                 let _ = write!(
                     out,
-                    "<li class=\"dupe-option\" role=\"presentation\"><a href=\"/api/v1{abs_ctx_url}/modules/items/{id_or_tpl}/duplicate\" class=\"duplicate_item_link\" title=\"Duplicate Item\"><i class='icon-copy-course'></i> Duplicate</a></li>\n"
+                    "<li class=\"dupe-option\" role=\"presentation\"><a href=\"/api/v1{abs_ctx_url}/modules/items/{id_or_tpl}/duplicate\" class=\"duplicate_item_link\" title=\"{duplicate_item}\"><i class='icon-copy-course'></i> {duplicate}</a></li>\n"
                 );
             }
             if fc.can_delete || item.is_none() {
                 let _ = write!(
                     out,
-                    "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"delete_item_link delete_link\" title=\"Remove this item from the module\"><i class=\"icon-trash\"></i> Remove</a></li>\n"
+                    "<li role=\"presentation\"><a href=\"{abs_ctx_url}/modules/items/{id_or_tpl}\" class=\"delete_item_link delete_link\" title=\"{remove_item}\"><i class=\"icon-trash\"></i> {remove}</a></li>\n"
                 );
             }
             if fc.can_direct_share && (item.is_none() || direct_shareable) {
@@ -1981,54 +2034,54 @@ fn render_item_menu_tools(
 
 pub(super) const MODULES_KEYBOARD_NAV_HTML: &str = r#"<ul class="navigation_list" tabindex="-1">
     <li>
-      <span class="keycode">Up</span>
+      <span class="keycode">⟦⟧Up⟦/⟧</span>
       <span class="colon">:</span>
-      <span class="description">Previous Module/Item</span>
+      <span class="description">⟦⟧Previous Module/Item⟦/⟧</span>
     </li>
     <li>
-      <span class="keycode">Down</span>
+      <span class="keycode">⟦⟧Down⟦/⟧</span>
       <span class="colon">:</span>
-      <span class="description">Next Module/Item</span>
+      <span class="description">⟦⟧Next Module/Item⟦/⟧</span>
     </li>
     <li>
-      <span class="keycode">Space</span>
+      <span class="keycode">⟦⟧Space⟦/⟧</span>
       <span class="colon">:</span>
-      <span class="description">Move Module/Item</span>
+      <span class="description">⟦⟧Move Module/Item⟦/⟧</span>
     </li>
     <li>
-      <span class="keycode">j</span>
+      <span class="keycode">⟦⟧j⟦/⟧</span>
       <span class="colon">:</span>
-      <span class="description">Previous Module/Item</span>
+      <span class="description">⟦⟧Previous Module/Item⟦/⟧</span>
     </li>
     <li>
-      <span class="keycode">k</span>
+      <span class="keycode">⟦⟧k⟦/⟧</span>
       <span class="colon">:</span>
-      <span class="description">Next Module/Item</span>
+      <span class="description">⟦⟧Next Module/Item⟦/⟧</span>
     </li>
     <li>
-      <span class="keycode">e</span>
+      <span class="keycode">⟦⟧e⟦/⟧</span>
       <span class="colon">:</span>
-      <span class="description">Edit Module/Item</span>
+      <span class="description">⟦⟧Edit Module/Item⟦/⟧</span>
     </li>
     <li>
-      <span class="keycode">d</span>
+      <span class="keycode">⟦⟧d⟦/⟧</span>
       <span class="colon">:</span>
-      <span class="description">Delete Current Module/Item</span>
+      <span class="description">⟦⟧Delete Current Module/Item⟦/⟧</span>
     </li>
     <li>
-      <span class="keycode">i</span>
+      <span class="keycode">⟦⟧i⟦/⟧</span>
       <span class="colon">:</span>
-      <span class="description">Increase Indent</span>
+      <span class="description">⟦⟧Increase Indent⟦/⟧</span>
     </li>
     <li>
-      <span class="keycode">o</span>
+      <span class="keycode">⟦⟧o⟦/⟧</span>
       <span class="colon">:</span>
-      <span class="description">Decrease Indent</span>
+      <span class="description">⟦⟧Decrease Indent⟦/⟧</span>
     </li>
     <li>
-      <span class="keycode">n</span>
+      <span class="keycode">⟦⟧n⟦/⟧</span>
       <span class="colon">:</span>
-      <span class="description">New Module</span>
+      <span class="description">⟦⟧New Module⟦/⟧</span>
     </li>
   </ul>
 "#;
@@ -2069,6 +2122,8 @@ pub(super) struct ClassicContentArgs<'a> {
 /// Renders `app/views/context_modules/_content_next.html.erb` for `context_modules#index`.
 pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<String, Fallback> {
     let fc = a.fc;
+    let locale = fc.locale;
+    let heading = keyed(locale, "context_modules.content_next.headings.course_modules", "Course Modules");
     let cid = fc.course.id;
     let abs_ctx_url = fc.abs_ctx_url;
     let mut html = String::with_capacity(24_576);
@@ -2127,11 +2182,13 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
             props_json.replace('\'', "&#39;")
         );
     } else {
-        html.push_str(r##"<h1 class="context-modules-title screenreader-only">Course Modules</h1>"##);
+        let _ = write!(html, r##"<h1 class="context-modules-title screenreader-only">{heading}</h1>"##);
+        let collapse_modules = label(locale, "Collapse All Modules");
+        let collapse = label(locale, "Collapse All");
         html.push_str(r##"<div class="header-bar"><div class="header-bar-right header-bar__module-layout"><div class="header-bar-right__buttons">"##);
         let _ = write!(
             html,
-            r##"<button class="btn" id="expand_collapse_all" aria-expanded="false" data-expand="false" data-url="{abs_ctx_url}/collapse_all_modules" aria-label="Collapse All Modules">Collapse All</button>"##
+            r##"<button class="btn" id="expand_collapse_all" aria-expanded="false" data-expand="false" data-url="{abs_ctx_url}/collapse_all_modules" aria-label="{collapse_modules}">{collapse}</button>"##
         );
         if a.can_view_grades {
             let _ = write!(
@@ -2254,7 +2311,8 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
     if fc.can_add {
         html.push_str(r##"<div id="modules_homepage_user_create"></div>"##);
     } else {
-        html.push_str("<p>No modules have been defined for this course.</p>");
+        let help = keyed(locale, "context_modules.content_next.help.no_modules", "No modules have been defined for this course.");
+        let _ = write!(html, "<p>{help}</p>");
     }
     html.push_str("</div>\n");
 
@@ -2265,7 +2323,7 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
     };
     let _ = write!(
         html,
-        "<div id=\"context_modules\" aria-label=\"Course Modules\" class=\"ig-list {editable_list}\">\n"
+        "<div id=\"context_modules\" aria-label=\"{heading}\" class=\"ig-list {editable_list}\">\n"
     );
     for m in a.modules_to_show {
         let items = a
@@ -2288,9 +2346,11 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
     }
 
     // Hidden helper elements
+    let prerequisite = label(locale, "Select prerequisite module");
+    let select = keyed(locale, "context_modules.content_next.select_module.instructions", "Select Module");
     let _ = write!(
         html,
-        r##"<div style="display: none;"><a href="{abs_ctx_url}/modules/progressions" class="progression_list_url">&nbsp;</a><select id="module_list" aria-label="Select prerequisite module"><option value="">[ Select Module ]</option>"##
+        r##"<div style="display: none;"><a href="{abs_ctx_url}/modules/progressions" class="progression_list_url">&nbsp;</a><select id="module_list" aria-label="{prerequisite}"><option value="">[ {select} ]</option>"##
     );
     for m in a.modules_all {
         let _ = write!(
@@ -2301,9 +2361,10 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
             html_escape(m.name.as_deref().unwrap_or(""))
         );
     }
-    html.push_str(
-        r##"</select><div id="display_criterion_blank" class="criterion pull-left" style="display: none;"><span class="id" style="display: none;">&nbsp;</span><span class="type" style="display: none;">&nbsp;</span><span class="name">module</span><span><a href="#" class="delete_prerequisite_link" title="Remove this prerequisite">&#215;</a></span></div><div id="completion_criterion_option" class="completion_criterion_option"><span style="padding: 0 4px;"><select class="id assignment_picker" tabindex="0" aria-label="Requirement subject"></select></span> <span style="padding: 0 4px;"><select class="type assignment_requirement_picker" tabindex="0" aria-label="Requirement"><option class="any" value="must_view">view the item</option><option class="assignment wiki_page" value="must_mark_done">mark as done</option><option class="wiki_page discussion_topic" value="must_contribute">contribute to the page</option><option class="assignment quiz graded" value="must_submit">submit the assignment</option><option class="assignment quiz graded" value="min_score">score at least</option></select></span><span class="min_score_box" style="display: none;" tabindex="0"><label class="screenreader-only" for="criterion_min_score">Minimum Score</label><input id="criterion_min_score" type="text" class="min_score" style="width: 30px; margin-right: 5px;"/><span class="points_possible_parent">/ <span class="points_possible">&nbsp;</span></span></span></div>"##,
-    );
+    html.push_str(&crate::i18n::resolve(
+        r##"</select><div id="display_criterion_blank" class="criterion pull-left" style="display: none;"><span class="id" style="display: none;">&nbsp;</span><span class="type" style="display: none;">&nbsp;</span><span class="name">⟦context_modules.content_next.module⟧module⟦/⟧</span><span><a href="#" class="delete_prerequisite_link" title="⟦context_modules.content_next.links.title.remove_prerequisite⟧Remove this prerequisite⟦/⟧">&#215;</a></span></div><div id="completion_criterion_option" class="completion_criterion_option"><span style="padding: 0 4px;"><select class="id assignment_picker" tabindex="0" aria-label="⟦⟧Requirement subject⟦/⟧"></select></span> <span style="padding: 0 4px;"><select class="type assignment_requirement_picker" tabindex="0" aria-label="⟦⟧Requirement⟦/⟧"><option class="any" value="must_view">⟦context_modules.content_next.requirements.must_view⟧view the item⟦/⟧</option><option class="assignment wiki_page" value="must_mark_done">⟦⟧mark as done⟦/⟧</option><option class="wiki_page discussion_topic" value="must_contribute">⟦context_modules.content_next.requirements.must_contribute⟧contribute to the page⟦/⟧</option><option class="assignment quiz graded" value="must_submit">⟦context_modules.content_next.requirements.must_submit⟧submit the assignment⟦/⟧</option><option class="assignment quiz graded" value="min_score">⟦context_modules.content_next.requirements.must_score_at_least⟧score at least⟦/⟧</option></select></span><span class="min_score_box" style="display: none;" tabindex="0"><label class="screenreader-only" for="criterion_min_score">⟦⟧Minimum Score⟦/⟧</label><input id="criterion_min_score" type="text" class="min_score" style="width: 30px; margin-right: 5px;"/><span class="points_possible_parent">/ <span class="points_possible">&nbsp;</span></span></span></div>"##,
+        locale,
+    ).expect("completion criterion translations"));
     let img_url = |name: &str| -> String {
         let logical = format!("images/{name}");
         crate::page::assets::get()
@@ -2315,10 +2376,18 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
     let img_must_view = img_url("preview_dim.png");
     let img_must_submit = img_url("text_entry_dim.png");
     let img_blank = img_url("blank.png");
-    let _ = write!(
-        html,
-        r##"<img id="criterion_image_min_score" class="image not_blank" alt="minimum score" title="Students must get at least a {{{{ min_score }}}} on this item before the module is considered complete" src="{img_min_score}" /><img id="criterion_image_must_view" class="image not_blank" alt="must view" title="Students must view this item before the module is considered complete" src="{img_must_view}" /><img id="criterion_image_must_submit" class="image not_blank" alt="must submit" title="Students must submit this assignment before the module is considered complete" src="{img_must_submit}" /><img id="criterion_image_must_contribute" class="image not_blank" alt="must contribute" title="Students must contribute to this item before the module is considered complete" src="{img_must_submit}" /><img id="criterion_image_blank" class="image" alt="" src="{img_blank}" /></div>"##
-    );
+    for (kind, image, alt, title) in [
+        ("min_score", img_min_score.as_str(), "minimum score", "Students must get at least a %{min_score} on this item before the module is considered complete"),
+        ("must_view", &img_must_view, "must view", "Students must view this item before the module is considered complete"),
+        ("must_submit", &img_must_submit, "must submit", "Students must submit this assignment before the module is considered complete"),
+        ("must_contribute", &img_must_submit, "must contribute", "Students must contribute to this item before the module is considered complete"),
+    ] {
+        let alt = keyed(locale, &format!("context_modules.content_next.images.alt.{kind}"), alt);
+        let title = keyed(locale, &format!("context_modules.content_next.images.title.{kind}"), title)
+            .replace("%{min_score}", "{{ min_score }}");
+        let _ = write!(html, r#"<img id="criterion_image_{kind}" class="image not_blank" alt="{alt}" title="{title}" src="{image}" />"#);
+    }
+    let _ = write!(html, r#"<img id="criterion_image_blank" class="image" alt="" src="{img_blank}" /></div>"#);
     let uid_str = fc.me.map(|u| u.to_string()).unwrap_or_default();
     let _ = write!(
         html,
