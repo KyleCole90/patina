@@ -141,6 +141,7 @@ pub fn routes() -> Router<AppState> {
             "/accounts/{account_id}/sub_accounts",
             ported(get(pages::sub_accounts).post(accounts_api::create_sub_account_web)),
         )
+        .route("/accounts/{account_id}/sub_accounts.json", ported(get(pages::sub_accounts)))
         .route(
             "/accounts/{account_id}/sub_accounts/{id}",
             ported(

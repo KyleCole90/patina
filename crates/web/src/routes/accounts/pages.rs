@@ -774,8 +774,28 @@ async fn users_term_json(req: Req, account_raw: String, headers: axum::http::Hea
 
 /// `SubAccountsController#index` (`GET /accounts/:account_id/sub_accounts`).
 async fn sub_accounts_page(mut req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    if req.params.has("term") || req.params.value("account").is_some() {
-        return Err(Fallback("sub_accounts#index query search"));
+    use crate::api::params::Param;
+    // `get_context`'s `params.dig(:account, :event)`, before `@context`
+    if let Err(e) = super::account_param_dig(&req.params) {
+        crate::after_write::note_no_context();
+        return Err(e);
+    }
+    // `@query = (params[:account] && params[:account][:name]) || params[:term]`
+    let name = match req.params.value("account") {
+        Some(Param::Hash(h)) => h.get("name").filter(|v| !matches!(v, Param::Null)),
+        _ => None,
+    };
+    let query = match name.or_else(|| req.params.value("term").filter(|v| !matches!(v, Param::Null))) {
+        None => None,
+        Some(Param::Str(q)) => Some(q.clone()),
+        Some(_) => return Err(Fallback("sub_accounts#index non-string query")),
+    };
+    // `respond_to` answers JSON only for a search
+    let json_request = req.path.ends_with(".json")
+        || (!req.html_format
+            && headers.get("accept").and_then(|v| v.to_str().ok()).is_some_and(|a| a.starts_with("application/json")));
+    if (!req.html_format || req.path.ends_with(".json")) && !(json_request && query.is_some()) {
+        return Err(Fallback("non-HTML format"));
     }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
@@ -783,9 +803,54 @@ async fn sub_accounts_page(mut req: Req, account_raw: String, headers: axum::htt
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, &["manage_account_settings"]).await?;
-    if !ctx.can("manage_account_settings") {
+    // a term search accepts `:manage_courses_admin` instead (the course
+    // settings page queries sub-accounts)
+    let right = if req.params.has("term") { "manage_courses_admin" } else { "manage_account_settings" };
+    let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, &[right]).await?;
+    if !ctx.can(right) {
+        if query.is_some() {
+            // `index` renders the 401, then renders its search again
+            return Err(Fallback("sub_accounts#index unauthorized search"));
+        }
         return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
+    }
+    if let Some(query) = query {
+        let pool = req.ctx.app.db.default_pool();
+        let pattern = canvas_db::sis_jobs_rows::wildcard_pattern(&query, false, false);
+        let mut accounts = canvas_db::accounts_ext_rows::all_accounts_name_like(pool, account_id, &pattern, 100).await?;
+        let own = ctx.account.name.clone().unwrap_or_default();
+        if super::param_to_bool(req.params.value("include_self"))? && own.to_lowercase().contains(&query.to_lowercase()) {
+            accounts.push((account_id, own));
+        }
+        let mut keyed = Vec::with_capacity(accounts.len());
+        for (id, name) in accounts {
+            let key = canvas_core::icu_collation::collation_key(&name).ok_or(Fallback("sub_accounts#index collation key"))?;
+            keyed.push((key, id, name));
+        }
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        let base = req.base_url();
+        if !json_request {
+            if let [(_, id, _)] = keyed.as_slice() {
+                let mut res = super::super::modules::redirect_302(&format!("{base}/accounts/{id}"), true)?;
+                // `set_response_headers`' CSP on a redirect
+                let host = super::super::modules::default_host(&req.ctx).unwrap_or_default();
+                if let Ok(v) = axum::http::HeaderValue::from_str(&format!("frame-ancestors 'self' {host};")) {
+                    res.headers_mut().insert("content-security-policy", v);
+                }
+                return Ok(res);
+            }
+        } else {
+            let body: Vec<Value> = keyed
+                .into_iter()
+                .map(|(_, id, name)| json!({ "label": name, "url": format!("{base}/accounts/{id}"), "id": id }))
+                .collect();
+            let mut res = crate::api::json::Encoding::from_headers(&headers).render(axum::http::StatusCode::OK, Value::Array(body));
+            // `cache_buster` (`set_no_cache_headers`)
+            let h = res.headers_mut();
+            h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+            h.insert(axum::http::header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+            return Ok(res);
+        }
     }
     let l = shell.locale.as_str();
     let title = crate::i18n::t(l, "sub_accounts.index.titles.sub_accounts", "Sub-Accounts", &[]);

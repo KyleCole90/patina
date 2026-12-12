@@ -2005,3 +2005,23 @@ UNION
     .await?;
     Ok((count, rows.into_iter().map(|r| (r.0, r.2)).collect()))
 }
+
+/// `account.all_accounts.active.name_like(query).limit(limit)`: accounts
+/// whose `root_account_id` is `account_id`, in `all_accounts`' `name` order.
+pub async fn all_accounts_name_like(
+    pool: &PgPool,
+    account_id: i64,
+    pattern: &str,
+    limit: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name FROM public.accounts
+         WHERE root_account_id = $1 AND workflow_state <> 'deleted' AND LOWER(accounts.name) LIKE $2
+         ORDER BY name LIMIT $3",
+    )
+    .bind(account_id)
+    .bind(pattern)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}

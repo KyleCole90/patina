@@ -219,5 +219,31 @@ def sub_create(s):
     ]
 
 
-SETS = {"sub_create": sub_create, "confirm": confirm, "horizon": horizon, "feeds": feeds, "users_term": users_term, "csp": csp, "progress": progress, "flags": flags,
+def sub_search(s):
+    root, sub = s["root"], s["sub"]
+    j = "application/json"
+    p = f"/accounts/{root}/sub_accounts"
+    return [
+        Case("search sub json", p + "?term=sub", who="admin", accept=j),
+        Case("search SUB json", p + "?term=SUB", who="admin", accept=j),
+        Case("search .json", p + ".json?term=k5", who="admin", accept="*/*"),
+        Case("search none json", p + "?term=zzz", who="admin", accept=j),
+        Case("search empty json", p + "?term=", who="admin", accept=j),
+        Case("search percent json", p + "?term=%25", who="admin", accept=j),
+        Case("search include_self json", p + "?term=o&include_self=1", who="admin", accept=j),
+        Case("search account name json", p + "?account[name]=one", who="admin", accept=j),
+        Case("search account name over term", p + "?account[name]=k5&term=one", who="admin", accept=j),
+        Case("search one html", p + "?term=k5", who="admin", accept=HTML),
+        Case("search many html", p + "?term=sub", who="admin", accept=HTML),
+        Case("search none html", p + "?term=zzz", who="admin", accept=HTML),
+        Case("search sub context json", f"/accounts/{sub}/sub_accounts?term=o", who="admin", accept=j),
+        Case("search teacher json", p + "?term=sub", who="teacher", accept=j),
+        Case("search logged out json", p + "?term=sub", accept=j),
+        Case("search account string", p + "?account=x", who="admin", accept=HTML),
+        Case("search term list", p + "?term[]=x", who="admin", accept=j),
+        Case("index html", p, who="admin", accept=HTML),
+    ]
+
+
+SETS = {"sub_search": sub_search, "sub_create": sub_create, "confirm": confirm, "horizon": horizon, "feeds": feeds, "users_term": users_term, "csp": csp, "progress": progress, "flags": flags,
         "accounts_api": accounts_api, "branding": branding}
