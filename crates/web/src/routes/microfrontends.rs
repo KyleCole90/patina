@@ -10,8 +10,7 @@ use axum::routing::get;
 use canvas_core::id::IDS_PER_SHARD;
 use serde_json::json;
 
-use super::auth::crypto::random_bytes;
-use super::auth::session_cookie::{SessionHash, SessionVal, hash_get};
+use super::auth::session_cookie::{SessionHash, SessionVal};
 use super::ported;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
@@ -31,13 +30,13 @@ pub fn routes() -> Router<AppState> {
 
 async fn create(State(app): State<AppState>, req: Request) -> Response {
     let headers = req.headers().clone();
-    api::serve(app, req, move |call| async move { create_action(call, headers).await }).await
+    api::serve_json(app, req, move |call| async move { create_action(call, headers).await }).await
 }
 
 async fn destroy(State(app): State<AppState>, req: Request) -> Response {
     let headers = req.headers().clone();
     let delete = req.method() == axum::http::Method::DELETE;
-    api::serve(app, req, move |call| async move { destroy_action(call, headers, delete).await }).await
+    api::serve_json(app, req, move |call| async move { destroy_action(call, headers, delete).await }).await
 }
 
 /// `validate_environment`: `not_found` unless the Setting is "true".
@@ -72,6 +71,54 @@ fn parse_url_host(url: &str) -> ParsedUrl<'_> {
     ParsedUrl::Host(host)
 }
 
+/// `params[:override].each { |app, assets_url| ... }` over a hash, or
+/// over a list (each item a `[app, url]` pair or an `app` with no url).
+fn override_pairs(over: &Param) -> Option<Vec<(Param, Param)>> {
+    match over {
+        Param::Hash(h) => Some(h.iter().map(|(k, v)| (Param::Str(k.clone()), v.clone())).collect()),
+        Param::List(items) => Some(
+            items
+                .iter()
+                .map(|item| match item {
+                    Param::List(pair) => (
+                        pair.first().cloned().unwrap_or(Param::Null),
+                        pair.get(1).cloned().unwrap_or(Param::Null),
+                    ),
+                    other => (other.clone(), Param::Null),
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// `value.blank?` of a param (`false.blank?` too).
+fn blank(p: &Param) -> bool {
+    p.blank() || matches!(p, Param::Bool(false))
+}
+
+/// `"#{app}"`: Ruby's `to_s` of a param (an Array's or a Hash's `inspect`).
+fn ruby_to_s(p: &Param) -> String {
+    match p {
+        Param::Str(s) => s.clone(),
+        other => inspect(other),
+    }
+}
+
+fn inspect(p: &Param) -> String {
+    match p {
+        Param::Null => "nil".into(),
+        Param::Bool(b) => b.to_string(),
+        Param::Num(n) => n.clone(),
+        Param::Str(s) => format!("{s:?}"),
+        Param::List(l) => format!("[{}]", l.iter().map(inspect).collect::<Vec<_>>().join(", ")),
+        Param::Hash(h) => format!(
+            "{{{}}}",
+            h.iter().map(|(k, v)| format!("{k:?} => {}", inspect(v))).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
 async fn create_action(call: Call, headers: HeaderMap) -> Outcome {
     // `ApplicationController`'s `require_user` refuses anyone else first
     if call.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
@@ -80,57 +127,60 @@ async fn create_action(call: Call, headers: HeaderMap) -> Outcome {
     if !enabled(&call).await? {
         return Ok(call.error(ApiError::NotFound));
     }
-    // `validate_params!`: a hash of supported apps to allowed-host URLs
-    let Some(Param::Hash(over)) = call.params.value("override") else {
+    // `validate_params!`: anything `each` takes, of supported apps to allowed-host URLs
+    let Some(pairs) = call.params.value("override").and_then(override_pairs) else {
         return Ok(unprocessable(&call, "override parameter must be a hash".into()));
     };
     let mut sets = vec![];
-    for (app, url) in over {
-        let url_str = match url {
-            Param::Str(s) => s.as_str(),
-            Param::Null | Param::Bool(false) => continue,
-            _ => return Err(Fallback("microfrontends override param shape")),
-        };
-        if url_str.trim().is_empty() {
+    for (app, url) in &pairs {
+        if blank(url) {
             continue;
         }
-        if !SUPPORTED_APPS.contains(&app.as_str()) {
+        let app_name = ruby_to_s(app);
+        if !matches!(app, Param::Str(a) if SUPPORTED_APPS.contains(&a.as_str())) {
             return Ok(unprocessable(
                 &call,
-                format!("app '{app}' must be one of: {}", SUPPORTED_APPS.join(", ")),
+                format!("app '{app_name}' must be one of: {}", SUPPORTED_APPS.join(", ")),
             ));
         }
-        match parse_url_host(url_str) {
-            ParsedUrl::Host(h) if ALLOWED_HOSTS.contains(&h) => sets.push((app.clone(), url_str.to_string())),
+        // `URI.parse` raises `InvalidURIError` on anything without `to_str`
+        let parsed = match url {
+            Param::Str(s) => parse_url_host(s),
+            _ => ParsedUrl::Invalid,
+        };
+        match parsed {
+            ParsedUrl::Host(h) if ALLOWED_HOSTS.contains(&h) => {
+                let Param::Str(u) = url else { unreachable!("only a string parses to a host") };
+                sets.push((app_name, u.clone()));
+            }
             ParsedUrl::Host(_) | ParsedUrl::NoHost => {
                 return Ok(unprocessable(
                     &call,
-                    format!("assets_url host for '{app}' must be one of: {}", ALLOWED_HOSTS.join(", ")),
+                    format!("assets_url host for '{app_name}' must be one of: {}", ALLOWED_HOSTS.join(", ")),
                 ));
             }
             ParsedUrl::Invalid => {
-                return Ok(unprocessable(
-                    &call,
-                    format!("assets_url for '{app}' must be a valid URL"),
-                ));
+                return Ok(unprocessable(&call, format!("assets_url for '{app_name}' must be a valid URL")));
             }
         }
     }
     let (mut session, before) = load(&call, &headers).await?;
-    // `@session[SESSION_KEY] ||= {}` then `[app] = assets_url`
-    let mut entries = match hash_get(&SessionVal::Hash(session.entries.clone(), None), SESSION_KEY) {
-        Some(SessionVal::Hash(e, None)) => e.clone(),
-        Some(_) => return Err(Fallback("microfrontends override session shape")),
-        None => vec![],
-    };
-    for (app, url) in &sets {
-        let v = SessionVal::str_utf8(url);
-        match entries.iter_mut().find(|(k, _)| matches!(k, SessionVal::Str(s, _) if s == app.as_bytes())) {
-            Some(e) => e.1 = v,
-            None => entries.push((SessionVal::str_utf8(app), v)),
+    if !sets.is_empty() {
+        // `@session[SESSION_KEY] ||= {}` then `[app] = assets_url`; only this
+        // service writes the key, always a Hash
+        let (mut entries, default) = match session.get(SESSION_KEY) {
+            Some(SessionVal::Hash(e, d)) => (e.clone(), d.clone()),
+            _ => (vec![], None),
+        };
+        for (app, url) in &sets {
+            let v = SessionVal::str_utf8(url);
+            match entries.iter_mut().find(|(k, _)| matches!(k, SessionVal::Str(s, _) if s == app.as_bytes())) {
+                Some(e) => e.1 = v,
+                None => entries.push((SessionVal::str_utf8(app), v)),
+            }
         }
+        session.set(SESSION_KEY, SessionVal::Hash(entries, default));
     }
-    session.set(SESSION_KEY, SessionVal::Hash(entries, None));
     respond(&call, session, before, &format!("{}/", call.origin))
 }
 
@@ -152,23 +202,14 @@ async fn destroy_action(call: Call, headers: HeaderMap, delete: bool) -> Outcome
     respond(&call, session, before, &to)
 }
 
-/// The request's session, or the one `CookieStore#load_session` starts
-/// (`session_id`), with `load_user`'s `session[:user_id] = @current_user.global_id`.
-/// A flash would be rewritten by `redirect_to`'s `flash.keep`, so it stays with Rails.
-/// Also returns the entries as the request sent them (`None` for a new session).
-async fn load(call: &Call, headers: &HeaderMap) -> Result<(SessionHash, Option<Vec<(SessionVal, SessionVal)>>), Fallback> {
-    let key = &call.ctx.app.cookie_key;
-    let now = call.ctx.clock.now().timestamp();
-    let mut session = SessionHash::from_headers_with_expiry(key, headers, now, call.ctx.session_expire_after);
-    if session.get("flash").is_some() {
-        return Err(Fallback("microfrontends override session flash"));
-    }
-    if session.entries.is_empty() && headers.get_all(header::COOKIE).iter().any(|v| v.to_str().is_ok_and(|v| v.contains(crate::session::COOKIE))) {
-        // a cookie the store rejected (expired or unreadable): Rails resets it
-        return Err(Fallback("microfrontends override unreadable session"));
-    }
-    let before = (!session.entries.is_empty()).then(|| session.entries.clone());
-    session.ensure_session_id();
+/// The request's session as the store loaded it (a cookie it rejects,
+/// expired or unreadable, loads as an empty session with the request's
+/// fresh id), with `load_user`'s `session[:user_id] = @current_user.global_id`,
+/// and the entries as the request sent them (`None` for a new session).
+async fn load(call: &Call, _headers: &HeaderMap) -> Result<(SessionHash, Option<Vec<(SessionVal, SessionVal)>>), Fallback> {
+    let had_cookie = call.ctx.session.is_some();
+    let mut session = SessionHash::from_ctx(&call.ctx);
+    let before = had_cookie.then(|| session.entries.clone());
     if let Some(login) = &call.ctx.login {
         let shard = canvas_db::default_shard_id(call.ctx.app.db.default_pool()).await?;
         session.set_i64("user_id", shard * IDS_PER_SHARD + login.user.id);
@@ -176,21 +217,19 @@ async fn load(call: &Call, headers: &HeaderMap) -> Result<(SessionHash, Option<V
     Ok((session, before))
 }
 
-/// `redirect_to`, with the session cookie, `RequestContext::Session`'s
-/// `log_session_id` and the `_csrf_token` every response carries. The store
-/// writes no session cookie when the hash is unchanged (`session_changed?`).
+/// `redirect_to` (with its `flash.keep`), the session cookie when changed
+/// (`session_changed?`) and the `_csrf_token` every response carries; the
+/// `request_context` layer sends `log_session_id`.
 fn respond(call: &Call, mut session: SessionHash, before: Option<Vec<(SessionVal, SessionVal)>>, to: &str) -> Outcome {
     let key = &call.ctx.app.cookie_key;
     let now = call.ctx.clock.now().timestamp();
-    let sid = session.ensure_session_id();
+    session.flash_keep();
     let mut res = crate::redirect::found(to);
     let h = res.headers_mut();
     if before.as_ref() != Some(&session.entries) {
         h.append(header::SET_COOKIE, session.to_set_cookie(key, now));
     }
-    let log = HeaderValue::from_str(&crate::session::log_session_id_cookie(&sid)).map_err(|_| Fallback("session cookie"))?;
-    h.append(header::SET_COOKIE, log);
-    let masked = canvas_core::csrf::mask(&call.ctx.csrf.token, random_bytes::<{ canvas_core::csrf::TOKEN_LEN }>());
-    h.append(header::SET_COOKIE, HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).map_err(|_| Fallback("csrf cookie"))?);
+    let masked = crate::session::masked_csrf_token(&call.ctx.csrf.token);
+    h.append(header::SET_COOKIE, HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).expect("url-encoded token"));
     Ok(res)
 }
