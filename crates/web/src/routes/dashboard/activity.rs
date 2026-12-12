@@ -214,9 +214,6 @@ pub(crate) async fn render_activity_stream(
     // the course and group endpoints pass only `contexts:`; the filters are
     // `UsersController#activity_stream`'s
     let user_endpoint = context.is_none();
-    if user_endpoint && call.params.get("submission_user_id").is_some() {
-        return Err(Fallback("activity_stream submission_user_id filter"));
-    }
 
     // Parse context_code if user-level endpoint received one; unknown/invalid codes resolve to nil in Rails
     let parsed_ctx_owner: Option<(String, i64)>;
@@ -295,6 +292,17 @@ pub(crate) async fn render_activity_stream(
     }
     let offset = (current - 1).saturating_mul(per_page as i128).min(i64::MAX as i128) as i64;
 
+    // A scalar Submission joins submissions before pagination. For an
+    // array Rails uses a left join until the user predicate is present.
+    let submission_filter = if asset_types.as_ref().is_some_and(|types| types.iter().any(|s| s == "Submission")) {
+        match call.params.get("submission_user_id") {
+            Some(raw) => Some(Some(super::parse_local_id(raw)?)),
+            None if call.params.get("asset_type") == Some("Submission") => Some(None),
+            None => None,
+        }
+    } else {
+        None
+    };
     let notif_ref = notif_cats.as_ref().map(|(v, n)| (v.as_slice(), *n));
     let (total, raw_rows) = db::visible_stream_items_page(
         pool,
@@ -302,11 +310,20 @@ pub(crate) async fn render_activity_stream(
         eff_context,
         active_courses.as_deref(),
         asset_types.as_deref(),
+        submission_filter,
         notif_ref,
         per_page as i64,
         offset,
     )
     .await?;
+
+    let page = Page {
+        current,
+        per_page,
+        total,
+    };
+    let link = page.link_header(paginate_base, &call.params);
+    crate::after_write::note_link(&link);
 
     // Drop dangling stream_item_instances (where LEFT JOIN stream_items returned NULL)
     let rows: Vec<db::StreamItemPageRow> = raw_rows
@@ -325,7 +342,7 @@ pub(crate) async fn render_activity_stream(
     for r in &rows {
         let at = r.asset_type.as_deref().unwrap_or("");
         if at == "Submission" {
-            sub_ids.push(r.asset_id.ok_or(Fallback("activity_stream submission asset_id"))?);
+            sub_ids.push(r.asset_id.ok_or_else(|| Fallback::nil_method("assignment"))?);
         }
         let raw_yaml = r.data.as_deref().ok_or(Fallback("activity_stream empty data"))?;
         let yv = crate::api::raised::yaml(raw_yaml)?;
@@ -565,7 +582,7 @@ pub(crate) async fn render_activity_stream(
                 h.insert("root_discussion_entries".into(), Value::Array(entries_json));
             }
             "Submission" => {
-                let sid = r.asset_id.ok_or(Fallback("activity_stream submission asset_id"))?;
+                let sid = r.asset_id.ok_or_else(|| Fallback::nil_method("assignment"))?;
                 let Some(Value::Object(mut json)) = sub_json.get(&sid).cloned() else {
                     return Err(Fallback("activity_stream submission not rendered"));
                 };
@@ -680,12 +697,10 @@ pub(crate) async fn render_activity_stream(
                 }
             }
             _ if at.contains("AssessmentRequest") => {
-                let Some(aid) = r.asset_id else {
-                    return Err(Fallback("activity_stream ar asset_id"));
-                };
-                let Some(info) = ar_info.get(&aid) else {
-                    return Err(Fallback("activity_stream ar missing info"));
-                };
+                // assessment_request.asset.assignment when the referenced
+                // submission has disappeared since the stream was built.
+                let info = r.asset_id.and_then(|aid| ar_info.get(&aid))
+                    .ok_or_else(|| Fallback::nil_method("assignment"))?;
                 h.insert("assessment_request_id".into(), json!(info.id));
                 h.insert(
                     "html_url".into(),
@@ -700,25 +715,32 @@ pub(crate) async fn render_activity_stream(
                 );
             }
             _ if at.contains("DiscussionEntry") => {
-                let Some(tid) = yv.get("discussion_topic_id").and_then(|v| v.as_i64()) else {
-                    return Err(Fallback("activity_stream de missing topic_id"));
+                // StreamItem#post_process reads require_initial_post before
+                // the entry's author or message is rendered.
+                let topic_id = yv.get("discussion_topic_id").ok_or_else(|| {
+                    Fallback::raised(
+                        "ActiveModel::MissingAttributeError",
+                        "missing attribute 'discussion_topic_id' for DiscussionEntry".into(),
+                    )
+                })?;
+                let (tid, tinfo) = topic_id.as_i64()
+                    .and_then(|tid| de_topics.get(&tid).map(|info| (tid, info)))
+                    .ok_or_else(|| Fallback::nil_method("require_initial_post"))?;
+                let author = yv.get("user_id").and_then(|v| v.as_i64()).unwrap_or(me);
+                let anonymous = match tinfo.anonymous_state.as_deref() {
+                    Some("full_anonymity") => true,
+                    Some("partial_anonymity") => yv.get("is_anonymous_author")
+                        .and_then(|v| v.as_bool()).unwrap_or(false),
+                    _ => false,
                 };
-                let Some(tinfo) = de_topics.get(&tid) else {
-                    return Err(Fallback("activity_stream de missing topic"));
+                let author_name = if anonymous {
+                    Some(canvas_db::notify_store::anonymous_entry_author_name(
+                        pool, tid, tinfo.course_id, author,
+                    ).await?)
+                } else {
+                    de_users.get(&author).cloned()
+                        .or_else(|| yv.get("user_short_name").and_then(|v| v.as_str()).map(str::to_string))
                 };
-                if tinfo
-                    .anonymous_state
-                    .as_deref()
-                    .is_some_and(|s| !s.is_empty() && s != "off")
-                {
-                    return Err(Fallback("activity_stream de anonymous topic"));
-                }
-                let author_name = yv
-                    .get("user_id")
-                    .and_then(|v| v.as_i64())
-                    .and_then(|uid| de_users.get(&uid))
-                    .cloned()
-                    .or_else(|| yv.get("user_short_name").and_then(|v| v.as_str()).map(str::to_string));
                 let mut emsg = yaml_str_or_null(yv.get("message"));
                 if tinfo.require_initial_post.unwrap_or(false) {
                     if let Some(allowed_ids) = yv.get("user_ids_that_can_see_responses").and_then(|v| v.as_array()) {
@@ -730,18 +752,12 @@ pub(crate) async fn render_activity_stream(
                 h.insert("author_name".into(), json!(author_name));
                 h.insert("message".into(), emsg);
             }
-            _ => return Err(Fallback("activity_stream unknown asset_type")),
+            _ => return Err(Fallback::raised("RuntimeError", format!("Unexpected stream item type: {at}"))),
         }
 
         out.push(Value::Object(h));
     }
 
-    let page = Page {
-        current,
-        per_page,
-        total,
-    };
-    let link = page.link_header(paginate_base, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
@@ -1503,12 +1519,11 @@ async fn render_todo_items_with(
     }
     // `MergeProxy#execute_pager`: collections up to the bookmark's resume after its
     // leaf, later ones at it
-    let effective_bm = current_bm.as_ref().filter(|bm| LABELS.contains(&bm.label.as_str()));
-    if let Some(bm) = effective_bm {
-        let bm_idx = LABELS.iter().position(|&l| l == bm.label).expect("label");
+    if let Some(bm) = &current_bm && let Some((time, key)) = &bm.leaf {
+        let start = LABELS.iter().position(|&l| l == bm.label);
         keyed.retain(|(idx, dt, id, _)| {
-            let ord = super::planner::cmp_leaf(dt.as_deref(), *id, bm.dt.as_deref(), bm.id, false);
-            if *idx <= bm_idx { ord == std::cmp::Ordering::Greater } else { ord != std::cmp::Ordering::Less }
+            let ord = super::planner::cmp_leaf(dt.as_deref(), *id, time.as_deref(), *key, false);
+            ord.is_gt() || (ord.is_eq() && start.is_some_and(|i| *idx > i))
         });
     }
     keyed.sort_by(|a, b| {
@@ -1516,14 +1531,7 @@ async fn render_todo_items_with(
     });
     let has_more = keyed.len() > per_page;
     keyed.truncate(per_page);
-    let current_page = match effective_bm {
-        None => "first".to_string(),
-        Some(bm) => {
-            let dt_val = bm.dt.clone().map_or(Value::Null, Value::String);
-            let json_str = serde_json::to_string(&json!([bm.label, [dt_val, bm.id]])).expect("json");
-            format!("bookmark:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json_str.as_bytes()))
-        }
-    };
+    let current_page = current_bm.as_ref().map_or("first", |bm| bm.page.as_str());
     let next_page = if has_more {
         keyed.last().map(|(idx, dt, id, _)| {
             let dt_val = dt.clone().map_or(Value::Null, Value::String);
@@ -1533,7 +1541,7 @@ async fn render_todo_items_with(
     } else {
         None
     };
-    let link = super::planner::build_planner_link(base_url, &call.params, &current_page, next_page.as_deref(), per_page);
+    let link = super::planner::build_planner_link(base_url, &call.params, current_page, next_page.as_deref(), per_page);
     let rendered: Vec<Value> = keyed.into_iter().map(|(_, _, _, v)| v).collect();
     Ok(api::with_link(call.json(Value::Array(rendered)), &link))
 }
@@ -1721,6 +1729,37 @@ pub async fn upcoming_events(State(app): State<AppState>, req: Request) -> Respo
     api::serve(app, req, upcoming_events_action).await
 }
 
+/// User#select_upcoming_assignments followed by #upcoming_events' sort.
+/// A manager can see an assignment if any due date is in range, but
+/// the first visible date determines its position in the merged list.
+pub(super) fn upcoming_due(
+    av: &AssignmentView<'_>,
+    a: &canvas_db::serializer_assignment_rows::Assignment,
+    me: i64,
+    now: NaiveDateTime,
+    end_at: NaiveDateTime,
+) -> Result<Option<NaiveDateTime>, Fallback> {
+    let p = av.view.p;
+    let in_range = |due: &NaiveDateTime| *due >= now && *due <= end_at;
+    let overrides = av.rows.overrides.iter()
+        .any(|o| o.assignment_id == Some(a.id) && o.workflow_state == "active");
+    if !overrides {
+        return Ok(a.due_at.filter(in_range));
+    }
+    if p.facts.courses.get(&CourseId(a.context_id)).is_some_and(|c| {
+        ["manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete"]
+            .iter()
+            .any(|r| p.grants(c, Some(UserId(me)), r))
+    }) {
+        let dates = av.visible_due_dates(a).map_err(Fallback::from)?;
+        if dates.iter().flatten().any(in_range) {
+            return Ok(dates.into_iter().flatten().next());
+        }
+        return Ok(None);
+    }
+    Ok(av.overridden_dates_for(a, Some(me)).2.filter(in_range))
+}
+
 async fn upcoming_events_action(call: Call) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(id) => id,
@@ -1767,17 +1806,11 @@ async fn upcoming_events_action(call: Call) -> Outcome {
     }
     cal_events.truncate(20);
 
-    // Upcoming assignments (check if sub-assignments or peer-review sub-assignments exist)
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let cp_cids = checkpoint_enabled_courses(&call, site_admin, &course_ids).await?;
-    if !cp_cids.is_empty()
-        && !db::upcoming_assignment_ids(pool, &cp_cids, now, end_at, "SubAssignment")
-            .await?
-            .is_empty()
-    {
-        return Err(Fallback("upcoming_events sub_assignments"));
-    }
-    let asg_ids = db::upcoming_assignment_ids(pool, &course_ids, now, end_at, "Assignment").await?;
+    let checkpoints = db::upcoming_assignment_ids(pool, &cp_cids, now, end_at, "SubAssignment").await?;
+    let mut asg_ids = db::upcoming_assignment_ids(pool, &course_ids, now, end_at, "Assignment").await?;
+    asg_ids.extend_from_slice(&checkpoints);
 
     if cal_events.is_empty() && asg_ids.is_empty() {
         return Ok(call.json(json!([])));
@@ -1799,8 +1832,17 @@ async fn upcoming_events_action(call: Call) -> Outcome {
     let mut pr_courses: HashSet<i64> = HashSet::new();
 
     if !asg_ids.is_empty() {
+        // sub_assignment_event_json embeds the parent but the parent
+        // itself need not have a due date in the selected week.
+        let mut assignments = asg_ids.clone();
+        if !checkpoints.is_empty() {
+            let subs = canvas_db::serializer_assignment_rows::assignments(pool, &checkpoints).await?;
+            assignments.extend(subs.iter().filter_map(|sub| sub.parent_assignment_id));
+            assignments.sort_unstable();
+            assignments.dedup();
+        }
         let need = AssignmentNeed {
-            assignments: asg_ids.clone(),
+            assignments,
             viewer: Some(me),
             include_needs_grading: true,
             ..AssignmentNeed::default()
@@ -1835,23 +1877,12 @@ async fn upcoming_events_action(call: Call) -> Outcome {
                     if !course_set.contains(&a.context_id) {
                         continue;
                     }
-                    // If assignment has active overrides, fall back to Rails for exact `overridden_for` + `dates_hash_visible_to`
-                    let has_ovs = rows
-                        .overrides
-                        .iter()
-                        .any(|o| o.assignment_id == Some(aid) && o.workflow_state == "active");
-                    if has_ovs {
-                        return Err(Fallback("upcoming_events overridden assignment"));
-                    }
                     if !av.assignment_visible_to_user(a, Some(me)) {
                         continue;
                     }
-                    let Some(due) = a.due_at else {
+                    let Some(due) = upcoming_due(&av, a, me, now, end_at)? else {
                         continue;
                     };
-                    if due < now || due > end_at {
-                        continue;
-                    }
                     picked.push((aid, Some(due), a.title.clone().unwrap_or_default()));
                 }
                 Ok::<_, Fallback>(picked)
@@ -2004,19 +2035,23 @@ async fn upcoming_events_action(call: Call) -> Outcome {
                 let mut map = HashMap::new();
                 for &aid in &chosen_aids {
                     let a = &rows.assignments[&aid];
-                    let val = build_assignment_event_json(
-                        &av,
-                        a,
-                        &[],
-                        courses_map.get(&a.context_id),
-                        &nicknames,
-                        None,
-                        None,
-                        pr_courses.contains(&a.context_id),
-                        &[],
-                        &call.origin,
-                        Some(&asg_rewritten_descs),
-                    )?;
+                    let overrides = av.overrides_for_viewer(aid, me).unwrap_or_default();
+                    let applied: Vec<_> = overrides.into_iter().take_while(|o| !o.unassign_item).collect();
+                    let mut effective = crate::routes::calendar::assignments_cal::apply_overrides_to_assignment(a, &applied);
+                    (effective.unlock_at, effective.lock_at, effective.due_at) = av.overridden_dates_for(a, Some(me));
+                    let applied: Vec<_> = applied.into_iter().cloned().collect();
+                    let course = courses_map.get(&a.context_id);
+                    let val = if a.kind == "SubAssignment" {
+                        crate::routes::calendar::assignments_cal::build_sub_assignment_event_json(
+                            &av, &effective, &applied, course, &nicknames, None, None, &[],
+                            &call.origin, Some(&asg_rewritten_descs),
+                        )?
+                    } else {
+                        build_assignment_event_json(
+                            &av, &effective, &applied, course, &nicknames, None, None,
+                            pr_courses.contains(&a.context_id), &[], &call.origin, Some(&asg_rewritten_descs),
+                        )?
+                    };
                     map.insert(aid, val);
                 }
                 Ok::<_, Fallback>(map)

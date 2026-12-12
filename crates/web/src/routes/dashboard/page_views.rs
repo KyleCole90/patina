@@ -112,34 +112,9 @@ pub async fn user_dashboard(State(app): State<AppState>, req: Request) -> Respon
 }
 
 async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers: axum::http::HeaderMap) -> Outcome {
-    // Allow clean `GET /`, `/?login_success=1` (when pseudonym present), and
-    // `/?registration_success=1` (when user is not `pre_registered`).
-    let mut has_reg_success = false;
-    if let Some((_, qs)) = req.fullpath.split_once('?') {
-        for pair in qs.split('&').filter(|s| !s.is_empty()) {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            match k {
-                "login_success" => {
-                    if v == "1"
-                        && req
-                            .ctx
-                            .login
-                            .as_ref()
-                            .and_then(|l| l.pseudonym.as_ref())
-                            .is_none()
-                    {
-                        return Err(Fallback("dashboard query params"));
-                    }
-                }
-                "registration_success" => {
-                    has_reg_success = true;
-                }
-                // `load_user`: `as_user_id` counts only on API requests
-                "become_user_id" | "as_user_id" => {}
-                _ => return Err(Fallback("dashboard query params")),
-            }
-        }
-    }
+    // user_dashboard does not whitelist query parameters. Only the
+    // registration callback and load_user consult them before rendering.
+    let has_reg_success = req.params.has("registration_success");
     if let Some(res) = crate::routes::users::become_user_redirect_at(
         &req.ctx,
         &req.params,
@@ -203,8 +178,6 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
         Value::Null
     };
 
-    // Check unported dashboard state: global announcements, pending invitations, conferences,
-    // athena_learning_agent_button, or custom colors / high contrast.
     let root_row = canvas_db::accounts_rows::find_account(pool, req.ctx.domain_root_account.id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
@@ -226,15 +199,6 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
     }
     let roles = shell.roles();
     let is_observer = roles.contains(&"observer");
-
-    // Check athena_learning_agent_button flag on root account.
-    if flag_env.feature_allowed(&root_target, "athena_learning_agent_button").await? {
-        return Err(Fallback("athena_learning_agent_button"));
-    }
-    // Check limited access for students (affects planner_enabled?)
-    if flag_env.feature_enabled(&root_target, "allow_limited_access_for_students").await? {
-        return Err(Fallback("allow_limited_access_for_students"));
-    }
 
     let mut custom_colors = read_pref_map(pool, me, &prefs_vec, "custom_colors").await?;
     if !custom_colors.is_empty() && shell.flag(Owner::User, "high_contrast") {
@@ -261,7 +225,8 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
         Some(v) => crate::api::raised::yaml_as_json(v)?,
     };
 
-    let planner_enabled = facts.has_student_enrollment || is_observer;
+    let planner_enabled = (facts.has_student_enrollment || is_observer)
+        && !crate::routes::calendar::user_in_limited_access_account(&req.ctx, me).await?;
     let show_planner = effective_view == "planner" || k5;
     let show_recent_activity = effective_view == "activity";
     let show_cards = effective_view == "cards";
@@ -367,6 +332,9 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
     let mut env = Map::new();
     env.insert("INCOMPLETE_REGISTRATION".into(), incomplete_reg);
     env.insert("USER_EMAIL".into(), json!(shell.email));
+    if let Some(config) = dashboard_learning_agent(&req.ctx, me, &flag_env).await? {
+        env.insert("ATHENA".into(), config);
+    }
     env.insert("K5_USER".into(), json!(k5));
     env.insert(
         "PREFERENCES".into(),
@@ -1000,6 +968,51 @@ fn sanitize_educator_config(mut config: Map<String, Value>) -> Value {
     Value::Object(config)
 }
 
+/// UsersController#load_dashboard_learning_agent_env. The private
+/// service settings are never forwarded to the client wholesale.
+async fn dashboard_learning_agent(
+    ctx: &crate::ctx::Ctx,
+    me: i64,
+    flags: &Env<'_>,
+) -> Result<Option<Value>, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let roots = canvas_db::graphql_people::associated_root_accounts_for_users(pool, &[me]).await?;
+    let mut allowed = false;
+    for &id in roots.get(&me).into_iter().flatten() {
+        let target = Target::account(flags, id).await?;
+        if flags.feature_allowed(&target, "athena_learning_agent_button").await? {
+            allowed = true;
+            break;
+        }
+    }
+    if !allowed {
+        return Ok(None);
+    }
+    for id in db::dashboard_student_courses(pool, me).await? {
+        let Some(course) = Target::load(flags, canvas_db::feature_flags::ContextRef::Course(id)).await? else {
+            continue;
+        };
+        if !flags.feature_enabled(&course, "athena_learning_agent_button").await? {
+            continue;
+        }
+        let raw = crate::dynamic_settings::find(None).tree("private")
+            .get_failsafe(Some(pool), ctx.app.test_mode, "athena.yml").await;
+        let settings = crate::api::raised::yaml(raw.as_deref().unwrap_or("{}"))?;
+        let key = settings.get("oauth_client_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+        let authenticated = match key {
+            Some(id) => db::dashboard_agent_authenticated(pool, me, id, ctx.clock.now_naive()).await?,
+            None => false,
+        };
+        return Ok(Some(json!({
+            "authenticated": authenticated,
+            "launch_domain": settings.get("launch_domain").and_then(Yaml::as_str),
+            "launch_path": settings.get("launch_path").and_then(Yaml::as_str),
+        })));
+    }
+    Ok(None)
+}
+
 /// Renders the Widget or Educator Dashboard (`UsersController#user_dashboard:410-475`)
 /// when `should_show_widget_dashboard?` is true; returns `Ok(None)` otherwise.
 async fn try_render_widget_or_educator_dashboard(
@@ -1036,12 +1049,6 @@ async fn try_render_widget_or_educator_dashboard(
     if !show_widget {
         return Ok(None);
     }
-    // `page::render` hands the flag-on layout to Rails; the allowed-but-off state would render
-    // here without that check, and no parity case covers it yet.
-    if !(shell.flag(Owner::Root, "widget_dashboard") || shell.flag(Owner::Root, "educator_dashboard")) {
-        return Err(Fallback("widget_dashboard allowed, not on"));
-    }
-
     let custom_colors = read_pref_map(pool, me, prefs_vec, "custom_colors").await?;
     let root_default_view = shell
         .root_settings
@@ -1878,12 +1885,6 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
     let subacct_picker = flag_env
         .feature_enabled(&root_target, "create_course_subaccount_picker")
         .await?;
-    if flag_env
-        .feature_enabled(&root_target, "allow_limited_access_for_students")
-        .await?
-    {
-        return Err(Fallback("dashboard_sidebar limited access"));
-    }
 
     let pseud_id = if target_user == me {
         call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref().map(|p| p.id))
@@ -1891,15 +1892,16 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         None
     };
     let facts = db::dashboard_html_facts(pool, target_user, pseud_id).await?;
-    // `planner_enabled?`: the current user's student enrollment or observer
-    // role (limited access already went to Rails)
+    // ApplicationHelper#planner_enabled? checks the signed-in user,
+    // including when the sidebar is for an observed student.
     let me_student = if target_user == me {
         facts.has_student_enrollment
     } else {
         canvas_db::courses_rows::user_has_student_enrollment(pool, me).await?
     };
-    let planner_enabled = me_student
-        || crate::routes::chrome::user_roles(pool, me, root_id, site_admin).await?.contains(&"observer");
+    let planner_enabled = (me_student
+        || crate::routes::chrome::user_roles(pool, me, root_id, site_admin).await?.contains(&"observer"))
+        && !crate::routes::calendar::user_in_limited_access_account(&call.ctx, me).await?;
     let render_student_todo = if render_both {
         facts.has_student_enrollment
     } else {
@@ -1915,22 +1917,25 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
     let teacher_todo_and_coming_up_html: Option<String> = if render_teacher_todo {
         let now = call.ctx.clock.now_naive();
         let end_at = now + Duration::days(7);
-        let cids = match obs_course_ids {
-            Some(ref cids) => cids.clone(),
-            None => db::participating_course_ids(pool, target_user).await?,
-        };
-        let has_any = db::has_any_upcoming_or_todo_for_sidebar(pool, target_user, &cids, now, end_at).await?;
-        if !has_any {
+        // UsersController only prepares upcoming events for non-students
+        // and mixed enrollments viewing their own sidebar. Limited access
+        // can expose the teacher list to a student without upcoming events.
+        let cids = db::participating_course_ids(pool, me).await?;
+        let prepare_upcoming = target_user == me
+            && (!facts.has_student_enrollment || facts.has_non_student_enrollment);
+        let has_any = db::has_any_upcoming_or_todo_for_sidebar(pool, me, &cids, now, end_at).await?;
+        let empty_upcoming = || {
             let cal_url = format!("{}/calendar", call.origin);
-            Some(format!(
+            format!(
                 "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n  </ul>\n</div>\n"
-            ))
-        } else if target_user != me {
-            // `dashboard_sidebar` skips `prepare_current_user_dashboard_items` when observing
-            return Err(Fallback("dashboard_sidebar observing teacher todo"));
+            )
+        };
+        if !has_any {
+            Some(empty_upcoming())
         } else {
             let parts = teacher_todo_and_coming_up(&call, me, root_id, &cids, now, end_at, TodoScope::Dashboard { render_both, has_student_enrollment: facts.has_student_enrollment }).await?;
-            Some(format!("{}{}", parts.todo, parts.coming_up))
+            let upcoming = if prepare_upcoming { parts.coming_up } else { empty_upcoming() };
+            Some(format!("{}{}", parts.todo, upcoming))
         }
     } else {
         None
@@ -2136,7 +2141,7 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    Ok(res)
+    Ok(crate::routes::auth::login_redirect::no_cache(res))
 }
 
 fn fmt_score_num(n: f64) -> String {
@@ -2187,9 +2192,8 @@ pub(crate) fn format_readable_grade(
 // GET /dashboard/stream_items (`users#dashboard_stream_items`)
 // ============================================================================
 
-/// Topics among `topic_ids` that `visible_for?(user)` hides. The check reads
-/// today's rows, so a topic whose rows disagree with its stream item's
-/// snapshot, or one outside a course, goes to Rails.
+/// Rails checks the stream item's saved topic attributes against live
+/// section memberships, overrides and context permissions.
 async fn invisible_stream_topics(
     pool: &canvas_db::PgPool,
     fenv: &Env<'_>,
@@ -2200,38 +2204,34 @@ async fn invisible_stream_topics(
     now: chrono::NaiveDateTime,
 ) -> Result<HashSet<i64>, Fallback> {
     let topic_ids: Vec<i64> = snapshots.keys().copied().collect();
-    let course_ids = db::stream_topic_course_ids(pool, &topic_ids).await?;
-    if course_ids.len() != topic_ids.len() {
-        return Err(Fallback("dashboard_stream_items special topic outside a course"));
-    }
+    let topics = canvas_db::discussions_store::topics_by_ids(pool, &topic_ids).await?;
     let scope = GroupScope {
         users: vec![UserId(user)],
         accounts: vec![AccountId(call.ctx.domain_root_account.id), AccountId(site_admin)],
-        courses: course_ids.iter().map(|(_, c)| CourseId(*c)).collect(),
+        courses: topics.iter().filter(|t| t.context_type == "Course").map(|t| CourseId(t.context_id)).collect(),
+        groups: topics.iter().filter(|t| t.context_type == "Group").map(|t| t.context_id).collect(),
         ..GroupScope::default()
     };
     let mut facts = load_groups(pool, &scope).await?;
     let cw = canvas_policy::coursework_facts::CourseworkScope {
+        assignments: snapshots.values().filter_map(|s| s.assignment_id).collect(),
         discussion_topics: topic_ids.clone(),
         ..Default::default()
     };
     canvas_policy::coursework_facts::load(pool, &mut facts, &cw).await?;
+    for (id, snapshot) in snapshots {
+        if let Some(dt) = facts.coursework.discussion_topics.get_mut(id) {
+            snapshot.apply(dt);
+        }
+    }
     let hidden = PolicyFlags::new(&call.ctx.app.flags)
         .settle(fenv, |features| {
             let p = Policy::new(&facts, features, now);
-            let mut hidden = HashSet::new();
-            for (id, snap) in snapshots {
-                let dt = p.facts.coursework.discussion_topics.get(id);
-                let Some(dt) = dt.filter(|dt| snap.matches(dt)) else {
-                    return Err(Fallback("dashboard_stream_items topic snapshot differs"));
-                };
-                if !p.topic_visible(dt, Some(UserId(user))) {
-                    hidden.insert(*id);
-                }
-            }
-            Ok(hidden)
-        })
-        .await??;
+            topic_ids.iter().copied().filter(|id| {
+                p.facts.coursework.discussion_topics.get(id)
+                    .is_none_or(|dt| !p.topic_visible(dt, Some(UserId(user))))
+            }).collect()
+        }).await?;
     Ok(hidden)
 }
 
@@ -2259,18 +2259,78 @@ impl TopicSnapshot {
         }
     }
 
-    fn matches(&self, dt: &canvas_policy::coursework_facts::DiscussionTopic) -> bool {
-        self.workflow_state.as_deref() == Some(dt.workflow_state.as_str())
-            && self.is_section_specific == dt.is_section_specific
-            && self.only_visible_to_overrides == dt.only_visible_to_overrides
-            && self.user_id == dt.user_id.map(|u| u.0)
-            && self.assignment_id == dt.assignment_id
-            && self.times == [dt.delayed_post_at, dt.unlock_at, dt.lock_at]
+    fn apply(&self, dt: &mut canvas_policy::coursework_facts::DiscussionTopic) {
+        if let Some(state) = &self.workflow_state {
+            dt.workflow_state.clone_from(state);
+        }
+        dt.is_section_specific = self.is_section_specific;
+        dt.only_visible_to_overrides = self.only_visible_to_overrides;
+        dt.user_id = self.user_id.map(UserId);
+        dt.assignment_id = self.assignment_id;
+        [dt.delayed_post_at, dt.unlock_at, dt.lock_at] = self.times;
     }
 }
 
 /// `shared/_recent_activity` down to its `</ul>`: the user's stream items
 /// (in `context` when given), categorized under `heading` (HTML-safe).
+/// StreamItemsHelper checks the viewer against the submission before
+/// deciding separately whether to reveal the name of the reviewee.
+async fn stream_assessment(
+    call: &Call,
+    flags: &Env<'_>,
+    viewer: i64,
+    data: &Yaml,
+) -> Result<Option<(String, String)>, Fallback> {
+    use crate::routes::calendar::assignments_cal::CwCalPerm;
+    use canvas_policy::coursework_facts::CourseworkScope;
+
+    let asset = data.get("asset_id").and_then(Yaml::as_i64)
+        .ok_or_else(|| Fallback::nil_method("grants_right?"))?;
+    let assessor = data.get("assessor_asset_id").and_then(Yaml::as_i64);
+    let review = db::stream_review(call.ctx.app.db.default_pool(), asset, assessor)
+        .await?.ok_or_else(|| Fallback::nil_method("grants_right?"))?;
+    let course = CourseId(review.course_id);
+    let scope = GroupScope {
+        courses: vec![course],
+        users: vec![UserId(viewer), UserId(review.user_id)],
+        ..Default::default()
+    };
+    let coursework = CourseworkScope {
+        assignments: vec![review.assignment_id],
+        submissions: vec![asset],
+        ..Default::default()
+    };
+    let mut perm = CwCalPerm::load(call, &scope, &coursework).await?;
+    let anonymous = review.anonymous == Some(true);
+    let Some(show_name) = perm.ask(|p| {
+        let user = Some(UserId(viewer));
+        let submission = p.facts.coursework.submissions.get(&asset)?;
+        if !p.grants(submission, user, "read") {
+            return None;
+        }
+        Some(!anonymous || data.get("user_id").and_then(Yaml::as_i64) == Some(viewer)
+            || p.grants(p.facts.courses.get(&course)?, user, "view_all_grades"))
+    }).await? else {
+        return Ok(None);
+    };
+    let target = Target::load(flags, canvas_db::feature_flags::ContextRef::Course(review.course_id)).await?;
+    let assignment_page = match target {
+        Some(t) => flags.feature_enabled(&t, "assignments_2_student").await?,
+        None => false,
+    } || review.unsubmitted.ok_or_else(|| Fallback::nil_method("unsubmitted?"))?;
+    let anon = if anonymous {
+        Some(review.anonymous_id.as_deref().ok_or(Fallback::NOT_FOUND)?)
+    } else {
+        None
+    };
+    let path = super::planner::peer_review_path(
+        review.course_id, review.assignment_id, review.user_id, assignment_page, anon,
+    );
+    let title = review.title.unwrap_or_default();
+    let name = if show_name { review.user_name.unwrap_or_default() } else { "Anonymous User".into() };
+    Ok(Some((path, format!("{title} for {name}"))))
+}
+
 /// Returns the HTML and the item count. Also used by `courses#show` (feed).
 pub(crate) async fn recent_activity_html(
     call: &Call,
@@ -2308,6 +2368,7 @@ pub(crate) async fn recent_activity_html(
         obs_course_ids,
         None,
         None,
+        None,
         limit,
         0,
     )
@@ -2318,35 +2379,45 @@ pub(crate) async fn recent_activity_html(
         .into_iter()
         .collect();
 
-    // Collect course IDs referenced by stream items to check concluded/horizon/tz
-    let ref_cids: Vec<i64> = raw_rows
-        .iter()
-        .filter(|r| r.context_type.as_deref() == Some("Course"))
-        .filter_map(|r| r.context_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let course_info: HashMap<i64, (Option<String>, Option<String>, Option<String>, Option<String>, String)> =
-        db::course_sidebar_info(pool, &ref_cids)
-            .await?
-            .into_iter()
-            .map(|(id, name, settings, code, tz, ws)| (id, (name, settings, code, tz, ws)))
-            .collect();
-
     let now = call.ctx.clock.now_naive();
-    let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
-    let root_layout = canvas_db::accounts::layout(pool, root_id)
-        .await?
-        .ok_or(Fallback::NOT_FOUND)?;
-    let user_tz = user_row
-        .time_zone
-        .as_deref()
-        .or(root_layout.default_time_zone.as_deref())
-        .unwrap_or("UTC");
-    let non_utc_user = !matches!(user_tz, "UTC" | "Etc/UTC" | "GMT" | "");
+    let user_zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let ids = |kind: &str| raw_rows.iter()
+        .filter(|r| r.context_type.as_deref() == Some(kind))
+        .filter_map(|r| r.context_id).collect::<Vec<_>>();
+    let group_courses: HashMap<_, _> = canvas_db::calendar_rows::groups_by_ids(pool, &ids("Group")).await?
+        .into_iter().filter(|g| g.context_type == "Course").map(|g| (g.id, g.context_id)).collect();
+    let mut ref_cids = ids("Course");
+    ref_cids.extend(group_courses.values().copied());
+    let courses = canvas_db::calendar_rows::courses_by_ids(pool, &ref_cids).await?;
+    let mut zones = HashMap::new();
+    let mut hidden_courses = HashSet::new();
+    let mut horizon = Vec::new();
+    for course in courses {
+        if matches!(course.workflow_state.as_str(), "completed" | "deleted") {
+            hidden_courses.insert(course.id);
+        }
+        if context.is_none() && course.horizon_course == Some(true) {
+            horizon.push(CourseId(course.id));
+        }
+        zones.insert(course.id, crate::time_parse::course_zone(
+            pool, course.time_zone.as_deref(), course.root_account_id,
+        ).await?);
+    }
+    if !horizon.is_empty() {
+        let scope = GroupScope {
+            users: vec![UserId(target_user)], courses: horizon.clone(), ..Default::default()
+        };
+        let mut perm = Perm::load(call, &scope).await?;
+        let denied: Vec<_> = perm.ask(|p| horizon.iter().filter_map(|id| {
+            let course = p.facts.courses.get(id)?;
+            (!p.grants(course, Some(UserId(target_user)), "read_as_admin")).then_some(id.0)
+        }).collect()).await?;
+        hidden_courses.extend(denied);
+    }
 
     struct StreamPresenter {
         stream_item_id: i64,
+        course_id: Option<i64>,
         /// the announcement or discussion topic, checked with `visible_for?`
         topic_id: Option<i64>,
         updated_at: chrono::NaiveDateTime,
@@ -2369,26 +2440,16 @@ pub(crate) async fn recent_activity_html(
         if is_observing && at == "Conversation" {
             continue;
         }
-        if r.context_type.as_deref() == Some("Course") {
-            let Some(cid) = r.context_id else { continue };
-            if !participating_cids.contains(&cid) {
-                continue;
-            }
-            if let Some((_, settings, _, ctz, ws)) = course_info.get(&cid) {
-                if ws == "completed" || ws == "deleted" {
+        let course_id = match (r.context_type.as_deref(), r.context_id) {
+            (Some("Course"), Some(cid)) => {
+                if !participating_cids.contains(&cid) || hidden_courses.contains(&cid) {
                     continue;
                 }
-                let cs = canvas_policy::facts::Settings::parse(settings.as_deref());
-                if cs.truthy("horizon_course") {
-                    return Err(Fallback("dashboard_stream_items horizon course"));
-                }
-                if let Some(tz) = ctz.as_deref().filter(|s| !s.is_empty()) {
-                    if tz != user_tz && !matches!(tz, "UTC" | "Etc/UTC") {
-                        return Err(Fallback("dashboard_stream_items non-UTC course tz"));
-                    }
-                }
+                Some(cid)
             }
-        }
+            (Some("Group"), Some(gid)) => group_courses.get(&gid).copied(),
+            _ => None,
+        };
         let raw_yaml = r
             .data
             .as_deref()
@@ -2407,14 +2468,11 @@ pub(crate) async fn recent_activity_html(
                 "Announcement" => "Announcement",
                 "DiscussionTopic" => "DiscussionTopic",
                 "Conversation" => "Conversation",
-                "DiscussionEntry" => return Err(Fallback("dashboard_stream_items discussion_entry")),
-                "AssessmentRequest" => return Err(Fallback("dashboard_stream_items assessment_request")),
+                "DiscussionEntry" => "DiscussionEntry",
+                "AssessmentRequest" => "AssessmentRequest",
                 _ => continue,
             }
         };
-        if non_utc_user {
-            return Err(Fallback("dashboard_stream_items non-UTC user tz"));
-        }
         if category == "Conversation" {
             // categorize_stream_items: skip when the user has no participant,
             // no last message, or wrote the last message
@@ -2435,6 +2493,7 @@ pub(crate) async fn recent_activity_html(
             let author_id = author_id.ok_or(Fallback("dashboard_stream_items conversation author"))?;
             categorized.entry("Conversation").or_default().push(StreamPresenter {
                 stream_item_id: si_id,
+                course_id,
                 topic_id: None,
                 updated_at: last_at,
                 unread: cp_state.as_deref() == Some("unread"),
@@ -2465,6 +2524,11 @@ pub(crate) async fn recent_activity_html(
             .unwrap_or("")
             .to_string();
         let (path, ctx_linked_to, summary) = match category {
+            "AssessmentRequest" => {
+                let Some((path, summary)) = stream_assessment(call, &fenv, target_user, &yv).await?
+                else { continue };
+                (path, None, summary)
+            }
             "Announcement" => {
                 let aid = r.asset_id.ok_or(Fallback("dashboard_stream_items asset_id"))?;
                 topic_ids_to_check.push(aid);
@@ -2485,6 +2549,19 @@ pub(crate) async fn recent_activity_html(
                     yv.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 )
             }
+            "DiscussionEntry" => {
+                let topic = yv.get("discussion_topic_id").and_then(Yaml::as_i64).ok_or(Fallback::NOT_FOUND)?;
+                let entry = yv.get("id").and_then(Yaml::as_i64).or(r.asset_id).ok_or(Fallback::NOT_FOUND)?;
+                let uid = yv.get("user_id").and_then(Yaml::as_i64).ok_or_else(|| Fallback::nil_method("short_name"))?;
+                let (_, user) = db::user_short_names(pool, &[uid]).await?.pop()
+                    .ok_or_else(|| Fallback::nil_method("short_name"))?;
+                let title = yv.get("title").and_then(Yaml::as_str).unwrap_or("");
+                (
+                    format!("/{ctx_plural}/{ctx_id}/discussion_topics/{topic}?entry_id={entry}"),
+                    Some(format!("/{ctx_plural}/{ctx_id}/discussion_entries")),
+                    format!("{user} mentioned you in {title}."),
+                )
+            }
             "Assignment" => {
                 let target_aid = yv
                     .get("context_id")
@@ -2500,6 +2577,7 @@ pub(crate) async fn recent_activity_html(
         };
         categorized.entry(category).or_default().push(StreamPresenter {
             stream_item_id: si_id,
+            course_id,
             topic_id: matches!(category, "Announcement" | "DiscussionTopic").then_some(r.asset_id).flatten(),
             updated_at,
             unread,
@@ -2510,10 +2588,11 @@ pub(crate) async fn recent_activity_html(
         });
     }
 
-    // Guard section-specific / delayed / locked discussion topics & announcements (`visible_for?`)
-    if !topic_ids_to_check.is_empty()
-        && db::has_special_stream_topic(pool, &topic_ids_to_check, now).await?
-    {
+    // The partial appends mentions to the list of discussion topics.
+    if let Some(entries) = categorized.remove("DiscussionEntry") {
+        categorized.entry("DiscussionTopic").or_default().extend(entries);
+    }
+    if !topic_ids_to_check.is_empty() {
         let hidden =
             invisible_stream_topics(pool, &fenv, &call, target_user, site_admin, &topic_snapshots, now).await?;
         for items in categorized.values_mut() {
@@ -2604,7 +2683,16 @@ pub(crate) async fn recent_activity_html(
             } else {
                 "\n  "
             };
-            let dt_str = canvas_serializers::locked_for::datetime_string_event(it.updated_at, now);
+            let format_time = |zone| {
+                canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(zone), || {
+                    canvas_serializers::locked_for::datetime_string_event(it.updated_at, now)
+                })
+            };
+            let dt_str = format_time(&user_zone);
+            let tooltip = it.course_id.and_then(|cid| zones.get(&cid))
+                .map(format_time).filter(|course| *course != dt_str)
+                .map(|course| format!("Local: {}<br>Course: {}", html_escape_attr(&dt_str), html_escape_attr(&course)))
+                .unwrap_or_else(|| html_escape_attr(&dt_str));
             let close_label = format!("Ignore {}", it.summary);
             let ignore_url = format!("{}/dashboard/ignore_stream_item/{}", call.origin, it.stream_item_id);
             html.push_str(&format!(
@@ -2612,7 +2700,7 @@ pub(crate) async fn recent_activity_html(
                 html_escape_attr(&it.path),
                 html_escape_attr(&it.ctx_name),
                 html_escape_attr(&it.summary),
-                html_escape_attr(&dt_str),
+                tooltip,
                 html_escape_attr(&dt_str),
                 html_escape_attr(&ignore_url),
                 html_escape_attr(&close_label),
@@ -2634,6 +2722,13 @@ pub async fn dashboard_stream_items(State(app): State<AppState>, req: Request) -
 }
 
 async fn dashboard_stream_items_action(call: Call, app: AppState, parts: axum::http::request::Parts) -> Outcome {
+    if call.ctx.login.is_none() {
+        // redirect_to_login uses its plain-text response for the stream XHR.
+        if crate::page::error_pages::is_xhr(&parts.headers) {
+            return Ok((StatusCode::UNAUTHORIZED, "Unauthenticated").into_response());
+        }
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -3358,35 +3453,9 @@ pub(crate) async fn teacher_todo_and_coming_up(
                     if !observer && !av.assignment_visible_to_user(a, Some(me)) {
                         continue;
                     }
-                    let has_ovs = arows
-                        .overrides
-                        .iter()
-                        .any(|o| o.assignment_id == Some(aid) && o.workflow_state == "active");
-                    // `select_upcoming_assignments` over `overridden_for(user)`; the sort
-                    // key is the first due date of `dates_hash_visible_to(user)`
-                    let mut range_checked = false;
-                    let due = if !has_ovs {
-                        a.due_at
-                    } else if p.facts.courses.get(&CourseId(a.context_id)).is_some_and(|c| {
-                        ["manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete"]
-                            .iter()
-                            .any(|r| p.grants(c, Some(UserId(me)), r))
-                    }) {
-                        let dates = av
-                            .visible_due_dates(a)
-                            .map_err(Fallback::from)?;
-                        if !dates.iter().flatten().any(|d| *d >= now && *d <= end_at) {
-                            continue;
-                        }
-                        range_checked = true;
-                        dates.iter().flatten().next().copied()
-                    } else {
-                        av.overridden_dates_for(a, Some(me)).2
-                    };
-                    let Some(due) = due else { continue };
-                    if !range_checked && (due < now || due > end_at) {
+                    let Some(due) = super::activity::upcoming_due(&av, a, me, now, end_at)? else {
                         continue;
-                    }
+                    };
                     ulist.push((
                         a.id,
                         due,

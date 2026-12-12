@@ -281,6 +281,39 @@ pub(crate) const TEMPORARY_INVITATIONS: &str = "
                AND u.id <> own.user_id AND u.workflow_state = 'creation_pending'
                AND e.workflow_state = 'invited'";
 
+/// StudentEnrollment.active_by_date, without student view enrollments.
+pub async fn dashboard_student_courses(pool: &PgPool, user: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.course_id FROM public.enrollments e
+         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.user_id = $1 AND e.type = 'StudentEnrollment' AND es.state = 'active'",
+    )
+    .bind(user)
+    .fetch_all(pool)
+    .await
+}
+
+/// Services::Athena.user_authenticated? checks for an active access
+/// token belonging to the configured developer key.
+pub async fn dashboard_agent_authenticated(
+    pool: &PgPool,
+    user: i64,
+    key: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.access_tokens t
+         JOIN public.developer_keys k ON k.id = t.developer_key_id
+         WHERE t.user_id = $1 AND k.id = $2 AND t.workflow_state <> 'deleted'
+           AND (t.permanent_expires_at IS NULL OR t.permanent_expires_at > $3))",
+    )
+    .bind(user)
+    .bind(key)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
 /// `User#courses_with_primary_enrollment(:current_and_invited_courses | :favorite_courses)`.
 pub async fn courses_with_primary_enrollment(
     pool: &PgPool,
@@ -384,19 +417,11 @@ pub async fn courses_with_primary_enrollment(
     q.fetch_all(pool).await
 }
 
-pub async fn has_temporary_invitations(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM public.communication_channels cc
-            JOIN public.pseudonyms p ON lower(p.unique_id) = lower(cc.path) AND p.workflow_state = 'active'
-            JOIN public.enrollments e ON e.user_id = p.user_id
-            WHERE cc.user_id = $1 AND cc.path_type = 'email' AND cc.workflow_state = 'active'
-              AND e.workflow_state = 'invited' AND e.user_id <> $1
-        )",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await
+async fn temporary_invitation_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(&format!("SELECT DISTINCT id FROM ({TEMPORARY_INVITATIONS}) invitations ORDER BY id"))
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
 }
 
 pub async fn blueprint_course_ids(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
@@ -812,6 +837,28 @@ pub async fn find_planner_note(
     .bind(id)
     .fetch_optional(pool)
     .await
+}
+
+/// PlannerNotesController#create scopes find_by! to the supplied course.
+/// An Announcement is a DiscussionTopic with an STI discriminator.
+pub async fn planner_link_title(
+    pool: &PgPool,
+    class: &str,
+    course_id: i64,
+    id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let (table, filter) = match class {
+        "Assignment" => ("assignments", ""),
+        "DiscussionTopic" => ("discussion_topics", ""),
+        "Announcement" => ("discussion_topics", " AND type = 'Announcement'"),
+        "WikiPage" => ("wiki_pages", ""),
+        _ => return Ok(None),
+    };
+    let sql = format!(
+        "SELECT COALESCE(title, '') FROM public.{table}
+         WHERE id = $1 AND context_type = 'Course' AND context_id = $2{filter}"
+    );
+    sqlx::query_scalar(&sql).bind(id).bind(course_id).fetch_optional(pool).await
 }
 
 pub async fn create_planner_note(
@@ -1436,26 +1483,21 @@ pub async fn planner_range_presence(
         .await?
     };
 
-    let has_calendar_events = if context_codes.is_empty() && course_ids.is_empty() {
-        false
-    } else {
-        sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM public.calendar_events ce
-                WHERE ce.workflow_state IN ('active', 'locked')
-                  AND ce.parent_calendar_event_id IS NULL
-                  AND (ce.context_code = ANY($1) OR (ce.context_type = 'Course' AND ce.context_id = ANY($2)))
-                  AND ((ce.start_at <= $4 AND COALESCE(ce.end_at, ce.start_at) >= $3)
-                       OR (ce.start_at BETWEEN $3 AND $4))
-            )",
-        )
-        .bind(context_codes)
-        .bind(course_ids)
-        .bind(start)
-        .bind(end)
-        .fetch_one(pool)
-        .await?
-    };
+    // Include section events and the user's reservations, whose context
+    // is different from the course in the request.
+    let has_calendar_events = !context_codes.is_empty() && sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM public.calendar_events ce
+            WHERE ce.workflow_state <> 'deleted'
+              AND (ce.context_code = ANY($1) OR string_to_array(ce.effective_context_code, ',') && $1)
+              AND ce.start_at <= $3 AND ce.end_at >= $2
+        )",
+    )
+    .bind(context_codes)
+    .bind(start)
+    .bind(end)
+    .fetch_one(pool)
+    .await?;
 
     let has_assessment_requests = if course_ids.is_empty() {
         false
@@ -1819,6 +1861,7 @@ pub async fn visible_stream_items_page(
     context: Option<(&str, i64)>,
     only_active_courses: Option<&[i64]>,
     asset_types: Option<&[String]>,
+    submission_filter: Option<Option<i64>>,
     notif_categories: Option<(&[String], bool)>,
     limit: i64,
     offset: i64,
@@ -1864,6 +1907,17 @@ pub async fn visible_stream_items_page(
     if let Some(types) = asset_types {
         qb_count.push(" AND si.asset_type = ANY(").push_bind(types).push(")");
         qb_rows.push(" AND si.asset_type = ANY(").push_bind(types).push(")");
+    }
+
+    if let Some(user) = submission_filter {
+        for query in [&mut qb_count, &mut qb_rows] {
+            query.push(" AND EXISTS (SELECT 1 FROM public.submissions s WHERE s.id = si.asset_id \
+                        AND s.workflow_state <> 'deleted' AND s.submission_comments_count > 0");
+            if let Some(id) = user {
+                query.push(" AND s.user_id = ").push_bind(id);
+            }
+            query.push(")");
+        }
     }
 
     if let Some((cats, include_null)) = notif_categories {
@@ -1945,6 +1999,7 @@ pub async fn assessment_request_stream_info(
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct DiscussionEntryStreamTopicInfo {
+    pub course_id: Option<i64>,
     pub id: i64,
     pub require_initial_post: Option<bool>,
     pub anonymous_state: Option<String>,
@@ -1958,7 +2013,8 @@ pub async fn discussion_topic_stream_info(
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT id, require_initial_post, anonymous_state
+        "SELECT id, require_initial_post, anonymous_state,
+                CASE WHEN context_type = 'Course' THEN context_id END AS course_id
          FROM public.discussion_topics
          WHERE id = ANY($1)",
     )
@@ -3765,17 +3821,15 @@ pub async fn planner_calendar_events(
                 ce.series_uuid::text AS series_uuid, ce.series_head, ce.blackout_date,
                 ce.web_conference_id, ce.deleted_at, ce.timetable_code
          FROM public.calendar_events ce
-         WHERE ce.workflow_state IN ('active', 'locked')
+         WHERE ce.workflow_state <> 'deleted'
            AND NOT EXISTS (
              SELECT 1 FROM public.calendar_events ch
              WHERE ch.parent_calendar_event_id = ce.id AND ch.workflow_state <> 'deleted'
            )
-           AND (ce.context_code = ANY($2) OR ce.context_code = ANY($3))
-           AND (
-             (ce.start_at >= $4 AND ce.start_at <= $5)
-             OR (ce.end_at >= $4 AND ce.end_at <= $5)
-             OR (ce.start_at < $4 AND ce.end_at > $5)
-           )
+           AND ((ce.context_code = ANY($2) AND ce.effective_context_code IS NULL)
+                OR ((ce.context_code = ANY($3) OR ce.context_code = 'user_' || $1::bigint::text)
+                    AND string_to_array(ce.effective_context_code, ',') && $2))
+           AND ce.start_at <= $5 AND ce.end_at >= $4
            {comp_clause}
          ORDER BY COALESCE(ce.start_at, ce.created_at) ASC, ce.id ASC"
     );
@@ -4719,6 +4773,40 @@ pub async fn planner_last_teacher_comments(
     .await
 }
 
+#[derive(Debug, FromRow)]
+pub struct StreamReview {
+    pub course_id: i64,
+    pub assignment_id: i64,
+    pub title: Option<String>,
+    pub user_id: i64,
+    pub user_name: Option<String>,
+    pub anonymous: Option<bool>,
+    pub anonymous_id: Option<String>,
+    pub unsubmitted: Option<bool>,
+}
+
+/// Load the live associations of the assessment request saved in the stream.
+pub async fn stream_review(
+    pool: &PgPool,
+    asset_id: i64,
+    assessor_asset_id: Option<i64>,
+) -> Result<Option<StreamReview>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.course_id, s.assignment_id, a.title, s.user_id, u.name AS user_name,
+                a.anonymous_peer_reviews AS anonymous, s.anonymous_id,
+                reviewer.workflow_state = 'unsubmitted' AS unsubmitted
+         FROM public.submissions s
+         JOIN public.assignments a ON a.id = s.assignment_id
+         JOIN public.users u ON u.id = s.user_id
+         LEFT JOIN public.submissions reviewer ON reviewer.id = $2
+         WHERE s.id = $1",
+    )
+    .bind(asset_id)
+    .bind(assessor_asset_id)
+    .fetch_optional(pool)
+    .await
+}
+
 #[derive(Clone, Debug, FromRow)]
 pub struct PlannerPeerReviewRow {
     pub id: i64,
@@ -5336,7 +5424,7 @@ pub struct DashboardInvitationRow {
 /// `User#cached_invitations` (before the session's and temporary ones), in
 /// the order of Rails' unordered `invited_by_date` query, which runs verbatim.
 pub async fn dashboard_invitations(pool: &PgPool, user_id: i64) -> Result<Vec<DashboardInvitationRow>, sqlx::Error> {
-    let order: Vec<i64> = sqlx::query(
+    let mut order: Vec<i64> = sqlx::query(
         "SELECT \"enrollments\".* FROM \"public\".\"enrollments\" \
          INNER JOIN \"public\".\"enrollment_states\" ON \"enrollment_states\".\"enrollment_id\" = \"enrollments\".\"id\" \
          INNER JOIN \"public\".\"courses\" ON \"courses\".\"id\" = \"enrollments\".\"course_id\" \
@@ -5349,6 +5437,7 @@ pub async fn dashboard_invitations(pool: &PgPool, user_id: i64) -> Result<Vec<Da
     .iter()
     .map(|r| sqlx::Row::try_get::<i64, _>(r, "id"))
     .collect::<Result<_, _>>()?;
+    order.extend(temporary_invitation_ids(pool, user_id).await?);
     let mut rows: Vec<DashboardInvitationRow> = sqlx::query_as(
         "SELECT e.id, e.uuid, e.course_id, c.name AS course_name, c.settings AS course_settings,
                 cs.name AS section_name, r.name AS role_name, r.workflow_state AS role_workflow_state,

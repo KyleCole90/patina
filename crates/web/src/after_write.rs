@@ -25,6 +25,8 @@ struct State {
     who: Option<(Option<i64>, i64)>,
     /// `exception.class.name` and the report's message.
     raised: Option<(String, String)>,
+    /// Api.paginate may have set Link before serialization raised.
+    link: Option<String>,
     page: Option<Box<crate::page::Page>>,
     /// Where a [`crate::api::Fallback::NOT_FOUND`] or `UNAUTHORIZED` was raised.
     error_at: Option<crate::page::error_pages::ErrorAt>,
@@ -85,6 +87,10 @@ pub(crate) fn note_context(class: &str, id: i64) {
 /// Overrides the report's `inst.team` (e.g. from a GraphQL mutation file).
 pub(crate) fn note_team(team: &'static str) {
     let _ = STATE.try_with(|s| s.borrow_mut().team = Some(team));
+}
+
+pub(crate) fn note_link(link: &str) {
+    let _ = STATE.try_with(|s| s.borrow_mut().link = Some(link.to_owned()));
 }
 
 /// The first error behind a request's `AFTER_WRITE`.
@@ -307,12 +313,17 @@ pub(crate) async fn respond(app: &AppState, parts: &Parts, body: Body) -> Respon
         if let Some(id) = id {
             body["error_report_id"] = id.into();
         }
-        (
+        let response = (
             status,
             [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
             body.to_string(),
         )
-            .into_response()
+            .into_response();
+        if let Ok(Some(link)) = STATE.try_with(|s| s.borrow_mut().link.take()) {
+            crate::api::with_link(response, &link)
+        } else {
+            response
+        }
     } else {
         (
             status,

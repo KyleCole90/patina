@@ -9,7 +9,7 @@ use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::dashboard_rows::{self as db, MenuCourseRow};
 use canvas_db::nav_tabs;
 use canvas_policy::enrollment_facts::GroupScope;
-use canvas_policy::facts::{CourseState, Settings};
+use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::course::CourseArgs;
 use canvas_serializers::{Need, Rows, Unported, View};
@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Outcome, Perm, ascii_natural_cmp, check_limited_access_for_students, course_friendly_name,
-    decode_prefs_hash, fmt_time, parse_local_id, parse_user_param, pref_hash_get, pref_hash_set,
+    decode_prefs_hash, parse_local_id, parse_user_param, pref_hash_get, pref_hash_set,
     read_all_nicknames, read_pref_map, require_user, role_label, ruby_array, unauthorized,
     value_to_bool,
 };
@@ -645,45 +645,41 @@ async fn set_dashboard_positions_action(call: Call, raw_id: String) -> Outcome {
 
     // Extract dashboard_positions hash from params (form/query or JSON).
     let incoming = extract_positions_param(&call)?;
-    let mut course_ids = Vec::new();
+    use crate::routes::calendar::{ContextRef, context_grants};
+    let mut contexts = Vec::with_capacity(incoming.len());
+    let mut scope = GroupScope { users: vec![UserId(me)], ..Default::default() };
     for key in incoming.keys() {
-        if let Some(rest) = key.strip_prefix("course_") {
-            let Some(cid) = crate::api::find::find_id(rest)? else {
-                return Ok(call.error(ApiError::NotFound));
-            };
-            course_ids.push((key.clone(), cid));
-        } else if key.starts_with("group_") || key.starts_with("account_") || key.starts_with("user_") {
-            return Err(Fallback("non-course dashboard_positions asset"));
-        } else {
+        let Some(ctx) = ContextRef::parse(key)? else {
             return Ok(call.error(ApiError::NotFound));
+        };
+        match ctx {
+            ContextRef::Course(id) => scope.courses.push(CourseId(id)),
+            ContextRef::Group(id) => scope.groups.push(id),
+            ContextRef::User(id) => scope.users.push(UserId(id)),
+            ContextRef::Account(id) => scope.accounts.push(AccountId(id)),
+            ContextRef::CourseSection(id) => scope.course_sections.push(id),
+            ContextRef::AppointmentGroup(_) => return Ok(call.error(ApiError::NotFound)),
         }
+        contexts.push((key, ctx));
     }
-
-    // Validate all courses exist, user can read them, and positions are valid integers in [-1000, 1000].
-    let cids: Vec<i64> = course_ids.iter().map(|(_, c)| *c).collect();
-    let found_courses: HashSet<i64> = db::course_basic_info(pool, &cids)
-        .await?
-        .into_iter()
-        .filter(|(_, _, _, _, _, ws)| ws != "deleted")
-        .map(|(id, ..)| id)
-        .collect();
-
-    let course_scope = GroupScope {
-        users: vec![UserId(me)],
-        courses: found_courses.iter().copied().map(CourseId).collect(),
-        ..GroupScope::default()
-    };
-    let mut cperm = Perm::load(&call, &course_scope).await?;
-
-    for (key, cid) in &course_ids {
-        if !found_courses.contains(cid) {
-            return Ok(call.error(ApiError::NotFound));
-        }
-        let readable = cperm
-            .ask(|p| p.grants(&p.facts.courses[&CourseId(*cid)], Some(UserId(me)), "read"))
-            .await?;
-        if !readable {
-            return Ok(unauthorized(&call));
+    let mut perm = Perm::load(&call, &scope).await?;
+    for (key, ctx) in contexts {
+        let read = perm.ask(|p| {
+            let exists = match ctx {
+                ContextRef::Course(id) => p.facts.courses.get(&CourseId(id))
+                    .is_some_and(|c| c.state != canvas_policy::facts::CourseState::Deleted),
+                ContextRef::Group(id) => p.facts.group_facts.groups.contains_key(&id),
+                ContextRef::User(id) => p.facts.users.contains_key(&UserId(id)),
+                ContextRef::Account(id) => p.facts.accounts.contains_key(&AccountId(id)),
+                ContextRef::CourseSection(id) => p.facts.group_facts.course_sections.contains_key(&id),
+                ContextRef::AppointmentGroup(_) => false,
+            };
+            exists.then(|| context_grants(p, ctx, Some(UserId(me)), "read", None))
+        }).await?;
+        match read {
+            None => return Ok(call.error(ApiError::NotFound)),
+            Some(false) => return Ok(unauthorized(&call)),
+            Some(true) => {}
         }
         let val = &incoming[key];
         let pos: i64 = match val {
@@ -1297,118 +1293,13 @@ async fn list_favorite_groups_action(call: Call) -> Outcome {
     if groups.is_empty() {
         return Ok(call.json(json!([])));
     }
-    if groups
-        .iter()
-        .any(|g| g.avatar_attachment_id.is_some() || g.leader_id.is_some())
-    {
-        return Err(Fallback("group avatar or leader"));
-    }
-
-    let gids: Vec<i64> = groups.iter().map(|g| g.id).collect();
-    let members: HashMap<i64, i64> = db::group_members_counts(pool, &gids).await?.into_iter().collect();
-    let has_sub: HashSet<i64> = db::group_has_submissions(pool, &gids).await?.into_iter().collect();
-    let cat_ids: Vec<i64> = groups.iter().filter_map(|g| g.group_category_id).collect();
-    let cat_roles: HashMap<i64, Option<String>> =
-        db::group_category_roles(pool, &cat_ids).await?.into_iter().collect();
-
-    let course_ids: Vec<i64> = groups
-        .iter()
-        .filter(|g| g.context_type == "Course")
-        .map(|g| g.context_id)
-        .collect();
-    let account_ids: Vec<i64> = groups
-        .iter()
-        .filter(|g| g.context_type == "Account")
-        .map(|g| g.context_id)
-        .chain(groups.iter().map(|g| g.root_account_id))
-        .collect();
-    let c_info: HashMap<i64, (Option<String>, String)> = db::course_basic_info(pool, &course_ids)
-        .await?
-        .into_iter()
-        .map(|(id, name, _, _, _, ws)| (id, (name, ws)))
-        .collect();
-    let a_names: HashMap<i64, Option<String>> =
-        db::account_names(pool, &account_ids).await?.into_iter().collect();
-
-    let scope = GroupScope {
-        users: vec![UserId(me)],
-        courses: course_ids.iter().copied().map(CourseId).collect(),
-        accounts: account_ids.iter().copied().map(AccountId).collect(),
-        ..GroupScope::default()
-    };
-    let mut perm = Perm::load(&call, &scope).await?;
-    let mut out = Vec::with_capacity(groups.len());
-    for g in &groups {
-        // Check section restrictions on course context (rare; fallback if user has limited section).
-        let (read_sis, manage_sis, concluded) = perm
-            .ask(|p| {
-                let ra = p.account(AccountId(g.root_account_id));
-                let u = Some(UserId(me));
-                let r_sis = p.grants(ra, u, "read_sis") || p.grants(ra, u, "manage_sis");
-                let m_sis = p.grants(ra, u, "manage_sis");
-                let conc = if g.context_type == "Course" {
-                    p.facts.courses.get(&CourseId(g.context_id)).is_none_or(|cr| {
-                        cr.state == CourseState::Deleted
-                            || cr.state == CourseState::Completed
-                            || {
-                                let end = if cr.restrict_to_dates && cr.conclude_at.is_some() {
-                                    cr.conclude_at
-                                } else {
-                                    cr.term.and_then(|t| p.facts.terms.get(&t)).and_then(|t| t.end_at)
-                                };
-                                end.is_some_and(|e| e < p.now())
-                            }
-                    })
-                } else {
-                    false
-                };
-                (r_sis, m_sis, conc)
-            })
-            .await?;
-        let mut m = Map::new();
-        m.insert("id".into(), json!(g.id));
-        m.insert("name".into(), json!(g.name));
-        m.insert("description".into(), json!(g.description));
-        m.insert("is_public".into(), json!(g.is_public.unwrap_or(false)));
-        m.insert("join_level".into(), json!(g.join_level));
-        m.insert("group_category_id".into(), json!(g.group_category_id));
-        m.insert("max_membership".into(), json!(g.max_membership));
-        m.insert("created_at".into(), json!(fmt_time(g.created_at)));
-        m.insert("members_count".into(), json!(members.get(&g.id).copied().unwrap_or(0)));
-        m.insert("storage_quota_mb".into(), json!(g.storage_quota.unwrap_or(52_428_800) / 1_048_576));
-        m.insert("context_type".into(), json!(g.context_type));
-        if g.context_type == "Course" {
-            m.insert("course_id".into(), json!(g.context_id));
-            let cname = c_info.get(&g.context_id).and_then(|(n, _)| n.clone());
-            m.insert("context_name".into(), json!(cname));
-        } else if g.context_type == "Account" {
-            m.insert("account_id".into(), json!(g.context_id));
-            let aname = a_names.get(&g.context_id).cloned().flatten();
-            m.insert("context_name".into(), json!(aname));
-        } else {
-            if g.context_type == "User" {
-                m.insert("user_id".into(), json!(g.context_id));
-            }
-            m.insert("context_name".into(), Value::Null);
-        }
-        m.insert("avatar_url".into(), Value::Null);
-        let role = g
-            .group_category_id
-            .and_then(|cid| cat_roles.get(&cid).cloned().flatten());
-        m.insert("role".into(), json!(role));
-        m.insert("leader".into(), Value::Null);
-        if read_sis {
-            m.insert("sis_group_id".into(), json!(g.sis_source_id));
-        }
-        if manage_sis {
-            m.insert("sis_import_id".into(), json!(g.sis_batch_id));
-        }
-        m.insert("has_submission".into(), json!(has_sub.contains(&g.id)));
-        m.insert("concluded".into(), json!(concluded));
-        m.insert("non_collaborative".into(), json!(g.non_collaborative));
-        out.push(Value::Object(m));
-    }
-    Ok(call.json(Value::Array(out)))
+    // Reuse group_json for section visibility, leaders, thumbnails and SIS fields.
+    let ids: Vec<_> = groups.iter().map(|g| g.id).collect();
+    let mut by_id: HashMap<_, _> = canvas_db::groups_collab_store::groups_by_ids(pool, &ids)
+        .await?.into_iter().map(|row| (row.id, row)).collect();
+    let rows: Vec<_> = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+    let out = crate::routes::groups_collab::render_groups_json(&call, &rows, &[], false, None).await?;
+    Ok(call.json(json!(out)))
 }
 
 pub async fn add_favorite_groups(
