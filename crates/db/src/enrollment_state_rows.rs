@@ -51,6 +51,34 @@ pub struct NewState<'a> {
     pub access_is_current: bool,
 }
 
+/// `Enrollment#enrollment_state` first creates a blank row and then
+/// saves its recalculated values (lock version 1). Do both in one insert.
+/// A concurrent creator wins, so the caller must reload on conflict.
+pub async fn create_state<'c>(
+    conn: impl sqlx::Executor<'c, Database = sqlx::Postgres>,
+    enrollment_id: i64,
+    new: &NewState<'_>,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "INSERT INTO public.enrollment_states
+            (enrollment_id, state, state_is_current, state_started_at, state_valid_until,
+             restricted_access, access_is_current, updated_at, lock_version, root_account_id)
+         SELECT id, $2, TRUE, $3, $4, $5, TRUE, $6, 1, root_account_id
+           FROM public.enrollments WHERE id = $1
+         ON CONFLICT (enrollment_id) DO NOTHING",
+    )
+    .bind(enrollment_id)
+    .bind(new.state)
+    .bind(new.state_started_at)
+    .bind(new.state_valid_until)
+    .bind(new.restricted_access)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
 /// `save!` with optimistic locking: false when another writer bumped
 /// `lock_version` first (Rails' `StaleObjectError`).
 pub async fn save_state(

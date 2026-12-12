@@ -10,6 +10,19 @@ use chrono::NaiveDateTime;
 
 use crate::api::Fallback;
 
+/// `Enrollment::STATE_RANK` for both workflow and effective states.
+pub(crate) fn state_rank(s: &str) -> Option<u8> {
+    Some(match s {
+        "active" => 0,
+        "invited" | "creation_pending" => 1,
+        "completed" => 2,
+        "inactive" => 3,
+        "rejected" => 4,
+        "deleted" => 5,
+        _ => return None,
+    })
+}
+
 /// The stored columns a caller already read with the enrollment.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stored<'a> {
@@ -98,77 +111,89 @@ pub(crate) async fn current(
     }
 }
 
+/// Compute the state without saving it while a caller is still rendering.
+pub(crate) async fn preview_current(pool: &PgPool, enrollment_id: i64, now: NaiveDateTime) -> Result<Current, Fallback> {
+    let e = rows::enrollment_with_state(pool, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    Ok(recalculate(pool, &e, now, false).await?.0)
+}
+
+async fn recalculate(
+    pool: &PgPool,
+    e: &rows::EnrollmentWithState,
+    now: NaiveDateTime,
+    force: bool,
+) -> Result<(Current, Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
+    let stored = Stored {
+        state: e.state.as_deref(),
+        restricted_access: e.restricted_access,
+        state_is_current: e.state_is_current,
+        access_is_current: e.access_is_current,
+        state_valid_until: e.state_valid_until,
+    };
+    let mut cur = Current {
+        state: e.state.clone().unwrap_or_default(),
+        restricted_access: e.restricted_access == Some(true),
+    };
+    if !force && !needs_recalculation(&stored, now) && e.state.is_some() {
+        return Ok((cur, e.state_started_at, e.state_valid_until));
+    }
+    let (mut started, mut until) = (e.state_started_at, e.state_valid_until);
+    let course = store::course_by_id(pool, e.course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let restrictable = matches!(e.kind.as_str(), "StudentEnrollment" | "ObserverEnrollment");
+    let mut access_is_current = !force && e.access_is_current == Some(true);
+    let state_stale = force || e.state.is_none() || e.state_is_current != Some(true)
+        || e.state_valid_until.is_some_and(|until| until < now);
+    if state_stale {
+        let section = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
+        let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
+        let (state, s0, s1) = super::compute_enrollment_state(
+            &e.workflow_state,
+            &e.kind,
+            e.start_at,
+            e.end_at,
+            &course,
+            &section,
+            term.as_ref(),
+            &overrides,
+            now,
+        );
+        if e.temporary_enrollment_source_user_id.is_some()
+            && state == "completed"
+            && course.workflow_state != "completed"
+            && matches!(e.workflow_state.as_str(), "invited" | "active")
+        {
+            // concludes, deactivates or destroys the enrollment by its pairing
+            return Err(Fallback("temporary enrollment past its end"));
+        }
+        if restrictable && e.state.as_deref() != Some(state.as_str()) {
+            access_is_current = false;
+        }
+        cur.state = state;
+        (started, until) = (s0, s1);
+    }
+    if !access_is_current {
+        cur.restricted_access = if !restrictable {
+            false
+        } else if matches!(cur.state.as_str(), "pending_active" | "pending_invited" | "creation_pending") {
+            restrict_view(pool, &course, "restrict_student_future_view").await?
+        } else if cur.state == "completed" {
+            restrict_view(pool, &course, "restrict_student_past_view").await?
+        } else {
+            false
+        };
+    }
+    Ok((cur, started, until))
+}
+
 /// `EnrollmentState#ensure_current_state`: recalculate the state and the
 /// access when stale, save, and touch the user when the state changed.
 // write-safety: a rerun in Rails finds the state current and saves nothing
 pub(crate) async fn ensure_current(pool: &PgPool, enrollment_id: i64, now: NaiveDateTime) -> Result<Current, Fallback> {
-    for _attempt in 0..3 {
-        let e = rows::enrollment_with_state(pool, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
-        if !e.has_state {
-            // `create_enrollment_state` (after_create) always made one
-            return Err(Fallback("enrollment without an enrollment_states row"));
-        }
-        let stored = Stored {
-            state: e.state.as_deref(),
-            restricted_access: e.restricted_access,
-            state_is_current: e.state_is_current,
-            access_is_current: e.access_is_current,
-            state_valid_until: e.state_valid_until,
-        };
-        let mut cur = Current {
-            state: e.state.clone().unwrap_or_default(),
-            restricted_access: e.restricted_access == Some(true),
-        };
-        if !needs_recalculation(&stored, now) && e.state.is_some() {
-            return Ok(cur);
-        }
-        let (mut started, mut until) = (e.state_started_at, e.state_valid_until);
-        let course = store::course_by_id(pool, e.course_id).await?.ok_or(Fallback::NOT_FOUND)?;
-        let restrictable = matches!(e.kind.as_str(), "StudentEnrollment" | "ObserverEnrollment");
-        let mut access_is_current = e.access_is_current == Some(true);
-        let state_stale = e.state_is_current != Some(true) || e.state_valid_until.is_some_and(|until| until < now);
-        let mut state_changed = false;
-        if state_stale {
-            let section = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
-            let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
-            let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
-            let (state, s0, s1) = super::compute_enrollment_state(
-                &e.workflow_state,
-                &e.kind,
-                e.start_at,
-                e.end_at,
-                &course,
-                &section,
-                term.as_ref(),
-                &overrides,
-                now,
-            );
-            if e.temporary_enrollment_source_user_id.is_some()
-                && state == "completed"
-                && course.workflow_state != "completed"
-                && matches!(e.workflow_state.as_str(), "invited" | "active")
-            {
-                // concludes, deactivates or destroys the enrollment by its pairing
-                return Err(Fallback("temporary enrollment past its end"));
-            }
-            state_changed = e.state.as_deref() != Some(state.as_str());
-            if state_changed && restrictable {
-                access_is_current = false;
-            }
-            cur.state = state;
-            (started, until) = (s0, s1);
-        }
-        if !access_is_current {
-            cur.restricted_access = if !restrictable {
-                false
-            } else if matches!(cur.state.as_str(), "pending_active" | "pending_invited" | "creation_pending") {
-                restrict_view(pool, &course, "restrict_student_future_view").await?
-            } else if cur.state == "completed" {
-                restrict_view(pool, &course, "restrict_student_past_view").await?
-            } else {
-                false
-            };
-        }
+    let mut e = rows::enrollment_with_state(pool, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    for attempt in 0..5 {
+        let (cur, started, until) = recalculate(pool, &e, now, attempt > 0).await?;
+        let state_changed = e.state.as_deref() != Some(cur.state.as_str());
         let new = NewState {
             state: &cur.state,
             state_started_at: started,
@@ -176,17 +201,31 @@ pub(crate) async fn ensure_current(pool: &PgPool, enrollment_id: i64, now: Naive
             restricted_access: cur.restricted_access,
             access_is_current: true,
         };
-        let lock_version = e.lock_version.unwrap_or(0);
-        if rows::save_state(pool, enrollment_id, lock_version, &new, now).await? {
+        // Rails calls save! only when the forced recalculation changed something.
+        if e.state.as_deref() == Some(new.state)
+            && e.state_is_current == Some(true)
+            && e.state_started_at == new.state_started_at
+            && e.state_valid_until == new.state_valid_until
+            && e.access_is_current == Some(true)
+            && e.restricted_access == Some(new.restricted_access)
+        {
+            return Ok(cur);
+        }
+        let saved = if e.has_state {
+            rows::save_state(pool, enrollment_id, e.lock_version.unwrap_or(0), &new, now).await?
+        } else {
+            rows::create_state(pool, enrollment_id, &new, now).await?
+        };
+        if saved {
             if state_changed {
                 rows::touch_user(pool, e.user_id, now).await.map_err(Fallback::after_write)?;
             }
             return Ok(cur);
         }
-        // `StaleObjectError`: reload and retry
+        // `StaleObjectError`: reload after each conflict, even the last.
+        e = rows::enrollment_with_state(pool, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
     }
-    // write-safety: all 3 optimistic-lock updates matched no row, so nothing was written
-    Err(Fallback("enrollment state saved by another request"))
+    Ok(Current { state: e.state.unwrap_or_default(), restricted_access: e.restricted_access == Some(true) })
 }
 
 /// `Course#restrict_student_future_view?` / `#restrict_student_past_view?`:

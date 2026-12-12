@@ -171,7 +171,7 @@ fn yaml_to_json(v: &Yaml) -> Value {
 }
 
 /// `Account#password_policy`: default policy merged with `settings[:password_policy]`.
-fn password_policy_json(settings_raw: Option<&str>) -> Value {
+pub(crate) fn password_policy_json(settings_raw: Option<&str>) -> Value {
     let mut m = Map::new();
     m.insert("minimum_character_length".into(), json!("8"));
     m.insert("maximum_login_attempts".into(), json!("10"));
@@ -187,19 +187,9 @@ fn password_policy_json(settings_raw: Option<&str>) -> Value {
     Value::Object(m)
 }
 
-/// `Enrollment::STATE_RANK` and `TYPE_RANKS[:default]`.
-fn state_rank(s: &str) -> Option<u8> {
-    Some(match s {
-        "active" => 0,
-        "invited" | "creation_pending" => 1,
-        "completed" => 2,
-        "inactive" => 3,
-        "rejected" => 4,
-        "deleted" => 5,
-        _ => return None,
-    })
-}
+use crate::routes::enrollments::current_state::state_rank;
 
+/// `Enrollment::TYPE_RANKS[:default]`.
 fn type_rank(t: &str) -> Option<u8> {
     Some(match t {
         "TeacherEnrollment" => 0,
