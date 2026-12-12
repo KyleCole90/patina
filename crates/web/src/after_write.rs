@@ -102,7 +102,7 @@ pub(crate) struct DynamicRubyError {
 }
 
 /// The class and `ErrorReport` message Rails would have for `e`.
-fn describe(e: &dyn Any, debug: &dyn std::fmt::Debug) -> (String, String) {
+pub(crate) fn describe(e: &dyn Any, debug: &dyn std::fmt::Debug) -> (String, String) {
     let sql = e.downcast_ref::<canvas_db::Error>().or_else(|| match e
         .downcast_ref::<canvas_jobs::queue::EnqueueError>(
     ) {
