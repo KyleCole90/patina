@@ -325,24 +325,10 @@ async fn openid_configuration_action(call: Call) -> Outcome {
     // `Lti::Oidc.auth_domain(account.environment_specific_domain)`: the
     // account's host (`HostUrl.default_host`) in local envs, else lti_iss's host
     let iss = crate::security_yml::lti_iss();
-    let context_host = || super::modules::default_host(&call.ctx).unwrap_or_default();
-    let host = if crate::security_yml::rails_env_local() {
-        context_host()
-    } else {
-        match iss {
-            None => context_host(),
-            Some(i) if i.starts_with("http:") || i.starts_with("https:") => uri_host(i),
-            Some(i) => i.to_string(),
-        }
-    };
-    // `*_url(host:)` keeps the request's port when `host` names none
-    let (protocol, authority) = call.origin.split_once("://").unwrap_or(("http", ""));
-    let port = authority.rsplit_once(':').map(|(_, p)| p).filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    let host_port = match port {
-        Some(p) if !host.contains(':') => format!("{host}:{p}"),
-        _ => host.clone(),
-    };
-    let url = |path: &str| format!("{protocol}://{host_port}{path}");
+    let context_host = super::modules::default_host(&call.ctx).unwrap_or_default();
+    let host = crate::security_yml::oidc_auth_domain(&context_host);
+    let origin = crate::security_yml::oidc_origin(&call.origin, &host);
+    let url = |path: &str| format!("{origin}{path}");
     let root_id = account.root_account_id.filter(|r| *r != 0).unwrap_or(account.id);
     let root = canvas_db::feature_flags::ContextRef::Account(root_id);
     let flag = async |name: &str| crate::policy_flags::enabled(&call.ctx, root, name).await;
@@ -438,17 +424,6 @@ async fn account_id_from_claim(pool: &canvas_db::PgPool, raw: &Value) -> Result<
         return Ok(Some(gid.local()));
     }
     Ok(None)
-}
-
-/// `URI(iss).host` for an http(s) URL.
-fn uri_host(iss: &str) -> String {
-    let rest = iss.split_once("://").map_or("", |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    match host_port.strip_prefix('[') {
-        Some(v6) => format!("[{}]", v6.split(']').next().unwrap_or_default()),
-        None => host_port.split(':').next().unwrap_or_default().to_string(),
-    }
 }
 
 /// `Lti::ResourcePlacement::STANDARD_PLACEMENTS`

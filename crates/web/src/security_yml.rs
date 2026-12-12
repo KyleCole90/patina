@@ -53,6 +53,39 @@ fn lti_iss_from(yml: &str, env: &str) -> Option<String> {
     lookup(&doc[env], "lti_iss").and_then(scalar)
 }
 
+/// `Lti::Oidc.auth_domain` for platform storage and OpenID configuration.
+pub(crate) fn oidc_auth_domain(current: &str) -> String {
+    if rails_env_local() {
+        return current.to_string();
+    }
+    match lti_iss() {
+        None => current.to_string(),
+        Some(i) if i.starts_with("http:") || i.starts_with("https:") => uri_host(i),
+        Some(i) => i.to_string(),
+    }
+}
+
+/// Rails URL helpers keep the request port when the host override omits it.
+pub(crate) fn oidc_origin(origin: &str, host: &str) -> String {
+    let (scheme, authority) = origin.split_once("://").unwrap_or(("http", ""));
+    let port = authority.rsplit_once(':').map(|(_, p)| p).filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    match port {
+        Some(p) if !host.contains(':') => format!("{scheme}://{host}:{p}"),
+        _ => format!("{scheme}://{host}"),
+    }
+}
+
+/// `URI(iss).host` for an http(s) URL.
+fn uri_host(iss: &str) -> String {
+    let rest = iss.split_once("://").map_or("", |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    match host_port.strip_prefix('[') {
+        Some(v6) => format!("[{}]", v6.split(']').next().unwrap_or_default()),
+        None => host_port.split(':').next().unwrap_or_default().to_string(),
+    }
+}
+
 /// `Rails.env.local?`: development or test.
 pub fn rails_env_local() -> bool {
     matches!(rails_env().as_str(), "development" | "test")
@@ -60,10 +93,8 @@ pub fn rails_env_local() -> bool {
 
 /// `CanvasSecurity.jwt_encryption_key`.
 pub fn jwt_encryption_key() -> Result<&'static str, Fallback> {
-    match configured() {
-        Ok(k) => Ok(&k[0]),
-        Err(_) => Err(Fallback("jwt encryption key missing")),
-    }
+    // `jwt_keys_from` rejects an empty list.
+    Ok(&jwt_encryption_keys()?[0])
 }
 
 fn rails_env() -> String {

@@ -310,15 +310,8 @@ async fn create_action(call: Call, domain: String) -> Result<Response, Fallback>
     let environment = crate::dynamic_settings::rails_env(call.ctx.app.test_mode);
 
     let token = if !encrypt {
-        if let Some((priv_key, kid)) = load_present_jwk(pool, call.ctx.app.test_mode).await? {
-            let jws = crate::inst_access::sign_rs256_jws(&payload_val, &priv_key, kid.as_deref())
-                .map_err(|e| Fallback::raised("OpenSSL::PKey::RSAError", e.to_string()))?;
-            sj::encode_unencrypted_jws(&jws)
-        } else {
-            let key = crate::security_yml::jwt_encryption_key()?;
-            let jws = sj::sign_hs256_jws(&payload_val, key.as_bytes());
-            sj::encode_unencrypted_jws(&jws)
-        }
+        let jws = sj::sign_unencrypted(pool, call.ctx.app.test_mode, &payload_val).await?;
+        sj::encode_unencrypted_jws(&jws)
     } else if symmetric {
         let (Some(signing), Some(encryption)) = (secrets.signing.as_deref(), secrets.encryption.as_deref()) else {
             return Ok(call.error(ApiError::Status(StatusCode::UNAUTHORIZED)));
@@ -328,7 +321,7 @@ async fn create_action(call: Call, domain: String) -> Result<Response, Fallback>
         };
         sj::encode_services_jwt(&payload_val, signing, enc_32, Some(&environment))
     } else {
-        let present = load_present_jwk(pool, call.ctx.app.test_mode).await?;
+        let present = sj::load_present_jwk(pool, call.ctx.app.test_mode).await?;
         let (Some((priv_key, kid)), Some(encryption)) = (present, secrets.encryption.as_deref()) else {
             return Ok(call.error(ApiError::Status(StatusCode::UNAUTHORIZED)));
         };
@@ -407,26 +400,6 @@ async fn inst_access_create_action(call: Call, domain: String) -> Result<Respons
             Err(Fallback::raised("ArgumentError", msg.into()))
         }
     }
-}
-
-async fn load_present_jwk(
-    pool: &canvas_db::PgPool,
-    test_mode: bool,
-) -> Result<Option<(rsa::RsaPrivateKey, Option<String>)>, Fallback> {
-    let raw = crate::dynamic_settings::find(Some("services-jwt"))
-        .tree("store")
-        .fetch(Some(pool), test_mode, "jwk-present.json", None)
-        .await
-        .map_err(|e| Fallback::raised("StandardError", format!("{e:?}")))?;
-    let Some(raw) = raw.filter(|v| !v.trim().is_empty()) else {
-        return Ok(None);
-    };
-    let Value::Object(jwk) = serde_json::from_str::<Value>(&raw)
-        .map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?
-    else {
-        return Ok(None);
-    };
-    Ok(sj::parse_private_rsa_jwk(&jwk))
 }
 
 async fn context_grants(

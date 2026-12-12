@@ -2,6 +2,7 @@
 //! and `services_jwt.rb`): HS256 JWS wrapped in a direct AES-256-GCM compact
 //! JWE (`alg: "dir"`, `enc: "A256GCM"`), then standard base64 encoded.
 
+use crate::api::Fallback;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
@@ -47,6 +48,48 @@ pub fn encrypt_jws_to_services_jwt(
 /// Standard-base64 encodes an unencrypted JWS (`CanvasSecurity.base64_encode`).
 pub fn encode_unencrypted_jws(jws: &str) -> String {
     STANDARD.encode(jws.as_bytes())
+}
+
+pub(crate) async fn load_present_jwk(
+    pool: &canvas_db::PgPool,
+    test_mode: bool,
+) -> Result<Option<(rsa::RsaPrivateKey, Option<String>)>, Fallback> {
+    let raw = crate::dynamic_settings::find(Some("services-jwt"))
+        .tree("store")
+        .fetch(Some(pool), test_mode, "jwk-present.json", None)
+        .await
+        .map_err(|e| Fallback::raised("StandardError", format!("{e:?}")))?;
+    let Some(raw) = raw.filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let jwk = serde_json::from_str::<Value>(&raw)
+        .map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?;
+    // A present key must be usable as a private signing key. Only an
+    // absent KeyStorage entry permits the CanvasSecurity default key.
+    let Some(jwk) = jwk.as_object().filter(|m| m.get("kty").and_then(Value::as_str) == Some("RSA")) else {
+        return Err(Fallback::raised("JSON::JWK::UnknownAlgorithm", "Unknown Key Type".into()));
+    };
+    if ["n", "e"].iter().any(|key| jwk.get(*key).is_none_or(Value::is_null)) {
+        return Err(Fallback::raised("TypeError", "Can't convert nil into Integer".into()));
+    }
+    parse_private_rsa_jwk(jwk).map(Some)
+        .ok_or_else(|| Fallback::raised("OpenSSL::PKey::RSAError", "private key needed".into()))
+}
+
+/// ServicesJwt.generate(encrypt: false) signs with the current RSA key,
+/// or CanvasSecurity.jwt_encryption_key when KeyStorage returns nil.
+pub(crate) async fn sign_unencrypted(
+    pool: &canvas_db::PgPool,
+    test_mode: bool,
+    payload: &Value,
+) -> Result<String, Fallback> {
+    if let Some((priv_key, kid)) = load_present_jwk(pool, test_mode).await? {
+        crate::inst_access::sign_rs256_jws(payload, &priv_key, kid.as_deref())
+            .map_err(|e| Fallback::raised("OpenSSL::PKey::RSAError", e.to_string()))
+    } else {
+        let key = crate::security_yml::jwt_encryption_key()?;
+        Ok(sign_hs256_jws(payload, key.as_bytes()))
+    }
 }
 
 /// Parses an RSA private JWK stored in `services-jwt/jwk-present.json`.
@@ -440,9 +483,70 @@ pub fn jose_decode(input: &[u8], key: Option<&[u8]>) -> Result<Jose, JoseError> 
     }
 }
 
+/// Canvas::Security::JwtValidator, before the nonce check. LTI deep links
+/// substitute iss/nonce for the ordinary sub/jti assertions.
+pub(crate) fn validate_standard_claims(
+    jwt: &Map<String, Value>, expected_aud: &str, now_secs: i64, subject: &str, nonce: &str,
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    let mut missing = Vec::new();
+    let has = |k: &str| jwt.contains_key(k);
+    if !has(subject) {
+        missing.push("sub");
+    }
+    if !has("aud") {
+        missing.push("aud");
+    }
+    if !has("exp") {
+        missing.push("exp");
+    }
+    if !has("iat") {
+        missing.push("iat");
+    }
+    if !has(nonce) {
+        missing.push("jti");
+    }
+    if !has("iss") {
+        missing.push("iss");
+    }
+    if !missing.is_empty() {
+        errs.push(format!("the following assertions are missing: {}", missing.join(",")));
+        return errs;
+    }
+    let aud_ok = match jwt.get("aud") {
+        Some(Value::String(s)) => s == expected_aud,
+        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(expected_aud)),
+        _ => false,
+    };
+    if !aud_ok {
+        errs.push("the 'aud' is invalid".into());
+        return errs;
+    }
+    let Some(exp) = jwt.get("exp").and_then(Value::as_f64) else {
+        errs.push("the 'exp' must be a number".into());
+        return errs;
+    };
+    if exp < (now_secs - 100_000) as f64 {
+        errs.push("the JWT has expired".into());
+        return errs;
+    }
+    let Some(iat) = jwt.get("iat").and_then(Value::as_f64) else {
+        errs.push("the 'iat' must be a number".into());
+        return errs;
+    };
+    if iat < (now_secs - 300) as f64 {
+        errs.push("the 'iat' must be less than 300 seconds old".into());
+        return errs;
+    }
+    if iat > (now_secs + 30) as f64 {
+        errs.push("the 'iat' must not be in the future".into());
+    }
+    errs
+}
+
 /// `JSON::JWS.decode_compact_serialized` up to `verify!`: header, claims
 /// and signature.
-fn jws_parts(segs: &[&[u8]]) -> Result<(Map<String, Value>, Map<String, Value>, Vec<u8>), JoseError> {
+pub(crate) fn jws_parts(segs: &[&[u8]]) -> Result<(Map<String, Value>, Map<String, Value>, Vec<u8>), JoseError> {
     let mut decoded: Vec<Vec<u8>> = segs.iter().map(|s| urlsafe_decode64(s)).collect::<Option<_>>().ok_or(JoseError::InvalidFormat)?;
     let header = json_object(&decoded[0])?;
     let claims = json_object(&decoded[1])?;
@@ -675,6 +779,16 @@ pub fn decrypt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assertions_differ_for_signed_oembed_and_deep_linking() {
+        let jwt = json!({"iss":"tool","aud":["canvas","other"],"iat":100,"exp":200,"nonce":"abc"});
+        let claims = jwt.as_object().unwrap();
+        assert!(validate_standard_claims(claims, "canvas", 110, "iss", "nonce").is_empty());
+        assert_eq!(validate_standard_claims(claims, "canvas", 110, "sub", "jti"),
+            ["the following assertions are missing: sub,jti"]);
+        assert_eq!(validate_standard_claims(claims, "canvas", 201, "iss", "nonce"), ["the JWT has expired"]);
+    }
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len())
