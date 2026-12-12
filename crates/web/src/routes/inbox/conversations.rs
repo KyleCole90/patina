@@ -1037,43 +1037,12 @@ pub async fn update(call: Call, raw_id: String, lang: Option<String>) -> Outcome
     let old_ws = cp.workflow_state.clone();
     let is_private = conv.private_hash.is_some();
 
-    // 1. subscribed= runs BEFORE workflow_state= (`ConversationParticipant#update`)
-    if let Some(sub_str) = call.params.get("conversation[subscribed]") {
-        let new_sub = str_to_bool(sub_str);
-        if !is_private {
-            let old_sub = cp.subscribed.unwrap_or(true);
-            cp.subscribed = Some(new_sub);
-            if new_sub != old_sub {
-                if new_sub {
-                    let old_lma = cp.last_message_at;
-                    recalculate_cached_data(pool, &mut cp, is_private, false, false, false).await?;
-                    if cp.last_message_at != old_lma
-                        && cp.last_message_at.zip(old_lma).is_some_and(|(a, b)| a > b)
-                    {
-                        cp.workflow_state = "unread".into();
-                    }
-                } else if cp.workflow_state == "unread" {
-                    cp.workflow_state = "read".into();
-                }
-            }
-        }
-    }
-
-    // 2. workflow_state
-    if let Some(ws) = call.params.get("conversation[workflow_state]") {
-        // Workflow's `before_validation :write_initial_state` turns a state
-        // outside the workflow (`""`, `"foo"`) into the initial `unread`
-        cp.workflow_state = if matches!(ws, "read" | "unread" | "archived") { ws } else { "unread" }.to_string();
-    }
-
-    // 3. starred
-    if let Some(st) = call.params.get("conversation[starred]") {
-        cp.label = if str_to_bool(st) {
-            Some("starred".into())
-        } else {
-            None
-        };
-    }
+    apply_participant_update(
+        pool, &mut cp, is_private,
+        call.params.get("conversation[subscribed]").map(str_to_bool),
+        call.params.get("conversation[workflow_state]"),
+        call.params.get("conversation[starred]").map(str_to_bool),
+    ).await?;
 
     let now = call.ctx.clock.now_naive();
     let cp = inbox_store::save_participant(pool, &cp, now).await?;
@@ -3040,6 +3009,55 @@ async fn share_existing_message(
         })
         .collect();
     inbox_store::upsert_message_participants(pool, message_id, &inserts, now).await?;
+    Ok(())
+}
+
+/// Apply ConversationParticipant#update without saving. GraphQL prepares
+/// all participants before saving any of them.
+pub(crate) async fn apply_participant_update(
+    pool: &PgPool,
+    cp: &mut ConversationParticipantRow,
+    is_private: bool,
+    subscribed: Option<bool>,
+    workflow_state: Option<&str>,
+    starred: Option<bool>,
+) -> Result<(), Fallback> {
+    // 1. subscribed= runs BEFORE workflow_state= (`ConversationParticipant#update`)
+    if let Some(new_sub) = subscribed {
+        if !is_private {
+            let old_sub = cp.subscribed.unwrap_or(true);
+            cp.subscribed = Some(new_sub);
+            if new_sub != old_sub {
+                if new_sub {
+                    let old_lma = cp.last_message_at;
+                    recalculate_cached_data(pool, cp, is_private, false, false, false).await?;
+                    if cp.last_message_at != old_lma
+                        && cp.last_message_at.zip(old_lma).is_some_and(|(a, b)| a > b)
+                    {
+                        cp.workflow_state = "unread".into();
+                    }
+                } else if cp.workflow_state == "unread" {
+                    cp.workflow_state = "read".into();
+                }
+            }
+        }
+    }
+
+    // 2. workflow_state
+    if let Some(ws) = workflow_state {
+        // Workflow's `before_validation :write_initial_state` turns a state
+        // outside the workflow (`""`, `"foo"`) into the initial `unread`
+        cp.workflow_state = if matches!(ws, "read" | "unread" | "archived") { ws } else { "unread" }.to_string();
+    }
+
+    // 3. starred
+    if let Some(st) = starred {
+        cp.label = if st {
+            Some("starred".into())
+        } else {
+            None
+        };
+    }
     Ok(())
 }
 

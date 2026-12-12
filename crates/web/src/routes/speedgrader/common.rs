@@ -866,16 +866,28 @@ pub(crate) fn can_view_comment(
         }
         return false;
     }
-    // Moderated assignment, viewer is a provisional grader (not moderator) and comment is by someone else
-    if a.grader_comments_visible_to_graders {
-        return true;
-    }
-    if grades_published(a) {
-        let aid = comment.author_id;
-        aid == Some(sub.user_id) || aid == a.final_grader_id || aid == sub.grader_id
-    } else {
-        comment.author_id == Some(sub.user_id)
-    }
+    provisional_grader_can_view_comment(
+        a.grader_comments_visible_to_graders,
+        grades_published(a),
+        comment.author_id,
+        sub.user_id,
+        a.final_grader_id,
+        sub.grader_id,
+    )
+}
+
+/// SubmissionComment#can_view_comment? after checking authorship,
+/// moderator privileges, peer review and student/observer access.
+pub(crate) fn provisional_grader_can_view_comment(
+    visible_to_graders: bool,
+    published: bool,
+    author_id: Option<i64>,
+    student_id: i64,
+    final_grader_id: Option<i64>,
+    grader_id: Option<i64>,
+) -> bool {
+    visible_to_graders || author_id == Some(student_id)
+        || (published && (author_id == final_grader_id || author_id == grader_id))
 }
 
 /// `Submission#visible_submission_comments_for(current_user)`

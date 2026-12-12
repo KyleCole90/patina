@@ -1293,78 +1293,9 @@ struct RichSection {
     attachment_file: Option<(String, String, bool)>,
 }
 
-/// Ruby 3.4 `String#inspect` for UTF-8 strings.
-fn ruby_inspect_str(s: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x07' => out.push_str("\\a"),
-            '\x08' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\x0b' => out.push_str("\\v"),
-            '\x0c' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            '\x1b' => out.push_str("\\e"),
-            '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
-            c if c.is_control() => {
-                let code = c as u32;
-                if code <= 0xFFFF {
-                    let _ = write!(out, "\\u{code:04X}");
-                } else {
-                    let _ = write!(out, "\\u{{{code:X}}}");
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn ruby_inspect_yaml(val: &canvas_core::yaml::Value) -> String {
-    use canvas_core::yaml::Value as Yaml;
-    match val {
-        Yaml::Nil => "nil".into(),
-        Yaml::Bool(b) => b.to_string(),
-        Yaml::Int(i) => i.to_string(),
-        Yaml::Float(f) => f.to_string(),
-        Yaml::BigDecimal(s) => s.clone(),
-        Yaml::Str(s) => ruby_inspect_str(s),
-        Yaml::Symbol(s) => {
-            if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                format!(":{s}")
-            } else {
-                format!(":{}", ruby_inspect_str(s))
-            }
-        }
-        Yaml::Array(arr) => {
-            let parts: Vec<String> = arr.iter().map(ruby_inspect_yaml).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        Yaml::Hash(map) | Yaml::HashWithIndifferentAccess(map) => {
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| match k {
-                    Yaml::Symbol(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
-                        format!("{n}: {}", ruby_inspect_yaml(v))
-                    }
-                    other => format!("{} => {}", ruby_inspect_yaml(other), ruby_inspect_yaml(v)),
-                })
-                .collect();
-            format!("{{{}}}", parts.join(", "))
-        }
-        _ => "nil".into(),
-    }
-}
-
 /// `content_sections` and the textarea's `content.to_s` (Ruby 3.4 `inspect`).
 fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback> {
+    use crate::api::raised::ruby_inspect_yaml;
     use canvas_core::yaml::Value as Yaml;
     let Some(raw) = raw else { return Ok((vec![], String::new())) };
     if !raw.starts_with("---") {

@@ -2755,7 +2755,7 @@ pub(crate) async fn course_locks_all_announcements(
 }
 
 /// `SendToStream#clear_stream_items`: `delay_if_production` runs it inline in test mode.
-async fn clear_topic_stream_items(
+pub(crate) async fn clear_topic_stream_items(
     call: &Call,
     pool: &canvas_db::PgPool,
     topic_id: i64,

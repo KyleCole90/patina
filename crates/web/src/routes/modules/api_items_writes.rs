@@ -160,7 +160,7 @@ fn parse_comp_req(v: Option<&Param>) -> Result<CompReqOp, Fallback> {
     })
 }
 
-fn asset_table(ct: &str) -> Option<&'static str> {
+pub(crate) fn asset_table(ct: &str) -> Option<&'static str> {
     match ct {
         "Assignment" => Some("assignments"),
         "Attachment" => Some("attachments"),

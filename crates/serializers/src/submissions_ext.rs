@@ -17,7 +17,7 @@ use canvas_policy::Policy;
 use canvas_policy::facts::{CourseState, EnrollmentType};
 use canvas_policy::files_facts::FilesScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::assignment::{AssignmentView, simple_val_to_json};
 use crate::attachment::{
@@ -1165,6 +1165,44 @@ fn quiz_submission_attempt_json(
     Ok(Value::Object(hash))
 }
 
+/// Submission#submission_history keeps the last version in each
+/// submitted second, sorted by submission time. The REST serializer
+/// and the GraphQL history connection share this selection.
+pub fn submission_history<'a>(
+    s: &adb::Submission,
+    versions: &'a [sdb::SubmissionVersionRow],
+) -> Result<Vec<(adb::Submission, Option<&'a sdb::SubmissionVersionRow>)>, Unported> {
+    let mut selected: Vec<(adb::Submission, Option<&'a sdb::SubmissionVersionRow>)> = Vec::new();
+    let mut seen_ts: HashSet<i64> = HashSet::new();
+    for v in versions.iter().rev() {
+        let Some(raw) = v.yaml.as_deref() else {
+            continue;
+        };
+        let model = sdb::parse_submission_version_yaml(s, raw)
+            .map_err(|_| Unported("submission_history version yaml"))?;
+        if let Some(sat) = model.submitted_at {
+            let secs = sat.and_utc().timestamp();
+            if seen_ts.insert(secs) {
+                selected.push((model, Some(v)));
+            }
+        }
+    }
+    if selected.is_empty() {
+        if let Some(first) = versions.first() {
+            if let Some(raw) = first.yaml.as_deref() {
+                let model = sdb::parse_submission_version_yaml(s, raw)
+                    .map_err(|_| Unported("submission_history version yaml"))?;
+                selected.push((model, Some(first)));
+            }
+        }
+    }
+    if selected.is_empty() {
+        selected.push((s.clone(), None));
+    }
+    selected.sort_by_key(|(sub, _)| sub.submitted_at);
+    Ok(selected)
+}
+
 pub fn full_submission_json(
     av: &AssignmentView<'_>,
     extras: &SubmissionExtrasRows,
@@ -1283,40 +1321,10 @@ pub fn full_submission_json(
             .get(&s.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        // Mirror `Submission#submission_history`:
-        // iterate `versions.sort_by(&:created_at).reverse_each`, deduplicate by `submitted_at.to_i`,
-        // fallback to `versions.first` or `[self]`, then sort ascending by `submitted_at` (nil first).
-        let mut selected: Vec<(adb::Submission, Option<i32>)> = Vec::new();
-        let mut seen_ts: HashSet<i64> = HashSet::new();
-        for v in versions.iter().rev() {
-            let Some(raw) = v.yaml.as_deref() else {
-                continue;
-            };
-            let model = sdb::parse_submission_version_yaml(s, raw)
-                .map_err(|_| Unported("submission_history version yaml"))?;
-            if let Some(sat) = model.submitted_at {
-                let secs = sat.and_utc().timestamp();
-                if seen_ts.insert(secs) {
-                    selected.push((model, v.number));
-                }
-            }
-        }
-        if selected.is_empty() {
-            if let Some(first) = versions.first() {
-                if let Some(raw) = first.yaml.as_deref() {
-                    let model = sdb::parse_submission_version_yaml(s, raw)
-                        .map_err(|_| Unported("submission_history version yaml"))?;
-                    selected.push((model, first.number));
-                }
-            }
-        }
-        if selected.is_empty() {
-            selected.push((s.clone(), None));
-        }
-        selected.sort_by_key(|(sub, _)| sub.submitted_at);
+        let selected = submission_history(s, versions)?;
         let mut history_json = Vec::with_capacity(selected.len());
-        for (ver, ver_num) in &selected {
-            let hj = full_submission_attempt_json(av, extras, ver, a, args, true, *ver_num)?;
+        for (ver, version) in &selected {
+            let hj = full_submission_attempt_json(av, extras, ver, a, args, true, version.and_then(|v| v.number))?;
             history_json.push(Value::Object(hj));
         }
         hash.insert("submission_history".into(), Value::Array(history_json));

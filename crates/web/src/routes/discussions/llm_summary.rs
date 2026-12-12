@@ -413,30 +413,23 @@ fn raw_summary_for_refinement(raw_summary: &str) -> String {
     format!("<raw_summary>{}</raw_summary>\n", xml_escape_text(raw_summary))
 }
 
-/// `HtmlTextHelper.strip_tags(message).split.size` for `DiscussionEntry#message_word_count`.
+/// `HtmlTextHelper.strip_tags` removes named references and decodes
+/// decimal ones before truncation or word counting.
+pub(crate) fn strip_tags(html: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"</?[^<>\n]*>?").unwrap());
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#([0-9]+);").unwrap());
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&[a-zA-Z0-9_]+;").unwrap());
+    let text = TAG.replace_all(html, "");
+    let text = NUMBER.replace_all(&text, |m: &regex::Captures<'_>| {
+        m[1].parse().ok().and_then(char::from_u32).map(|c| c.to_string()).unwrap_or_default()
+    });
+    NAME.replace_all(&text, "").into_owned()
+}
+
 fn message_word_count(message: Option<&str>) -> usize {
-    let Some(html) = message else { return 0 };
-    // Strip tags (matching Rails' FullSanitizer for text word counting)
-    let mut text = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => text.push(ch),
-            _ => {}
-        }
-    }
-    // Decode basic HTML entities that FullSanitizer decodes into whitespace/text
-    let decoded = text
-        .replace("&nbsp;", "\u{00a0}")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
-    // Ruby `String#split` with no argument splits on ASCII whitespace (`[ \t\r\n\f\v]+`)
-    decoded.split_ascii_whitespace().count()
+    strip_tags(message.unwrap_or_default()).split_ascii_whitespace().count()
 }
 
 /// `Attachment#mimetype` from filename extension, falling back to stored `content_type` or `"unknown/unknown"`.

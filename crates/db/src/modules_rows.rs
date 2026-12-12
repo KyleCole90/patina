@@ -1064,6 +1064,26 @@ pub async fn visible_assignment_ids_for_students(
     course_id: i64,
     user_ids: &[i64],
 ) -> Result<HashSet<i64>, sqlx::Error> {
+    assignment_visibility_ids(pool, course_id, user_ids, None).await
+}
+
+/// The inverse projection of the same visibility query, used by
+/// Assignment#students_with_visibility after enrollment filtering.
+pub async fn visible_students_for_assignment(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+    assignment_id: i64,
+) -> Result<HashSet<i64>, sqlx::Error> {
+    assignment_visibility_ids(pool, course_id, user_ids, Some(assignment_id)).await
+}
+
+async fn assignment_visibility_ids(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+    assignment_id: Option<i64>,
+) -> Result<HashSet<i64>, sqlx::Error> {
     if user_ids.is_empty() {
         return Ok(HashSet::new());
     }
@@ -1109,6 +1129,7 @@ pub async fn visible_assignment_ids_for_students(
              ON ao.context_module_id = am.module_id AND ao.workflow_state = 'active'
            WHERE o.context_type = 'Course' AND o.context_id = $2
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND ($3::bigint IS NULL OR o.id = $3)
              AND o.only_visible_to_overrides = FALSE
              AND (am.module_id IS NULL OR ao.context_module_id IS NULL)
            UNION
@@ -1121,6 +1142,7 @@ pub async fn visible_assignment_ids_for_students(
              AND ao.workflow_state = 'active'
            WHERE o.context_type = 'Course' AND o.context_id = $2
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND ($3::bigint IS NULL OR o.id = $3)
            UNION
            -- Section override (assignment or module)
            SELECT o.id, e.user_id
@@ -1133,6 +1155,7 @@ pub async fn visible_assignment_ids_for_students(
              AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
            WHERE o.context_type = 'Course' AND o.context_id = $2
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND ($3::bigint IS NULL OR o.id = $3)
            UNION
            -- Group override (assignment or module)
            SELECT o.id, e.user_id
@@ -1147,6 +1170,7 @@ pub async fn visible_assignment_ids_for_students(
            JOIN public.group_memberships gm ON gm.group_id = g.id AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted'
            WHERE o.context_type = 'Course' AND o.context_id = $2
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND ($3::bigint IS NULL OR o.id = $3)
            UNION
            -- ADHOC override (assignment or module)
            SELECT o.id, e.user_id
@@ -1161,6 +1185,7 @@ pub async fn visible_assignment_ids_for_students(
              ON aos.assignment_override_id = ao.id AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted'
            WHERE o.context_type = 'Course' AND o.context_id = $2
              AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND ($3::bigint IS NULL OR o.id = $3)
          ),
          unassigned AS (
            SELECT o.id, e.user_id
@@ -1182,11 +1207,12 @@ pub async fn visible_assignment_ids_for_students(
                ))
              )
          )
-         SELECT DISTINCT vis.id FROM vis
+         SELECT DISTINCT CASE WHEN $3::bigint IS NULL THEN vis.id ELSE vis.user_id END FROM vis
          WHERE NOT EXISTS (SELECT 1 FROM unassigned u WHERE u.id = vis.id AND u.user_id = vis.user_id)",
     )
     .bind(user_ids)
     .bind(course_id)
+    .bind(assignment_id)
     .fetch_all(pool)
     .await?;
     Ok(ids.into_iter().collect())
@@ -5605,6 +5631,8 @@ async fn recompute_slm(
     }
     values.sort_by_key(|v| v.0);
 
+    // SubmissionLifecycleManager's batch SQL stamps both statements with
+    // PostgreSQL transaction time, independent of the request's Time.zone.now.
     let mut tx = pool.begin().await?;
     for (aid, student_id, due_at, grading_period_id, anon, is_qlti) in &values {
         sqlx::query(
@@ -5625,7 +5653,7 @@ async fn recompute_slm(
                  )),
                  anonymous_id = COALESCE(anonymous_id, $5),
                  cached_quiz_lti = $6,
-                 updated_at = $7
+                 updated_at = now() AT TIME ZONE 'UTC'
              WHERE assignment_id = $1 AND user_id = $2
                AND (
                  cached_due_date IS DISTINCT FROM $3
@@ -5641,7 +5669,6 @@ async fn recompute_slm(
         .bind(*grading_period_id)
         .bind(anon)
         .bind(*is_qlti)
-        .bind(now)
         .execute(&mut *tx)
         .await?;
 
@@ -5649,7 +5676,8 @@ async fn recompute_slm(
             "INSERT INTO public.submissions
                (assignment_id, user_id, workflow_state, created_at, updated_at, course_id,
                 cached_due_date, grading_period_id, anonymous_id, cached_quiz_lti, root_account_id)
-             SELECT $1, $2, 'unsubmitted', $7, $7, $8, $3, $4, $5, $6, $9
+             SELECT $1, $2, 'unsubmitted', now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC',
+                    $7, $3, $4, $5, $6, $8
              WHERE NOT EXISTS (
                SELECT 1 FROM public.submissions WHERE assignment_id = $1 AND user_id = $2
              )",
@@ -5660,7 +5688,6 @@ async fn recompute_slm(
         .bind(*grading_period_id)
         .bind(anon)
         .bind(*is_qlti)
-        .bind(now)
         .bind(course_id)
         .bind(root_account_id)
         .execute(&mut *tx)

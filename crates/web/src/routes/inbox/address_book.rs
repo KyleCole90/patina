@@ -1414,7 +1414,7 @@ pub(crate) fn encode_bookmark(val: &Value) -> String {
     format!("bookmark:{}", URL_SAFE_NO_PAD.encode(val.to_string().as_bytes()))
 }
 
-fn decode_bookmark(page: &str) -> Result<Option<Value>, Fallback> {
+pub(crate) fn decode_bookmark(page: &str) -> Result<Option<Value>, Fallback> {
     if page.is_empty() || page == "first" {
         return Ok(None);
     }
@@ -2529,6 +2529,9 @@ fn _unused(_: BTreeMap<i64, EnrollmentTermBrief>, _: StatusCode, _: HeaderValue,
 // ---------------------------------------------------------------------------
 
 pub(crate) struct GraphqlRecipientsResult {
+    /// Synthetic context searches omit the participants collection. GraphQL
+    /// then wraps an empty Array instead of a BookmarkedCollection.
+    pub skip_users: bool,
     pub send_messages_all: bool,
     pub contexts: Vec<Value>,
     pub users: Vec<MessageableUserEntry>,
@@ -2689,6 +2692,7 @@ pub(crate) async fn search_for_graphql(
     };
 
     Ok(Some(GraphqlRecipientsResult {
+        skip_users,
         send_messages_all,
         contexts,
         users,

@@ -256,7 +256,7 @@ impl<'a> Policy<'a> {
     }
 
     /// `DatesOverridable#visible_to_everyone` for an Assignment.
-    fn assignment_visible_to_everyone(&self, a: &Assignment) -> bool {
+    pub fn assignment_visible_to_everyone(&self, a: &Assignment) -> bool {
         let all_ovs = self.all_active_overrides_for(OverrideTarget::Assignment(a.id));
         if all_ovs.iter().any(|o| o.set_type == "Course") {
             return true;

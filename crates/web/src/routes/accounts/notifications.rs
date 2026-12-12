@@ -1262,9 +1262,6 @@ pub(crate) async fn notifications_for_user_and_account(
     let mut sub_account_cache: HashMap<i64, HashSet<i64>> = HashMap::new();
     let mut filtered = Vec::with_capacity(current.len());
     for ann in current {
-        if ann.months_in_display_cycle.is_some() {
-            return Err(Fallback("account_notification months_in_display_cycle"));
-        }
         let ann_roles = roles_by_notif.get(&ann.id).map(Vec::as_slice).unwrap_or(&[]);
         if !ann_roles.is_empty() {
             let ann_is_site_admin = site_admin_id == Some(ann.account_id);
@@ -1354,6 +1351,14 @@ pub(crate) async fn notifications_for_user_and_account(
         }
     }
 
+    let now = ctx.clock.now_naive();
+    let month = (now.year() - 1970) * 12 + now.month0() as i32;
+    current.retain(|ann| {
+        ann.months_in_display_cycle.is_none_or(|period| {
+            period > 0 && user_id.rem_euclid(i64::from(period)) == i64::from(display_cohort(month, period))
+        })
+    });
+
     if current
         .iter()
         .any(|a| a.required_account_service.as_deref() == Some("account_survey_notifications"))
@@ -1383,6 +1388,47 @@ pub(crate) async fn notifications_for_user_and_account(
     current.sort_by(|a, b| a.end_at.cmp(&b.end_at));
     current.reverse();
     Ok(current)
+}
+
+/// AccountNotification.display_for_user? rotates the cohort monthly.
+/// Random.new(period_number).rand(period) uses MT19937 seeded with one
+/// word and rejection sampling of the low bits. Periods are 1..=48.
+fn display_cohort(month: i32, period: i32) -> i32 {
+    if period == 1 {
+        return 0;
+    }
+    let mut state = [0u32; 624];
+    state[0] = (month / period).unsigned_abs();
+    for i in 1..624 {
+        let prev = state[i - 1];
+        state[i] = (prev ^ (prev >> 30)).wrapping_mul(1812433253).wrapping_add(i as u32);
+    }
+    let mask = (period as u32).next_power_of_two() - 1;
+    for i in (0..624).cycle() {
+        let joined = (state[i] & 0x80000000) | (state[(i + 1) % 624] & 0x7fffffff);
+        let twist = if joined & 1 == 1 { 0x9908b0df } else { 0 };
+        state[i] = state[(i + 397) % 624] ^ (joined >> 1) ^ twist;
+        let mut y = state[i];
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c5680;
+        y ^= (y << 15) & 0xefc60000;
+        y ^= y >> 18;
+        let value = (y & mask) as i32;
+        if value < period {
+            return (value + month % period) % period;
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn display_cohort_matches_ruby_for_all_allowed_periods() {
+    // December 2026, months since January 1970.
+    let cohorts: Vec<_> = (1..=48).map(|period| display_cohort(683, period)).collect();
+    assert_eq!(cohorts, [
+        0, 0, 2, 1, 4, 4, 6, 5, 7, 5, 3, 4, 12, 11, 4, 1, 9, 14, 8, 4, 1, 19, 14, 12,
+        2, 2, 12, 13, 6, 14, 22, 20, 16, 29, 12, 18, 36, 14, 35, 18, 32, 10, 3, 31, 16, 36, 21, 6,
+    ]);
 }
 
 fn simple_role_match_key(r: &edb::SimpleRoleRow) -> String {
@@ -1491,7 +1537,7 @@ async fn save_closed_notification_ids(
         seq
     } else {
         let ext_yaml = yaml::encode(&seq);
-        edb::upsert_user_preference_value(pool, user_id, "closed_notifications", &ext_yaml).await?;
+        edb::upsert_user_preference_value(pool, user_id, "closed_notifications", &ext_yaml).await.map_err(Fallback::after_write)?;
         YVal::Symbol("external".into())
     };
     let key = YVal::Symbol("closed_notifications".into());
@@ -1503,7 +1549,7 @@ async fn save_closed_notification_ids(
         pairs.push((key, pref_val));
     }
     let dumped = yaml::encode(&YVal::Hash(pairs));
-    edb::update_user_preferences_yaml(pool, user_id, &dumped, now).await?;
+    edb::update_user_preferences_yaml(pool, user_id, &dumped, now).await.map_err(Fallback::after_write)?;
     Ok(())
 }
 

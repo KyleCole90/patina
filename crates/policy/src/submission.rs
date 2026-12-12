@@ -178,7 +178,7 @@ impl<'a> Policy<'a> {
     }
 
     /// `Submission#user_can_read_grade?(user, for_plagiarism:)`
-    fn submission_user_can_read_grade(
+    pub fn submission_user_can_read_grade(
         &self,
         s: &Submission,
         user: Option<UserId>,

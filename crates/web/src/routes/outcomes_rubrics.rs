@@ -23,6 +23,7 @@ mod outcome_imports;
 mod outcome_proficiency;
 mod outcome_results;
 mod outcomes_api;
+pub(crate) use outcomes_api::ruby_to_f;
 mod outcomes_html_extra;
 mod rubrics_api;
 mod rubrics_llm;
