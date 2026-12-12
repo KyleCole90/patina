@@ -76,6 +76,15 @@ def norm_html(s):
     return re.sub(r"</body> </html>$", "</body>", s)
 
 
+def mask_uuid(v):
+    # a new attachment's random uuid (the DB diff masks it too)
+    if isinstance(v, dict):
+        return {k: "M" if k == "uuid" else mask_uuid(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [mask_uuid(x) for x in v]
+    return v
+
+
 def compare(ra, rb):
     probs = []
     if ra[0] != rb[0]:
@@ -89,7 +98,7 @@ def compare(ra, rb):
     ct = (ra[1].get("content-type") or "").lower()
     if "application/json" in ct:
         try:
-            ja, jb = json.loads(ra[2]), json.loads(rb[2])
+            ja, jb = mask_uuid(json.loads(ra[2])), mask_uuid(json.loads(rb[2]))
             if ja != jb:
                 probs.append(f"json diff\n      R: {json.dumps(ja, sort_keys=True)[:500]}\n      S: {json.dumps(jb, sort_keys=True)[:500]}")
             return probs

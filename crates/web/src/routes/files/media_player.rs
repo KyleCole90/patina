@@ -48,12 +48,8 @@ async fn action(
     raw_id: String,
     kind: Kind,
 ) -> Result<Response, Fallback> {
-    // `load_media_object_from_service` and `access_allowed`'s verifier,
-    // token and location paths
-    for p in ["media_object_id", "verifier", "sf_verifier", "access_token", "instfs_id", "location"] {
-        if req.params.has(p) {
-            return Err(Fallback("media player special param"));
-        }
+    if kind == Kind::Iframe {
+        super::media_objects::check_media_token(&req.params)?;
     }
     let id = parse_numeric_id(&raw_id)?;
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
@@ -65,14 +61,14 @@ async fn action(
         return Err(super::media_objects::media_unauthorized());
     };
     if att.file_state.as_deref() == Some("deleted") || att.workflow_state.as_deref() == Some("deleted") {
-        return Err(Fallback("media player deleted attachment"));
+        return Err(super::media_objects::media_unauthorized());
     }
     let Some(media_id) = att.media_entry_id.clone() else {
         return Err(super::media_objects::media_unauthorized());
     };
-    let has_media_object = canvas_db::media_services_rows::media_object_exists(pool, &media_id).await?;
+    let mo = canvas_db::media_objects_rows::find_media_object_by_media_id(pool, &media_id).await?;
     // the iframe renders the player page without a media object; `show` uses `MediaObject.new`
-    if kind == Kind::Iframe && !has_media_object {
+    if kind == Kind::Iframe && mo.is_none() {
         return Err(Fallback("media player without a media object"));
     }
     // `check_media_permissions`: `access_allowed(access_type: :download)`
@@ -80,24 +76,34 @@ async fn action(
     let now = call.ctx.clock.now_naive();
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
-    let allowed = check_attachment_access(pool, &mut perm, &att, viewer, None, None, "download", domain_root, now).await?;
+    let allowed = check_attachment_access(pool, &mut perm, &att, viewer, call.params.get("verifier"), call.params.get("location"), "download", domain_root, now).await?;
     drop(perm);
     if super::media_objects::kaltura_configured(pool).await? {
         return Err(Fallback("media player with Kaltura configured"));
     }
+    // `load_media_object_from_service`'s `viewed!` runs before `check_media_permissions`
+    let wrote = match &mo {
+        Some(mo) => super::media_objects::viewed(pool, mo, Some(att.id), now).await?,
+        None => false,
+    };
+    let after = |f: Fallback| if wrote { Fallback::after_write(f.0) } else { f };
     let Call { ctx, params, .. } = call;
     let asked_html = html_format;
     // `render_rescue_action` sets `request.format = :html` before rendering
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format: html_format || !headers.contains_key("x-requested-with") };
     if !allowed && req.ctx.login.is_none() {
+        // write-safety: the rescue renders the login redirect in Rust (the job is harmless to repeat anyway)
         return Err(super::media_objects::media_unauthorized());
     }
-    let shell = if req.ctx.login.is_none() { Shell::load_anonymous(&req).await? } else { Shell::load(&req).await? };
+    let shell = if req.ctx.login.is_none() { Shell::load_anonymous(&req).await } else { Shell::load(&req).await };
+    let shell = shell.map_err(after)?;
     if !allowed {
         if !asked_html {
-            return Err(Fallback("media player unauthorized non-HTML"));
+            // write-safety: the rescue renders the JSON 401 in Rust (the job is harmless to repeat anyway)
+            return Err(Fallback::UNAUTHORIZED);
         }
-        let mut res = crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await?;
+        let res = crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
+        let mut res = res.map_err(after)?;
         // `check_media_permissions` halts before `set_response_headers` and `cache_buster`
         let hd = res.headers_mut();
         hd.remove("content-security-policy");
@@ -122,7 +128,7 @@ async fn action(
         context: None,
     };
     let raised = Raised { class: "NoMethodError", message: "undefined method '[]' for nil" };
-    let mut res = crate::rescue::server_error(&req, &shell, &facts, &act, &raised, p).await?;
+    let mut res = crate::rescue::server_error(&req, &shell, &facts, &act, &raised, p).await.map_err(after)?;
     if kind == Kind::Iframe {
         embeddable(&mut res);
     }

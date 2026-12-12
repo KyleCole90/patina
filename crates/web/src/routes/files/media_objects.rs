@@ -36,10 +36,75 @@ pub(super) fn wants_json(req: &Request) -> bool {
             .is_some_and(|a| a.contains("application/json"))
 }
 
-pub(super) fn has_special_media_param(params: &api::Params) -> bool {
-    ["verifier", "sf_verifier", "access_token", "instfs_id", "location"]
-        .iter()
-        .any(|p| params.has(p))
+/// AuthenticationMethods only reads a token on an API route or on
+/// token_auth_allowed? actions. The latter need the non-API JWT login.
+/// FilesController alone sets @access_verifier from sf_verifier.
+pub(super) fn check_media_token(params: &api::Params) -> Result<(), Fallback> {
+    if params.get("access_token").is_some_and(|s| !s.trim().is_empty()) {
+        return Err(Fallback("non-API media token authentication"));
+    }
+    Ok(())
+}
+
+/// `MediaObject#viewed!`: schedules `updated_viewed_at_and_retrieve_details`
+/// unless the object was last viewed more than an hour ago. Returns whether
+/// it wrote. `attachment_id` is `current_attachment`, which `load_media_object`
+/// sets only for an attachment route.
+// write-safety: the job only refreshes last_viewed_at and Kaltura details; a rerun's second copy changes nothing
+pub(super) async fn viewed(
+    pool: &canvas_db::PgPool,
+    mo: &MediaObjectRow,
+    attachment_id: Option<i64>,
+    now: chrono::NaiveDateTime,
+) -> Result<bool, Fallback> {
+    use canvas_jobs::ruby::{self as rj, RubyValue};
+    if let Some(raw) = &mo.data {
+        let data = api::raised::yaml_json_utc(&api::raised::yaml(raw)?)?;
+        if let Some(at) = data.get("last_viewed_at").filter(|v| !v.is_null()) {
+            let at = at
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .ok_or(Fallback("media viewed! last_viewed_at"))?;
+            if at.naive_utc() <= now - chrono::Duration::hours(1) {
+                return Ok(false);
+            }
+        }
+    }
+    let current_attachment = attachment_id.map_or(RubyValue::Nil, |id| RubyValue::ActiveRecord { class: "Attachment".into(), id });
+    let job = rj::RubyJob::PerformableMethod(
+        rj::PerformableMethod::on_record("MediaObject", mo.id, "updated_viewed_at_and_retrieve_details")
+            .args(vec![rj::naive_utc_to_time_with_zone(now), current_attachment])
+            .sender(rj::Sender::SelfObject),
+    );
+    let opts = rj::RubyOptions {
+        max_attempts: 1,
+        shard_id: rj::shard_id_from_default(canvas_db::default_shard_id(pool).await?),
+        ..rj::RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await?;
+    rj::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+    Ok(true)
+}
+
+/// `after_action :cache_buster`: a page (not API, not XHR) request's
+/// successful answer gets `set_no_cache_headers`.
+pub(super) fn cache_buster(req: &Request) -> bool {
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    !xhr && !req.uri().path().starts_with("/api/")
+}
+
+/// Applies [`cache_buster`]'s answer to a successful (2xx) answer. A raise
+/// or a halting filter skips after_actions; those answers set their own
+/// headers, and so does an action's own redirect.
+pub(super) fn bust_cache(mut res: Response, bust: bool) -> Response {
+    if bust && res.status().is_success() && res.extensions().get::<crate::proxy::Proxied>().is_none() {
+        super::w16_b2::apply_cache_buster(&mut res, false);
+    }
+    res
 }
 
 pub(super) fn params_str_list(params: &api::Params, key: &str) -> Vec<String> {
@@ -285,7 +350,7 @@ pub(super) async fn check_attachment_media_perm(
         return Ok(Err(unauthorized(call)));
     }
     let mut perm = FilePerm::load(call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
-    let allowed = check_attachment_access(pool, &mut perm, &att, viewer, None, None, access_type, domain_root, now).await?;
+    let allowed = check_attachment_access(pool, &mut perm, &att, viewer, call.params.get("verifier"), call.params.get("location"), access_type, domain_root, now).await?;
     if !allowed {
         return Ok(Err(unauthorized(call)));
     }
@@ -335,6 +400,9 @@ async fn index_action(
     if let Some(res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
+    // `index` finds its context into a local, never `get_context`'s `@context`
+    call.ctx.skip_context_enrollment();
+    crate::after_write::note_no_context();
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
     let now = call.ctx.clock.now_naive();
@@ -358,12 +426,7 @@ async fn index_action(
         }
     };
 
-    let sort_created = call.params.get("sort") == Some("created_at");
-    if let Some(s) = call.params.get("sort") {
-        if !matches!(s, "title" | "created_at") {
-            return Err(Fallback("media_objects index custom sort"));
-        }
-    }
+    let sort = call.params.get("sort").unwrap_or("title");
     let desc = call.params.get("order") == Some("desc");
     let search = call.params.get("search_term");
     let exclude = params_str_list(&call.params, "exclude");
@@ -410,7 +473,7 @@ async fn index_action(
                 let att_ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
                 let mut aperm = FilePerm::load(&call, FilesScope { attachments: att_ids, ..FilesScope::default() }).await?;
                 for att in atts {
-                    if check_attachment_access(pool, &mut aperm, &att, Some(me), None, None, "download", domain_root, now).await? {
+                    if check_attachment_access(pool, &mut aperm, &att, Some(me), call.params.get("verifier"), call.params.get("location"), "download", domain_root, now).await? {
                         if let Some(mid) = att.media_entry_id {
                             ids.push(mid);
                         }
@@ -421,7 +484,15 @@ async fn index_action(
         }
     };
 
-    let all = mdb::list_media_objects_by_media_ids(pool, &media_ids, search, sort_created, desc).await?;
+    // `order(sort => dir)` quotes an unknown key as a bare column, and
+    // PostgreSQL's error then quotes Rails' own SQL text.
+    if sort != "title" && !mdb::media_object_column(pool, sort).await? {
+        if wrote {
+            return Err(Fallback::after_write(format!("unknown media_objects sort column {sort}")));
+        }
+        return Err(Fallback("media_objects index unknown sort column"));
+    }
+    let all = mdb::list_media_objects_by_media_ids(pool, &media_ids, search, sort, desc).await?;
     let Some(page) = ApiPage::from_params(&call.params, all.len()) else {
         return Ok(call.error(ApiError::Json(
             StatusCode::NOT_FOUND,
@@ -472,12 +543,16 @@ async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
 
-    let Some(ctx_code) = call.params.get("context_code") else {
-        return Ok(unauthorized(&call));
-    };
+    let no_context = || Fallback::nil_method("grants_any_right?");
+    let ctx_code = call.params.get("context_code").ok_or_else(no_context)?;
     let (ctx_type, ctx_id, allowed) = if let Some(rest) = ctx_code.strip_prefix("user_") {
-        let uid: i64 = rest.parse().map_err(|_| Fallback("media_objects create context_code"))?;
-        ("User", uid, uid == me)
+        let uid = api::find::find_id(rest)?.ok_or_else(no_context)?;
+        if !canvas_db::submissions_rows::user_exists(pool, uid).await? {
+            return Err(no_context());
+        }
+        let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
+        let can = super::verifier::context_right(&mut perm, "user", uid, Some(UserId(me)), "read").await?;
+        ("User", uid, can)
     } else if let Some(rest) = ctx_code.strip_prefix("course_") {
         let course = match find_course(&call, rest).await? {
             Ok(c) => c,
@@ -505,37 +580,42 @@ async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
             })
             .await?;
         ("Group", group.id, can)
+    } else if let Some(rest) = ctx_code.strip_prefix("account_") {
+        let id = api::find::find_id(rest)?.ok_or_else(no_context)?;
+        fdb::find_account(pool, id).await?.ok_or_else(no_context)?;
+        let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
+        let can = super::verifier::context_right(&mut perm, "account", id, Some(UserId(me)), "read").await?;
+        ("Account", id, can)
     } else {
-        return Err(Fallback("media_objects create other context_code"));
+        return Err(no_context());
     };
+    // `@context = Context.find_by_asset_string(...)`
+    crate::after_write::note_context(ctx_type, ctx_id);
 
     if !allowed {
         return Ok(unauthorized(&call));
     }
 
-    let (Some(media_id), Some(media_type), Some(raw_title)) =
-        (call.params.get("id"), call.params.get("type"), call.params.get("title"))
-    else {
-        return Err(Fallback("media_objects create missing id, type or title"));
+    let (Some(media_id), Some(media_type)) = (call.params.get("id"), call.params.get("type")) else {
+        return Err(Fallback::nil_method("attachment_id"));
     };
-    if media_id.is_empty() || media_type.is_empty() || raw_title.trim().is_empty() {
-        return Err(Fallback("media_objects create blank values"));
+    if ctx_type == "Account" {
+        return Err(Fallback::nil_method("attachment_id"));
     }
-    let title = truncate_text(raw_title, 255);
+    if media_id.trim().is_empty() {
+        return Ok(api::error::record_invalid(&call, &[("media_id", "can't be blank", "blank")]));
+    }
+    let title = call.params.get("title").map(|s| truncate_text(s, 255));
     let user_entered_title = call
         .params
         .get("user_entered_title")
         .filter(|s| !s.trim().is_empty())
         .map(|s| truncate_text(s, 255));
 
-    // Fall back if an existing object already matches (update path) or has an existing attachment
-    if mdb::find_or_check_existing_media_object(pool, media_id, media_type, ctx_type, ctx_id)
-        .await?
-        .is_some()
+    let existing = mdb::find_or_check_existing_media_object(pool, media_id, media_type, ctx_type, ctx_id).await?;
+    if existing.as_ref().is_some_and(|m| m.attachment_id.is_none())
+        || (existing.is_none() && canvas_db::media_services_rows::media_object_exists(pool, media_id).await?)
     {
-        return Err(Fallback("media_objects create existing object"));
-    }
-    if canvas_db::media_services_rows::media_object_exists(pool, media_id).await? {
         return Err(Fallback("media_objects create duplicate media_id"));
     }
 
@@ -551,42 +631,56 @@ async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
     let restrictions_val = Value::Object(restrictions);
 
     let now = call.ctx.clock.now_naive();
-    let uuid = canvas_slug(None, 40);
-    let (id, attachment_id) = mdb::create_context_media_object(
-        pool,
-        &NewContextMediaObject {
-            user_id: me,
-            context_type: ctx_type,
-            context_id: ctx_id,
-            root_account_id: root_id,
-            media_id,
-            media_type,
-            title: &title,
-            user_entered_title: user_entered_title.as_deref(),
-            attachment_uuid: &uuid,
-            viewer_restrictions: &restrictions_val.to_string(),
-            now,
-        },
-    )
-    .await?;
-
-    // `after_create :retrieve_details_later`
+    let mut uuid = canvas_slug(None, 40);
+    let mut data = json!({});
+    if let Some(mo) = &existing {
+        if let Some(raw) = &mo.data {
+            data = api::raised::yaml_json_utc(&api::raised::yaml(raw)?)?;
+        }
+        if let Some(aid) = mo.attachment_id {
+            uuid = fdb::attachment_by_id(pool, aid).await?.and_then(|a| a.uuid)
+                .ok_or_else(|| Fallback::nil_method("uuid"))?;
+        }
+    }
     let default_shard_id = canvas_db::default_shard_id(pool).await?;
     let shard = canvas_jobs::ruby::shard_id_from_default(default_shard_id);
-    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-        canvas_jobs::ruby::PerformableMethod::on_record("MediaObject", id, "retrieve_details_ensure_codecs")
-            .sender(canvas_jobs::ruby::Sender::SelfObject),
-    );
-    let opts = canvas_jobs::ruby::RubyOptions {
-        max_attempts: 1,
-        shard_id: shard,
-        ..canvas_jobs::ruby::RubyOptions::default()
+    let restrictions_json = restrictions_val.to_string();
+    let attrs = NewContextMediaObject {
+        user_id: me,
+        context_type: ctx_type,
+        context_id: ctx_id,
+        root_account_id: root_id,
+        media_id,
+        media_type,
+        title: title.as_deref(),
+        user_entered_title: user_entered_title.as_deref(),
+        attachment_uuid: &uuid,
+        viewer_restrictions: &restrictions_json,
+        now,
     };
-    let mut conn = pool.acquire().await?;
-    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
-        .await
-        .map_err(Fallback::after_write)?;
+    let (id, attachment_id, updated_at) = if let Some(mo) = &existing {
+        let saved = mdb::save_context_media_object(pool, mo.id, &attrs).await?;
+        (mo.id, mo.attachment_id.expect("checked above"), saved.unwrap_or(mo.updated_at))
+    } else {
+        let (id, attachment_id) = mdb::create_context_media_object(pool, &attrs).await?;
+        // the attachment's `touch_context`
+        fdb::touch_context(pool, ctx_type, ctx_id, now).await.map_err(Fallback::after_write)?;
+        // Only after_create schedules retrieve_details_later.
+        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+            canvas_jobs::ruby::PerformableMethod::on_record("MediaObject", id, "retrieve_details_ensure_codecs")
+                .sender(canvas_jobs::ruby::Sender::SelfObject),
+        );
+        let opts = canvas_jobs::ruby::RubyOptions {
+            max_attempts: 1,
+            shard_id: shard,
+            ..canvas_jobs::ruby::RubyOptions::default()
+        };
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+        canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+        (id, attachment_id, now)
+    };
     if user_entered_title.is_some() {
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
         let title_job = canvas_jobs::ruby::RubyJob::PerformableMethod(
             canvas_jobs::ruby::PerformableMethod::on_record("MediaObject", id, "update_title_on_kaltura")
                 .sender(canvas_jobs::ruby::Sender::SelfObject),
@@ -600,30 +694,32 @@ async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
             .map_err(Fallback::after_write)?;
     }
 
-    let ts = crate::routes::auth::fmt_time(now);
+    let old = existing.as_ref();
+    let title = title.as_deref().or_else(|| old?.title.as_deref());
+    let user_entered_title = user_entered_title.as_deref().or_else(|| old?.user_entered_title.as_deref());
     Ok(call.json(json!({
         "media_object": {
             "id": id,
             "user_id": me,
             "context_id": ctx_id,
             "context_type": ctx_type,
-            "workflow_state": "active",
-            "user_type": null,
+            "workflow_state": old.map_or("active", |m| m.workflow_state.as_str()),
+            "user_type": old.and_then(|m| m.user_type.as_deref()),
             "title": title,
             "user_entered_title": user_entered_title,
             "media_id": media_id,
             "media_type": media_type,
-            "duration": null,
-            "max_size": null,
+            "duration": old.and_then(|m| m.duration),
+            "max_size": old.and_then(|m| m.max_size),
             "root_account_id": root_id,
-            "data": {},
-            "created_at": ts,
-            "updated_at": ts,
+            "data": data,
+            "created_at": crate::routes::auth::fmt_time(old.map_or(now, |m| m.created_at)),
+            "updated_at": crate::routes::auth::fmt_time(updated_at),
             "attachment_id": attachment_id,
-            "total_size": null,
-            "old_media_id": null,
-            "auto_caption_status": null,
-            "auto_caption_media_id": null,
+            "total_size": old.and_then(|m| m.total_size),
+            "old_media_id": old.and_then(|m| m.old_media_id.as_deref()),
+            "auto_caption_status": old.and_then(|m| m.auto_caption_status.as_deref()),
+            "auto_caption_media_id": old.and_then(|m| m.auto_caption_media_id.as_deref()),
             "viewer_restrictions": restrictions_val,
             "uuid": uuid,
         },
@@ -659,9 +755,6 @@ async fn update_action(
     attachment_id: Option<String>,
     lang: Option<String>,
 ) -> Result<Response, Fallback> {
-    if has_special_media_param(&call.params) {
-        return Err(Fallback("media_objects update special param"));
-    }
     if let Some(res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
@@ -675,7 +768,7 @@ async fn update_action(
             Err(res) => return Ok(res),
         };
         let Some(mo) = mo else {
-            return Err(Fallback("update_media_object attachment without media_object"));
+            return Err(Fallback::nil_method("user_entered_title="));
         };
         mo
     } else {
@@ -795,8 +888,8 @@ async fn media_view_json_action(
     media_object_id: Option<String>,
     kind: MediaViewKind,
 ) -> Result<Response, Fallback> {
-    if has_special_media_param(&call.params) {
-        return Err(Fallback("media view special param"));
+    if kind == MediaViewKind::Iframe {
+        check_media_token(&call.params)?;
     }
     let pool = call.ctx.app.db.default_pool();
     let mid: Option<String> = media_object_id
@@ -813,6 +906,11 @@ async fn media_view_json_action(
     if kaltura_configured(pool).await? {
         return Err(Fallback("media view with Kaltura configured"));
     }
+    // `load_media_object_from_service`'s `viewed!`, before the permission check
+    let wrote = match &mo {
+        Some(m) => viewed(pool, m, None, call.ctx.clock.now_naive()).await?,
+        None => false,
+    };
     let mid_s = mid.as_deref().unwrap_or("").to_string();
     let act = Action {
         controller: "media_objects",
@@ -822,7 +920,8 @@ async fn media_view_json_action(
         context: None,
     };
     let raised = Raised { class: "NoMethodError", message: "undefined method '[]' for nil" };
-    crate::rescue::api_error(&call, &facts, &act, &raised).await
+    let res = crate::rescue::api_error(&call, &facts, &act, &raised).await;
+    if wrote { res.map_err(|f| Fallback::after_write(f.0)) } else { res }
 }
 
 async fn media_view_action(
@@ -832,8 +931,8 @@ async fn media_view_action(
     media_object_id: Option<String>,
     kind: MediaViewKind,
 ) -> Result<Response, Fallback> {
-    if has_special_media_param(&req.params) {
-        return Err(Fallback("media view special param"));
+    if kind == MediaViewKind::Iframe {
+        check_media_token(&req.params)?;
     }
     let pool = req.ctx.app.db.default_pool();
     let mid: Option<String> = media_object_id
@@ -877,7 +976,14 @@ async fn media_view_action(
         context: None,
     };
     let raised = Raised { class: "NoMethodError", message: "undefined method '[]' for nil" };
-    let mut res = crate::rescue::server_error(&req, &shell, &facts, &act, &raised, p).await?;
+    // `load_media_object_from_service`'s `viewed!` (a before_action; nothing
+    // since then wrote or depends on it)
+    let wrote = match &mo {
+        Some(m) => viewed(pool, m, None, req.ctx.clock.now_naive()).await?,
+        None => false,
+    };
+    let res = crate::rescue::server_error(&req, &shell, &facts, &act, &raised, p).await;
+    let mut res = if wrote { res.map_err(|f| Fallback::after_write(f.0))? } else { res? };
     if kind != MediaViewKind::Info {
         res.headers_mut().remove("content-security-policy");
     }
@@ -907,9 +1013,6 @@ async fn inline_action(
     headers: HeaderMap,
     json_req: bool,
 ) -> Result<Response, Fallback> {
-    if has_special_media_param(&req.params) {
-        return Err(Fallback("media_object_inline special param"));
-    }
     let pool = req.ctx.app.db.default_pool();
     // `load_media_object` ONLY checks `params[:attachment_id]` or `params[:media_object_id]`,
     // NOT `params[:id]`!
@@ -1011,52 +1114,77 @@ async fn serve_redirect(
 ) -> Response {
     let headers = req.headers().clone();
     let json_req = wants_json(&req);
-    api::serve(app, req, move |call| redirect_action(call, media_object_id, attachment_id, headers, json_req)).await
+    let bust = cache_buster(&req);
+    let res = api::serve(app, req, move |call| redirect_action(call, media_object_id, attachment_id, headers, json_req)).await;
+    bust_cache(res, bust)
 }
 
 async fn redirect_action(
     call: Call,
     media_object_id: Option<String>,
     attachment_id: Option<String>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     json_req: bool,
 ) -> Result<Response, Fallback> {
-    if has_special_media_param(&call.params) {
-        return Err(Fallback("media_object_redirect special param"));
-    }
+    check_media_token(&call.params)?;
     let pool = call.ctx.app.db.default_pool();
-    if let Some(ref raw_att) = attachment_id {
+    let (mo, current_attachment) = if let Some(ref raw_att) = attachment_id {
         let att_id = parse_numeric_id(raw_att)?;
-        if let Err(res) = check_attachment_media_perm(&call, att_id, "download").await? {
-            if !json_req {
-                return Err(media_unauthorized());
+        match check_attachment_media_perm(&call, att_id, "download").await? {
+            Ok((att, mo)) => (mo, Some(att.id)),
+            Err(res) => {
+                if !json_req {
+                    return Err(media_unauthorized());
+                }
+                return Ok(res);
             }
-            return Ok(res);
         }
     } else if let Some(ref mid) = media_object_id {
-        if mdb::find_media_object_by_media_id(pool, mid).await?.is_none() {
+        let Some(mo) = mdb::find_media_object_by_media_id(pool, mid).await? else {
             if !json_req {
                 return Err(media_unauthorized());
             }
             return Ok(unauthorized(&call));
-        }
-    }
-    let Some(config) = kaltura_config(pool).await? else {
-        return Ok(plain_text_ok("Media Objects not configured"));
+        };
+        (Some(mo), None)
+    } else {
+        (None, None)
     };
-    let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
-    if perm.ask(|p| p.feature_enabled(p.site_admin(), "authenticated_iframe_content")).await? {
-        // the media source's URL, fetched to follow its redirect
-        return Err(media_sources_error(pool).await);
+    let config = kaltura_config(pool).await?;
+    let url = match &config {
+        None => None,
+        Some(config) => {
+            let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
+            if perm.ask(|p| p.feature_enabled(p.site_admin(), "authenticated_iframe_content")).await? {
+                // the media source's URL, fetched to follow its redirect
+                return Err(media_sources_error(pool).await);
+            }
+            // `CanvasKaltura::ClientV3#assetSwfUrl(params[:id])`: the route has no `:id`
+            Some(format!(
+                "https://{}/kwidget/wid/_{}/uiconf_id/{}/entry_id/",
+                config.interp("domain")?,
+                config.interp("partner_id")?,
+                config.interp("player_ui_conf")?,
+            ))
+        }
+    };
+    // `@media_object&.viewed!` comes first in the action; the reads above can't see it
+    if let Some(mo) = &mo {
+        viewed(pool, mo, current_attachment, call.ctx.clock.now_naive()).await?;
     }
-    // `CanvasKaltura::ClientV3#assetSwfUrl(params[:id])`: the route has no `:id`
-    let url = format!(
-        "https://{}/kwidget/wid/_{}/uiconf_id/{}/entry_id/",
-        config.interp("domain")?,
-        config.interp("partner_id")?,
-        config.interp("player_ui_conf")?,
-    );
-    Ok(crate::redirect::found(&url))
+    Ok(match url {
+        None => plain_text_ok("Media Objects not configured"),
+        Some(url) => {
+            let mut res = crate::redirect::found(&url);
+            // `after_action :cache_buster`
+            let xhr = headers
+                .get("x-requested-with")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+            super::w16_b2::apply_cache_buster(&mut res, xhr);
+            res
+        }
+    })
 }
 
 // ===========================================================================
@@ -1182,9 +1310,6 @@ async fn immersive_view_action(
     headers: HeaderMap,
     json_req: bool,
 ) -> Result<Response, Fallback> {
-    if has_special_media_param(&req.params) {
-        return Err(Fallback("immersive_view special param"));
-    }
     let att_id = parse_numeric_id(&raw_att)?;
     let call = Call {
         origin: format!("{}://{}", req.scheme, req.host),
@@ -1227,7 +1352,7 @@ async fn immersive_view_action(
             )));
         }
         if req.ctx.login.is_none() {
-            return Err(Fallback("immersive_view 404 logged out"));
+            return Err(Fallback::not_found_at(Default::default()));
         }
         req.ctx.localized = true;
         let mut shell = Shell::load(&req).await?;

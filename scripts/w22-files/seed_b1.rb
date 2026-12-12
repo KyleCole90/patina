@@ -71,6 +71,8 @@ ulocked = mk.call(teacher, "ulocked.zip", "application/zip", "PK", locked: true)
 
 track = mo.media_tracks.create!(user: teacher, locale: "fr", kind: "subtitles", content: "1\n00:00:01,000 --> 00:00:02,000\nbonjour\n")
 
+unsafe_track = mo.media_tracks.create!(user: teacher, locale: "es", kind: "subtitles", content: "original")
+unsafe_track.update_column(:content, %(<tt xmlns="unsafe">))
 puts JSON.generate({
   root: root.id,
   teacher: teacher.id, teacher_p: teacher_p.id,
@@ -80,6 +82,7 @@ puts JSON.generate({
   zip: zip.id, hidden: hidden.id, future: future.id, past: past.id, locked: locked.id, in_lfolder: in_lfolder.id,
   deleted: deleted.id, replaced: replaced.id, processing: processing.id, video: video.id, maybe: maybe.id,
   udeleted: udeleted.id, umedia: umedia.id, uproc: uproc.id, uzip: uzip.id, ulocked: ulocked.id,
+  video_uuid: video.uuid, unsafe_track: unsafe_track.id,
   mo: mo.media_id, track: track.id, nofile_folder: nofile_folder.id,
   croot: Folder.root_folders(course).first.id, bin: bin.id,
 })

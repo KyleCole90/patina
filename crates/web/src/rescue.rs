@@ -210,6 +210,23 @@ async fn token_meta(ctx: &crate::ctx::Ctx) -> Result<String, Fallback> {
     Ok(format!("at={};dk={};", t.id, t.developer_key_id))
 }
 
+/// `ApplicationController`'s `rescue_from ..., with: :rescue_expected_error_type`.
+const EXPECTED: &[&str] = &[
+    "ActionController::InvalidCrossOriginRequest",
+    "ActionController::ParameterMissing",
+    "ActionController::UnknownFormat",
+    "ActiveRecord::RecordInvalid",
+    "ActionView::MissingTemplate",
+    "ActiveRecord::StaleObjectError",
+    "RequestError",
+    "Canvas::Security::TokenExpired",
+    "SearchTermHelper::SearchTermTooShortError",
+    "CanvasHttp::CircuitBreakerError",
+    "InstFS::ServiceError",
+    "InstFS::BadRequestError",
+    "BookmarkedCollection::InvalidPage",
+];
+
 /// Logs `raised` and renders Rails' answer to it. `page` carries what the
 /// action set before it raised (`@page_title`, body classes); the 500
 /// view's own title, bundles and content are added here.
@@ -241,13 +258,18 @@ pub(crate) async fn server_error(
     }
     let request_context_id = crate::api::error_report::request_context_id();
     let html_xhr = req.params.get("html_xhr").is_some_and(|v| !v.is_empty());
-    let id = log_exception(&req.ctx, f, act, raised, &request_context_id, html_xhr).await?;
-    sess.set("last_error_id", SessionVal::Int(id));
+    // `rescue_expected_error_type` captures at :info, which writes no report
+    let id = if EXPECTED.contains(&raised.class) {
+        None
+    } else {
+        Some(log_exception(&req.ctx, f, act, raised, &request_context_id, html_xhr).await?)
+    };
+    sess.set("last_error_id", id.map_or(SessionVal::Nil, SessionVal::Int));
 
     let mut res = if f.xhr() {
         // `render_xhr_exception`
         let body = json!({
-            "errors": { "base": format!("Unexpected error, ID: {id}") },
+            "errors": { "base": format!("Unexpected error, ID: {}", id.map_or("unknown".to_string(), |i| i.to_string())) },
             "status": "500 Internal Server Error",
         });
         let mut res = (StatusCode::INTERNAL_SERVER_ERROR, body.to_string()).into_response();

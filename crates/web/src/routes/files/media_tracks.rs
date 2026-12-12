@@ -16,7 +16,7 @@ use canvas_policy::ids::AccountId;
 use serde_json::{Map, Value, json};
 
 use super::media_objects::{
-    check_attachment_media_perm, has_special_media_param, media_object_api_json,
+    bust_cache, cache_buster, check_attachment_media_perm, check_media_token, media_object_api_json,
     media_object_grants_captions, params_str_list, wants_json,
 };
 use super::{FilePerm, check_attachment_access, parse_numeric_id, viewer_id};
@@ -132,6 +132,23 @@ fn replace_srt_comma(s: &str) -> String {
     out
 }
 
+fn track_errors(locale: &str, kind: &str, content: &str) -> Vec<api::error::RecordError<'static>> {
+    let mut errors = Vec::new();
+    if !VALID_KINDS.contains(&kind) {
+        errors.push(("kind", "is not included in the list", "inclusion"));
+    }
+    if content.trim().is_empty() {
+        errors.push(("content", "can't be blank", "blank"));
+    }
+    if !is_valid_locale(locale) {
+        errors.push(("locale", "is invalid", "invalid"));
+    }
+    if looks_like_ttml(content) {
+        errors.push(("content", "TTML tracks are not allowed because they are susceptible to xss attacks", "invalid"));
+    }
+    errors
+}
+
 fn media_track_api_json(t: &MediaTrackRow, include: &[String]) -> Value {
     let asr = t.kind.as_deref() == Some("subtitles") && t.external_id.as_deref().is_some_and(|s| !s.is_empty());
     let mut m = Map::new();
@@ -216,7 +233,8 @@ pub(super) async fn index_by_media_object(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| index_action(call, MediaTarget::MediaObject(media_object_id), lang)).await
+    let bust = cache_buster(&req);
+    bust_cache(api::serve(app, req, move |call| index_action(call, MediaTarget::MediaObject(media_object_id), lang)).await, bust)
 }
 
 pub(super) async fn index_by_attachment(
@@ -225,13 +243,11 @@ pub(super) async fn index_by_attachment(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| index_action(call, MediaTarget::Attachment(attachment_id), lang)).await
+    let bust = cache_buster(&req);
+    bust_cache(api::serve(app, req, move |call| index_action(call, MediaTarget::Attachment(attachment_id), lang)).await, bust)
 }
 
 async fn index_action(call: Call, target: MediaTarget, lang: Option<String>) -> Result<Response, Fallback> {
-    if has_special_media_param(&call.params) {
-        return Err(Fallback("media_tracks index special param"));
-    }
     if let Some(res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
@@ -274,21 +290,23 @@ pub(super) async fn show_by_attachment(
 }
 
 async fn serve_show(app: AppState, req: Request, target: MediaTarget, raw_id: String) -> Response {
-    let conditional = req.headers().contains_key(header::IF_NONE_MATCH)
-        || req.headers().contains_key(header::IF_MODIFIED_SINCE);
     let json_req = wants_json(&req);
-    api::serve(app, req, move |call| show_action(call, target, raw_id, conditional, json_req)).await
+    let if_none_match = req.headers().contains_key(header::IF_NONE_MATCH);
+    let bust = cache_buster(&req);
+    bust_cache(api::serve(app, req, move |call| show_action(call, target, raw_id, if_none_match, json_req)).await, bust)
 }
 
 async fn show_action(
     call: Call,
     target: MediaTarget,
     raw_id: String,
-    conditional: bool,
+    if_none_match: bool,
     json_req: bool,
 ) -> Result<Response, Fallback> {
-    if conditional || has_special_media_param(&call.params) {
-        return Err(Fallback("media_tracks show conditional or special param"));
+    check_media_token(&call.params)?;
+    // `stale?(etag: @media_track)`: Rails' record ETag, which Rust doesn't compute
+    if if_none_match {
+        return Err(Fallback("media_tracks show If-None-Match"));
     }
     let track_id = parse_numeric_id(&raw_id)?;
     let (att, mo) = match load_and_check(&call, &target, "download").await? {
@@ -319,7 +337,7 @@ async fn show_action(
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::default()));
     };
     if looks_like_ttml(&track.content) {
-        return Err(Fallback("media_tracks show invalid TTML"));
+        return Err(Fallback::RECORD_INVALID);
     }
     let body = track.webvtt_content.unwrap_or(track.content);
     let mut res = (StatusCode::OK, body).into_response();
@@ -342,7 +360,8 @@ pub(super) async fn create_by_media_object(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| create_action(call, MediaTarget::MediaObject(media_object_id), lang)).await
+    let bust = cache_buster(&req);
+    bust_cache(api::serve_json(app, req, move |call| create_action(call, MediaTarget::MediaObject(media_object_id), lang)).await, bust)
 }
 
 pub(super) async fn create_by_attachment(
@@ -351,13 +370,11 @@ pub(super) async fn create_by_attachment(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| create_action(call, MediaTarget::Attachment(attachment_id), lang)).await
+    let bust = cache_buster(&req);
+    bust_cache(api::serve_json(app, req, move |call| create_action(call, MediaTarget::Attachment(attachment_id), lang)).await, bust)
 }
 
 async fn create_action(call: Call, target: MediaTarget, lang: Option<String>) -> Result<Response, Fallback> {
-    if has_special_media_param(&call.params) {
-        return Err(Fallback("media_tracks create special param"));
-    }
     if let Some(res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
@@ -369,19 +386,16 @@ async fn create_action(call: Call, target: MediaTarget, lang: Option<String>) ->
         return Ok(unauthorized(&call));
     }
     let Some(mo) = mo else {
-        return Err(Fallback("media_tracks create without media_object"));
+        // raised outside any `respond_to`: the 500 page stays text/html
+        crate::after_write::note_error_at(crate::page::error_pages::ErrorAt { before_format: true, ..Default::default() });
+        return Err(Fallback::nil_method("media_tracks"));
     };
     let exclude = params_str_list(&call.params, "exclude");
     if att.is_none() && !exclude.iter().any(|s| s == "sources") {
         // Without exclude[]=sources, media_object_api_json calls Kaltura
         return Err(Fallback("media_tracks create media_object_api_json Kaltura"));
     }
-    let locale = call.params.get("locale").unwrap_or("en");
-    let kind = call.params.get("kind").unwrap_or("subtitles");
-    let content = call.params.get("content").unwrap_or("");
-    if !is_valid_locale(locale) || !VALID_KINDS.contains(&kind) || content.trim().is_empty() || looks_like_ttml(content) {
-        return Err(Fallback("media_tracks create validation error"));
-    }
+    let locale = call.params.get("locale").unwrap_or("");
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
     let existing = if let Some(ref a) = att {
@@ -389,13 +403,22 @@ async fn create_action(call: Call, target: MediaTarget, lang: Option<String>) ->
     } else {
         mdb::find_track_for_media_object(pool, mo.id, me, locale, mo.attachment_id).await?
     };
+    let kind = call.params.get("kind")
+        .or_else(|| existing.as_ref()?.kind.as_deref())
+        .unwrap_or("subtitles");
+    let content = call.params.get("content")
+        .or_else(|| existing.as_ref().map(|t| t.content.as_str()))
+        .unwrap_or("");
+    if !track_errors(locale, kind, content).is_empty() {
+        return Err(Fallback::RECORD_INVALID);
+    }
     let webvtt = convert_srt_to_wvtt(content);
     let save_att_id = att.as_ref().map(|a| a.id).or(mo.attachment_id);
     let now = call.ctx.clock.now_naive();
     let was_new = existing.is_none();
     let saved = mdb::upsert_media_track(
         pool,
-        existing.map(|t| t.id),
+        existing.as_ref().map(|t| t.id),
         me,
         mo.id,
         save_att_id,
@@ -446,7 +469,8 @@ pub(super) async fn destroy_by_media_object(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| destroy_action(call, MediaTarget::MediaObject(media_object_id), id, lang)).await
+    let bust = cache_buster(&req);
+    bust_cache(api::serve_json(app, req, move |call| destroy_action(call, MediaTarget::MediaObject(media_object_id), id, lang)).await, bust)
 }
 
 pub(super) async fn destroy_by_attachment(
@@ -455,7 +479,8 @@ pub(super) async fn destroy_by_attachment(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| destroy_action(call, MediaTarget::Attachment(attachment_id), id, lang)).await
+    let bust = cache_buster(&req);
+    bust_cache(api::serve_json(app, req, move |call| destroy_action(call, MediaTarget::Attachment(attachment_id), id, lang)).await, bust)
 }
 
 async fn destroy_action(
@@ -464,9 +489,6 @@ async fn destroy_action(
     raw_id: String,
     lang: Option<String>,
 ) -> Result<Response, Fallback> {
-    if has_special_media_param(&call.params) {
-        return Err(Fallback("media_tracks destroy special param"));
-    }
     if let Some(res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
@@ -553,27 +575,21 @@ pub(super) async fn update_by_attachment(
 async fn serve_update(app: AppState, req: Request, target: MediaTarget) -> Response {
     let lang = accept_language(&req);
     let (parts, body) = req.into_parts();
-    let bytes = axum::body::to_bytes(body, 2 * 1024 * 1024).await.unwrap_or_default();
-    let raw_body = bytes.clone();
-    // Pass empty body to api::serve_json if body is a JSON array so params parser doesn't reject it
-    let body_for_serve = if raw_body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
-        axum::body::Body::empty()
-    } else {
-        axum::body::Body::from(bytes)
+    // Rails parses request.body before deep munge removes nil array elements.
+    // Keep the body intact for authentication and error reporting, too.
+    let Ok(bytes) = axum::body::to_bytes(body, 2 * 1024 * 1024).await else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
-    let req = Request::from_parts(parts, body_for_serve);
-    api::serve_json(app, req, move |call| update_action(call, target, raw_body.to_vec(), lang)).await
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes.clone()));
+    api::serve_json_any(app, req, move |call| async move { update_action(call, target, &bytes, lang).await }).await
 }
 
 async fn update_action(
     call: Call,
     target: MediaTarget,
-    raw_body: Vec<u8>,
+    raw_body: &[u8],
     lang: Option<String>,
 ) -> Result<Response, Fallback> {
-    if has_special_media_param(&call.params) {
-        return Err(Fallback("media_tracks update special param"));
-    }
     if let Some(res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
@@ -582,7 +598,7 @@ async fn update_action(
         Err(res) => return Ok(res),
     };
     let Some(mo) = mo else {
-        return Err(Fallback("media_tracks update without media_object"));
+        return Err(Fallback::nil_method("grants_all_rights?"));
     };
     let can_add = media_object_grants_captions(&call, &mo, "add_captions").await?;
     let can_del = media_object_grants_captions(&call, &mo, "delete_captions").await?;
@@ -590,27 +606,28 @@ async fn update_action(
         // Rails `return unless @media_object.grants_all_rights?...` renders 204 No Content!
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    let parsed: Value = serde_json::from_slice(&raw_body).map_err(|_| Fallback("media_tracks update invalid JSON"))?;
-    let items = parsed.as_array().ok_or(Fallback("media_tracks update non-array JSON"))?;
-
-    // Validate all new items BEFORE writing anything!
-    let mut new_locales: Vec<String> = Vec::with_capacity(items.len());
-    let mut to_upsert: Vec<(String, String, String)> = Vec::new();
+    let parsed: Value = serde_json::from_slice(raw_body).map_err(|_| {
+        Fallback::raised("JSON::ParserError", format!("unexpected token at '{}'", String::from_utf8_lossy(raw_body)))
+    })?;
+    let items: &[Value] = match &parsed {
+        Value::Array(items) => items,
+        Value::Null | Value::Bool(false) => &[],
+        Value::Object(obj) if obj.is_empty() => &[],
+        Value::Object(_) => return Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into())),
+        other => return Err(Fallback::raised("NoMethodError", format!("undefined method 'pluck' for {other}"))),
+    };
+    // Array#pluck runs before any removal. update! validates individual
+    // captions later, after all removals and any earlier successful edits.
+    let mut new_locales = Vec::with_capacity(items.len());
     for item in items {
-        let obj = item.as_object().ok_or(Fallback("media_tracks update item shape"))?;
-        let locale = obj.get("locale").and_then(|v| v.as_str()).unwrap_or("");
-        if !locale.is_empty() {
-            new_locales.push(locale.to_string());
+        match item {
+            Value::Null => return Err(Fallback::nil_method("[]")),
+            Value::Object(_) | Value::String(_) => {}
+            _ => return Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into())),
         }
-        let content = obj.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        if content.trim().is_empty() {
-            continue;
+        if let Some(locale) = item.get("locale").and_then(Value::as_str) {
+            new_locales.push(locale);
         }
-        let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("subtitles");
-        if !is_valid_locale(locale) || !VALID_KINDS.contains(&kind) || looks_like_ttml(content) {
-            return Err(Fallback("media_tracks update validation error"));
-        }
-        to_upsert.push((locale.to_string(), kind.to_string(), content.to_string()));
     }
 
     let pool = call.ctx.app.db.default_pool();
@@ -622,7 +639,7 @@ async fn update_action(
     };
     let to_remove: Vec<i64> = existing
         .iter()
-        .filter(|t| t.locale.as_deref().is_none_or(|loc| !new_locales.iter().any(|n| n == loc)))
+        .filter(|t| t.locale.as_deref().is_none_or(|loc| !new_locales.contains(&loc)))
         .map(|t| t.id)
         .collect();
     let mut removed_att_mids: Vec<(i64, Option<String>)> = Vec::new();
@@ -670,23 +687,34 @@ async fn update_action(
         },
         None => None,
     };
-    for (locale, kind, content) in to_upsert {
-        let cur = if let Some(ref a) = att {
-            mdb::find_track_for_attachment(pool, a.id, mo.id, &locale).await?
-        } else {
-            mdb::find_track_for_media_object(pool, mo.id, me, &locale, mo.attachment_id).await?
+    for item in items {
+        let Some(content) = item.get("content").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+            continue;
         };
+        let locale = item.get("locale").and_then(Value::as_str).unwrap_or("");
+        let cur = if let Some(ref a) = att {
+            mdb::find_track_for_attachment(pool, a.id, mo.id, locale).await?
+        } else {
+            mdb::find_track_for_media_object(pool, mo.id, me, locale, mo.attachment_id).await?
+        };
+        let kind = item.get("kind").and_then(Value::as_str)
+            .or_else(|| cur.as_ref()?.kind.as_deref())
+            .unwrap_or("subtitles");
+        let errors = track_errors(locale, kind, content);
+        if !errors.is_empty() {
+            return Ok(api::error::record_invalid(&call, &errors));
+        }
         let was_new = cur.is_none();
-        let webvtt = convert_srt_to_wvtt(&content);
+        let webvtt = convert_srt_to_wvtt(content);
         mdb::upsert_media_track(
             pool,
-            cur.map(|t| t.id),
+            cur.as_ref().map(|t| t.id),
             me,
             mo.id,
             save_att_id,
-            &kind,
-            &locale,
-            &content,
+            kind,
+            locale,
+            content,
             &webvtt,
             now,
         )
@@ -727,7 +755,8 @@ pub(super) async fn create_asr_by_media_object(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| create_asr_action(call, MediaTarget::MediaObject(media_object_id), lang)).await
+    let bust = cache_buster(&req);
+    bust_cache(api::serve_json(app, req, move |call| create_asr_action(call, MediaTarget::MediaObject(media_object_id), lang)).await, bust)
 }
 
 pub(super) async fn create_asr_by_attachment(
@@ -736,13 +765,11 @@ pub(super) async fn create_asr_by_attachment(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| create_asr_action(call, MediaTarget::Attachment(attachment_id), lang)).await
+    let bust = cache_buster(&req);
+    bust_cache(api::serve_json(app, req, move |call| create_asr_action(call, MediaTarget::Attachment(attachment_id), lang)).await, bust)
 }
 
 async fn create_asr_action(call: Call, target: MediaTarget, lang: Option<String>) -> Result<Response, Fallback> {
-    if has_special_media_param(&call.params) {
-        return Err(Fallback("media_tracks create_asr special param"));
-    }
     if let Some(res) = super::super::groups_collab::api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }

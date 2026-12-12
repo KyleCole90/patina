@@ -95,24 +95,37 @@ pub async fn list_context_media_attachments(
     .await
 }
 
+/// Whether `name` is a `media_objects` column (`MediaObject.column_names`).
+pub async fn media_object_column(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'media_objects' AND column_name = $1)",
+    )
+    .bind(name)
+    .fetch_one(pool)
+    .await
+}
+
 /// `MediaObject.by_media_id(ids)` ordered by `title` (coalesced with `user_entered_title`,
-/// using Canvas's `collkey` when present or `LOWER(...)` fallback) or `created_at`, plus optional
+/// using Canvas's `collkey` when present or `LOWER(...)` fallback) or another model column, plus optional
 /// `search_by_attribute(:title, search_term)` (`LOWER(title) LIKE ...`).
 pub async fn list_media_objects_by_media_ids(
     pool: &PgPool,
     media_ids: &[String],
     search_term: Option<&str>,
-    sort_created_at: bool,
+    sort: &str,
     desc: bool,
 ) -> Result<Vec<MediaObjectRow>, sqlx::Error> {
     if media_ids.is_empty() {
         return Ok(Vec::new());
     }
     let dir = if desc { "DESC" } else { "ASC" };
-    let order = if sort_created_at {
-        format!("created_at {dir}, id ASC")
-    } else {
+    let order = if sort == "title" {
         format!("LOWER(COALESCE(user_entered_title, title, '')) {dir}, id ASC")
+    } else {
+        // ActiveRecord quotes the hash key as one column identifier.
+        let column = sort.replace('"', "\"\"");
+        format!("media_objects.\"{column}\" {dir}, id ASC")
     };
     let like_pat = search_term
         .filter(|s| !s.trim().is_empty())
@@ -241,11 +254,36 @@ pub struct NewContextMediaObject<'a> {
     pub root_account_id: i64,
     pub media_id: &'a str,
     pub media_type: &'a str,
-    pub title: &'a str,
+    pub title: Option<&'a str>,
     pub user_entered_title: Option<&'a str>,
     pub attachment_uuid: &'a str,
     pub viewer_restrictions: &'a str,
     pub now: NaiveDateTime,
+}
+
+/// The record found by first_or_initialize already owns its attachment.
+/// Rails only changes updated_at if an attribute actually changed.
+pub async fn save_context_media_object(
+    pool: &PgPool,
+    id: i64,
+    n: &NewContextMediaObject<'_>,
+) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE media_objects SET user_id = $2, root_account_id = $3, title = COALESCE($4, title), \
+         user_entered_title = COALESCE($5, user_entered_title), viewer_restrictions = $6::jsonb, updated_at = $7 \
+         WHERE id = $1 AND (user_id, root_account_id, title, user_entered_title, viewer_restrictions) \
+         IS DISTINCT FROM ($2, $3, COALESCE($4, title), COALESCE($5, user_entered_title), $6::jsonb) \
+         RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(n.user_id)
+    .bind(n.root_account_id)
+    .bind(n.title)
+    .bind(n.user_entered_title)
+    .bind(n.viewer_restrictions)
+    .bind(n.now)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Inserts a `MediaObject` and its `Uploaded Media` attachment (creating the
@@ -329,7 +367,7 @@ pub async fn create_context_media_object(
     .bind(n.context_id)
     .bind(folder_id)
     .bind(n.media_type)
-    .bind(n.title)
+    .bind(n.user_entered_title.or(n.title).filter(|v| !v.trim().is_empty()).unwrap_or("Untitled"))
     .bind(n.attachment_uuid)
     .bind(&namespace)
     .bind(n.media_id)
