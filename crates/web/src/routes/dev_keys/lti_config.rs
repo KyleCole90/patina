@@ -1,8 +1,8 @@
 //! `Lti::IMS::Registration`'s conversions, as `developer_key_json` prints
 //! them: `as_json`, `canvas_configuration`, `to_internal_lti_configuration`,
 //! and `Schemas::LtiConfiguration.from_internal_lti_configuration`.
-//! Only the no-overlay case: with an overlay row the caller falls back.
 
+use std::borrow::Cow;
 use canvas_db::dev_keys_lti::{ImsRegistration, ManualConfiguration};
 use chrono::{TimeZone, Utc};
 use serde_json::{Map, Value, json};
@@ -31,20 +31,29 @@ fn put(h: &mut Map<String, Value>, k: &str, v: Option<&Value>) {
     }
 }
 
-/// Ruby `String#to_i`: leading whitespace, a sign, then digits.
-fn str_to_i(s: &str) -> Result<i64, Fallback> {
-    let t = s.trim_start();
-    let (neg, t) = match t.as_bytes().first() {
-        Some(b'-') => (true, &t[1..]),
-        Some(b'+') => (false, &t[1..]),
-        _ => (false, t),
-    };
-    let digits: String = t.chars().take_while(char::is_ascii_digit).collect();
-    if t[digits.len()..].starts_with('_') {
-        return Err(Fallback("LTI developer key launch size underscore"));
+fn no_method(method: &str, value: &Value) -> Fallback {
+    let receiver = crate::routes::lti::json_receiver(value);
+    Fallback::raised("NoMethodError", format!("undefined method '{method}' for {receiver}"))
+}
+
+/// Ruby `String#to_i` accepts one underscore between digits.
+fn str_to_i(s: &str) -> Result<Value, Fallback> {
+    let text = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let mut digits = String::new();
+    for c in text.strip_prefix(['+', '-']).unwrap_or(text).chars() {
+        match c {
+            '0'..='9' => digits.push(c),
+            '_' if !digits.is_empty() && !digits.ends_with('_') => digits.push(c),
+            _ => break,
+        }
     }
-    let n: i64 = if digits.is_empty() { 0 } else { digits.parse().map_err(|_| Fallback("LTI developer key launch size"))? };
-    Ok(if neg { -n } else { n })
+    let digits = digits.replace('_', "");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Ok(json!(0));
+    }
+    let signed = if text.starts_with('-') { format!("-{digits}") } else { digits.to_string() };
+    serde_json::from_str(&signed).map_err(crate::api::raised::db_err)
 }
 
 /// `value&.to_i`
@@ -53,14 +62,14 @@ fn to_i(v: Option<&Value>) -> Result<Option<Value>, Fallback> {
         None | Some(Value::Null) => None,
         Some(Value::Number(n)) if n.is_i64() || n.is_u64() => Some(Value::Number(n.clone())),
         Some(Value::Number(n)) => Some(json!(n.as_f64().unwrap_or(0.0).trunc() as i64)),
-        Some(Value::String(s)) => Some(json!(str_to_i(s)?)),
-        Some(_) => return Err(Fallback("LTI developer key launch size type")),
+        Some(Value::String(s)) => Some(str_to_i(s)?),
+        Some(v) => return Err(no_method("to_i", v)),
     })
 }
 
 fn canvas_placement_name(p: &Value) -> Result<String, Fallback> {
     let Value::String(p) = p else {
-        return Err(Fallback("LTI developer key non-string placement"));
+        return Err(no_method("start_with?", p));
     };
     Ok(match p.as_str() {
         "ContentArea" => "link_selection".into(),
@@ -107,14 +116,34 @@ fn build_placement(placement_type: &Value, m: &Map<String, Value>) -> Result<Opt
     Ok(Some(Value::Object(h)))
 }
 
-fn messages(config: &Map<String, Value>) -> Result<Vec<&Map<String, Value>>, Fallback> {
+fn string_index(v: &Value) -> Fallback {
+    match v {
+        Value::Array(_) => Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()),
+        Value::Number(n) if !n.is_f64() => Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()),
+        _ => no_method("[]", v),
+    }
+}
+
+fn messages(config: &Map<String, Value>) -> Result<Vec<Cow<'_, Map<String, Value>>>, Fallback> {
     match config.get("messages") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(vec![]),
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|m| m.as_object().ok_or(Fallback("LTI developer key non-hash message")))
-            .collect(),
-        Some(_) => Err(Fallback("LTI developer key non-array messages")),
+        Some(Value::Array(a)) => a.iter().map(|m| match m {
+            Value::Object(h) => Ok(Cow::Borrowed(h)),
+            // String#[] returns the matching substring or nil.
+            Value::String(s) => {
+                let mut h = Map::new();
+                for key in ["type", "placements", "label", "custom_parameters", "icon_uri", "target_link_uri"] {
+                    if s.contains(key) {
+                        h.insert(key.into(), json!(key));
+                    }
+                }
+                Ok(Cow::Owned(h))
+            }
+            other => Err(string_index(other)),
+        }).collect(),
+        Some(Value::Object(h)) if h.is_empty() => Ok(vec![]),
+        Some(Value::Object(_)) => Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into())),
+        Some(v) => Err(no_method("map", v)),
     }
 }
 
@@ -125,7 +154,7 @@ fn placementless(m: &Map<String, Value>) -> bool {
 /// `ims_lti_config_to_internal_placement_config`
 pub(crate) fn placements(config: &Map<String, Value>) -> Result<Vec<Value>, Fallback> {
     let mut out: Vec<Value> = Vec::new();
-    for m in messages(config)? {
+    for m in &messages(config)? {
         if placementless(m) {
             continue;
         }
@@ -141,7 +170,9 @@ pub(crate) fn placements(config: &Map<String, Value>) -> Result<Vec<Value>, Fall
                 }
                 v
             }
-            Some(_) => return Err(Fallback("LTI developer key non-array placements")),
+            Some(Value::Object(h)) if h.is_empty() => build_placement(&json!("link_selection"), m)?.into_iter().collect(),
+            Some(Value::Object(_)) => return Err(no_method("start_with?", &json!([]))),
+            Some(v) => return Err(no_method("flat_map", v)),
         };
         for p in built {
             if !out.iter().any(|q| q.get("placement") == p.get("placement")) {
@@ -155,7 +186,7 @@ pub(crate) fn placements(config: &Map<String, Value>) -> Result<Vec<Value>, Fall
 /// `ims_lti_config_to_internal_message_settings`, `.presence`
 pub(crate) fn message_settings(config: &Map<String, Value>) -> Result<Option<Value>, Fallback> {
     let mut out = Vec::new();
-    for m in messages(config)? {
+    for m in &messages(config)? {
         if !placementless(m) {
             continue;
         }
@@ -171,16 +202,20 @@ pub(crate) fn message_settings(config: &Map<String, Value>) -> Result<Option<Val
 
 /// `Lti::IMS::Registration#privacy_level`
 fn privacy_level(config: &Map<String, Value>) -> Result<Value, Fallback> {
+    let claims = config.get("claims");
+    let has = |c: &str| match claims {
+        Some(Value::Array(a)) => a.iter().any(|v| v.as_str() == Some(c)),
+        Some(Value::Object(h)) => h.contains_key(c),
+        Some(Value::String(s)) => s.contains(c),
+        _ => false,
+    };
+    if let Some(v @ (Value::Number(_) | Value::Bool(true))) = claims {
+        return Err(no_method("include?", v));
+    }
     let explicit = config.get(&ext("privacy_level"));
     if truthy(explicit) {
         return Ok(explicit.cloned().unwrap_or(Value::Null));
     }
-    let claims: Vec<&str> = match config.get("claims") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => vec![],
-        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
-        Some(_) => return Err(Fallback("LTI developer key non-array claims")),
-    };
-    let has = |c: &str| claims.contains(&c);
     let name = has("name") || has("given_name") || has("family_name") || has("https://purl.imsglobal.org/spec/lti/claim/lis");
     let email = has("email");
     Ok(json!(if has("picture") || (name && email) {
@@ -195,9 +230,10 @@ fn privacy_level(config: &Map<String, Value>) -> Result<Value, Fallback> {
 }
 
 fn config_of(ims: &ImsRegistration) -> Result<Map<String, Value>, Fallback> {
-    match serde_json::from_str(&ims.lti_tool_configuration) {
-        Ok(Value::Object(m)) => Ok(m),
-        _ => Err(Fallback("LTI developer key non-hash lti_tool_configuration")),
+    match serde_json::from_str(&ims.lti_tool_configuration).map_err(crate::api::raised::db_err)? {
+        Value::Object(m) => Ok(m),
+        Value::String(_) => Err(Fallback::raised("TypeError", "String does not have #dig method".into())),
+        v => Err(string_index(&v)),
     }
 }
 
@@ -258,13 +294,12 @@ pub fn manual_internal_lti_configuration(c: &ManualConfiguration) -> Map<String,
 
 /// `Schemas::LtiConfiguration.from_internal_lti_configuration`
 pub fn from_internal(mut config: Map<String, Value>) -> Result<Value, Fallback> {
-    let Some(Value::Object(mut settings)) = config.shift_remove("launch_settings") else {
-        return Err(Fallback("LTI developer key internal config without launch_settings"));
+    let mut settings = match config.shift_remove("launch_settings").unwrap_or(Value::Null) {
+        Value::Object(m) => m,
+        v => return Err(no_method("deep_symbolize_keys", &v)),
     };
     settings.insert("placements".into(), config.shift_remove("placements").unwrap_or(Value::Null));
-    if config.shift_remove("vendor_extensions").is_some() {
-        return Err(Fallback("LTI developer key vendor_extensions"));
-    }
+    let vendor = config.shift_remove("vendor_extensions");
     let mut canvas_ext = Map::new();
     for k in ["domain", "tool_id", "privacy_level"] {
         if let Some(v) = config.shift_remove(k) {
@@ -273,7 +308,22 @@ pub fn from_internal(mut config: Map<String, Value>) -> Result<Value, Fallback> 
     }
     canvas_ext.insert("platform".into(), json!("canvas.instructure.com"));
     canvas_ext.insert("settings".into(), Value::Object(settings));
-    config.insert("extensions".into(), json!([canvas_ext]));
+    let mut extensions = vec![Value::Object(canvas_ext)];
+    match vendor {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                if !item.is_object() {
+                    return Err(no_method("deep_symbolize_keys", &item));
+                }
+                extensions.push(item);
+            }
+        }
+        Some(Value::Object(h)) if h.is_empty() => {}
+        Some(Value::Object(_)) => return Err(no_method("deep_symbolize_keys", &json!([]))),
+        Some(v) => return Err(no_method("deep_symbolize_keys", &v)),
+    }
+    config.insert("extensions".into(), Value::Array(extensions));
     config.shift_remove("redirect_uris");
     Ok(Value::Object(config))
 }
@@ -312,8 +362,12 @@ fn canvas_configuration(ims: &ImsRegistration) -> Result<Value, Fallback> {
 /// `Lti::IMS::Registration#as_json` with no context: `tool_configuration`
 /// is the `lti_registration`'s, whose IMS registration is this one.
 pub fn ims_as_json(ims: &ImsRegistration, global: impl Fn(i64) -> i64) -> Result<Value, Fallback> {
+    ims_with_config(ims, global, from_internal(internal_lti_configuration(ims)?)?)
+}
+
+pub(super) fn ims_with_config(ims: &ImsRegistration, global: impl Fn(i64) -> i64, tool_config: Value) -> Result<Value, Fallback> {
     let at = |t| json!(time(Utc.from_utc_datetime(&t)));
-    let config: Value = serde_json::from_str(&ims.lti_tool_configuration).map_err(|_| Fallback("lti_tool_configuration json"))?;
+    let config: Value = serde_json::from_str(&ims.lti_tool_configuration).map_err(crate::api::raised::db_err)?;
     Ok(json!({
         "id": global(ims.id).to_string(),
         "lti_registration_id": ims.lti_registration_id.map(|id| global(id).to_string()).unwrap_or_default(),
@@ -336,7 +390,7 @@ pub fn ims_as_json(ims: &ImsRegistration, global: impl Fn(i64) -> i64) -> Result
         "created_at": at(ims.created_at),
         "updated_at": at(ims.updated_at),
         "guid": ims.guid,
-        "tool_configuration": from_internal(internal_lti_configuration(ims)?)?,
+        "tool_configuration": tool_config,
         "default_configuration": canvas_configuration(ims)?,
         "registration_url": ims.registration_url,
     }))

@@ -58,7 +58,15 @@ pub async fn submission(pool: &PgPool, assignment_id: i64, user_id: i64, all: bo
 /// What `submission.submission_comments.create!(comment:)` reads for the
 /// comment `handle_replace_result` leaves when the assignment has no points.
 #[derive(Clone, Debug, FromRow)]
-pub struct NoPointsComment {
+pub struct ToolComment {
+    pub assignment_id: i64,
+    pub assignment_title: String,
+    pub published: bool,
+    pub course_name: String,
+    pub course_code: String,
+    pub available: bool,
+    pub student_name: String,
+    pub attempt: Option<i32>,
     pub course_id: i64,
     pub root_account_id: i64,
     /// `infer_details`: `submission.assignment.anonymous_peer_reviews`
@@ -71,9 +79,13 @@ pub struct NoPointsComment {
     pub notifies: bool,
 }
 
-pub async fn no_points_comment(pool: &PgPool, assignment_id: i64, submission_id: i64) -> Result<Option<NoPointsComment>, sqlx::Error> {
+pub async fn tool_comment(pool: &PgPool, assignment_id: i64, submission_id: i64) -> Result<Option<ToolComment>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT c.id AS course_id, c.root_account_id,
+        "SELECT c.id AS course_id, c.root_account_id, a.id AS assignment_id,
+           COALESCE(a.title, '') AS assignment_title, a.workflow_state = 'published' AS published,
+           COALESCE(c.name, '') AS course_name, COALESCE(c.course_code, '') AS course_code,
+           c.workflow_state = 'available' AS available, COALESCE(u.short_name, u.name, '') AS student_name,
+           CASE WHEN s.workflow_state <> 'unsubmitted' THEN s.attempt::int END AS attempt,
            COALESCE(a.anonymous_peer_reviews, false) AS anonymous,
            (COALESCE(a.anonymous_grading, false) OR COALESCE(a.moderated_grading, false)) AS auditable,
            (NOT COALESCE(
@@ -85,7 +97,8 @@ pub async fn no_points_comment(pool: &PgPool, assignment_id: i64, submission_id:
            EXISTS(SELECT 1 FROM public.notifications WHERE name = 'Submission Comment') AS notifies
          FROM public.assignments a
          JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course'
-         JOIN public.submissions s ON s.id = $2
+         JOIN public.submissions s ON s.id = $2 AND s.assignment_id = a.id
+         JOIN public.users u ON u.id = s.user_id
          WHERE a.id = $1",
     )
     .bind(assignment_id)
@@ -96,19 +109,24 @@ pub async fn no_points_comment(pool: &PgPool, assignment_id: i64, submission_id:
 
 /// The author-less comment: `author_name` is `t(:unknown_author, "Someone")`,
 /// and `update_submission` recounts the visible comments.
-pub async fn insert_no_points_comment(
+pub async fn insert_tool_comment(
     pool: &PgPool,
     submission_id: i64,
-    facts: &NoPointsComment,
+    facts: &ToolComment,
     comment: &str,
+    add_comment: bool,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    if add_comment {
+        sqlx::query("UPDATE public.submissions SET updated_at = $2 WHERE id = $1")
+            .bind(submission_id).bind(now).execute(&mut *tx).await?;
+    }
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO public.submission_comments (
            submission_id, context_id, context_type, root_account_id, author_id, author_name,
-           comment, hidden, draft, created_at, updated_at, anonymous, cached_attachments, workflow_state
-         ) VALUES ($1, $2, 'Course', $3, NULL, 'Someone', $4, false, false, $5, $5, $6, E'--- []\\n', 'active')
+           comment, hidden, draft, created_at, updated_at, anonymous, cached_attachments, workflow_state, attempt, attachment_ids
+         ) VALUES ($1, $2, 'Course', $3, NULL, 'Someone', $4, false, false, $5, $5, $6, E'--- []\\n', 'active', $7, $8)
          RETURNING id",
     )
     .bind(submission_id)
@@ -117,6 +135,8 @@ pub async fn insert_no_points_comment(
     .bind(comment)
     .bind(now)
     .bind(facts.anonymous)
+    .bind(if add_comment { facts.attempt } else { None })
+    .bind(add_comment.then_some(""))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

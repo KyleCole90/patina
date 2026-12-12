@@ -38,38 +38,42 @@ pub(crate) fn context_control_paths(account_ids: &[i64], course_id: Option<i64>)
     paths
 }
 
-pub async fn course_launch_definitions(
-    State(app): State<AppState>,
-    Path(course_id): Path<String>,
-    req: Request,
-) -> Response {
-    api::serve(app, req, move |call| async move {
-        let e = Env::acting_as(&call).await?;
-        let cid = e.local_id(path_id(&course_id)?)?;
-        let Some(course) = db::find_course(e.pool, cid).await? else {
-            return e.render(ApiError::NotFound);
-        };
-        if course.workflow_state == "deleted" {
-            return e.render(ApiError::NotFound);
-        }
-        launch_definitions_action(&e, ContextKind::Course(course)).await
-    })
-    .await
+pub async fn course_launch_definitions(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    definitions(app, req, id, true).await
 }
 
-pub async fn account_launch_definitions(
-    State(app): State<AppState>,
-    Path(account_id): Path<String>,
-    req: Request,
-) -> Response {
-    api::serve(app, req, move |call| async move {
+pub async fn account_launch_definitions(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    definitions(app, req, id, false).await
+}
+
+/// Pagination and expires_in both run before the serializer. Rails keeps
+/// those headers when rendering a serialization exception.
+async fn definitions(app: AppState, req: Request, id: String, course: bool) -> Response {
+    let link = std::sync::Arc::new(std::sync::OnceLock::new());
+    let rendered = link.clone();
+    let mut res = api::serve(app, req, move |call| async move {
         let e = Env::acting_as(&call).await?;
-        let Some(acc) = e.find_account(path_id(&account_id)?).await? else {
-            return e.render(ApiError::NotFound);
+        let ctx = if course {
+            let Some(cid) = api::find::course_id(&call, path_id(&id)?).await? else {
+                return e.render(ApiError::NotFound);
+            };
+            let Some(course) = db::find_course(e.pool, cid).await?.filter(|c| c.workflow_state != "deleted") else {
+                return e.render(ApiError::NotFound);
+            };
+            ContextKind::Course(course)
+        } else {
+            let Some(acc) = e.find_account(path_id(&id)?).await? else {
+                return e.render(ApiError::NotFound);
+            };
+            ContextKind::Account(acc)
         };
-        launch_definitions_action(&e, ContextKind::Account(acc)).await
-    })
-    .await
+        launch_definitions_action(&e, ctx, &rendered).await
+    }).await;
+    if let Some(link) = link.get() {
+        res = api::with_link(res, link);
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=600, private"));
+    }
+    res
 }
 
 pub async fn course_lti_apps_index(
@@ -82,7 +86,9 @@ pub async fn course_lti_apps_index(
             return Ok(err);
         }
         let e = Env::new(&call).await?;
-        let cid = e.local_id(path_id(&course_id)?)?;
+        let Some(cid) = api::find::course_id(&call, path_id(&course_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
         let Some(course) = db::find_course(e.pool, cid).await? else {
             return e.render(ApiError::NotFound);
         };
@@ -136,9 +142,9 @@ impl LaunchItem {
     }
 }
 
-async fn launch_definitions_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
-    let bookmark = parse_merge_page(&e.call.params)?;
-
+async fn launch_definitions_action(
+    e: &Env<'_>, ctx: ContextKind, rendered: &std::sync::OnceLock<String>,
+) -> Outcome {
     let placements: Vec<String> = match e.call.params.value("placements") {
         None | Some(api::Param::Null) => vec![],
         Some(api::Param::List(items)) => items
@@ -146,7 +152,8 @@ async fn launch_definitions_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
             .filter_map(api::Param::text)
             .map(str::to_string)
             .collect(),
-        _ => return Err(Fallback("non-array placements param")),
+        Some(api::Param::Bool(false)) => vec![],
+        Some(p) => vec![p.ruby_to_s()],
     };
 
     // Authorization: special case for Account + placements == ["global_navigation"]
@@ -171,6 +178,13 @@ async fn launch_definitions_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     if !authorized {
         return e.render(e.unauthorized_error());
     }
+    if e.call.params.get("page").is_some_and(api::paginate::bookmark_page_invalid) {
+        return e.render(api::paginate::invalid_page());
+    }
+    if matches!(e.call.params.value("placements"), Some(api::Param::Hash(_))) {
+        return Err(Fallback::raised("TypeError", "can't quote ActionController::Parameters".into()));
+    }
+    let bookmark = parse_merge_page(&e.call.params);
 
     let only_visible =
         !(placements.len() == 1 && placements[0] == "global_navigation" && !e.call.params.boolean("only_visible"));
@@ -350,6 +364,22 @@ async fn launch_definitions_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
         false
     };
 
+    // BookmarkedCollection single-page Link header: `current` and `first`
+    let base_url = format!(
+        "{}/api/v1/{}/{}/lti_apps/launch_definitions",
+        e.call.origin,
+        ctx.url_segment(),
+        ctx.id()
+    );
+    let link = merge_page_link(&base_url, &e.call.params, per_page as i64, bookmark.as_ref(), next.as_ref());
+
+    let _ = rendered.set(link);
+
+    // The finder splats placements, while the serializer calls each on
+    // the original value once it has a launch definition to serialize.
+    if !items.is_empty() && let Some(api::Param::Str(_)) = e.call.params.value("placements") {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'each' for an instance of String".into()));
+    }
     let mut out = Vec::with_capacity(items.len());
     for it in &items {
         match it {
@@ -370,22 +400,7 @@ async fn launch_definitions_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
         }
     }
 
-    // BookmarkedCollection single-page Link header: `current` and `first`
-    let base_url = format!(
-        "{}/api/v1/{}/{}/lti_apps/launch_definitions",
-        e.call.origin,
-        ctx.url_segment(),
-        ctx.id()
-    );
-    let link = merge_page_link(&base_url, &e.call.params, per_page as i64, bookmark.as_ref(), next.as_ref());
-
-    let mut res = api::with_link(e.call.json(Value::Array(out)), &link);
-    // `cancel_cache_buster; expires_in 10.minutes`
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("max-age=600, private"),
-    );
-    Ok(res)
+    Ok(e.call.json(Value::Array(out)))
 }
 
 pub(crate) fn lti1_launch_definition(
@@ -643,7 +658,10 @@ async fn lti_apps_index_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     if !e.grants_context(&ctx, "read_as_admin").await? {
         return e.render(ApiError::Unauthorized);
     }
-    let bookmark = parse_merge_page(&e.call.params)?;
+    if e.call.params.get("page").is_some_and(api::paginate::bookmark_page_invalid) {
+        return e.render(api::paginate::invalid_page());
+    }
+    let bookmark = parse_merge_page(&e.call.params);
 
     let account_chain = db::account_chain(e.pool, ctx.account_id()).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
@@ -841,36 +859,17 @@ struct MergeBookmark {
     name: String,
 }
 
-/// `page`: `first` (or none) or a `bookmark:` token. Tokens this port can't
-/// read go to Rails.
-fn parse_merge_page(params: &api::Params) -> Result<Option<MergeBookmark>, Fallback> {
+/// Collection#page_to_bookmark treats an undecodable bookmark as page one.
+fn parse_merge_page(params: &api::Params) -> Option<MergeBookmark> {
     use base64::Engine as _;
-    let page = match params.get("page") {
-        None | Some("") | Some("first") => return Ok(None),
-        Some(p) => p,
-    };
-    let unusual = || Fallback("lti_apps unusual bookmark page");
-    let token = page.strip_prefix("bookmark:").ok_or_else(unusual)?;
-    let v = crate::api::paginate::json_token_decode(token).ok_or_else(unusual)?;
-    let (Some(coll), Some(leaf)) = (v.get(0).and_then(Value::as_str), v.get(1).and_then(Value::as_array)) else {
-        return Err(unusual());
-    };
-    let coll = MERGE_COLLECTIONS.iter().position(|c| *c == coll).ok_or_else(unusual)?;
-    let (Some(bin), Some(id), Some(name), 3) = (
-        leaf.first().and_then(|b| b.get("_binary")).and_then(Value::as_str),
-        leaf.get(1).and_then(Value::as_i64),
-        leaf.get(2).and_then(Value::as_str),
-        leaf.len(),
-    ) else {
-        return Err(unusual());
-    };
-    let key = base64::engine::general_purpose::STANDARD
-        .decode(bin.replace('\n', ""))
-        .map_err(|_| unusual())?;
-    if v.as_array().map(Vec::len) != Some(2) {
-        return Err(unusual());
-    }
-    Ok(Some(MergeBookmark { coll, key, id, name: name.to_string() }))
+    let token = params.get("page")?.strip_prefix("bookmark:")?;
+    let value = api::paginate::json_token_decode(token)?;
+    let [collection, leaf] = value.as_array()?.as_slice() else { return None };
+    let collection = collection.as_str()?;
+    let coll = MERGE_COLLECTIONS.iter().position(|c| *c == collection)?;
+    let [binary, id, name] = leaf.as_array()?.as_slice() else { return None };
+    let key = base64::engine::general_purpose::STANDARD.decode(binary.get("_binary")?.as_str()?.replace('\n', "")).ok()?;
+    Some(MergeBookmark { coll, key, id: id.as_i64()?, name: name.as_str()?.to_string() })
 }
 
 /// One page of the merged collection, and the next page's bookmark. Each

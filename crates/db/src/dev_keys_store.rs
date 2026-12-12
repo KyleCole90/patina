@@ -131,6 +131,23 @@ pub async fn active_tokens(pool: impl PgExecutor<'_>, key: i64) -> Result<Vec<Ac
     .await
 }
 
+/// Active endpoints destroyed with the access token during a key save.
+pub async fn notification_endpoints(
+    pool: &PgPool,
+    token_ids: &[i64],
+) -> Result<Vec<crate::comm_channels_extra::UserNotificationEndpointRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT n.id, n.access_token_id, n.arn, k.sns_arn
+         FROM public.notification_endpoints n
+         JOIN public.access_tokens t ON t.id = n.access_token_id
+         JOIN public.developer_keys k ON k.id = t.developer_key_id
+         WHERE n.access_token_id = ANY($1) AND n.workflow_state = 'active'",
+    )
+    .bind(token_ids)
+    .fetch_all(pool)
+    .await
+}
+
 /// `AccessToken#destroy` (soft): `workflow_state` and `updated_at`, and the
 /// `purpose` its `before_validation` fills in when it was nil.
 pub async fn soft_delete_token(
@@ -165,11 +182,11 @@ pub struct Fields {
     pub client_credentials_audience: Option<String>,
     /// Psych YAML; NULL for `[]`.
     pub scopes: Option<String>,
-    pub auto_expire_tokens: bool,
-    pub visible: bool,
-    pub test_cluster_only: bool,
-    pub require_scopes: bool,
-    pub allow_includes: bool,
+    pub auto_expire_tokens: Option<bool>,
+    pub visible: Option<bool>,
+    pub test_cluster_only: Option<bool>,
+    pub require_scopes: Option<bool>,
+    pub allow_includes: Option<bool>,
     pub workflow_state: String,
 }
 

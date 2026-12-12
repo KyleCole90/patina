@@ -43,28 +43,7 @@ handler!(migrate_all, true, migrate_all_action);
 fn results_dig(raw: Option<&str>, key: &str) -> Result<Value, Fallback> {
     let Some(text) = raw else { return Ok(Value::Null) };
     let v = crate::api::raised::yaml(text)?;
-    let found = match &v {
-        yaml::Value::Nil => None,
-        yaml::Value::Hash(h) => h.iter().find_map(|(k, v)| matches!(k, yaml::Value::Symbol(s) if s == key).then_some(v)),
-        yaml::Value::HashWithIndifferentAccess(h) => h.iter().find_map(|(k, v)| matches!(k, yaml::Value::Str(s) if s == key).then_some(v)),
-        // `dig` on anything else: `Array#dig` casts the key, the rest have no `dig`
-        yaml::Value::Array(_) => {
-            return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()));
-        }
-        other => {
-            let on = match other {
-                yaml::Value::Bool(true) => "true",
-                yaml::Value::Bool(false) => "false",
-                yaml::Value::Str(_) => "an instance of String",
-                yaml::Value::Int(_) => "an instance of Integer",
-                yaml::Value::Float(_) => "an instance of Float",
-                yaml::Value::Symbol(_) => "an instance of Symbol",
-                _ => return Err(Fallback("tii migration progress results of another class")),
-            };
-            return Err(Fallback::raised("NoMethodError", format!("undefined method 'dig' for {on}")));
-        }
-    };
-    found.map_or(Ok(Value::Null), crate::api::raised::yaml_json)
+    crate::api::raised::yaml_json(super::migration_info::progress_field(&v, key, true)?)
 }
 
 /// `fetch_accounts_with_tii_tools` for `root`.
@@ -122,22 +101,26 @@ async fn index_action(e: &Env<'_>, root: i64) -> Outcome {
 }
 
 /// `params[:email]` as the worker stores it.
-fn email(e: &Env<'_>) -> Result<RubyValue, Fallback> {
-    fn scalar(p: &Param) -> Option<RubyValue> {
+fn email(e: &Env<'_>, coordinator: bool) -> Result<RubyValue, Fallback> {
+    fn encode(p: &Param, coordinator: bool) -> Result<RubyValue, Fallback> {
         match p {
-            Param::Null => Some(RubyValue::Nil),
-            Param::Str(s) => Some(RubyValue::Str(s.clone())),
-            Param::Bool(b) => Some(RubyValue::Bool(*b)),
-            Param::Num(n) => n.parse().ok().map(RubyValue::Int),
-            _ => None,
+            // ArbitraryStrongishParams#encode_with runs when the coordinator
+            // or the delayed job is serialized, after Progress.create!.
+            Param::Hash(_) => Err(Fallback::after_write(crate::after_write::RubyError {
+                class: "RuntimeError",
+                // The coordinator wraps the serialization error when
+                // saving Progress#results. A single job propagates it.
+                message: if coordinator {
+                    "Strong parameters should not be dumped to YAML caused by Strong parameters should not be dumped to YAML"
+                } else {
+                    "Strong parameters should not be dumped to YAML"
+                }.into(),
+            })),
+            Param::List(items) => items.iter().map(|v| encode(v, coordinator)).collect::<Result<_, _>>().map(RubyValue::Array),
+            scalar => Ok(super::lti_api::ruby_json(&scalar.to_json())),
         }
     }
-    match e.call.params.value("email") {
-        None => Some(RubyValue::Nil),
-        Some(Param::List(items)) => items.iter().map(scalar).collect::<Option<Vec<_>>>().map(RubyValue::Array),
-        Some(p) => scalar(p),
-    }
-    .ok_or(Fallback("tii migration email that is a hash or a float"))
+    e.call.params.value("email").map_or(Ok(RubyValue::Nil), |p| encode(p, coordinator))
 }
 
 /// The new progress of `create_migration_progress`, before its job: an
@@ -194,13 +177,13 @@ async fn enqueue(
 }
 
 async fn create_action(e: &Env<'_>, account: i64) -> Outcome {
-    let email = email(e)?;
     let now = e.call.ctx.clock.now_naive();
     let mut conn = e.pool.acquire().await?;
     let p = match rows::latest_progress(e.pool, account, PROGRESS_TAG, true).await? {
         Some(existing) => progress::find(&mut conn, existing.id).await?.ok_or(Fallback::NOT_FOUND)?,
         None => {
             let p = new_progress(&mut conn, e, account, None, now).await?;
+            let email = email(e, false)?;
             enqueue(&mut conn, e, &p, &email, None, now).await?;
             p
         }
@@ -210,13 +193,13 @@ async fn create_action(e: &Env<'_>, account: i64) -> Outcome {
 }
 
 async fn migrate_all_action(e: &Env<'_>, root: i64) -> Outcome {
-    let email = email(e)?;
     let eligible: Vec<i64> =
         accounts_with_tii_tools(e, root).await?.into_iter().filter(|(_, _, p)| p.is_none()).map(|(id, ..)| id).collect();
     let bulk_migration_id = crate::routes::assignments::random_uuid_v4()?;
     let now = e.call.ctx.clock.now_naive();
     let mut conn = e.pool.acquire().await?;
     let coordinator = progress::create(&mut conn, COORDINATOR_TAG, "Account", root, e.user_id(), now).await?;
+    let email = email(e, true)?;
     let results = yaml::encode_ruby(&RubyValue::Hash(vec![
         (RubyValue::Symbol("bulk_migration_id".into()), RubyValue::Str(bulk_migration_id.clone())),
         (RubyValue::Symbol("email".into()), email.clone()),

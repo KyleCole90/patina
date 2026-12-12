@@ -11,12 +11,13 @@ nrps = TokenScopes::LTI_NRPS_V2_SCOPE
 prog = TokenScopes::LTI_AGS_SHOW_PROGRESS_SCOPE
 pns = TokenScopes::LTI_PNS_SCOPE
 eula = TokenScopes::LTI_EULA_USER_SCOPE
+deployment = TokenScopes::LTI_EULA_DEPLOYMENT_SCOPE
 look = TokenScopes::LTI_ACCOUNT_LOOKUP_SCOPE
 ffs = TokenScopes::LTI_SHOW_FEATURE_FLAG_SCOPE
 ds = %w[create show update list destroy].map { |x| "https://canvas.instructure.com/lti/data_services/scope/#{x}" }
 apr = [TokenScopes::LTI_ASSET_REPORT_SCOPE, TokenScopes::LTI_ASSET_READ_ONLY_SCOPE]
-aet = %w[list show].map { |x| "https://canvas.instructure.com/lti/account_external_tools/scope/#{x}" }
-scopes = [nrps, prog, pns, eula, look, ffs, *ds, *aet, *apr]
+aet = %w[list show create destroy].map { |x| "https://canvas.instructure.com/lti/account_external_tools/scope/#{x}" }
+scopes = [nrps, prog, pns, eula, deployment, look, ffs, *ds, *aet, *apr]
 Account.default.enable_feature!(:lti_asset_processor)
 mint = lambda do |dk, scopes, **over|
   Canvas::Security.create_jwt({ iss: Canvas::Security.config["lti_iss"], sub: dk.global_id, aud: "http://www.example.com/login/oauth2/token",
@@ -46,6 +47,7 @@ out = {}
   course.enroll_ta(staff, enrollment_state: "active", allow_multiple_enrollments: true)
   admin = User.create!(name: "NRPS Admin")
   pub = registration.call(Account.default, "NRPS public #{tag}", admin, "public")
+  pub.update_column(:lock_deploying, false)
   anon = registration.call(Account.default, "NRPS anon #{tag}", admin, "anonymous")
   other = registration.call(Account.create!(name: "NRPS other #{tag}"), "NRPS other #{tag}", admin, "public")
   t_pub, t_anon = pub.deployments.first, anon.deployments.first
@@ -68,10 +70,18 @@ out = {}
   asset = Lti::Asset.find_or_create_by!(submission: hw, submission_attempt: hw.attempt)
   b_sub = b.submit_homework(students[0], submission_type: "online_text_entry", body: "other")
   asset_b = Lti::Asset.find_or_create_by!(submission: b_sub, submission_attempt: b_sub.attempt)
+  t_anon.lti_notice_handlers.create!(notice_type: "LtiContextCopyNotice", url: "http://nrps.example.com/ccn", account: Account.default)
+  t_anon.lti_asset_processor_eula_acceptances.create!(user: students.last, accepted: true, timestamp: fixed)
+  Lti::AssetReport.create!(asset: asset_b, asset_processor: ap_anon, processing_progress: "Processed",
+                           report_type: "sample", priority: 0, timestamp: fixed, visible_to_owner: true)
   asset_old = Lti::Asset.create!(submission: hw, submission_attempt: 99)
   users = students + [inactive, staff]
   [course, Account.default, *users].each { |x| Lti::V1p1::Asset.opaque_identifier_for(x) }
-  h = { course: course.id, ctx: course.reload.lti_context_id, tool: pub.deployments.first.id, anon_tool: anon.deployments.first.id,
+  group = course.groups.create!(name: "Study group")
+  students.take(2).each { |user| group.add_user(user) }
+  group.update!(leader: students.first)
+  h = { group: group.id, group_ctx: Lti::V1p1::Asset.opaque_identifier_for(group),
+        rl: a.line_items.first.resource_link.resource_link_uuid, course: course.id, ctx: course.reload.lti_context_id, tool: pub.deployments.first.id, anon_tool: anon.deployments.first.id,
         tok: mint.call(pub.developer_key, [nrps]), anon: mint.call(anon.developer_key, [nrps]),
         ags: mint.call(pub.developer_key, ["https://purl.imsglobal.org/spec/lti-ags/scope/lineitem"]),
         expired: mint.call(pub.developer_key, [nrps], iat: now - 7200, exp: now - 3600),
@@ -82,7 +92,9 @@ out = {}
     h[:"lti#{i}"] = u.reload.lti_id
     h[:"opq#{i}"] = u.lti_context_id
   end
-  h.merge!(a: a.id, b: b.id, plain: plain.id, p_run: p_run.id, p_done: p_done.id, p_anon: p_anon.id, p_plain: p_plain.id,
+  t_anon.update_column(:domain, "")
+  h.merge!(deployment: mint.call(anon.developer_key, [deployment]), future: mint.call(pub.developer_key, [nrps], nbf: now + 3600),
+           a: a.id, b: b.id, plain: plain.id, p_run: p_run.id, p_done: p_done.id, p_anon: p_anon.id, p_plain: p_plain.id,
           p_course: p_course.id, prog: mint.call(pub.developer_key, [prog]), pns: mint.call(pub.developer_key, [pns]),
           pns_anon: mint.call(anon.developer_key, [pns]), pns_acct: mint.call(other.developer_key, [pns]),
           pns_expired: mint.call(pub.developer_key, [pns], iat: now - 7200, exp: now - 3600), dk: pub.developer_key.global_id,

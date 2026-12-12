@@ -75,14 +75,8 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
     if li.assignment_context_id != crate::api::paginate::ruby_to_i(raw_course_id) {
         return Ok(not_found());
     }
-    if let Some(rl) = call.params.get("resourceLinkId").filter(|s| !s.trim().is_empty())
-        && li.resource_link_uuid.as_deref() != Some(rl)
-    {
-        return Ok(render_error(
-            StatusCode::PRECONDITION_FAILED,
-            "precondition_failed",
-            "The specified LTI link ID is not associated with the line item.",
-        ));
+    if let Some(res) = super::ags_line_items::verify_link(call, &li)? {
+        return Ok(res);
     }
     let li_url = format!("http://{host}/api/lti/courses/{raw_course_id}/line_items/{raw_li}");
     if let Some(raw_id) = raw_id {
@@ -121,12 +115,10 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
         }
         page.per_page = n;
     }
-    if page.slice(&results).iter().any(|r| !super::ags_line_items::extensions_merge(r.extensions.as_deref())) {
-        return Err(Fallback("AGS index page with extensions that aren't a hash (500 with a Link header)"));
-    }
+    let link = page.link_header(&base, &call.params);
+    let _ = call.rendered.set(super::ims_services::Rendered::Link(link.clone()));
     let out = page.slice(&results).iter().map(|r| serialize(r, &li_url)).collect::<Result<Vec<_>, _>>()?;
     let res = json_with(StatusCode::OK, &Value::Array(out), MIME_TYPE);
     // `Api.paginate(results, self, "#{line_item_url}/results")`
-    let link = page.link_header(&base, &call.params);
     Ok(crate::api::with_link(res, &link))
 }

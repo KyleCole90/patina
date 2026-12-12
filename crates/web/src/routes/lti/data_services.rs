@@ -73,6 +73,12 @@ async fn action(call: &ServiceCall, raw_id: &str, scope: &str) -> Result<Respons
     if !advantage::usable_in(call, &key.key, account.id, account.id).await? {
         return Ok(advantage::render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key"));
     }
+    subscription_endpoint(call).await
+}
+
+/// Both the LTI 2 and Advantage subscriptions APIs use this service.
+pub(super) async fn subscription_endpoint(call: &ServiceCall) -> super::Outcome {
+    let pool = &call.pool;
     let host = crate::dynamic_settings::find(Some("live-events-subscription-service"))
         .get_failsafe(Some(pool), call.app.test_mode, "app-host")
         .await;

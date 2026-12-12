@@ -13,10 +13,14 @@ use crate::api::{self, ApiError, Fallback};
 
 /// `require_context_with_permission`: for JSON `render_json_unauthorized`
 /// (403 for a user, without `render_unauthorized_action`'s cache headers);
-/// for HTML a flash and a redirect, which Rails renders.
+/// for HTML a flash and a redirect to the dashboard.
 pub(super) fn refuse_permission(e: &Env<'_>, json: bool) -> Outcome {
     if !json {
-        return Err(Fallback("lti permission denied as HTML (flash redirect)"));
+        if e.user_id().is_none() { return Err(Fallback::LOGIN_REQUIRED); }
+        let msg = crate::i18n::t("en", "application.errors.permission_denied",
+            "You don't have permission to access that page", &[]);
+        return crate::routes::auth::session_cookie::flash_redirect(
+            &e.call.ctx, &format!("{}/", e.call.origin), "error", &msg, false);
     }
     if e.user_id().is_none() {
         return e.render(ApiError::Unauthenticated);
@@ -170,7 +174,7 @@ pub(super) async fn course_checks<'a>(call: &'a api::Call, json: bool, raw_cours
         return Ok(Gate::Done(err));
     }
     let e = Env::new(call).await?;
-    let cid = e.local_id(path_id(raw_course)?)?;
+    let cid = e.course_id(path_id(raw_course)?).await?;
     // `require_course_context`: `api_find(Course.active, ...)`
     let Some(c) = canvas_db::lti_rows::find_course(e.pool, cid).await?.filter(|c| c.workflow_state != "deleted") else {
         return Ok(Gate::Done(e.render(ApiError::NotFound)?));

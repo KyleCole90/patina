@@ -1,31 +1,17 @@
 """Gate 1 (wave 22): non-string params on the asset report, EULA and
 notice handler services (fixture: lti-tail2/nrps_setup.rb).
 Usage: tail_diff.py RAILS RUST SETUP_JSON"""
-import json, os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lti-tail2"))
-import re
-import gate
-from gate import run
+import json, sys, urllib.parse
+from service_cases import run
 
-# the Mime::Type's `hash` is per Ruby process (Rust writes 0)
-_namer = gate.namer
-def namer(w):
-    ints, text = _namer(w)
-    ap = w.get("ap")
-    def text2(t):
-        t = re.sub(r"(?m)^(\s*hash: )-?\d+$", r"\1HASH", text(t))
-        # the asset processor's id is under 100 on a fresh DB, which `namer` skips
-        t = re.sub(rf"(?<=asset_processors/){ap}(?=/)|(?<=asset_processor_id: \"){ap}(?=\")", "AP", t)
-        # the tool and its key, also under 100, where each appears
-        tool, dk = w.get("tool"), w.get("dk")
-        t = re.sub(rf"(?<=asset_processor_eulas/){tool}(?=/)|(?<=notice-handlers/){tool}\b|(?<=context_external_tool_id: \"){tool}(?=\")|(?<=\"deployment_id\":\"){tool}(?=:)", "TOOL", t)
-        return re.sub(rf"(?<=\bdk=){dk}(?=;)|(?<=\"client_id\":){dk}\b", "DK", t)
-    return ints, text2
-gate.namer = namer
 RAILS, RUST, S = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+A = "/api/lti/accounts/{acctx}/external_tools"
 R = "/api/lti/asset_processors/{ap}/reports"
 E = "/api/lti/asset_processor_eulas/{tool}/user"
 H = "/api/lti/notice-handlers/{tool}"
+N = "/api/lti/courses/{course}/names_and_roles"
+D = "/api/lti/asset_processor_eulas/{anon_tool}/deployment"
+F = "/api/lti/accounts/{root}/feature_flags/"
 def rep(**kw):
     def f(w):
         b = {"assetId": w["asset"], "type": "originality", "timestamp": "2026-12-01T10:00:00Z", "priority": 0,
@@ -40,6 +26,20 @@ def eula(**kw):
         return b
     return f
 cases = [
+    ("report no token", "POST", R, rep(), None),
+    ("report wrong scope", "POST", R, rep(), "eula"),
+    ("report float", "POST", R, rep(type="decimal", title=0.000001, comment=-2.75), "apr"),
+    ("report asset hash", "POST", R, rep(assetId={"value": "a"}), "apr"),
+    ("report asset list", "POST", R, lambda w: rep(assetId=["no", w["asset"]], type="multi")(w), "apr"),
+    ("missing asset", "GET", "/api/lti/asset_processors/{ap}/assets/missing", None, "apr"),
+    ("eula user hash", "POST", E, eula(userId={"bad": 1}), "eula"),
+    ("eula user list", "POST", E, lambda w: eula(userId=["no", w["lti0"]], timestamp="2026-11-05T10:00:00Z")(w), "eula"),
+    ("pns missing tool", "GET", "/api/lti/notice-handlers/99999999", None, "pns"),
+    ("pns float handler", "PUT", H, {"notice_type": "LtiContextCopyNotice", "handler": 3.5}, "pns"),
+    ("pns empty list", "PUT", H, {"notice_type": "LtiContextCopyNotice", "handler": []}, "pns"),
+    ("pns list handler", "PUT", H, {"notice_type": "LtiContextCopyNotice", "handler": ["abc"]}, "pns"),
+    ("pns hash handler", "PUT", H, {"notice_type": "LtiContextCopyNotice", "handler": {"a": "b"}}, "pns"),
+    ("pns batch overflow", "PUT", H, {"notice_type": "LtiContextCopyNotice", "handler": "http://nrps.example.com/ccn", "max_batch_size": 2147483648}, "pns"),
     ("report blank timestamp", "POST", R, rep(timestamp=""), "apr"),
     ("report null timestamp", "POST", R, rep(timestamp=None), "apr"),
     ("report false timestamp", "POST", R, rep(timestamp=False), "apr"),
@@ -71,5 +71,46 @@ cases = [
     ("pns true handler", "PUT", H, {"notice_type": "LtiContextCopyNotice", "handler": True}, "pns"),
     ("pns int handler", "PUT", H, {"notice_type": "LtiContextCopyNotice", "handler": 5}, "pns"),
     ("pns index", "GET", H, None, "pns"),
+    ("report form", "POST", R,
+     lambda w: urllib.parse.urlencode(rep(type="form", **{"https://example.org/x": "v"})(w)).encode(),
+     "apr", "application/x-www-form-urlencoded"),
+    ("progress course", "GET", "/api/lti/courses/{course}/progress/{p_course}", None, "prog"),
+    ("progress assignment", "GET", "/api/lti/courses/{course}/progress/{p_done}", None, "prog"),
+    ("progress no token", "GET", "/api/lti/courses/{course}/progress/{p_done}", None, None),
+    ("progress wrong scope", "GET", "/api/lti/courses/{course}/progress/{p_done}", None, "tok"),
+    ("flags virtual", "GET", F + "moderated_grading", None, "look"),
+    ("flags explicit", "GET", F + "lti_asset_processor", None, "look"),
+    ("flags no scope", "GET", F + "moderated_grading", None, "tok"),
+    ("members malformed", "GET", N, None, "bad.bad.bad"),
+    ("members invalid jwt", "GET", N, None, "e30.e30.e30"),
+    ("members invalid alg", "GET", N, None, "eyJhbGciOiJub25lIn0.e30.e30"),
+    ("members future", "GET", N, None, "future"),
+    ("members missing token", "GET", N, None, None),
+    ("members course rlid", "GET", "/api/lti/courses/{course}/names_and_roles?rlid={ctx}", None, "tok"),
+    ("members anonymous", "GET", "/api/lti/courses/{course}/names_and_roles?rlid={ctx}", None, "anon"),
+    ("members assignment", "GET", "/api/lti/courses/{course}/names_and_roles?rlid={rl}", None, "tok"),
+    ("members other tool", "GET", "/api/lti/courses/{course}/names_and_roles?rlid={rl}", None, "anon"),
+    ("members learner", "GET", "/api/lti/courses/{course}/names_and_roles?rlid={rl}&role=http%3A%2F%2Fpurl.imsglobal.org%2Fvocab%2Flis%2Fv2%2Fmembership%23Learner&limit=1", None, "tok"),
+    ("members group", "GET", "/api/lti/groups/{group}/names_and_roles?rlid={ctx}", None, "tok"),
+    ("members group assignment", "GET", "/api/lti/groups/{group}/names_and_roles?rlid={rl}", None, "tok"),
+    ("members group invalid", "GET", "/api/lti/groups/{group}/names_and_roles?rlid=bad", None, "tok"),
+    ("members invalid rlid", "GET", "/api/lti/courses/{course}/names_and_roles?rlid=bad", None, "tok"),
+    ("install no token", "POST", A, {}, None),
+    ("install wrong scope", "POST", A, {}, "tok"),
+    ("account tools", "GET", A, None, "aet"),
+    ("install missing client", "POST", A, {}, "aet"),
+    ("install unknown", "POST", A, {"client_id": "99999999"}, "aet"),
+    ("install plain", "POST", A, lambda w: {"client_id": str(w["dk_plain"])}, "aet"),
+    ("install unique", "POST", A, lambda w: {"client_id": str(w["dk"]), "verify_uniqueness": True}, "aet"),
+    ("install", "POST", A, lambda w: {"client_id": str(w["dk"])}, "aet"),
+    ("eula deployment missing", "PUT", D, {}, "deployment"),
+    ("eula deployment scope", "PUT", D, {"eulaRequired": False}, "eula"),
+    ("eula deployment no token", "PUT", D, {"eulaRequired": True}, None),
+    ("eula deployment", "PUT", D, {"eulaRequired": True}, "deployment"),
+    ("delete tool missing token", "DELETE", A + "/{anon_tool}", None, None),
+    ("delete tool wrong scope", "DELETE", A + "/{anon_tool}", None, "tok"),
+    ("delete tool missing", "DELETE", A + "/99999999", None, "aet"),
+    ("delete tool", "DELETE", A + "/{anon_tool}", None, "aet"),
+    ("progress after install", "GET", "/api/lti/courses/{course}/progress/{p_done}", None, "prog"),
 ]
-sys.exit(0 if run(cases, RAILS, RUST, S) else 1)
+run(cases, RAILS, RUST, S)

@@ -15,13 +15,14 @@ end
 all = TokenScopes::LTI_AGS_SCOPES + [TokenScopes::LTI_NRPS_V2_SCOPE, TokenScopes::LTI_AGS_SHOW_PROGRESS_SCOPE]
 ro = ["https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly", "https://purl.imsglobal.org/spec/lti-ags/scope/result.readonly"]
 registration = lambda do |account, name, admin|
-  config = { title: "AGS tool", description: "AGS", target_link_uri: "http://ags.example.com/launch",
-             oidc_initiation_url: "http://ags.example.com/login", public_jwk_url: "http://ags.example.com/jwks",
-             redirect_uris: ["http://ags.example.com/launch"], scopes: all, domain: "ags.example.com", privacy_level: "public",
+  domain = "ags-#{SecureRandom.hex(5)}.example.com"
+  config = { title: "AGS tool", description: "AGS", target_link_uri: "http://#{domain}/launch",
+             oidc_initiation_url: "http://#{domain}/login", public_jwk_url: "http://#{domain}/jwks",
+             redirect_uris: ["http://#{domain}/launch"], scopes: all, domain:, privacy_level: "public",
              launch_settings: { text: "AGS" }, placements: [{ placement: "link_selection", message_type: "LtiResourceLinkRequest" }] }
   reg = Lti::CreateRegistrationService.call(account:, created_by: admin, registration_params: { name: },
                                             configuration_params: config, overlay_params: {},
-                                            developer_key_params: { is_lti_key: true, public_jwk_url: "http://ags.example.com/jwks", name:, scopes: all })
+                                            developer_key_params: { is_lti_key: true, public_jwk_url: "http://#{domain}/jwks", name:, scopes: all })
   reg.deployments.first.context_controls.first.update!(available: true)
   Lti::AccountBindingService.call(account:, registration: reg, user: admin, workflow_state: :on)
   reg
@@ -48,13 +49,39 @@ out = {}
   extra = a.line_items.create!(label: "extra", score_maximum: 5, tag: "t1", resource_id: "r1", client_id: dk.global_id, coupled: false)
   extra.update_column(:extensions, "x")
   xres = Lti::Result.create!(line_item: extra, user: students[1], result_score: 1, result_maximum: 5, created_at: 1.hour.ago, updated_at: 1.hour.ago)
+  xres.update_column(:extensions, "x")
   un = course.assignments.create!(title: "AGS unpublished", points_possible: 5, submission_types: "external_tool",
                                   external_tool_tag_attributes: { url: tool.url, content: tool }, workflow_state: "unpublished")
   made = Lti::LineItem.create_line_item!(nil, course, tool, { label: "made", score_maximum: 3 })
   made2 = Lti::LineItem.create_line_item!(nil, course, tool, { label: "made2", score_maximum: 4 })
   other_root = Account.create!(name: "AGS other root #{side} #{tag}")
   other = registration.call(other_root, "AGS other #{side} #{tag}", admin)
-  out[side] = { made: made.id, made_a: made.assignment_id, made2: made2.id, course: course.id, dk: dk.global_id, tool: tool.id, a: a.id, li: li.id, extra: extra.id, xres: xres.id,
+  edge = %w[transitional removed human missing_file].to_h do |title|
+    assignment = course.assignments.create!(title:, points_possible: 10, submission_types: "external_tool",
+                                           external_tool_tag_attributes: { url: tool.url, content: tool }, workflow_state: "published")
+    item = assignment.line_items.first
+    sub_edge = assignment.find_or_create_submission(students.first)
+    case title
+    when "transitional"
+      assignment.update_column(:workflow_state, "duplicating")
+    when "removed"
+      old = Lti::Result.find_or_create_by!(line_item: item, user: students.first, submission: sub_edge) { |r| r.created_at = r.updated_at = fixed }
+      old.update_columns(workflow_state: "deleted", updated_at: fixed)
+    when "human"
+      sub_edge.update_columns(score: 7.0, grade: "7", grader_id: teacher.id, workflow_state: "graded", graded_at: fixed)
+    end
+    [title, item.id]
+  end
+  Account.default.enable_feature!(:horizon_course_setting)
+  horizon = Account.default.courses.create!(name: "Horizon", workflow_state: "available")
+  horizon.update!(horizon_course: true)
+  quarterly = Account.default.courses.create!(name: "Quarterly", workflow_state: "available", locale: "es")
+  quarterly.enroll_student(students.first, enrollment_state: "active")
+  gpg = quarterly.grading_period_groups.create!(title: "Year", weighted: false)
+  gpg.grading_periods.create!(title: "Winter", start_date: Time.utc(2026, 12, 1),
+                             end_date: Time.utc(2027, 1, 30), close_date: Time.utc(2027, 1, 31))
+  edge.merge!(url: tool.url, horizon: horizon.id, quarterly: quarterly.id)
+  out[side] = { **edge, made: made.id, made_a: made.assignment_id, made2: made2.id, course: course.id, dk: dk.global_id, tool: tool.id, a: a.id, li: li.id, extra: extra.id, xres: xres.id,
                 un: un.id, unli: un.line_items.first.id, us: students[0].id, us2: students[1].id, stranger: stranger.id,
                 teacher: teacher.id, res: result.id, sub2: a.find_or_create_submission(students[1]).id, rlink: li.lti_resource_link_id, enr: students[0].enrollments.first.id, enr2: students[1].enrollments.first.id,
                 tenr: teacher.enrollments.first.id, sub: sub.id, group: a.assignment_group_id,

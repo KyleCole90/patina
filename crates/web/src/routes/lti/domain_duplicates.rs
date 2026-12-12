@@ -15,7 +15,7 @@ use crate::api::{self, Fallback, Param};
 fn normalized(raw: &str) -> Result<Option<String>, Fallback> {
     let d = raw.trim_matches(|c: char| matches!(c, '\0' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | ' '));
     if d.contains('\0') {
-        return Err(Fallback("lti domain duplicates with a NUL"));
+        return Err(Fallback::raised("ArgumentError", "string contains null byte".into()));
     }
     Ok((!d.is_empty()).then(|| d.to_lowercase()))
 }

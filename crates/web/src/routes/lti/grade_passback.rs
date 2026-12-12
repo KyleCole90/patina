@@ -8,6 +8,7 @@
 //! unsupported request writes the `Canvas::Errors.capture` report
 //! (`check_outcome`) and names its id in the description.
 
+mod attachment;
 mod pox;
 
 use axum::extract::{Path, Request, State};
@@ -103,16 +104,23 @@ impl Asked<'_> {
     }
 }
 
-async fn action(call: ServiceCall, parts: Parts, raw_tool_id: String, kind: Kind) -> Outcome {
+async fn action(mut call: ServiceCall, parts: Parts, raw_tool_id: String, kind: Kind) -> Outcome {
     // `request.media_type`; the params parsers run before the action,
     // on `verify_oauth`'s first `params` read
     let ct = call.content_type.as_deref().unwrap_or("");
     let media = ct.split([';', ',']).next().unwrap_or("").trim().to_ascii_lowercase();
-    if media.contains("multipart") {
-        return Err(Fallback("grade_passback multipart body"));
+    if media == "multipart/form-data" && crate::file_store::extract_boundary(ct).is_some() && !call.raw_body.is_empty() {
+        let Some(form) = crate::file_store::parse_multipart(ct, &call.raw_body) else {
+            // Rack raises EOFError before Rails dispatches the request.
+            return Ok((StatusCode::INTERNAL_SERVER_ERROR, concat!(
+                "500 Internal Server Error\nIf you are the administrator of this website, then please read ",
+                "this web application's log file and/or the web server's log file to find out what went wrong."
+            )).into_response());
+        };
+        call.params = call.params.clone().with_fields(&form.fields);
     }
-    if media.contains("json") && !call.raw_body.is_empty() && serde_json::from_slice::<serde_json::Value>(&call.raw_body).is_err() {
-        return Err(Fallback("grade_passback malformed JSON params"));
+    if let Some(message) = super::lti_api::request_json_error(&call) {
+        return super::lti_api::malformed_json(&call, &parts, message).await;
     }
 
     // `verify_oauth`: `Lti::ToolFinder.find(params[:tool_id])`, any state
@@ -130,12 +138,15 @@ async fn action(call: ServiceCall, parts: Parts, raw_tool_id: String, kind: Kind
         rc.store_request_meta(parts.method.as_str(), parts.uri.path());
     }
 
+    let xml_text;
+    let mut recovered = String::new();
     let req = match kind {
         Kind::Pox => {
             if media != "application/xml" {
                 return Ok(lti_error(&call, StatusCode::UNSUPPORTED_MEDIA_TYPE, "Content-Type must be 'application/xml'"));
             }
-            let pox = pox::parse(&call.raw_body)?;
+            xml_text = pox::decode(&call.raw_body)?;
+            let pox = pox::parse(&xml_text, &mut recovered)?;
             let operation_ref = pox.first_body_child_name().map(|n| n.strip_suffix("Request").map(str::to_string).unwrap_or(n));
             Asked {
                 kind,
@@ -146,28 +157,24 @@ async fn action(call: ServiceCall, parts: Parts, raw_tool_id: String, kind: Kind
             }
         }
         Kind::Legacy => {
-            let text = |k: &str| match call.params.value(k) {
-                None | Some(crate::api::params::Param::Null) => Ok(None),
-                Some(crate::api::params::Param::Str(s)) => Ok(Some(s.clone())),
-                Some(_) => Err(Fallback("legacy_grade_passback non-string param")),
-            };
-            let operation_ref = match text("lti_message_type")?.map(|t| t.to_lowercase()).as_deref() {
+            // try(:downcase) is nil for non-string values.
+            let operation_ref = match call.params.get("lti_message_type").map(str::to_lowercase).as_deref() {
                 Some("basic-lis-updateresult") => Some("replaceResult".to_string()),
                 Some("basic-lis-readresult") => Some("readResult".to_string()),
                 Some("basic-lis-deleteresult") => Some("deleteResult".to_string()),
                 _ => None,
             };
-            Asked { kind, pox: None, sourcedid: text("sourcedid")?, message_ref: None, operation_ref }
+            let sourcedid = if operation_ref.is_some() { source_param(&call, "sourcedid")? } else { None };
+            Asked { kind, pox: None, sourcedid: sourcedid.map(str::to_owned), message_ref: None, operation_ref }
         }
     };
-    if tool.tool_id.as_deref() == Some("Quizzes 2") {
-        return Err(Fallback("grade_passback Quizzes 2 tool (QuizzesNextLtiResponse)"));
-    }
 
     let mut res = LtiResponse { code_major: "success", description: None, body: None, error_code: None };
     let mut graded: Option<Found> = None;
     let mut submission_after = false;
-    let handled = handle_request(&call, &tool, &req, &mut res, &mut graded, &mut submission_after).await?;
+    let handled = match handle_request(&call, &tool, &req, &mut res, &mut graded, &mut submission_after).await? {
+        Ok(handled) => handled, Err(response) => return Ok(response),
+    };
     if !handled {
         res.code_major = "unsupported";
         res.description = Some(match kind {
@@ -276,105 +283,105 @@ fn legacy_parts(s: &str) -> Option<[&str; 5]> {
     (digits(t) && digits(c) && digits(a) && digits(u) && word(sig)).then_some([t, c, a, u, sig])
 }
 
-/// `Base64.decode64` (lenient: skips other characters, stops at `=`).
-fn decode64(s: &str) -> Vec<u8> {
-    let val = |c: u8| match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    };
-    let b = s.as_bytes();
-    let (mut i, mut out) = (0, Vec::new());
-    let mut quad;
-    'outer: loop {
-        quad = [None::<u8>; 4];
-        for k in 0..4 {
-            while i < b.len() {
-                if k >= 2 && b[i] == b'=' {
-                    break 'outer;
-                }
-                if let Some(v) = val(b[i]) {
-                    quad[k] = Some(v);
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            if quad[k].is_none() {
-                break 'outer;
-            }
-        }
-        let [a, b_, c, d] = quad.map(|q| q.unwrap_or(0));
-        out.extend([(a << 2) | (b_ >> 4), (b_ << 4) | (c >> 2), (c << 6) | d]);
-    }
-    if let [Some(a), Some(b_), c, _] = quad {
-        out.push((a << 2) | (b_ >> 4));
-        if let Some(c) = c {
-            out.push((b_ << 4) | (c >> 2));
-        }
-    }
-    out
+use crate::page::services_jwt::{self, Secrets, TokenError, ruby_base64_decode as decode64};
+
+pub(super) enum Invalid {
+    Source(&'static str, &'static str),
+    Token,
 }
 
-/// `Errors::InvalidSourceId`'s code and message.
-type Invalid = (&'static str, &'static str);
+impl Invalid {
+    pub(super) fn token_error(call: &ServiceCall) -> Response {
+        call.json(StatusCode::UNAUTHORIZED, serde_json::json!({
+            "errors": [{"message": "An error occurred.", "error_code": "unauthorized"}]
+        }))
+    }
+}
+
+/// BasicLTI::Sourcedid uses the LTI pair of base64-encoded credentials,
+/// separately from the RCE and ServicesJwt credentials.
+fn encrypted_source(call: &ServiceCall, raw: &str) -> Result<Result<[i64; 4], Invalid>, Fallback> {
+    let bytes = decode64(raw);
+    let creds = crate::inst_access::credentials_section("lti", call.app.test_mode);
+    let secret = |name: &str| creds.as_ref().and_then(|c| c[name].as_str()).map(decode64);
+    let secrets = Secrets {
+        signing: secret("signing_secret"), encryption: secret("encryption_secret"), previous_signing: None,
+    };
+    let claims = match services_jwt::decrypt(&bytes, &secrets, call.now().timestamp(), false) {
+        Ok(claims) if secrets.signing.is_some() => claims,
+        Err(TokenError::InvalidFormat) if bytes.iter().filter(|&&x| x == b'.').count() != 4 => {
+            return Ok(Err(Invalid::Source("sourcedid_invalid", "Invalid sourcedid")));
+        }
+        Err(TokenError::Raised(class, msg)) => return Err(Fallback::raised(class, msg.into())),
+        Err(TokenError::Unported(reason)) => return Err(Fallback(reason)),
+        _ => return Ok(Err(Invalid::Token)),
+    };
+    Ok(Ok(["tool_id", "course_id", "assignment_id", "user_id"].map(|key|
+        claims.get(key).and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
+            .unwrap_or(crate::api::find::NO_ROW))))
+}
+
+/// Sourcedid.load! checks blank? before sending match to the value.
+pub(super) fn source_param<'a>(call: &'a ServiceCall, key: &str) -> Result<Option<&'a str>, Fallback> {
+    match call.params.value(key) {
+        Some(crate::api::Param::Str(s)) => Ok(Some(s)),
+        Some(p) if !p.blank() && *p != crate::api::Param::Bool(false) => {
+            Err(Fallback::no_method_on("match", p))
+        }
+        _ => Ok(None),
+    }
+}
 
 /// `BasicOutcomes.decode_source_id`: the assignment and user, from a
-/// legacy (HMAC-signed) sourcedid. An encrypted JWT one falls back.
-async fn decode_source_id(call: &ServiceCall, tool: &db::ExternalToolRow, raw: Option<&str>) -> Result<Result<(i64, lgp::Assignment, i64), Invalid>, Fallback> {
-    const SOURCEDID: Invalid = ("sourcedid_invalid", "Invalid sourcedid");
+/// legacy HMAC-signed or encrypted JWT sourcedid.
+pub(super) async fn decode_source_id(call: &ServiceCall, tool: &db::ExternalToolRow, raw: Option<&str>) -> Result<Result<(i64, lgp::Assignment, i64, bool), Invalid>, Fallback> {
     let raw = raw.unwrap_or("");
     if raw.trim().is_empty() {
-        return Ok(Err(SOURCEDID));
+        return Ok(Err(Invalid::Source("sourcedid_invalid", "Invalid sourcedid")));
     }
-    let Some([t, c, a, u, sig]) = legacy_parts(raw) else {
-        if raw.contains('\n') {
-            return Err(Fallback("grade_passback multi-line sourcedid"));
+    let (sid_tool, c, a, u) = if let Some([t, c, a, u, sig]) = raw.split('\n').find_map(legacy_parts) {
+        // Sign the captures verbatim, including any leading zeros.
+        let payload = format!("{t}-{c}-{a}-{u}");
+        let id = |s: &str| s.parse::<i64>().unwrap_or(crate::api::find::NO_ROW);
+        let Some(sid_tool) = db::find_external_tool(&call.pool, id(t)).await? else {
+            return Ok(Err(Invalid::Source("tool_invalid", "Tool is invalid")));
+        };
+        if !call.app.encryption_keys.iter().any(|k| super::crypto::hmac_sha1_hex(&payload, k) == sig) {
+            return Ok(Err(Invalid::Source("signature_invalid", "Invalid signature")));
         }
-        // `token_from_sourcedid!`: `JSON::JWT.decode` raises InvalidFormat
-        // unless the decoded bytes have 3 or 5 segments
-        let dots = decode64(raw).iter().filter(|b| **b == b'.').count();
-        if dots == 2 || dots == 4 {
-            return Err(Fallback("grade_passback encrypted JWT sourcedid"));
-        }
-        return Ok(Err(SOURCEDID));
+        (Some(sid_tool), id(c), id(a), id(u))
+    } else {
+        let [t, c, a, u] = match encrypted_source(call, raw)? {
+            Ok(ids) => ids,
+            Err(err) => return Ok(Err(err)),
+        };
+        (db::find_external_tool(&call.pool, t).await?, c, a, u)
     };
-    let parse = |s: &str| s.parse::<i64>().map_err(|_| Fallback("grade_passback out-of-range sourcedid id"));
-    let (t, c, a, u) = (parse(t)?, parse(c)?, parse(a)?, parse(u)?);
-    // `load_from_legacy_sourcedid!`
-    let Some(sid_tool) = db::find_external_tool(&call.pool, t).await? else {
-        return Ok(Err(("tool_invalid", "Tool is invalid")));
-    };
-    let payload = format!("{t}-{c}-{a}-{u}");
-    if !call.app.encryption_keys.iter().any(|k| super::crypto::hmac_sha1_hex(&payload, k) == sig) {
-        return Ok(Err(("signature_invalid", "Invalid signature")));
-    }
-    // `load!` and `validate!`
     let found = canvas_db::lti13_sourcedid::load(&call.pool, c, a, u).await?;
     if !found.course {
-        return Ok(Err(("course_invalid", "Course is invalid")));
+        return Ok(Err(Invalid::Source("course_invalid", "Course is invalid")));
     }
     if !found.student {
-        return Ok(Err(("user_not_in_course", "User is no longer in course")));
+        return Ok(Err(Invalid::Source("user_not_in_course", "User is no longer in course")));
     }
     let Some(asg) = lgp::active_assignment(&call.pool, c, a).await? else {
-        return Ok(Err(("assignment_invalid", "Assignment is invalid")));
+        return Ok(Err(Invalid::Source("assignment_invalid", "Assignment is invalid")));
     };
     let tag_url = canvas_db::lti_ags::assignment_tool_tag_url(&call.pool, a).await?;
+    let Some(sid_tool) = sid_tool else {
+        if tag_url.is_some() { return Err(Fallback::nil_method("matches_url?")); }
+        return Ok(Err(Invalid::Source("assignment_tool_mismatch", "Assignment is no longer associated with this tool")));
+    };
     let matches = |url: &str| super::settings::tool_matches_url(&sid_tool, url, false) || super::settings::tool_matches_domain(&sid_tool, url);
     match tag_url {
         Some(Some(url)) if matches(&url) && sid_tool.workflow_state != "deleted" => {}
-        Some(None) => return Err(Fallback("grade_passback tool tag without a url")),
-        _ => return Ok(Err(("assignment_tool_mismatch", "Assignment is no longer associated with this tool"))),
+        _ => return Ok(Err(Invalid::Source("assignment_tool_mismatch", "Assignment is no longer associated with this tool"))),
     }
     // `decode_source_id`: the path's tool
     if sid_tool.id != tool.id {
-        return Ok(Err(("tool_invalid", "Tool is invalid")));
+        return Ok(Err(Invalid::Source("tool_invalid", "Tool is invalid")));
     }
-    Ok(Ok((c, asg, u)))
+    Ok(Ok((c, asg, u, found.assignment_turnitin.unwrap_or(false))))
 }
 
 /// ActiveSupport `String#underscore` for an element name.
@@ -402,27 +409,28 @@ async fn handle_request(
     res: &mut LtiResponse,
     graded: &mut Option<Found>,
     wrote: &mut bool,
-) -> Result<bool, Fallback> {
-    let Some(op_ref) = req.operation_ref.as_deref() else { return Ok(false) };
-    let (course_id, asg, user) = match decode_source_id(call, tool, req.sourcedid.as_deref()).await? {
+) -> Result<Result<bool, Response>, Fallback> {
+    let Some(op_ref) = req.operation_ref.as_deref() else { return Ok(Ok(false)) };
+    let (course_id, asg, user, _) = match decode_source_id(call, tool, req.sourcedid.as_deref()).await? {
         Ok(found) => found,
-        Err((code, msg)) => {
+        Err(Invalid::Token) => return Ok(Err(Invalid::token_error(call))),
+        Err(Invalid::Source(code, msg)) => {
             res.report_failure(code, msg);
             res.body = Some(format!("<{op_ref}Response/>"));
-            return Ok(true);
+            return Ok(Ok(true));
         }
     };
     let op = underscore(op_ref);
     if !matches!(op.as_str(), "replace_result" | "delete_result" | "read_result") {
-        if op == "request" || op.starts_with("legacy") {
-            return Err(Fallback("grade_passback operation naming another method"));
+        if op == "request" {
+            return Err(Fallback::raised("ArgumentError", "wrong number of arguments (given 3, expected 1)".into()));
         }
-        return Ok(false);
+        return Ok(Ok(false));
     }
     if op != "read_result" && !grade_passback_allowed(call, course_id, user).await? {
         res.report_failure("course_not_available", "Course not available for student");
         res.body = Some(format!("<{op_ref}Response/>"));
-        return Ok(true);
+        return Ok(Ok(true));
     }
     let root = db::find_course(&call.pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?.root_account_id;
     match op.as_str() {
@@ -437,10 +445,13 @@ async fn handle_request(
             res.body = Some("<deleteResultResponse/>".into());
         }
         // write-safety-reset: another arm; no write above reaches it
+        _ if matches!(req.kind, Kind::Pox) && tool.tool_id.as_deref() == Some("Quizzes 2") => {
+            return Err(Fallback("QuizzesNextVersionedSubmission commit or revert"));
+        }
         _ => replace_result(call, tool, req, res, root, &asg, user, wrote).await?,
     }
     *graded = Some(Found { asg, user, course_id, root_account_id: root });
-    Ok(true)
+    Ok(Ok(true))
 }
 
 /// `Lti::GradePassbackEligibility#grade_passback_allowed?`
@@ -467,34 +478,32 @@ async fn submission_score(call: &ServiceCall, asg: &lgp::Assignment, user: i64) 
     Ok(Some(crate::throttle::ruby_float(pct / 100.0)))
 }
 
-/// `Kernel#Float(string)`: `Ok(None)` where Ruby raises.
-fn ruby_float_parse(s: &str) -> Result<Option<f64>, Fallback> {
-    let t = s.trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
-    let b = t.as_bytes();
-    let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
-    let int = b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
-    i += int;
-    let mut frac = 0;
-    if b.get(i) == Some(&b'.') {
-        i += 1;
-        frac = b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
-        i += frac;
+/// Kernel#Float also accepts hexadecimal integers. Unlike Float() on a
+/// numeric argument, passing an array or hash never succeeds.
+fn ruby_float_parse(s: &str) -> Option<f64> {
+    let text = s.trim_ascii();
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if let Some(hex) = unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X")) {
+        let (mantissa, exp) = match hex.split_once(['p', 'P']) {
+            Some((m, e)) => (m, e.parse::<i32>().ok()?),
+            None => (hex, 0),
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = |part: &str| {
+            if part.split('_').any(str::is_empty) {
+                return None;
+            }
+            part.chars().filter(|c| *c != '_').try_fold(0.0, |v, c| Some(v * 16.0 + c.to_digit(16)? as f64))
+        };
+        let mut n = digits(whole)?;
+        if !fraction.is_empty() {
+            let len = fraction.bytes().filter(u8::is_ascii_hexdigit).count();
+            n += digits(fraction)? * 16f64.powi(-(len as i32));
+        }
+        let n = n * 2f64.powi(exp);
+        return Some(if text.starts_with('-') { -n } else { n });
     }
-    let mut ok = int + frac > 0;
-    if ok && matches!(b.get(i), Some(b'e' | b'E')) {
-        let mut j = i + 1 + usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
-        let exp = b[j.min(b.len())..].iter().take_while(|c| c.is_ascii_digit()).count();
-        j += exp;
-        ok = exp > 0;
-        i = j;
-    }
-    if ok && i == b.len() {
-        return Ok(t.parse::<f64>().ok());
-    }
-    if t.bytes().all(|c| c.is_ascii_digit() || b"+-.eE_xX \t\n\r".contains(&c)) {
-        return Err(Fallback("grade_passback Float() edge case"));
-    }
-    Ok(None)
+    super::ags_writes::decimal(text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -513,21 +522,20 @@ async fn replace_result(
         Kind::Legacy => (
             match call.params.value("result_resultscore_textstring") {
                 None | Some(crate::api::params::Param::Null) => None,
-                Some(crate::api::params::Param::Str(s)) => Some(s.clone()),
-                Some(_) => return Err(Fallback("legacy_grade_passback non-string score")),
+                Some(p) => Some(p.ruby_to_s()),
             },
             None,
         ),
     };
     let new_score = match &text_value {
-        Some(t) => ruby_float_parse(t)?,
+        Some(t) => ruby_float_parse(t),
         None => None,
     };
     if let (Some(t), None) = (&text_value, new_score) {
         res.report_failure("no_parseable_result_score", &format!("Unable to parse resultScore: {t}"));
     }
     let raw_score = match &score_value {
-        Some(t) => ruby_float_parse(t)?,
+        Some(t) => ruby_float_parse(t),
         None => None,
     };
     if let (Some(t), None) = (&score_value, raw_score)
@@ -535,12 +543,10 @@ async fn replace_result(
     {
         res.report_failure("no_parseable_result_total_score", &format!("Unable to parse resultTotalScore: {t}"));
     }
-    if new_score.is_some_and(|f| !f.is_finite()) || raw_score.is_some_and(|f| !f.is_finite()) {
-        return Err(Fallback("grade_passback infinite score"));
-    }
     let existing = lgp::submission(&call.pool, asg.id, user, false).await?;
     let data = |k: &str| req.css(&format!("resultRecord > result > resultData > {k}"));
     let (text, url, launch_url) = (data("text"), data("url"), data("ltiLaunchUrl"));
+    let mut download = None;
     let mut submission_type: Option<&str> = None;
     let (mut body, mut sub_url) = (None, None);
     if let Some(t) = &text {
@@ -549,8 +555,9 @@ async fn replace_result(
     } else if let Some(u) = &url {
         sub_url = Some(u.clone());
         submission_type = Some("online_url");
-    } else if data("downloadUrl").is_some() && data("documentName").is_some() {
-        return Err(Fallback("grade_passback downloadUrl attachment"));
+    } else if let (Some(link), Some(name)) = (data("downloadUrl"), data("documentName")) {
+        download = Some((link, name));
+        submission_type = Some("online_upload");
     } else if let Some(l) = &launch_url {
         sub_url = Some(l.clone());
         submission_type = Some("basic_lti_launch");
@@ -568,9 +575,6 @@ async fn replace_result(
         if pass_fail && (raw_score.is_some() || new_score.is_some()) {
             grade = Some(if raw_score.or(new_score).unwrap_or(0.0) > 0.0 { "pass" } else { "fail" }.into());
         } else if let Some(raw) = raw_score {
-            if matches!(asg.grading_type.as_deref(), Some("letter_grade" | "gpa_scale")) {
-                return Err(Fallback("grade_passback Float grade on a grading scheme"));
-            }
             grade = Some(crate::throttle::ruby_float(raw));
         } else if let Some(n) = new_score {
             if (0.0..=1.0).contains(&n) {
@@ -580,7 +584,7 @@ async fn replace_result(
             } else {
                 res.report_failure("bad_score", "Score is not between 0 and 1");
             }
-        } else if !res.failure() && text.is_none() && url.is_none() && launch_url.is_none() {
+        } else if !res.failure() && text.is_none() && url.is_none() && launch_url.is_none() && download.is_none() {
             res.report_failure("no_score", "No score given");
         }
     }
@@ -591,7 +595,7 @@ async fn replace_result(
     let submitted_at = match present {
         Some(s) => {
             let zone = super::ags_line_items::service_zone(call, root).await?;
-            crate::time_parse::zone_parse(&zone, s, now).map_err(|_| Fallback("grade_passback submittedAt ArgumentError"))?
+            crate::time_parse::zone_parse(&zone, s, now)?
         }
         None => None,
     };
@@ -602,25 +606,31 @@ async fn replace_result(
     }
     let submitted_at = submitted_at.unwrap_or(now);
 
-    if !res.failure() && !pass_fail && asg.points_possible.is_none() {
-        // `Submission.create!` unless one exists, then a comment saying so
-        let Some(sub) = &existing else {
-            return Err(Fallback("grade_passback no points possible without a submission"));
-        };
-        let facts = lgp::no_points_comment(&call.pool, asg.id, sub.id).await?.ok_or(Fallback::NOT_FOUND)?;
-        if facts.notifies {
-            return Err(Fallback("grade_passback no points comment notification"));
+    let no_points = !res.failure() && !pass_fail && asg.points_possible.is_none();
+    if no_points && existing.is_none() {
+        return Err(Fallback("grade_passback no points possible without a submission"));
+    }
+    if let Some((link, name)) = download {
+        let id = attachment::create(call, root, user, &name).await?;
+        *wrote = true;
+        if !res.failure() && !no_points {
+            let raw = if pass_fail { None } else { raw_score };
+            attachment::enqueue(call, &link, id, tool.id, asg.id, user, grade.as_deref(), raw, submitted_at).await?;
         }
-        if facts.auditable {
-            return Err(Fallback("grade_passback no points comment audit event"));
+        if !no_points {
+            res.body = Some("<replaceResultResponse/>".into());
+            return Ok(());
         }
+    }
+    if no_points {
+        let id = existing.as_ref().ok_or(Fallback::AFTER_WRITE)?.id;
         let comment = format!(
             "An external tool attempted to grade this assignment as {}, but was unable\nto because the assignment has no points possible.",
             grade.as_deref().unwrap_or("")
         );
-        lgp::insert_no_points_comment(&call.pool, sub.id, &facts, &comment, now).await?;
+        tool_comment(call, asg.id, id, user, &comment, None).await
+            .map_err(|e| if *wrote { Fallback::after_write(e) } else { e })?;
         *wrote = true;
-        no_points_comment_side_effects(call, sub.id, user, &facts, now).await.map_err(Fallback::after_write)?;
         res.report_failure("no_points_possible", "Assignment has no points possible.");
         res.body = Some("<replaceResultResponse/>".into());
         return Ok(());
@@ -666,7 +676,14 @@ async fn replace_result(
             kept = true;
         }
         if let Some(opts) = &grading {
-            let done = with_actions(call, root, sg::grade_student(&call.pool, asg.id, user, &opts.0.with(&opts.1), now)).await;
+            let mut grade_opts = opts.0.with(&opts.1);
+            // A resultTotalScore is a Float. In particular it cannot be
+            // a grading scheme label, even if that scheme has numeric labels.
+            if !pass_fail && let Some(raw) = raw_score {
+                grade_opts.score = raw.is_finite().then_some(raw);
+                grade_opts.grade = None;
+            }
+            let done = with_actions(call, root, sg::grade_student(&call.pool, asg.id, user, &grade_opts, now)).await;
             let ids = match done {
                 Ok(Ok(ids)) => ids,
                 Ok(Err(e)) => return Err(if *wrote { Fallback::after_write(grade_err(e)) } else { grade_err(e) }),
@@ -683,11 +700,12 @@ async fn replace_result(
     Ok(())
 }
 
-fn grade_err(e: sg::GradeError) -> Fallback {
+pub(super) fn grade_err(e: sg::GradeError) -> Fallback {
     match e {
         sg::GradeError::Fallback(why) => Fallback(why),
         sg::GradeError::Db(e) => Fallback::from(e),
-        _ => Fallback("grade_passback Assignment::GradeError (500)"),
+        sg::GradeError::NotFound => Fallback::NOT_FOUND,
+        sg::GradeError::BadRequest(msg) | sg::GradeError::Forbidden(msg) => Fallback::raised("Assignment::GradeError", msg),
     }
 }
 
@@ -795,19 +813,8 @@ async fn capture(
     let mut extra: Vec<(&str, Y)> = Vec::new();
     // `useful_http_headers`: `OAuth::Helper.parse_header`
     let auth = call.authorization.as_deref().unwrap_or("");
-    let oauth = parse_oauth_header(auth).ok_or(Fallback("grade_passback malformed OAuth header"))?;
-    let mut keys: Vec<String> = Vec::new();
-    let mut vals: Vec<String> = Vec::new();
-    for (k, v) in oauth {
-        match keys.iter().position(|x| *x == k) {
-            Some(i) => vals[i] = v,
-            None => {
-                keys.push(k);
-                vals.push(v);
-            }
-        }
-    }
-    let oauth_pairs: Vec<(String, String)> = keys.into_iter().zip(vals).collect();
+    let oauth_pairs = crate::api::error_report::oauth_fields(auth).ok_or_else(||
+        Fallback::raised("ArgumentError", "odd number of arguments for Hash".into()))?;
     for (k, v) in &oauth_pairs {
         extra.push((k.as_str(), Y::Str(v.clone())));
     }
@@ -817,7 +824,8 @@ async fn capture(
     }
     let request_parameters = match req.kind {
         Kind::Pox => "{}".to_string(),
-        Kind::Legacy => crate::api::error_report::inspect_form(&call.raw_body),
+        Kind::Legacy => crate::api::error_report::inspect_body(call.content_type.as_deref(), &call.raw_body)
+            .unwrap_or_else(|| crate::api::error_report::inspect_form(&call.raw_body)),
     };
     let meta = rc.map(|r| r.meta()).unwrap_or_default();
     let request_context_id = rc.map(|r| r.id()).or_else(|| call.request_id.clone()).unwrap_or_default();
@@ -834,43 +842,6 @@ async fn capture(
     Ok(crate::api::error_report::log_captured(&call.pool, now, &who, parts, &c, &request_context_id).await?)
 }
 
-/// `OAuth::Helper.parse_header`: `None` where it raises (odd pieces).
-fn parse_oauth_header(h: &str) -> Option<Vec<(String, String)>> {
-    if !h.starts_with("OAuth") {
-        return Some(vec![]);
-    }
-    let rest = h.get(6..).unwrap_or("");
-    let pieces: Vec<&str> = rest.split([',', '=', '&']).collect();
-    if pieces.len() % 2 != 0 {
-        return None;
-    }
-    let un = |v: &str| {
-        let v = v.trim();
-        let v = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(v);
-        percent_decode(&v.replace('+', "%2B"))
-    };
-    Some(pieces.chunks(2).map(|c| (un(c[0]), un(c[1]))).collect())
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(v);
-            i += 3;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,11 +852,12 @@ mod tests {
             ("\n1\n", Some(1.0)), ("0.6", Some(0.6)), ("00.5", Some(0.5)), ("\x0b1\x0c", Some(1.0)), ("", None), ("abc", None), ("1.5abc", None),
             ("Infinity", None), ("NaN", None), ("1 2", None)]
         {
-            assert_eq!(ruby_float_parse(s).unwrap(), v, "{s:?}");
+            assert_eq!(ruby_float_parse(s), v, "{s:?}");
         }
-        assert!(ruby_float_parse("1_0").is_err());
-        assert!(ruby_float_parse("0x10").is_err());
-        assert!(ruby_float_parse("1e").is_err());
+        assert_eq!(ruby_float_parse("1_0"), Some(10.0));
+        assert_eq!(ruby_float_parse("0x10"), Some(16.0));
+        assert_eq!(ruby_float_parse("-0x1.ap1"), Some(-3.25));
+        assert_eq!(ruby_float_parse("1e"), None);
     }
 
     #[test]
@@ -905,11 +877,46 @@ mod tests {
 
 /// The new comment's `update_participation` (`mark_item_unread("comment")`
 /// and the stream item's read state) and `update_submission` (the count).
-async fn no_points_comment_side_effects(
+pub(super) async fn tool_comment(
+    call: &ServiceCall,
+    assignment: i64,
+    sub_id: i64,
+    user: i64,
+    comment: &str,
+    ags_fields: Option<&[&str]>,
+) -> Result<(), Fallback> {
+    use canvas_db::submissions_rows as sdb;
+    let now = call.now_naive();
+    let facts = lgp::tool_comment(&call.pool, assignment, sub_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let id = lgp::insert_tool_comment(&call.pool, sub_id, &facts, comment, ags_fields.is_some(), now).await?;
+    if facts.auditable {
+        let payload = serde_json::json!({ "comment": comment, "anonymous": facts.anonymous, "id": id });
+        sdb::insert_anonymous_or_moderation_event(&call.pool, assignment, Some(sub_id), None, "submission_comment_created",
+            &payload.to_string(), now).await.map_err(Fallback::after_write)?;
+    }
+    if facts.notifies {
+        // No author to exclude from the student/observer recipients.
+        let event = crate::notifications::SubmissionCommentNotif {
+            comment_id: id, submission_id: sub_id, assignment_id: assignment, assignment_title: &facts.assignment_title,
+            course_id: facts.course_id, course_name: &facts.course_name, course_code: &facts.course_code,
+            root_account_id: facts.root_account_id, student_id: user, student_short_name: &facts.student_name,
+            anonymous_id: None, author_id: 0, author_name: "Someone", author_short_name: "", author_email: "",
+            author_is_instructor: false, author_anonymous_id: None, anonymize_students: false, anonymize_author: facts.anonymous,
+            comment_text: comment, media_comment: false, assignment_published: facts.published, course_available: facts.available,
+            comments_posted: facts.content_posted, student_can_read_course: true,
+        };
+        crate::notifications::send_submission_comment_notifications(&call.app,
+            call.domain_root_account_id.unwrap_or(facts.root_account_id), &call.origin, &event, now).await.map_err(Fallback::after_write)?;
+    }
+    comment_side_effects(call, sub_id, user, &facts, ags_fields, now).await.map_err(Fallback::after_write)
+}
+
+async fn comment_side_effects(
     call: &ServiceCall,
     sub_id: i64,
     user: i64,
-    facts: &lgp::NoPointsComment,
+    facts: &lgp::ToolComment,
+    ags_fields: Option<&[&str]>,
     now: chrono::NaiveDateTime,
 ) -> Result<(), canvas_db::Error> {
     use canvas_db::submissions_rows as sdb;
@@ -917,7 +924,11 @@ async fn no_points_comment_side_effects(
         .await?;
     let state = if lgp::participation_unread(&call.pool, sub_id, user).await? { "unread" } else { "read" };
     sdb::update_stream_item_instances_read_state(&call.pool, sub_id, user, state).await?;
-    canvas_db::submission_callbacks::send_comment_to_stream(&call.pool, sub_id, now).await?;
+    // The POX comment holds a submission in model column order. AGS
+    // uses the instance on which it assigned the score.
+    canvas_db::submission_callbacks::send_loaded_comment_to_stream(
+        &call.pool, sub_id, ags_fields.unwrap_or_default(), now,
+    ).await?;
     // `after_commit :update_submission`
     sdb::refresh_submission_comments_count(&call.pool, sub_id).await?;
     Ok(())

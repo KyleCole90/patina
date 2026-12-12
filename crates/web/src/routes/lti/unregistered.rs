@@ -104,8 +104,8 @@ pub fn routes() -> Router<AppState> {
             "/api/lti/assignments/{assignment_id}/submissions/{submission_id}/attachment/{attachment_id}",
             ported(get(sg::lti2_attachment)),
         )
-        .route("/api/lti/courses/{course_id}/authorize", ported(post(sg::course_service)))
-        .route("/api/lti/courses/{course_id}/tool_proxy", ported(post(sg::course_service)))
+        .route("/api/lti/courses/{course_id}/authorize", ported(post(super::ims_services::ims_authorize)))
+        .route("/api/lti/courses/{course_id}/tool_proxy", ported(post(super::ims_services::ims_tool_proxy_re_reg)))
         .route("/api/lti/advantage_token", ported(get(sg::token)))
         .route("/api/lti/lti_2_token", ported(get(sg::token)))
         // `Lti::IMS::DynamicRegistrationController`

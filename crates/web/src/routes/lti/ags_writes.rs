@@ -16,6 +16,8 @@ use super::ims_services::{ServiceCall, serve_lti_service};
 use crate::AppState;
 use crate::api::{Fallback, Param};
 
+mod assignment;
+
 const EXT_SUBMISSION_TYPE: &str = "https://canvas.instructure.com/lti/submission_type";
 
 pub async fn create(State(app): State<AppState>, Path(course_id): Path<String>, req: Request) -> Response {
@@ -44,8 +46,7 @@ enum Score {
     NotANumber,
 }
 
-/// `line_item_params`, typed as the columns cast them. Anything ActiveRecord
-/// would cast in a way not modeled here falls back.
+/// `line_item_params`, typed as the columns cast them.
 struct LiParams {
     score_maximum: Given<Score>,
     label: Given<String>,
@@ -55,60 +56,51 @@ struct LiParams {
     end_date_time: Given<NaiveDateTime>,
 }
 
-fn text_param(call: &ServiceCall, key: &str) -> Result<Given<String>, Fallback> {
-    match call.params.value(key) {
-        None => Ok(None),
-        Some(Param::Null) => Ok(Some(None)),
-        Some(Param::Str(s)) => Ok(Some(Some(s.clone()))),
-        Some(_) => Err(Fallback("AGS line item non-string param")),
-    }
+fn text_param(call: &ServiceCall, key: &str) -> Given<String> {
+    call.params.value(key).and_then(advantage::permitted_string)
 }
 
-fn time_param(call: &ServiceCall, key: &str, zone: &crate::routes::calendar::tz::CalTz) -> Result<Given<NaiveDateTime>, Fallback> {
-    match text_param(call, key)? {
-        None => Ok(None),
-        Some(None) => Ok(Some(None)),
-        Some(Some(s)) if s.trim().is_empty() => Ok(Some(None)),
-        Some(Some(s)) => match DateTime::parse_from_rfc3339(s.trim()) {
-            Ok(t) => Ok(Some(Some(t.naive_utc()))),
-            Err(_) => Ok(Some(crate::time_parse::ar_cast(zone, s.trim(), call.clock.now().naive_utc()))),
-        },
-    }
+fn time_param(call: &ServiceCall, key: &str, zone: &crate::routes::calendar::tz::CalTz) -> Given<NaiveDateTime> {
+    let value = text_param(call, key)?;
+    Some(value.and_then(|s| {
+        DateTime::parse_from_rfc3339(s.trim()).ok().map(|t| t.naive_utc())
+            .or_else(|| crate::time_parse::ar_cast(zone, s.trim(), call.clock.now().naive_utc()))
+    }))
 }
 
-fn line_item_params(call: &ServiceCall, zone: &crate::routes::calendar::tz::CalTz) -> Result<LiParams, Fallback> {
-    if call.params.value(EXT_SUBMISSION_TYPE).is_some() {
-        return Err(Fallback("AGS line item submission_type extension"));
-    }
-    let score_maximum = match call.params.value("scoreMaximum") {
-        None => None,
-        Some(Param::Null) => Some(None),
-        Some(Param::Num(s)) => Some(Some(Score::Num(s.parse::<f64>().map_err(|_| Fallback("AGS line item scoreMaximum"))?))),
-        Some(Param::Str(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                // a blank string casts to nil
-                Some(None)
-            } else if t.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'-') {
-                // a plain decimal casts and validates the same
-                Some(Some(Score::Num(t.parse::<f64>().map_err(|_| Fallback("AGS line item scoreMaximum"))?)))
-            } else if t.bytes().any(|b| !(b.is_ascii_digit() || b"._xX+-eE".contains(&b))) {
-                // no `Kernel.Float` form (hex, underscores, exponents) can hold it
-                Some(Some(Score::NotANumber))
-            } else {
-                return Err(Fallback("AGS line item non-numeric scoreMaximum"));
+/// ActiveModel numericality checks the supplied string, rejecting hex
+/// literals and accepting underscores only between decimal digits.
+pub(super) fn decimal(raw: &str) -> Option<f64> {
+    let text = raw.trim_ascii();
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'_' {
+            if i == 0 || !bytes[i - 1].is_ascii_digit() || !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                return None;
             }
+        } else if !b.is_ascii_digit() && !b"+-.eE".contains(&b) {
+            return None;
         }
-        Some(_) => return Err(Fallback("AGS line item scoreMaximum type")),
+    }
+    text.replace('_', "").parse().ok()
+}
+
+fn line_item_params(call: &ServiceCall, zone: &crate::routes::calendar::tz::CalTz) -> LiParams {
+    let score_maximum = match call.params.value("scoreMaximum") {
+        None | Some(Param::List(_) | Param::Hash(_)) => None,
+        Some(Param::Null) => Some(None),
+        Some(Param::Str(s)) if s.trim().is_empty() => Some(None),
+        Some(Param::Bool(b)) => Some(Some(Score::Num(if *b { 1.0 } else { 0.0 }))),
+        Some(Param::Num(s) | Param::Str(s)) => Some(Some(decimal(s).map_or(Score::NotANumber, Score::Num))),
     };
-    Ok(LiParams {
+    LiParams {
         score_maximum,
-        label: text_param(call, "label")?,
-        tag: text_param(call, "tag")?,
-        resource_id: text_param(call, "resourceId")?,
-        start_date_time: time_param(call, "startDateTime", zone)?,
-        end_date_time: time_param(call, "endDateTime", zone)?,
-    })
+        label: text_param(call, "label"),
+        tag: text_param(call, "tag"),
+        resource_id: text_param(call, "resourceId"),
+        start_date_time: time_param(call, "startDateTime", zone),
+        end_date_time: time_param(call, "endDateTime", zone),
+    }
 }
 
 impl LiParams {
@@ -138,7 +130,7 @@ impl LiParams {
         match score {
             Some(Score::Num(s)) if errors.is_empty() => {
                 if !s.is_finite() {
-                    return Err(Fallback("AGS line item invalid scoreMaximum"));
+                    return Err(Fallback::raised("FloatDomainError", if s.is_sign_negative() { "-Infinity" } else { "Infinity" }.into()));
                 }
                 return Ok(Ok(LineItemAttrs { score_maximum: s, ..a }));
             }
@@ -203,59 +195,7 @@ pub(super) fn zero_limit_link_header(base: &str, current: i128, params: &crate::
 
 /// Ruby `Param#to_s` matching Ruby `String` / `Array` / `Hash` / `Integer` / `Bool` / `nil` `.to_s`.
 pub(crate) fn ruby_param_to_s(p: &Param) -> String {
-    match p {
-        Param::Null => String::new(),
-        Param::Str(s) | Param::Num(s) => s.clone(),
-        Param::Bool(b) => if *b { "true".into() } else { "false".into() },
-        Param::List(items) => {
-            let parts: Vec<String> = items.iter().map(ruby_inspect).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        Param::Hash(map) => {
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{} => {}", ruby_quote(k), ruby_inspect(v)))
-                .collect();
-            format!("{{{}}}", parts.join(", "))
-        }
-    }
-}
-
-fn ruby_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn ruby_inspect(p: &Param) -> String {
-    match p {
-        Param::Null => "nil".into(),
-        Param::Str(s) => ruby_quote(s),
-        Param::Num(s) => s.clone(),
-        Param::Bool(b) => if *b { "true".into() } else { "false".into() },
-        Param::List(items) => {
-            let parts: Vec<String> = items.iter().map(ruby_inspect).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        Param::Hash(map) => {
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{} => {}", ruby_quote(k), ruby_inspect(v)))
-                .collect();
-            format!("{{{}}}", parts.join(", "))
-        }
-    }
+    p.ruby_to_s()
 }
 
 fn attrs_of(li: &LineItem) -> LineItemAttrs {
@@ -282,17 +222,8 @@ async fn member(call: &ServiceCall, adv: &Advantage, raw_course_id: &str, raw_id
     if li.assignment_context_id != crate::api::paginate::ruby_to_i(raw_course_id) {
         return Ok(Err(not_found()));
     }
-    if let Some(rl) = call.params.get("resourceLinkId").filter(|s| !s.trim().is_empty()) {
-        if li.lti_resource_link_id.is_none() {
-            return Err(Fallback("AGS resourceLinkId on a line item without a link (nil error)"));
-        }
-        if li.resource_link_uuid.as_deref() != Some(rl) {
-            return Ok(Err(render_error(
-                StatusCode::PRECONDITION_FAILED,
-                "precondition_failed",
-                "The specified LTI link ID is not associated with the line item.",
-            )));
-        }
+    if let Some(res) = super::ags_line_items::verify_link(call, &li)? {
+        return Ok(Err(res));
     }
     Ok(Ok(li))
 }
@@ -318,7 +249,12 @@ async fn update_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, ho
         Err(res) => return Ok(res),
     };
     let zone = service_zone(call, adv.course.root_account_id).await?;
-    let p = line_item_params(call, &zone)?;
+    let p = line_item_params(call, &zone);
+    if matches!(call.params.value(EXT_SUBMISSION_TYPE), Some(Param::Hash(_) | Param::List(_))) {
+        return Err(Fallback::raised("ActiveModel::UnknownAttributeError", format!(
+            "unknown attribute '{EXT_SUBMISSION_TYPE}' for Lti::LineItem. caused by undefined method '{EXT_SUBMISSION_TYPE}=' for an instance of Lti::LineItem"
+        )));
+    }
     let before = attrs_of(&li);
     let score = p.score_maximum.unwrap_or(Some(Score::Num(before.score_maximum)));
     let after = match p.validated(p.apply(before.clone()), score)? {
@@ -330,13 +266,27 @@ async fn update_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, ho
         || p.score_maximum.is_some_and(|v| v.is_some())
         || p.start_date_time.is_some_and(|v| v.is_some())
         || p.end_date_time.is_some_and(|v| v.is_some());
-    if mapped_present && rows::first_line_item_id(&call.pool, li.assignment_id).await? == Some(li.id) {
-        return Err(Fallback("AGS line item update saves its assignment"));
-    }
+    let saves_assignment = mapped_present && rows::first_line_item_id(&call.pool, li.assignment_id).await? == Some(li.id);
+    let mapped = if saves_assignment {
+        assignment::plan(call, &adv, li.assignment_id, &p, &after).await?
+    } else {
+        None
+    };
+    // The line item commits first. A validation failure in update_assignment!
+    // leaves the new line-item fields intact.
     if after != before {
-        rows::update_line_item(&call.pool, li.id, &after, call.clock.now().naive_utc()).await?;
+        rows::update_line_item(&call.pool, li.id, &after, call.now_naive()).await?;
     }
-    let li = rows::active(&call.pool, li.id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
+    if let Some(plan) = mapped {
+        if !plan.errors.is_empty() {
+            return Ok(record_invalid(&plan.errors));
+        }
+        plan.save(call, &adv, &zone).await.map_err(Fallback::after_write)?;
+    } else if saves_assignment {
+        store::touch_assignment_group_of(&call.pool, li.assignment_id, call.now_naive()).await.map_err(Fallback::after_write)?;
+        rows::touch_course(&call.pool, adv.course.id, call.now_naive()).await.map_err(Fallback::after_write)?;
+    }
+    let li = rows::active(&call.pool, li.id).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
     let body = serialize(call, &li, host, raw_course_id, false, &zone).await?;
     Ok(json_with(StatusCode::OK, &body, MIME_TYPE))
 }
@@ -368,40 +318,128 @@ async fn destroy_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str) -
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// `prepare_line_item_for_ags!` and `verify_valid_resource_link`. The
+/// migration runs even if validating the new line item later fails.
+struct Linked {
+    assignment: i64,
+    resource_link: i64,
+    migration: Option<String>,
+}
+
+async fn linked_assignment(call: &ServiceCall, adv: &Advantage, uuid: &str) -> Result<Result<Linked, Response>, Fallback> {
+    use canvas_db::{lti13_launch, lti_rows};
+    let pool = &call.pool;
+    let Some(a) = lti_rows::find_assignment_by_lti_context_id(pool, uuid).await? else {
+        return Ok(Err(not_found()));
+    };
+    let tag = lti_rows::find_assignment_external_tool_tag(pool, a.id).await?;
+    if !super::tool_finder::linked_to(pool, tag.as_ref(), &adv.course, &adv.tool).await? {
+        return Ok(Err(render_error(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable_entity",
+            "Resource link id points to Tool not associated with this Context")));
+    }
+    let Some((link, first, active)) = rows::linked_assignment(pool, adv.tool.id, uuid).await? else {
+        return Err(Fallback("AGS assignment migration needs a new primary resource link"));
+    };
+    if !active || first != Some(a.id) || a.context_id != adv.course.id || a.context_type != "Course" || a.workflow_state == "deleted" {
+        return Ok(Err(StatusCode::PRECONDITION_FAILED.into_response()));
+    }
+    let (_, _, primary) = lti13_launch::migration_state(pool, a.id).await?;
+    let migration = if primary.is_some_and(|(_, id)| id.is_none_or(|s| s.is_empty())) {
+        let shard = call.default_shard().await?;
+        tag.map(|t| super::crypto::hmac_sha1_hex(
+            &format!("content_tag_{}", shard * canvas_core::id::IDS_PER_SHARD + t.id),
+            call.app.encryption_keys.current(),
+        ))
+    } else {
+        None
+    };
+    Ok(Ok(Linked { assignment: a.id, resource_link: link, migration }))
+}
+
+/// The extension is permitted as a hash. A scalar is dropped.
+fn submission_extension(call: &ServiceCall) -> Result<Result<(String, Option<String>, String), String>, Fallback> {
+    let values = match call.params.value(EXT_SUBMISSION_TYPE) {
+        Some(Param::Hash(h)) => h,
+        Some(Param::List(_)) => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
+        _ => return Ok(Ok(("none".into(), None, "{}".into()))),
+    };
+    let permitted = |k: &str| values.get(k).filter(|p| !matches!(p, Param::List(_) | Param::Hash(_)));
+    let kind = match permitted("type") {
+        Some(Param::Str(s)) => s,
+        Some(p) => return Err(Fallback::no_method_on("to_sym", p)),
+        None => return Err(Fallback::nil_method("to_sym")),
+    };
+    match kind.as_str() {
+        "on_paper" | "none" | "external_tool" | "wiki_page" | "not_graded" | "peer_review" => {}
+        _ => return Ok(Err(format!("Invalid submission_type for new assignment: {kind}"))),
+    }
+    let mut ext = serde_json::json!({"type": kind});
+    if let Some(url) = permitted("external_tool_url") {
+        ext["external_tool_url"] = url.to_json();
+    }
+    let url = permitted("external_tool_url").filter(|p| !matches!(p, Param::Null)).map(Param::ruby_to_s);
+    Ok(Ok((kind.clone(), url, serde_json::json!({(EXT_SUBMISSION_TYPE): ext}).to_string())))
+}
+
 async fn create_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<Response, Fallback> {
     let adv = match authorize_write(call, raw_course_id).await? {
         Ok(a) => a,
         Err(res) => return Ok(res),
     };
-    if call.params.value("resourceLinkId").is_some() {
-        return Err(Fallback("AGS line item create on a resource link"));
-    }
+    let linked = match call.params.value("resourceLinkId") {
+        None | Some(Param::Null | Param::Bool(false)) => None,
+        Some(id) => match linked_assignment(call, &adv, &id.ruby_to_s()).await? {
+            Ok(l) => Some(l),
+            Err(res) => return Ok(res),
+        },
+    };
     let zone = service_zone(call, adv.course.root_account_id).await?;
-    let p = line_item_params(call, &zone)?;
+    let p = line_item_params(call, &zone);
+    let (submission_type, external_url, extensions) = match submission_extension(call)? {
+        Ok(extension) => extension,
+        Err(message) => {
+            // LineItemsController rescues BadRequest without a request context.
+            if crate::dynamic_settings::rails_env(call.app.test_mode) != "production" {
+                super::advantage::log_exception(&call.pool, "ActionController::BadRequest", &message, call.now_naive()).await?;
+            }
+            return Ok(call.json(StatusCode::BAD_REQUEST, serde_json::json!({"error": message})));
+        }
+    };
     let empty = LineItemAttrs { score_maximum: 0.0, label: None, tag: None, resource_id: None, start_date_time: None, end_date_time: None };
     let applied = p.apply(empty);
     // `Assignment.create!` validates first (`DueDate` -> `PointsPossible` -> `TitleLength` -> `TitlePresence`)
     let asg_score = match p.score_maximum.flatten() {
+        Some(Score::Num(s)) if !s.is_finite() => {
+            return Err(Fallback::raised("FloatDomainError", if s.is_sign_negative() { "-Infinity" } else { "Infinity" }.into()));
+        }
         Some(Score::Num(s)) => s,
         _ => 0.0,
     };
     let title_blank_change = p.label.as_ref().is_some_and(|l| l.as_deref().is_some_and(|l| l.trim().is_empty()));
     let asg_errs = assignment_validation_errors(&applied, asg_score, title_blank_change);
-    if !asg_errs.is_empty() {
-        assignment_checks(call, &adv).await?;
+    if linked.is_none() && !asg_errs.is_empty() {
         return Ok(record_invalid(&asg_errs));
     }
-    let attrs = match p.validated(applied.clone(), p.score_maximum.flatten())? {
+    let validated = p.validated(applied, p.score_maximum.flatten())?;
+    let now = call.now_naive();
+    if let Some(link) = &linked
+        && let Some(opaque) = &link.migration
+    {
+        canvas_db::lti13_launch::set_lti_1_1_id(&call.pool, link.resource_link, opaque, now).await?;
+    }
+    let attrs = match validated {
         Ok(a) => a,
         Err(errors) => {
-            assignment_checks(call, &adv).await?;
             return Ok(record_invalid(&errors));
         }
     };
-    let asg = create_assignment(call, &adv, &attrs, &zone).await?;
-    let now = call.clock.now().naive_utc();
-    let id = rows::insert_line_item(&call.pool, asg, adv.course.root_account_id, adv.dk_global, &attrs, now).await?;
-    let li = rows::active(&call.pool, id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
+    let (asg, resource_link) = match linked {
+        Some(link) => (link.assignment, Some(link.resource_link)),
+        None => create_assignment(call, &adv, &attrs, &zone, &submission_type, external_url.as_deref()).await?,
+    };
+    let id = rows::insert_line_item(&call.pool, asg, adv.course.root_account_id, adv.dk_global, &attrs, resource_link, &extensions, now)
+        .await.map_err(Fallback::after_write)?;
+    let li = rows::active(&call.pool, id).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
     let body = serialize(call, &li, host, raw_course_id, false, &zone).await?;
     Ok(json_with(StatusCode::CREATED, &body, MIME_TYPE))
 }
@@ -442,21 +480,6 @@ fn assignment_validation_errors(a: &LineItemAttrs, score: f64, title_blank_chang
     errs
 }
 
-/// The assignment validations the port doesn't run: each falls back, before any write.
-async fn assignment_checks(call: &ServiceCall, adv: &Advantage) -> Result<store::CourseWriteMeta, Fallback> {
-    let pool = &call.pool;
-    let course = &adv.course;
-    let cmeta = store::course_write_meta(pool, course.id).await?;
-    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("AGS line item create grading periods"));
-    }
-    let acct_chain = canvas_db::serializer_rows::accounts_with_chain(pool, &[course.account_id]).await?;
-    if acct_chain.iter().filter_map(|a| a.settings.as_deref()).any(|s| s.contains("require_due_date") || s.contains("max_assignment_name_length")) {
-        return Err(Fallback("AGS line item create account due date/name setting"));
-    }
-    Ok(cmeta)
-}
-
 /// `Assignment.create!(context:, name: label, points_possible:
 /// score_maximum, submission_types: "none", due_at: end_date_time,
 /// unlock_at: start_date_time)`: the column defaults (published), the
@@ -466,20 +489,26 @@ async fn create_assignment(
     adv: &Advantage,
     a: &LineItemAttrs,
     zone: &crate::routes::calendar::tz::CalTz,
-) -> Result<i64, Fallback> {
+    submission_type: &str,
+    url: Option<&str>,
+) -> Result<(i64, Option<i64>), Fallback> {
     let pool = &call.pool;
     let course = &adv.course;
     let now = call.clock.now().naive_utc();
-    if course.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en") {
-        return Err(Fallback("AGS line item create in a non-English course"));
-    }
-    if course.settings.as_deref().is_some_and(|s| s.contains(":horizon_course: true")) {
-        return Err(Fallback("AGS line item create in a horizon course"));
-    }
+    let horizon = canvas_db::submissions_rows::course_horizon_course(pool, course.id).await?
+        && super::advantage::root_flag(call, course.account_id, "horizon_course_setting").await?;
+    let submission_type = if horizon && submission_type != "external_tool" { "online_text_entry" } else { submission_type };
+    let tool = match url {
+        Some(url) if submission_type == "external_tool" && !url.is_empty() => {
+            super::tool_finder::assignment_tool(pool, course, url).await?
+        }
+        _ => None,
+    };
+    let ungraded = matches!(submission_type, "not_graded" | "wiki_page");
     // `infer_all_day` reads `Time.zone` (`time_zone_edited` stays nil)
     let title = a.label.as_deref().unwrap_or_default();
-    let cmeta = assignment_checks(call, adv).await?;
-    let created_broadcast = if store::assignment_created_may_dispatch(pool, &cmeta, true).await? {
+    let cmeta = store::course_write_meta(pool, course.id).await?;
+    let created_broadcast = if store::assignment_created_may_dispatch(pool, &cmeta, !horizon).await? {
         crate::notifications::plan_assignment(
             pool,
             crate::notifications::AssignmentNote::Created,
@@ -492,28 +521,8 @@ async fn create_assignment(
         None
     };
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
-    let deprioritize = if has_students && call.app.test_mode {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[-1]).await? {
-            return Err(Fallback("AGS line item create test_mode sync SLM edge case"));
-        }
-        let flags = canvas_flags::Env {
-            pool,
-            registry: &call.app.flags,
-            site_admin_id: adv.site_admin,
-            domain_root_account_id: Some(call.domain_root_account_id.unwrap_or(course.root_account_id)),
-            local: call.app.test_mode,
-        };
-        match adv.site_admin {
-            Some(sa) => {
-                let t = canvas_flags::Target::account(&flags, sa).await?;
-                flags.feature_enabled(&t, "deprioritize_section_overrides_for_nonactive_enrollments").await?
-            }
-            None => false,
-        }
-    } else {
-        false
-    };
-    let group = store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, "Assignments", "Assignment")
+    let deprioritize = has_students && call.app.test_mode && assignment::deprioritize(call, adv).await?;
+    let group = store::ensure_default_assignment_group(pool, course.id, Some(course.root_account_id), now)
         .await?
         .id;
     let position = canvas_db::assignments_submittable::acts_as_list_bottom(pool, group).await? + 1;
@@ -528,11 +537,11 @@ async fn create_assignment(
             title,
             description: None,
             position,
-            points_possible: Some(a.score_maximum),
-            grading_type: "points",
+            points_possible: (!ungraded).then_some(a.score_maximum),
+            grading_type: if submission_type == "wiki_page" { "not_graded" } else { "points" },
             grading_standard_id: None,
-            submission_types: "none",
-            workflow_state: "published",
+            submission_types: submission_type,
+            workflow_state: if horizon { "unpublished" } else { "published" },
             due_at: a.end_date_time,
             unlock_at: a.start_date_time,
             lock_at: None,
@@ -563,6 +572,26 @@ async fn create_assignment(
         },
     )
     .await?;
+    let link = if submission_type == "external_tool" {
+        store::insert_assignment_external_tool_tag(
+            pool, id, tool.as_ref().map(|t| t.id), tool.as_ref().map_or("No title", |t| t.name.as_str()),
+            url, Some(course.root_account_id), now,
+        ).await.map_err(Fallback::after_write)?;
+        if let Some(tool) = tool.filter(|t| t.lti_version == "1.3") {
+            Some(store::insert_lti_resource_link(
+                pool, tool.id, course.root_account_id, id, &super::crypto::random_uuid_v4(),
+                &lti_context_id, None, None, None, now,
+            ).await.map_err(Fallback::after_write)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if horizon || submission_type == "not_graded" {
+        crate::routes::assignments::refresh_participation_counts(pool, course.id, 1, now)
+            .await.map_err(Fallback::after_write)?;
+    }
     // `touch_context`
     canvas_db::lti_ags::touch_course(pool, course.id, now).await?;
     store::mark_course_progressions_outdated(pool, course.id).await?;
@@ -573,7 +602,7 @@ async fn create_assignment(
         canvas_db::quizzes_store::sync_due_date_smart_alert(pool, id, a.end_date_time, now).await?;
     }
     if has_students && call.app.test_mode {
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(pool, course.id, course.root_account_id, &[id], deprioritize, now).await?;
+        assignment::recompute(call, adv, id, deprioritize, false, true).await.map_err(Fallback::after_write)?;
     } else if has_students {
         crate::routes::assignments::enqueue_slm_recompute(pool, course.id, vec![id], false, None, "rust:lti/ims/line_items#create", now)
             .await?;
@@ -593,5 +622,5 @@ async fn create_assignment(
             .await
             .map_err(crate::api::Fallback::after_write)?;
     }
-    Ok(id)
+    Ok((id, link))
 }

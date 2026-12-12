@@ -1,39 +1,14 @@
 """Gate 1 (wave 22): AGS score params of other types, iso8601
 timestamps, and line item extensions that aren't a hash.
 Usage: ags_diff.py RAILS RUST SETUP_JSON (CANVAS_DB=canvas_test_$SLOT)"""
-import json, os, re, sys, urllib.error, urllib.request
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "lti-tail2"))
-sys.path.insert(0, os.path.join(HERE, ".."))
-sys.path.insert(0, os.path.join(HERE, "..", "lti-tools"))
-import dbchanges as d
-import gate_db
-from gate import ERROR_MASK, RANDOM, mask_error_reports
-from served import rust_served
+import json, sys
+from service_cases import run
 
 RAILS, RUST, S = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
-DB = os.environ.get("CANVAS_DB", "canvas_test_3")
-REDIS_DB = int(os.environ.get("REDIS_DB", "4"))
 W = S["rails"]
 L = "/api/lti/courses/{course}/line_items"
 EXT = "https://canvas.instructure.com/lti/submission"
-UUIDISH = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
-
-CONTENT_ITEMS = [
-    {
-        "type": "file",
-        "url": "https://getsamplefiles.com/download/txt/sample-1.txt",
-        "title": "sample1.txt",
-        "media_type": "text/html",
-    },
-    {
-        "type": "not",
-        "url": "https://getsamplefiles.com/download/txt/sample-1.txt",
-        "title": "notAFile.txt",
-    },
-]
-
+TYPE = "https://canvas.instructure.com/lti/submission_type"
 def base(user_key, sec, **kw):
     b = {
         "userId": W[user_key],
@@ -44,7 +19,58 @@ def base(user_key, sec, **kw):
     b.update(kw)
     return b
 
+def line(**kw):
+    return {"label": "Test", "scoreMaximum": 5, **kw}
+
 cases = [
+    ("horizon create", "POST", L.replace("{course}","{horizon}"), line(), "tok"),
+    ("grading period create", "POST", L.replace("{course}","{quarterly}"), line(endDateTime="2026-12-20T22:00:00Z"), "tok"),
+    ("linked create", "POST", L, line(resourceLinkId=W["rl"]), "tok"),
+    ("linked create bad id", "POST", L, line(resourceLinkId="bogus"), "tok"),
+    ("linked create no label", "POST", L, line(resourceLinkId=W["rl"], label=None), "tok"),
+    ("extension not graded", "POST", L, line(**{TYPE: {"type":"not_graded"}}), "tok"),
+    ("extension wiki", "POST", L, line(**{TYPE: {"type":"wiki_page"}}), "tok"),
+    ("extension peer", "POST", L, line(**{TYPE: {"type":"peer_review"}}), "tok"),
+    ("extension external empty", "POST", L, line(**{TYPE: {"type":"external_tool"}}), "tok"),
+    ("extension external url", "POST", L, line(**{TYPE: {"type":"external_tool", "external_tool_url":"https://tools.example.org/launch"}}), "tok"),
+    ("extension external matching", "POST", L, line(**{TYPE: {"type":"external_tool", "external_tool_url":W["url"]}}), "tok"),
+    ("update mapped invalid points", "PUT", L+"/{made2}", {"scoreMaximum":-10}, "tok"),
+    ("update mapped invalid title", "PUT", L+"/{made2}", {"scoreMaximum":4, "label":"q"*257}, "tok"),
+    ("update mapped invalid dates", "PUT", L+"/{made2}", {"startDateTime":"2027-01-01T00:00:00Z","endDateTime":"2026-01-01T00:00:00Z"}, "tok"),
+    ("update mapped reset", "PUT", L+"/{made2}", {"startDateTime":None,"endDateTime":None, "label":"made2"}, "tok"),
+    ("update mapped title", "PUT", L+"/{made2}", {"label":"New label"}, "tok"),
+    ("update mapped points", "PUT", L+"/{made2}", {"scoreMaximum":15}, "tok"),
+    ("update mapped dates", "PUT", L+"/{made2}", {"startDateTime":"2026-12-01T00:00:00Z","endDateTime":"2026-12-21T23:59:00Z"}, "tok"),
+    ("update mapped linked", "PUT", L+"/{li}", {"label":"New linked label"}, "tok"),
+    ("extension scalar", "POST", L, line(**{TYPE: "invalid"}), "tok"),
+    ("extension empty", "POST", L, line(**{TYPE: {}}), "tok"),
+    ("extension invalid", "POST", L, line(**{TYPE: {"type":"mystery"}}), "tok"),
+    ("extension type none", "POST", L, line(**{TYPE: {"type":"none"}}), "tok"),
+    ("extension on paper", "POST", L, line(**{TYPE: {"type":"on_paper"}}), "tok"),
+    ("extension update", "PUT", L+"/{made2}", {TYPE: {"type":"none"}}, "tok"),
+    ("show no resource link", "GET", L+"/{extra}?resourceLinkId=bogus", None, "tok"),
+    ("results no resource link", "GET", L+"/{extra}/results?resourceLinkId=bogus", None, "tok"),
+    ("create score overflow", "POST", L, line(scoreMaximum="1e500"), "tok"),
+    ("create score hex", "POST", L, line(scoreMaximum="0x1e"), "tok"),
+    ("create score underscore", "POST", L, line(scoreMaximum="1_000"), "tok"),
+    ("wrong scope", "POST", L + "/{li}/scores", base("us2", 1), "ro"),
+    ("result extension invalid", "GET", L + "/{extra}/results", None, "tok"),
+    ("index extension invalid", "GET", L, None, "tok"),
+    ("filter list", "GET", L + "?tag[]=absent&tag[]=abc", None, "tok"),
+    ("filter hash", "GET", L + "?tag[bad]=x", None, "tok"),
+    ("score with absent link", "POST", L + "/{extra}/scores", base("us2", 1, resourceLinkId="other"), "tok"),
+    ("update with absent link", "PUT", L + "/{extra}", {"resourceLinkId": "other"}, "tok"),
+    ("score list user", "POST", L + "/{li}/scores", base("us2", 1, userId=[1]), "tok"),
+    ("score boolean user", "POST", L + "/{li}/scores", base("us2", 1, userId=True), "tok"),
+    ("score float user", "POST", L + "/{li}/scores", base("us2", 1, userId=1.6), "tok"),
+    ("score boolean", "POST", L + "/{li}/scores", base("us2", 1, scoreGiven=True, scoreMaximum=10), "tok"),
+    ("score hash", "POST", L + "/{li}/scores", base("us2", 1, scoreGiven=1, scoreMaximum={"a": 2}), "tok"),
+    ("score extension list", "POST", L + "/{li}/scores", base("us2", 1, **{EXT: [{"new_submission": True}]}), "tok"),
+    ("create bad score", "POST", L, {"scoreMaximum":"1..2","label":"Test"}, "tok"),
+    ("create bool score", "POST", L, {"scoreMaximum":False,"label":"Test"}, "tok"),
+    ("create list score", "POST", L, {"scoreMaximum":[2],"label":"Test"}, "tok"),
+    ("create numeric tag", "POST", L, {"tag":23,"label":True,"scoreMaximum":"1e2"}, "tok"),
+    ("create list label", "POST", L, {"scoreMaximum":1,"label":[1]}, "tok"),
     ("blank activityProgress", "POST", L + "/{li}/scores", base("us2", 1, activityProgress=""), "tok"),
     ("false timestamp", "POST", L + "/{li}/scores", base("us2", 1, timestamp=False), "tok"),
     ("blank timestamp", "POST", L + "/{li}/scores", base("us2", 1, timestamp=""), "tok"),
@@ -69,65 +95,21 @@ cases = [
     ("update made tag only", "PUT", L + "/{made2}", {"tag": "tg"}, "tok"),
     ("destroy made", "DELETE", L + "/{made}", None, "tok"),
     ("show made after", "GET", L + "/{made}", None, "tok"),
+    ("score comment list", "POST", L+"/{li}/scores", base("us2", 31, comment=["hello"]), "tok"),
+    ("score type number", "POST", L+"/{li}/scores", base("us2", 32, **{EXT:{"submission_type":12}}), "tok"),
+    ("score type unknown", "POST", L+"/{li}/scores", base("us2", 33, **{EXT:{"submission_type":"bad"}}), "tok"),
+    ("score reset list", "POST", L+"/{li}/scores", base("us2", 34, gradingProgress="Pending", scoreGiven=["hello"]), "tok"),
+    ("score reset true", "POST", L+"/{li}/scores", base("us2", 35, gradingProgress="Pending", scoreGiven=True), "tok"),
+    ("score data number", "POST", L+"/{li}/scores", base("us2", 36, **{EXT:{"submission_type":"online_url", "submission_data":3}}), "tok"),
+    ("score text comment", "POST", L+"/{li}/scores", base("us2", 37, scoreGiven=4, scoreMaximum=10, comment="  good work!  "), "tok"),
+    ("score preserve comment", "POST", L+"/{li}/scores", base("us2", 38, comment="saved", **{EXT:{"preserve_score":True}}), "tok"),
+    ("score empty comment", "POST", L+"/{li}/scores", base("us2", 39, comment="    "), "tok"),
+    ("score transitional", "POST", L+"/{transitional}/scores", base("us", 41, scoreGiven=4, scoreMaximum=10), "tok"),
+    ("score deleted result", "POST", L+"/{removed}/scores", base("us", 42, scoreGiven=4, scoreMaximum=10), "tok"),
+    ("score existing human", "POST", L+"/{human}/scores", base("us", 43, scoreGiven=4, scoreMaximum=10), "tok"),
+    ("score missing file url", "POST", L+"/{missing_file}/scores", base("us", 44, **{EXT: {"content_items":[{"type":"file","title":"file.txt"}]}}), "tok"),
+    ("score missing file", "POST", L+"/{missing_file}/scores", base("us", 45, **{EXT: {"content_items":[{"type":"file"}]}}), "tok"),
     ("index after", "GET", L, None, "tok"),
 ]
 
-def norm_text(t):
-    t = re.sub(r'"error_report_id":\d+', '"error_report_id":ID', t)
-    t = re.sub(r'"(created_at|updated_at)":"[^"]*"', r'"\1":"TIME"', t)
-    t = re.sub(r"(?m)^(lti_user_id|anonymous_id|lti_context_id|uuid): \S+$", r"\1: RANDOM", t)
-    t = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)? Z", "TIME", t)
-    # the Mime::Type's `hash` is per Ruby process (Rust writes 0)
-    t = re.sub(r"(?m)^(\s*hash: )-?\d+$", r"\1HASH", t)
-    return re.sub(r"'UUID'", "UUID", UUIDISH.sub("UUID", t))
-
-def walk(x):
-    if isinstance(x, str):
-        return norm_text(x)
-    if isinstance(x, list):
-        return [walk(v) for v in x]
-    if isinstance(x, dict):
-        return {k: walk(v) for k, v in x.items()}
-    return x
-
-def request(base_url, method, path, body, tok):
-    h = {"Host": "www.example.com", "Accept": "application/json", "Content-Type": "application/json"}
-    if tok:
-        h["Authorization"] = "Bearer " + tok
-    req = urllib.request.Request(base_url + path, data=json.dumps(body).encode(), headers=h, method=method)
-    try:
-        r = urllib.request.urlopen(req, timeout=120)
-    except urllib.error.HTTPError as e:
-        r = e
-    return r.status, r.headers.get("Content-Type"), r.headers.get("Cache-Control"), r.headers.get("Link"), r.read().decode(), r.headers
-
-same = 0
-for name, method, path_tpl, body, tok_key in cases:
-    path = path_tpl.format(**W)
-    tok = W.get(tok_key, tok_key) if tok_key else None
-    snap = gate_db.snapshot(DB)
-    res, writes = [], []
-    served = "rails"
-    for base_url, side in ((RAILS, "rails"), (RUST, "rust")):
-        gate_db.restore(DB, snap, REDIS_DB)
-        x = d.mark()
-        st, ct, cc, link, b, hdrs = request(base_url, method, path, body, tok)
-        ch = d.changes(x)
-        mask_error_reports(ch)
-        if side == "rust":
-            served = "rust" if rust_served(hdrs) else "proxy"
-        res.append((st, ct, cc, str(link), norm_text(b)))
-        norm = d.normalize(ch, {}, mask_cols=ERROR_MASK + RANDOM)
-        writes.append(walk(norm))
-    # Leave DB in the post-case state so subsequent stateful cases chain naturally
-    diffs = d.diff(writes[0], writes[1])
-    ok = res[0] == res[1] and not diffs
-    same += ok
-    print(("SAME" if ok else "DIFF"), res[0][0], res[1][0], f"[{served}]", name, res[0][4][:120], "| writes:", ",".join(sorted(writes[0])) or "-")
-    if res[0] != res[1]:
-        print("  rails", res[0])
-        print("  rust ", res[1])
-    for line in diffs[:25]:
-        print("   ", line)
-print(f"{same} of {len(cases)} identical")
-sys.exit(0 if same == len(cases) else 1)
+run(cases, RAILS, RUST, S)

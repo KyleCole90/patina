@@ -39,14 +39,6 @@ pub fn binding_json(b: &Binding, context: i64, opts: &Opts) -> Value {
     })
 }
 
-/// A key the port can print: no LTI registration or tool configuration.
-pub fn plain(k: &Key) -> Result<(), Fallback> {
-    if k.is_lti_key || k.lti_registration_id.is_some() || k.lti_attached {
-        return Err(Fallback("LTI developer key"));
-    }
-    Ok(())
-}
-
 /// What `developer_key_json` reads through the key's LTI associations.
 pub struct Lti {
     /// `lti_registration_workflow_state`, when `lti_deactivate_registrations`
@@ -79,7 +71,7 @@ pub fn key_json(k: &Key, binding: Option<&Binding>, opts: &Opts, lti: Lti) -> Re
         h.insert("icon_url".into(), json!(k.icon_url));
         h.insert("notes".into(), json!(k.notes));
         h.insert("workflow_state".into(), json!(k.workflow_state));
-        h.insert("scopes".into(), json!(super::scopes::parse(k.scopes.as_deref())?));
+        h.insert("scopes".into(), json!(super::scopes::stored(k.scopes.as_deref())?));
         h.insert("require_scopes".into(), json!(k.require_scopes));
         h.insert("client_credentials_audience".into(), json!(k.client_credentials_audience));
         h.insert("lti_registration_id".into(), json!(k.lti_registration_id));
@@ -97,7 +89,7 @@ pub fn key_json(k: &Key, binding: Option<&Binding>, opts: &Opts, lti: Lti) -> Re
         h.insert("unified_tool_id".into(), json!(k.unified_tool_id));
         h.insert("vendor_code".into(), json!(k.vendor_code));
         let jwk = match &k.public_jwk {
-            Some(text) => serde_json::from_str(text).map_err(|_| Fallback("public_jwk"))?,
+            Some(text) => serde_json::from_str(text).map_err(crate::api::raised::db_err)?,
             None => Value::Null,
         };
         h.insert("public_jwk".into(), jwk);

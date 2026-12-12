@@ -102,7 +102,11 @@ async fn action(call: &ServiceCall, kind: &str, raw_id: &str, feature: &str) -> 
                 "state": f.state, "created_at": t(f.created_at), "updated_at": t(f.updated_at), "root_account_ids": f.root_account_ids,
             }})
         }
-        Some(Resolved::Virtual { .. }) => return Err(Fallback("LTI feature flags unsaved temp_record")),
+        // Root opt-in flags synthesize an unsaved feature_flags.temp_record.
+        Some(Resolved::Virtual { context, state }) => json!({ "feature_flag": {
+            "id": null, "context_id": context.id(), "context_type": context.type_name(), "feature": feature,
+            "state": state.as_str(), "created_at": null, "updated_at": null, "root_account_ids": [],
+        }}),
     };
     Ok(json_with(StatusCode::OK, &body, MIME_TYPE))
 }

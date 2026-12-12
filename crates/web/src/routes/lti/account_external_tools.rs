@@ -2,22 +2,22 @@
 //! checks for the active account with the `lti_context_id` in the path,
 //! then `external_tool_json` over `Lti::ContextToolFinder.all_tools_for`.
 //! `create` (`new_external_tool`) and `destroy` (`tool.destroy`) run the
-//! tool's model callbacks; they stay on Rails.
+//! tool's model callbacks.
 
 use std::collections::HashMap;
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use canvas_db::{lti_gates_rows, lti_reg_rows as reg_writes};
+use canvas_core::id::IDS_PER_SHARD;
 use canvas_db::lti_rows::{self as db, AccountRow, ExternalToolRow};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::advantage::{self, AuthedKey, all_of, not_found, render_error};
 use super::ags_line_items::{cache_headers, json_with};
 use super::ims_services::{ServiceCall, serve_lti_service};
 use super::settings::{
-    ALL_PLACEMENTS, ToolJsonOpts, account_chain_i64_list, calculate_identity_hash, deployment_id,
+    ToolJsonOpts, account_chain_i64_list, deployment_id,
     external_tool_json, parse_settings, valid_placements,
 };
 use crate::AppState;
@@ -80,7 +80,7 @@ async fn checked(call: &ServiceCall, raw_ctx: &str, scope: &str) -> Result<Resul
 async fn serialize(call: &ServiceCall, account: &AccountRow, tools: &[ExternalToolRow]) -> Result<Vec<serde_json::Value>, Fallback> {
     let pool = &call.pool;
     let root = if account.is_root() { account.id } else { account.root_account_id.unwrap_or(account.id) };
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id).ok_or(Fallback("site admin account"))?;
+    let site_admin = crate::site_admin::id_at(&call.app, call.now_naive()).await?;
     let placements = valid_placements(
         advantage::root_flag(call, site_admin, "conference_selection_lti_placement").await?,
         advantage::root_flag(call, root, "lti_asset_processor").await?,
@@ -99,13 +99,16 @@ async fn serialize(call: &ServiceCall, account: &AccountRow, tools: &[ExternalTo
     }
     let shard_id = call.default_shard().await?;
     let mut out = Vec::with_capacity(tools.len());
+    let mut pending = HashMap::new();
     for t in tools {
-        // the tool's context is an account in the chain; its opaque id is read, never saved here
-        let opaque = match (t.context_type.as_deref(), t.context_id) {
-            (Some("Account"), Some(id)) => chain.iter().find(|a| a.id == id).and_then(|a| a.lti_context_id.clone()),
-            _ => None,
+        let ctx = chain.iter().find(|a| Some(a.id) == t.context_id)
+            .ok_or_else(|| Fallback::nil_method("lti_context_id"))?;
+        let opaque = match &ctx.lti_context_id {
+            Some(id) => id,
+            None => pending.entry(ctx.id).or_insert_with(|| {
+                super::account_opaque_id(shard_id * IDS_PER_SHARD + ctx.id, call.app.encryption_keys.current())
+            }),
         };
-        let opaque = opaque.ok_or(Fallback("account external tools context without lti_context_id"))?;
         let opts = ToolJsonOpts {
             valid_placements: &placements,
             allow_membership_flag,
@@ -113,10 +116,13 @@ async fn serialize(call: &ServiceCall, account: &AccountRow, tools: &[ExternalTo
             top_nav_favorite_ids: top_nav_favs.as_deref(),
             tool_placements: tool_placements.get(&t.id).map(Vec::as_slice).unwrap_or(&[]),
             shard_id,
-            deployment_id: deployment_id(t.id, &opaque),
+            deployment_id: deployment_id(t.id, opaque),
             lti_registrations_templates_flag,
         };
-        out.push(external_tool_json(t, &opts)?);
+        out.push(external_tool_json(t, &opts, &parse_settings(t.settings.as_deref())?));
+    }
+    for (id, opaque) in pending {
+        db::set_account_lti_context_id(pool, id, &opaque, call.now_naive()).await.map_err(Fallback::after_write)?;
     }
     Ok(out)
 }
@@ -166,7 +172,7 @@ async fn create_action(call: &ServiceCall, raw_ctx: &str) -> Result<Response, Fa
     };
     let root = if account.is_root() { account.id } else { account.root_account_id.unwrap_or(account.id) };
     if !advantage::usable_in(call, &target_dk, account.id, root).await? {
-        return Ok(axum::response::IntoResponse::into_response(StatusCode::UNAUTHORIZED));
+        return Ok(super::service_gates::head_unauthorized());
     }
     if advantage::root_flag(call, root, "lock_lti_registrations").await?
         && let Some(reg_id) = target_dk.lti_registration_id
@@ -178,36 +184,26 @@ async fn create_action(call: &ServiceCall, raw_ctx: &str) -> Result<Response, Fa
             MIME_TYPE,
         ));
     }
-    Err(Fallback("account external tools create (Lti::Registration#new_external_tool)"))
-}
-
-fn kept_placements(settings: &Map<String, Value>, tool_url: Option<&str>) -> Result<Vec<String>, Fallback> {
-    let sizes_ok = |m: &Map<String, Value>| {
-        ["selection_width", "selection_height"].iter().all(|k| {
-            matches!(m.get(*k), None | Some(Value::Null) | Some(Value::Number(_)))
-        })
+    use super::reg_services as services;
+    let reg_id = target_dk.lti_registration_id.ok_or_else(|| Fallback::nil_method("new_external_tool"))?;
+    let reg = canvas_db::lti_gates_rows::find_registration(pool, reg_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let site_admin = crate::site_admin::id_at(&call.app, call.now_naive()).await?;
+    let app_id = services::install_app_id(pool, site_admin, reg_id, reg.account_id, root,
+        advantage::root_flag(call, root, "lti_registrations_templates")).await?;
+    let target = services::DeployContext::Account { id: account.id, root_account_id: root };
+    let plan = match services::prepare_registration_deployment(pool, site_admin, &reg, app_id, target, None).await? {
+        Ok(plan) => plan,
+        Err(errors) => return Ok(call.json(StatusCode::BAD_REQUEST, Value::Object(errors))),
     };
-    if !sizes_ok(settings) {
-        return Err(Fallback("tool destroy with sizes to normalize"));
+    if call.params.value("verify_uniqueness").is_some_and(|p| !p.blank() && *p != crate::api::Param::Bool(false))
+        && super::external_tools::duplicate(pool, None, account.id, plan.url.as_deref(), plan.domain.as_deref()).await?
+    {
+        return Ok(call.json(StatusCode::BAD_REQUEST, super::external_tools::duplicate_errors()));
     }
-    let set = |v: Option<&Value>| !matches!(v, None | Some(Value::Null) | Some(Value::Bool(false)));
-    let mut out = Vec::new();
-    for pl in ALL_PLACEMENTS {
-        match settings.get(*pl) {
-            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-            Some(Value::Object(m))
-                if sizes_ok(m)
-                    && (m.contains_key("enabled")
-                        || set(m.get("url"))
-                        || set(settings.get("url"))
-                        || tool_url.is_some()) =>
-            {
-                out.push((*pl).to_string());
-            }
-            Some(_) => return Err(Fallback("tool destroy with a placement infer_defaults may change")),
-        }
-    }
-    Ok(out)
+    let id = services::save_deployment(pool, &plan, None, call.now_naive(), call.app.test_mode).await?;
+    let tool = db::find_external_tool(pool, id).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+    let mut body = serialize(call, &account, &[tool]).await.map_err(Fallback::after_write)?;
+    Ok(json_with(StatusCode::OK, &body.remove(0), MIME_TYPE))
 }
 
 async fn destroy_action(call: &ServiceCall, raw_ctx: &str, raw_tool: &str) -> Result<Response, Fallback> {
@@ -216,61 +212,21 @@ async fn destroy_action(call: &ServiceCall, raw_ctx: &str, raw_tool: &str) -> Re
         Err(res) => return Ok(res),
     };
     let tool_id = crate::api::find::find_id(raw_tool)?;
-    let Some(mut tool) = tools.into_iter().find(|t| Some(t.id) == tool_id) else {
+    let Some(tool) = tools.into_iter().find(|t| Some(t.id) == tool_id) else {
         return Ok(not_found());
     };
-    let (Some(ctx_type), Some(ctx_id)) = (tool.context_type.clone(), tool.context_id) else {
-        return Err(Fallback("tool destroy without a context"));
+    let plan = match super::deployment_writes::prepare_tool_destroy(&tool)? {
+        Ok(plan) => plan,
+        Err(invalid) => return Ok(call.json(StatusCode::UNPROCESSABLE_ENTITY, invalid.to_hash())),
     };
-    let blank = |s: &Option<String>| s.as_deref().is_some_and(|s| s.trim().is_empty());
-    if blank(&tool.url) || blank(&tool.domain) || tool.is_rce_favorite {
-        return Err(Fallback("tool destroy that infer_defaults changes"));
-    }
-    let settings = parse_settings(tool.settings.as_deref())?;
-    let placements = kept_placements(&settings, tool.url.as_deref())?;
-    let invalid = super::external_tools::validate_tool(
-        &tool.name,
-        &tool.consumer_key,
-        &tool.shared_secret,
-        tool.url.as_deref(),
-        tool.domain.as_deref(),
-        &settings,
-    );
-    if !invalid.is_empty() {
-        return Err(Fallback("tool destroy of an invalid tool"));
-    }
-    if !call.app.test_mode && lti_gates_rows::tool_uses_cached_placements(&call.pool, tool.id).await? {
-        return Err(Fallback("lti navigation cache invalidation"));
-    }
+    let shard = call.default_shard().await?;
+    super::context_controls::invalidate_tool_cache(&call.pool, call.app.test_mode, shard, &[tool.id]).await?;
     let now = call.now_naive();
-    let raw_hash = calculate_identity_hash(
-        &tool.name,
-        ctx_id,
-        &ctx_type,
-        tool.domain.as_deref(),
-        tool.url.as_deref(),
-        &tool.consumer_key,
-        &tool.shared_secret,
-        tool.description.as_deref(),
-        "deleted",
-        &settings,
-    );
-    // pre-check serialization before writing so we never fall back after a write
-    let mut preview = tool.clone();
-    preview.workflow_state = "deleted".into();
-    preview.updated_at = now;
-    let mut body = serialize(call, &account, &[preview]).await?;
     let mut tx = call.pool.begin().await?;
-    reg_writes::delete_deployment_controls(&mut *tx, tool.id).await.map_err(Fallback::after_write)?;
-    db::sync_tool_placements(&mut *tx, tool.id, &placements).await.map_err(Fallback::after_write)?;
-    let hash = if db::identity_hash_exists(&mut *tx, &raw_hash).await.map_err(Fallback::after_write)? {
-        "duplicate".to_string()
-    } else {
-        raw_hash
-    };
-    reg_writes::mark_tool_deleted(&mut *tx, tool.id, &hash, now).await.map_err(Fallback::after_write)?;
+    super::deployment_writes::write_tool_destroy(&mut tx, &plan, now).await?;
     tx.commit().await.map_err(Fallback::after_write)?;
-    db::touch_context(&call.pool, &ctx_type, ctx_id, now).await.map_err(Fallback::after_write)?;
-    tool.workflow_state = "deleted".into();
+    db::touch_context(&call.pool, "Account", tool.context_id.unwrap_or(account.id), now).await.map_err(Fallback::after_write)?;
+    let deleted = db::find_external_tool(&call.pool, tool.id).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+    let mut body = serialize(call, &account, &[deleted]).await.map_err(Fallback::after_write)?;
     Ok(json_with(StatusCode::OK, &body.remove(0), MIME_TYPE))
 }

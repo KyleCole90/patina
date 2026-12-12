@@ -50,27 +50,20 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_id: &str) -> Result
     };
     // a non-assignment context renders 403, then raises on `external_tool_tag`
     if p.context_type != "Assignment" {
-        return Err(Fallback("LTI progress outside an assignment"));
+        let _ = call.rendered.set(super::ims_services::Rendered::ProgressForbidden);
+        let on = match p.context_type.as_str() {
+            "Course" => lti_rows::find_course(pool, p.context_id).await?.is_some(),
+            "Account" => lti_rows::find_account(pool, p.context_id).await?.is_some(),
+            _ => true,
+        };
+        if !on {
+            return Err(Fallback::nil_method("external_tool_tag"));
+        }
+        return Err(Fallback::raised("NoMethodError", format!("undefined method 'external_tool_tag' for an instance of {}", p.context_type)));
     }
     // `tool != Lti::ToolFinder.from_content_tag(external_tool_tag, assignment)`
-    let linked_ok = match lti_rows::find_assignment_external_tool_tag(pool, p.context_id).await? {
-        Some(tag) if tag.content_type.as_deref() == Some("ContextExternalTool") && tag.content_id == Some(tool.id) => true,
-        Some(tag) if tag.content_type.as_deref() == Some("ContextExternalTool") => {
-            if let Some(url) = tag.url.as_deref().filter(|u| !u.is_empty()) {
-                let contexts = super::tool_finder::course_contexts(pool, course.id, course.account_id).await?;
-                let mut ranked = super::tool_finder::potential_matching_tools(pool, &contexts, false, None, None).await?;
-                ranked.retain(|r| !matches!(r.tool.workflow_state.as_str(), "deleted" | "disabled"));
-                match super::tool_finder::find_matching_tool(url, &ranked) {
-                    super::tool_finder::Match::Tool(found) => found.id == tool.id,
-                    super::tool_finder::Match::None => false,
-                    super::tool_finder::Match::Ambiguous => return Err(Fallback("LTI progress tool lookup ambiguous")),
-                }
-            } else {
-                false
-            }
-        }
-        _ => false,
-    };
+    let tag = lti_rows::find_assignment_external_tool_tag(pool, p.context_id).await?;
+    let linked_ok = super::tool_finder::linked_to(pool, tag.as_ref(), &course, &tool).await?;
     if !linked_ok {
         return Ok(render_error(
             StatusCode::UNPROCESSABLE_ENTITY,

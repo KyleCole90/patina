@@ -56,6 +56,9 @@ mod migration_info;
 mod names_and_roles;
 mod notice_handlers;
 pub(crate) use external_tools::serialize_tools;
+pub(super) use launches::public_jwk_validation_errors;
+pub(super) use schema::receiver as json_receiver;
+pub(super) use tool_configurations_api::canvas_configuration_for;
 pub(crate) use launches::{AssignmentLaunchArgs, TagLaunch, assignment_launch, assignment_launch_borderless, eula_launch_urls, tag_launch};
 pub(crate) use lti_apps::lti1_launch_definition;
 mod originality_reports;
@@ -556,21 +559,17 @@ pub(crate) fn require_user(call: &Call) -> Option<Response> {
 /// `originality_report` (POST) are routes; anything else is Rails' routing 404.
 async fn unrouted_submission_action(
     axum::extract::State(app): axum::extract::State<AppState>,
-    axum::extract::Path((_, _, action)): axum::extract::Path<(String, String, String)>,
+    axum::extract::Path(p): axum::extract::Path<Vec<(String, String)>>,
     req: axum::extract::Request,
 ) -> Response {
-    if matches!(action.as_str(), "history" | "originality_report") {
-        return crate::proxy::forward(axum::extract::State(app), req).await;
+    if p.iter().any(|(k, v)| k == "action" && v == "history") {
+        return service_gates::lti2_service(axum::extract::State(app), axum::extract::Path(p), req).await;
     }
     super::chrome::routing_not_found_route(axum::extract::State(app), req).await
 }
 
 pub(crate) fn path_id(raw: &str) -> Result<&str, Fallback> {
-    let id = raw.strip_suffix(".json").unwrap_or(raw);
-    if id.contains('.') {
-        return Err(Fallback("path format"));
-    }
-    Ok(id)
+    Ok(raw.strip_suffix(".json").unwrap_or(raw))
 }
 
 pub(crate) struct Env<'a> {
@@ -578,6 +577,15 @@ pub(crate) struct Env<'a> {
     pub pool: &'a PgPool,
     pub site_admin: i64,
     pub shard: i64,
+}
+
+/// `DeveloperKey#destroy_associated_records!` invokes the same registration
+/// callbacks as a DELETE through the registration API.
+pub(super) async fn destroy_key_registration(call: &Call, account: i64, registration: i64) -> Result<Option<axum::response::Response>, Fallback> {
+    let env = Env::new(call).await?;
+    let acc = canvas_db::lti_rows::find_account(env.pool, account).await?.ok_or(Fallback::NOT_FOUND)?;
+    let reg = canvas_db::lti_reg_rows::registration_full_any_state(env.pool, registration).await?.ok_or(Fallback::NOT_FOUND)?;
+    Ok(reg_services::destroy_registration(&env, &acc, &reg).await?.err().map(|invalid| invalid.render(call)))
 }
 
 impl<'a> Env<'a> {
@@ -619,23 +627,21 @@ impl<'a> Env<'a> {
     }
 
     pub fn local_id(&self, raw: &str) -> Result<i64, Fallback> {
-        if let Some(none) = crate::api::find::no_row(raw) {
-            return Ok(none);
-        }
-        let id = GlobalId::parse(raw).ok_or(Fallback("api_find with a non-numeric id"))?;
+        let Some(id) = crate::api::find::find_id(raw)?.map(GlobalId) else {
+            return Ok(crate::api::find::NO_ROW);
+        };
         if id.shard() != 0 && id.shard() != self.shard {
             return Ok(id.0);
         }
         Ok(id.local())
     }
 
+    pub async fn course_id(&self, raw: &str) -> Result<i64, Fallback> {
+        Ok(crate::api::find::course_id(self.call, raw).await?.unwrap_or(crate::api::find::NO_ROW))
+    }
+
     pub async fn find_account(&self, raw: &str) -> Result<Option<AccountRow>, Fallback> {
-        let id = match raw {
-            "self" => self.call.ctx.domain_root_account.id,
-            "site_admin" => self.site_admin,
-            "default" => crate::site_admin::default_id(&self.call.ctx).await?,
-            raw => self.local_id(raw)?,
-        };
+        let Some(id) = crate::api::find::account_id(&self.call.ctx, raw).await? else { return Ok(None) };
         Ok(db::find_account(self.pool, id)
             .await?
             .filter(|a| a.workflow_state != "deleted"))
@@ -766,7 +772,7 @@ impl<'a> Env<'a> {
                     if let Some(id) = a.lti_context_id {
                         return Ok(id);
                     }
-                    let computed = crypto::hmac_sha1_hex(&format!("account_{global_id}"), key);
+                    let computed = account_opaque_id(global_id, key);
                     db::set_account_lti_context_id(self.pool, context_id, &computed, now).await?;
                     return Ok(computed);
                 }
@@ -778,4 +784,10 @@ impl<'a> Env<'a> {
             key,
         ))
     }
+}
+
+
+/// `Lti::V1p1::Asset.opaque_identifier_for` before the lazy account save.
+fn account_opaque_id(global_id: i64, key: &str) -> String {
+    crypto::hmac_sha1_hex(&format!("account_{global_id}"), key)
 }

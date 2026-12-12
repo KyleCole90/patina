@@ -395,15 +395,51 @@ pub async fn identity_hash_exists(
     Ok(row.is_some())
 }
 
-/// Check if a tool has an `estimated_durations` row.
-pub async fn has_estimated_duration(pool: &PgPool, tool_id: i64) -> Result<bool, sqlx::Error> {
-    let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM public.estimated_durations WHERE external_tool_id = $1 LIMIT 1",
+/// External tool durations may have a null interval when minutes were blank.
+pub async fn tool_durations(
+    pool: &PgPool,
+    tool_ids: &[i64],
+) -> Result<Vec<(i64, i64, Option<i64>, NaiveDateTime, NaiveDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT external_tool_id, id, EXTRACT(EPOCH FROM duration)::bigint, created_at, updated_at
+         FROM public.estimated_durations WHERE external_tool_id = ANY($1)",
     )
-    .bind(tool_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.is_some())
+    .bind(tool_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn tool_duration_id(pool: &PgPool, tool_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.estimated_durations WHERE external_tool_id = $1 LIMIT 1")
+        .bind(tool_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Autosave the nested duration in the same transaction as its deployment.
+/// A missing nested id replaces the old object. An id updates it in place.
+pub async fn save_tool_duration(
+    conn: &mut sqlx::PgConnection,
+    existing: Option<i64>,
+    replace: bool,
+    tool_id: i64,
+    root_id: i64,
+    seconds: Option<f64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if let Some(id) = existing {
+        if !replace {
+            return sqlx::query(
+                "UPDATE public.estimated_durations SET duration = make_interval(secs => $2), updated_at = $3
+                 WHERE id = $1 AND duration IS DISTINCT FROM make_interval(secs => $2)",
+            ).bind(id).bind(seconds).bind(now).execute(conn).await.map(drop);
+        }
+        crate::pages_store::delete_wiki_page_estimated_duration(conn, id).await?;
+    }
+    sqlx::query(
+        "INSERT INTO public.estimated_durations (duration, external_tool_id, root_account_id, created_at, updated_at)
+         VALUES (make_interval(secs => $1), $2, $3, $4, $4)",
+    ).bind(seconds).bind(tool_id).bind(root_id).bind(now).execute(conn).await.map(drop)
 }
 
 /// Check if any course/account has a `Quizzes 2` active tool.
@@ -457,6 +493,7 @@ pub struct NewExternalTool<'a> {
     pub allow_membership_service_access: bool,
     pub is_rce_favorite: bool,
     pub identity_hash: &'a str,
+    pub tool_id: Option<&'a str>,
     pub lti_version: &'a str,
     pub unified_tool_id: Option<&'a str>,
     pub now: NaiveDateTime,
@@ -471,8 +508,8 @@ pub async fn insert_external_tool(
          (context_type, context_id, root_account_id, name, description, url, domain,
           consumer_key, shared_secret, workflow_state, settings, not_selectable,
           app_center_id, allow_membership_service_access, is_rce_favorite,
-          identity_hash, lti_version, unified_tool_id, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19)
+          identity_hash, lti_version, unified_tool_id, created_at, updated_at, tool_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19, $20)
          RETURNING {TOOL_COLUMNS}"
     ))
     .bind(t.context_type)
@@ -494,6 +531,7 @@ pub async fn insert_external_tool(
     .bind(t.lti_version)
     .bind(t.unified_tool_id)
     .bind(t.now)
+    .bind(t.tool_id)
     .fetch_one(pool)
     .await
 }
@@ -509,7 +547,7 @@ pub async fn update_external_tool(
              consumer_key = $6, shared_secret = $7, workflow_state = $8,
              settings = $9, not_selectable = $10, app_center_id = $11,
              allow_membership_service_access = $12, is_rce_favorite = $13,
-             identity_hash = $14, unified_tool_id = $15, updated_at = $16
+             identity_hash = $14, unified_tool_id = $15, updated_at = $16, tool_id = $17, lti_version = $18
          WHERE id = $1
          RETURNING {TOOL_COLUMNS}"
     ))
@@ -529,6 +567,8 @@ pub async fn update_external_tool(
     .bind(t.identity_hash)
     .bind(t.unified_tool_id)
     .bind(t.now)
+    .bind(t.tool_id)
+    .bind(t.lti_version)
     .fetch_one(pool)
     .await
 }
@@ -640,6 +680,14 @@ pub async fn find_tool_proxy_by_id(pool: &PgPool, id: i64) -> Result<Option<Tool
     sqlx::query_as(&format!("{TOOL_PROXY_SELECT} WHERE tp.id = $1"))
         .bind(id)
         .fetch_optional(pool)
+        .await
+}
+
+/// Lti::MessageController#resource looks up links across contexts.
+pub async fn has_resource_link(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.lti_links WHERE resource_link_id = $1)")
+        .bind(id)
+        .fetch_one(pool)
         .await
 }
 
@@ -1003,6 +1051,11 @@ pub struct SubmissionLookupRow {
     pub group_id: Option<i64>,
     pub submitted_at: Option<NaiveDateTime>,
     pub attachment_ids: Option<String>,
+    pub attachment_id: Option<i64>,
+    pub body: Option<String>,
+    pub url: Option<String>,
+    pub submission_type: Option<String>,
+    pub turnitin_data: Option<String>,
     pub workflow_state: String,
     pub root_account_id: i64,
     pub attempt: Option<i32>,
@@ -1057,8 +1110,10 @@ pub async fn find_active_submission(
     id: i64,
 ) -> Result<Option<SubmissionLookupRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, assignment_id, user_id, course_id, group_id, submitted_at,
-                attachment_ids, workflow_state, root_account_id, attempt
+        "SELECT id, assignment_id, user_id, course_id, group_id,
+                CASE WHEN submission_type IS NOT NULL THEN COALESCE(submitted_at, updated_at) END AS submitted_at,
+                attachment_ids, attachment_id, body, url, submission_type, turnitin_data,
+                workflow_state, root_account_id, attempt
          FROM public.submissions WHERE id = $1 AND workflow_state <> 'deleted'",
     )
     .bind(id)
@@ -1071,8 +1126,10 @@ pub async fn find_submission_by_attachment_association(
     attachment_id: i64,
 ) -> Result<Option<SubmissionLookupRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT s.id, s.assignment_id, s.user_id, s.course_id, s.group_id, s.submitted_at,
-                s.attachment_ids, s.workflow_state, s.root_account_id, s.attempt
+        "SELECT s.id, s.assignment_id, s.user_id, s.course_id, s.group_id,
+                CASE WHEN s.submission_type IS NOT NULL THEN COALESCE(s.submitted_at, s.updated_at) END AS submitted_at,
+                s.attachment_ids, s.attachment_id, s.body, s.url, s.submission_type, s.turnitin_data,
+                s.workflow_state, s.root_account_id, s.attempt
          FROM public.attachment_associations aa
          JOIN public.submissions s ON s.id = aa.context_id AND aa.context_type = 'Submission'
          WHERE aa.attachment_id = $1
@@ -1348,8 +1405,10 @@ pub async fn peer_group_submissions(
     exclude_submission_id: i64,
 ) -> Result<Vec<SubmissionLookupRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, assignment_id, user_id, course_id, group_id, submitted_at,
-                attachment_ids, workflow_state, root_account_id, attempt
+        "SELECT id, assignment_id, user_id, course_id, group_id,
+                CASE WHEN submission_type IS NOT NULL THEN COALESCE(submitted_at, updated_at) END AS submitted_at,
+                attachment_ids, attachment_id, body, url, submission_type, turnitin_data,
+                workflow_state, root_account_id, attempt
          FROM public.submissions
          WHERE assignment_id = $1 AND group_id = $2 AND id <> $3",
     )
@@ -1693,6 +1752,26 @@ pub async fn log_asset_user_access_in(
     display_name: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    log_asset_access_with_context(pool, user_id, context_type, course_id, root_account_id, asset_code,
+        asset_group_code, asset_category, display_name, true, now).await
+}
+
+/// LTI analytics requests bring the user in a signed token. They never
+/// set @context_membership, even for an enrolled student.
+#[allow(clippy::too_many_arguments)]
+pub async fn log_asset_access_with_context(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &'static str,
+    course_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_group_code: &str,
+    asset_category: &str,
+    display_name: Option<&str>,
+    loaded_membership: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     let pool = pool.clone();
     let asset_code = asset_code.to_owned();
     let asset_group_code = asset_group_code.to_owned();
@@ -1705,8 +1784,11 @@ pub async fn log_asset_user_access_in(
         let asset_category = asset_category.as_str();
         let display_name = display_name.as_deref();
         // `AssetUserAccess#log`'s `membership_type ||=` from `@context_membership`
-        let membership_type =
-            crate::calendar_web_rows::context_membership_type(pool, context_type, course_id, user_id).await?;
+        let membership_type = if loaded_membership {
+            crate::calendar_web_rows::context_membership_type(pool, context_type, course_id, user_id).await?
+        } else {
+            None
+        };
         let existing: Option<(i64,)> = sqlx::query_as(
             "SELECT id FROM public.asset_user_accesses
              WHERE user_id = $1 AND context_type = $4 AND context_id = $2
@@ -2516,4 +2598,100 @@ pub async fn has_account_admin_role(
     .bind(root_account_id)
     .fetch_one(pool)
     .await
+}
+
+/// The three Lti::Migratable relations. Indirect batches include all
+/// candidates before ToolFinder checks their URL.
+#[derive(sqlx::FromRow)]
+pub struct UpgradeCandidate {
+    pub kind: String,
+    pub direct: bool,
+    pub id: i64,
+    pub course_id: i64,
+    pub migrated: bool,
+    pub url: Option<String>,
+}
+
+pub async fn upgrade_candidates(
+    pool: &PgPool, legacy: i64, course: Option<i64>, account: i64, root: i64,
+) -> Result<Vec<UpgradeCandidate>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH items AS (
+           SELECT 'assignment' AS kind, t.content_id IS NOT NULL AS direct, a.id, a.context_id AS course_id,
+                  a.root_account_id, false AS migrated, t.url
+           FROM assignments a JOIN content_tags t ON t.context_type = 'Assignment' AND t.context_id = a.id
+           WHERE a.context_type = 'Course' AND a.type = 'Assignment' AND a.workflow_state <> 'deleted'
+             AND (t.content_id IS NULL OR (t.content_type = 'ContextExternalTool' AND t.content_id = $1))
+           UNION ALL
+           SELECT 'module', t.content_id IS NOT NULL, t.id, t.context_id, t.root_account_id, false, t.url
+           FROM content_tags t WHERE t.context_type = 'Course' AND t.tag_type = 'context_module'
+             AND t.workflow_state <> 'deleted'
+             AND (t.content_id IS NULL OR (t.content_type = 'ContextExternalTool' AND t.content_id = $1))
+           UNION ALL
+           SELECT 'collaboration', false, c.id, c.context_id, c.root_account_id,
+                  c.resource_link_lookup_uuid IS NOT NULL, c.url
+           FROM collaborations c WHERE c.type = 'ExternalToolCollaboration'
+             AND c.context_type = 'Course' AND c.workflow_state <> 'deleted'
+         )
+         SELECT kind, direct, id, course_id, migrated, url FROM items
+         WHERE CASE WHEN $2::bigint IS NOT NULL THEN course_id = $2
+                    WHEN $3::bigint = $4::bigint THEN root_account_id = $4
+                    ELSE course_id IN (SELECT c.id FROM course_account_associations ca
+                       JOIN courses c ON c.id = ca.course_id WHERE ca.account_id = $3 AND c.workflow_state <> 'deleted') END
+         ORDER BY kind, direct DESC, id",
+    )
+    .bind(legacy).bind(course).bind(account).bind(root)
+    .fetch_all(pool).await
+}
+
+pub async fn set_collaboration_lookup(
+    pool: &PgPool, collaboration: i64, link: i64, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE collaborations c SET resource_link_lookup_uuid = l.lookup_uuid, updated_at = $3
+         FROM lti_resource_links l WHERE c.id = $1 AND l.id = $2",
+    )
+    .bind(collaboration).bind(link).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+/// mark_migration_completed updates workflow_state directly, without
+/// firing Progress#complete (which also sets completion to 100).
+pub async fn complete_upgrade(
+    conn: &mut sqlx::PgConnection, progress_id: i64, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE progresses SET workflow_state = 'completed', updated_at = $2 WHERE id = $1")
+        .bind(progress_id).bind(now).execute(conn).await?;
+    Ok(())
+}
+
+/// ContextExternalTool#destroy runs the dependent callbacks before save!.
+/// EstimatedDuration is hard deleted. The four LTI associations instead
+/// use Canvas::SoftDeletable, including each processor's reports.
+pub async fn destroy_tool_dependents(
+    conn: &mut sqlx::PgConnection,
+    tool_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH handlers AS (
+           UPDATE public.lti_notice_handlers SET workflow_state = 'deleted', updated_at = $2
+           WHERE context_external_tool_id = $1 AND workflow_state <> 'deleted'
+         ), processors AS (
+           UPDATE public.lti_asset_processors SET workflow_state = 'deleted', updated_at = $2
+           WHERE context_external_tool_id = $1 AND workflow_state <> 'deleted' RETURNING id
+         ), reports AS (
+           UPDATE public.lti_asset_reports SET workflow_state = 'deleted', updated_at = $2
+           WHERE lti_asset_processor_id IN (SELECT id FROM processors) AND workflow_state <> 'deleted'
+         ), acceptances AS (
+           UPDATE public.lti_asset_processor_eula_acceptances SET workflow_state = 'deleted', updated_at = $2
+           WHERE context_external_tool_id = $1 AND workflow_state <> 'deleted'
+         )
+         DELETE FROM public.estimated_durations WHERE external_tool_id = $1",
+    )
+    .bind(tool_id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
 }

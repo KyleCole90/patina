@@ -1,12 +1,13 @@
 //! Route group `dev-keys` (rust/docs/route-groups.md): `DeveloperKeysController`,
 //! `DeveloperKeyAccountBindingsController#create_or_update` and
-//! `ScopesApiController#index`. LTI keys (a registration or tool
-//! configuration) and the HTML page stay on Rails.
+//! `ScopesApiController#index`. The HTML page uses `context_pages`.
 
 pub(crate) mod input;
 pub(crate) mod json;
 pub(crate) mod lti_config;
 pub(crate) mod scopes;
+
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -24,7 +25,7 @@ use serde_json::{Value, json};
 
 use self::input::{Attrs, Submitted};
 use self::json::{Lti, Opts, key_json};
-use super::ported;
+use super::{lti, ported};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::policy_flags::PolicyFlags;
@@ -54,6 +55,13 @@ async fn developer_keys_html(
 
 type Outcome = Result<Response, Fallback>;
 
+/// Pagination precedes serialization, and a second failed permission
+/// check reports a double render without replacing the first response.
+enum Rendered {
+    Link(String),
+    Unauthorized(api::Encoding),
+}
+
 macro_rules! handler {
     ($name:ident, $serve:ident, $action:ident) => {
         async fn $name(
@@ -61,15 +69,22 @@ macro_rules! handler {
             Path(params): Path<Vec<(String, String)>>,
             req: Request,
         ) -> Response {
-            api::$serve(app, req, move |call| async move {
+            let rendered = Arc::new(OnceLock::new());
+            let during_action = rendered.clone();
+            let response = api::$serve(app, req, move |call| async move {
                 // ApplicationController's `require_user`
                 if call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).is_none() {
                     return Ok(call.error(ApiError::Unauthenticated));
                 }
-                let e = Env::new(&call).await?;
+                let e = Env::new(&call, during_action).await?;
                 $action(&e, params).await
             })
-            .await
+            .await;
+            match rendered.get() {
+                Some(Rendered::Link(link)) => api::with_link(response, link),
+                Some(Rendered::Unauthorized(enc)) => json_unauthorized().render(*enc),
+                None => response,
+            }
         }
     };
 }
@@ -84,6 +99,7 @@ handler!(scopes_index, serve, scopes_action);
 
 /// What every action reads first.
 struct Env<'a> {
+    rendered: Arc<OnceLock<Rendered>>,
     call: &'a Call,
     pool: &'a PgPool,
     site_admin: i64,
@@ -91,11 +107,11 @@ struct Env<'a> {
 }
 
 impl<'a> Env<'a> {
-    async fn new(call: &'a Call) -> Result<Env<'a>, Fallback> {
+    async fn new(call: &'a Call, rendered: Arc<OnceLock<Rendered>>) -> Result<Env<'a>, Fallback> {
         let pool = call.ctx.app.db.default_pool();
         let site_admin = crate::site_admin::id(&call.ctx).await?;
         let shard = canvas_db::default_shard_id(pool).await?;
-        Ok(Env { call, pool, site_admin, shard })
+        Ok(Env { call, pool, site_admin, shard, rendered })
     }
 
     /// `@current_user`; `require_user` already ran.
@@ -109,25 +125,16 @@ impl<'a> Env<'a> {
 
     /// `api_find(Account.active, raw)`.
     async fn account(&self, raw: &str) -> Result<Option<AccountRow>, Fallback> {
-        let id = match raw {
-            "self" => self.call.ctx.domain_root_account.id,
-            "site_admin" => self.site_admin,
-            "default" => crate::site_admin::default_id(&self.call.ctx).await?,
-            raw => self.local_id(raw)?,
+        let Some(id) = api::find::account_id(&self.call.ctx, raw).await? else {
+            return Ok(None);
         };
         Ok(store::account(self.pool, id).await?.filter(|a| a.workflow_state != "deleted"))
     }
 
-    /// A numeric or `shard~id` param on the default shard.
-    fn local_id(&self, raw: &str) -> Result<i64, Fallback> {
-        if let Some(none) = crate::api::find::no_row(raw) {
-            return Ok(none);
-        }
-        let id = GlobalId::parse(raw).ok_or(Fallback("api_find with a non-numeric id"))?;
-        if id.shard() != 0 && id.shard() != self.shard {
-            return Ok(id.0);
-        }
-        Ok(id.local())
+    /// Developer keys can be referenced by their global id.
+    fn local_id(&self, id: i64) -> i64 {
+        let id = GlobalId(id);
+        if id.shard() == 0 || id.shard() == self.shard { id.local() } else { id.0 }
     }
 
     /// `account.grants_right?(@current_user, right)`.
@@ -139,7 +146,7 @@ impl<'a> Env<'a> {
             courses: vec![],
         };
         let facts = load(self.pool, &scope).await?;
-        let target = facts.accounts.get(&AccountId(account)).ok_or(Fallback("account facts"))?;
+        let Some(target) = facts.accounts.get(&AccountId(account)) else { return Ok(false) };
         let env = FlagEnv {
             pool: self.pool,
             registry: &self.call.ctx.app.flags,
@@ -229,18 +236,12 @@ impl<'a> Env<'a> {
         Ok(Value::Array(out))
     }
 
-    /// The key's LTI associations, as `developer_key_json` reads them. An
-    /// overlay, a manual configuration, or a registration with no
-    /// configuration (Rails raises) falls back.
+    /// The key and its IMS registration each resolve their own association.
     async fn lti_parts(&self, k: &Key, context: &AccountRow, opts: &Opts) -> Result<Lti, Fallback> {
         use canvas_db::dev_keys_lti as dkl;
-        let ims = dkl::ims_for_key(self.pool, k.id).await?;
-        if ims.len() > 1 {
-            return Err(Fallback("LTI developer key several ims registrations"));
-        }
-        let ims = ims.into_iter().next();
+        let ims = dkl::ims_for_key(self.pool, k.id).await?.into_iter().next();
         let reg = match k.lti_registration_id {
-            Some(id) => Some(dkl::registration(self.pool, id).await?.ok_or(Fallback("LTI developer key registration row"))?),
+            Some(id) => dkl::registration(self.pool, id).await?,
             None => None,
         };
         let registration_workflow_state = if k.is_lti_key && self.account_flag(resolved_root(context), "lti_deactivate_registrations").await? {
@@ -257,41 +258,33 @@ impl<'a> Env<'a> {
         if !opts.include_tool_config {
             return Ok(lti);
         }
-        // `Lti::Registration#canvas_configuration(context:)`: its own IMS registration
-        let registration_config = |id: i64| async move {
-            let r = dkl::registration(self.pool, id).await?.ok_or(Fallback("LTI developer key registration row"))?;
-            if r.has_overlays {
-                return Err(Fallback("LTI developer key overlay"));
-            }
-            let mut rows = dkl::ims_for_registration(self.pool, id).await?;
-            if rows.len() > 1 {
-                return Err(Fallback("LTI developer key several ims registrations"));
-            }
-            match rows.pop() {
-                Some(row) => Ok((row.id, lti_config::from_internal(lti_config::internal_lti_configuration(&row)?)?)),
-                None => match dkl::manual_configuration(self.pool, id).await? {
-                    Some(c) => Ok((0, lti_config::from_internal(lti_config::manual_internal_lti_configuration(&c))?)),
-                    None => Err(Fallback("LTI developer key registration without configuration")),
-                },
-            }
-        };
-        if let Some(id) = k.lti_registration_id {
-            lti.tool_configuration = registration_config(id).await?.1;
+        let env = lti::Env { call: self.call, pool: self.pool, site_admin: self.site_admin, shard: self.shard };
+        if let Some(id) = k.lti_registration_id.filter(|_| reg.is_some()) {
+            lti.tool_configuration = lti::canvas_configuration_for(&env, id, resolved_root(context)).await?;
         }
         if let Some(row) = &ims {
-            let id = row.lti_registration_id.ok_or(Fallback("LTI developer key ims registration without lti_registration"))?;
-            if registration_config(id).await?.0 != row.id {
-                return Err(Fallback("LTI developer key ims registration mismatch"));
-            }
-            lti.ims_registration = lti_config::ims_as_json(row, |id| opts.global(id))?;
+            // IMS#as_json gets no context, so its overlay defaults to the
+            // registration's account, even when the outer context differs.
+            let id = row.lti_registration_id.ok_or_else(|| Fallback::nil_method("internal_lti_configuration"))?;
+            let owner = if Some(id) == k.lti_registration_id {
+                reg.map(|r| r.account_id)
+            } else {
+                dkl::registration(self.pool, id).await?.map(|r| r.account_id)
+            }.ok_or_else(|| Fallback::nil_method("internal_lti_configuration"))?;
+            let config = if Some(id) == k.lti_registration_id && owner == resolved_root(context) {
+                lti.tool_configuration.clone()
+            } else {
+                lti::canvas_configuration_for(&env, id, owner).await?
+            };
+            lti.ims_registration = lti_config::ims_with_config(row, |id| opts.global(id), config)?;
         }
         Ok(lti)
     }
 
     async fn key_json(&self, id: i64, context: &AccountRow) -> Outcome {
-        let key = store::find(self.pool, id).await?.ok_or(Fallback("key vanished"))?;
-        let opts = self.opts(context, false, false).await?;
-        let Value::Array(mut list) = self.keys_json(&[key], context, &opts).await? else {
+        let key = store::find(self.pool, id).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?;
+        let opts = self.opts(context, false, false).await.map_err(Fallback::after_write)?;
+        let Value::Array(mut list) = self.keys_json(&[key], context, &opts).await.map_err(Fallback::after_write)? else {
             unreachable!("keys_json returns an array")
         };
         Ok(self.call.json(list.remove(0)))
@@ -307,7 +300,7 @@ impl<'a> Env<'a> {
     }
 
     async fn site_admin_row(&self) -> Result<AccountRow, Fallback> {
-        store::account(self.pool, self.site_admin).await?.ok_or(Fallback("site admin row"))
+        store::account(self.pool, self.site_admin).await?.ok_or(Fallback::NOT_FOUND)
     }
 }
 
@@ -349,15 +342,6 @@ fn param<'p>(params: &'p [(String, String)], name: &str) -> &'p str {
     params.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()).unwrap_or_default()
 }
 
-/// The path `id` of `/api/v1/developer_keys/:id(.:format)`.
-fn path_id(raw: &str) -> Result<&str, Fallback> {
-    let id = raw.strip_suffix(".json").unwrap_or(raw);
-    if id.contains('.') {
-        return Err(Fallback("path format"));
-    }
-    Ok(id)
-}
-
 async fn index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let Some(context) = e.account(param(&params, "account_id")).await? else {
         return e.render(ApiError::NotFound);
@@ -372,7 +356,7 @@ async fn index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let p = &e.call.params;
     let inherited = p.get("inherited").is_some_and(|v| !input::blank(v));
     let id = match p.get("id").filter(|v| !input::blank(v)) {
-        Some(raw) => Some(e.local_id(raw)?),
+        Some(raw) => Some(api::find::where_id(raw).map_or(api::find::NO_ROW, |id| e.local_id(id))),
         None => None,
     };
     let keys = match (inherited, context.id == e.site_admin) {
@@ -385,11 +369,12 @@ async fn index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         return e.render(ApiError::Status(StatusCode::NOT_FOUND));
     };
     let opts = e.opts(&ac, inherited, !inherited).await?;
-    let body = e.keys_json(page.slice(&keys), &ac, &opts).await?;
     // `api_v1_account_developer_keys_url(@context)`; site admin's to_param is "site_admin"
     let param = if context.id == e.site_admin { "site_admin".to_string() } else { context.id.to_string() };
     let base = format!("{}/api/v1/accounts/{param}/developer_keys", e.call.origin);
-    Ok(api::with_link(e.call.json(body), &page.link_header(&base, p)))
+    let _ = e.rendered.set(Rendered::Link(page.link_header(&base, p)));
+    let body = e.keys_json(page.slice(&keys), &ac, &opts).await?;
+    Ok(e.call.json(body))
 }
 
 /// `CanvasSlug.generate(nil, 64)`: 64 uniform picks from `CanvasSlug::CHARS`.
@@ -434,7 +419,7 @@ async fn create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     if !is_root(&context) {
         return e.render(ApiError::NotFound);
     }
-    let attrs = match input::read(e.call)? {
+    let attrs = match input::read(e.call) {
         Submitted::Hash { empty: false, attrs, .. } => attrs,
         // `params.require(:developer_key).permit(..)` on a present scalar or list
         Submitted::Other(p) if !p.blank() => return Err(Fallback::no_method_on("permit", &p)),
@@ -445,12 +430,12 @@ async fn create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     if let Err(errs) = new.validate_for_save()? {
         return e.render(validation_400(&errs));
     }
-    let mut saved = new.saved(false, None)?;
+    let mut saved = new.saved(false, None);
     // `@key.account = @context if params[:account_id] && @context != Account.site_admin`
     let account_id = (context.id != e.site_admin).then_some(context.id);
     // before_create: generate_api_key, set_auto_expire_tokens, set_visible
-    saved.fields.auto_expire_tokens = true;
-    saved.fields.visible = account_id.is_some();
+    saved.fields.auto_expire_tokens = Some(true);
+    saved.fields.visible = Some(account_id.is_some());
     let root_account_id = if account_id.is_some() { resolved_root(&context) } else { e.site_admin };
     let owner = match account_id {
         Some(_) => context.clone(),
@@ -458,7 +443,7 @@ async fn create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     };
     let now = e.call.ctx.clock.now_naive();
     let mut tx = e.pool.begin().await?;
-    let id = store::insert(&mut *tx, &saved.fields, account_id, root_account_id, &api_key(), now).await?;
+    let id = store::insert(&mut *tx, &saved.fields, account_id, root_account_id, &api_key(), now).await.map_err(api::raised::db_err)?;
     // after_create :create_default_account_binding (workflow_state "off")
     store::insert_binding(&mut *tx, owner.id, id, "off", resolved_root(&owner), now).await?;
     tx.commit().await?;
@@ -469,7 +454,10 @@ async fn create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
 /// `set_key`, `require_manage_developer_keys` and
 /// `require_modify_site_admin_developer_keys` for update and destroy.
 async fn load_key(e: &Env<'_>, params: &[(String, String)]) -> Result<Result<(Key, AccountRow), ApiError>, Fallback> {
-    let id = e.local_id(path_id(param(params, "id"))?)?;
+    let raw = api::format::api_id(param(params, "id"))?;
+    let Some(id) = api::find::where_id(raw).map(|id| e.local_id(id)) else {
+        return Ok(Err(ApiError::NotFound));
+    };
     let Some(key) = store::find(e.pool, id).await?.filter(|k| k.workflow_state != "deleted") else {
         return Ok(Err(ApiError::NotFound));
     };
@@ -484,21 +472,60 @@ async fn load_key(e: &Env<'_>, params: &[(String, String)]) -> Result<Result<(Ke
     if e.read_only(&ac).await? {
         return Ok(Err(read_only_error()));
     }
-    json::plain(&key)?;
-    model_valid(&key)?;
     Ok(Ok((key, ac)))
 }
 
-/// The validations that read columns the routes never write.
-fn model_valid(k: &Key) -> Result<(), Fallback> {
-    if !matches!(k.client_type.as_str(), "public" | "confidential")
-        || (k.auto_expire_tokens && k.force_token_reuse == Some(true))
-        || k.authorized_flows.iter().any(|f| f != "service_user_client_credentials")
-        || k.authorized_flows.len() > 1
-        || k.public_jwk.is_some()
-        || k.oidc_initiation_url.is_some()
-    {
-        return Err(Fallback("developer key validation the port doesn't run"));
+type ValidationErrors = Vec<(&'static str, String, String)>;
+
+/// The remaining validations read fields only the LTI APIs can set.
+fn validate_existing(k: &Key, new: &mut Attrs) -> Result<ValidationErrors, Fallback> {
+    let mut errs = new.validate_for_save()?.err().unwrap_or_default();
+    if !matches!(k.client_type.as_str(), "public" | "confidential") {
+        let pos = errs.iter().take_while(|e| e.0 == "scopes").count();
+        errs.insert(pos, ("client_type", "is not included in the list".into(), "inclusion".into()));
+    }
+    for (name, raw) in [("oidc_initiation_url", &k.oidc_initiation_url), ("public_jwk_url", &k.public_jwk_url)] {
+        if let Some(url) = raw.as_ref().filter(|u| !input::blank(u)) {
+            let mut normalized = url.clone();
+            if !input::normalize_url(&mut normalized)? {
+                let pos = errs.iter().take_while(|e| e.0 != "redirect_uris").count();
+                errs.insert(pos, (name, "is not a valid URL".into(), "is not a valid URL".into()));
+            }
+        }
+    }
+    let mut add = |name, msg: String| errs.push((name, msg.clone(), msg));
+    let jwk = k.public_jwk.as_deref().map(serde_json::from_str::<serde_json::Map<String, Value>>)
+        .transpose().map_err(api::raised::db_err)?.filter(|j| !j.is_empty());
+    if let Some(jwk) = &jwk {
+        // The schema validates the supplied properties before the required list.
+        let mut errors = lti::public_jwk_validation_errors(jwk);
+        if errors.first().is_some_and(|e| e.starts_with("The following fields are required")) {
+            errors.rotate_left(1);
+        }
+        for msg in errors {
+            add("public_jwk", msg);
+        }
+    } else if k.is_lti_key && k.public_jwk_url.as_deref().is_none_or(input::blank) {
+        add("lti_key", "developer key must have public jwk or public jwk url".into());
+    }
+    if new.fields.auto_expire_tokens == Some(true) && k.force_token_reuse == Some(true) {
+        add("auto_expire_tokens", "auto_expire_tokens cannot be set if force_token_reuse is set".into());
+    }
+    let invalid: Vec<_> = k.authorized_flows.iter().filter(|v| *v != "service_user_client_credentials").cloned().collect();
+    if !invalid.is_empty() {
+        add("authorized_flows", format!("contains invalid values: {}", invalid.join(", ")));
+    }
+    if k.authorized_flows.iter().enumerate().any(|(i, f)| k.authorized_flows[..i].contains(f)) {
+        add("authorized_flows", "contains duplicate values".into());
+    }
+    Ok(errs)
+}
+
+/// `process_event!` saves the transition separately. Defer this until all
+/// possible proxy decisions are made, but keep it if the next save fails.
+async fn persist_event(e: &Env<'_>, key: &Key, event: Option<&Attrs>) -> Result<(), Fallback> {
+    if let Some(event) = event {
+        store::update(e.pool, key.id, &event.fields, e.call.ctx.clock.now_naive()).await.map_err(api::raised::db_err)?;
     }
     Ok(())
 }
@@ -509,7 +536,7 @@ async fn update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         Err(err) => return e.render(err),
     };
     // `params[:developer_key].key?(:event)`
-    let (event, attrs) = match input::read(e.call)? {
+    let (event, attrs) = match input::read(e.call) {
         Submitted::Hash { event, attrs, .. } => (event, attrs),
         Submitted::Missing => return Err(Fallback::nil_method("key?")),
         Submitted::Other(p) => return Err(Fallback::no_method_on("key?", &p)),
@@ -528,30 +555,29 @@ async fn update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         // `name.to_sym`
         (Some(other), _) => return Err(Fallback::no_method_on("to_sym", other)),
     }
-    let has_jwk = key.public_jwk_url.is_some();
+    let has_jwk = key.public_jwk_url.is_some() || key.public_jwk.is_some();
     // the transition's `update_attribute` saves at once, so `protect_default_key`
     // raises before the attributes are assigned, and a later 400 keeps the state
-    let evented = (new.fields.workflow_state != old.fields.workflow_state).then(|| new.clone());
+    let evented = (new.fields.workflow_state != old.fields.workflow_state).then(|| new.clone().saved(has_jwk, Some(&old)));
     if evented.is_some() && new.fields.workflow_state != "active" && e.default_key().await? == key.id {
         return Err(protect_default_key());
     }
-    new.assign(&attrs)?;
-    // `@key.scopes & TokenScopes.all_scopes` (not an LTI key: `load_key`)
-    let mut kept = Vec::new();
-    for s in new.scopes.iter().filter(|s| scopes::known(s)) {
-        if !kept.contains(s) {
-            kept.push(s.clone());
+    if let Err(err) = new.assign(&attrs) {
+        if err.0 == Fallback::RAISED.0 {
+            persist_event(e, &key, evented.as_ref()).await?;
         }
+        return Err(err);
     }
-    new.scopes = kept;
-    if let Err(errs) = new.validate_for_save()? {
-        if let Some(evented) = evented {
-            let state = evented.saved(has_jwk, Some(&old))?;
-            store::update(e.pool, key.id, &state.fields, e.call.ctx.clock.now_naive()).await?;
-        }
+    // API keys drop unknown scopes. LTI keys keep them for validate_scopes!.
+    if !key.is_lti_key {
+        new.scopes.retain(|s| scopes::known(s));
+    }
+    let errs = validate_existing(&key, &mut new)?;
+    if !errs.is_empty() {
+        persist_event(e, &key, evented.as_ref()).await?;
         return e.render(validation_400(&errs));
     }
-    let saved = new.saved(has_jwk, Some(&old))?;
+    let saved = new.saved(has_jwk, Some(&old));
     if saved.fields.workflow_state != "active" && e.default_key().await? == key.id {
         return Err(protect_default_key());
     }
@@ -563,9 +589,13 @@ async fn update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         Vec::new()
     };
     let mut purposes = Vec::with_capacity(tokens.len());
-    if tokens.iter().any(|t| t.has_endpoints) {
-        return Err(Fallback("invalidate_access_tokens! with notification endpoints (SNS)"));
-    }
+    let with_endpoints: Vec<_> = tokens.iter().filter(|t| t.has_endpoints).map(|t| t.id).collect();
+    let (endpoints, sns) = if with_endpoints.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let creds = super::auth::sns_credentials(e.call.ctx.app.test_mode)?;
+        (store::notification_endpoints(e.pool, &with_endpoints).await?, creds)
+    };
     if !tokens.is_empty() {
         // `before_validation`: `purpose ||= developer_key.name unless manually_created?`
         let manual = e.default_key().await? == key.id || saved.fields.name.as_deref() == Some("User-Generated");
@@ -575,19 +605,26 @@ async fn update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
             // rolls the key back, and `save` returns false with no key errors
             let len = purpose.as_deref().map_or(0, |p| p.chars().count());
             if !(1..=255).contains(&len) {
+                persist_event(e, &key, evented.as_ref()).await?;
                 return e.render(validation_400(&[]));
             }
             purposes.push(purpose);
         }
     }
     let now = e.call.ctx.clock.now_naive();
-    if saved.differs(&old) {
-        let mut tx = e.pool.begin().await?;
-        store::update(&mut *tx, key.id, &saved.fields, now).await?;
+    persist_event(e, &key, evented.as_ref()).await?;
+    if saved.differs(evented.as_ref().unwrap_or(&old)) {
+        let mut tx = e.pool.begin().await.map_err(Fallback::after_write)?;
+        store::update(&mut *tx, key.id, &saved.fields, now).await.map_err(Fallback::after_write)?;
         for (t, purpose) in tokens.iter().zip(&purposes) {
-            store::soft_delete_token(&mut *tx, t.id, purpose.as_deref(), now).await?;
+            for ep in endpoints.iter().filter(|ep| ep.access_token_id == t.id) {
+                canvas_db::comm_channels_extra::soft_delete_notification_endpoint(&mut *tx, ep.id, now)
+                    .await.map_err(Fallback::after_write)?;
+                super::auth::delete_platform_endpoint(e.pool, ep, sns.as_ref()).await?;
+            }
+            store::soft_delete_token(&mut *tx, t.id, purpose.as_deref(), now).await.map_err(Fallback::after_write)?;
         }
-        tx.commit().await?;
+        tx.commit().await.map_err(Fallback::after_write)?;
     }
     e.key_json(key.id, &ac).await
 }
@@ -597,6 +634,7 @@ async fn destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         Ok(found) => found,
         Err(err) => return e.render(err),
     };
+
     if e.default_key().await? == key.id {
         // `destroy_associated_records!` soft-destroys each binding first,
         // and a default key's binding refuses to turn off
@@ -606,7 +644,23 @@ async fn destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         return Err(protect_default_key());
     }
     let old = Attrs::of(&key)?;
-    let mut saved = old.clone().saved(key.public_jwk_url.is_some(), Some(&old))?;
+    let mut saved = old.clone();
+    let errs = validate_existing(&key, &mut saved)?;
+    if !errs.is_empty() {
+        let messages = errs.into_iter().map(|(field, msg, _)| {
+            let mut label = field.replace('_', " ");
+            label[..1].make_ascii_uppercase();
+            format!("{label} {msg}")
+        }).collect::<Vec<_>>();
+        return Err(Fallback::raised("ActiveRecord::RecordInvalid", format!("Validation failed: {}", messages.join(", "))));
+    }
+    if let Some(reg_id) = key.lti_registration_id {
+        if let Some(response) = lti::destroy_key_registration(e.call, ac.id, reg_id).await? {
+            return Ok(response);
+        }
+        return e.key_json(key.id, &ac).await;
+    }
+    let mut saved = saved.saved(key.public_jwk_url.is_some() || key.public_jwk.is_some(), Some(&old));
     saved.fields.workflow_state = "deleted".into();
     let now = e.call.ctx.clock.now_naive();
     let mut tx = e.pool.begin().await?;
@@ -616,18 +670,48 @@ async fn destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
             store::set_binding_state(&mut *tx, b.id, "deleted", now).await?;
         }
     }
-    store::update(&mut *tx, key.id, &saved.fields, now).await?;
+    store::update(&mut *tx, key.id, &saved.fields, now).await.map_err(api::raised::db_err)?;
     tx.commit().await?;
     e.key_json(key.id, &ac).await
 }
 
-/// `LearnPlatform::GlobalApi.endpoint.present?` via `DynamicSettings`.
-async fn learn_platform_configured(pool: &canvas_db::PgPool, test_mode: bool) -> bool {
-    crate::dynamic_settings::find(Some("learn_platform_global_api"))
-        .service("canvas")
-        .get_failsafe(Some(pool), test_mode, "url")
-        .await
-        .is_some_and(|v| !v.is_empty())
+/// LearnPlatform::GlobalApi.lookup_api_registrations. Configuration
+/// failures reach the controller's rescue. HTTP and parse failures have
+/// the same empty result as a disabled integration.
+async fn lookup_registrations(e: &Env<'_>, uris: &Param) -> Result<Value, ()> {
+    use api::params::cgi_escape;
+    let test = e.call.ctx.app.test_mode;
+    let cfg = crate::dynamic_settings::find(Some("learn_platform_global_api")).service("canvas");
+    let enabled = cfg.get_failsafe(Some(e.pool), test, "enabled_for_canvas").await;
+    if !enabled.is_some_and(|v| v != "false") { return Ok(json!([])); }
+    let creds = crate::inst_access::credentials_section("learn_platform_creds", test).ok_or(())?;
+    let secret = creds["service_secret"].as_str().filter(|v| !v.trim().is_empty()).ok_or(())?;
+    let claims = json!({"iss": creds["service_name"].as_str().unwrap_or("interop"),
+        "exp": e.call.ctx.clock.now().timestamp() + 300});
+    let token = crate::page::services_jwt::sign_hs256_jws(&claims, secret.as_bytes());
+    let mut query = Vec::new();
+    match uris {
+        Param::List(items) => for item in items {
+            query.push(format!("redirect_urls%5B%5D={}", cgi_escape(item.text().unwrap_or_default())));
+        },
+        Param::Str(s) => query.push(format!("redirect_urls={}", cgi_escape(s))),
+        _ => return Err(()),
+    }
+    if let Some(Param::List(items)) = e.call.params.value("sources") {
+        for item in items {
+            query.push(format!("sources%5B%5D={}", cgi_escape(item.text().unwrap_or_default())));
+        }
+    } else {
+        query.push("sources".into());
+    }
+    let endpoint = cfg.get_failsafe(Some(e.pool), test, "url").await.unwrap_or_default();
+    let url = format!("{}/public-products/api/public/v1/products/api_registrations/lookup?{}",
+        endpoint.trim_end_matches('/'), query.join("&"));
+    let data = crate::canvas_http::get_with_bearer(&url, &token, test).await.ok()
+        .filter(|r| (200..300).contains(&r.status))
+        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok());
+    Ok(data.and_then(|mut body| body.get_mut("api_registrations").map(Value::take))
+        .filter(|v| !matches!(v, Value::Null | Value::Bool(false))).unwrap_or_else(|| json!([])))
 }
 
 async fn lookup_utids_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
@@ -639,23 +723,22 @@ async fn lookup_utids_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         return e.render(err);
     }
     // `params.require(:redirect_uris)`; every error renders the same 400
-    let p = &e.call.params;
-    let present = !p.list("redirect_uris").is_empty() || p.get("redirect_uris").is_some_and(|v| !input::blank(v));
-    if !present {
-        let body = json!({"error": "Failed to match redirect URIs"});
-        return e.render(ApiError::Json(StatusCode::BAD_REQUEST, body));
+    let result = match e.call.params.require("redirect_uris") {
+        Ok(uris) => lookup_registrations(e, uris).await,
+        Err(_) => Err(()),
+    };
+    match result {
+        Ok(registrations) => Ok(e.call.json(json!({"api_registrations": registrations}))),
+        Err(()) => e.render(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "Failed to match redirect URIs"}))),
     }
-    // `LearnPlatform::GlobalApi.enabled?` is false without its dynamic setting
-    if learn_platform_configured(e.pool, e.call.ctx.app.test_mode).await {
-        return Err(Fallback("LearnPlatform::GlobalApi"));
-    }
-    Ok(e.call.json(json!({"api_registrations": []})))
+
 }
 
 async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let Some(account) = e.account(param(&params, "account_id")).await? else {
         return e.render(ApiError::NotFound);
     };
+    crate::after_write::note_context("Account", account.id);
     // require_manage_developer_keys renders without returning, so both checks run
     let manage = e.grants(account.id, "manage_developer_keys").await?;
     let modify = if resolved_root(&account) == e.site_admin
@@ -666,7 +749,10 @@ async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         true
     };
     match (manage, modify) {
-        (false, false) => return Err(Fallback("double render")),
+        (false, false) => {
+            let _ = e.rendered.set(Rendered::Unauthorized(e.call.enc));
+            return Err(super::pages::double_render_error());
+        }
         (true, true) => {}
         _ => return e.render(json_unauthorized()),
     }
@@ -678,9 +764,8 @@ async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     if parsed_gid <= 0 {
         return e.render(ApiError::NotFound);
     }
-    let parsed_str = parsed_gid.to_string();
     let found_owned = owned.iter().any(|&id| (e.shard * canvas_core::id::IDS_PER_SHARD + id).to_string() == raw);
-    let Some(key) = store::find(e.pool, e.local_id(&parsed_str)?).await? else {
+    let Some(key) = store::find(e.pool, e.local_id(parsed_gid)).await? else {
         return e.render(ApiError::NotFound);
     };
     if !found_owned && !(key.account_id.is_none() && key.workflow_state == "active") {
@@ -689,7 +774,6 @@ async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     if !is_root(&account) {
         return e.render(ApiError::NotFound);
     }
-    json::plain(&key)?;
     let raw_state = e.call.params.get("developer_key_account_binding[workflow_state]").map(str::to_string);
     let state = match raw_state.as_deref() {
         None | Some("") => return e.render(ApiError::param_missing("developer_key_account_binding")),

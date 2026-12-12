@@ -145,7 +145,7 @@ fn extension(call: &ServiceCall) -> Result<(Option<Map<String, Value>>, Vec<File
     let h = match p {
         Param::Hash(h) => h,
         // `permit` keeps an array of hashes, which `dig` then raises on
-        Param::List(_) => return Err(Fallback("AGS scores submission extension list")),
+        Param::List(_) => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
         // and drops a scalar
         _ => return Ok((None, Vec::new())),
     };
@@ -162,14 +162,9 @@ fn extension(call: &ServiceCall) -> Result<(Option<Map<String, Value>>, Vec<File
                 let mut obj = Map::new();
                 for ck in CONTENT_ITEM_KEYS {
                     if let Some(cv) = ih.get(*ck) {
-                        let j = match cv {
-                            Param::Str(s) => json!(s),
-                            Param::Num(n) => serde_json::from_str(n).map_err(|_| Fallback("AGS scores extension number"))?,
-                            Param::Bool(b) => json!(b),
-                            Param::Null => Value::Null,
-                            _ => continue,
-                        };
-                        obj.insert((*ck).to_string(), j);
+                        if !matches!(cv, Param::List(_) | Param::Hash(_)) {
+                            obj.insert((*ck).to_string(), cv.to_json());
+                        }
                     }
                 }
                 if obj.get("type").and_then(Value::as_str) == Some("file") {
@@ -188,15 +183,9 @@ fn extension(call: &ServiceCall) -> Result<(Option<Map<String, Value>>, Vec<File
         if !EXTENSION_KEYS.contains(&k.as_str()) {
             continue;
         }
-        let j = match v {
-            Param::Str(s) => json!(s),
-            Param::Num(n) => serde_json::from_str(n).map_err(|_| Fallback("AGS scores extension number"))?,
-            Param::Bool(b) => json!(b),
-            Param::Null => Value::Null,
-            // `permit` drops a non-scalar
-            _ => continue,
-        };
-        out.insert(k.clone(), j);
+        if !matches!(v, Param::List(_) | Param::Hash(_)) {
+            out.insert(k.clone(), v.to_json());
+        }
     }
     Ok((Some(out), file_items))
 }
@@ -211,13 +200,16 @@ pub(super) async fn gradebook_user(call: &ServiceCall, course_id: i64) -> Result
     let user_param = call.params.value("userId").or_else(|| call.params.value("user_id"));
     let raw_user = match user_param {
         None | Some(Param::Null) => None,
-        Some(Param::Str(s)) => Some(s.clone()),
-        // a JSON integer: `where(lti_id:)` casts it to its string, and
-        // `user_id`'s `[id.to_i, id.to_i.to_s].include?(id)` keeps it
-        Some(Param::Num(n)) if n.strip_prefix('-').unwrap_or(n).bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() => Some(n.clone()),
-        Some(_) => return Err(Fallback("AGS non-string userId")),
+        Some(p @ (Param::Str(_) | Param::Num(_))) => Some(p.ruby_to_s()),
+        Some(p) => return Err(Fallback::no_method_on("to_i", p)),
     };
-    let numeric_id = raw_user.as_deref().and_then(|s| s.parse::<i64>().ok().filter(|i| i.to_string() == s));
+    // `[id.to_i, id.to_i.to_s].include?(id)` accepts integral JSON floats.
+    let numeric_id = match user_param {
+        Some(Param::Num(n)) if n.contains(['.', 'e', 'E']) => n.parse::<f64>().ok()
+            .filter(|f| f.fract() == 0.0 && *f >= i64::MIN as f64 && *f < -(i64::MIN as f64))
+            .map(|f| f as i64),
+        _ => raw_user.as_deref().and_then(|s| s.parse::<i64>().ok().filter(|i| i.to_string() == s)),
+    };
     Ok(match rows::find_user(&call.pool, raw_user.as_deref(), numeric_id).await? {
         Some(u) => Some(u),
         None => match raw_user.as_deref() {
@@ -266,17 +258,8 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     if li.assignment_context_id != crate::api::paginate::ruby_to_i(raw_course_id) {
         return Ok(not_found());
     }
-    if let Some(rl) = call.params.get("resourceLinkId").filter(|s| !s.trim().is_empty()) {
-        if li.lti_resource_link_id.is_none() {
-            return Err(Fallback("AGS resourceLinkId on a line item without a link (nil error)"));
-        }
-        if li.resource_link_uuid.as_deref() != Some(rl) {
-            return Ok(render_error(
-                StatusCode::PRECONDITION_FAILED,
-                "precondition_failed",
-                "The specified LTI link ID is not associated with the line item.",
-            ));
-        }
+    if let Some(res) = super::ags_line_items::verify_link(call, &li)? {
+        return Ok(res);
     }
     // `verify_user_in_context`
     let states = ["active", "invited", "completed", "pending_invited", "pending_active"];
@@ -297,11 +280,8 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     }
     let asg = rows::score_assignment(pool, li.assignment_id).await?.ok_or(Fallback::NOT_FOUND)?;
     // `verify_assignment_published`
-    if !matches!(asg.workflow_state.as_str(), "published" | "duplicating" | "failed_to_duplicate" | "importing" | "fail_to_import" | "migrating" | "failed_to_migrate") {
-        return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, "This assignment is still unpublished"));
-    }
     if asg.workflow_state != "published" {
-        return Err(Fallback("AGS scores assignment in a transitional state"));
+        return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, "This assignment is still unpublished"));
     }
     // `verify_valid_timestamp`
     let zone = super::ags_line_items::service_zone(call, adv.course.root_account_id).await?;
@@ -324,9 +304,6 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     };
     let all_results = rows::results_for_user(pool, li.id, user).await?;
     let result = all_results.iter().find(|r| r.workflow_state == "active").cloned();
-    if result.is_none() && !all_results.is_empty() {
-        return Err(Fallback("AGS scores deleted result for the user (unique index)"));
-    }
     if let Some(r) = &result
         && r.updated_at > timestamp
     {
@@ -346,6 +323,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     if !reset_score {
         match score_max {
             None => return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, "ScoreMaximum not supplied when ScoreGiven present.")),
+            Some(p @ (Param::Hash(_) | Param::List(_) | Param::Bool(_))) => return Err(Fallback::no_method_on("to_f", p)),
             Some(p) if to_f(p) >= 0.0 => {
                 if to_f(p) == 0.0 && li.score_maximum != 0.0 {
                     return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, "cannot be zero if line item's maximum is not zero"));
@@ -354,6 +332,9 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             Some(_) => return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, "ScoreMaximum must be greater than or equal to 0")),
         }
         // `verify_valid_score_given`
+        if let Some(p @ (Param::Hash(_) | Param::List(_) | Param::Bool(_))) = score_given {
+            return Err(Fallback::no_method_on("to_f", p));
+        }
         if score_given.is_some_and(|p| to_f(p) < 0.0) {
             return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, "ScoreGiven must be greater than or equal to 0"));
         }
@@ -386,9 +367,11 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         "online_upload".to_string()
     } else {
         match ext_text(ext.as_ref(), "submission_type") {
-            None => "external_tool".to_string(),
+            None | Some(Value::Bool(false)) => "external_tool".to_string(),
             Some(Value::String(s)) => s.clone(),
-            Some(_) => return Err(Fallback("AGS scores non-string submission_type")),
+            // Unlisted values still count as new submissions. They do not
+            // set submission_opts[:submission_type].
+            Some(v) => v.to_string(),
         }
     };
     if file_items.is_empty() && submission_type == "online_upload" {
@@ -418,36 +401,22 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     let ext_flag = |k: &str| ext.as_ref().and_then(|_| call.params.value(&format!("{AGS_EXT_SUBMISSION}[{k}]"))).and_then(Param::ar_bool);
     let preserve = ext_flag("preserve_score") == Some(true);
     let prioritize = ext_flag("prioritize_non_tool_grade") == Some(true);
-    let comment = match call.params.value("comment") {
-        None | Some(Param::Null) => None,
-        Some(Param::Str(s)) => Some(s.clone()),
-        Some(_) => return Err(Fallback("AGS scores non-string comment")),
-    };
+    let comment = call.params.value("comment").and_then(advantage::permitted_string).flatten();
     let activity = call.params.value("activityProgress").and_then(Param::text).map(str::to_string);
     let grading = grading_progress.and_then(Param::text).map(str::to_string);
     // `Lti::Result` validations (collected before any write; returned after `submit_homework` if `should_submit`)
     let mut result_errors: Vec<super::ags_writes::FieldError> = Vec::new();
-    let parse_opt_num = |p: Option<&Param>| -> Result<(Option<f64>, bool), Fallback> {
-        match p {
-            None | Some(Param::Null) => Ok((None, false)),
-            Some(Param::Num(n)) => Ok((Some(n.parse().map_err(|_| Fallback("AGS scores number"))?), false)),
-            Some(Param::Str(s)) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    Ok((None, false))
-                } else if let Ok(v) = t.parse::<f64>()
-                    && v.is_finite()
-                {
-                    Ok((Some(v), false))
-                } else {
-                    Ok((None, true))
-                }
-            }
-            Some(_) => Err(Fallback("AGS scores score type")),
-        }
+    let parse_opt_num = |p: Option<&Param>| match p {
+        None | Some(Param::Null) => (None, false),
+        Some(Param::Str(s)) if s.trim().is_empty() => (None, false),
+        Some(Param::Str(s) | Param::Num(s)) => match super::ags_writes::decimal(s) {
+            Some(v) if v.is_finite() => (Some(v), false),
+            _ => (None, true),
+        },
+        Some(_) => (None, true),
     };
-    let (result_score, score_nan) = parse_opt_num(score_given)?;
-    let (result_maximum, max_nan) = parse_opt_num(score_max)?;
+    let (result_score, score_nan) = parse_opt_num(score_given);
+    let (result_maximum, max_nan) = parse_opt_num(score_max);
     if (result_score.is_some() || score_nan) && result_maximum.is_none() && !max_nan {
         result_errors.push(("result_maximum", ("can't be blank", "blank")));
     }
@@ -463,22 +432,12 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     if grading.as_deref().is_some_and(|g| !GRADING_PROGRESS_TYPES.contains(&g)) {
         result_errors.push(("grading_progress", ("is not included in the list", "inclusion")));
     }
-    if comment.as_deref().is_some_and(|c| !c.trim().is_empty()) && is_assignment_li {
-        return Err(Fallback("AGS scores submission comment"));
-    }
-    if let Some(endpoint) = crate::dynamic_settings::find(None)
-        .tree("private")
-        .get_failsafe(Some(pool), call.app.test_mode, "frontend_data_collection_endpoint")
-        .await
-        && !endpoint.is_empty()
-    {
-        return Err(Fallback("AGS grade progress metric endpoint (CanvasHttp.put)"));
-    }
     let body_or_url = match submission_type.as_str() {
         "basic_lti_launch" | "online_url" | "online_text_entry" => match ext_text(ext.as_ref(), "submission_data") {
             Some(Value::String(s)) => Some(s.clone()),
             None => None,
-            Some(_) => return Err(Fallback("AGS scores non-string submission_data")),
+            Some(Value::Bool(b)) => Some(if *b { "t" } else { "f" }.into()),
+            Some(v) => Some(v.to_string()),
         },
         _ => None,
     };
@@ -493,9 +452,6 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     if !file_items.is_empty() {
         // InstFS or non-local storage uses `InstFS.upload_preflight_json` + `CanvasHttp.post`.
         let _store = crate::file_store::LocalStore::from_env(call.app.test_mode)?;
-        if file_items.iter().any(|i| i.url.as_deref().is_none_or(|u| u.is_empty())) {
-            return Err(Fallback("AGS scores content item without url"));
-        }
     }
     let flags = canvas_flags::Env {
         pool,
@@ -510,20 +466,9 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     let post_manually = asg.post_manually.unwrap_or(false);
     // the auditor record's `request_id`: this request's context id
     let request_id = call.request_id.clone().unwrap_or_else(|| "MISSING".to_string());
-    let grade_err = |e: sg::GradeError| match e {
-        sg::GradeError::Fallback(why) => Fallback(why),
-        sg::GradeError::Db(e) => Fallback::from(e),
-        _ => Fallback("AGS scores grade error"),
-    };
+    use super::grade_passback::grade_err;
     let should_submit = is_assignment_li && new_submission && NEEDS_GRADING.contains(&activity.as_deref().unwrap_or(""));
     if should_submit {
-        if !SCORE_SUBMISSION_TYPES.contains(&submission_type.as_str()) {
-            return Err(Fallback("AGS scores unlisted submission_type"));
-        }
-        // a human grade a late policy could change would update the result
-        if existing_sub.as_ref().is_some_and(|s| s.score.is_some() && !s.grader_id.is_some_and(|g| g < 0)) {
-            return Err(Fallback("AGS scores submit over a human grade"));
-        }
         sg::submit_homework_precheck(pool, asg.id, user, now).await.map_err(grade_err)?;
     }
 
@@ -534,6 +479,29 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         domain_root_account_id: call.domain_root_account_id.unwrap_or(adv.course.root_account_id),
     };
     let mut wrote = false;
+    // Metrics are best effort. Keep all proxy-capable prechecks before
+    // the outbound request, so Rails cannot report the same event again.
+    if let Some(endpoint) = crate::dynamic_settings::find(None)
+        .tree("private")
+        .get_failsafe(Some(pool), call.app.test_mode, "frontend_data_collection_endpoint")
+        .await
+        .filter(|s| !s.is_empty())
+        && let Some(root) = call.domain_root_account_id
+        && let Ok(Some(account)) = canvas_db::lti_rows::find_account(pool, root).await
+    {
+        let metric = json!([{
+            "id": super::crypto::random_uuid_v4(),
+            "type": "ags_grade_progress",
+            "account_id": root.to_string(),
+            "account_name": account.name,
+            "tool_domain": adv.tool.domain,
+            "grading_progress": call.params.value("gradingProgress").map(Param::to_json),
+        }]);
+        wrote = true;
+        if let Err(error) = crate::canvas_http::put_json(&endpoint, metric.to_string().as_bytes(), call.app.test_mode).await {
+            tracing::warn!(?error, "Couldn't send LTI AGS grade progress metric");
+        }
+    }
     // `compute_preflights_and_attachments`
     let mut att_ids: Vec<i64> = Vec::with_capacity(file_items.len());
     let mut resp_content_items: Vec<Value> = Vec::with_capacity(file_items.len());
@@ -555,12 +523,15 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         let att_root_account_id = call.domain_root_account_id.unwrap_or(adv.course.root_account_id);
         let att_namespace = format!("account_{att_root_account_id}");
         for item in &file_items {
+            if let Some(rc) = &call.request_context {
+                rc.add_meta("as", 0);
+            }
             let url_str = item.url.as_deref().unwrap_or("");
             let raw_name = item
                 .title
                 .clone()
                 .filter(|s| !s.is_empty())
-                .or_else(|| crate::file_store::infer_filename_from_url(url_str));
+                .or_else(|| crate::file_store::infer_filename_from_url(url_str).filter(|s| !s.is_empty()));
             let content_type = infer_content_item_mime(item);
             let raw_filename = raw_name.as_deref().unwrap_or("File");
             let mut sanitized = crate::file_store::sanitize_filename(raw_filename);
@@ -572,7 +543,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
                 sanitized.push_str(ext);
             }
             let uuid = crate::file_store::generate_uuid();
-            let att = canvas_db::files_store::insert_attachment(
+            let att = canvas_db::files_store::precreate_attachment(
                 pool,
                 &canvas_db::files_store::NewAttachment {
                     context_type: "User",
@@ -593,9 +564,19 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
                     md5: None,
                     now,
                 },
+                raw_name.is_some(),
             )
             .await
             .map_err(Fallback::after_write)?;
+            canvas_db::submission_callbacks::touch_user(pool, user, now).await.map_err(Fallback::after_write)?;
+            if item.url.is_none() {
+                // Local preflight creates the attachment first. Without a
+                // URL the upload has no progress object for the serializer.
+                let method = if item.title.is_some() { "[]" } else { "tr" };
+                return Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "NoMethodError", message: format!("undefined method '{method}' for nil"),
+                }));
+            }
             let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
             let prog = canvas_jobs::progress::create(
                 &mut tx,
@@ -673,6 +654,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     if should_submit {
         let listed = SCORE_SUBMISSION_TYPES.contains(&submission_type.as_str());
         let opts = sg::SubmitHomeworkOpts {
+            // An unrecognized type leaves the submission attribute alone.
             submission_type: listed.then_some(submission_type.as_str()),
             body: (submission_type == "online_text_entry").then_some(body_or_url.as_deref()).flatten(),
             url: matches!(submission_type.as_str(), "basic_lti_launch" | "online_url").then_some(body_or_url.as_deref()).flatten(),
@@ -704,8 +686,46 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         wrote = true;
     }
     // `update_or_create_result`: `Lti::Result` validation errors roll back before scoring/upsert
+    // On a reset, the controller skips the numeric checks. Result's float
+    // cast first runs after the submission has been saved. Rails retries
+    // the cast while handling the failure.
+    for value in [score_given, score_max].into_iter().flatten() {
+        let receiver = match value {
+            Param::List(_) => "Array",
+            Param::Hash(_) => "ActionController::Parameters",
+            _ => continue,
+        };
+        let msg = format!("undefined method 'to_f' for an instance of {receiver}");
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: format!("{msg} caused by {msg}"),
+        }));
+    }
     if !result_errors.is_empty() {
         return Ok(super::ags_writes::record_invalid(&result_errors));
+    }
+    let mut ext_json = Map::new();
+    if let Some(e) = &ext {
+        ext_json.insert(AGS_EXT_SUBMISSION.into(), Value::Object(e.clone()));
+    }
+    let ext_text = Value::Object(ext_json).to_string();
+    let attrs = ResultAttrs {
+        activity_progress: activity.as_deref(),
+        grading_progress: grading.as_deref(),
+        comment: comment.as_deref(),
+        extensions: &ext_text,
+        result_score,
+        result_maximum,
+    };
+    if result.is_none() && !all_results.is_empty() {
+        // A soft-deleted result still owns the unique key. Rails rolls
+        // back scoring and the insert together, keeping submit_homework.
+        // Let PostgreSQL produce the actual constraint error before grading.
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+        let sub_id = existing_sub.as_ref().map(|s| s.id);
+        let result = rows::insert_result(&mut *tx, li.id, user, sub_id, adv.course.root_account_id, &attrs, timestamp).await;
+        tx.rollback().await.map_err(Fallback::after_write)?;
+        result.map_err(Fallback::after_write)?;
     }
     let has_existing_score = existing_sub.as_ref().is_some_and(|s| s.score.is_some());
     let mut resave_leading: Option<&[&str]> = None;
@@ -767,24 +787,28 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             };
             wrote = true;
             already_sent_to_stream = true;
-            Some(*ids.first().ok_or_else(|| Fallback::after_write(Fallback("AGS scores graded no submission")))?)
+            Some(*ids.first().ok_or_else(|| Fallback::after_write(crate::after_write::RubyError {
+                class: "NoMethodError", message: "undefined method 'save!' for nil".into(),
+            }))?)
         }
     } else {
         None
     };
-    let mut ext_json = Map::new();
-    if let Some(e) = &ext {
-        ext_json.insert(AGS_EXT_SUBMISSION.into(), Value::Object(e.clone()));
+    // Submission#add_comment strips the string after strong parameters,
+    // and the Result separately keeps the untrimmed value.
+    if let Some(sid) = submission_id
+        && let Some(Param::Str(raw)) = call.params.value("comment")
+        && !raw.trim().is_empty()
+    {
+        let fields = if already_sent_to_stream {
+            resave_leading.unwrap_or_default()
+        } else {
+            &["assignment_id", "updated_at"][..]
+        };
+        already_sent_to_stream = true;
+        super::grade_passback::tool_comment(call, asg.id, sid, user, raw.trim_ascii(), Some(fields))
+            .await.map_err(Fallback::after_write)?;
     }
-    let ext_text = Value::Object(ext_json).to_string();
-    let attrs = ResultAttrs {
-        activity_progress: activity.as_deref(),
-        grading_progress: grading.as_deref(),
-        comment: comment.as_deref(),
-        extensions: &ext_text,
-        result_score,
-        result_maximum,
-    };
     let result_id = match &result {
         None => {
             let sub_root = match submission_id {

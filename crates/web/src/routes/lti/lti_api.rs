@@ -48,7 +48,13 @@ pub async fn turnitin_outcomes_placement(
     Path(tool_id): Path<String>,
     req: Request,
 ) -> Response {
-    serve_lti_service(app, req, move |call| turnitin_action(call, tool_id)).await
+    let (parts, body) = req.into_parts();
+    serve_lti_service(app, Request::from_parts(parts.clone(), body), move |call| async move {
+        if let Some(message) = request_json_error(&call) {
+            return malformed_json(&call, &parts, message).await;
+        }
+        turnitin_action(call, tool_id).await
+    }).await
 }
 
 pub(super) fn verify_tool_oauth(
@@ -98,17 +104,33 @@ pub(super) fn lti_unauthorized(call: &ServiceCall, msg: &str) -> Response {
     )
 }
 
-async fn xapi_action(call: ServiceCall, raw_token: String) -> Outcome {
+/// Token.parse_and_validate resolves both records before OAuth verification.
+async fn analytics_token(call: &ServiceCall, raw_token: &str)
+    -> Result<Result<(db::ExternalToolRow, i64, db::CourseRow), Response>, Fallback> {
     let tool_id_prefix = raw_token
         .split('-')
         .next()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
     let Some(tool) = db::find_external_tool(&call.pool, tool_id_prefix).await? else {
-        return Ok(call.error(ApiError::NotFound));
+        return Ok(Err(call.error(ApiError::NotFound)));
     };
-    let Some(tok) = parse_analytics_token(&raw_token, &call.app.encryption_keys) else {
-        return Ok(lti_unauthorized(&call, "Invalid analytics service token"));
+    let Some(tok) = parse_analytics_token(raw_token, &call.app.encryption_keys) else {
+        return Ok(Err(lti_unauthorized(call, "Invalid analytics service token")));
+    };
+    let Some(course) = db::find_course(&call.pool, tok.course_id).await? else {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    };
+    if !canvas_db::submissions_rows::user_exists(&call.pool, tok.user_id).await? {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    }
+    Ok(Ok((tool, tok.user_id, course)))
+}
+
+async fn xapi_action(call: ServiceCall, raw_token: String) -> Outcome {
+    let (tool, user, course) = match analytics_token(&call, &raw_token).await? {
+        Ok(data) => data,
+        Err(res) => return Ok(res),
     };
     if let Err(res) = verify_tool_oauth(&call, &tool, true)? {
         return Ok(res);
@@ -129,21 +151,14 @@ async fn xapi_action(call: ServiceCall, raw_token: String) -> Outcome {
 
     let duration_str = call.params.get("result[duration]");
     let url = call.params.get("object[id]");
-    log_analytics_page_view(&call, &tool, tok.user_id, tok.course_id, duration_str, url).await?;
-    Ok(StatusCode::OK.into_response())
+    log_analytics_page_view(&call, &tool, user, &course, duration_str, url).await?;
+    Ok((StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")]).into_response())
 }
 
 async fn caliper_action(call: ServiceCall, raw_token: String) -> Outcome {
-    let tool_id_prefix = raw_token
-        .split('-')
-        .next()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-    let Some(tool) = db::find_external_tool(&call.pool, tool_id_prefix).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-    let Some(tok) = parse_analytics_token(&raw_token, &call.app.encryption_keys) else {
-        return Ok(lti_unauthorized(&call, "Invalid analytics service token"));
+    let (tool, user, course) = match analytics_token(&call, &raw_token).await? {
+        Ok(data) => data,
+        Err(res) => return Ok(res),
     };
     if let Err(res) = verify_tool_oauth(&call, &tool, true)? {
         return Ok(res);
@@ -152,10 +167,10 @@ async fn caliper_action(call: ServiceCall, raw_token: String) -> Outcome {
     if call.params.get("@type") == Some("http://purl.imsglobal.org/caliper/v1/ViewEvent") {
         let duration_str = call.params.get("duration");
         let url = call.params.get("object[@id]");
-        log_analytics_page_view(&call, &tool, tok.user_id, tok.course_id, duration_str, url)
+        log_analytics_page_view(&call, &tool, user, &course, duration_str, url)
             .await?;
     }
-    Ok(StatusCode::OK.into_response())
+    Ok((StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")]).into_response())
 }
 
 async fn logout_action(call: ServiceCall, raw_token: String) -> Outcome {
@@ -203,33 +218,30 @@ async fn turnitin_action(call: ServiceCall, raw_tool_id: String) -> Outcome {
         return Ok(res);
     }
     // `BasicLTI::BasicOutcomes.decode_source_id`, all reads before any write
-    let raw = call.params.get("lis_result_sourcedid").unwrap_or_default();
-    let (course_id, assignment_id, user_id) = load_legacy_sourcedid(&call, &tool, raw).await?;
-    let found = canvas_db::lti13_sourcedid::load(&call.pool, course_id, assignment_id, user_id).await?;
-    let (true, true, Some(turnitin_enabled), Some(tag_url)) = (found.course, found.student, found.assignment_turnitin, found.tag_url) else {
-        return Err(Fallback("turnitin_outcomes_placement invalid sourcedid"));
+    let raw = super::grade_passback::source_param(&call, "lis_result_sourcedid")?;
+    use super::grade_passback::Invalid;
+    let (_, assignment, user_id, turnitin_enabled) = match super::grade_passback::decode_source_id(&call, &tool, raw).await? {
+        Ok(source) => source,
+        Err(Invalid::Token) => return Ok(Invalid::token_error(&call)),
+        Err(Invalid::Source(_, message)) => return Err(Fallback::raised("BasicLTI::Errors::InvalidSourceId", message.into())),
     };
-    // `validate!`: the tag still points at the tool
-    let tag_url = tag_url.unwrap_or_default();
-    let matches = tool.url.as_deref() == Some(tag_url.as_str()) || super::settings::tool_matches_domain(&tool, &tag_url);
-    if !matches || tool.workflow_state == "deleted" {
-        return Err(Fallback("turnitin_outcomes_placement tool mismatch"));
-    }
-    let body: serde_json::Value =
-        serde_json::from_slice(&call.raw_body).map_err(|_| Fallback("turnitin_outcomes_placement non-JSON body"))?;
+    let assignment_id = assignment.id;
     let now = call.now().naive_utc();
     if turnitin_enabled {
         // `update_attribute` saves the record: updated_at and a version
         canvas_db::lti13_sourcedid::disable_turnitin(&call.pool, assignment_id, now).await?;
         let post = canvas_db::assignment_versions::load_attrs(&call.pool, assignment_id)
             .await
-            .map_err(|_| Fallback::after_write(Fallback("turnitin_outcomes_placement version yaml")))?;
-        let mut tx = call.pool.begin().await?;
+            .map_err(Fallback::after_write)?;
+        let mut tx = call.pool.begin().await.map_err(Fallback::after_write)?;
         // the lazy attribute set lists attributes in the order this path read them
         let read_first = ["context_id", "turnitin_enabled", "context_type", "title", "points_possible", "workflow_state", "id"];
-        canvas_db::assignment_versions::insert_version(&mut tx, assignment_id, &post.version_yaml(&read_first), now).await?;
-        tx.commit().await?;
+        canvas_db::assignment_versions::insert_version(&mut tx, assignment_id, &post.version_yaml(&read_first), now).await.map_err(Fallback::after_write)?;
+        tx.commit().await.map_err(Fallback::after_write)?;
     }
+    let body = parse_json(&call.raw_body).map_err(|err| {
+        if turnitin_enabled { Fallback::after_write(err) } else { crate::api::raised::before_write(err) }
+    })?;
     // `Turnitin::OutcomeResponseProcessor.new(...).delay(max_attempts:, priority: LOW).process`
     use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, RubyValue as R};
     let ar = |class: &str, id: i64| R::ActiveRecord { class: class.into(), id };
@@ -242,22 +254,81 @@ async fn turnitin_action(call: ServiceCall, raw_tool_id: String) -> Outcome {
     let job = RubyJob::PerformableMethod(PerformableMethod::on_object("Turnitin::OutcomeResponseProcessor", ivars, "process")
         // `delay` from the controller, outside production
         .sender(canvas_jobs::ruby::Sender::Other));
-    let shard = canvas_db::default_shard_id(&call.pool).await?;
+    let shard = canvas_db::default_shard_id(&call.pool).await.map_err(Fallback::after_write)?;
     let opts = RubyOptions {
         priority: canvas_jobs::queue::priority::LOW,
         max_attempts: 14,
         shard_id: canvas_jobs::ruby::shard_id_from_default(shard),
         ..RubyOptions::default()
     };
-    let mut conn = call.pool.acquire().await?;
+    let mut conn = call.pool.acquire().await.map_err(Fallback::after_write)?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
         .map_err(Fallback::after_write)?;
     Ok(call.json(StatusCode::OK, json!({})))
 }
 
+/// JSON.parse on the raw body (independent of ActionDispatch parameters).
+/// Oj's compatibility parser supplies the cause recorded by Rails for
+/// malformed request bodies. EOF points at the final byte already read.
+pub(super) fn parse_json(body: &[u8]) -> Result<serde_json::Value, crate::after_write::RubyError> {
+    serde_json::from_slice(body).map_err(|err| {
+        let json_error = |message| crate::after_write::RubyError { class: "JSON::ParserError", message };
+        if body.is_empty() {
+            return json_error("An empty string is not a valid JSON string.".into());
+        }
+        let text = String::from_utf8_lossy(body);
+        let line = err.line();
+        let mut col = err.column().max(1);
+        let trimmed = text.trim_start();
+        let mut after = "";
+        let (what, code) = if err.to_string().starts_with("trailing characters") {
+            col = text.lines().nth(line.saturating_sub(1)).unwrap_or_default().get(..col-1)
+                .unwrap_or_default().trim_end().len() + 1;
+            ("unexpected characters after the JSON document", 870)
+        } else if !trimmed.starts_with(['{', '[', '"', '-']) && !trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            col = 1;
+            ("Empty input", 1239)
+        } else if err.to_string().starts_with("key must be a string") {
+            ("unexpected character", 931)
+        } else {
+            if trimmed.starts_with('[') {
+                after = "[0]";
+            } else if let Some((prefix, _)) = text.rsplit_once(':') {
+                after = prefix.trim_end().trim_end_matches('"').rsplit('"').next().unwrap_or_default();
+            }
+            if trimmed.ends_with('}') && trimmed.trim_end_matches('}').trim_end().ends_with(':') {
+                ("expected hash value, not a hash close", 810)
+            } else {
+                ("unexpected character", 863)
+            }
+        };
+        json_error(format!("{what} (after {after}) at line {line}, column {col} [parse.c:{code}] in '{text}"))
+    })
+}
+
+/// Action Dispatch parses application/json before the controller runs.
+/// Vendor JSON media types are parsed by the individual LTI services.
+pub(super) fn request_json_error(call: &ServiceCall) -> Option<String> {
+    if call.raw_body.is_empty() || !call.content_type.as_deref().unwrap_or_default()
+        .split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json") {
+        return None;
+    }
+    let Err(cause) = parse_json(&call.raw_body) else { return None };
+    let detail = format!("Error occurred while parsing request parameters caused by {}", cause.message);
+    Some(format!("{detail} caused by {detail}"))
+}
+
+pub(super) async fn malformed_json(call: &ServiceCall, parts: &axum::http::request::Parts, message: String) -> Outcome {
+    crate::api::error_report::capture_at(
+        &call.pool, call.now_naive(), parts, "ActionDispatch::Http::Parameters::ParseError",
+        &message, vec![], None, Some(String::new()),
+    ).await?;
+    Ok((StatusCode::BAD_REQUEST, [(axum::http::header::CONTENT_TYPE, "text/html")], "").into_response())
+}
+
 /// `JSON.parse` as Ruby holds it.
-fn ruby_json(v: &serde_json::Value) -> canvas_jobs::ruby::RubyValue {
+pub(super) fn ruby_json(v: &serde_json::Value) -> canvas_jobs::ruby::RubyValue {
     use canvas_jobs::ruby::RubyValue as R;
     use serde_json::Value as V;
     match v {
@@ -270,57 +341,36 @@ fn ruby_json(v: &serde_json::Value) -> canvas_jobs::ruby::RubyValue {
     }
 }
 
-/// `Sourcedid.load_from_legacy_sourcedid!`: `tool-course-assignment-user-hmac`,
-/// signed with any of the encryption keys, from the tool in the path
-/// (`decode_source_id` refuses another). Returns course, assignment and user ids.
-async fn load_legacy_sourcedid(call: &ServiceCall, tool: &db::ExternalToolRow, raw: &str) -> Result<(i64, i64, i64), Fallback> {
-    const FB: Fallback = Fallback("turnitin_outcomes_placement non-legacy sourcedid");
-    let parts: Vec<&str> = raw.split('-').collect();
-    let [t, c, a, u, sig] = parts.as_slice() else { return Err(FB) };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if ![t, c, a, u].iter().all(|s| digits(s)) || sig.is_empty() || !sig.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return Err(FB);
-    }
-    let payload = format!("{t}-{c}-{a}-{u}");
-    let signed = call.app.encryption_keys.iter().any(|k| super::crypto::hmac_sha1_hex(&payload, k) == *sig);
-    let parse = |s: &str| s.parse::<i64>().map_err(|_| FB);
-    if !signed || parse(t)? != tool.id {
-        return Err(Fallback("turnitin_outcomes_placement invalid sourcedid"));
-    }
-    Ok((parse(c)?, parse(a)?, parse(u)?))
-}
-
 async fn log_analytics_page_view(
     call: &ServiceCall,
     tool: &db::ExternalToolRow,
     user_id: i64,
-    course_id: i64,
+    course: &db::CourseRow,
     duration_str: Option<&str>,
     url: Option<&str>,
 ) -> Result<(), Fallback> {
-    let Some(course) = db::find_course(&call.pool, course_id).await? else {
-        return Err(Fallback("analytics course not found"));
-    };
     let seconds = duration_str.and_then(parse_iso8601_duration_seconds);
     if let Some(sec) = seconds {
-        db::increment_enrollment_activity_time(&call.pool, course.id, user_id, sec).await?;
+        db::increment_enrollment_activity_time(&call.pool, course.id, user_id, sec).await.map_err(Fallback::after_write)?;
     }
     let now = call.now_naive();
     let asset_code = format!("context_external_tool_{}", tool.id);
-    db::log_asset_user_access(
+    db::log_asset_access_with_context(
         &call.pool,
         user_id,
+        "Course",
         course.id,
         course.root_account_id,
         &asset_code,
         "external_tools",
         "external_tools",
         Some(tool.name.as_str()),
+        false,
         now,
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
 
-    let pv_setting = canvas_db::settings::get(&call.pool, "enable_page_views").await?;
+    let pv_setting = canvas_db::settings::get(&call.pool, "enable_page_views").await.map_err(Fallback::after_write)?;
     if pv_setting.as_deref() == Some("db") {
         db::insert_page_view(
             &call.pool,
@@ -332,7 +382,7 @@ async fn log_analytics_page_view(
             seconds,
             now,
         )
-        .await?;
+        .await.map_err(Fallback::after_write)?;
     }
     Ok(())
 }

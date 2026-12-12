@@ -56,7 +56,76 @@ CASES = [
      XML, {"secret": "wrong"}),
 ]
 
+LEGACY = GP.replace("grade_passback", "ext_grade_passback")
+TII = "/api/lti/v1/turnitin/outcomes_placement/{tool}"
+def legacy(**params):
+    return json.dumps(dict({"lti_message_type": "basic-lis-updateresult", "sourcedid": W["sid_points"]}, **params))
+def read(sid):
+    return ENV.format(body=f"<readResultRequest><sourcedGUID><sourcedId>{sid}</sourcedId></sourcedGUID></readResultRequest>")
+def tii(sid):
+    return json.dumps({"lis_result_sourcedid": sid})
+JSON = "application/json"
+CASES += [
+    ("multiline signed id", GP, read("prefix\n" + W["sid_points"] + "\nsuffix"), XML, {}),
+    ("bigint tool id", GP, read("123456789012345678901-2-3-4-test"), XML, {}),
+    ("bigint user bad signature", GP, read(f'{W["tool"]}-2-3-123456789012345678901-test'), XML, {}),
+    ("utf8 bom", GP, "\ufeff" + read("bad"), XML, {}),
+    ("nested namespaces", GP, '<r xmlns:p="urn:x"><p:a xmlns:q="urn:x" q:z="1">value</p:a></r>', XML, {}),
+    ("mixed CDATA", GP, "<r>a&amp;<![CDATA[<q>]]>z</r>", XML, {}),
+    ("CDATA and invalid score", GP, replace("sid_points", "1e", "<![CDATA[bad]]>"), XML, {}),
+    ("decimal separators", GP, replace("sid_points", "0.5_0", "test"), XML, {}),
+    ("hex score", GP, replace("sid_points", "0x1p-1", "test"), XML, {}),
+    ("infinite percentage", GP, replace("sid_points", "1e999", "test"), XML, {}),
+    ("broken xml declaration", GP, '<?xml version="1.0" <root/>', XML, {}),
+    ("missing xml version", GP, '<?xml encoding="UTF-8"?><root/>', XML, {}),
+    ("bad xml version", GP, '<?xml version="2.0"?><root/>', XML, {}),
+    ("extra xml attribute", GP, '<?xml version="1.0" test="ok"?><root/>', XML, {}),
+    ("bad xml attribute", GP, '<?xml version=1.0?><root/>', XML, {}),
+    ("bad xml flag", GP, '<?xml version="1.0" standalone="bad"?><root/>', XML, {}),
+    ("unknown xml encoding", GP, '<?xml version="1.0" encoding="madeup"?><root/>', XML, {}),
+    ("latin xml encoding", GP, b'<?xml version="1.0" encoding="iso-8859-1"?><root>\xe9</root>', XML, {}),
+    ("not an xml", GP, "not xml", XML, {}),
+    ("xml invalid bytes", GP, b'<root>\xff</root>', XML, {}),
+    ("truncated xml", GP, "<r><a>test", XML, {}),
+    ("unbalanced xml", GP, "<r><a>test</r>", XML, {}),
+    ("multipart file", GP, '--xx\r\nContent-Disposition: form-data; name="file"; filename="test.txt"\r\nContent-Type: text/plain\r\n\r\nbar\r\n--xx--\r\n', "multipart/form-data; boundary=xx", {}),
+    ("multipart broken", GP, "broken", "multipart/form-data; boundary=xx", {}),
+    ("multipart missing boundary", GP, "broken", "multipart/form-data", {}),
+    ("multipart", GP, "--xx\r\nContent-Disposition: form-data; name=\"foo\"\r\n\r\nbar\r\n--xx--\r\n", "multipart/form-data; boundary=xx", {}),
+    ("invalid JSON", GP, "{", JSON, {}),
+    ("legacy list operation", LEGACY, legacy(lti_message_type=[]), JSON, {}),
+    ("legacy numeric score", LEGACY, legacy(result_resultscore_textstring=0.7), JSON, {}),
+    ("legacy array score", LEGACY, legacy(result_resultscore_textstring=[1]), JSON, {}),
+    ("legacy hash sourcedid", LEGACY, legacy(sourcedid={"x": 1}), JSON, {}),
+    ("legacy missing oauth", LEGACY, legacy(), JSON, {"no_auth": True}),
+    ("turnitin missing oauth", TII, tii(W["sid_points"]), JSON, {"no_auth": True}),
+    ("turnitin bad signature", TII, tii(W["sid_badsig"]), JSON, {}),
+    ("turnitin wrong tool", TII, tii(W["sid_tool2"]), JSON, {}),
+    ("turnitin valid", TII, tii(W["sid_points"]), JSON, {}),
+    ("turnitin missing", TII, "{}", JSON, {}),
+    ("turnitin invalid JSON", TII, "{", JSON, {}),
+]
+def raw(sid, score):
+    return replace(sid, score, "text").replace("resultScore", "resultTotalScore")
+def upload(score):
+    return replace("sid_points", score, "text").replace("<text>text</text>",
+        "<downloadUrl>https://files.example.org/test.txt</downloadUrl><documentName>test.txt</documentName>")
+CASES += [
+    ("encrypted bad JWS", GP, read(base64.b64encode(b"bad.bad.bad").decode()), XML, {}),
+    ("encrypted bad JWE", GP, read(base64.b64encode(b"bad.bad.bad.bad.bad").decode()), XML, {}),
+    ("encrypted tii bad JWE", TII, tii(base64.b64encode(b"bad.bad.bad.bad.bad").decode()), JSON, {}),
+    ("raw letter", GP, raw("sid_letter", "8.9"), XML, {}),
+    ("raw infinite", GP, raw("sid_points", "1e999"), XML, {}),
+    ("raw no points", GP, replace("sid_nopts","0.5","attempt"), XML, {}),
+    ("raw upload", GP, upload("0.4"), XML, {}),
+    ("raw invalid upload", GP, upload("err"), XML, {}),
+]
+if os.environ.get("ONLY"):
+    CASES = [c for c in CASES if re.search(os.environ["ONLY"], c[0])]
+
 def norm_text(t):
+    t = re.sub(r"(?m)^anonymous_id: \S+$", "anonymous_id: RANDOM", t)
+    t = re.sub(r'"error_report_id":\d+', '"error_report_id":ID', t)
     t = re.sub(r"\[EID_\d+\]", "[EID_ID]", t)
     t = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)? Z", "TIME", t)
     t = re.sub(r"(?m)^  hash: -?\d+$", "  hash: 0", t)
@@ -73,7 +142,9 @@ def walk(x):
 
 def send(base, path, body, ctype, auth):
     h = {"Host": "www.example.com", "Content-Type": ctype, "Authorization": auth}
-    req = urllib.request.Request(base + path, data=body.encode(), headers=h, method="POST")
+    if not auth:
+        h.pop("Authorization")
+    req = urllib.request.Request(base + path, data=body if isinstance(body, bytes) else body.encode(), headers=h, method="POST")
     try:
         r = urllib.request.urlopen(req, timeout=120)
     except urllib.error.HTTPError as e:
@@ -85,7 +156,7 @@ same = 0
 for name, path_tpl, body, ctype, o in CASES:
     path = path_tpl.format(**W)
     url = "http://www.example.com" + path
-    auth = sign("POST", url, "test_key", o.get("secret", "test_secret"))
+    auth = None if o.get("no_auth") else sign("POST", url, "test_key", o.get("secret", "test_secret"))
     res, writes = [], []
     served = "rails"
     for base, side in ((rails, "rails"), (rust, "rust")):
@@ -93,6 +164,9 @@ for name, path_tpl, body, ctype, o in CASES:
         x = d.mark()
         st, ct, b, hdrs = send(base, path, body, ctype, auth)
         ch = d.changes(x)
+        if os.environ.get("DUMP"):
+            with open(os.environ["DUMP"] + "." + name.replace(" ", "_").replace("/", "-") + "." + side, "w") as out:
+                out.write(b)
         mask_error_reports(ch)
         if side == "rust":
             served = "rust" if rust_served(hdrs) else "proxy"
@@ -100,7 +174,7 @@ for name, path_tpl, body, ctype, o in CASES:
         norm = d.normalize(ch, {}, mask_cols=ERROR_MASK + RANDOM)
         writes.append(walk(norm))
     diffs = d.diff(writes[0], writes[1])
-    ok = res[0] == res[1] and not diffs
+    ok = res[0] == res[1] and not diffs and (served == "rust" or rails == rust)
     same += ok
     print(("SAME" if ok else "DIFF"), res[0][0], res[1][0], f"[{served}]", name, "| writes:", ",".join(sorted(writes[0])) or "-")
     if res[0] != res[1]:

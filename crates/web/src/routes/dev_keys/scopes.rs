@@ -5,7 +5,7 @@
 use std::sync::LazyLock;
 
 use serde_json::{Map, Value};
-use yaml_rust2::{Yaml, YamlLoader};
+use canvas_core::yaml::Value as Yaml;
 
 use crate::api::Fallback;
 
@@ -52,19 +52,24 @@ pub fn known(scope: &str) -> bool {
 }
 
 /// The column as `serialize :scopes, type: Array` loads it: NULL is `[]`.
-pub fn parse(column: Option<&str>) -> Result<Vec<String>, Fallback> {
+pub fn stored(column: Option<&str>) -> Result<Vec<Value>, Fallback> {
     let Some(text) = column else {
         return Ok(Vec::new());
     };
-    let docs = YamlLoader::load_from_str(text).map_err(|_| Fallback("scopes YAML"))?;
-    match docs.as_slice() {
-        [Yaml::Array(items)] => items
-            .iter()
-            .map(|i| i.as_str().map(str::to_string).ok_or(Fallback("non-string scope")))
-            .collect(),
-        [Yaml::Null] | [] => Ok(Vec::new()),
-        _ => Err(Fallback("scopes YAML")),
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
     }
+    match crate::api::raised::yaml(text)? {
+        Yaml::Array(items) => items.iter().map(crate::api::raised::yaml_json_utc).collect(),
+        Yaml::Nil => Ok(Vec::new()),
+        other => Err(crate::api::raised::serialization_type_mismatch(
+            "scopes", "Array", crate::api::raised::yaml_json_utc(&other)?,
+        )),
+    }
+}
+
+pub fn parse(column: Option<&str>) -> Result<Vec<String>, Fallback> {
+    Ok(stored(column)?.into_iter().map(|v| crate::api::Param::from_json(v).ruby_to_s()).collect())
 }
 
 /// What the column stores for `scopes`: NULL for `[]` (the default), else

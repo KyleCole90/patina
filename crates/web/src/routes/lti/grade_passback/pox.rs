@@ -3,9 +3,8 @@
 //! libxml2's re-serialization of it (`@xml.to_s`, kept in the error report),
 //! and `LtiResponse#to_xml` / `LtiResponse::Legacy#to_xml`.
 //!
-//! Nokogiri recovers from malformed XML and libxml2 transcodes other
-//! encodings; a body roxmltree can't parse, or one declaring another
-//! encoding, falls back instead.
+//! Parse valid bodies directly. Recover incomplete element nesting like
+//! libxml2 without enabling external entities.
 
 use roxmltree::{Document, Node, NodeType, ParsingOptions};
 
@@ -25,33 +24,45 @@ pub struct Pox<'a> {
     /// An encoding libxml2 accepts on parse but Ruby's `Encoding.find`
     /// rejects inside `Nokogiri::XML::Document#to_s` (`ArgumentError`).
     ruby_encoding_err: Option<String>,
-    /// The body has a `<![CDATA[`, which roxmltree merges into text.
-    cdata: bool,
-    text: &'a str,
 }
 
-pub fn parse(body: &[u8]) -> Result<Pox<'_>, Fallback> {
-    if body.is_empty() {
-        return Ok(Pox {
-            doc: None,
-            version: "1.0".into(),
-            encoding: None,
-            standalone: None,
-            ruby_encoding_err: None,
-            cdata: false,
-            text: "",
+/// Keep the source alive alongside the borrowed tree. libxml2 replaces
+/// invalid UTF-8 and treats an undeclared encoding as UTF-8.
+pub(super) fn decode(body: &[u8]) -> Result<std::borrow::Cow<'_, str>, Fallback> {
+    use std::borrow::Cow;
+    if body.starts_with(&[0xff, 0xfe]) || body.starts_with(&[0xfe, 0xff]) {
+        let words = body[2..].chunks_exact(2).map(|pair| {
+            if body[0] == 0xff { u16::from_le_bytes([pair[0], pair[1]]) }
+            else { u16::from_be_bytes([pair[0], pair[1]]) }
         });
+        return Ok(Cow::Owned(char::decode_utf16(words).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()));
     }
-    let text = std::str::from_utf8(body).map_err(|_| Fallback("grade_passback non-UTF-8 body"))?;
-    if text.starts_with('\u{feff}') {
-        return Err(Fallback("grade_passback body with a BOM"));
+    let text = String::from_utf8_lossy(body);
+    if text.starts_with("<?xml") && !text.is_ascii() {
+        let (decl, _) = parse_declaration(&text)?;
+        if decl.encoding.as_deref().is_some_and(|enc| enc.eq_ignore_ascii_case("iso-8859-1") || enc.eq_ignore_ascii_case("latin1")) {
+            return Ok(Cow::Owned(body.iter().copied().map(char::from).collect()));
+        }
     }
+    Ok(text)
+}
+
+pub(super) fn parse<'a>(text: &'a str, recovered: &'a mut String) -> Result<Pox<'a>, Fallback> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let (decl, rest) = parse_declaration(text)?;
     let opts = ParsingOptions { allow_dtd: false, ..ParsingOptions::default() };
-    let doc = if rest.trim().is_empty() {
+    let doc = if !rest.trim_start().starts_with('<') {
         None
     } else {
-        Some(Document::parse_with_options(rest, opts).map_err(|_| Fallback("grade_passback XML Nokogiri recovers from"))?)
+        match Document::parse_with_options(rest, opts) {
+            Ok(doc) => Some(doc),
+            Err(roxmltree::Error::NoRootNode) => None,
+            Err(roxmltree::Error::UnclosedRootNode | roxmltree::Error::UnexpectedCloseTag(..)) => {
+                recover_nesting(rest, recovered);
+                Some(Document::parse(recovered).map_err(|_| Fallback("grade_passback XML Nokogiri recovers from"))?)
+            }
+            Err(_) => return Err(Fallback("grade_passback XML Nokogiri recovers from")),
+        }
     };
     Ok(Pox {
         doc,
@@ -59,9 +70,53 @@ pub fn parse(body: &[u8]) -> Result<Pox<'_>, Fallback> {
         encoding: decl.encoding,
         standalone: decl.standalone,
         ruby_encoding_err: decl.ruby_encoding_err,
-        cdata: rest.contains("<![CDATA["),
-        text: rest,
     })
+}
+
+/// On a mismatched end tag libxml2 closes the innermost open element.
+/// The original parse has already checked the start tags before the error.
+fn recover_nesting(mut input: &str, out: &mut String) {
+    let mut open = Vec::new();
+    let close = |out: &mut String, name: &str| {
+        out.push_str("</");
+        out.push_str(name);
+        out.push('>');
+    };
+    while let Some((text, tag)) = input.split_once('<') {
+        out.push_str(text);
+        let terminator = if tag.starts_with("![CDATA[") { "]]>" }
+            else if tag.starts_with("!--") { "-->" }
+            else if tag.starts_with('?') { "?>" }
+            else { ">" };
+        let mut quote = None;
+        let end = if terminator == ">" {
+            tag.char_indices().find_map(|(i, c)| {
+                match quote {
+                    Some(q) if c == q => quote = None,
+                    None if matches!(c, '\'' | '"') => quote = Some(c),
+                    None if c == '>' => return Some(i),
+                    _ => {}
+                }
+                None
+            })
+        } else {
+            tag.find(terminator)
+        };
+        let Some(end) = end else { return };
+        input = &tag[end + terminator.len()..];
+        if tag.starts_with('/') {
+            if let Some(name) = open.pop() { close(out, name); }
+        } else {
+            out.push('<');
+            out.push_str(&tag[..end + terminator.len()]);
+            if terminator == ">" && !tag[..end].ends_with('/') {
+                let name = tag[..end].split_whitespace().next().unwrap_or_default();
+                open.push(name);
+            }
+        }
+    }
+    out.push_str(input);
+    for name in open.into_iter().rev() { close(out, name); }
 }
 
 struct XmlDecl {
@@ -88,7 +143,7 @@ fn parse_declaration(text: &str) -> Result<(XmlDecl, &str), Fallback> {
         return Ok((default, text));
     }
     let Some(end_idx) = after_tag.find("?>") else {
-        return Err(Fallback("grade_passback XML Nokogiri recovers from"));
+        return Ok((default, ""));
     };
     let decl_str = &after_tag[..end_idx];
     let rest = &after_tag[end_idx + 2..];
@@ -96,15 +151,15 @@ fn parse_declaration(text: &str) -> Result<(XmlDecl, &str), Fallback> {
     let mut s = decl_str.trim_start();
     while !s.is_empty() {
         let Some(eq) = s.find('=') else {
-            return Err(Fallback("grade_passback XML Nokogiri recovers from"));
+            break;
         };
         let name = s[..eq].trim().to_string();
         let v = s[eq + 1..].trim_start();
         let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-            return Err(Fallback("grade_passback XML Nokogiri recovers from"));
+            break;
         };
         let Some(end) = v[1..].find(q) else {
-            return Err(Fallback("grade_passback XML Nokogiri recovers from"));
+            break;
         };
         attrs.push((name, v[1..1 + end].to_string()));
         s = v[end + 2..].trim_start();
@@ -115,7 +170,9 @@ fn parse_declaration(text: &str) -> Result<(XmlDecl, &str), Fallback> {
     let mut ruby_encoding_err = None;
     for (k, v) in attrs {
         match k.as_str() {
-            "version" if matches!(v.as_str(), "1.0" | "1.1") => version = v,
+            "version" if v.split_once('.').is_some_and(|(major, minor)| {
+                major.len() == 1 && !minor.is_empty() && major.bytes().chain(minor.bytes()).all(|c| c.is_ascii_digit())
+            }) => version = v,
             "standalone" if matches!(v.as_str(), "yes" | "no") => standalone = Some(v),
             "encoding" => {
                 if v.eq_ignore_ascii_case("utf-8") {
@@ -125,20 +182,13 @@ fn parse_declaration(text: &str) -> Result<(XmlDecl, &str), Fallback> {
                     // then Ruby's `Encoding.find` raises `ArgumentError` on `to_s`.
                     ruby_encoding_err = Some(format!("unknown encoding name - {v}"));
                     encoding = Some(v);
-                } else if (v.eq_ignore_ascii_case("us-ascii")
-                    || v.eq_ignore_ascii_case("ascii")
-                    || v.eq_ignore_ascii_case("iso-8859-1"))
-                    && rest.is_ascii()
-                {
+                } else if ["us-ascii", "ascii", "iso-8859-1", "utf-16", "utf-16le", "utf-16be"].iter().any(|enc| v.eq_ignore_ascii_case(enc)) {
                     encoding = Some(v);
-                } else if v.eq_ignore_ascii_case("utf_8") {
-                    // libxml2 rejects the unknown encoding name and leaves `doc.encoding = nil`.
-                    encoding = None;
-                } else {
-                    return Err(Fallback("grade_passback XML declaration Nokogiri handles"));
+                } else if ["iso-", "windows-", "cp", "shift", "euc", "gb", "big5", "koi8", "utf-32"].iter().any(|prefix| v.to_ascii_lowercase().starts_with(prefix)) {
+                    return Err(Fallback("grade_passback XML needs another libxml2 encoding"));
                 }
             }
-            _ => return Err(Fallback("grade_passback XML declaration Nokogiri handles")),
+            _ => break,
         }
     }
     Ok((XmlDecl { version, encoding, standalone, ruby_encoding_err }, rest))
@@ -220,18 +270,6 @@ impl<'a> Pox<'a> {
         }
         out.push_str("?>\n");
         let Some(doc) = &self.doc else { return Ok(Ok(out)) };
-        if self.cdata {
-            return Err(Fallback("grade_passback error report of a CDATA body"));
-        }
-        let root = doc.root_element();
-        // namespace declarations only on the root, each URI under one prefix
-        let decls: Vec<_> = root.namespaces().collect();
-        let declared = self.text.matches("xmlns").count();
-        if declared != decls.len()
-            || decls.iter().enumerate().any(|(i, a)| decls[..i].iter().any(|b| b.uri() == a.uri()))
-        {
-            return Err(Fallback("grade_passback error report of nested namespaces"));
-        }
         let raw = self.encoding.is_some();
         for n in doc.root().children() {
             match n.node_type() {
@@ -245,29 +283,48 @@ impl<'a> Pox<'a> {
     }
 }
 
-fn prefixed(n: Node, ns: Option<&str>, local: &str) -> Result<String, Fallback> {
-    match ns {
-        None => Ok(local.to_string()),
-        Some(uri) => match n.lookup_prefix(uri) {
-            Some(p) => Ok(format!("{p}:{local}")),
-            None if n.default_namespace() == Some(uri) => Ok(local.to_string()),
-            None => Err(Fallback("grade_passback error report namespace prefix")),
-        },
+/// roxmltree coalesces adjacent text and CDATA. Read the boundaries
+/// from the source to keep the CDATA delimiters in the error report.
+fn dump_text(out: &mut String, n: Node, raw: bool) -> Result<(), Fallback> {
+    let source = n.document().input_text();
+    let end = n.next_sibling().map(|next| next.range().start).unwrap_or_else(|| {
+        let parent = n.parent().expect("text node has a parent").range();
+        source[parent.clone()].rfind("</").map_or(parent.end, |i| parent.start + i)
+    });
+    let mut rest = &source[n.range().start..end];
+    if !rest.contains("<![CDATA[") {
+        escape(out, n.text().unwrap_or_default(), false, raw);
+        return Ok(());
     }
+    loop {
+        let (text, cdata) = rest.split_once("<![CDATA[").map_or((rest, None), |(t, c)| (t, Some(c)));
+        if !text.is_empty() {
+            let wrapped = format!("<t>{text}</t>");
+            let segment = Document::parse(&wrapped).map_err(|_| Fallback("grade_passback XML Nokogiri recovers from"))?;
+            escape(out, segment.root_element().text().unwrap_or_default(), false, raw);
+        }
+        let Some(cdata) = cdata else { break };
+        let (value, after) = cdata.split_once("]]>").expect("parsed CDATA is closed");
+        out.push_str("<![CDATA[");
+        out.push_str(&value.replace("\r\n", "\n").replace('\r', "\n"));
+        out.push_str("]]>");
+        rest = after;
+    }
+    Ok(())
 }
 
 /// `xmlNodeDumpOutput`: children are indented only while no ancestor-or-self
 /// has a text child.
 fn dump(out: &mut String, n: Node, format: bool, depth: usize, raw: bool) -> Result<(), Fallback> {
     match n.node_type() {
-        NodeType::Text => escape(out, n.text().unwrap_or(""), false, raw),
+        NodeType::Text => dump_text(out, n, raw)?,
         NodeType::Comment => {
             out.push_str("<!--");
             out.push_str(n.text().unwrap_or(""));
             out.push_str("-->");
         }
         NodeType::PI => {
-            let pi = n.pi().ok_or(Fallback("grade_passback PI"))?;
+            let pi = n.pi().expect("processing instruction");
             out.push_str("<?");
             out.push_str(pi.target);
             if let Some(v) = pi.value {
@@ -277,11 +334,13 @@ fn dump(out: &mut String, n: Node, format: bool, depth: usize, raw: bool) -> Res
             out.push_str("?>");
         }
         NodeType::Element => {
-            let name = prefixed(n, n.tag_name().namespace(), n.tag_name().name())?;
+            // The same URI can be bound to multiple prefixes in scope.
+            let source = n.document().input_text();
+            let name = source[n.range()][1..].split([' ', '\n', '\r', '\t', '>', '/']).next().unwrap_or_default();
             out.push('<');
-            out.push_str(&name);
-            if n.parent_element().is_none() {
-                for ns in n.namespaces() {
+            out.push_str(name);
+            for ns in n.namespaces() {
+                if n.parent_element().is_none_or(|p| p.lookup_namespace_uri(ns.name()) != Some(ns.uri())) {
                     match ns.name() {
                         Some(p) => out.push_str(&format!(" xmlns:{p}=\"")),
                         None => out.push_str(" xmlns=\""),
@@ -292,7 +351,7 @@ fn dump(out: &mut String, n: Node, format: bool, depth: usize, raw: bool) -> Res
             }
             for a in n.attributes() {
                 out.push(' ');
-                out.push_str(&prefixed(n, a.namespace(), a.name())?);
+                out.push_str(&source[a.range_qname()]);
                 out.push_str("=\"");
                 escape(out, a.value(), true, raw);
                 out.push('"');
@@ -315,7 +374,7 @@ fn dump(out: &mut String, n: Node, format: bool, depth: usize, raw: bool) -> Res
                 out.push_str(&"  ".repeat(depth));
             }
             out.push_str("</");
-            out.push_str(&name);
+            out.push_str(name);
             out.push('>');
         }
         NodeType::Root => {}
@@ -430,35 +489,38 @@ mod tests {
     fn serializes_like_libxml2() {
         let decl = "<?xml version = \"1.0\" encoding = \"UTF-8\"?>\n<imsx_POXEnvelopeRequest xmlns = \"http://x\">\n  <a b='1' c=\"&quot;&lt;\">t&amp;&gt;&#233;é&#13;</a>\n  <e></e><f/><!-- c -->\n</imsx_POXEnvelopeRequest>\n";
         assert_eq!(
-            parse(decl.as_bytes()).unwrap().to_s().unwrap().unwrap(),
+            parse(decl, &mut String::new()).unwrap().to_s().unwrap().unwrap(),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<imsx_POXEnvelopeRequest xmlns=\"http://x\">\n  <a b=\"1\" c=\"&quot;&lt;\">t&amp;&gt;éé&#13;</a>\n  <e/><f/><!-- c -->\n</imsx_POXEnvelopeRequest>\n"
         );
+        let nested = "<r xmlns:p=\"x\"><p:a xmlns:q=\"x\" q:z=\"1\">x&amp;<![CDATA[<y>]]>z</p:a></r>";
+        assert_eq!(parse(nested, &mut String::new()).unwrap().to_s().unwrap().unwrap(),
+            "<?xml version=\"1.0\"?>\n<r xmlns:p=\"x\">\n  <p:a xmlns:q=\"x\" q:z=\"1\">x&amp;<![CDATA[<y>]]>z</p:a>\n</r>\n");
         let nodecl = "<imsx_POXEnvelopeRequest xmlns = \"http://x\"><a>é\r\n</a></imsx_POXEnvelopeRequest>";
         assert_eq!(
-            parse(nodecl.as_bytes()).unwrap().to_s().unwrap().unwrap(),
+            parse(nodecl, &mut String::new()).unwrap().to_s().unwrap().unwrap(),
             "<?xml version=\"1.0\"?>\n<imsx_POXEnvelopeRequest xmlns=\"http://x\">\n  <a>&#xE9;\n</a>\n</imsx_POXEnvelopeRequest>\n"
         );
         let pi = "<?xml version=\"1.0\"?>\n<!-- top --><r xmlns:p=\"u\" p:q=\"1\"><p:s>x</p:s>\t</r>\n<!-- after -->";
         assert_eq!(
-            parse(pi.as_bytes()).unwrap().to_s().unwrap().unwrap(),
+            parse(pi, &mut String::new()).unwrap().to_s().unwrap().unwrap(),
             "<?xml version=\"1.0\"?>\n<!-- top -->\n<r xmlns:p=\"u\" p:q=\"1\"><p:s>x</p:s>\t</r>\n<!-- after -->\n"
         );
         let attrs = "<r a=\"x\ny\tz&#10;\" b='\"'>></r>";
-        assert_eq!(parse(attrs.as_bytes()).unwrap().to_s().unwrap().unwrap(), "<?xml version=\"1.0\"?>\n<r a=\"x y z&#10;\" b=\"&quot;\">&gt;</r>\n");
-        assert_eq!(parse(b"").unwrap().to_s().unwrap().unwrap(), "<?xml version=\"1.0\"?>\n");
+        assert_eq!(parse(attrs, &mut String::new()).unwrap().to_s().unwrap().unwrap(), "<?xml version=\"1.0\"?>\n<r a=\"x y z&#10;\" b=\"&quot;\">&gt;</r>\n");
+        assert_eq!(parse("", &mut String::new()).unwrap().to_s().unwrap().unwrap(), "<?xml version=\"1.0\"?>\n");
         let unknown = "<imsx_POXEnvelopeRequest xmlns = \"http://www.imsglobal.org/services/ltiv1p1/xsd/imsoms_v1p0\"></imsx_POXEnvelopeRequest>";
         assert_eq!(
-            parse(unknown.as_bytes()).unwrap().to_s().unwrap().unwrap(),
+            parse(unknown, &mut String::new()).unwrap().to_s().unwrap().unwrap(),
             "<?xml version=\"1.0\"?>\n<imsx_POXEnvelopeRequest xmlns=\"http://www.imsglobal.org/services/ltiv1p1/xsd/imsoms_v1p0\"/>\n"
         );
         let bad_enc = "<?xml version=\"1.0\" encoding=\"utf8\"?><r/>";
         assert_eq!(
-            parse(bad_enc.as_bytes()).unwrap().to_s().unwrap(),
+            parse(bad_enc, &mut String::new()).unwrap().to_s().unwrap(),
             Err("unknown encoding name - utf8".to_string())
         );
         let standalone = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><r/>";
         assert_eq!(
-            parse(standalone.as_bytes()).unwrap().to_s().unwrap().unwrap(),
+            parse(standalone, &mut String::new()).unwrap().to_s().unwrap().unwrap(),
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<r/>\n"
         );
     }
@@ -466,7 +528,7 @@ mod tests {
     #[test]
     fn selects_like_nokogiri() {
         let ns = "xmlns=\"http://www.imsglobal.org/services/ltiv1p1/xsd/imsoms_v1p0\"";
-        let first = |x: &str| parse(x.as_bytes()).unwrap().first_body_child_name();
+        let first = |x: &str| parse(x, &mut String::new()).unwrap().first_body_child_name();
         assert_eq!(first(&format!("<r {ns}><imsx_POXBody>\n <fooRequest><x/></fooRequest><bar/></imsx_POXBody></r>")).as_deref(), Some("fooRequest"));
         assert_eq!(first(&format!("<r {ns}><imsx_POXBody><p:fooRequest xmlns:p='u'/><barRequest/></imsx_POXBody></r>")).as_deref(), Some("fooRequest"));
         assert_eq!(first(&format!("<r {ns}><a><imsx_POXBody>text<b>x</b></imsx_POXBody></a></r>")).as_deref(), Some("b"));
@@ -475,7 +537,8 @@ mod tests {
         assert_eq!(first("<p:r xmlns:p='http://www.imsglobal.org/services/ltiv1p1/xsd/imsoms_v1p0'><p:imsx_POXBody><p:fooRequest/></p:imsx_POXBody></p:r>"), None);
         assert_eq!(first("<r><imsx_POXBody xmlns='http://q'><fooRequest/></imsx_POXBody></r>"), None);
         let body = format!("<r {ns}><imsx_POXBody><fooRequest><x>a<y>b</y></x></fooRequest></imsx_POXBody></r>");
-        let p = parse(body.as_bytes()).unwrap();
+        let mut scratch = String::new();
+        let p = parse(&body, &mut scratch).unwrap();
         assert_eq!(p.content("imsx_POXBody fooRequest > x").as_deref(), Some("ab"));
         assert_eq!(p.content("imsx_POXBody > x"), None);
     }

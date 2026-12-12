@@ -190,6 +190,14 @@ pub(super) async fn plan_tool_destroy(
     e: &Env<'_>,
     tool: &db::ExternalToolRow,
 ) -> Result<Result<ToolDestroy, reg_services::Invalid>, Fallback> {
+    let plan = prepare_tool_destroy(tool)?;
+    if plan.is_ok() {
+        super::context_controls::nav_cache_ok(e, &[tool.id]).await?;
+    }
+    Ok(plan)
+}
+
+pub(super) fn prepare_tool_destroy(tool: &db::ExternalToolRow) -> Result<Result<ToolDestroy, reg_services::Invalid>, Fallback> {
     let ctx_type = tool.context_type.clone().unwrap_or_default();
     let ctx_id = tool.context_id.unwrap_or_default();
     let mut settings = parse_settings(tool.settings.as_deref())?;
@@ -262,7 +270,6 @@ pub(super) async fn plan_tool_destroy(
         favorite,
         settings: serialized,
     });
-    super::context_controls::nav_cache_ok(e, &[tool.id]).await?;
     // `add_identity_hash`: only when an identity field (the state) changed
     let raw_hash = (tool.workflow_state != "deleted" || changed).then(|| {
         calculate_identity_hash(
@@ -292,6 +299,7 @@ pub(super) async fn plan_tool_destroy(
 /// (`update_all`, no `updated_at`), the placement sync and the `save!`.
 pub(super) async fn write_tool_destroy(tx: &mut canvas_db::PgConnection, d: &ToolDestroy, now: chrono::NaiveDateTime) -> Result<(), canvas_db::Error> {
     rows::delete_deployment_controls(&mut *tx, d.id).await?;
+    db::destroy_tool_dependents(tx, d.id, now).await?;
     db::sync_tool_placements(&mut *tx, d.id, &d.placements).await?;
     if let Some(defaults) = &d.normalized {
         rows::write_tool_defaults(&mut *tx, d.id, defaults, now).await?;

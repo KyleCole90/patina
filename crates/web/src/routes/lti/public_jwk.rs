@@ -98,7 +98,8 @@ async fn update_action(call: &ServiceCall) -> Result<Response, Fallback> {
     let old = Attrs::of(&key)?;
     let jwk_url = key.public_jwk_url.as_deref().filter(|u| !blank(u));
     let mut error = |field, msg: String| rec_errs.push((Some(field), msg.clone(), msg));
-    let errors = old.validate_for_save()?.err().unwrap_or_default();
+    let mut validated = old.clone();
+    let errors = validated.validate_for_save()?.err().unwrap_or_default();
     for (field, message, _) in errors.iter().filter(|(f, _, _)| *f == "scopes") {
         error(*field, message.clone());
     }
@@ -139,7 +140,7 @@ async fn update_action(call: &ServiceCall) -> Result<Response, Fallback> {
     if !rec_errs.is_empty() {
         return Ok(super::ags_writes::record_invalid_owned(&rec_errs));
     }
-    let saved = old.clone().saved(jwk.is_some() || jwk_url.is_some(), Some(&old))?;
+    let saved = validated.saved(jwk.is_some() || jwk_url.is_some(), Some(&old));
     let site_admin = crate::site_admin::id_at(&call.app, call.now_naive()).await?;
     // `changed?`: jsonb compares as values
     let stored: Option<Value> = match &key.public_jwk {

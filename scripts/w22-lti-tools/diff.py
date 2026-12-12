@@ -10,10 +10,7 @@ sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.dirname(_HERE))
 import gate_db
 import cases as C
-try:
-    from served import served_by
-except Exception:
-    served_by = None
+from served import served_by, rust_served
 
 SEED_DAY = time.strftime('%Y-%m-%d', time.gmtime())
 caseset, RAILS, RUST, SEED_CMD, DB, RAILS_C = sys.argv[1:7]
@@ -26,7 +23,7 @@ HEADERS = [
 
 def seed():
     global RAILS, RUST
-    out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=subprocess.DEVNULL)
+    out = subprocess.check_output(SEED_CMD, shell=True, text=True)
     s = json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
     same = RAILS == RUST
     subprocess.run(["docker", "restart", RAILS_C], stdout=subprocess.DEVNULL, check=True)
@@ -145,9 +142,19 @@ def norm_files_contexts(b):
 
 UUID4 = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}')
 
+def advantage_claims(match):
+    # Compare the header and claims. The random jti also changes the signature.
+    def decode(part):
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    header, payload, signature = match.groups()
+    assert signature
+    return '"access_token":' + json.dumps([decode(header), decode(payload)], sort_keys=True)
+
+
 def norm(b):
     if b is None:
         return None
+    b = re.sub(r'"access_token":"([\w-]+)\.([\w-]+)\.([\w-]+)"', advantage_claims, b)
     b = norm_files_contexts(b)
     b = re.sub(r'sf_verifier=([A-Za-z0-9._~+/-]+)', norm_jwt_match, b)
     b = re.sub(r'(csrf|nonce|request_id|session_id|authenticity_token|page_view_id)(\\?"?\s*[:=]?\s*\\?"?)[A-Za-z0-9._~+/=%-]{5,}', r'\1 U', b)
@@ -214,7 +221,9 @@ def compare(name, a, b, a2=None):
     selfdiff = ""
     if a2 is not None and (a2[0], norm(a2[2]), norm(a2[1].get("location"))) != (a[0], x, norm(a[1].get("location"))):
         selfdiff = " (rails differs from itself)"
-    who_served = f" ({served_by(b[1])})" if served_by else ""
+    if RAILS != RUST and not rust_served(b[1]):
+        probs.append("not served by Rust")
+    who_served = f" ({served_by(b[1])})"
     print(("SAME " if not probs else "DIFF ") + name + f" [{a[0]} {a[1].get('location', '')}]{who_served}{json_order_note}" + selfdiff, flush=True)
     for p in probs:
         print("   " + p, flush=True)
@@ -251,6 +260,9 @@ def masked(cols, lines, table=""):
             i = names.index("data")
             if i < len(f):
                 f[i] = re.sub(r'(hostname|pid|request_id|session_id|REMOTE_ADDR|hash|lti_id): [^\\]*', r'\1: M', f[i])
+        # A failed developer key INSERT includes the random API key in PG DETAIL.
+        if table == "error_reports":
+            f = [re.sub(r"(Failing row contains \(\d+, )[A-Za-z0-9]{64},", r"\1KEY,", value) for value in f]
         out.append(UUID4.sub("UUID4", "\t".join(f)))
     return sorted(out)
 
@@ -311,6 +323,11 @@ def full_diff(ta, tb):
     return probs
 
 ok = total = 0
+# Start from empty public tables, preserving the slot's schema and shards.
+# The seed can then skip TRUNCATE ... CASCADE under concurrent spec loads.
+if not re.fullmatch(r"canvas_test_[0-9]+", DB):
+    raise ValueError("expected an isolated test slot")
+restore_db("")
 s = seed()
 initial_cases = C.SETS[caseset](s)
 if os.environ.get("ONLY"):

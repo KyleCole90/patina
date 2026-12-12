@@ -1,8 +1,7 @@
 //! `Lti::IMS::AssetProcessorEulaController`: a tool's EULA acceptances.
 //! `validate_tool_id` and the `lti_asset_processor` flag run before the
-//! token checks; the context is the tool's own. `update_tool_eula` falls
-//! back: `tool.update!` runs the tool's save callbacks (defaults, identity
-//! hash, context touch, caches).
+//! token checks; the context is the tool's own. `update_tool_eula` runs
+//! the tool's save callbacks before returning the new requirement.
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
@@ -75,18 +74,39 @@ async fn update_deployment_action(call: &ServiceCall, raw_tool_id: &str) -> Resu
         }
         Some(p) => p.ar_bool().unwrap_or(true),
     };
-    let blank = |s: &Option<String>| s.as_deref().is_some_and(|s| s.trim().is_empty());
-    if blank(&t.tool.url) || blank(&t.tool.domain) {
-        return Err(Fallback("EULA tool update infer_defaults"));
-    }
+    use super::settings::{ALL_PLACEMENTS, calculate_identity_hash, dump_settings, parse_settings};
+    use canvas_db::lti_rows as db;
+    let tool = &t.tool;
+    let url = tool.url.as_deref().filter(|s| !s.trim().is_empty());
+    let domain = tool.domain.as_deref().filter(|s| !s.trim().is_empty());
+    let ct = tool.context_type.as_deref().ok_or_else(|| Fallback::nil_method("root_account"))?;
+    let cid = tool.context_id.ok_or_else(|| Fallback::nil_method("root_account"))?;
+    let original = parse_settings(tool.settings.as_deref())?;
+    let mut settings = original.clone();
+    super::external_tools::normalize_and_infer_settings(&mut settings, url);
+    let identity_changed = settings != original || url != tool.url.as_deref() || domain != tool.domain.as_deref();
+    let yaml = (settings != original).then(|| dump_settings(&settings));
+    let placements: Vec<String> = ALL_PLACEMENTS.iter()
+        .filter(|&&pl| settings.get(pl).is_some_and(|v| !v.is_null() && v != false))
+        .map(|s| (*s).to_owned()).collect();
     let now = call.now_naive();
-    if rows::update_tool_eula_required(&call.pool, t.tool.id, required, now).await? {
-        if let (Some(ct), Some(cid)) = (t.tool.context_type.as_deref(), t.tool.context_id) {
-            canvas_db::lti_rows::touch_context(&call.pool, ct, cid, now)
-                .await
-                .map_err(Fallback::after_write)?;
+    let shard = call.default_shard().await?;
+    let mut tx = call.pool.begin().await?;
+    let hash = if identity_changed {
+        let hash = calculate_identity_hash(&tool.name, cid, ct, domain, url, &tool.consumer_key, &tool.shared_secret,
+            tool.description.as_deref(), &tool.workflow_state, &settings);
+        Some(if db::identity_hash_exists(&mut *tx, &hash).await? { "duplicate".to_owned() } else { hash })
+    } else {
+        None
+    };
+    db::sync_tool_placements(&mut tx, tool.id, &placements).await?;
+    if rows::update_tool_eula_required(&mut tx, tool.id, required, hash.as_deref(), yaml.as_deref(), now).await? {
+        db::touch_context(&mut *tx, ct, cid, now).await?;
+        if identity_changed {
+            super::external_tools::schedule_update(&mut tx, shard, now, tool.id).await?;
         }
     }
+    tx.commit().await.map_err(Fallback::after_write)?;
     Ok(call.json(StatusCode::OK, json!({ "eulaRequired": required })))
 }
 
@@ -109,17 +129,14 @@ async fn create_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
     };
     // `validate_user`: an active user with this LTI id in the tool context's root account
     // `find_by(lti_id:)`: the string column casts a scalar ("t"/"f" for booleans)
-    let lti_id = match require_param(call, "userId") {
-        Ok(Param::Str(s) | Param::Num(s)) => s.clone(),
-        Ok(Param::Bool(b)) => if *b { "t" } else { "f" }.to_string(),
-        Ok(_) => return Err(Fallback("EULA userId list or hash (where IN)")),
+    let ids = match require_param(call, "userId") {
+        Ok(p) => advantage::string_filter(p)?,
         Err(res) => return Ok(res),
     };
-    let lti_id = lti_id.as_str();
-    let user = rows::active_user_by_lti_id(&call.pool, lti_id).await?;
+    let user = rows::active_user_by_lti_id(&call.pool, &ids).await?;
     let shard = call.default_shard().await?;
     let global_root = shard * canvas_core::id::IDS_PER_SHARD + t.root_account_id;
-    let Some((user_id, _)) = user.filter(|(_, roots)| roots.iter().any(|r| *r == t.root_account_id || *r == global_root)) else {
+    let Some((user_id, _, lti_id)) = user.filter(|(_, roots, _)| roots.iter().any(|r| *r == t.root_account_id || *r == global_root)) else {
         return Ok(render_error(StatusCode::NOT_FOUND, "not_found", "not found"));
     };
     // `validate_timestamp`: `Time.zone.iso8601`

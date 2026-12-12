@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use canvas_core::yaml::{self, RubyValue};
+use canvas_core::yaml;
 use canvas_db::lti_rows::{self as db, ToolProxyRow, ToolSettingRow};
 use serde_json::{Map, Value, json};
 
@@ -456,29 +456,6 @@ fn decode_custom(raw: Option<&str>) -> Map<String, Value> {
     }
 }
 
-fn json_to_ruby_yaml(v: &Value) -> RubyValue {
-    match v {
-        Value::Null => RubyValue::Nil,
-        Value::Bool(b) => RubyValue::Bool(*b),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                RubyValue::Int(i)
-            } else if let Some(f) = n.as_f64() {
-                RubyValue::Float(f)
-            } else {
-                RubyValue::Nil
-            }
-        }
-        Value::String(s) => RubyValue::Str(s.clone()),
-        Value::Array(arr) => RubyValue::Array(arr.iter().map(json_to_ruby_yaml).collect()),
-        Value::Object(map) => RubyValue::Hash(
-            map.iter()
-                .map(|(k, val)| (RubyValue::Str(k.clone()), json_to_ruby_yaml(val)))
-                .collect(),
-        ),
-    }
-}
-
 // ============================================================================
 // `show` and `update`
 // ============================================================================
@@ -617,9 +594,7 @@ async fn update_action(call: ServiceCall, target: Target) -> Outcome {
         Err(res) => return Ok(res),
     };
 
-    let Ok(body_json) = serde_json::from_slice::<Value>(&call.raw_body) else {
-        return Err(Fallback("tool_setting update invalid JSON body"));
-    };
+    let body_json = super::lti_api::parse_json(&call.raw_body).map_err(crate::api::raised::before_write)?;
 
     let bubble_blank = call
         .params
@@ -638,14 +613,17 @@ async fn update_action(call: ServiceCall, target: Target) -> Outcome {
     let valid_update = if !bubble_blank {
         false
     } else if media_type == CT_FULL {
-        body_json
-            .get("@graph")
-            .and_then(Value::as_array)
-            .is_some_and(|a| a.len() == 1)
+        match &body_json["@graph"] {
+            Value::Array(a) => a.len() == 1,
+            Value::Object(h) => h.len() == 1,
+            Value::String(_) => return Err(Fallback::raised("ArgumentError", "wrong number of arguments (given 0, expected 1+)".into())),
+            other => return Err(Fallback::raised("NoMethodError", format!("undefined method 'count' for {}", super::schema::receiver(other)))),
+        }
     } else if media_type == CT_SIMPLE {
-        body_json
-            .as_object()
-            .is_some_and(|o| !o.contains_key("@graph"))
+        match &body_json {
+            Value::Object(map) => !map.contains_key("@graph"),
+            other => return Err(Fallback::raised("NoMethodError", format!("undefined method 'key?' for {}", super::schema::receiver(other)))),
+        }
     } else {
         true
     };
@@ -665,7 +643,14 @@ async fn update_action(call: ServiceCall, target: Target) -> Outcome {
             .and_then(Value::as_array)
             .and_then(|arr| arr.iter().find(|s| s.get("@type").and_then(Value::as_str) == Some(kind)))
         else {
-            return Err(Fallback("tool_setting update @graph type mismatch"));
+            let first = &body_json["@graph"][0];
+            if body_json["@graph"].is_object() || first.is_array() || first.is_i64() {
+                return Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()));
+            }
+            if !first.is_object() && !first.is_string() {
+                return Err(Fallback::raised("NoMethodError", format!("undefined method '[]' for {}", super::schema::receiver(first))));
+            }
+            return Err(Fallback::nil_method("[]"));
         };
         found.get("custom").cloned().unwrap_or(Value::Null)
     } else {
@@ -675,7 +660,7 @@ async fn update_action(call: ServiceCall, target: Target) -> Outcome {
     let custom_yaml = if custom_val.is_null() {
         None
     } else {
-        Some(yaml::encode_ruby(&json_to_ruby_yaml(&custom_val)))
+        Some(yaml::encode_ruby(&super::lti_api::ruby_json(&custom_val)))
     };
 
     db::update_tool_setting_custom(&call.pool, ts.id, custom_yaml.as_deref(), call.now_naive())
@@ -684,7 +669,7 @@ async fn update_action(call: ServiceCall, target: Target) -> Outcome {
     let mut res = StatusCode::OK.into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
+        HeaderValue::from_static("application/json"),
     );
     Ok(res)
 }

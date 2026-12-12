@@ -37,6 +37,7 @@ struct Checked {
     /// the tool context's `lti_context_id`, if saved
     context_opaque: Option<String>,
     account_id: i64,
+    course_id: Option<i64>,
     root_account_id: i64,
 }
 
@@ -48,9 +49,10 @@ async fn check(call: &ServiceCall, raw_tool_id: &str) -> Result<Result<Checked, 
         Ok(k) => k,
         Err(res) => return Ok(Err(res)),
     };
-    // a missing tool renders 404, then raises on `nil.context`
+    // a missing tool renders 404, then calls `context` on the rendered string
     let Some(t) = advantage::tool_context(call, raw_tool_id).await? else {
-        return Err(Fallback("PNS tool not found"));
+        let _ = call.rendered.set(super::ims_services::Rendered::NotFound);
+        return Err(Fallback::raised("NoMethodError", "undefined method 'context' for an instance of String".into()));
     };
     if let Some(res) = advantage::verify_tool_context(call, &key, &t).await? {
         return Ok(Err(res));
@@ -58,7 +60,7 @@ async fn check(call: &ServiceCall, raw_tool_id: &str) -> Result<Result<Checked, 
     if t.tool.developer_key_id != Some(key.key.id) {
         return Ok(Err(render_error(StatusCode::FORBIDDEN, "forbidden", "permission denied")));
     }
-    Ok(Ok(Checked { key, tool: t.tool, context_opaque: t.lti_context_id, account_id: t.account_id, root_account_id: t.root_account_id }))
+    Ok(Ok(Checked { key, tool: t.tool, context_opaque: t.lti_context_id, account_id: t.account_id, course_id: t.course_id, root_account_id: t.root_account_id }))
 }
 
 fn handler_json(notice_type: &str, url: &str, max_batch_size: Option<i32>) -> Value {
@@ -89,17 +91,18 @@ async fn index_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response,
     let context_opaque = match c.context_opaque {
         Some(id) => id,
         None => {
-            let (Some(kind), Some(id)) = (c.tool.context_type.as_deref(), c.tool.context_id) else {
-                return Err(Fallback("PNS tool without a context"));
+            let (kind, id) = match c.course_id {
+                Some(id) => ("course", id),
+                None => ("account", c.account_id),
             };
             let shard = canvas_db::default_shard_id(&call.pool).await?;
             let key = call.app.encryption_keys.current();
-            let opaque = hmac_sha1_hex(&format!("{}_{}", kind.to_ascii_lowercase(), shard * IDS_PER_SHARD + id), key);
+            let opaque = hmac_sha1_hex(&format!("{}_{}", kind, shard * IDS_PER_SHARD + id), key);
             let now = call.clock.now_naive();
-            match kind {
-                "Course" => db::set_course_lti_context_id(&call.pool, id, &opaque, now).await?,
-                "Account" => db::set_account_lti_context_id(&call.pool, id, &opaque, now).await?,
-                _ => return Err(Fallback("PNS tool context type")),
+            if c.course_id.is_some() {
+                db::set_course_lti_context_id(&call.pool, id, &opaque, now).await?;
+            } else {
+                db::set_account_lti_context_id(&call.pool, id, &opaque, now).await?;
             }
             opaque
         }
@@ -166,8 +169,8 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
         None | Some(Param::Null | Param::Bool(false)) => None,
         Some(Param::Str(s)) => Some(s.clone()),
         Some(Param::Bool(true)) => Some("t".to_string()),
-        Some(Param::Num(n)) if n.bytes().all(|b| b.is_ascii_digit() || b == b'-') => Some(n.clone()),
-        Some(_) => return Err(Fallback("PNS handler that is a list, hash or float")),
+        Some(p) if p.blank() => None,
+        Some(p) => Some(p.ruby_to_s()),
     };
     let bad_request = |m: &str| render_error(StatusCode::BAD_REQUEST, "bad_request", m);
     let Some(handler) = handler else {
@@ -186,33 +189,20 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
     }
     // write-safety-reset: the delete branch above returns
     if notice_type == HELLO_WORLD {
-        let ds = crate::dynamic_settings::find(Some("notification_service")).tree("private");
-        let has_q = ds
-            .get_failsafe(Some(&call.pool), call.app.test_mode, "notification_service_queue_name")
-            .await
-            .is_some_and(|v| !v.is_empty())
-            || ds
-                .get_failsafe(Some(&call.pool), call.app.test_mode, "notification_service_priority_queue_name")
-                .await
-                .is_some_and(|v| !v.is_empty());
-        if has_q {
-            return Err(Fallback("PNS hello world subscription (sends a notice)"));
-        }
+        ensure_delivery_available(&call.pool, call.app.test_mode).await?;
     }
     let mut errs: Vec<&'static str> = Vec::new();
-    let max_batch_size: Option<i32> = match call.params.value("max_batch_size") {
+    let max_batch_size = match call.params.value("max_batch_size") {
         None | Some(Param::Null) => None,
         Some(Param::Str(s)) if s.trim().is_empty() => None,
         Some(Param::Str(s) | Param::Num(s)) => {
             let t = s.trim();
-            if let Ok(n) = t.parse::<i64>() {
+            if let Ok(n) = t.parse::<i128>() {
                 if n < 10 {
                     errs.push("Max batch size must be greater than or equal to 10");
                     None
-                } else if n <= i64::from(i32::MAX) {
-                    Some(n as i32)
                 } else {
-                    return Err(Fallback("PNS max_batch_size overflow"));
+                    Some(n)
                 }
             } else if t.parse::<f64>().is_ok_and(|f| f.is_finite()) {
                 errs.push("Max batch size must be an integer");
@@ -254,6 +244,20 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
         return Ok(bad_request(&format!("Validation failed: {}", errs.join(", "))));
     }
     rows::delete_notice_handlers(&call.pool, c.tool.id, &notice_type, now).await?;
-    rows::insert_notice_handler(&call.pool, c.tool.id, c.account_id, c.root_account_id, &notice_type, &handler, max_batch_size, now).await?;
+    // The old handler has already been deleted when the INSERT casts its integer.
+    let max_batch_size = max_batch_size.map(crate::api::raised::int4).transpose().map_err(Fallback::after_write)?;
+    rows::insert_notice_handler(&call.pool, c.tool.id, c.account_id, c.root_account_id, &notice_type, &handler, max_batch_size, now).await.map_err(Fallback::after_write)?;
     Ok(call.json(StatusCode::OK, handler_json(&notice_type, &handler, max_batch_size)))
+}
+
+/// Services::NotificationService.process returns immediately without a
+/// queue. A configured deployment needs the external SQS delivery client.
+pub(super) async fn ensure_delivery_available(pool: &canvas_db::PgPool, test_mode: bool) -> Result<(), Fallback> {
+    let ds = crate::dynamic_settings::find(Some("notification_service")).tree("private");
+    for key in ["notification_service_queue_name", "notification_service_priority_queue_name"] {
+        if ds.get_failsafe(Some(pool), test_mode, key).await.is_some_and(|v| !v.is_empty()) {
+            return Err(Fallback("PNS delivery via notification service queue"));
+        }
+    }
+    Ok(())
 }

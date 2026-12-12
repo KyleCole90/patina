@@ -183,3 +183,39 @@ pub(crate) async fn associated_1_1_tool(
         Match::Ambiguous => Err(Fallback("associated 1.1 tool ambiguous")),
     }
 }
+
+pub(super) async fn assignment_tool(
+    pool: &canvas_db::PgPool,
+    course: &db::CourseRow,
+    url: &str,
+) -> Result<Option<Box<ExternalToolRow>>, Fallback> {
+    let contexts = course_contexts(pool, course.id, course.account_id).await?;
+    let mut ranked = potential_matching_tools(pool, &contexts, false, None, None).await?;
+    ranked.retain(|r| !matches!(r.tool.workflow_state.as_str(), "deleted" | "disabled"));
+    match find_matching_tool(url, &ranked) {
+        Match::Tool(found) => Ok(Some(found)),
+        Match::None => Ok(None),
+        Match::Ambiguous => Err(Fallback("LTI assignment tool lookup ambiguous")),
+    }
+}
+
+/// Whether `Lti::ToolFinder.from_content_tag(tag, assignment)` returns the service tool.
+pub(super) async fn linked_to(
+    pool: &canvas_db::PgPool,
+    tag: Option<&db::ContentTagRow>,
+    course: &db::CourseRow,
+    tool: &ExternalToolRow,
+) -> Result<bool, Fallback> {
+    let linked_ok = match tag {
+        Some(tag) if tag.content_type.as_deref() == Some("ContextExternalTool") && tag.content_id == Some(tool.id) => true,
+        Some(tag) if tag.content_type.as_deref() == Some("ContextExternalTool") => {
+            if let Some(url) = tag.url.as_deref().filter(|u| !u.is_empty()) {
+                assignment_tool(pool, course, url).await?.is_some_and(|found| found.id == tool.id)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    Ok(linked_ok)
+}

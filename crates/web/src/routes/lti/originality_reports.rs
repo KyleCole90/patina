@@ -362,13 +362,17 @@ fn yaml_to_naive_utc(v: &Yaml) -> Option<NaiveDateTime> {
         Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => {
             yaml_map_get(ivars, "utc").and_then(yaml_to_naive_utc)
         }
-        Yaml::Str(s) => chrono::DateTime::parse_from_rfc3339(s)
-            .map(|dt| dt.naive_utc())
-            .ok()
-            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.fZ").ok())
-            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").ok()),
+        Yaml::Str(s) => crate::time_parse::db_cast(s).ok().flatten(),
         _ => None,
     }
+}
+
+pub(super) fn version_submitted_at(entries: &[(Yaml, Yaml)]) -> Option<NaiveDateTime> {
+    if matches!(yaml_map_get(entries, "submission_type"), None | Some(Yaml::Nil | Yaml::Bool(false))) {
+        return None;
+    }
+    yaml_map_get(entries, "submitted_at").and_then(yaml_to_naive_utc)
+        .or_else(|| yaml_map_get(entries, "updated_at").and_then(yaml_to_naive_utc))
 }
 
 async fn find_submission_version_time(
@@ -391,19 +395,16 @@ async fn find_submission_version_time(
             _ => false,
         };
         if att_matches {
-            return match yaml_map_get(entries, "submitted_at") {
-                None | Some(Yaml::Nil) => Ok(Some(None)),
-                Some(val) => match yaml_to_naive_utc(val) {
-                    Some(ndt) => Ok(Some(Some(ndt))),
-                    None => Err(Fallback("originality_report version without submitted_at")),
-                },
-            };
+            // Submission#submitted_at fills a missing or uncastable
+            // version timestamp from updated_at when there was a submission.
+            let submitted = version_submitted_at(entries);
+            return Ok(Some(submitted));
         }
     }
     Ok(None)
 }
 
-async fn tool_proxy_associated_with_assignment(
+pub(super) async fn tool_proxy_associated_with_assignment(
     pool: &canvas_db::PgPool,
     tp: &ToolProxyRow,
     assignment: &AssignmentLookupRow,

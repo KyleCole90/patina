@@ -134,11 +134,22 @@ pub(super) async fn serialize(
     Ok(Value::Object(h))
 }
 
-/// Whether [`merge_extensions`] merges `raw` rather than raising. A paged
-/// index sets its `Link` header before it serializes, so its `TypeError`
-/// 500 carries one, which a raise from Rust can't: those fall back.
-pub(super) fn extensions_merge(raw: Option<&str>) -> bool {
-    matches!(raw.map(serde_json::from_str::<Value>), Some(Ok(Value::Object(_))))
+/// GradebookServices#verify_line_item_in_context runs on every member action.
+pub(super) fn verify_link(call: &ServiceCall, li: &LineItem) -> Result<Option<Response>, Fallback> {
+    let Some(rl) = call.params.value("resourceLinkId").filter(|p| !p.blank() && **p != Param::Bool(false)) else {
+        return Ok(None);
+    };
+    if li.lti_resource_link_id.is_none() {
+        return Err(Fallback::nil_method("resource_link_uuid"));
+    }
+    if matches!(rl, Param::Str(s) if Some(s) == li.resource_link_uuid.as_ref()) {
+        return Ok(None);
+    }
+    Ok(Some(render_error(
+        StatusCode::PRECONDITION_FAILED,
+        "precondition_failed",
+        "The specified LTI link ID is not associated with the line item.",
+    )))
 }
 
 /// `hash.merge(record.extensions)` on the jsonb column: anything but an
@@ -180,14 +191,10 @@ async fn index_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Re
         return Ok(res);
     }
     let zone = service_zone(call, adv.course.root_account_id).await?;
-    let text = |k: &str| match call.params.value(k) {
-        None => Ok(None),
-        Some(Param::Str(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(Fallback("AGS line items non-string filter")),
-    };
-    // `rlid.present?`; `tag` and `resource_id` only drop nil
-    let rlid = text("resource_link_id")?.filter(|s| !s.trim().is_empty());
-    let (tag, resource_id) = (text("tag")?, text("resource_id")?);
+    // `rlid.present?`; `tag` and `resource_id` only drop nil.
+    let filter = |k: &str| call.params.value(k).filter(|p| **p != Param::Null).map(advantage::string_filter).transpose();
+    let rlid = call.params.value("resource_link_id").filter(|p| !p.blank()).map(advantage::string_filter).transpose()?;
+    let (tag, resource_id) = (filter("tag")?, filter("resource_id")?);
     let items = rows::index(&call.pool, adv.course.id, adv.dk_global, rlid.as_deref(), tag.as_deref(), resource_id.as_deref()).await?;
     // `pagination_args`: `limit` overrides `per_page`, unclamped (0 returns `[]` with `per_page=0` Link)
     let Some(mut page) = Page::from_params(&call.params, items.len()) else {
@@ -204,15 +211,13 @@ async fn index_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Re
         page.per_page = n;
     }
     let launch = include_launch_url(call);
-    if page.slice(&items).iter().any(|li| !extensions_merge(li.extensions.as_deref())) {
-        return Err(Fallback("AGS index page with extensions that aren't a hash (500 with a Link header)"));
-    }
+    let link = page.link_header(&base, &call.params);
+    let _ = call.rendered.set(super::ims_services::Rendered::Link(link.clone()));
     let mut out = Vec::new();
     for li in page.slice(&items) {
         out.push(serialize(call, li, host, raw_course_id, launch, &zone).await?);
     }
     let res = json_with(StatusCode::OK, &Value::Array(out), CONTAINER_MIME_TYPE);
-    let link = page.link_header(&base, &call.params);
     Ok(crate::api::with_link(res, &link))
 }
 
@@ -244,14 +249,8 @@ async fn show_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, host
     if li.assignment_context_id != crate::api::paginate::ruby_to_i(raw_course_id) {
         return Ok(not_found());
     }
-    if let Some(rl) = call.params.get("resourceLinkId").filter(|s| !s.trim().is_empty())
-        && li.resource_link_uuid.as_deref() != Some(rl)
-    {
-        return Ok(render_error(
-            StatusCode::PRECONDITION_FAILED,
-            "precondition_failed",
-            "The specified LTI link ID is not associated with the line item.",
-        ));
+    if let Some(res) = super::ags_line_items::verify_link(call, &li)? {
+        return Ok(res);
     }
     if li.assignment_workflow_state == "deleted" {
         let mut res = axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND);

@@ -1,21 +1,12 @@
 //! `params[:developer_key]` (form or JSON body), `developer_key_params`'s
 //! permit list, and what assigning it does to a `DeveloperKey` before save:
 //! the attribute casts and setters, `before_validation` and `before_save`
-//! callbacks, and the validations. Anything Rails would turn into a
-//! validation error or a database error is a [`Fallback`].
+//! callbacks, and the validations.
 
 use canvas_db::dev_keys_store::{Fields, Key};
 use super::scopes;
 use crate::api::{Call, Fallback, Param};
-
-/// A permitted value as Rails holds it in `params`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Input {
-    Null,
-    Bool(bool),
-    Str(String),
-    List(Vec<String>),
-}
+use crate::ruby_uri::{Checked, validate_url_any_scheme};
 
 /// `params[:developer_key]`.
 pub enum Submitted {
@@ -24,7 +15,7 @@ pub enum Submitted {
     /// A value that isn't a hash.
     Other(Param),
     /// A hash: its `event`, whether it had any key, and the permitted pairs.
-    Hash { event: Option<Param>, empty: bool, attrs: Vec<(String, Input)> },
+    Hash { event: Option<Param>, empty: bool, attrs: Vec<(String, Param)> },
 }
 
 const STRINGS: &[&str] = &[
@@ -37,11 +28,11 @@ fn permitted(attr: &str) -> bool {
     STRINGS.contains(&attr) || BOOLS.contains(&attr) || attr == "redirect_uris" || attr == "scopes"
 }
 
-pub fn read(call: &Call) -> Result<Submitted, Fallback> {
+pub fn read(call: &Call) -> Submitted {
     let map = match call.params.value("developer_key") {
-        None => return Ok(Submitted::Missing),
+        None => return Submitted::Missing,
         Some(Param::Hash(map)) => map,
-        Some(other) => return Ok(Submitted::Other(other.clone())),
+        Some(other) => return Submitted::Other(other.clone()),
     };
     let mut event = None;
     let mut attrs = Vec::new();
@@ -56,49 +47,24 @@ pub fn read(call: &Call) -> Result<Submitted, Fallback> {
         // `permit`: `redirect_uris` takes a scalar or an array of scalars,
         // `scopes` only an array, the rest only scalars; anything else is dropped
         let list_ok = k == "redirect_uris" || k == "scopes";
-        let input = match v {
+        match v {
             Param::Hash(_) => continue,
-            Param::List(_) if !list_ok => continue,
-            Param::List(items) if items.iter().any(|i| matches!(i, Param::Hash(_) | Param::List(_))) => continue,
-            Param::List(items) => Input::List(
-                items
-                    .iter()
-                    .map(|i| match i {
-                        Param::Str(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .collect::<Option<_>>()
-                    .ok_or(Fallback("developer_key list of non-strings"))?,
-            ),
+            Param::List(items) if !list_ok || items.iter().any(|i| matches!(i, Param::Hash(_) | Param::List(_))) => continue,
+            Param::List(_) => {}
             _ if k == "scopes" => continue,
-            Param::Null => Input::Null,
-            Param::Bool(b) => Input::Bool(*b),
-            Param::Str(s) => Input::Str(s.clone()),
-            Param::Num(_) => return Err(Fallback("developer_key value type")),
-        };
-        attrs.push((k.clone(), input));
+            _ => {}
+        }
+        attrs.push((k.clone(), v.clone()));
     }
-    Ok(Submitted::Hash { event, empty: map.is_empty(), attrs })
+    Submitted::Hash { event, empty: map.is_empty(), attrs }
 }
 
-/// `ActiveModel::Type::Boolean#cast` into a NOT NULL column.
-fn boolean(v: &Input) -> Result<bool, Fallback> {
+/// `ActiveModel::Type::String#cast` on a permitted scalar.
+fn string(v: &Param) -> Option<String> {
     match v {
-        Input::Bool(b) => Ok(*b),
-        Input::Str(s) if s.is_empty() => Err(Fallback("nil into a NOT NULL boolean")),
-        Input::Str(s) => Ok(!matches!(s.as_str(), "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF")),
-        Input::Null => Err(Fallback("nil into a NOT NULL boolean")),
-        Input::List(_) => Err(Fallback("list for a boolean")),
-    }
-}
-
-/// `ActiveModel::Type::String#cast`: `true` is `"t"`, `false` is `"f"`.
-fn string(v: &Input) -> Result<Option<String>, Fallback> {
-    match v {
-        Input::Null => Ok(None),
-        Input::Str(s) => Ok(Some(s.clone())),
-        Input::Bool(b) => Ok(Some(if *b { "t" } else { "f" }.to_string())),
-        Input::List(_) => Err(Fallback("developer_key string value type")),
+        Param::Null => None,
+        Param::Bool(b) => Some(if *b { "t" } else { "f" }.into()),
+        other => Some(other.ruby_to_s()),
     }
 }
 
@@ -124,11 +90,11 @@ impl Attrs {
                 vendor_code: None,
                 client_credentials_audience: None,
                 scopes: None,
-                auto_expire_tokens: false,
-                visible: false,
-                test_cluster_only: false,
-                require_scopes: false,
-                allow_includes: false,
+                auto_expire_tokens: Some(false),
+                visible: Some(false),
+                test_cluster_only: Some(false),
+                require_scopes: Some(false),
+                allow_includes: Some(false),
                 workflow_state: "active".into(),
             },
             scopes: Vec::new(),
@@ -148,11 +114,11 @@ impl Attrs {
                 vendor_code: k.vendor_code.clone(),
                 client_credentials_audience: k.client_credentials_audience.clone(),
                 scopes: k.scopes.clone(),
-                auto_expire_tokens: k.auto_expire_tokens,
-                visible: k.visible,
-                test_cluster_only: k.test_cluster_only,
-                require_scopes: k.require_scopes,
-                allow_includes: k.allow_includes,
+                auto_expire_tokens: Some(k.auto_expire_tokens),
+                visible: Some(k.visible),
+                test_cluster_only: Some(k.test_cluster_only),
+                require_scopes: Some(k.require_scopes),
+                allow_includes: Some(k.allow_includes),
                 workflow_state: k.workflow_state.clone(),
             },
             scopes: scopes::parse(k.scopes.as_deref())?,
@@ -160,38 +126,43 @@ impl Attrs {
     }
 
     /// `key.attributes = developer_key_params`, with each attribute's setter.
-    pub fn assign(&mut self, attrs: &[(String, Input)]) -> Result<(), Fallback> {
+    pub fn assign(&mut self, attrs: &[(String, Param)]) -> Result<(), Fallback> {
         let f = &mut self.fields;
         for (attr, v) in attrs {
             match attr.as_str() {
-                "name" => f.name = string(v)?,
-                "email" => f.email = string(v)?,
-                "icon_url" => f.icon_url = string(v)?,
-                "notes" => f.notes = string(v)?,
+                "name" => f.name = string(v),
+                "email" => f.email = string(v),
+                "icon_url" => f.icon_url = string(v),
+                "notes" => f.notes = string(v),
                 // `redirect_uri=`: `value.presence`
-                "redirect_uri" => f.redirect_uri = string(v)?.filter(|s| !blank(s)),
-                "unified_tool_id" => f.unified_tool_id = string(v)?,
-                "vendor_code" => f.vendor_code = string(v)?,
-                "client_credentials_audience" => f.client_credentials_audience = string(v)?,
+                "redirect_uri" => f.redirect_uri = string(v).filter(|s| !blank(s) && v != &Param::Bool(false)),
+                "unified_tool_id" => f.unified_tool_id = string(v),
+                "vendor_code" => f.vendor_code = string(v),
+                "client_credentials_audience" => f.client_credentials_audience = string(v),
                 // `redirect_uris=`: a string splits on whitespace
                 "redirect_uris" => {
                     f.redirect_uris = match v {
-                        Input::Str(s) => s.split_whitespace().map(str::to_string).collect(),
-                        Input::List(items) => items.clone(),
-                        _ => return Err(Fallback("redirect_uris value type")),
+                        Param::Str(s) => s.split_ascii_whitespace().map(str::to_string).collect(),
+                        Param::List(items) => items.iter().filter_map(string).collect(),
+                        Param::Null => return Err(Fallback::nil_method("any?")),
+                        // PG's array type casts a non-array scalar to a String.
+                        _ => return Err(Fallback::raised("NoMethodError", "undefined method 'map' for an instance of String".into())),
                     }
                 }
-                // permitted only as a list
-                "scopes" => match v {
-                    Input::List(items) => self.scopes = items.clone(),
-                    Input::Null => {}
-                    _ => return Err(Fallback("scopes value type")),
-                },
-                "auto_expire_tokens" => f.auto_expire_tokens = boolean(v)?,
-                "visible" => f.visible = boolean(v)?,
-                "test_cluster_only" => f.test_cluster_only = boolean(v)?,
-                "require_scopes" => f.require_scopes = boolean(v)?,
-                "allow_includes" => f.allow_includes = boolean(v)?,
+                // Preserve Ruby's typed equality in `normalize_scopes` before
+                // `validate_scopes!` joins the invalid values into one message.
+                "scopes" => {
+                    let Param::List(items) = v else { unreachable!("permit only accepts arrays") };
+                    self.scopes = items.iter().enumerate()
+                        .filter(|(i, item)| !items[..*i].contains(item))
+                        .map(|(_, item)| item.ruby_to_s())
+                        .collect();
+                }
+                "auto_expire_tokens" => f.auto_expire_tokens = v.ar_bool(),
+                "visible" => f.visible = v.ar_bool(),
+                "test_cluster_only" => f.test_cluster_only = v.ar_bool(),
+                "require_scopes" => f.require_scopes = v.ar_bool(),
+                "allow_includes" => f.allow_includes = v.ar_bool(),
                 _ => unreachable!("read keeps permitted attributes"),
             }
         }
@@ -199,42 +170,25 @@ impl Attrs {
     }
 
     /// `validate_scopes!`, `validates_as_url :redirect_uri`, `validate_redirect_uris`.
-    /// Returns `Ok(Ok(self))` on valid, `Ok(Err(errors))` for ActiveModel 400 errors
-    /// `(attribute, message, type)`, or `Err(Fallback)` when Rails would rewrite a URL.
-    pub fn validate_for_save(&self) -> Result<Result<(), Vec<(&'static str, String, String)>>, Fallback> {
+    /// Returns `Ok(Ok(()))` on valid, `Ok(Err(errors))` for ActiveModel 400 errors
+    /// `(attribute, message, type)`, or `Err(Fallback)` for a URL requiring Addressable encoding.
+    pub fn validate_for_save(&mut self) -> Result<Result<(), Vec<(&'static str, String, String)>>, Fallback> {
         let mut errs: Vec<(&'static str, String, String)> = Vec::new();
-        let mut seen = Vec::new();
-        let mut bad_scopes = Vec::new();
-        for s in &self.scopes {
-            if !seen.contains(s) {
-                seen.push(s.clone());
-                if !scopes::known(s) {
-                    bad_scopes.push(s.clone());
-                }
-            }
-        }
+        let bad_scopes: Vec<_> = self.scopes.iter().filter(|s| !scopes::known(s)).cloned().collect();
         if !bad_scopes.is_empty() {
             let msg = format!("cannot contain {}", bad_scopes.join(", "));
             errs.push(("scopes", msg.clone(), msg));
         }
-        if let Some(uri) = &self.fields.redirect_uri {
-            match check_url(uri) {
-                UrlCheck::Valid => {}
-                UrlCheck::Invalid => {
-                    errs.push(("redirect_uri", "is not a valid URL".into(), "is not a valid URL".into()));
-                }
-                UrlCheck::MaybeRewrite => return Err(Fallback("redirect URI Rails would rewrite or reject")),
-            }
+        if let Some(uri) = &mut self.fields.redirect_uri
+            && !normalize_url(uri)?
+        {
+            errs.push(("redirect_uri", "is not a valid URL".into(), "is not a valid URL".into()));
         }
         let mut uris_invalid = false;
-        for uri in &self.fields.redirect_uris {
-            match check_url(uri) {
-                UrlCheck::Valid => {}
-                UrlCheck::Invalid => {
-                    uris_invalid = true;
-                    break;
-                }
-                UrlCheck::MaybeRewrite => return Err(Fallback("redirect URI Rails would rewrite or reject")),
+        for uri in &mut self.fields.redirect_uris {
+            if !normalize_url(uri)? {
+                uris_invalid = true;
+                break;
             }
         }
         if uris_invalid {
@@ -249,50 +203,22 @@ impl Attrs {
         }
     }
 
-    /// The `before_validation` callbacks and validations of `save`, then the
-    /// `before_save` callbacks; `has_jwk` is `public_jwk` or
-    /// `public_jwk_url` present. `stored` is the record before this write:
-    /// unchanged scopes keep their column text, as Rails writes only dirty
-    /// attributes.
-    pub fn saved(mut self, has_jwk: bool, stored: Option<&Attrs>) -> Result<Attrs, Fallback> {
-        // normalize_scopes, validate_scopes!
-        let mut seen = Vec::new();
-        self.scopes.retain(|s| {
-            let fresh = !seen.contains(s);
-            seen.push(s.clone());
-            fresh
-        });
-        if self.scopes.iter().any(|s| !scopes::known(s)) {
-            return Err(Fallback("invalid scopes"));
-        }
+    /// `before_save` callbacks. A workflow transition uses update_attribute,
+    /// which skips validation and still runs these callbacks.
+    pub fn saved(mut self, has_jwk: bool, stored: Option<&Attrs>) -> Attrs {
         let f = &mut self.fields;
-        // validates_as_url :redirect_uri; validate_redirect_uris
-        if let Some(uri) = &f.redirect_uri {
-            valid_url(uri)?;
-        }
-        for uri in &f.redirect_uris {
-            if uri.chars().count() > 4096 {
-                return Err(Fallback("redirect_uri too long"));
-            }
-            valid_url(uri)?;
-        }
         // nullify_empty_icon_url, set_require_scopes
         if f.icon_url.as_deref().is_some_and(blank) {
             f.icon_url = None;
         }
         if has_jwk {
-            f.require_scopes = true;
-        }
-        for s in [&f.name, &f.email, &f.icon_url, &f.redirect_uri, &f.unified_tool_id].into_iter().flatten() {
-            if s.chars().count() > 255 {
-                return Err(Fallback("value too long for varchar(255)"));
-            }
+            f.require_scopes = Some(true);
         }
         f.scopes = match stored {
             Some(old) if old.scopes == self.scopes => old.fields.scopes.clone(),
-            _ => scopes::dump(&self.scopes).ok_or(Fallback("scope YAML"))?,
+            _ => scopes::dump(&self.scopes).expect("only validated scopes change"),
         };
-        Ok(self)
+        self
     }
 
     /// Whether saving `self` over `old` changes a column (`changed?`).
@@ -308,6 +234,17 @@ impl Attrs {
 /// Ruby's `blank?` on a string.
 pub fn blank(s: &str) -> bool {
     s.chars().all(char::is_whitespace)
+}
+
+pub(super) fn normalize_url(uri: &mut String) -> Result<bool, Fallback> {
+    match validate_url_any_scheme(uri) {
+        Checked::Valid(normalized) => {
+            *uri = normalized;
+            Ok(true)
+        }
+        Checked::Invalid => Ok(false),
+        Checked::Unported(reason) => Err(Fallback(reason)),
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -349,14 +286,11 @@ pub(crate) fn check_url(v: &str) -> UrlCheck {
     UrlCheck::MaybeRewrite
 }
 
-/// `CanvasHttp.validate_url(value, allowed_schemes: nil)` for a value it
-/// returns unchanged: no surrounding whitespace, a scheme and a host, and
-/// only characters `URI.parse` takes. Anything else Rails would rewrite or
-/// reject.
+/// The public JWK update only writes the JWK and require_scopes.
 pub(crate) fn valid_url(v: &str) -> Result<(), Fallback> {
-    match check_url(v) {
-        UrlCheck::Valid => Ok(()),
-        UrlCheck::Invalid | UrlCheck::MaybeRewrite => Err(Fallback("redirect URI Rails would rewrite or reject")),
+    match validate_url_any_scheme(v) {
+        Checked::Valid(normalized) if normalized == v => Ok(()),
+        _ => Err(Fallback("redirect URI Rails would rewrite or reject")),
     }
 }
 

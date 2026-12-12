@@ -13,7 +13,31 @@ use serde_json::{Value, json};
 
 use super::crypto::{JwtError, decode_canvas_jwt, json_timestamp};
 use super::ims_services::ServiceCall;
-use crate::api::Fallback;
+use crate::api::{Fallback, Param};
+
+/// `permit` drops arrays and hashes before the string column casts the scalar.
+pub(super) fn permitted_string(p: &Param) -> Option<Option<String>> {
+    match p {
+        Param::List(_) | Param::Hash(_) => None,
+        Param::Num(_) => Some(Some(p.ruby_to_s())),
+        _ => Some(super::reg_services::ar_string(&p.to_json())),
+    }
+}
+
+/// ActiveRecord treats an array in a string predicate as an IN list.
+pub(super) fn string_filter(param: &Param) -> Result<Vec<String>, Fallback> {
+    let values = match param {
+        Param::List(v) => v.as_slice(),
+        p => std::slice::from_ref(p),
+    };
+    values.iter().map(|p| match p {
+        Param::Hash(_) => Err(Fallback::raised("TypeError", "can't quote ActionController::Parameters".into())),
+        Param::List(_) => Err(Fallback::raised("TypeError", "can't quote Array".into())),
+        Param::Bool(b) => Ok(if *b { "t" } else { "f" }.into()),
+        _ => Ok(p.ruby_to_s()),
+    }).collect()
+}
+
 
 /// A validated `AdvantageAccessToken`.
 pub(crate) struct AdvantageToken {
@@ -45,14 +69,14 @@ fn expected_audience(scheme: &str, host_with_port: &str) -> Vec<String> {
 
 /// The `AdvantageClientError` `AdvantageAccessToken#validate!` raises (all
 /// of them 401): its `api_message`, and the class and `to_s` (with its
-/// causes) `ErrorReport.log_exception` records, where modeled.
+/// causes) `ErrorReport.log_exception` records.
 pub(crate) struct TokenError {
     pub api_message: String,
-    pub report: Option<(&'static str, String)>,
+    pub report: (&'static str, String),
 }
 
 impl TokenError {
-    fn new(api: &str, report: Option<(&'static str, String)>) -> TokenError {
+    fn new(api: &str, report: (&'static str, String)) -> TokenError {
         TokenError { api_message: api.to_string(), report }
     }
 }
@@ -62,28 +86,48 @@ const CLAIMS: &str = "Lti::IMS::AdvantageErrors::InvalidAccessTokenClaims";
 /// `AdvantageAccessToken#validate!`
 pub(crate) fn validate(raw: &str, scheme: &str, host_with_port: &str, now: DateTime<Utc>) -> Result<AdvantageToken, TokenError> {
     let jwt = decode_canvas_jwt(raw, now, false).map_err(|e| match e {
-        // `JSON::JWT::InvalidFormat` for the segment count, wrapped in
-        // `CanvasSecurity::InvalidToken`, wrapped in `MalformedAccessToken`;
-        // json-jwt's other format errors read differently
         JwtError::InvalidFormat => {
-            let segments = raw.split('.').count();
-            let report = (segments != 3 && segments != 5).then(|| {
-                let m = "Invalid JWT Format. JWT should include 3 or 5 segments.";
-                ("Lti::IMS::AdvantageErrors::MalformedAccessToken", format!("{m} caused by {m} caused by {m}"))
-            });
-            TokenError::new("Invalid access token format", report)
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            let cause = match raw.split('.').count() {
+                3 | 5 => {
+                    let mut cause = "Invalid JSON Format".to_owned();
+                    for part in raw.split('.').take(2) {
+                        let Ok(bytes) = URL_SAFE_NO_PAD.decode(part.trim_end_matches('=')) else {
+                            cause.push_str(" caused by invalid base64");
+                            break;
+                        };
+                        if let Err(err) = super::lti_api::parse_json(&bytes) {
+                            cause.push_str(&format!(" caused by {}", err.message));
+                            break;
+                        }
+                    }
+                    cause
+                }
+                _ => "Invalid JWT Format. JWT should include 3 or 5 segments.".into(),
+            };
+            let first = cause.split(" caused by ").next().unwrap_or_default();
+            TokenError::new("Invalid access token format", ("Lti::IMS::AdvantageErrors::MalformedAccessToken",
+                format!("{first} caused by {first} caused by {cause}")))
         }
-        JwtError::UnexpectedAlgorithm => TokenError::new("Access token signature algorithm not allowed", None),
-        // every key failed: a bare `CanvasSecurity::InvalidToken`, no cause
-        JwtError::VerificationFailed => TokenError::new(
-            "Access token invalid - signature likely incorrect",
-            Some(("Lti::IMS::AdvantageErrors::InvalidAccessToken", "CanvasSecurity::InvalidToken caused by CanvasSecurity::InvalidToken".into())),
-        ),
+        JwtError::UnexpectedAlgorithm => {
+            let alg = super::crypto::decode_jwt_unverified(raw).ok()
+                .is_some_and(|(header, _)| header["alg"] == "none");
+            let msg = if alg { "JSON::JWS::UnexpectedAlgorithm" } else { "Unknown Signature Algorithm" };
+            TokenError::new("Access token signature algorithm not allowed", (
+                "Lti::IMS::AdvantageErrors::InvalidAccessTokenSignatureType", format!("{msg} caused by {msg} caused by {msg}")))
+        }
+        JwtError::VerificationFailed | JwtError::InvalidToken(_) => {
+            let mut message = "CanvasSecurity::InvalidToken caused by CanvasSecurity::InvalidToken".to_owned();
+            if matches!(e, JwtError::InvalidToken(_)) {
+                message.push_str(" caused by CanvasSecurity::InvalidToken");
+            }
+            TokenError::new("Access token invalid - signature likely incorrect", (
+                "Lti::IMS::AdvantageErrors::InvalidAccessToken", message))
+        }
         JwtError::TokenExpired => TokenError::new(
             "Access token expired",
-            Some((CLAIMS, "CanvasSecurity::TokenExpired caused by CanvasSecurity::TokenExpired".into())),
+            (CLAIMS, "CanvasSecurity::TokenExpired caused by CanvasSecurity::TokenExpired".into()),
         ),
-        JwtError::InvalidToken(_) => TokenError::new("Access token invalid - signature likely incorrect", None),
     })?;
     // `Canvas::Security::JwtValidator` (require_iss, no jti check, 60 minute iat age)
     let mut errors: Vec<String> = Vec::new();
@@ -127,7 +171,7 @@ pub(crate) fn validate(raw: &str, scheme: &str, host_with_port: &str, now: DateT
     }
     if !errors.is_empty() {
         // `InvalidAccessTokenClaims.new(nil, ...)`: its `to_s` is the class name
-        return Err(TokenError::new(&format!("Invalid access token field/s: {}", errors.join(" | ")), Some((CLAIMS, CLAIMS.into()))));
+        return Err(TokenError::new(&format!("Invalid access token field/s: {}", errors.join(" | ")), (CLAIMS, CLAIMS.into())));
     }
     let scopes = match jwt.get("scopes") {
         Some(Value::String(s)) => s.split_whitespace().map(str::to_string).collect(),
@@ -182,9 +226,7 @@ pub(crate) async fn authenticate(
         Err(e) => {
             // `handled_error`: `ErrorReport.log_exception(nil, e)` unless `Rails.env.production?`
             if crate::dynamic_settings::rails_env(call.app.test_mode) != "production" {
-                let Some((category, message)) = &e.report else {
-                    return Err(Fallback("advantage token error message not modeled (ErrorReport)"));
-                };
+                let (category, message) = &e.report;
                 // write-safety: the 401 below answers; nothing runs after this write
                 log_exception(pool, category, message, call.clock.now().naive_utc()).await?;
             }
@@ -306,17 +348,18 @@ pub(crate) async fn find_tool(
         let available = db::context_control_available_deployment_ids(pool, &paths).await?;
         tools.retain(|t| t.lti_version == "1.1" || available.contains(&t.id));
     }
-    Ok(match tools.len() {
-        0 => Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Access Token not linked to a Tool associated with this Context")),
-        1 => Ok(tools.remove(0)),
-        _ => return Err(Fallback("advantage several tools for the key")),
-    })
+    // The base scope orders by id, including across course and
+    // inherited account deployments on the same shard.
+    Ok(tools.into_iter().min_by_key(|t| t.id).ok_or_else(|| {
+        render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Access Token not linked to a Tool associated with this Context")
+    }))
 }
 
 /// A tool found by its id param (`ContextExternalTool.active`) and its
 /// own context, which tool-scoped services use as theirs.
 pub(crate) struct ToolContext {
     pub tool: ExternalToolRow,
+    pub course_id: Option<i64>,
     /// `related_account`: the account, or the course's account
     pub account_id: i64,
     pub root_account_id: i64,
@@ -334,24 +377,34 @@ pub(crate) async fn tool_context(call: &ServiceCall, raw_tool_id: &str) -> Resul
     let Some(tool) = db::find_external_tool(pool, tool_id).await?.filter(|t| !matches!(t.workflow_state.as_str(), "deleted" | "disabled")) else {
         return Ok(None);
     };
-    let (account_id, root_account_id, deleted, lti_context_id) = match (tool.context_type.as_deref(), tool.context_id) {
+    // A dangling polymorphic context gives usable_in_context?(nil).
+    // account_binding_for returns nil before looking for a binding.
+    let missing = || ToolContext {
+        tool: tool.clone(), course_id: None, account_id: 0, root_account_id: 0, deleted: true, lti_context_id: None,
+    };
+    let (course_id, account_id, root_account_id, deleted, lti_context_id) = match (tool.context_type.as_deref(), tool.context_id) {
         (Some("Course"), Some(id)) => {
-            let c = db::find_course(pool, id).await?.ok_or(Fallback("advantage tool course"))?;
-            (c.account_id, c.root_account_id, c.workflow_state == "deleted", c.lti_context_id)
+            let Some(c) = db::find_course(pool, id).await? else { return Ok(Some(missing())) };
+            (Some(id), c.account_id, c.root_account_id, c.workflow_state == "deleted", c.lti_context_id)
         }
         (Some("Account"), Some(id)) => {
-            let a = db::find_account(pool, id).await?.ok_or(Fallback("advantage tool account"))?;
+            let Some(a) = db::find_account(pool, id).await? else { return Ok(Some(missing())) };
             let root = if a.is_root() { a.id } else { a.root_account_id.unwrap_or(a.id) };
-            (a.id, root, a.workflow_state == "deleted", a.lti_context_id)
+            (None, a.id, root, a.workflow_state == "deleted", a.lti_context_id)
         }
-        _ => return Err(Fallback("advantage tool context")),
+        (Some("Group"), Some(id)) => {
+            let Some(g) = db::find_group(pool, id).await? else { return Ok(Some(missing())) };
+            (None, g.account_id, g.root_account_id, g.workflow_state == "deleted", None)
+        }
+        (_, None) | (None, _) => return Ok(Some(missing())),
+        (Some(class), _) => return Err(Fallback::raised("NameError", format!("uninitialized constant {class}"))),
     };
-    Ok(Some(ToolContext { tool, account_id, root_account_id, deleted, lti_context_id }))
+    Ok(Some(ToolContext { tool, course_id, account_id, root_account_id, deleted, lti_context_id }))
 }
 
 /// `verify_active_in_account` and `verify_context` for a tool's context.
 pub(crate) async fn verify_tool_context(call: &ServiceCall, key: &AuthedKey, t: &ToolContext) -> Result<Option<Response>, Fallback> {
-    if !usable_in(call, &key.key, t.account_id, t.root_account_id).await? {
+    if t.account_id == 0 || !usable_in(call, &key.key, t.account_id, t.root_account_id).await? {
         return Ok(Some(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key")));
     }
     if t.deleted {
@@ -388,7 +441,7 @@ pub(crate) fn all_of<'a>(wanted: &'a [&'a str]) -> impl Fn(&[String]) -> bool + 
 /// `ErrorReport.log_exception(nil, e)` outside a request's error context:
 /// category, message, the `exception_message`/`hostname`/`pid` data, the
 /// unknown email. The backtrace is Ruby's and stays empty.
-async fn log_exception(pool: &canvas_db::PgPool, category: &str, message: &str, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+pub(super) async fn log_exception(pool: &canvas_db::PgPool, category: &str, message: &str, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
     use canvas_core::yaml::Value as Y;
     let data = canvas_core::yaml::encode(&Y::Hash(vec![
         (Y::Str("exception_message".into()), Y::Str(message.into())),

@@ -11,6 +11,7 @@
 //! - `PUT/DELETE /api/v1/{accounts,courses}/{id}/tool_proxies/{tool_proxy_id}` (`lti/tool_proxy`)
 
 use std::future::Future;
+use std::sync::{Arc, OnceLock};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
@@ -39,9 +40,17 @@ use canvas_db::tool_proxy_update as tpu;
 
 mod ims_model;
 
+/// Headers or a response Rails already rendered before an exception.
+pub(super) enum Rendered {
+    Link(String),
+    NotFound,
+    ProgressForbidden,
+}
+
 /// Request context for LTI service routes (`skip_before_action :load_user, :require_user, :verify_authenticity_token`).
 #[allow(dead_code)]
 pub struct ServiceCall {
+    pub(super) rendered: Arc<OnceLock<Rendered>>,
     pub app: AppState,
     pub pool: PgPool,
     pub clock: Clock,
@@ -150,12 +159,13 @@ where
         rc.store_request_meta(parts.method.as_str(), parts.uri.path());
     }
     let (domain_root, now) = (call.domain_root_account_id, call.clock.now().naive_utc());
+    let rendered = call.rendered.clone();
     match handler(call).await {
         Ok(res) => res,
         Err(err) => {
             let why = err.0;
             // a token isn't `@current_user`: the ErrorReport names only the domain root account
-            if why == Fallback::RAISED.0 {
+            if why == Fallback::RAISED.0 || why == Fallback::AFTER_WRITE.0 {
                 let root = match domain_root {
                     Some(id) => Some(id),
                     None => crate::site_admin::default_at(&app, now).await.ok().map(|a| a.id),
@@ -164,7 +174,20 @@ where
                     crate::after_write::note_who(None, root);
                 }
             }
-            proxy::forward_parts(&app, parts, Body::from(bytes), why).await
+            let res = proxy::forward_parts(&app, parts, Body::from(bytes), why).await;
+            if why != Fallback::RAISED.0 {
+                return res;
+            }
+            match rendered.get() {
+                Some(Rendered::Link(link)) => api::with_link(res, link),
+                Some(Rendered::ProgressForbidden) => super::advantage::render_error(
+                    StatusCode::FORBIDDEN, "forbidden", "Tool does not have permission to view a Progress not associated with an Assignment",
+                ),
+                Some(Rendered::NotFound) => super::ags_line_items::cache_headers(super::advantage::render_error(
+                    StatusCode::NOT_FOUND, "not_found", "not found",
+                )),
+                None => res,
+            }
         }
     }
 }
@@ -224,6 +247,7 @@ fn build_service_call(app: &AppState, parts: &Parts, raw_body: Vec<u8>) -> Servi
     }
 
     ServiceCall {
+        rendered: Arc::default(),
         pool: app.db.default_pool().clone(),
         app: app.clone(),
         clock,
@@ -426,32 +450,41 @@ fn decode_registration_request(entry: &[u8], now: i64) -> Option<RegistrationReq
     })
 }
 
-async fn ims_authorize_action(call: ServiceCall, raw_account_id: String) -> Outcome {
-    let shard = call.default_shard().await?;
-    let acc_id = match raw_account_id.as_str() {
+/// Both IMS grants and tool registrations run require_context. The
+/// context is also part of the exact JWT audience and registration key.
+async fn ims_context(call: &ServiceCall, raw: &str, shard: i64) -> Result<Option<ContextKind>, Fallback> {
+    if call.path.starts_with("/api/lti/courses/") {
+        let id = call.local_id(raw, shard)?;
+        return Ok(db::find_course(&call.pool, id).await?.filter(|c| c.workflow_state != "deleted")
+            .map(ContextKind::Course));
+    }
+    let id = match raw {
         "self" => match call.domain_root_account_id {
             Some(id) => id,
-            None => crate::site_admin::default_at(&call.app, call.clock.now_naive()).await?.id,
+            None => crate::site_admin::default_at(&call.app, call.now_naive()).await?.id,
         },
         raw => call.local_id(raw, shard)?,
     };
-    let Some(account) = db::find_account(&call.pool, acc_id)
-        .await?
-        .filter(|a| a.workflow_state != "deleted")
-    else {
+    Ok(db::find_account(&call.pool, id).await?.filter(|a| a.workflow_state != "deleted")
+        .map(ContextKind::Account))
+}
+
+async fn ims_authorize_action(call: ServiceCall, raw: String) -> Outcome {
+    let shard = call.default_shard().await?;
+    let Some(ctx) = ims_context(&call, &raw, shard).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 
     let invalid_grant = |cat: &'static str, msg: &'static str| async {
         // write-safety: inside a closure that answers right away
-        let _ = db::insert_error_report(&call.pool, cat, msg, msg, call.now_naive()).await;
+        let _ = super::advantage::log_exception(&call.pool, cat, msg, call.now_naive()).await;
         Ok(call.json(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" })))
     };
 
     let grant_type = call.params.get("grant_type").unwrap_or("");
     let assertion = call.params.get("assertion").unwrap_or("");
     if (grant_type != JWT_GRANT_TYPE && grant_type != AUTH_CODE_GRANT_TYPE) || assertion.is_empty() {
-        return invalid_grant("Lti::IMS::AuthorizationController::InvalidGrant", "InvalidGrant").await;
+        return invalid_grant("Lti::IMS::AuthorizationController::InvalidGrant", "Lti::IMS::AuthorizationController::InvalidGrant").await;
     }
 
     let code = call.params.get("code").filter(|s| !s.is_empty());
@@ -528,7 +561,7 @@ async fn ims_authorize_action(call: ServiceCall, raw_account_id: String) -> Outc
     }
 
     if secret.is_none() {
-        secret = registration_request(&call, shard, acc_id, &raw_sub).map(|request| request.password);
+        secret = registration_request(&call, shard, ctx.id(), &raw_sub).map(|request| request.password);
     }
     if secret.is_none() {
         return invalid_grant(
@@ -557,7 +590,7 @@ async fn ims_authorize_action(call: ServiceCall, raw_account_id: String) -> Outc
             .await;
         }
     }
-    let expected_aud = format!("{}/api/lti/accounts/{}/authorize", call.origin, account.id);
+    let expected_aud = format!("{}/api/lti/{}/{}/authorize", call.origin, ctx.url_segment(), ctx.id());
     let aud_ok = match claims.get("aud") {
         Some(Value::String(s)) => s == &expected_aud,
         Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(&expected_aud)),
@@ -1510,21 +1543,18 @@ pub async fn ims_tool_proxy_re_reg(
     serve_lti_service(app, req, move |call| ims_tool_proxy_re_reg_action(call, account_id)).await
 }
 
-async fn ims_tool_proxy_re_reg_action(call: ServiceCall, raw_account_id: String) -> Outcome {
+async fn ims_tool_proxy_re_reg_action(call: ServiceCall, raw: String) -> Outcome {
     let shard = call.default_shard().await?;
-    let acc_id = match raw_account_id.as_str() {
-        "self" => match call.domain_root_account_id {
-            Some(id) => id,
-            None => crate::site_admin::default_at(&call.app, call.clock.now_naive()).await?.id,
-        },
-        raw => call.local_id(raw, shard)?,
-    };
-    let Some(account) = db::find_account(&call.pool, acc_id)
-        .await?
-        .filter(|a| a.workflow_state != "deleted")
-    else {
+    let Some(ctx) = ims_context(&call, &raw, shard).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    let ContextKind::Account(account) = ctx else {
+        if call.authorization.is_none() {
+            return Ok(call.json(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })));
+        }
+        return Err(Fallback("ims/tool_proxy authenticated re_reg"));
+    };
+    let acc_id = account.id;
 
     // Both authentication schemes resolve the existing proxy by guid.
     let Some(auth_hdr) = call.authorization.as_deref() else {

@@ -1,7 +1,6 @@
 //! `ContextExternalTool` settings, placements, visibility, URL matching,
 //! identity hash, and `Api::V1::ExternalTools#external_tool_json`.
 
-use std::collections::BTreeMap;
 
 use canvas_core::yaml::{self, Value as YamlVal};
 use canvas_db::lti_rows::{AccountRow, ExternalToolRow};
@@ -128,8 +127,12 @@ pub fn parse_settings(raw: Option<&str>) -> Result<Map<String, Value>, Fallback>
     let val = crate::api::raised::yaml(s)?;
     match yaml_to_json(&val) {
         Value::Object(m) => Ok(m),
-        Value::Null => Ok(Map::new()),
-        _ => Err(Fallback("non-hash tool settings YAML")),
+        // ContextExternalTool#settings uses ||= {}. The first access
+        // on a malformed truthy value is by a symbol (e.g. :labels).
+        Value::Null | Value::Bool(false) => Ok(Map::new()),
+        Value::String(_) | Value::Array(_) => Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
+        Value::Number(n) if !n.is_f64() => Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
+        other => Err(Fallback::no_method_on("[]", &crate::api::Param::from_json(other))),
     }
 }
 
@@ -371,8 +374,8 @@ pub struct ToolJsonOpts<'a> {
 pub fn external_tool_json(
     tool: &ExternalToolRow,
     opts: &ToolJsonOpts<'_>,
-) -> Result<Value, Fallback> {
-    let settings = parse_settings(tool.settings.as_deref())?;
+    settings: &Map<String, Value>,
+) -> Value {
     let mut json = Map::new();
 
     // `only = %w[id name description url domain consumer_key created_at updated_at]`
@@ -407,11 +410,11 @@ pub fn external_tool_json(
     );
 
     for &p in opts.valid_placements {
-        if let Some(mut p_obj) = placement_object(&settings, p) {
-            p_obj.insert("label".into(), json!(label_for(tool, &settings, Some(p), "en")));
+        if let Some(mut p_obj) = placement_object(settings, p) {
+            p_obj.insert("label".into(), json!(label_for(tool, settings, Some(p), "en")));
             p_obj.remove("labels");
             for key in ["selection_width", "selection_height", "icon_url"] {
-                let val = extension_setting_prop(tool, &settings, p, key);
+                let val = extension_setting_prop(tool, settings, p, key);
                 if !val.is_null() && val != Value::Bool(false) {
                     p_obj.insert(key.into(), val);
                 }
@@ -423,7 +426,7 @@ pub fn external_tool_json(
     }
 
     let global_tool_id = opts.shard_id * canvas_core::id::IDS_PER_SHARD + tool.id;
-    let can_be_rce_fav = placement_object(&settings, "editor_button").is_some();
+    let can_be_rce_fav = placement_object(settings, "editor_button").is_some();
     if can_be_rce_fav {
         let fav = match opts.rce_favorite_ids {
             Some(ids) => ids.contains(&global_tool_id),
@@ -471,7 +474,7 @@ pub fn external_tool_json(
         json.insert("deployment_id".into(), json!(opts.deployment_id));
     }
 
-    Ok(Value::Object(json))
+    Value::Object(json)
 }
 
 /// `ContextExternalTool#calculate_identity_hash`: SHA-256 of JSON array of identity fields + sorted settings.
@@ -499,24 +502,27 @@ pub fn calculate_identity_hash(
         workflow_state,
         sort_nested_json(&Value::Object(settings.clone())),
     ]);
-    let digest = Sha256::digest(arr.to_string().as_bytes());
+    let digest = Sha256::digest(crate::api::json::escape_html_entities(&arr.to_string()).as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// `Utils::HashUtils.sort_nested_data` turns hashes into sorted arrays
+/// of pairs, sorts arrays recursively, and calls `to_s` on every leaf.
 fn sort_nested_json(v: &Value) -> Value {
-    match v {
-        Value::Object(m) => {
-            let sorted: BTreeMap<&String, Value> =
-                m.iter().map(|(k, v)| (k, sort_nested_json(v))).collect();
-            let mut out = Map::new();
-            for (k, v) in sorted {
-                out.insert(k.clone(), v);
-            }
-            Value::Object(out)
+    fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
+        match (a, b) {
+            (Value::Array(a), Value::Array(b)) => a.iter().zip(b).map(|(x, y)| compare(x, y))
+                .find(|c| !c.is_eq()).unwrap_or_else(|| a.len().cmp(&b.len())),
+            _ => a.as_str().cmp(&b.as_str()),
         }
-        Value::Array(a) => Value::Array(a.iter().map(sort_nested_json).collect()),
-        other => other.clone(),
     }
+    let mut items: Vec<Value> = match v {
+        Value::Object(m) => m.iter().map(|(k, v)| json!([k, sort_nested_json(v)])).collect(),
+        Value::Array(a) => a.iter().map(sort_nested_json).collect(),
+        other => return Value::String(super::reg_services::ruby_to_s(other)),
+    };
+    items.sort_by(compare);
+    Value::Array(items)
 }
 
 /// `ContextExternalTool.standardize_url(url)` -> `(scheme, host, port, path, sorted_query)`.

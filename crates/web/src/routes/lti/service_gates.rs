@@ -1,13 +1,10 @@
-//! The `before_action` chains of LTI 1.1/2.0 service and message routes
-//! whose actions stay in Rails: the context, `require_user`, the bearer
-//! token, and the read check. A request that passes them goes to Rails.
+//! LTI 1.1 and 2.0 message, roster, submission and token services.
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use super::ims_services::{ServiceCall, serve_lti2_api, serve_lti_service};
-use super::{ContextKind, Env, path_id};
+use super::{Env, path_id};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::page::error_pages::ErrorAt;
@@ -16,28 +13,51 @@ fn param(p: &[(String, String)], key: &str) -> Option<String> {
     p.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
 }
 
-/// `Lti::MessageController`: `require_context` (a course or an account),
-/// then `require_user`; the launch or registration page is Rails'.
+/// `Lti::MessageController` requires a context and user before looking
+/// up the launch target. Registration returns render without a layout.
 pub async fn message(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
-    let course = param(&p, "course_id");
-    let account = param(&p, "account_id");
+    use super::ContextKind;
+    use canvas_db::lti_rows as db;
+    let xhr = super::web_index::is_xhr(&req);
     let post = req.method() == axum::http::Method::POST;
     let run = move |call: Call| async move {
         let e = Env::new(&call).await?;
-        let at = if let Some(raw) = course {
-            let cid = e.local_id(path_id(&raw)?)?;
-            match canvas_db::lti_rows::find_course(e.pool, cid).await?.filter(|c| c.workflow_state != "deleted") {
-                Some(c) => ErrorAt::new("Course", c.id, None),
-                None => return Err(Fallback::not_found_at(ErrorAt::default())),
-            }
+        let ctx = if let Some(raw) = param(&p, "course_id") {
+            let cid = e.course_id(path_id(&raw)?).await?;
+            db::find_course(e.pool, cid).await?.filter(|c| c.workflow_state != "deleted").map(ContextKind::Course)
         } else {
-            match e.find_account(path_id(&account.unwrap_or_default())?).await? {
-                Some(a) => ErrorAt::new("Account", a.id, None),
-                None => return Err(Fallback::not_found_at(ErrorAt::default())),
-            }
-        };
+            e.find_account(path_id(&param(&p, "account_id").unwrap_or_default())?).await?.map(ContextKind::Account)
+        }.ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
+        let at = ErrorAt::new(ctx.db_type(), ctx.id(), None);
         if call.ctx.login.is_none() {
             return Err(Fallback::unauthorized_at(at));
+        }
+        if post {
+            if !e.grants_context(&ctx, "update").await? {
+                return Err(Fallback::unauthorized_at(at));
+            }
+            if let Some(url) = call.params.get("tool_consumer_url")
+                && crate::ruby_uri::valid_reference(url)
+                && !url.split_once(':').is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+            {
+                let response = (StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, "text/html")]).into_response();
+                return Ok(super::web_index::cache_buster(xhr, response));
+            }
+        } else if let Some(raw) = param(&p, "tool_proxy_id") {
+            let id = e.local_id(path_id(&raw)?)?;
+            if !e.grants_context(&ctx, "update").await? || !db::tool_proxy_has_reregistration_handler(e.pool, id).await? {
+                return Err(Fallback::not_found_at(at));
+            }
+        } else if let Some(raw) = param(&p, "message_handler_id") {
+            if db::tool_proxy_guid_by_message_handler(e.pool, e.local_id(path_id(&raw)?)?).await?.is_none() {
+                return Err(Fallback::not_found_at(at));
+            }
+        } else if let Some(raw) = param(&p, "resource_link_id") {
+            if !db::has_resource_link(e.pool, path_id(&raw)?).await? {
+                return Err(Fallback::not_found_at(at));
+            }
+        } else {
+            return registration_return(&e).await.map(|res| super::web_index::cache_buster(xhr, res));
         }
         Err(Fallback("lti message launch or registration"))
     };
@@ -48,105 +68,41 @@ pub async fn message(State(app): State<AppState>, Path(p): Path<Vec<(String, Str
     api::serve(app, req, run).await
 }
 
-/// `Lti::MembershipServiceController`: the course or group, then a
-/// signed-in user needs `:read`; without one the root account must allow
-/// tool access (else `head :unauthorized`) and the OAuth check is Rails'.
-pub async fn membership_service(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
-    let course = param(&p, "course_id");
-    let group = param(&p, "group_id");
-    api::serve(app, req, move |call| async move {
-        let e = Env::new(&call).await?;
-        let (ctx, root) = if let Some(raw) = course {
-            let cid = e.local_id(path_id(&raw)?)?;
-            let Some(c) = canvas_db::lti_rows::find_course(e.pool, cid).await?.filter(|c| c.workflow_state != "deleted") else {
-                return e.render(ApiError::NotFound);
-            };
-            let root = c.root_account_id;
-            (Ok(ContextKind::Course(c)), root)
-        } else {
-            let gid = e.local_id(path_id(&group.unwrap_or_default())?)?;
-            let Some(g) = canvas_db::lti_rows::find_group(e.pool, gid).await?.filter(|g| g.workflow_state != "deleted") else {
-                return e.render(ApiError::NotFound);
-            };
-            let root = g.root_account_id;
-            (Err(g), root)
-        };
-        if e.user_id().is_some() {
-            let ok = match &ctx {
-                Ok(c) => e.grants_context(c, "read").await?,
-                Err(g) => e.grants_group(g).await?,
-            };
-            if !ok {
-                return e.render(ApiError::Unauthorized);
-            }
-            return Err(Fallback("lti membership service page"));
-        }
-        if !e.account_flag(root, "membership_service_for_lti_tools").await? {
-            return Ok(head_unauthorized());
-        }
-        Err(Fallback("lti membership service OAuth signature"))
-    })
-    .await
+async fn registration_return(e: &Env<'_>) -> Result<Response, Fallback> {
+    const TEMPLATE: &str = include_str!("../../../../../../app/views/lti/message/registration_return.html.erb");
+    let params = &e.call.params;
+    let proxy = match params.get("tool_proxy_guid") {
+        Some(guid) => canvas_db::lti_rows::find_tool_proxy_by_guid(e.pool, guid).await?,
+        None => None,
+    };
+    let tool = proxy.as_ref();
+    let data = serde_json::json!({
+        "subject": "lti.lti2Registration",
+        "status": params.value("status").map(api::Param::to_json),
+        "app_id": tool.map(|p| p.id),
+        "name": tool.and_then(|p| p.name.as_ref()),
+        "description": tool.and_then(|p| p.description.as_ref()),
+        "message": params.value("lti_errormsg").or_else(|| params.value("lti_msg")).map(api::Param::to_json),
+    });
+    let encoded = api::json::escape_html_entities(&data.to_string());
+    let (_, html) = TEMPLATE.split_once("%>").expect("ERB license");
+    let body = html.replace("<%=raw @data.to_json %>", &encoded);
+    Ok(axum::response::Html(body).into_response())
 }
 
-fn head_unauthorized() -> Response {
+mod membership;
+pub use membership::membership_service;
+
+pub(super) fn head_unauthorized() -> Response {
     let mut res = StatusCode::UNAUTHORIZED.into_response();
     res.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
     res
 }
 
-/// `authorized_lti2_tool`: without a valid LTI 2 access token,
-/// `render_unauthorized_action` (no user is loaded).
-fn lti2_token(call: &ServiceCall) -> Option<Response> {
-    let Some(jwt) = call.bearer_token() else {
-        return Some(call.error(ApiError::Unauthenticated));
-    };
-    match super::crypto::validate_lti2_access_token(jwt, &call.host, call.now()) {
-        Ok(_) => None,
-        Err(_) => Some(call.error(ApiError::Unauthenticated)),
-    }
-}
-
-/// `Lti::SubscriptionsApiController` and `Lti::SubmissionsApiController`:
-/// the token; the tool's service checks and the action are Rails'.
-pub async fn lti2_service(State(app): State<AppState>, req: Request) -> Response {
-    serve_lti2_api(app, req, move |call| async move {
-        if let Some(res) = lti2_token(&call) {
-            return Ok(res);
-        }
-        Err(Fallback("lti2 subscriptions or submissions service"))
-    })
-    .await
-}
-
-/// `Lti::SubmissionsApiController#attachment`: `around_action
-/// :activate_tool_shard` answers a missing or invalid token first.
-pub async fn lti2_attachment(State(app): State<AppState>, req: Request) -> Response {
-    serve_lti_service(app, req, move |call| async move {
-        // `render_unauthorized` for a missing or unreadable token
-        if lti2_token(&call).is_some() {
-            return Ok(call.json(StatusCode::UNAUTHORIZED, serde_json::json!({"error": "unauthorized"})));
-        }
-        Err(Fallback("lti2 submission attachment"))
-    })
-    .await
-}
-
-/// `Lti::IMS::AuthorizationController` and `Lti::IMS::ToolProxyController`
-/// in a course: `require_context` only (no user is loaded); the JWT or
-/// OAuth checks are Rails'.
-pub async fn course_service(State(app): State<AppState>, Path(raw): Path<String>, req: Request) -> Response {
-    serve_lti_service(app, req, move |call| async move {
-        let shard = call.default_shard().await?;
-        let cid = call.local_id(&raw, shard)?;
-        if canvas_db::lti_rows::find_course(&call.pool, cid).await?.filter(|c| c.workflow_state != "deleted").is_none() {
-            return Ok(call.error(ApiError::NotFound));
-        }
-        Err(Fallback("lti2 authorization or tool proxy in a course"))
-    })
-    .await
-}
+mod submissions;
+pub(super) use submissions::{attachment_ids, stored_file};
+pub use submissions::{lti2_attachment, lti2_service};
 
 const LTI_PUBLIC_SCOPES: &[&str] = &[
     "https://purl.imsglobal.org/spec/lti-reg/scope/registration.readonly",
@@ -188,10 +144,7 @@ async fn token_action(call: Call, is_lti2: bool) -> Result<Response, Fallback> {
     let shard = canvas_db::default_shard_id(pool).await?;
     let local = |raw: &str| -> Result<Option<i64>, Fallback> {
         let Some(gid) = canvas_core::id::GlobalId::parse(raw) else { return Ok(None) };
-        if gid.shard() != 0 && gid.shard() != shard {
-            return Err(Fallback("cross-shard lti id"));
-        }
-        Ok(Some(gid.local()))
+        Ok(Some(if gid.shard() == shard { gid.local() } else { gid.0 }))
     };
     let param_missing = |name: &str| {
         call.enc.render(
@@ -282,7 +235,7 @@ async fn token_action(call: Call, is_lti2: bool) -> Result<Response, Fallback> {
             }),
         ));
     };
-    let iss = crate::security_yml::lti_iss().ok_or(Fallback("advantage_token no lti_iss"))?;
+    let iss = crate::security_yml::lti_iss();
     let now_s = call.ctx.clock.now().timestamp();
     let scopes = LTI_PUBLIC_SCOPES.join(" ");
     let mut custom = Map::new();
@@ -304,17 +257,27 @@ async fn token_action(call: Call, is_lti2: bool) -> Result<Response, Fallback> {
     claims.insert("scopes".into(), json!(scopes));
     claims.insert("canvas.instructure.com".into(), Value::Object(custom));
 
-    let jwt = if dk.client_credentials_audience.as_deref() == Some("external") {
-        let raw_jwk = crate::dynamic_settings::find(Some("oauth2-asymmetric"))
+    let raw = if dk.client_credentials_audience.as_deref() == Some("external") {
+        crate::dynamic_settings::find(Some("oauth2-asymmetric"))
             .tree("store")
-            .get_failsafe(Some(pool), call.ctx.app.test_mode, "jwk-present.json")
+            .fetch(Some(pool), call.ctx.app.test_mode, "jwk-present.json", None)
             .await
-            .ok_or(Fallback("advantage_token external key missing"))?;
-        let jwk: Map<String, Value> = serde_json::from_str(&raw_jwk).map_err(|_| Fallback("advantage_token external jwk"))?;
-        super::crypto::sign_jwt_rs256_jwk(&Value::Object(claims), &jwk).ok_or(Fallback("advantage_token rs256 sign"))?
+            .map_err(|err| Fallback::raised("StandardError", format!("{err:?}")))?
     } else {
-        let key = crate::security_yml::jwt_encryption_key()?;
-        super::crypto::sign_jwt_hs256(&Value::Object(claims), key)
+        None
+    };
+    let claims = Value::Object(claims);
+    let jwt = if let Some(raw) = raw.filter(|s| !s.trim().is_empty()) {
+        let parsed = super::lti_api::parse_json(raw.as_bytes())
+            .map_err(|e| Fallback::raised(e.class, e.message))?;
+        let jwk = parsed.as_object().filter(|k| k.get("kty").and_then(Value::as_str) == Some("RSA"))
+            .ok_or_else(|| Fallback::raised("JSON::JWK::UnknownAlgorithm", "Unknown Key Type".into()))?;
+        super::crypto::sign_jwt_rs256_jwk(&claims, jwk).ok_or_else(||
+            Fallback::raised("OpenSSL::PKey::RSAError", "private key is needed".into()))?
+    } else {
+        // KeyStorage returns nil for a blank entry. Canvas::Security.create_jwt
+        // then uses jwt_encryption_key even for an external audience.
+        super::crypto::sign_jwt_hs256(&claims, crate::security_yml::jwt_encryption_key()?)
     };
     Ok(call.json(json!({
         "access_token": jwt,

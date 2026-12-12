@@ -1,6 +1,6 @@
 //! The LTI rows `Api::V1::DeveloperKey#developer_key_json` reads through a
 //! key's associations: its `Lti::IMS::Registration`, its `Lti::Registration`,
-//! whether overlays exist, and its manual configuration.
+//! its account, and its manual configuration.
 
 use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgPool};
@@ -33,10 +33,9 @@ const IMS_COLUMNS: &str = "id, lti_tool_configuration::text AS lti_tool_configur
     contacts::text[] AS contacts, client_uri, policy_uri, tos_uri, scopes::text[] AS scopes,
     created_at, updated_at, guid, lti_registration_id, registration_url";
 
-/// Every `lti_ims_registrations` row of a key (`has_one :ims_registration`
-/// reads one with no ORDER BY; the caller requires at most one).
+/// `has_one :ims_registration` reads one row with no ORDER BY.
 pub async fn ims_for_key(pool: &PgPool, developer_key_id: i64) -> Result<Vec<ImsRegistration>, sqlx::Error> {
-    sqlx::query_as(&format!("SELECT {IMS_COLUMNS} FROM public.lti_ims_registrations WHERE developer_key_id = $1 LIMIT 2"))
+    sqlx::query_as(&format!("SELECT {IMS_COLUMNS} FROM public.lti_ims_registrations WHERE developer_key_id = $1 LIMIT 1"))
         .bind(developer_key_id)
         .fetch_all(pool)
         .await
@@ -85,18 +84,16 @@ pub async fn manual_configuration(pool: &PgPool, lti_registration_id: i64) -> Re
     .await
 }
 
-/// An `Lti::Registration`'s `workflow_state`, and whether it has any
-/// `lti_overlays` row.
+/// The registration and its default overlay context.
 #[derive(Clone, Debug, FromRow)]
 pub struct Registration {
     pub workflow_state: String,
-    pub has_overlays: bool,
+    pub account_id: i64,
 }
 
 pub async fn registration(pool: &PgPool, id: i64) -> Result<Option<Registration>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT r.workflow_state,
-           EXISTS (SELECT 1 FROM public.lti_overlays o WHERE o.registration_id = r.id) AS has_overlays
+        "SELECT r.workflow_state, r.account_id
          FROM public.lti_registrations r WHERE r.id = $1",
     )
     .bind(id)

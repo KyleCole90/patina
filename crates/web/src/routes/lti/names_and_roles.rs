@@ -1,8 +1,7 @@
 //! `Lti::IMS::NamesAndRolesController#course_index` (LTI Advantage Names
 //! and Roles Provisioning): the Advantage checks, then
 //! `CourseMembershipsProvider` paging users and `NamesAndRolesSerializer`.
-//! `rlid` and `role` filters fall back (the `rlid` member carries a launch
-//! message); so do groups, which the Advantage checks don't model.
+//! Both providers support role and assignment filters and launch messages.
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -33,8 +32,8 @@ pub async fn group_index(State(app): State<AppState>, Path(group_id): Path<Strin
 }
 
 /// `LIS_V2_LTI_ADVANTAGE_ROLE_MAP[enrollment.class]`
-fn roles(kind: &str) -> Result<&'static [&'static str], Fallback> {
-    Ok(match kind {
+fn roles(kind: &str) -> &'static [&'static str] {
+    match kind {
         "StudentEnrollment" => &["http://purl.imsglobal.org/vocab/lis/v2/membership#Learner"],
         "TeacherEnrollment" => &["http://purl.imsglobal.org/vocab/lis/v2/membership#Instructor"],
         "TaEnrollment" => &[
@@ -47,8 +46,8 @@ fn roles(kind: &str) -> Result<&'static [&'static str], Fallback> {
             "http://purl.imsglobal.org/vocab/lis/v2/membership#Learner",
             "http://purl.imsglobal.org/vocab/lti/system/person#TestUser",
         ],
-        _ => return Err(Fallback("NRPS unknown enrollment type")),
-    })
+        _ => &[],
+    }
 }
 
 fn course_role_enrollment_types(role: &str) -> &'static [&'static str] {
@@ -63,6 +62,123 @@ fn course_role_enrollment_types(role: &str) -> &'static [&'static str] {
     }
 }
 
+/// Both providers validate links before pagination or member serialization.
+struct LinkFilter {
+    assignment: Option<i64>,
+    custom: Map<String, Value>,
+}
+
+struct InvalidLink {
+    message: String,
+    api_message: &'static str,
+}
+
+impl InvalidLink {
+    async fn render(self, call: &ServiceCall) -> Result<Response, Fallback> {
+        let class = "Lti::IMS::AdvantageErrors::InvalidResourceLinkIdFilter";
+        if crate::dynamic_settings::rails_env(call.app.test_mode) != "production" {
+            let message = if self.message.is_empty() { class } else { &self.message };
+            advantage::log_exception(&call.pool, class, message, call.clock.now_naive()).await?;
+        }
+        Ok(advantage::render_error(StatusCode::BAD_REQUEST, "bad_request", self.api_message))
+    }
+}
+
+fn invalid_link(message: &str, api_message: &'static str) -> Result<Result<Option<LinkFilter>, InvalidLink>, Fallback> {
+    Ok(Err(InvalidLink { message: message.into(), api_message }))
+}
+
+async fn link_filter(
+    call: &ServiceCall,
+    course: Option<&canvas_db::lti_rows::CourseRow>,
+    tool: &canvas_db::lti_rows::ExternalToolRow,
+    shard: i64,
+) -> Result<Result<Option<LinkFilter>, InvalidLink>, Fallback> {
+    let Some(rlid) = call.params.get("rlid").filter(|s| !s.trim().is_empty()) else {
+        return Ok(Ok(None));
+    };
+    let course = course.ok_or_else(|| Fallback::nil_method("lti_context_id"))?;
+    let opaque = course.lti_context_id.clone().unwrap_or_else(||
+        hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), call.app.encryption_keys.current()));
+    let mut filter = LinkFilter { assignment: None, custom: Map::new() };
+    if opaque == rlid {
+        return Ok(Ok(Some(filter)));
+    }
+    let Some(uuid) = super::launches::canonical_uuid(rlid) else {
+        return invalid_link("", "Invalid 'rlid' parameter");
+    };
+    let Some(rl) = rows::nrps_resource_link(&call.pool, course.id, &uuid).await? else {
+        return invalid_link("", "Invalid 'rlid' parameter");
+    };
+    use super::tool_finder as finder;
+    let contexts = finder::course_contexts(&call.pool, course.id, course.account_id).await?;
+    let current_tool = async |url: Option<&str>, preferred: Option<i64>| {
+        let mut candidates = finder::potential_matching_tools(&call.pool, &contexts, false, preferred, None).await?;
+        candidates.retain(|r| r.tool.lti_version == "1.3" && r.tool.workflow_state != "deleted");
+        Ok::<_, Fallback>(match finder::find_matching_tool(url.unwrap_or_default(), &candidates) {
+            finder::Match::Tool(t) => Some(t),
+            _ => None,
+        })
+    };
+    let current = current_tool(rl.launch_url.as_deref(), Some(rl.context_external_tool_id)).await?;
+    if !current.is_some_and(|t| t.id == tool.id || (tool.lti_version == "1.3" && tool.developer_key_id.is_some()
+        && t.developer_key_id == tool.developer_key_id && t.root_account_id == tool.root_account_id)) {
+        return invalid_link(&format!("Tool does not have access to rlid {rlid}"),
+            "Tool does not have access to rlid or rlid does not exist");
+    }
+    if let Some(id) = rl.assignment_id && !rl.submission_types.as_deref().unwrap_or_default().split(',').any(|s| s == "external_tool") {
+        return invalid_link(&format!("Assignment (id: {id}, rlid: {rlid}) is not configured for submissions via external tool"),
+            "Requested assignment not configured for external tool launches");
+    }
+    if rl.tag_id.is_none() {
+        return invalid_link(&format!("ContentTag (rlid: {rlid}) not found"), "Requested ResourceLink was not found");
+    }
+    if rl.tag_type.as_deref() != Some("ContextExternalTool") {
+        return invalid_link(&format!("ResourceLink (rlid: {rlid}) needs content tag type 'ContextExternalTool' but found {}", rl.tag_type.as_deref().unwrap_or_default()),
+            "Requested ResourceLink has an unexpected content type");
+    }
+    if rl.tag_tool != Some(tool.id) && !(tool.lti_version == "1.3" && tool.developer_key_id.is_some() &&
+        current_tool(rl.tag_url.as_deref(), rl.tag_tool).await?.is_some_and(|t| t.developer_key_id == tool.developer_key_id)) {
+        return invalid_link(&format!("ResourceLink (rlid: {rlid}) needs binding to external tool {} but found {}", tool.id, rl.tag_tool.map(|id| id.to_string()).unwrap_or_default()),
+            "Requested ResourceLink bound to unexpected external tool");
+    }
+    filter.assignment = rl.assignment_id;
+    if let Some(raw) = rl.custom {
+        filter.custom = serde_json::from_str::<Option<Map<String, Value>>>(&raw).map_err(crate::api::raised::db_err)?.unwrap_or_default();
+    }
+    Ok(Ok(Some(filter)))
+}
+
+/// Only the public, i18n, custom and legacy id claims are in the NRPS message.
+fn add_message(
+    m: &mut Map<String, Value>,
+    filter: Option<&LinkFilter>,
+    tool: &canvas_db::lti_rows::ExternalToolRow,
+    user: &rows::NrpsUser,
+    course: Option<&canvas_db::lti_rows::CourseRow>,
+    shard: i64,
+) -> Result<(), Fallback> {
+    let Some(filter) = filter else { return Ok(()) };
+    let locale = user.locale.as_deref().unwrap_or("en");
+    let custom = super::launches::membership_custom(tool, user, course, shard, &filter.custom, locale)?;
+    m.insert("message".into(), json!([{
+        "https://purl.imsglobal.org/spec/lti/claim/message_type": "LtiResourceLinkRequest",
+        "locale": locale,
+        "https://purl.imsglobal.org/spec/lti/claim/custom": custom,
+        "https://purl.imsglobal.org/spec/lti/claim/lti11_legacy_user_id": user.lti_context_id,
+        "https://purl.imsglobal.org/spec/lti/claim/lti1p1": { "user_id": user.lti_context_id }
+    }]));
+    Ok(())
+}
+
+fn set_opaque(member: &mut Value, id: &str) {
+    member["lti11_legacy_user_id"] = json!(id);
+    if let Some(messages) = member.get_mut("message") {
+        messages[0]["https://purl.imsglobal.org/spec/lti/claim/lti11_legacy_user_id"] = json!(id);
+        messages[0]["https://purl.imsglobal.org/spec/lti/claim/lti1p1"]["user_id"] = json!(id);
+    }
+}
+
 async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<Response, Fallback> {
     let adv = match advantage::authorize(call, raw_course_id, all_of(&[NRPS])).await? {
         Ok(a) => a,
@@ -70,45 +186,11 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
     };
     let pool = &call.pool;
     let course = &adv.course;
-    if let Some(rlid) = call.params.get("rlid").map(str::trim).filter(|s| !s.is_empty()) {
-        if course.lti_context_id.is_none() || course.lti_context_id.as_deref() == Some(rlid) {
-            return Err(Fallback("NRPS rlid filter (launch messages)"));
-        }
-        let Some(uuid) = super::launches::canonical_uuid(rlid) else {
-            return Ok(advantage::render_error(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                "Requested ResourceLink was not found",
-            ));
-        };
-        let Some(rl) = rows::nrps_resource_link(pool, course.id, &uuid).await? else {
-            return Ok(advantage::render_error(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                "Requested ResourceLink was not found",
-            ));
-        };
-        let same_tool = rl.context_external_tool_id == adv.tool.id
-            || (adv.tool.lti_version == "1.3"
-                && adv.tool.developer_key_id.is_some()
-                && rl.tool_developer_key_id == adv.tool.developer_key_id
-                && rl.tool_root_account_id == Some(adv.tool.root_account_id));
-        if !same_tool {
-            return Ok(advantage::render_error(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                "Tool does not have access to rlid or rlid does not exist",
-            ));
-        }
-        if !rl.has_assignment && !rl.has_content_tag {
-            return Ok(advantage::render_error(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                "Requested ResourceLink was not found",
-            ));
-        }
-        return Err(Fallback("NRPS rlid filter (launch messages)"));
-    }
+    let shard = call.default_shard().await?;
+    let filter = match link_filter(call, Some(course), &adv.tool, shard).await? {
+        Ok(filter) => filter,
+        Err(error) => return error.render(call).await,
+    };
     let role_filter = call.params.get("role").map(str::trim).filter(|s| !s.is_empty());
     // `pagination_args`: `limit` overrides `per_page`, both capped at 50;
     // `limit` (and `per_page` when it applies) leave the Link params
@@ -121,10 +203,10 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
     } else {
         call.params.get("per_page").map_or(MAX_PAGE_SIZE, ruby_to_i).clamp(1, MAX_PAGE_SIZE)
     };
-    let user_ids = match role_filter {
-        Some(role) => rows::nrps_user_ids_by_types(pool, course.id, course_role_enrollment_types(role)).await?,
-        None => rows::nrps_user_ids(pool, course.id).await?,
-    };
+    let types = role_filter.map(course_role_enrollment_types);
+    let learners = course_role_enrollment_types("http://purl.imsglobal.org/vocab/lis/v2/membership#Learner");
+    let assignment = filter.as_ref().and_then(|f| f.assignment).filter(|_| types.is_none_or(|t| t == learners));
+    let user_ids = rows::nrps_user_ids(pool, course.id, types, assignment, learners).await?;
     let Some(mut page) = Page::from_params(&link_params, user_ids.len()) else {
         return Ok(call.json(
             StatusCode::NOT_FOUND,
@@ -153,7 +235,7 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
         let Some(u) = users.iter().find(|u| u.id == uid) else { continue };
         let mut role_list: Vec<&str> = Vec::new();
         for (_, kind) in enrollments.iter().filter(|(id, _)| *id == uid) {
-            for r in roles(kind)? {
+            for r in roles(kind) {
                 if !role_list.contains(r) {
                     role_list.push(r);
                 }
@@ -206,6 +288,7 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
         // once nothing left can fall back
         m.insert("lti11_legacy_user_id".into(), json!(u.lti_context_id));
         m.insert("roles".into(), json!(role_list));
+        add_message(&mut m, filter.as_ref(), &adv.tool, u, Some(course), shard)?;
         if u.lti_context_id.is_none() {
             unsaved.push((members.len(), uid));
         }
@@ -222,7 +305,6 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
     // `Lti::V1p1::Asset.opaque_identifier_for`: the context id first, then
     // each member's, saved when unset
     let key = call.app.encryption_keys.current();
-    let shard = canvas_db::default_shard_id(pool).await?;
     let now = call.clock.now_naive();
     let course_opaque = match &course.lti_context_id {
         Some(id) => id.clone(),
@@ -234,8 +316,8 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
     };
     for (i, uid) in unsaved {
         let id = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + uid), key);
-        canvas_db::lti_rows::set_user_lti_context_id(pool, uid, &id, now).await?;
-        members[i]["lti11_legacy_user_id"] = json!(id);
+        canvas_db::lti_rows::set_user_lti_context_id(pool, uid, &id, now).await.map_err(Fallback::after_write)?;
+        set_opaque(&mut members[i], &id);
     }
 
     let mut context = Map::new();
@@ -261,12 +343,12 @@ async fn group_action(call: &ServiceCall, raw_group_id: &str, host: &str) -> Res
     let Some(group) = rows::find_nrps_group(pool, gid).await?.filter(|g| g.workflow_state != "deleted") else {
         return Ok(advantage::not_found());
     };
-    let (course_id_opt, account_id, root_id) = match group.context_type.as_str() {
+    let (course, account_id, root_id) = match group.context_type.as_str() {
         "Course" => {
             let Some(c) = canvas_db::lti_rows::find_course(pool, group.context_id).await? else {
                 return Ok(advantage::not_found());
             };
-            (Some(c.id), c.account_id, c.root_account_id)
+            (Some(c.clone()), c.account_id, c.root_account_id)
         }
         "Account" => {
             let Some(a) = canvas_db::lti_rows::find_account(pool, group.context_id).await? else {
@@ -274,8 +356,9 @@ async fn group_action(call: &ServiceCall, raw_group_id: &str, host: &str) -> Res
             };
             (None, a.id, a.resolved_root_id())
         }
-        _ => return Err(Fallback("NRPS group unsupported context_type")),
+        _ => return Err(Fallback::nil_method("root_account")),
     };
+    let course_id_opt = course.as_ref().map(|c| c.id);
     if !advantage::usable_in(call, &key.key, account_id, root_id).await? {
         return Ok(advantage::render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key"));
     }
@@ -283,9 +366,10 @@ async fn group_action(call: &ServiceCall, raw_group_id: &str, host: &str) -> Res
         Ok(t) => t,
         Err(res) => return Ok(res),
     };
-    if call.params.get("rlid").is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("NRPS rlid filter (launch messages)"));
-    }
+    let filter = match link_filter(call, course.as_ref(), &tool, shard).await? {
+        Ok(filter) => filter,
+        Err(error) => return error.render(call).await,
+    };
     let role_filter = call.params.get("role").map(str::trim).filter(|s| !s.is_empty());
     let mut link_params = call.params.clone();
     link_params.remove("limit");
@@ -296,7 +380,7 @@ async fn group_action(call: &ServiceCall, raw_group_id: &str, host: &str) -> Res
     } else {
         call.params.get("per_page").map_or(MAX_PAGE_SIZE, ruby_to_i).clamp(1, MAX_PAGE_SIZE)
     };
-    let mut user_ids = rows::nrps_group_user_ids(pool, group.id).await?;
+    let mut user_ids = rows::nrps_group_user_ids(pool, group.id, filter.as_ref().and_then(|f| f.assignment)).await?;
     if let Some(role) = role_filter {
         match role {
             "http://purl.imsglobal.org/vocab/lis/v2/membership#Member" => {}
@@ -377,6 +461,7 @@ async fn group_action(call: &ServiceCall, raw_group_id: &str, host: &str) -> Res
         }
         m.insert("lti11_legacy_user_id".into(), json!(u.lti_context_id));
         m.insert("roles".into(), json!(role_list));
+        add_message(&mut m, filter.as_ref(), &tool, u, None, shard)?;
         if u.lti_context_id.is_none() {
             unsaved.push((members.len(), uid));
         }
@@ -402,7 +487,7 @@ async fn group_action(call: &ServiceCall, raw_group_id: &str, host: &str) -> Res
         canvas_db::lti_rows::set_user_lti_context_id(pool, uid, &id, now)
             .await
             .map_err(Fallback::after_write)?;
-        members[i]["lti11_legacy_user_id"] = json!(id);
+        set_opaque(&mut members[i], &id);
     }
 
     let mut context = Map::new();

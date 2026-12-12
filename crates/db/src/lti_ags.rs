@@ -39,9 +39,9 @@ pub async fn index(
     pool: &PgPool,
     course_id: i64,
     client_id: i64,
-    resource_link_uuid: Option<&str>,
-    tag: Option<&str>,
-    resource_id: Option<&str>,
+    resource_link_uuid: Option<&[String]>,
+    tag: Option<&[String]>,
+    resource_id: Option<&[String]>,
 ) -> Result<Vec<LineItem>, sqlx::Error> {
     sqlx::query_as(&format!(
         "SELECT {COLUMNS}
@@ -52,9 +52,9 @@ pub async fn index(
              LEFT JOIN public.lti_resource_links rl2 ON rl2.id = li2.lti_resource_link_id
              WHERE a2.type = 'Assignment' AND a2.workflow_state <> 'deleted'
                AND a2.context_type = 'Course' AND a2.context_id = $1 AND li2.client_id = $2
-               AND ($3::text IS NULL OR rl2.resource_link_uuid::text = $3))
-           AND ($4::text IS NULL OR li.tag = $4)
-           AND ($5::text IS NULL OR li.resource_id = $5)
+               AND ($3::text[] IS NULL OR rl2.resource_link_uuid::text = ANY($3)))
+           AND ($4::text[] IS NULL OR li.tag = ANY($4))
+           AND ($5::text[] IS NULL OR li.resource_id = ANY($5))
          ORDER BY li.id ASC"
     ))
     .bind(course_id)
@@ -194,6 +194,21 @@ pub async fn update_line_item(pool: &PgPool, id: i64, a: &LineItemAttrs, now: Na
     .map(drop)
 }
 
+/// The assignment attached to this tool's resource link. The controller
+/// checks both the first line item (including deleted) and any active item.
+pub async fn linked_assignment(pool: &PgPool, tool: i64, uuid: &str) -> Result<Option<(i64, Option<i64>, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT rl.id,
+                (SELECT assignment_id FROM public.lti_line_items WHERE lti_resource_link_id = rl.id ORDER BY id LIMIT 1),
+                EXISTS (SELECT 1 FROM public.lti_line_items WHERE lti_resource_link_id = rl.id AND workflow_state = 'active')
+         FROM public.lti_resource_links rl WHERE rl.context_external_tool_id = $1 AND rl.resource_link_uuid::text = $2 LIMIT 1"
+    )
+    .bind(tool)
+    .bind(uuid)
+    .fetch_optional(pool)
+    .await
+}
+
 /// `Lti::LineItem.create_line_item!`'s new uncoupled line item.
 pub async fn insert_line_item(
     pool: &PgPool,
@@ -201,12 +216,14 @@ pub async fn insert_line_item(
     root_account_id: i64,
     client_id: i64,
     a: &LineItemAttrs,
+    resource_link_id: Option<i64>,
+    extensions: &str,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "INSERT INTO public.lti_line_items (score_maximum, label, tag, resource_id, start_date_time, end_date_time,
-           assignment_id, root_account_id, client_id, coupled, extensions, workflow_state, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false, '{}', 'active', $10, $10) RETURNING id",
+           assignment_id, root_account_id, client_id, coupled, extensions, lti_resource_link_id, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false, $11::jsonb, $12, 'active', $10, $10) RETURNING id",
     )
     .bind(a.score_maximum)
     .bind(&a.label)
@@ -218,6 +235,8 @@ pub async fn insert_line_item(
     .bind(root_account_id)
     .bind(client_id)
     .bind(now)
+    .bind(extensions)
+    .bind(resource_link_id)
     .fetch_one(pool)
     .await
 }
@@ -320,7 +339,7 @@ pub struct ResultAttrs<'a> {
 
 /// `line_item.results.create!(scores_params.merge(created_at:, updated_at:, user:, submission:))`
 pub async fn insert_result(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     line_item_id: i64,
     user_id: i64,
     submission_id: Option<i64>,
@@ -373,6 +392,7 @@ pub async fn update_result(pool: &PgPool, id: i64, a: &ResultAttrs<'_>, keep_com
 /// What the scores service reads off the submission and assignment.
 #[derive(Clone, Debug, FromRow)]
 pub struct ScoreSubmission {
+    pub submission_type: Option<String>,
     pub id: i64,
     pub score: Option<f64>,
     pub root_account_id: Option<i64>,
@@ -385,7 +405,7 @@ pub struct ScoreSubmission {
 
 pub async fn submission_for(pool: &PgPool, assignment_id: i64, user_id: i64) -> Result<Option<ScoreSubmission>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, score, root_account_id, cached_due_date, grader_id, attempt, extra_attempts, submitted_at
+        "SELECT id, score, root_account_id, cached_due_date, grader_id, attempt, extra_attempts, submitted_at, submission_type
          FROM public.submissions WHERE assignment_id = $1 AND user_id = $2 LIMIT 1",
     )
     .bind(assignment_id)
@@ -457,26 +477,28 @@ pub async fn touch_course(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> 
 
 /// `course.active_users.order(:id).select(:id)`: users with an active
 /// enrollment in the course.
-pub async fn nrps_user_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+pub async fn nrps_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+    types: Option<&[&str]>,
+    assignment_id: Option<i64>,
+    student_types: &[&str],
+) -> Result<Vec<i64>, sqlx::Error> {
+    // An assignment link narrows only learners. A user with an instructor
+    // enrollment still belongs in the unfiltered or instructor-only list.
     sqlx::query_scalar(
         "SELECT DISTINCT u.id FROM public.users u JOIN public.enrollments e ON e.user_id = u.id
-         WHERE e.course_id = $1 AND e.workflow_state = 'active' ORDER BY u.id",
-    )
-    .bind(course_id)
-    .fetch_all(pool)
-    .await
-}
-
-pub async fn nrps_user_ids_by_types(pool: &PgPool, course_id: i64, types: &[&str]) -> Result<Vec<i64>, sqlx::Error> {
-    if types.is_empty() {
-        return Ok(Vec::new());
-    }
-    sqlx::query_scalar(
-        "SELECT DISTINCT u.id FROM public.users u JOIN public.enrollments e ON e.user_id = u.id
-         WHERE e.course_id = $1 AND e.workflow_state = 'active' AND e.type = ANY($2) ORDER BY u.id",
+         WHERE e.course_id = $1 AND e.workflow_state = 'active'
+           AND ($2::text[] IS NULL OR e.type = ANY($2))
+           AND ($3::bigint IS NULL OR NOT e.type = ANY($4) OR EXISTS (
+             SELECT 1 FROM public.submissions s
+             WHERE s.user_id = u.id AND s.assignment_id = $3 AND s.workflow_state <> 'deleted'
+           )) ORDER BY u.id",
     )
     .bind(course_id)
     .bind(types)
+    .bind(assignment_id)
+    .bind(student_types)
     .fetch_all(pool)
     .await
 }
@@ -497,6 +519,7 @@ pub async fn nrps_enrollments(pool: &PgPool, course_id: i64, user_ids: &[i64]) -
 /// A member's `users` columns for NRPS.
 #[derive(Clone, Debug, FromRow)]
 pub struct NrpsUser {
+    pub locale: Option<String>,
     pub id: i64,
     pub name: Option<String>,
     pub sortable_name: Option<String>,
@@ -508,7 +531,7 @@ pub struct NrpsUser {
 
 pub async fn nrps_users(pool: &PgPool, ids: &[i64]) -> Result<Vec<NrpsUser>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name, sortable_name, lti_id, lti_context_id, avatar_image_url, avatar_image_source
+        "SELECT id, locale, name, sortable_name, lti_id, lti_context_id, avatar_image_url, avatar_image_source
          FROM public.users WHERE id = ANY($1) ORDER BY id",
     )
     .bind(ids)
@@ -590,8 +613,8 @@ pub async fn insert_notice_handler(
 }
 
 /// `User.active.find_by(lti_id:)`: (id, root_account_ids).
-pub async fn active_user_by_lti_id(pool: &PgPool, lti_id: &str) -> Result<Option<(i64, Vec<i64>)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, root_account_ids FROM public.users WHERE lti_id = $1 AND workflow_state <> 'deleted' LIMIT 1")
+pub async fn active_user_by_lti_id(pool: &PgPool, lti_id: &[String]) -> Result<Option<(i64, Vec<i64>, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, root_account_ids, lti_id FROM public.users WHERE lti_id = ANY($1) AND workflow_state <> 'deleted' LIMIT 1")
         .bind(lti_id)
         .fetch_optional(pool)
         .await
@@ -735,6 +758,7 @@ pub async fn active_asset_processor(pool: &PgPool, id: i64) -> Result<Option<Ass
 /// An `lti_assets` row by uuid, with its submission's assignment, attempt and body.
 #[derive(Clone, Debug, FromRow)]
 pub struct Asset {
+    pub uuid: String,
     pub id: i64,
     pub submission_id: Option<i64>,
     pub attachment_id: Option<i64>,
@@ -745,12 +769,12 @@ pub struct Asset {
     pub body: Option<String>,
 }
 
-pub async fn asset_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<Asset>, sqlx::Error> {
+pub async fn asset_by_uuid(pool: &PgPool, uuid: &[String]) -> Result<Option<Asset>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT x.id, x.submission_id, x.attachment_id, x.discussion_entry_version_id, x.submission_attempt,
+        "SELECT x.uuid::text AS uuid, x.id, x.submission_id, x.attachment_id, x.discussion_entry_version_id, x.submission_attempt,
                 s.assignment_id, s.attempt, s.body
          FROM public.lti_assets x LEFT JOIN public.submissions s ON s.id = x.submission_id
-         WHERE x.uuid::text = $1 LIMIT 1",
+         WHERE x.uuid::text = ANY($1) LIMIT 1",
     )
     .bind(uuid)
     .fetch_optional(pool)
@@ -773,7 +797,7 @@ pub async fn newer_asset_report(pool: &PgPool, processor_id: i64, asset_id: i64,
 
 /// `reports_scope.where(timestamp: ..ts).destroy_all`: soft deletes, one row
 /// at a time in id order (rows already deleted don't change).
-pub async fn delete_asset_reports_upto(pool: &PgPool, processor_id: i64, asset_id: i64, report_type: &str, ts: NaiveDateTime, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+async fn delete_asset_reports_upto(conn: &mut sqlx::PgConnection, processor_id: i64, asset_id: i64, report_type: &str, ts: NaiveDateTime, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM public.lti_asset_reports
          WHERE lti_asset_processor_id = $1 AND lti_asset_id = $2 AND report_type = $3 AND timestamp <= $4
@@ -783,13 +807,13 @@ pub async fn delete_asset_reports_upto(pool: &PgPool, processor_id: i64, asset_i
     .bind(asset_id)
     .bind(report_type)
     .bind(ts)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     for id in ids {
         sqlx::query("UPDATE public.lti_asset_reports SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
             .bind(id)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
     }
     Ok(())
@@ -815,7 +839,9 @@ pub struct NewAssetReport<'a> {
 }
 
 pub async fn insert_asset_report(pool: &PgPool, r: &NewAssetReport<'_>, now: NaiveDateTime) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
+    let mut tx = pool.begin().await?;
+    delete_asset_reports_upto(&mut tx, r.processor_id, r.asset_id, r.report_type, r.timestamp, now).await?;
+    let id = sqlx::query_scalar(
         "INSERT INTO public.lti_asset_reports
            (report_type, timestamp, title, comment, indication_color, indication_alt, processing_progress, error_code,
             priority, extensions, lti_asset_id, lti_asset_processor_id, workflow_state, created_at, updated_at,
@@ -838,12 +864,13 @@ pub async fn insert_asset_report(pool: &PgPool, r: &NewAssetReport<'_>, now: Nai
     .bind(r.root_account_id)
     .bind(r.result)
     .bind(r.visible_to_owner)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
-/// Active Record writes the changed attributes only. Keep concurrent
-/// changes to fields untouched by the normalizers and callbacks.
+/// `developer_key.update!(public_jwk:)`: the jsonb column and `set_require_scopes`.
 pub async fn update_public_jwk(
     pool: &PgPool,
     id: i64,
@@ -875,30 +902,47 @@ pub async fn update_public_jwk(
 }
 
 /// `tool.update!(asset_processor_eula_required:)`.
-pub async fn update_tool_eula_required(pool: &PgPool, id: i64, required: bool, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
+pub async fn update_tool_eula_required(
+    conn: &mut sqlx::PgConnection,
+    id: i64,
+    required: bool,
+    identity: Option<&str>,
+    settings: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
     let changed: Option<i64> = sqlx::query_scalar(
         "UPDATE public.context_external_tools
-         SET asset_processor_eula_required = $2, updated_at = $3
-         WHERE id = $1 AND asset_processor_eula_required IS DISTINCT FROM $2
+         SET asset_processor_eula_required = $2, updated_at = $3,
+             url = CASE WHEN btrim(url) = '' THEN NULL ELSE url END,
+             domain = CASE WHEN btrim(domain) = '' THEN NULL ELSE domain END,
+             identity_hash = COALESCE($4, identity_hash), settings = COALESCE($5, settings)
+         WHERE id = $1 AND (asset_processor_eula_required IS DISTINCT FROM $2 OR $4 IS NOT NULL)
          RETURNING id",
     )
     .bind(id)
     .bind(required)
     .bind(now)
-    .fetch_optional(pool)
+    .bind(identity)
+    .bind(settings)
+    .fetch_optional(conn)
     .await?;
     Ok(changed.is_some())
 }
 
 /// `group.participating_group_memberships.order(:user_id)` user ids.
-pub async fn nrps_group_user_ids(pool: &PgPool, group_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+pub async fn nrps_group_user_ids(pool: &PgPool, group_id: i64, assignment_id: Option<i64>) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT gm.user_id FROM public.group_memberships gm
          JOIN public.users u ON u.id = gm.user_id
          WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted'
+           AND ($2::bigint IS NULL OR EXISTS (
+             SELECT 1 FROM public.submissions s
+             WHERE s.user_id = gm.user_id AND s.assignment_id = $2 AND s.workflow_state <> 'deleted'
+           ))
          ORDER BY gm.user_id ASC",
     )
     .bind(group_id)
+    .bind(assignment_id)
     .fetch_all(pool)
     .await
 }
@@ -1198,6 +1242,9 @@ pub struct ApSubmissionRow {
     pub submission_type: Option<String>,
     pub group_id: Option<i64>,
     pub real_submitter_id: Option<i64>,
+    pub attachment_id: Option<i64>,
+    pub attachment_ids: Option<String>,
+    pub body: Option<String>,
 }
 
 pub async fn find_ap_assignment_by_processor(pool: &PgPool, processor_id: i64) -> Result<Option<(i64, Option<ApAssignmentCtx>)>, sqlx::Error> {
@@ -1243,7 +1290,7 @@ pub async fn user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Erro
 
 pub async fn find_ap_active_submission(pool: &PgPool, assignment_id: i64, user_id: i64) -> Result<Option<ApSubmissionRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, user_id, attempt, submission_type, group_id, real_submitter_id
+        "SELECT id, user_id, attempt, submission_type, group_id, real_submitter_id, attachment_id, attachment_ids, body
          FROM public.submissions
          WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
          ORDER BY id ASC LIMIT 1",
@@ -1263,18 +1310,94 @@ pub async fn find_discussion_topic_for_assignment(pool: &PgPool, assignment_id: 
     .await
 }
 
-pub async fn discussion_student_has_entry_versions(pool: &PgPool, topic_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(
-           SELECT 1 FROM public.discussion_entries de
-           JOIN public.discussion_entry_versions dev ON dev.discussion_entry_id = de.id
-           WHERE de.discussion_topic_id = $1 AND de.user_id = $2 AND de.workflow_state <> 'deleted'
-         )",
+/// The most recent version of each active entry, with the current file.
+pub async fn discussion_notice_versions(
+    pool: &PgPool, topic_id: i64, user_id: i64,
+) -> Result<Vec<(i64, String, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (de.id) dev.id, dev.message, de.attachment_id
+         FROM public.discussion_entries de
+         JOIN public.discussion_entry_versions dev ON dev.discussion_entry_id = de.id
+         WHERE de.discussion_topic_id = $1 AND de.user_id = $2 AND de.workflow_state <> 'deleted'
+         ORDER BY de.id, dev.version DESC",
     )
     .bind(topic_id)
     .bind(user_id)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await
+}
+
+/// Before real_submitter_id, a group upload was identified by the
+/// attachment (or text attempt) on the first groupmate with an asset.
+pub async fn group_asset_owner(
+    pool: &PgPool, assignment: i64, group: i64, attempt: Option<i32>, attachment: Option<i64>,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT s.user_id FROM public.lti_assets a JOIN public.submissions s ON s.id = a.submission_id
+         WHERE s.assignment_id = $1 AND s.group_id = $2 AND s.workflow_state <> 'deleted'
+           AND (a.submission_attempt = $3 OR a.attachment_id = $4) ORDER BY a.id LIMIT 1",
+    )
+    .bind(assignment)
+    .bind(group)
+    .bind(attempt)
+    .bind(attachment)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AssetLocator {
+    Text(i32),
+    File(i64),
+    Entry(i64),
+}
+
+impl AssetLocator {
+    fn columns(self) -> (Option<i32>, Option<i64>, Option<i64>) {
+        match self {
+            Self::Text(attempt) => (Some(attempt), None, None),
+            Self::File(id) => (None, Some(id), None),
+            Self::Entry(id) => (None, None, Some(id)),
+        }
+    }
+}
+
+pub async fn asset_has_checksum(pool: &PgPool, submission: i64, locator: AssetLocator) -> Result<bool, sqlx::Error> {
+    let (attempt, file, entry) = locator.columns();
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.lti_assets WHERE submission_id = $1 AND sha256_checksum IS NOT NULL
+         AND (submission_attempt = $2 OR attachment_id = $3 OR discussion_entry_version_id = $4))",
+    )
+    .bind(submission).bind(attempt).bind(file).bind(entry)
+    .fetch_one(pool).await
+}
+
+/// Asset.find_or_create_by! and calculate_sha256_checksum! keep the
+/// original UUID and checksum when the same asset is submitted again.
+pub async fn save_notice_asset(
+    pool: &PgPool, submission: i64, root: i64, locator: AssetLocator, checksum: &str, uuid: &str, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let (attempt, file, entry) = locator.columns();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO public.lti_assets
+         (submission_id, submission_attempt, attachment_id, discussion_entry_version_id,
+          root_account_id, uuid, workflow_state, sha256_checksum, created_at, updated_at)
+         SELECT $1, $2, $3, $4, $5, $6::uuid, 'active', $7, $8, $8
+         WHERE NOT EXISTS (SELECT 1 FROM public.lti_assets WHERE submission_id = $1
+            AND (submission_attempt = $2 OR attachment_id = $3 OR discussion_entry_version_id = $4))
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(submission).bind(attempt).bind(file).bind(entry)
+    .bind(root).bind(uuid).bind(checksum).bind(now).execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE public.lti_assets SET sha256_checksum = $5, updated_at = $6
+         WHERE submission_id = $1 AND sha256_checksum IS NULL
+           AND (submission_attempt = $2 OR attachment_id = $3 OR discussion_entry_version_id = $4)",
+    )
+    .bind(submission).bind(attempt).bind(file).bind(entry)
+    .bind(checksum).bind(now).execute(&mut *tx).await?;
+    tx.commit().await
 }
 
 /// Submission version YAMLs ordered newest-first (`versions.sort_by(&:created_at).reverse_each`).
@@ -1307,10 +1430,14 @@ pub async fn discussion_entry_version_message(
 pub struct NrpsResourceLinkRow {
     pub id: i64,
     pub context_external_tool_id: i64,
-    pub tool_developer_key_id: Option<i64>,
-    pub tool_root_account_id: Option<i64>,
-    pub has_assignment: bool,
-    pub has_content_tag: bool,
+    pub launch_url: Option<String>,
+    pub assignment_id: Option<i64>,
+    pub submission_types: Option<String>,
+    pub tag_id: Option<i64>,
+    pub tag_type: Option<String>,
+    pub tag_tool: Option<i64>,
+    pub tag_url: Option<String>,
+    pub custom: Option<String>,
 }
 
 /// NRPS `rlid` lookup for `Lti::IMS::Providers::MembershipsProvider#validate_tool!`.
@@ -1321,23 +1448,24 @@ pub async fn nrps_resource_link(
 ) -> Result<Option<NrpsResourceLinkRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT rl.id, rl.context_external_tool_id,
-                t.developer_key_id AS tool_developer_key_id,
-                t.root_account_id AS tool_root_account_id,
-                EXISTS(
-                    SELECT 1 FROM public.lti_line_items li
-                    JOIN public.assignments a ON a.id = li.assignment_id
-                    WHERE li.lti_resource_link_id = rl.id
-                      AND a.context_id = $1 AND a.context_type = 'Course'
-                      AND a.workflow_state <> 'deleted'
-                ) AS has_assignment,
-                EXISTS(
-                    SELECT 1 FROM public.content_tags ct
-                    WHERE ct.associated_asset_type = 'Lti::ResourceLink'
-                      AND ct.associated_asset_id = rl.id
-                      AND ct.workflow_state <> 'deleted'
-                ) AS has_content_tag
+                COALESCE(t.url, t.domain) AS launch_url, a.id AS assignment_id, a.submission_types,
+                ct.id AS tag_id, ct.content_type AS tag_type, ct.content_id AS tag_tool, ct.url AS tag_url,
+                rl.custom::text AS custom
          FROM public.lti_resource_links rl
          LEFT JOIN public.context_external_tools t ON t.id = rl.context_external_tool_id
+         LEFT JOIN LATERAL (
+           SELECT a.id, a.submission_types FROM public.lti_line_items li
+           JOIN public.assignments a ON a.id = li.assignment_id
+           WHERE li.lti_resource_link_id = rl.id AND a.context_id = $1
+             AND a.context_type = 'Course' AND a.workflow_state <> 'deleted'
+           LIMIT 1
+         ) a ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT ct.* FROM public.content_tags ct
+           WHERE (ct.context_type = 'Assignment' AND ct.context_id = a.id)
+              OR (ct.associated_asset_type = 'Lti::ResourceLink' AND ct.associated_asset_id = rl.id)
+           ORDER BY (ct.context_type = 'Assignment') DESC, ct.id LIMIT 1
+         ) ct ON TRUE
          WHERE rl.resource_link_uuid = $2::uuid
          LIMIT 1",
     )
@@ -1345,4 +1473,72 @@ pub async fn nrps_resource_link(
     .bind(rlid_uuid)
     .fetch_optional(pool)
     .await
+}
+
+
+/// OAuth-authenticated membership services use Course#current_users.
+pub async fn membership_course_ids(pool: &PgPool, course: i64, limit: i64, offset: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+         ORDER BY user_id LIMIT $2 OFFSET $3",
+    )
+    .bind(course)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+}
+
+/// The legacy collator includes invited and pending enrollments too.
+pub async fn membership_enrollments(pool: &PgPool, course: i64, users: &[i64]) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT user_id, type FROM public.enrollments WHERE course_id = $1 AND user_id = ANY($2)
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') ORDER BY id",
+    )
+    .bind(course)
+    .bind(users)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn membership_groups(pool: &PgPool, course: i64, limit: i64, offset: i64) -> Result<Vec<NrpsGroup>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, context_type, context_id, root_account_id, leader_id, lti_context_id, workflow_state
+         FROM public.groups WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY id LIMIT $2 OFFSET $3",
+    )
+    .bind(course)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+}
+
+/// Persist only the assignment attributes mapped by an AGS line item.
+/// Other columns may have changed since the line item was loaded.
+pub async fn update_mapped_assignment(
+    pool: &PgPool,
+    id: i64,
+    attrs: &LineItemAttrs,
+    points: Option<f64>,
+    all_day: bool,
+    all_day_date: Option<chrono::NaiveDate>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE assignments SET title = $2, points_possible = $3, unlock_at = $4, due_at = $5,
+           all_day = $6, all_day_date = $7, updated_at = $8 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&attrs.label)
+    .bind(points)
+    .bind(attrs.start_date_time)
+    .bind(attrs.end_date_time)
+    .bind(all_day)
+    .bind(all_day_date)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
