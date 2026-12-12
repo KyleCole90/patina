@@ -6,7 +6,9 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Datelike;
+use sha2::{Digest, Sha256};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -37,7 +39,8 @@ async fn redirect_proxy(State(app): State<AppState>, req: Request) -> Response {
     let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
         return axum::response::IntoResponse::into_response(StatusCode::PAYLOAD_TOO_LARGE);
     };
-    crate::page::serve_error_page(app, parts, bytes, move |r| async move {
+    let request_context = rc.clone();
+    let res = crate::page::serve_error_page(app, parts, bytes, move |r| async move {
         let Some(state) = r.params.get("state") else {
             return redirect_proxy_400(r, "The state parameter is required", has_sess, rc).await;
         };
@@ -45,11 +48,28 @@ async fn redirect_proxy(State(app): State<AppState>, req: Request) -> Response {
             return redirect_proxy_400(r, "Invalid state parameter", has_sess, rc).await;
         };
         let Some(uri) = claims.get("redirect_uri").and_then(Value::as_str) else {
-            return Err(Fallback("redirect_proxy state without redirect_uri"));
+            crate::after_write::note_no_context();
+            let value = api::Param::from_json(claims.get("redirect_uri").cloned().unwrap_or_default());
+            let message = format!(
+                "bad URI (is not URI?): {} caused by undefined method 'to_str' for {}",
+                value.ruby_inspect(), api::raised::receiver(&value),
+            );
+            return Err(Fallback::raised("URI::InvalidURIError", message));
         };
-        if uri.contains('#') || uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(Fallback("redirect_proxy redirect_uri shape"));
+        if !crate::ruby_uri::valid_reference(uri) {
+            crate::after_write::note_no_context();
+            let mut dumped = String::new();
+            for ch in api::params::ruby_str_inspect(uri).chars() {
+                match ch as u32 {
+                    0..=127 => dumped.push(ch),
+                    n @ 128..=65535 => dumped.push_str(&format!("\\u{n:04X}")),
+                    n => dumped.push_str(&format!("\\u{{{n:X}}}")),
+                }
+            }
+            let message = if uri.is_ascii() { "bad URI (is not URI?):" } else { "URI must be ascii only" };
+            return Err(Fallback::raised("URI::InvalidURIError", format!("{message} {dumped}")));
         }
+        let (uri, fragment) = uri.split_at(uri.find('#').unwrap_or(uri.len()));
         // `params.permit(:state, :code).to_h.to_query`: sorted, CGI-escaped
         let mut pairs = Vec::new();
         for k in ["code", "state"] {
@@ -63,21 +83,24 @@ async fn redirect_proxy(State(app): State<AppState>, req: Request) -> Response {
             Some((base, _)) => format!("{base}?{query}"),
             None => format!("{uri}?{query}"),
         };
-        Ok(crate::routes::auth::login_redirect::cache_buster(xhr, crate::redirect::found(&url)))
+        let location = crate::redirect::location(&r.base_url(), &format!("{url}{fragment}"));
+        Ok(crate::routes::auth::login_redirect::cache_buster(xhr, crate::redirect::found(&location)))
     })
-    .await
+    .await;
+    public_response(res, request_context, has_sess)
 }
 
-async fn redirect_proxy_400(
-    r: crate::page::Req,
-    msg: &'static str,
-    has_sess: bool,
+/// Both controllers skip load_user. A public response does not need a
+/// new session. Rendering an exception can still write the session, but
+/// the shared page renderer's CSRF cookie does not apply here.
+fn public_response(
+    mut res: Response,
     rc: Option<crate::request_context::RequestContext>,
-) -> Outcome {
-    let now = r.ctx.clock.now().timestamp();
-    let app = r.ctx.app.clone();
-    let mut res = super::misc::render_400_page_req(r, Some(msg), true).await?;
-    // `OAuthProxyController` skips `load_user`, so strip `_csrf_token` set by `page::render`.
+    has_sess: bool,
+) -> Response {
+    if res.extensions().get::<crate::proxy::Proxied>().is_some() {
+        return res;
+    }
     let kept: Vec<HeaderValue> = res
         .headers()
         .get_all(header::SET_COOKIE)
@@ -89,6 +112,23 @@ async fn redirect_proxy_400(
     for v in kept {
         res.headers_mut().append(header::SET_COOKIE, v);
     }
+    if !has_sess && !res.headers().contains_key(header::SET_COOKIE)
+        && let Some(rc) = rc
+    {
+        rc.forget_session_id();
+    }
+    res
+}
+
+async fn redirect_proxy_400(
+    r: crate::page::Req,
+    msg: &'static str,
+    has_sess: bool,
+    rc: Option<crate::request_context::RequestContext>,
+) -> Outcome {
+    let now = r.ctx.clock.now().timestamp();
+    let app = r.ctx.app.clone();
+    let mut res = super::misc::render_400_page_req(r, Some(msg), true).await?;
     if !has_sess {
         let sid = rc
             .as_ref()
@@ -116,18 +156,24 @@ async fn redirect_proxy_400(
 /// `SecurityController.key_storages_by_path`: each path's
 /// `CanvasSecurity::KeyStorage` prefix.
 async fn lti_jwks(State(app): State<AppState>, req: Request) -> Response {
-    let xhr = is_xhr(&req);
-    api::serve(app, req, move |call| jwks(call, "lti-keys", xhr)).await
+    serve_jwks(app, req, "lti-keys").await
 }
 
 async fn services_jwks(State(app): State<AppState>, req: Request) -> Response {
-    let xhr = is_xhr(&req);
-    api::serve(app, req, move |call| jwks(call, "services-jwt", xhr)).await
+    serve_jwks(app, req, "services-jwt").await
 }
 
 async fn oauth2_jwks(State(app): State<AppState>, req: Request) -> Response {
+    serve_jwks(app, req, "oauth2-asymmetric").await
+}
+
+async fn serve_jwks(app: AppState, mut req: Request, prefix: &'static str) -> Response {
     let xhr = is_xhr(&req);
-    api::serve(app, req, move |call| jwks(call, "oauth2-asymmetric", xhr)).await
+    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
+    let has_sess = super::misc::has_session_cookie(req.headers());
+    req.extensions_mut().remove::<crate::session_sync::UserIdSlot>();
+    let res = api::serve(app, req, move |call| jwks(call, prefix, xhr)).await;
+    public_response(res, rc, has_sess)
 }
 
 const KEY_NAMES: [&str; 3] = ["jwk-past.json", "jwk-present.json", "jwk-future.json"];
@@ -161,14 +207,20 @@ fn public_jwk(private: &Map<String, Value>) -> Result<Value, Fallback> {
     if private.get("kty").and_then(Value::as_str) != Some("RSA") {
         return Err(Fallback("jwks non-RSA key"));
     }
-    let (Some(e), Some(n), Some(kid)) = (private.get("e"), private.get("n"), private.get("kid")) else {
-        return Err(Fallback("jwks key without e, n or kid"));
+    let (Some(e), Some(n)) = (private.get("e"), private.get("n")) else {
+        return Err(Fallback("jwks key without e or n"));
     };
+    // JSON::JWK#calculate_default_kid hashes the normalized public fields
+    // in RFC 7638 order before the key is converted to an OpenSSL key.
+    let kid = private.get("kid").filter(|v| **v != false && !api::Param::from_json((*v).clone()).blank()).cloned().unwrap_or_else(|| {
+        let canonical = json!({"e": e, "kty": "RSA", "n": n}).to_string();
+        json!(URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes())))
+    });
     let mut out = Map::new();
     out.insert("kty".into(), json!("RSA"));
     out.insert("e".into(), e.clone());
     out.insert("n".into(), n.clone());
-    out.insert("kid".into(), kid.clone());
+    out.insert("kid".into(), kid);
     for k in ["alg", "use"] {
         if let Some(v) = private.get(k) {
             out.insert(k.into(), v.clone());
@@ -179,17 +231,23 @@ fn public_jwk(private: &Map<String, Value>) -> Result<Value, Fallback> {
 
 async fn jwks(call: Call, prefix: &'static str, xhr: bool) -> Outcome {
     let keys = private_keys(&call, prefix).await?;
+    let public: Vec<Value> = keys.iter().map(public_jwk).collect::<Result<_, _>>()?;
     if call.params.has("rotation_check") {
-        let today = call.ctx.clock.now().date_naive();
+        let now = call.ctx.clock.now_naive();
+        let today = now.date();
+        let zone = crate::time_parse::request_zone(&call.ctx).await?;
         let mut reports = Vec::new();
-        for (i, key) in keys.iter().enumerate() {
-            // `JWKKeyPair.time_from_kid`: the iso8601 time before the first `_`
-            let kid = key.get("kid").and_then(Value::as_str).ok_or(Fallback("jwks rotation_check kid"))?;
+        for (i, key) in public.iter().enumerate() {
+            // JWKKeyPair.time_from_kid uses Time.zone.parse on the first field.
+            let kid = key["kid"].as_str().ok_or_else(|| {
+                crate::after_write::note_no_context();
+                Fallback::no_method_on("split", &api::Param::from_json(key["kid"].clone()))
+            })?;
             let stamp = kid.split('_').next().unwrap_or_default();
-            let date = chrono::DateTime::parse_from_rfc3339(stamp)
-                .map_err(|_| Fallback("jwks rotation_check unparsed kid"))?
-                .with_timezone(&chrono::Utc)
-                .date_naive();
+            let date = crate::time_parse::zone_parse(&zone, stamp, now)
+                .map_err(|_| Fallback::raised("ArgumentError", "invalid date".into()))?
+                .ok_or_else(|| Fallback::nil_method("utc"))?
+                .date();
             let this_month = (today.year_ce(), today.month()) == (date.year_ce(), date.month());
             reports.push(json!(format!(
                 "today is day {} and key {i} is {}from this month",
@@ -203,7 +261,6 @@ async fn jwks(call: Call, prefix: &'static str, xhr: bool) -> Outcome {
         }
         return Ok(res);
     }
-    let public: Vec<Value> = keys.iter().map(public_jwk).collect::<Result<_, _>>()?;
     let pool = call.ctx.app.db.default_pool();
     let age = canvas_db::settings::get(pool, "public_jwk_cache_age_in_seconds")
         .await?

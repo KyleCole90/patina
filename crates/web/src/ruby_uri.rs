@@ -122,6 +122,11 @@ impl Uri<'_> {
     }
 }
 
+/// `URI.parse` accepts relative references as well as absolute URLs.
+pub(crate) fn valid_reference(raw: &str) -> bool {
+    raw.is_ascii() && split(raw).is_some()
+}
+
 /// `RFC3986_URI.match(uri) || RFC3986_relative_ref.match(uri)`.
 fn split(s: &str) -> Option<Uri<'_>> {
     absolute(s).or_else(|| relative(s))

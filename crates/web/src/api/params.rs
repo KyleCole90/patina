@@ -121,7 +121,7 @@ impl Param {
         }
     }
 
-    fn from_json(v: serde_json::Value) -> Param {
+    pub(crate) fn from_json(v: serde_json::Value) -> Param {
         use serde_json::Value;
         match v {
             Value::Null => Param::Null,
