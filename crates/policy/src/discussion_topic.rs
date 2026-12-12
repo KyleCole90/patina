@@ -464,7 +464,46 @@ impl<'a> Policy<'a> {
         false
     }
 
-    /// `DiscussionTopic#visible_for?(user)`
+    /// `DiscussionTopic#address_book_context_for`. None searches the whole
+    /// context. An empty list means the sender sees no target sections.
+    pub fn topic_address_book_sections(&self, dt: &DiscussionTopic, user: UserId) -> Option<Vec<i64>> {
+        use crate::facts::CourseState;
+        let TopicContext::Course(cid) = dt.context else {
+            return None;
+        };
+        let course = self.course(cid);
+        if dt.only_visible_to_overrides {
+            let overrides = self.all_active_overrides_for(OverrideTarget::DiscussionTopic(dt.id));
+            if overrides.iter().all(|o| o.set_type == "CourseSection") {
+                let visible = self.course_section_visibility(
+                    course, Some(user), &["deleted", "rejected", "inactive"],
+                );
+                return Some(overrides.iter().filter_map(|o| o.set_id)
+                    .filter(|id| visible.as_ref().is_none_or(|ids| ids.contains(id))).collect());
+            }
+        }
+        if !dt.is_section_specific {
+            return None;
+        }
+        // `sections_for` uses actual section membership for everyone
+        // except an active instructor with unrestricted privileges.
+        let mut ids = self.facts.coursework.topic_section_visibilities
+            .get(&dt.id).cloned().unwrap_or_default();
+        let enrollments = self.facts.coursework.cw_enrollments.iter()
+            .filter(|e| e.user_id == user && e.course_id == cid);
+        if !enrollments.clone().any(|e| {
+            e.kind.instructor() && e.workflow_state == "active"
+                && !e.limit_privileges_to_course_section
+                && matches!(course.state, CourseState::Created | CourseState::Claimed | CourseState::Available)
+        }) {
+            let enrolled: Vec<i64> = enrollments
+                .filter(|e| !matches!(e.workflow_state.as_str(), "rejected" | "completed" | "deleted" | "inactive"))
+                .map(|e| e.course_section_id).collect();
+            ids.retain(|id| enrolled.contains(id));
+        }
+        Some(ids)
+    }
+
     /// `DiscussionTopic#visible_for?(user)`, for callers that check it apart from `:read`.
     pub fn topic_visible(&self, dt: &DiscussionTopic, user: Option<UserId>) -> bool {
         self.topic_visible_for(dt, user)
