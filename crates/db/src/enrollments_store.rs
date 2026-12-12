@@ -2476,6 +2476,7 @@ pub async fn query_temporary_enrollments(
     as_recipient: bool,
     expanded_states: Option<&[String]>,
     filter: &EnrollmentIndexFilter<'_>,
+    numeric: bool,
 ) -> Result<Vec<TempEnrollmentCandidate>, sqlx::Error> {
     let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
         "SELECT e.id, e.user_id, e.type, u.sortable_name, e.start_at, e.end_at,
@@ -2506,7 +2507,11 @@ pub async fn query_temporary_enrollments(
         qb.push(" AND c.enrollment_term_id = ");
         qb.push_bind(term_id);
     }
-    qb.push(" ORDER BY e.type ASC, e.start_at ASC, e.end_at ASC, e.id ASC");
+    if numeric {
+        qb.push(" ORDER BY e.type, (u.sortable_name COLLATE public.\"und-u-kn-true\"), e.id");
+    } else {
+        qb.push(" ORDER BY e.type ASC, e.start_at ASC, e.end_at ASC, e.id ASC");
+    }
     qb.build_query_as().fetch_all(pool).await
 }
 

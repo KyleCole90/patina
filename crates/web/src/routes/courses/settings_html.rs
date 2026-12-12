@@ -336,7 +336,7 @@ pub async fn course_settings(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |r| course_settings_page(r, id, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| course_settings_page(r, id, headers)).await
 }
 
 fn html_escape(s: &str) -> String {
@@ -466,28 +466,6 @@ async fn flag_on(
         .map_err(crate::routes::courses::flag_error)
 }
 
-/// `Account#self_enrollment_allowed?`: the nearest account with a non-blank
-/// `self_enrollment` setting decides. `chain` is root first.
-fn self_enrollment_allowed(chain: &[pedb::AccountSettingRow], has_sis_id: bool) -> bool {
-    for acc in chain.iter().rev() {
-        let s = Settings::parse(acc.settings.as_deref());
-        let blank = match s.get("self_enrollment") {
-            None | Some(yaml_rust2::Yaml::Null) | Some(yaml_rust2::Yaml::Boolean(false)) => true,
-            Some(yaml_rust2::Yaml::String(v)) => v.trim().is_empty(),
-            _ => false,
-        };
-        if blank {
-            continue;
-        }
-        return match s.word("self_enrollment") {
-            Some("any") => true,
-            Some("manually_created") => !has_sis_id,
-            _ => false,
-        };
-    }
-    false
-}
-
 fn masked_csrf_input(req: &Req) -> String {
     if !req.ctx.csrf.protect {
         return String::new();
@@ -608,18 +586,11 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     let elementary_enabled = ctx.elementary_enabled();
     let elementary_subject = ctx.elementary_subject();
     let elementary_homeroom = ctx.elementary_homeroom();
-    if flag_on(&req, &shell, ContextRef::Account(course.account_id), "intelligent_insights_modernisation").await? {
-        return Err(Fallback("courses#settings intelligent_insights_modernisation"));
-    }
-    if flag_on(&req, &shell, ContextRef::Course(cid), "ams_course_integration").await? {
-        return Err(Fallback("courses#settings ams_course_integration"));
-    }
-    if flag_on(&req, &shell, ContextRef::Account(course.root_account_id), "lti_apps_page_instructors").await? {
-        return Err(Fallback("courses#settings lti_apps_page_instructors"));
-    }
-    if flag_on(&req, &shell, ContextRef::Account(course.root_account_id), "course_navigation_and_feature_options_permissions").await? {
-        return Err(Fallback("courses#settings course_navigation_and_feature_options_permissions"));
-    }
+    let insights = flag_on(&req, &shell, ContextRef::Account(course.account_id), "intelligent_insights_modernisation").await?;
+    let quiz_settings = flag_on(&req, &shell, ContextRef::Course(cid), "ams_course_integration").await?;
+    let apps_tab = !elementary_homeroom
+        && flag_on(&req, &shell, ContextRef::Account(course.root_account_id), "lti_apps_page_instructors").await?;
+    let details_permission = flag_on(&req, &shell, ContextRef::Account(course.root_account_id), "course_navigation_and_feature_options_permissions").await?;
 
     let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
     let full_chain = cdb::account_chain(pool, course.account_id).await?;
@@ -641,7 +612,9 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         },
     )
     .await?;
-    let settings_sub_nav_links = settings_sub_nav_links(&settings_sub_nav_tools)?;
+    let settings_sub_nav_links = super::sub_navigation::links(
+        &settings_sub_nav_tools, super::sub_navigation::Placement::Settings,
+    )?;
 
     let turnitin_enabled = aedb::find_plugin_setting(pool, "turnitin")
         .await
@@ -656,14 +629,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         .map(|a| Settings::parse(a.settings.as_deref()))
         .unwrap_or_else(|| Settings::parse(None));
     let enable_alerts = root_settings.truthy("enable_alerts");
-    if root_settings.truthy("course_visibility_overrides") {
-        return Err(Fallback("courses#settings course_visibility_overrides"));
-    }
     let course_settings = Settings::parse(course.settings.as_deref());
-    if course_settings.truthy("self_enrollment") {
-        return Err(Fallback("courses#settings self_enrollment"));
-    }
-
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
     let base_url = req.base_url();
@@ -749,8 +715,9 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         chain_manage,
     ) = acct_rights;
 
-    let can_manage = ctx.can("manage") && ctx.can("manage_course_content_edit");
-    let can_set_grading_scheme = ctx.can("set_grading_scheme") && ctx.can("manage_course_content_edit");
+    let can_edit = ctx.can(if details_permission { "manage_course_details" } else { "manage_course_content_edit" });
+    let can_manage = ctx.can("manage") && can_edit;
+    let can_set_grading_scheme = ctx.can("set_grading_scheme") && can_edit;
     let prevent_renaming = root_settings.truthy("prevent_course_renaming_by_teachers");
     let prevent_avail = root_settings.truthy("prevent_course_availability_editing_by_teachers");
     let can_rename_course = can_manage_courses || (can_manage && !prevent_renaming);
@@ -760,23 +727,20 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     // `:full` unless every live enrollment of the viewer is section-limited.
     let mut vis = canvas_db::serializer_rows::visibilities(pool, cid, me).await?;
     vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
-    if !vis.is_empty() && vis.iter().all(|v| v.1) {
-        return Err(Fallback("courses#settings section-limited roster"));
-    }
-    let role_data = sdb::role_data_full(pool, cid, course.account_id, course.root_account_id).await?;
+    let visible_sections = (!vis.is_empty() && vis.iter().all(|v| v.1))
+        .then(|| vis.iter().map(|v| v.0).collect::<Vec<_>>());
+    let role_data = sdb::role_data(
+        pool, cid, course.account_id, course.root_account_id, visible_sections.as_deref(),
+    ).await?;
 
     let sections = sdb::sections(pool, cid).await?;
-    if sdb::has_name_ties(&sections) {
-        return Err(Fallback("courses#settings sections with equal names"));
-    }
-    if sections.iter().any(|s| s.nonxlist_course_id.is_some() || s.course_id != cid) {
-        return Err(Fallback("courses#settings crosslisted sections"));
-    }
-    let has_multiple_sections = sections.len() > 1;
-    let default_section_id = sections
-        .iter()
+    // Moved sections only appear on the Sections tab, not in the
+    // course's active section count, default or CONTEXTS.
+    let active_sections = sections.iter().filter(|s| s.course_id == cid);
+    let has_multiple_sections = active_sections.clone().count() > 1;
+    let default_section_id = active_sections.clone()
         .find(|s| s.default_section.unwrap_or(false))
-        .or_else(|| sections.first())
+        .or_else(|| active_sections.clone().next())
         .map(|s| s.id);
 
     let _facts_home = cdb::course_home_facts(pool, cid, course.account_id, me, now).await?;
@@ -800,13 +764,14 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         for (sid, sname, sacct) in raw {
             let schain = pedb::account_chain_settings(pool, sacct).await?;
             if account_inherited_bool(&schain, "enable_as_k5_account", false) {
-                let key = crate::routes::calendar::collation_key(&sname)
-                    .ok_or(Fallback("courses#settings synced subject sort key"))?;
-                out.push((key, sid, sname));
+                out.push((sid, sname));
             }
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        out.into_iter().map(|(_, id, name)| (id, name)).collect()
+        let names = out.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>();
+        let ranks = crate::routes::calendar::icu_ranks(pool, &names).await?;
+        let mut ranked: Vec<_> = ranks.into_iter().zip(out).collect();
+        ranked.sort_by_key(|(rank, (id, _))| (*rank, *id));
+        ranked.into_iter().map(|(_, subject)| subject).collect()
     } else {
         vec![]
     };
@@ -821,21 +786,16 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
 
     let is_site_admin = sdb::has_site_admin_account_user(pool, me, shell.site_admin).await?;
     let term_info = sdb::enrollment_term(pool, course.enrollment_term_id).await?;
-    if term_info.as_ref().is_some_and(|t| t.ambiguous_override) {
-        return Err(Fallback("courses#settings multiple student term overrides"));
-    }
     let all_terms = cdb::root_account_active_terms(pool, course.root_account_id).await?;
 
-    let grade_export_enabled = aedb::find_plugin_setting(pool, "grade_export")
-        .await
-        .map_err(Fallback::after_write)?
-        .is_some_and(|r| !r.disabled.unwrap_or(false));
-    let sis_syncing = account_inherited_bool(&account_chain, "sis_syncing", false);
-    let publishing_enabled =
-        (grade_export_enabled || sis_syncing) && ctx.can("manage_grades");
-    if publishing_enabled {
-        return Err(Fallback("courses#settings grade publishing enabled"));
-    }
+    // Course#allows_grade_publishing_by checks the plugin's configured
+    // exporter. The built-in CSV format needs no publishing pseudonym.
+    let publishing_enabled = ctx.can("manage_grades")
+        && aedb::find_plugin_setting(pool, "grade_export")
+            .await
+            .map_err(Fallback::after_write)?
+            .is_some_and(|r| !r.disabled.unwrap_or(false)
+                && Settings::parse(r.settings.as_deref()).str("format_type") == Some("instructure_csv"));
 
     // Feature flags
     let membership_service_flag = flag_on(
@@ -941,7 +901,9 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         root_settings.word("self_registration"),
         Some("all" | "observer")
     );
-    let self_enrollment_allowed = self_enrollment_allowed(&account_chain, course.sis_source_id.is_some());
+    let self_enrollment_allowed = super::self_enroll::allowed(
+        account_chain.iter().rev().map(|a| a.settings.as_deref()), course.sis_source_id.is_some(),
+    );
 
     let app_center_enabled = aedb::find_plugin_setting(pool, "app_center")
         .await
@@ -953,12 +915,6 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     } else {
         None
     };
-    if course_gs
-        .as_ref()
-        .is_some_and(|g| g.context_type.as_deref() != Some("Course") || g.context_id != Some(cid))
-    {
-        return Err(Fallback("courses#settings grading standard from another context"));
-    }
     let default_gs_id = if course.grading_standard_id.is_some() {
         course.grading_standard_id
     } else {
@@ -1010,7 +966,14 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     let course_code = course.course_code.as_deref().unwrap_or("");
     let course_available = course.workflow_state == "available";
     let mut sections_ctx_map = Map::new();
-    for s in &sections {
+    // CONTEXTS walks course_sections in scan order. Only the tab uses
+    // the name-sorted union with moved sections.
+    let by_id: std::collections::HashMap<_, _> = active_sections.map(|s| (s.id, s)).collect();
+    for id in sdb::active_section_ids_scan_order(pool, cid).await? {
+        if visible_sections.as_ref().is_some_and(|allowed| !allowed.contains(&id)) {
+            continue;
+        }
+        let Some(s) = by_id.get(&id) else { continue };
         sections_ctx_map.insert(
             s.id.to_string(),
             json!({
@@ -1070,7 +1033,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         .unwrap_or(5400);
 
     let student_term_override = term_info.as_ref().and_then(|t| {
-        if t.student_override_start_at.is_some() || t.student_override_end_at.is_some() {
+        if t.has_student_override {
             Some(json!({
                 "start_at": t.student_override_start_at.map(iso8601),
                 "end_at": t.student_override_end_at.map(iso8601),
@@ -1170,7 +1133,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         json!(false)
     };
     env.insert("COURSE_COLOR".into(), course_color_env);
-    env.insert("PUBLISHING_ENABLED".into(), json!(false));
+    env.insert("PUBLISHING_ENABLED".into(), json!(publishing_enabled));
     env.insert("COURSE_COLORS_ENABLED".into(), json!(elementary_enabled));
     env.insert(
         "COURSE_VISIBILITY_OPTION_DESCRIPTIONS".into(),
@@ -1218,35 +1181,43 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         let mut out = Vec::with_capacity(alert_rows.len());
         for a in alert_rows {
             let parsed = crate::api::raised::yaml(&a.recipients)?;
+            // Alert#as_json resolves legacy role names against the
+            // account chain. A missing role raises when Rails reads .id.
             let items = match parsed {
                 YamlVal::Array(arr) => arr,
                 YamlVal::Nil => vec![],
-                _ => return Err(Fallback("courses#settings alert recipients non-array")),
+                YamlVal::Hash(h) | YamlVal::HashWithIndifferentAccess(h) => h.into_iter()
+                    .map(|(key, value)| YamlVal::Array(vec![key, value])).collect(),
+                _ => return Err(Fallback::RAISED),
             };
             let mut recips = Vec::with_capacity(items.len());
             for item in items {
-                match item {
-                    YamlVal::Symbol(s) => recips.push(json!(format!(":{s}"))),
-                    YamlVal::Hash(entries) | YamlVal::HashWithIndifferentAccess(entries) => {
-                        let rid = entries.iter().find_map(|(k, v)| match (k, v) {
-                            (YamlVal::Symbol(s) | YamlVal::Str(s), YamlVal::Int(n))
-                                if s == "role_id" =>
-                            {
-                                Some(*n)
-                            }
-                            _ => None,
-                        });
-                        if let Some(id) = rid {
-                            recips.push(json!(id));
+                let value = match &item {
+                    YamlVal::Str(name) => {
+                        use canvas_db::accounts_roles_rows as roles;
+                        let ids: Vec<_> = full_chain.iter().map(|row| row.id).collect();
+                        let built_in = roles::built_in_roles(pool, course.root_account_id).await?
+                            .into_iter().find(|role| role.name == *name);
+                        let role = if built_in.is_some() {
+                            built_in
                         } else {
-                            return Err(Fallback("courses#settings alert hash recipient"));
-                        }
+                            roles::find_custom_roles_by_name(pool, &ids, name).await?.into_iter()
+                                .min_by_key(|role| (role.workflow_state != "active",
+                                    ids.iter().position(|id| Some(*id) == role.account_id)))
+                        };
+                        json!(role.filter(|role| role.is_account_role()).ok_or_else(|| {
+                            Fallback::raised("NoMethodError", "undefined method 'id' for nil".to_owned())
+                        })?.id)
                     }
-                    YamlVal::Str(_) => {
-                        return Err(Fallback("courses#settings alert string role recipient"));
-                    }
-                    _ => return Err(Fallback("courses#settings alert recipient type")),
-                }
+                    YamlVal::Hash(entries) => super::settings::yaml_to_json(entries.iter().find_map(|(key, value)| {
+                        matches!(key, YamlVal::Symbol(s) if s == "role_id").then_some(value)
+                    })),
+                    YamlVal::HashWithIndifferentAccess(_) => super::settings::yaml_to_json(item.get("role_id")),
+                    YamlVal::Symbol(name) => json!(format!(":{name}")),
+                    YamlVal::Nil => json!(":"),
+                    _ => json!(format!(":{}", super::settings::yaml_to_json(Some(&item)))),
+                };
+                recips.push(value);
             }
             out.push(json!({
                 "id": a.id,
@@ -1258,6 +1229,12 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         out
     };
     env.insert("ALERTS".into(), json!({ "data": alerts_data }));
+    let mut remotes = Map::new();
+    remotes.insert("ams".into(), json!({ "launch_url": Value::Null, "api_url": Value::Null }));
+    if insights {
+        let criteria = crate::routes::k5_subject::course_criteria_env(&req, &mut env, cid, course.account_id).await?;
+        remotes.insert("canvas_course_criteria".into(), criteria["canvas_course_criteria"].clone());
+    }
     if grading_scheme_updates {
         env.insert("COURSE_DEFAULT_GRADING_SCHEME_ID".into(), json!(default_gs_id));
     }
@@ -1562,7 +1539,15 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
             );
         }
     }
-    right.push_str("    </tbody>\n  </table>\n</div>\n");
+    right.push_str("    </tbody>\n  </table>\n");
+    if insights {
+        right.push_str(r#"<div class="course-criteria">
+          <h3>Course Criteria</h3>
+          <div id="criteria-mount"></div>
+        </div>
+"#);
+    }
+    right.push_str("</div>\n");
 
     // Build tabs array for SettingsTabs React mount
     let mut tabs_props = vec![
@@ -1575,6 +1560,12 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     if !elementary_homeroom {
         tabs_props.push(json!({ "id": "tools", "title": "Apps", "contentMount": "tab-tools-mount" }));
     }
+    if apps_tab {
+        tabs_props.push(json!({ "id": "apps", "title": "Apps (New)", "contentMount": "tab-apps-mount" }));
+    }
+    if publishing_enabled {
+        tabs_props.push(json!({ "id": "grade-publishing", "title": "Grade Syncing", "contentMount": "tab-grade-publishing-mount" }));
+    }
     let show_alerts_tab = enable_alerts && ctx.can("manage_interaction_alerts");
     if show_alerts_tab {
         tabs_props.push(json!({ "id": "alerts", "title": "Alerts", "contentMount": "tab-alerts-mount" }));
@@ -1584,6 +1575,12 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     }
     if can_update && msft_sync_flag {
         tabs_props.push(json!({ "id": "integrations", "title": "Integrations", "contentMount": "tab-integrations-mount" }));
+    }
+    if quiz_settings {
+        tabs_props.push(json!({ "id": "quiz_settings", "title": "Quiz Settings", "contentMount": "tab-quiz-settings-mount" }));
+    }
+    if insights {
+        tabs_props.push(json!({ "id": "criteria", "title": "Course Criteria", "contentMount": "tab-criteria-mount" }));
     }
     let tabs_props_json = serde_json::to_string(&json!({ "tabs": tabs_props })).unwrap_or_default();
 
@@ -1755,13 +1752,31 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         for &(aid, ok) in &chain_manage {
             if ok {
                 let tree = sdb::subaccount_tree(pool, aid).await?;
-                if tree.len() > 500 {
-                    return Err(Fallback("courses#settings sub-account lookup field"));
-                }
-                if tree.iter().any(|r| r.has_horizon_setting) {
-                    return Err(Fallback("courses#settings horizon account setting"));
-                }
+                let limit = canvas_db::settings::get(pool, "course_settings_sub_account_dropdown_limit").await?
+                    .and_then(|raw| raw.parse::<usize>().ok()).unwrap_or(500);
+                let lookup = aid == course.root_account_id && tree.len() > limit;
+                let mut horizon = std::collections::HashSet::new();
+                if tree.iter().any(|row| row.has_horizon_setting)
+                    || full_chain.iter().any(|a| a.settings.as_deref().is_some_and(|s| s.contains("horizon_account")))
                 {
+                    for row in tree.iter().filter(|row| !lookup || row.id == aid) {
+                        let chain = cdb::account_chain(pool, row.id).await?;
+                        if super::settings::resolve_inherited_bool(&chain, "horizon_account", false)?.0
+                            && flag_on(&req, &shell, ContextRef::Account(row.id), "horizon_course_setting").await?
+                        {
+                            horizon.insert(row.id);
+                        }
+                    }
+                }
+                if lookup {
+                    let account = full_chain.first().and_then(|a| a.name.as_deref()).unwrap_or("");
+                    let _ = write!(content, concat!(
+                        "<a href=\"/accounts/{}/sub_accounts.json?include_self=1\" id=\"course_account_id_url\" style=\"display: none;\">&nbsp;</a>\n",
+                        "                  <input type=\"hidden\" name=\"course[account_id]\" id=\"course_account_id\" value=\"{}\"/>\n",
+                        "                  <input type=\"text\" name=\"account[name]\" id=\"course_account_id_lookup\" value=\"{}\" style=\"width: 150px;\" data-is-horizon=\"{}\"/>"
+                    ), aid, course.account_id, html_escape(account), horizon.contains(&aid));
+                    rendered_subacct_select = true;
+                } else {
                     content.push_str("<select name=\"course[account_id]\" id=\"course_account_id\">");
                     let mut by_parent: HashMap<Option<i64>, Vec<&sdb::SubaccountTreeRow>> = HashMap::new();
                     for row in &tree {
@@ -1773,6 +1788,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
                         node: &sdb::SubaccountTreeRow,
                         depth: usize,
                         selected_id: i64,
+                        horizon: &std::collections::HashSet<i64>,
                     ) {
                         let indent = "&nbsp;&nbsp;".repeat(depth);
                         let sel = if node.id == selected_id { " selected" } else { "" };
@@ -1780,17 +1796,17 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
                             out,
                             "<option value=\"{}\"{sel} data-is-horizon=\"{}\">{indent}{}</option>",
                             node.id,
-                            false,
+                            horizon.contains(&node.id),
                             html_escape(&node.name)
                         );
                         if let Some(children) = by_parent.get(&Some(node.id)) {
                             for ch in children {
-                                emit_opts(out, by_parent, ch, depth + 1, selected_id);
+                                emit_opts(out, by_parent, ch, depth + 1, selected_id, horizon);
                             }
                         }
                     }
                     if let Some(root_node) = tree.iter().find(|r| r.id == aid) {
-                        emit_opts(&mut content, &by_parent, root_node, 0, course.account_id);
+                        emit_opts(&mut content, &by_parent, root_node, 0, course.account_id, &horizon);
                     }
                     content.push_str("</select>");
                     rendered_subacct_select = true;
@@ -2080,7 +2096,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     } else {
         "course"
     };
-    let files_vis = course_settings.word("files_visibility").unwrap_or("course");
+    let files_vis = course_settings.word("files_visibility").unwrap_or(vis_val);
     let custom_vis = syl_vis != vis_val || files_vis != vis_val;
     let indexed = course.indexed.unwrap_or(false);
     let vis_opts: &[(&str, &str)] = &[
@@ -2205,7 +2221,12 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     let root_self_reg = sdb::root_self_registration(pool, course.root_account_id).await?;
     // `enroll_url(@context.self_enrollment_code || '{{ self_enrollment_code }}')`
     let self_enrolling = course.self_enrollment.unwrap_or(false);
-    let raw_code = course.self_enrollment_code.as_deref().unwrap_or("{{ self_enrollment_code }}");
+    let generated = if self_enrolling && self_enrollment_allowed && course.self_enrollment_code.is_none() {
+        super::self_enroll::generate_code(pool).await?
+    } else {
+        None
+    };
+    let raw_code = course.self_enrollment_code.as_deref().or(generated.as_deref()).unwrap_or("{{ self_enrollment_code }}");
     let mut enroll_code = String::with_capacity(raw_code.len());
     for b in raw_code.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -2412,42 +2433,56 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         let s_start = s.start_at.map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
         let s_end = s.end_at.map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
         content.push_str("      <li class=\"section\">");
-        if can_read_sec {
+        if can_read_sec && s.course_id == cid {
             let _ = write!(content, "<a href=\"/courses/{cid}/sections/{}\" class=\"name\">{sname}</a>", s.id);
         } else {
             let _ = write!(content, "<span class=\"name\">{sname}</span>");
         }
-        let _ = write!(content, "<span class=\"users_count\">(\n              {u_lbl}{sis_part}\n            )</span><span class=\"section_links\">");
-        if can_edit_sec && s.sis_source_id.as_deref().unwrap_or("").is_empty() {
-            let _ = write!(
-                content,
-                "<a class=\"Button Button--icon-action edit_section_link\" role=\"button\" title=\"Edit Section\" href=\"/courses/{cid}/sections/{}\"><i class=\"icon-edit\" aria-hidden=\"true\"></i><span class=\"screenreader-only\">Edit Section &quot;{sname}&quot;</span></a>",
-                s.id
-            );
-        }
-        if can_del_sec {
-            if s.enrollment_count == 0 && sections.len() > 1 {
+        let _ = write!(content, "<span class=\"users_count\">(\n              {u_lbl}{sis_part}\n            )</span>");
+        if s.course_id == cid {
+            content.push_str("<span class=\"section_links\">");
+            if can_edit_sec && s.sis_source_id.as_deref().unwrap_or("").is_empty() {
                 let _ = write!(
                     content,
-                    "<a class=\"Button Button--icon-action delete_section_link\" role=\"button\" title=\"Delete Section\" href=\"/courses/{cid}/sections/{}\"><i class=\"icon-end\" aria-hidden=\"true\"></i><span class=\"screenreader-only\">Delete Section &quot;{sname}&quot;</span></a>",
+                    "<a class=\"Button Button--icon-action edit_section_link\" role=\"button\" title=\"Edit Section\" href=\"/courses/{cid}/sections/{}\"><i class=\"icon-edit\" aria-hidden=\"true\"></i><span class=\"screenreader-only\">Edit Section &quot;{sname}&quot;</span></a>",
                     s.id
                 );
-            } else {
-                let _ = write!(
-                    content,
-                    "<a class=\"Button Button--icon-action cant_delete_section_link\" role=\"button\" href=\"#\" title=\"You can&#39;t delete sections that have users enrolled\"><i class=\"icon-end\" aria-hidden=\"true\"></i><span class=\"screenreader-only\">Delete Section &quot;{sname}&quot;</span></a>"
-                );
             }
+            if can_del_sec {
+                if s.enrollment_count == 0 {
+                    let _ = write!(
+                        content,
+                        "<a class=\"Button Button--icon-action delete_section_link\" role=\"button\" title=\"Delete Section\" href=\"/courses/{cid}/sections/{}\"><i class=\"icon-end\" aria-hidden=\"true\"></i><span class=\"screenreader-only\">Delete Section &quot;{sname}&quot;</span></a>",
+                        s.id
+                    );
+                } else {
+                    let _ = write!(
+                        content,
+                        "<a class=\"Button Button--icon-action cant_delete_section_link\" role=\"button\" href=\"#\" title=\"You can&#39;t delete sections that have users enrolled\"><i class=\"icon-end\" aria-hidden=\"true\"></i><span class=\"screenreader-only\">Delete Section &quot;{sname}&quot;</span></a>"
+                    );
+                }
+            }
+            content.push_str("</span>");
         }
-        let _ = write!(
-            content,
-            "</span><div class=\"course_section_dates\">Start Date: {s_start} | End Date: {s_end}</div><div class=\"clear\"></div></li>\n"
-        );
+        let _ = write!(content, "<div class=\"course_section_dates\">Start Date: {s_start} | End Date: {s_end}</div>");
+        if let Some(other) = s.crosslist_id {
+            let direction = if s.course_id == cid { "From" } else { "To" };
+            let name = html_escape(s.crosslist_name.as_deref().unwrap_or_default());
+            let _ = write!(
+                content,
+                "<div class=\"course_section_crosslist\"><span>Section Crosslisted {direction}:  <a href=\"{base_url}/courses/{other}\"> {name} </a></span></div>",
+            );
+        }
+        content.push_str("<div class=\"clear\"></div></li>\n");
     }
     let _ = write!(
         content,
         "    </ul>\n    <form id=\"edit_section_form\" style=\"display: none;\" action=\"\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />{csrf}<input id=\"course_section_name_edit\" aria-label=\"Edit section name\" type=\"text\" name=\"course_section[name]\" /></form>\n  </div>\n"
     );
+
+    if insights {
+        content.push_str("  <div id=\"tab-criteria-mount\"></div>\n");
+    }
 
     // `#tab-navigation-mount`
     if can_update && !elementary_homeroom {
@@ -2532,6 +2567,18 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     if !elementary_homeroom {
         content.push_str("  <div id=\"tab-tools-mount\">\n    <div id=\"external_tools\"></div>\n  </div>\n");
     }
+    if apps_tab {
+        content.push_str("  <div id=\"tab-apps-mount\"></div>\n");
+    }
+    if publishing_enabled && !elementary_homeroom {
+        let _ = write!(content, r##"<div id="tab-grade-publishing-mount">
+          <h2>Grade Syncing</h2>
+          <form id="publish_to_sis_form" style="display: none;" action="/courses/{cid}/details/sis_publish" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf}</form>
+          <a href="#" id="publish_grades_link" class="btn disabled">...</a>
+          <ul id="publish_grades_messages"></ul>
+        </div>
+"##);
+    }
     if show_alerts_tab {
         content.push_str("  <div id=\"tab-alerts-mount\">\n    <div id=\"alerts_mount_point\"></div>\n  </div>\n");
     }
@@ -2540,6 +2587,9 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     }
     if can_update && msft_sync_flag && !elementary_homeroom {
         content.push_str("  <div id=\"tab-integrations-mount\"></div>\n");
+    }
+    if quiz_settings {
+        content.push_str("  <div id=\"tab-quiz-settings-mount\"></div>\n");
     }
     content.push_str("</div>\n");
 
@@ -2643,7 +2693,11 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         default_gs_json = html_escape(&default_gs_json),
         gs_update_href = course_gs
             .as_ref()
-            .map(|g| format!("/courses/{cid}/grading_standards/{}", g.id))
+            .map(|g| match (g.context_type.as_deref(), g.context_id) {
+                (Some("Account"), Some(id)) => format!("/accounts/{id}/grading_standards/{}", g.id),
+                (Some("Course"), Some(id)) => format!("/courses/{id}/grading_standards/{}", g.id),
+                _ => format!("/courses/{cid}/grading_standards/{}", g.id),
+            })
             .unwrap_or_else(|| "#".into()),
     );
 
@@ -2664,9 +2718,6 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     if flag_on(&req, &shell, ContextRef::Account(course.account_id), "horizon_course_setting").await? {
         js_bundles.push("horizon_toggle");
     }
-
-    let mut remotes = Map::new();
-    remotes.insert("ams".into(), json!({ "launch_url": Value::Null, "api_url": Value::Null }));
 
     let page = ctx.page_k5_mode(
         &shell,
@@ -2752,35 +2803,4 @@ fn tool_tab_json(t: &crate::page::Tab, course_id: i64, disabled_msg: &str) -> Va
     }
     obj.insert("disabled_message".into(), json!(disabled_msg));
     Value::Object(obj)
-}
-
-/// `external_tools_menu_items(@course_settings_sub_navigation_tools, link_class:
-/// "... course-settings-sub-navigation-lti", remove_space_between_icon_and_text: true)`:
-/// one `<a>` per tool; the icon partial squished and sanitized (no `/>`).
-fn settings_sub_nav_links(tools: &[Value]) -> Result<String, Fallback> {
-    use crate::page::nav::esc;
-    let mut out = String::new();
-    for t in tools {
-        let s = |k: &str| t.get(k).and_then(Value::as_str);
-        let id = t.get("id").and_then(Value::as_i64).ok_or(Fallback("settings sub_navigation tool id"))?;
-        let launch_method = match t.get("launch_method") {
-            None => String::new(),
-            Some(Value::String(m)) => esc(m),
-            Some(_) => return Err(Fallback("settings sub_navigation tool launch_method")),
-        };
-        let icon = match (t.get("canvas_icon_class"), t.get("icon_url")) {
-            (Some(Value::String(c)), _) => format!("<i class=\"{}\"></i>", esc(c)),
-            (Some(Value::Null) | None, Some(Value::String(u))) => {
-                format!("<img class=\"icon lti_tool_icon\" alt=\"\" src=\"{}\">", esc(u))
-            }
-            (Some(Value::Null) | None, Some(Value::Null) | None) => String::new(),
-            _ => return Err(Fallback("settings sub_navigation tool icon")),
-        };
-        out.push_str(&format!(
-            "<a href=\"{}\" data-tool-id=\"{id}\" data-tool-launch-type=\"course_settings_sub_navigation\" data-tool-launch-method=\"{launch_method}\" class=\"Button Button--link Button--link--has-divider Button--course-settings course-settings-sub-navigation-lti\">{icon}{}</a>",
-            esc(s("base_url").unwrap_or_default()),
-            esc(s("title").unwrap_or_default()),
-        ));
-    }
-    Ok(out)
 }

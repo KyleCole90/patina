@@ -246,6 +246,8 @@ pub fn encode(value: &Value) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RubyValue {
     Nil,
+    /// Positive Ruby Integer that need not fit a database bigint.
+    UInt(u64),
     Bool(bool),
     Int(i64),
     Float(f64),
@@ -2583,6 +2585,7 @@ impl Emitter {
         match value {
             RubyValue::Nil => {}
             RubyValue::Bool(b) => self.push_str(if *b { "true" } else { "false" }),
+            RubyValue::UInt(n) => self.push_str(&n.to_string()),
             RubyValue::Int(n) => {
                 let s = n.to_string();
                 self.push_str(&s);

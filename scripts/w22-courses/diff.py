@@ -24,7 +24,7 @@ HEADERS = [
 
 def seed():
     global RAILS, RUST
-    out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=subprocess.DEVNULL)
+    out = subprocess.check_output(SEED_CMD, shell=True, text=True)
     s = json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
     same = RAILS == RUST
     subprocess.run(["docker", "restart", RAILS_C], stdout=subprocess.DEVNULL, check=True)
@@ -47,42 +47,16 @@ def _redis_db():
     m = re.search(r'(\d+)$', DB)
     return str(int(m.group(1)) + 1) if m else "9"
 
+import gate_db
+
+
 def snapshot_db():
-    """Dump seeded data + sequences once so write cases restore in <1s instead of re-booting Rails."""
-    raw = subprocess.check_output([
-        "docker", "exec", "canvas-lms-postgres-1", "pg_dump",
-        "-U", "postgres", "-d", DB,
-        "--data-only", "--schema=public",
-        "--exclude-table=public.schema_migrations",
-        "--exclude-table=public.ar_internal_metadata",
-        "--exclude-table=public.switchman_shards",
-    ], text=True, stderr=subprocess.DEVNULL)
-    # Strip empty COPY blocks (470+ empty tables) so restore parses only populated tables.
-    return re.sub(r'COPY public\.\S+ \([^)]+\) FROM stdin;\n\\\.\n\n?', '', raw)
+    return gate_db.snapshot(DB)
+
 
 def restore_db(snap):
-    trunc = (
-        "SET session_replication_role = 'replica';\n"
-        "DO $$ DECLARE r record; has_rows boolean; BEGIN "
-        "FOR r IN SELECT schemaname, tablename FROM pg_tables WHERE schemaname = 'public' "
-        "AND tablename NOT IN ('schema_migrations','ar_internal_metadata','switchman_shards') LOOP "
-        "EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I LIMIT 1)', r.schemaname, r.tablename) INTO has_rows; "
-        "IF has_rows THEN EXECUTE format('DELETE FROM %I.%I', r.schemaname, r.tablename); END IF; "
-        "END LOOP; "
-        "END $$;\n"
-    )
-    subprocess.run(
-        ["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q", "-v", "ON_ERROR_STOP=1"],
-        input=trunc + snap + "\nSET session_replication_role = 'origin';\n",
-        text=True,
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
-    subprocess.run(
-        ["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", _redis_db(), "FLUSHDB"],
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
+    gate_db.restore(DB, snap, _redis_db())
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
@@ -180,6 +154,9 @@ def norm(b):
     b = re.sub(r'(csrf|nonce|request_id|session_id|authenticity_token|page_view_id)(\\?"?\s*[:=]?\s*\\?"?)[A-Za-z0-9._~+/=%-]{5,}', r'\1 U', b)
     b = re.sub(r'content="[A-Za-z0-9+/=%_-]{40,}"', 'content="TOKEN"', b)
     b = re.sub(r'verifier=[A-Za-z0-9._~+/=%-]+', 'verifier=V', b)
+    # An enabled course missing its code generates six characters on first read.
+    b = re.sub(r'(?<=/enroll/)[ABCDEFGHJKLMNPRTWXY346789]{6}\b', 'CODE', b)
+    b = re.sub(r'("self_enrollment_code":")[ABCDEFGHJKLMNPRTWXY346789]{6}"', r'\1CODE"', b)
     b = re.sub(SEED_DAY + r'[T ][0-9:.]+Z?', 'SEEDTIME', b)
     b = re.sub(r'Unexpected error, ID: \d+', 'Unexpected error, ID: N', b)
     b = re.sub(r'"error_report_id":\s*\d+', '"error_report_id":N', b)
@@ -239,12 +216,8 @@ def compare(name, a, b, a2=None):
     return not probs
 
 def dump_tables(raw=None):
-    """Every table's rows after a write (pg_dump COPY blocks), by table."""
-    raw = raw if raw is not None else snapshot_db()
-    out = {}
-    for m in re.finditer(r'COPY public\.(\S+) \(([^)]+)\) FROM stdin;\n(.*?)\\\.\n', raw, re.S):
-        out[m.group(1)] = (m.group(2), sorted(m.group(3).splitlines()))
-    return out
+    return gate_db.tables(raw if raw is not None else snapshot_db())
+
 
 # columns whose values are random per run (masked in the full DB diff)
 # rule 3: values random per run (tokens, salts, codes); rule 5: Ruby process facts
@@ -270,6 +243,10 @@ def masked(cols, lines, table=""):
         for i in idx:
             if i < len(f):
                 f[i] = "M"
+        if table == "courses" and "self_enrollment_code" in names:
+            i = names.index("self_enrollment_code")
+            if re.fullmatch("[ABCDEFGHJKLMNPRTWXY346789]{6}", f[i]):
+                f[i] = "CODE"
         if "data" in names:
             i = names.index("data")
             if i < len(f):

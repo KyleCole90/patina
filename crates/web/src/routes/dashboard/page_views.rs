@@ -304,58 +304,13 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
     let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
     let now = req.ctx.clock.now_naive();
 
-    let (can_create_sym, restrict_to_mcc, viewable_account_ids, show_create_btn, can_manage_vis) = pflags
+    let creation = pflags
         .settle(&flag_env, |features| {
-            let p = Policy::new(&pfacts, features, now);
-            let u = UserId(me);
-            let root_perm = create_courses_right(&p, root_id, mcc_id, u, true, shell.fake_student());
-            let mcc_perm = create_courses_right(&p, mcc_id, mcc_id, u, false, shell.fake_student());
-
-            // alternate_account_for_course_creation
-            let alt_acct = pfacts
-                .account_users
-                .iter()
-                .find(|au| {
-                    au.active
-                        && au.user == u
-                        && pfacts
-                            .accounts
-                            .get(&au.account)
-                            .is_some_and(|a| a.root.unwrap_or(a.id).0 == root_id)
-                        && p.grants(p.account(au.account), Some(u), "manage_courses_add")
-                })
-                .map(|au| au.account);
-            let alt_perm = alt_acct.map(|_| "admin");
-            let subacct_picker = shell.flag(Owner::Root, "create_course_subaccount_picker");
-            let mcc_only = if alt_perm.is_some() {
-                false
-            } else {
-                !(root_perm.is_some() && subacct_picker)
-            };
-            let can_create = root_perm.or(alt_perm).or(mcc_perm);
-
-            let active_aus: Vec<_> = pfacts
-                .account_users
-                .iter()
-                .filter(|au| au.active && au.user == u)
-                .collect();
-            let viewable = if active_aus.is_empty() {
-                None
-            } else {
-                let ids: Vec<String> = active_aus
-                    .iter()
-                    .filter(|au| p.grants(p.account(au.account), Some(u), "read_course_list"))
-                    .map(|au| au.account.0.to_string())
-                    .collect();
-                Some(ids)
-            };
-
-            let mcc_create = p.grants(p.account(AccountId(mcc_id)), Some(u), "create_courses");
-            let show_btn = mcc_create || (alt_acct.is_some() && subacct_picker);
-            let manage_vis = p.grants(p.account(AccountId(mcc_id)), Some(u), "manage_course_visibility");
-            (can_create, mcc_only, viewable, show_btn, manage_vis)
+            course_creation_permissions(&Policy::new(&pfacts, features, now), &shell, mcc_id)
         })
         .await?;
+    let show_create_btn = creation.mcc_create || creation.alternate_picker;
+    let can_manage_vis = creation.manage_visibility;
 
     if planner_enabled {
         // If user has planner courses, build STUDENT_PLANNER_COURSES (same shape as menu courses without tabs).
@@ -428,9 +383,9 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
     env.insert(
         "CREATE_COURSES_PERMISSIONS".into(),
         json!({
-            "PERMISSION": can_create_sym,
-            "RESTRICT_TO_MCC_ACCOUNT": restrict_to_mcc,
-            "VIEWABLE_ACCOUNT_IDS": viewable_account_ids,
+            "PERMISSION": creation.permission,
+            "RESTRICT_TO_MCC_ACCOUNT": creation.restrict_to_mcc,
+            "VIEWABLE_ACCOUNT_IDS": creation.viewable_account_ids,
         }),
     );
 
@@ -1380,6 +1335,74 @@ async fn fetch_courses_with_grades(
     Ok(items.into_iter().map(|(_, v)| v).collect())
 }
 
+pub(crate) struct CourseCreationPermissions {
+    pub permission: Option<&'static str>,
+    pub restrict_to_mcc: bool,
+    pub viewable_account_ids: Option<Vec<String>>,
+    pub mcc_create: bool,
+    pub alternate_picker: bool,
+    pub manage_visibility: bool,
+}
+
+/// User#create_courses_permissions and the two course creation controls
+/// shared by the dashboard and the course index. Load the user, root,
+/// manually created courses account and site admin into the policy.
+pub(crate) fn course_creation_permissions(p: &Policy, shell: &Shell, mcc_id: i64) -> CourseCreationPermissions {
+    let root_id = shell.root.id;
+    let u = UserId(shell.user.id);
+    let root_perm = create_courses_right(p, root_id, mcc_id, u, true, shell.fake_student());
+    let mcc_perm = create_courses_right(p, mcc_id, mcc_id, u, false, shell.fake_student());
+
+    // alternate_account_for_course_creation
+    let alt_acct = p.facts
+        .account_users
+        .iter()
+        .find(|au| {
+            au.active
+                && au.user == u
+                && p.facts
+                    .accounts
+                    .get(&au.account)
+                    .is_some_and(|a| a.root.unwrap_or(a.id).0 == root_id)
+                && p.grants(p.account(au.account), Some(u), "manage_courses_add")
+        })
+        .map(|au| au.account);
+    let alt_perm = alt_acct.map(|_| "admin");
+    let subacct_picker = shell.flag(Owner::Root, "create_course_subaccount_picker");
+    let mcc_only = if alt_perm.is_some() {
+        false
+    } else {
+        !(root_perm.is_some() && subacct_picker)
+    };
+    let can_create = root_perm.or(alt_perm).or(mcc_perm);
+
+    let active_aus: Vec<_> = p.facts
+        .account_users
+        .iter()
+        .filter(|au| au.active && au.user == u)
+        .collect();
+    let viewable = if active_aus.is_empty() {
+        None
+    } else {
+        let ids: Vec<String> = active_aus
+            .iter()
+            .filter(|au| p.grants(p.account(au.account), Some(u), "read_course_list"))
+            .map(|au| au.account.0.to_string())
+            .collect();
+        Some(ids)
+    };
+
+    let mcc_create = p.grants(p.account(AccountId(mcc_id)), Some(u), "create_courses");
+    CourseCreationPermissions {
+        permission: can_create,
+        restrict_to_mcc: mcc_only,
+        viewable_account_ids: viewable,
+        mcc_create,
+        alternate_picker: alt_acct.is_some() && subacct_picker,
+        manage_visibility: p.grants(p.account(AccountId(mcc_id)), Some(u), "manage_course_visibility"),
+    }
+}
+
 pub(crate) fn create_courses_right(
     p: &Policy,
     account_id: i64,
@@ -1685,7 +1708,7 @@ fn html_escape_attr(s: &str) -> String {
 /// `shared/_new_course_form` as `/dashboard-sidebar` (`layout: false`) renders it:
 /// `form_for`'s own attribute order, the `utf8` enforcer instead of the token, and
 /// the explanation's parentheses.
-fn render_sidebar_new_course_form(csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
+pub(crate) fn render_sidebar_new_course_form(csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
     let html = render_new_course_form(csrf_raw, can_manage_vis);
     let start = html.find("<input type=\"hidden\" name=\"authenticity_token\"").expect("token input");
     let end = start + html[start..].find("/>").expect("token input end") + 2;

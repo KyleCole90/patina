@@ -206,6 +206,21 @@ pub async fn ensure_wiki_for_context(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<WikiRow, sqlx::Error> {
+    ensure_wiki_with_code(pool, context_type, context_id, context_name, root_account_id, now, None).await
+}
+
+/// CoursesController may have already generated the course's self-enrollment
+/// code for its join link. Save it together with the new wiki id.
+// write-safety: the locked existing-wiki branch returns without a write
+pub async fn ensure_wiki_with_code(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    context_name: &str,
+    root_account_id: i64,
+    now: NaiveDateTime,
+    enrollment_code: Option<&str>,
+) -> Result<WikiRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let existing_wid: Option<i64> = match context_type {
         "Course" => {
@@ -248,10 +263,18 @@ pub async fn ensure_wiki_for_context(
     .await?;
     match context_type {
         "Course" => {
-            sqlx::query("UPDATE public.courses SET wiki_id = $1, updated_at = $2 WHERE id = $3")
+            // Wiki.wiki_for_context saves the course, including validate_license.
+            sqlx::query(
+                "UPDATE public.courses SET wiki_id = $1, updated_at = $2,
+                    license = CASE WHEN license <> ALL($4::text[]) THEN 'private' ELSE license END,
+                    self_enrollment_code = COALESCE(self_enrollment_code, $5)
+                 WHERE id = $3",
+            )
                 .bind(wiki.id)
                 .bind(now)
                 .bind(context_id)
+                .bind(crate::courses_rows::VALID_LICENSES)
+                .bind(enrollment_code)
                 .execute(&mut *tx)
                 .await?;
         }

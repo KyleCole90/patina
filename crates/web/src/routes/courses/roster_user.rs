@@ -365,11 +365,6 @@ pub(super) async fn page(
     };
 
     let (logins, site_admin_login_env) = if show_logins {
-        if root_settings.get("password_policy").is_some()
-            || (target != me && root_settings.truthy("admins_can_change_passwords"))
-        {
-            return Err(Fallback("roster_user logins custom password policy"));
-        }
         if cdb::user_has_otp_secret(pool, target).await? {
             return Err(Fallback("roster_user logins reset_mfa"));
         }
@@ -383,12 +378,9 @@ pub(super) async fn page(
         }
         let site_env = if rights.site_admin_logins {
             let roots = sdb::active_root_accounts(pool).await?;
-            if roots.iter().any(|(_, _, st)| st.as_deref().is_some_and(|s| s.contains("password_policy"))) {
-                return Err(Fallback("roster_user site admin login options password policy"));
-            }
             let policies: Map<String, Value> = roots
                 .iter()
-                .map(|(id, _, _)| (id.to_string(), json!({ "minimum_character_length": "8", "maximum_login_attempts": "10" })))
+                .map(|(id, _, st)| (id.to_string(), crate::routes::users::password_policy_json(st.as_deref())))
                 .collect();
             let mut options: Vec<(String, i64)> = roots
                 .iter()
@@ -408,7 +400,8 @@ pub(super) async fn page(
         let ps_manage_sis = rights.root_manage_sis && ps_update;
         let ps_read_sis = rights.root_read_sis;
         let can_add = ps_update;
-        let passwordable = target == me && canvas_auth;
+        let passwordable = canvas_auth
+            && (target == me || (ps_update && root_settings.truthy("admins_can_change_passwords")));
         let when = |t: Option<NaiveDateTime>| match t {
             Some(t) => crate::i18n::datetime_string_event(&shell.locale, zone.utc_to_local(t), zone.utc_to_local(now)),
             None => "never".to_string(),
@@ -526,10 +519,9 @@ pub(super) async fn page(
         env.insert("folder_id".into(), json!(folder_id));
     }
     if logins.is_some() {
-        // `Canvas::Security::PasswordPolicy.default_policy` (no root override; checked above)
         env.insert(
             "PASSWORD_POLICY".into(),
-            json!({ "minimum_character_length": "8", "maximum_login_attempts": "10" }),
+            crate::routes::users::password_policy_json(shell.root.settings.as_deref()),
         );
         if let Some((policies, options)) = site_admin_login_env {
             env.insert("PASSWORD_POLICIES".into(), policies);

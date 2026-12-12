@@ -206,8 +206,16 @@ pub async fn enroll_users(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        enroll_users_action(call, course_id, lang)
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        let res = super::non_api_json(enroll_users_action(call, course_id, lang).await)?;
+        // Explicit role and conclusion errors finish the action. A halted
+        // authentication or permission check skips its after_action.
+        if res.status().is_success() || res.status() == StatusCode::BAD_REQUEST {
+            Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+        } else {
+            Ok(res)
+        }
     })
     .await
 }
@@ -1304,11 +1312,16 @@ async fn roster_user_page(
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
     let raw_id = crate::api::format::html_id(&raw_id, "roster_user non-html format suffix")?.to_string();
-    let shell = Shell::load(&req).await?;
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
+    if req.ctx.login.is_none() {
+        // Public course access does not confer read_roster.
+        let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie);
+    }
+    let shell = Shell::load(&req).await?;
     // `get_context` finds the course under any root account; the page reads
     // `@domain_root_account` and the course's own root only where Rails does.
     let ctx = CourseShell::load_any_root(&req, &shell, cid, super::roster_user::RIGHTS).await?;
@@ -1563,33 +1576,30 @@ async fn enroll_users_action(call: Call, raw_course: String, lang: Option<String
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    let param_type = call
-        .params
-        .get("enrollment_type")
-        .filter(|s| !s.is_empty())
-        .unwrap_or("StudentEnrollment");
-    // `custom_role`: `account.get_role_by_id(role_id)`, a course role from
-    // the course account's chain or built in
-    let role = match call.params.get("role_id").filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let id = raw.parse::<i64>().map_err(|_| Fallback("enroll_users role_id format"))?;
-            let chain = estore::account_chain_ids(pool, course.account_id).await?;
-            let role = estore::role_by_id(pool, id)
-                .await?
-                .filter(|r| r.workflow_state == "built_in" || r.account_id.is_some_and(|a| chain.contains(&a)))
-                .ok_or(Fallback("enroll_users role by name"))?;
-            if !matches!(
-                role.base_role_type.as_str(),
-                "StudentEnrollment" | "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment" | "ObserverEnrollment"
-            ) || role.workflow_state == "inactive"
-            {
-                return Err(Fallback("enroll_users role not found or inactive"));
-            }
+    let param_type = call.params.get("enrollment_type").unwrap_or("StudentEnrollment");
+    let chain = estore::account_chain_ids(pool, course.account_id).await?;
+    // Role.get_role_by_id accepts ID_REGEX. A miss, even with an explicit
+    // role_id, retries the legacy enrollment_type as a role name.
+    let by_id = if let Some(raw) = call.params.get("role_id")
+        && raw.len() <= 19 && raw.bytes().all(|b| b.is_ascii_digit())
+        && let Some(id) = crate::api::find::where_id(raw)
+    {
+        estore::role_by_id(pool, id).await?.filter(|r| {
+            r.workflow_state == "built_in" || r.account_id.is_some_and(|a| chain.contains(&a))
+        })
+    } else {
+        None
+    };
+    let role = match by_id {
+        Some(role) => role,
+        None => {
+            let Some(role) = crate::routes::enrollments::api::find_course_role_by_name(
+                pool, course.root_account_id, &chain, param_type,
+            ).await? else {
+                return Ok(enroll_users_error("Could not find role"));
+            };
             role
         }
-        None => estore::built_in_role(pool, param_type, course.root_account_id)
-            .await?
-            .ok_or(Fallback("enroll_users custom enrollment_type"))?,
     };
     let enrollment_type = role.base_role_type.as_str();
     let right = match enrollment_type {
@@ -1598,8 +1608,11 @@ async fn enroll_users_action(call: Call, raw_course: String, lang: Option<String
         "TaEnrollment" => "add_ta_to_course",
         "DesignerEnrollment" => "add_designer_to_course",
         "ObserverEnrollment" => "add_observer_to_course",
-        _ => return Err(Fallback("enroll_users custom enrollment_type")),
+        _ => return Ok(enroll_users_error("Could not find role")),
     };
+    if role.workflow_state == "inactive" {
+        return Ok(enroll_users_error(&format!("Can't add users for non-active role: '{}'", role.name)));
+    }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -1621,6 +1634,13 @@ async fn enroll_users_action(call: Call, raw_course: String, lang: Option<String
     enroll_users_create(&call, course.id, &role).await
 }
 
+/// Rails sends pre-encoded string arguments to `render json:` verbatim.
+fn enroll_users_error(body: &str) -> Response {
+    use axum::response::IntoResponse;
+    (StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, crate::api::json::CONTENT_TYPE)], body.to_owned())
+        .into_response()
+}
+
 /// `CanvasSlug.generate_securish_uuid`: the 40-character `Enrollment#uuid`.
 fn securish_uuid() -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -1638,29 +1658,27 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
     let course = estore::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let now = call.ctx.clock.now_naive();
     let term = estore::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
-    if course.workflow_state == "completed"
-        || course.conclude_at.is_some_and(|c| c < now)
-        || term.as_ref().and_then(|t| t.end_at).is_some_and(|e| e < now)
-    {
-        return Err(Fallback("enroll_users concluded course"));
+    if canvas_db::notify_store::course_concluded(pool, course_id, now).await? {
+        return Ok(enroll_users_error(""));
     }
     // `Array(params[:user_tokens])`
     let tokens = match call.params.get("user_tokens") {
         Some(t) => vec![t],
         None if call.params.has("user_tokens") => call.params.list("user_tokens"),
+        None if call.params.get("user_list").is_none_or(|s| s.trim().is_empty()) => Vec::new(),
         None => return Err(Fallback("enroll_users user_list")),
     };
     // `User.from_tokens`: `"#{id}_#{sha256(uuid)}"`
-    let mut wanted: Vec<(i64, String)> = Vec::new();
+    let mut wanted = indexmap::IndexMap::new();
+    let shard = canvas_db::default_shard_id(pool).await?;
     for token in tokens {
-        let (id, hash) = token.split_once('_').unwrap_or((token, ""));
-        let id = id.parse::<i64>().map_err(|_| Fallback("enroll_users token id"))?;
-        if id >= 10_000_000_000_000 {
-            return Err(Fallback("enroll_users global token id"));
-        }
-        wanted.push((id, hash.to_string()));
+        let mut parts = token.split('_');
+        let Some(id) = parts.next().and_then(canvas_core::id::GlobalId::parse) else { continue };
+        // Shard.relative_id_for and then id_token_map[id] = token.
+        let relative = if id.shard() == shard { id.local() } else { id.0 };
+        wanted.insert(relative, parts.next().unwrap_or_default());
     }
-    let ids: Vec<i64> = wanted.iter().map(|(i, _)| *i).collect();
+    let ids: Vec<i64> = wanted.keys().copied().collect();
     let users: Vec<_> = cdb::enroll_users_users(pool, &ids)
         .await?
         .into_iter()
@@ -1670,7 +1688,7 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
-            wanted.iter().any(|(i, t)| *i == u.id && *t == h)
+            wanted.get(&u.id).copied() == Some(h.as_str())
         })
         .collect();
     // `User.where(id:)` has no ORDER BY; a primary-key IN list comes back in
@@ -1792,7 +1810,16 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
         let (es, start, until) = crate::routes::enrollments::compute_enrollment_state(
             state, kind, None, None, &course, &sec, term.as_ref(), &overrides, now,
         );
-        estore::upsert_enrollment_state(&mut *tx, id, course.root_account_id, &es, start, until, false, now).await?;
+        let new_state = canvas_db::enrollment_state_rows::NewState {
+            state: &es,
+            state_started_at: start,
+            state_valid_until: until,
+            restricted_access: false,
+            access_is_current: true,
+        };
+        if !canvas_db::enrollment_state_rows::create_state(&mut *tx, id, &new_state, now).await? {
+            return Err(Fallback::AFTER_WRITE);
+        }
         if course.workflow_state == "created" && is_admin {
             estore::claim_course(&mut *tx, course.id, now).await?;
         }

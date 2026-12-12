@@ -130,4 +130,119 @@ SETS = {
     "xroot": xroot,
     "w22a": w22a,
 }
-SETS["all"] = lambda s: [c for k, f in list(SETS.items()) if k != "all" for c in f(s)]
+SETS["all"] = lambda s: [c for f in (xroot, w22a, w22b, w22c) for c in f(s)]
+
+
+def course_home(s):
+    out = []
+    for key, who in [("pub", None), ("pub", "outsider"), ("course", None), ("course", "outsider"),
+                     ("course", "teacher"), ("course", "student"), ("c_deleted", None)]:
+        out.append(h(f"{key} home {who}", f"/courses/{s[key]}", who, write=True))
+    for q in ["?view=feed", "?view=unknown", "?for_reload=1", "?verification=bad", "?view=notifications"]:
+        out.append(h(f"public home {q}", f"/courses/{s['pub']}{q}", None, write=True))
+    for who in ["student", "outsider", None]:
+        for ext in [".mp4", ""]:
+            out.append(h(f"media{ext} {who}", f"/courses/{s['course']}/media_download{ext}?entryId=someMediaId", who, write=True))
+    out.append(Case("media mp4 rack", f"/courses/{s['xcourse']}/media_download.mp4?entryId=someMediaId",
+                    "xstudent", accept="*/*", write=True))
+    out.append(Case("media mp4 accept", f"/courses/{s['course']}/media_download.mp4?entryId=someMediaId",
+                    "student", accept="video/mp4", write=True))
+    return out
+
+
+SETS["course_home"] = course_home
+
+
+def course_flags(s):
+    out = []
+    for key in ["flagged", "tools", "legacy", "french", "progress", "syllabus", "wiki", "assignments"]:
+        for who in (["teacher", "student", "outsider", None] if key in ("flagged", "tools") else [None, "teacher"]):
+            out.append(h(f"{key} home {who}", f"/courses/{s[key]}", who, write=True))
+            if key in ("flagged", "tools"):
+                out.append(h(f"{key} settings {who}", f"/courses/{s[key]}/settings", who, write=True))
+    for who in ["teacher", "student", None]:
+        out.append(h(f"notifications {who}", f"/courses/{s['flagged']}?view=notifications", who, write=True))
+    for who in ["teacher", "student", None]:
+        out.append(h(f"syllabus standalone {who}", f"/courses/{s['syllabus']}/assignments/syllabus", who, write=True))
+        out.append(h(f"profile communication {who}", "/profile/communication", who, write=True))
+    for key in ["first", "second", "join"]:
+        for who in ["teacher", "student", None]:
+            out.append(h(f"{key} home {who}", f"/courses/{s[key]}", who, write=True))
+        out.append(h(f"{key} settings", f"/courses/{s[key]}/settings", "teacher", write=True))
+    for who in ["outsider", "student", None, "admin"]:
+        out.append(h(f"course index {who}", "/courses", who, write=True))
+    for who in ["teacher", "student", "outsider", None]:
+        out.append(j(f"section identifiers {who}", f"/api/v1/sections/{s['section']}/users?include[]=lti_id&include[]=uuid&include[]=enrollments&include[]=email", who, write=True))
+    out.append(h("course index accessibility", "/courses?cc_sort=accessibility&cc_order=desc", "outsider", write=True))
+    c = s["join"]
+    out.append(j("reset code admin", f"/api/v1/courses/{c}/reset_content", "admin", method="POST", form={}))
+    for who in ["teacher", "student", None]:
+        out.append(j(f"update code {who}", f"/courses/{c}", who, method="PUT", form={"course[name]": "Edited"}))
+        out.append(j(f"reset code {who}", f"/api/v1/courses/{c}/reset_content", who, method="POST", form={}))
+    out.append(j("reset defaults admin", f"/api/v1/courses/{s['reset_defaults']}/reset_content", "admin", method="POST", form={}))
+    for who in ["admin", "teacher", "student", None]:
+        out.append(h(f"roster policy {who}", f"/courses/{c}/users/{s['student']}", who, write=True))
+    for who in ["student", "outsider", None]:
+        out.append(h(f"self enroll previous term {who}", "/enroll/ABCDEF?authentication_provider=canvas", who, write=True))
+        out.append(h(f"self enroll open {who}", "/enroll/JKLMNP", who, write=True))
+    for key in ["missing", "deleted"]:
+        out.append(h(f"wiki {key} front page", f"/courses/{s[key]}", None, write=True))
+    out.append(h("admin subaccount lookup", f"/courses/{s['first']}/settings", "admin", write=True))
+    for page in [1, 2, 9999]:
+        out.append(Case(f"numeric enrollments {page}", f"/api/v1/users/self/enrollments?page={page}&per_page=2", token="student", write=True))
+    import base64
+    key = b'["TeacherEnrollment","2026-01-01T00:00:00.000000Z","2027-01-01T00:00:00.000000Z",0]'
+    anchor = base64.urlsafe_b64encode(key).decode().rstrip("=")
+    for who in ["admin", "student", None]:
+        out.append(j(f"temporary missing anchor {who}", f"/api/v1/users/{s['provider']}/enrollments?temporary_enrollment_recipients_for_provider=true&page=bookmark:{anchor}", who, write=True))
+    return out
+
+
+SETS["course_flags"] = course_flags
+
+
+def course_writes(s):
+    path = f"/api/v1/accounts/{s['root']}/courses"
+    cases = []
+    for name, values in [
+        ("locale", {"locale": "fr"}),
+        ("bad locale", {"locale": "no_such_locale"}),
+        ("blank locale", {"locale": ""}),
+        ("zone", {"time_zone": "Mountain Time (US & Canada)"}),
+        ("bad zone", {"time_zone": "Nowhere"}),
+        ("blank sis", {"sis_course_id": ""}),
+        ("child", {"account_id": str(s["child"])}),
+        ("missing child", {"account_id": "89898989"}),
+        ("invalid child", {"account_id": "not-a-number"}),
+        ("unpermitted image", {"image_url": "https://example.org/image.jpg"}),
+    ]:
+        form = {f"course[{key}]": value for key, value in values.items()}
+        cases.append(j("create " + name, path, "admin", "POST", form))
+    for who in ["student", None]:
+        cases.append(j(f"create {who}", path, who, "POST", {"course[locale]": "fr"}))
+    for who in ["admin", "student", None]:
+        ids = [s["wiki"], "sis_course_id:batch-id", "sis_integration_id:batch-integration",
+               "hex:sis_course_id:62617463682d6964", "uuid:" + s["batch_uuid"], "bad:id",
+               "lti_context_id:" + s["batch_lti"], s["wiki"]]
+        cases.append(j(f"batch mixed {who}", path, who, "PUT", {"course_ids[]": ids, "event": "offer"}))
+    cases.append(j("batch overflow", path, "admin", "PUT", {"course_ids[]": ["9999999999999999999"], "event": "conclude"}))
+    cases.append(j("batch deduplicate", path, "admin", "PUT", {"course_ids[]": [s["wiki"]] * 501, "event": "offer"}))
+    enroll = f"/courses/{s['wiki']}/enroll_users"
+    for label, params in [
+        ("bad role", {"enrollment_type": "nonexistent"}),
+        ("inactive", {"role_id": s["inactive_role"]}),
+        ("inactive name", {"enrollment_type": "Retired student"}),
+        ("custom", {"enrollment_type": "Visiting student", "user_tokens[]": [s["enroll_token"]]}),
+        ("bad id", {"role_id": "bogus", "user_tokens[]": ["invalid"]}),
+        ("duplicate", {"user_tokens[]": [s["enroll_token"], s["enroll_token"].split("_")[0] + "_bad"]}),
+        ("global", {"user_tokens[]": ["20000000000001_bad"]}),
+        ("empty", {}),
+    ]:
+        cases.append(j("enroll " + label, enroll, "admin", "POST", params))
+    for who in ["student", None]:
+        cases.append(j(f"enroll {who}", enroll, who, "POST", {"enrollment_type": "Visiting student"}))
+    cases.append(j("enroll concluded", f"/courses/{s['finished']}/enroll_users", "admin", "POST", {}))
+    return cases
+
+
+SETS["course_writes"] = course_writes

@@ -35,9 +35,11 @@ pub(super) async fn pending(
     invitation: Option<&str>,
     sess: &SessionHash,
 ) -> Result<Option<Pending>, Fallback> {
-    let Some(login) = ctx.login.as_ref() else { return Ok(None) };
     let pool = ctx.app.db.default_pool();
-    let rows = cdb::course_user_invitation_enrollments(pool, course.id, login.user.id).await?;
+    let rows = match &ctx.login {
+        Some(login) => cdb::course_user_invitation_enrollments(pool, course.id, login.user.id).await?,
+        None => Vec::new(),
+    };
     let pending = rows.iter().any(|r| matches!(r.workflow_state.as_str(), "invited" | "creation_pending"));
     if !pending {
         // `?invitation=` looks up an invited or rejected enrollment of anyone's

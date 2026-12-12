@@ -340,7 +340,12 @@ impl CourseShell {
                 return Err(Fallback("course navigation flag"));
             }
         }
-        if chain_has(&facts, course.account_id, "horizon_account") {
+        // Disabled account settings leave the ordinary course navigation
+        // intact. Resolve inherited values before testing the feature flag.
+        if Policy::new(&facts, &flags.policy, req.ctx.clock.now_naive())
+            .inherited_setting(AccountId(course.account_id), "horizon_account", false).0
+            && flags.get(account, "horizon_course_setting").await?
+        {
             return Err(Fallback("horizon account"));
         }
         let sa = ContextRef::Account(shell.site_admin);

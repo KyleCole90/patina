@@ -116,15 +116,53 @@ pub async fn course_id_in(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64
         Parsed::Overflow(v) => return Err(range_error(&v)),
         Parsed::Column(n, v) => (n, v),
     };
-    let column = match name.as_str() {
+    let Some(column) = course_column(&name) else {
+        return Ok(None);
+    };
+    let pool = ctx.app.db.default_pool();
+    Ok(first(course_id_by(pool, column, &value, ctx.domain_root_account.id).await.map_err(db_err)?))
+}
+
+fn course_column(name: &str) -> Option<CourseColumn> {
+    Some(match name {
         "sis_course_id" => CourseColumn::SisSourceId,
         "sis_integration_id" => CourseColumn::IntegrationId,
         "lti_context_id" => CourseColumn::LtiContextId,
         "uuid" => CourseColumn::Uuid,
-        _ => return Ok(None),
-    };
-    let pool = ctx.app.db.default_pool();
-    Ok(first(course_id_by(pool, column, &value, ctx.domain_root_account.id).await.map_err(db_err)?))
+        _ => return None,
+    })
+}
+
+
+/// `Api.map_ids(ids, Course, ...)`. Numeric ids are passed through to
+/// the job without a database lookup, including ids beyond bigint range.
+pub async fn map_course_ids(call: &Call, raw: &[&str]) -> Result<Vec<u64>, Fallback> {
+    let mut numeric = indexmap::IndexSet::new();
+    let mut columns: Vec<(CourseColumn, Vec<String>)> = Vec::new();
+    for id in raw {
+        match sis_parse_id(id) {
+            Parsed::Id(_) | Parsed::Overflow(_) => {
+                // ID_REGEX allows at most 19 decimal digits.
+                numeric.insert(ruby_strip(id).parse::<u64>().expect("19 digits fit u64"));
+            }
+            Parsed::Column(name, value) => {
+                let Some(column) = course_column(&name) else { continue };
+                if let Some((_, values)) = columns.iter_mut().find(|(c, _)| *c == column) {
+                    values.push(value);
+                } else {
+                    columns.push((column, vec![value]));
+                }
+            }
+            Parsed::Binary => return Err(binary_hex_error()),
+            Parsed::Nothing => {}
+        }
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let found = canvas_db::api_find::mapped_course_ids(pool, call.ctx.domain_root_account.id, &columns)
+        .await
+        .map_err(db_err)?;
+    numeric.extend(found.into_iter().map(|id| id as u64));
+    Ok(numeric.into_iter().collect())
 }
 
 /// A deleted course in `get_context`'s `api_find(@token ? Course :

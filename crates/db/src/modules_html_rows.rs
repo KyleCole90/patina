@@ -253,8 +253,7 @@ pub async fn user_has_been_teacher(
     .await
 }
 
-/// Returns whether a course has any `web_zip` epub exports visible to the user,
-/// or the latest `created_at` of one.
+/// `web_zip_exports.visible_to(user).order(:created_at).last`.
 pub async fn last_web_zip_export_created_at(
     pool: &PgPool,
     course_id: i64,
@@ -264,9 +263,8 @@ pub async fn last_web_zip_export_created_at(
         "SELECT created_at FROM public.epub_exports
          WHERE course_id = $1
            AND user_id = $2
-           AND type = 'web_zip'
-           AND workflow_state <> 'deleted'
-         ORDER BY created_at DESC, id DESC
+           AND type = 'WebZipExport'
+         ORDER BY created_at DESC
          LIMIT 1",
     )
     .bind(course_id)

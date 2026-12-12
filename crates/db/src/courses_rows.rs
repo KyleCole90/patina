@@ -11,6 +11,18 @@ use crate::auditors;
 // Course rows
 // ============================================================================
 
+/// Keys of `Course.licenses`, checked when a course is saved.
+pub const VALID_LICENSES: &[&str] = &[
+    "private",
+    "cc_by_nc_nd",
+    "cc_by_nc_sa",
+    "cc_by_nc",
+    "cc_by_nd",
+    "cc_by_sa",
+    "cc_by",
+    "public_domain",
+];
+
 /// Full course row for settings, show, update, destroy, tabs, and progress.
 #[derive(Clone, Debug, FromRow)]
 pub struct CourseFull {
@@ -2601,7 +2613,7 @@ pub async fn user_enrollments_for_courses_index(
          WHERE e.user_id = $1
            AND e.workflow_state <> 'deleted'
            AND c.workflow_state <> 'deleted'
-         ORDER BY c.name ASC, e.id ASC",
+         ORDER BY e.id ASC",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -5719,14 +5731,11 @@ pub struct ResetSource {
     pub self_enrollment: Option<bool>,
     pub has_self_enrollment_code: bool,
     pub group_weighting_scheme: Option<String>,
-    pub license: Option<String>,
     pub settings: Option<String>,
     pub stuck_sis_fields: Option<String>,
     pub default_wiki_editing_roles: Option<String>,
     /// an admin (TA, teacher, designer) enrollment that isn't deleted
     pub has_admins: bool,
-    /// a `profiles` row for the course
-    pub has_profile: bool,
     /// `account.effective_course_template`: the first `course_template_id`
     /// up the account chain, unless it is 0
     pub course_template: bool,
@@ -5735,11 +5744,10 @@ pub struct ResetSource {
 pub async fn reset_source(pool: &PgPool, course_id: i64, chain_ids: &[i64]) -> Result<Option<ResetSource>, sqlx::Error> {
     sqlx::query_as(
         "SELECT c.name, c.course_code, c.self_enrollment, c.self_enrollment_code IS NOT NULL AS has_self_enrollment_code,
-                c.group_weighting_scheme, c.license, c.settings, c.stuck_sis_fields, c.default_wiki_editing_roles,
+                c.group_weighting_scheme, c.settings, c.stuck_sis_fields, c.default_wiki_editing_roles,
                 EXISTS (SELECT 1 FROM public.enrollments e WHERE e.course_id = c.id
                           AND e.workflow_state <> 'deleted'
                           AND e.type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment')) AS has_admins,
-                EXISTS (SELECT 1 FROM public.profiles p WHERE p.context_type = 'Course' AND p.context_id = c.id) AS has_profile,
                 COALESCE((SELECT a.course_template_id <> 0 FROM unnest($2::bigint[]) WITH ORDINALITY ch(id, n)
                           JOIN public.accounts a ON a.id = ch.id
                           WHERE a.course_template_id IS NOT NULL ORDER BY ch.n LIMIT 1), false) AS course_template
@@ -5749,6 +5757,18 @@ pub async fn reset_source(pool: &PgPool, course_id: i64, chain_ids: &[i64]) -> R
     .bind(chain_ids)
     .fetch_optional(pool)
     .await
+}
+
+/// Course defaults prepared before any writes. An absent settings
+/// override keeps the serialized settings on the source row.
+pub struct ResetDefaults {
+    pub name: String,
+    pub course_code: String,
+    pub old_settings: Option<String>,
+    pub new_settings: Option<String>,
+    pub horizon: bool,
+    pub career_only: bool,
+    pub generated_code: Option<String>,
 }
 
 /// The column work of `Course#reset_content` inside its transaction: the
@@ -5767,12 +5787,14 @@ pub async fn reset_course_content(
     workflow_state: &str,
     reset_uuid: bool,
     fresh_uuid: &str,
+    defaults: ResetDefaults,
     now: NaiveDateTime,
 ) -> Result<(i64, Vec<i64>), sqlx::Error> {
     const EXEMPT: &[&str] = &[
         "id", "created_at", "updated_at", "syllabus_body", "wiki_id", "default_view",
         "tab_configuration", "lti_context_id", "workflow_state", "latest_outcome_import_id",
         "grading_standard_id", "uuid", "allow_student_wiki_edits",
+        "settings", "horizon_course", "career_learning_library_only",
         // read before the old course's first save clears them
         "sis_source_id", "sis_batch_id", "integration_id", "self_enrollment_code", "self_enrollment",
     ];
@@ -5800,13 +5822,19 @@ pub async fn reset_course_content(
     sqlx::query(
         "UPDATE public.courses SET self_enrollment_code = NULL, self_enrollment = false,
            sis_source_id = NULL, sis_batch_id = NULL, integration_id = NULL,
-           uuid = CASE WHEN $2 THEN uuid ELSE $3 END, updated_at = $4
+           uuid = CASE WHEN $2 THEN uuid ELSE $3 END, updated_at = $4,
+           name = $5, course_code = $6, settings = COALESCE($7, settings),
+           license = CASE WHEN license <> ALL($8::text[]) THEN 'private' ELSE license END
          WHERE id = $1",
     )
     .bind(old_id)
     .bind(reset_uuid)
     .bind(fresh_uuid)
     .bind(now)
+    .bind(defaults.name)
+    .bind(defaults.course_code)
+    .bind(defaults.old_settings)
+    .bind(VALID_LICENSES)
     .execute(&mut *conn)
     .await?;
     let new_uuid = if reset_uuid { Some(fresh_uuid.to_string()) } else { old_uuid };
@@ -5814,9 +5842,9 @@ pub async fn reset_course_content(
     let new_id: i64 = sqlx::query_scalar(&format!(
         "INSERT INTO public.courses ({list}, sis_source_id, sis_batch_id, integration_id,
             self_enrollment_code, self_enrollment, uuid, workflow_state, default_view,
-            allow_student_wiki_edits, created_at, updated_at)
+            allow_student_wiki_edits, created_at, updated_at, settings, horizon_course, career_learning_library_only)
          SELECT {list}, $2, $3, $4, $5, $6, $7, $8, 'modules',
-            COALESCE('students' = ANY(string_to_array(default_wiki_editing_roles, ',')), false), $9, $9
+            COALESCE('students' = ANY(string_to_array(default_wiki_editing_roles, ',')), false), $9, $9, COALESCE($10, settings), $11, $12
          FROM public.courses WHERE id = $1
          RETURNING id"
     ))
@@ -5824,11 +5852,14 @@ pub async fn reset_course_content(
     .bind(sis)
     .bind(batch)
     .bind(integ)
-    .bind(code)
+    .bind(code.or(defaults.generated_code))
     .bind(self_enr)
     .bind(new_uuid)
     .bind(workflow_state)
     .bind(now)
+    .bind(defaults.new_settings)
+    .bind(defaults.horizon)
+    .bind(defaults.career_only)
     .fetch_one(&mut *conn)
     .await?;
     // after_create `set_default_post_policy`, then `update_account_associations`
@@ -5874,6 +5905,11 @@ pub async fn reset_course_content(
         .bind(old_id)
         .bind(new_id)
         .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE public.profiles SET context_id = $2 WHERE context_type = 'Course' AND context_id = $1")
+        .bind(old_id)
+        .bind(new_id)
         .execute(&mut *conn)
         .await?;
     Ok((new_id, user_ids))
@@ -6592,6 +6628,36 @@ pub async fn set_course_horizon(
 // SectionsController#users (`GET /api/v1/sections/:id/users`)
 // ============================================================================
 
+/// `UserPastLtiId.manual_preload_past_lti_ids` with CourseSection as
+/// the context. The user UUID remains the current one after a merge.
+#[derive(sqlx::FromRow)]
+pub struct SectionUserIds {
+    pub id: i64,
+    pub lti_id: Option<String>,
+    pub past_uuid: Option<String>,
+}
+
+pub async fn section_user_ids(
+    pool: &PgPool,
+    section_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<SectionUserIds>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, COALESCE(p.user_lti_context_id, u.lti_context_id) AS lti_id,
+                NULLIF(p.user_uuid, u.uuid) AS past_uuid
+           FROM public.users u
+           LEFT JOIN LATERAL (
+               SELECT user_lti_context_id, user_uuid FROM public.user_past_lti_ids
+                WHERE user_id = u.id AND context_type = 'CourseSection' AND context_id = $1 LIMIT 1
+           ) p ON TRUE
+          WHERE u.id = ANY($2)",
+    )
+    .bind(section_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
 pub struct SectionUsersQuery<'a> {
     pub section_id: i64,
     pub root_account_id: i64,
@@ -6671,4 +6737,24 @@ pub async fn section_users_page(
         .fetch_one(pool)
         .await?;
     Ok((ids, total))
+}
+
+/// CoursesController#should_return_mcc_specific_error? checks the exact
+/// account and Enrollment.active (all non-deleted rows).
+pub async fn teaches_in_account(
+    pool: &PgPool,
+    user: i64,
+    root: i64,
+    account: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM enrollments e JOIN courses c ON c.id = e.course_id
+            WHERE e.user_id = $1 AND c.root_account_id = $2 AND c.account_id = $3
+              AND e.workflow_state <> 'deleted' AND e.type IN ('TeacherEnrollment','DesignerEnrollment'))",
+    )
+    .bind(user)
+    .bind(root)
+    .bind(account)
+    .fetch_one(pool)
+    .await
 }

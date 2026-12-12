@@ -153,6 +153,10 @@ pub async fn web_update(
         .get("x-requested-with")
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"XMLHttpRequest"));
     api::serve_json(app, req, move |call| async move {
+        // require_user halts before the cache_buster after_action.
+        if call.ctx.login.is_none() {
+            return super::web_require_user(&call, accept_json);
+        }
         let res = web_update_action(call, id, is_post, headers, accept_json, lang).await?;
         Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
     })
@@ -176,17 +180,6 @@ pub async fn update_nav(
 // ============================================================================
 // `PUT /api/v1/courses/:id` (`courses#update`)
 // ============================================================================
-
-const VALID_LICENSES: &[&str] = &[
-    "private",
-    "cc_by_nc_nd",
-    "cc_by_nc_sa",
-    "cc_by_nc",
-    "cc_by_nd",
-    "cc_by_sa",
-    "cc_by",
-    "public_domain",
-];
 
 const VALID_DEFAULT_VIEWS: &[&str] = &["feed", "wiki", "modules", "syllabus", "assignments"];
 
@@ -456,21 +449,7 @@ async fn run_course_update(
     let mut yaml_entries = super::settings::decode_settings_yaml(course.settings.as_deref())?;
     let old_entries = yaml_entries.clone();
 
-    let mut set_yaml = |key: &str, val: Option<YamlVal>| {
-        if let Some(pos) = yaml_entries.iter().position(|(k, _)| match k {
-            YamlVal::Symbol(s) | YamlVal::Str(s) => s == key,
-            _ => false,
-        }) {
-            match val {
-                Some(v) => yaml_entries[pos].1 = v,
-                None => {
-                    yaml_entries.remove(pos);
-                }
-            }
-        } else if let Some(v) = val {
-            yaml_entries.push((YamlVal::Symbol(key.to_string()), v));
-        }
-    };
+    let mut set_yaml = |key: &str, val| set_course_setting(&mut yaml_entries, key, val);
 
     if cm.contains_key("conditional_release") {
         let want_cr = param_to_bool(cm.get("conditional_release"))?;
@@ -657,7 +636,7 @@ async fn run_course_update(
         let next = if lic.is_empty() { None } else { Some(lic) };
         // `changes` is taken before `before_save :validate_license` turns an
         // unknown license into "private"
-        let saved = next.clone().map(|l| if VALID_LICENSES.contains(&l.as_str()) { l } else { "private".to_string() });
+        let saved = next.clone().map(|l| if cdb::VALID_LICENSES.contains(&l.as_str()) { l } else { "private".to_string() });
         if fields.license != next {
             audit_changes.insert("license".into(), json!([fields.license, next]));
             fields.license = saved;
@@ -1105,9 +1084,9 @@ async fn run_course_update(
     }
     if fields.self_enrollment == Some(true)
         && fields.self_enrollment_code.is_none()
-        && account_chain_self_enrollment_allowed(&chain, fields.sis_source_id.is_some())
+        && super::self_enroll::allowed(chain.iter().map(|a| a.settings.as_deref()), fields.sis_source_id.is_some())
     {
-        fields.self_enrollment_code = generate_self_enrollment_code(pool).await?;
+        fields.self_enrollment_code = super::self_enroll::generate_code(pool).await?;
     }
 
     // `career_learning_library_only` (`set_career_learning_library_only`)
@@ -1514,8 +1493,6 @@ async fn run_course_update(
         precheck_web_course_json(
             &call,
             course.id,
-            fields.self_enrollment,
-            fields.self_enrollment_code.as_deref(),
             course.tab_configuration.is_some(),
         )
         .await?;
@@ -2284,7 +2261,7 @@ async fn render_course_update_success(
 /// grading_standard_title storage_quota_mb])` (with the `course` root).
 async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
-    let r = cdb::course_as_json_row(pool, course_id)
+    let mut r = cdb::course_as_json_row(pool, course_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
     let ts = |t: Option<NaiveDateTime>| t.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string());
@@ -2305,6 +2282,11 @@ async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
         _ => return Err(Fallback("courses#update web json tab_configuration")),
     };
     let chain = cdb::account_chain(pool, r.account_id).await?;
+    if r.self_enrollment_code.is_none() && r.self_enrollment == Some(true)
+        && super::self_enroll::allowed(chain.iter().map(|a| a.settings.as_deref()), r.sis_source_id.is_some())
+    {
+        r.self_enrollment_code = super::self_enroll::generate_code(pool).await.map_err(Fallback::after_write)?;
+    }
     // `Course#storage_quota`: the column, else the account chain's default
     let quota = r
         .storage_quota
@@ -2421,13 +2403,8 @@ async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
 async fn precheck_web_course_json(
     call: &Call,
     course_id: i64,
-    self_enrollment: Option<bool>,
-    self_enrollment_code: Option<&str>,
     has_tab_config: bool,
 ) -> Result<(), Fallback> {
-    if self_enrollment == Some(true) && self_enrollment_code.is_none() {
-        return Err(Fallback("courses#update web json self_enrollment_code"));
-    }
     if flag_enabled(call, ContextRef::Course(course_id), "canvas_k6_theme").await? && !has_tab_config {
         return Err(Fallback("courses#update web json k6 tab_configuration"));
     }
@@ -2577,7 +2554,12 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             if dom_settings.truthy("teachers_can_create_courses")
                 && !dom_settings.truthy("teachers_can_create_courses_anywhere")
             {
-                return Err(Fallback("mcc_specific_error_message check"));
+                if cdb::teaches_in_account(pool, me, call.ctx.domain_root_account.id, gid.0).await? {
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::UNAUTHORIZED,
+                        json!({ "error": "manually_created_courses_subaccount_error" }),
+                    )));
+                }
             }
         }
         if let Some(w) = &web {
@@ -2608,15 +2590,8 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
     if raw_syllabus.as_deref().is_some_and(|sb| sb.contains('\0') || sb.to_ascii_lowercase().contains("media_attachments_iframe")) {
         return Err(Fallback("courses#create syllabus_body rewrite"));
     }
-    // Non-empty locale needs Rails locale list validation.
-    if get_str("locale").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("courses#create non-empty locale"));
-    }
+    // course_params does not permit image and banner attributes on create.
     for complex_key in [
-        "image_id",
-        "image_url",
-        "banner_image_id",
-        "banner_image_url",
         "abstract_course",
         "turnitin_comments",
         "grading_standard",
@@ -2627,20 +2602,18 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
     }
 
     // Sub-account (`course[account_id]`)
-    let target_chain = if let Some(sub_raw) = get_str("account_id").filter(|s| !s.is_empty()) {
-        let sub_id = sub_raw.parse::<i64>().unwrap_or(0);
-        if sub_id != 0 && sub_id != gid.0 {
-            let sc = cdb::account_chain(pool, sub_id).await?;
-            if sc.first().is_some_and(|a| a.workflow_state != "deleted")
-                && sc.iter().any(|a| a.id == gid.0)
-            {
-                sc
-            } else {
-                return Err(Fallback("courses#create sub_account lookup"));
-            }
-        } else {
-            chain.clone()
+    let target_chain = if let Some(sub_raw) = get_str("account_id")
+        && !matches!(cm.get("account_id"), Some(Param::Null | Param::Bool(false)))
+        && crate::api::paginate::ruby_to_i(&sub_raw) != gid.0
+    {
+        let Some(sub_id) = crate::api::find::find_id(&sub_raw)? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let sc = cdb::account_chain(pool, sub_id).await?;
+        if !sc.iter().any(|a| a.id == gid.0) {
+            return Ok(call.error(ApiError::NotFound));
         }
+        sc
     } else {
         chain.clone()
     };
@@ -2964,7 +2937,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             None | Some(Param::Null) => None,
             Some(_) => {
                 let l = get_str("license").unwrap_or_default();
-                if VALID_LICENSES.contains(&l.as_str()) {
+                if cdb::VALID_LICENSES.contains(&l.as_str()) {
                     Some(l)
                 } else {
                     Some("private".to_string())
@@ -2985,7 +2958,10 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         // SIS ID & integration ID uniqueness
         if let Some(ref sis) = sis_course_id {
             if sis.is_empty() {
-                return Err(Fallback("courses#create blank sis_source_id validation"));
+                errors.insert(
+                    "sis_source_id".into(),
+                    json!([{ "attribute": "sis_source_id", "message": "is too short (minimum is 1 character)", "type": "too_short" }]),
+                );
             }
             if sis.chars().count() > 255 {
                 too_long.push("sis_source_id");
@@ -3033,21 +3009,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         };
 
         let mut yaml_entries: Vec<(YamlVal, YamlVal)> = Vec::new();
-        let mut set_yaml = |key: &str, val: Option<YamlVal>| {
-            if let Some(pos) = yaml_entries.iter().position(|(k, _)| match k {
-                YamlVal::Symbol(s) | YamlVal::Str(s) => s == key,
-                _ => false,
-            }) {
-                match val {
-                    Some(v) => yaml_entries[pos].1 = v,
-                    None => {
-                        yaml_entries.remove(pos);
-                    }
-                }
-            } else if let Some(v) = val {
-                yaml_entries.push((YamlVal::Symbol(key.to_string()), v));
-            }
-        };
+        let mut set_yaml = |key: &str, val| set_course_setting(&mut yaml_entries, key, val);
 
         // `apply_assignment_group_weights` / `group_weighting_scheme`
         let mut group_weighting_scheme =
@@ -3089,17 +3051,14 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         }
 
         // `time_zone`
-        let time_zone = if cm.contains_key("time_zone") {
-            let next = get_str("time_zone").filter(|s| !s.is_empty());
-            if let Some(ref z) = next {
-                if z != "UTC" && !z.contains('/') {
-                    return Err(Fallback("courses#create Rails short time_zone name"));
-                }
-            }
-            next
-        } else {
-            None
-        };
+        let time_zone = get_str("time_zone").filter(|z| crate::time_parse::rails_zone_exists(z));
+        let locale = get_str("locale").filter(|locale| !locale.is_empty());
+        if locale.as_deref().is_some_and(|locale| !crate::api::locale::available(locale)) {
+            errors.insert(
+                "locale".into(),
+                json!([{ "attribute": "locale", "message": "is not included in the list", "type": "inclusion" }]),
+            );
+        }
 
         // `storage_quota` / `storage_quota_mb` (only if `can_manage_storage`)
         let storage_quota = if can_manage_storage {
@@ -3284,9 +3243,9 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
 
         // `set_self_enrollment_code`
         let self_enrollment_code = if self_enrollment == Some(true)
-            && account_chain_self_enrollment_allowed(&target_chain, sis_course_id.is_some())
+            && super::self_enroll::allowed(target_chain.iter().map(|a| a.settings.as_deref()), sis_course_id.is_some())
         {
-            generate_self_enrollment_code(pool).await?
+            super::self_enroll::generate_code(pool).await?
         } else {
             None
         };
@@ -3345,13 +3304,23 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         };
         let course_uuid = crate::file_store::generate_uuid();
 
-        audit_changes.insert("name".into(), json!([Value::Null, name]));
+        // The controller snapshots changes before Course fills in its
+        // default name and code during save.
+        if !raw_name.is_empty() {
+            audit_changes.insert("name".into(), json!([Value::Null, raw_name]));
+        }
         if let Some((processed, _)) = &new_syllabus {
             audit_changes.insert("syllabus_body".into(), json!([Value::Null, processed]));
         }
         audit_changes.insert("account_id".into(), json!([Value::Null, target_account_id]));
         if course_code_given {
             audit_changes.insert("course_code".into(), json!([Value::Null, course_code]));
+        }
+        if let Some(ref value) = locale {
+            audit_changes.insert("locale".into(), json!([Value::Null, value]));
+        }
+        if let Some(ref value) = time_zone {
+            audit_changes.insert("time_zone".into(), json!([Value::Null, value]));
         }
 
         // `LinkedAttachmentHandler` on `syllabus_body`, planned before any write
@@ -3410,7 +3379,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 syllabus_body: new_syllabus.as_ref().map(|(_, html)| html.clone()),
                 public_description,
                 license,
-                locale: None,
+                locale,
                 time_zone,
                 storage_quota,
                 group_weighting_scheme,
@@ -3856,6 +3825,22 @@ async fn render_created_course_json(
     Ok(call.json(Value::Object(body)))
 }
 
+fn set_course_setting(yaml_entries: &mut Vec<(YamlVal, YamlVal)>, key: &str, val: Option<YamlVal>) {
+    if let Some(pos) = yaml_entries.iter().position(|(k, _)| match k {
+        YamlVal::Symbol(s) | YamlVal::Str(s) => s == key,
+        _ => false,
+    }) {
+        match val {
+            Some(v) => yaml_entries[pos].1 = v,
+            None => {
+                yaml_entries.remove(pos);
+            }
+        }
+    } else if let Some(v) = val {
+        yaml_entries.push((YamlVal::Symbol(key.to_string()), v));
+    }
+}
+
 fn derive_course_code(name: &str) -> String {
     let parts: Vec<&str> = name
         .split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
@@ -3870,45 +3855,6 @@ fn derive_course_code(name: &str) -> String {
         }
     }
     res.join(" ")
-}
-
-fn account_chain_self_enrollment_allowed(
-    chain: &[cdb::AccountChainRow],
-    has_sis_id: bool,
-) -> bool {
-    for acc in chain {
-        let s = Settings::parse(acc.settings.as_deref());
-        let blank = match s.get("self_enrollment") {
-            None | Some(yaml_rust2::Yaml::Null) | Some(yaml_rust2::Yaml::Boolean(false)) => true,
-            Some(yaml_rust2::Yaml::String(v)) => v.trim().is_empty(),
-            _ => false,
-        };
-        if blank {
-            continue;
-        }
-        return match s.word("self_enrollment") {
-            Some("any") => true,
-            Some("manually_created") => !has_sis_id,
-            _ => false,
-        };
-    }
-    false
-}
-
-pub(crate) async fn generate_self_enrollment_code(pool: &canvas_db::PgPool) -> Result<Option<String>, Fallback> {
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPRTWXY346789";
-    for _ in 0..10 {
-        let mut buf = [0u8; 6];
-        let _ = getrandom::fill(&mut buf);
-        let code: String = buf
-            .iter()
-            .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
-            .collect();
-        if !cdb::self_enrollment_code_exists(pool, &code).await? {
-            return Ok(Some(code));
-        }
-    }
-    Ok(None)
 }
 
 // ============================================================================
@@ -4199,7 +4145,8 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
     if course_ids.is_empty() && !matches!(call.params.value("course_ids"), Some(Param::List(_))) {
         return Ok(bad_request_msg(&call, "must specify course_ids[]"));
     }
-    if course_ids.len() > 500 {
+    let mapped_ids = crate::api::find::map_course_ids(&call, &course_ids).await?;
+    if mapped_ids.len() > 500 {
         return Ok(call.error(ApiError::Json(
             StatusCode::FORBIDDEN,
             json!({ "message": "course batch size limit (500) exceeded" }),
@@ -4210,44 +4157,6 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
     };
     if !matches!(ev, "offer" | "conclude" | "delete" | "undelete") {
         return Ok(bad_request_msg(&call, "invalid event"));
-    }
-
-    // Map numeric course_ids[] matching Api.map_ids (dedup preserving order);
-    // fall back on the other SIS/UUID identifiers. `sis_parse_id` skips what
-    // is neither (`0~5`, `12abc`, `+5`, `-1`).
-    // `sis_course_id:X` resolves within the domain root account and is
-    // appended after the numeric ids, as `Api.map_ids` does.
-    let mut mapped_ids: Vec<i64> = Vec::with_capacity(course_ids.len());
-    let mut sis_ids: Vec<String> = Vec::new();
-    for raw_cid in &course_ids {
-        let trimmed = raw_cid.trim();
-        if let Some(sis) = trimmed.strip_prefix("sis_course_id:").filter(|s| !s.is_empty()) {
-            if !sis_ids.iter().any(|s| s == sis) {
-                sis_ids.push(sis.to_string());
-            }
-            continue;
-        }
-        if trimmed.contains(':') {
-            return Err(Fallback("batch_update sis course_id"));
-        }
-        // `ID_REGEX`
-        if !trimmed.is_empty() && trimmed.len() <= 19 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            let n: i64 = trimmed.parse().map_err(|_| Fallback("batch_update course_id past i64"))?;
-            if !mapped_ids.contains(&n) {
-                mapped_ids.push(n);
-            }
-        }
-    }
-    if !sis_ids.is_empty() {
-        // `pluck(:id)` without ORDER BY: the same unordered query
-        let found =
-            canvas_db::enrollments_store::course_ids_by_sis_course(pool, call.ctx.domain_root_account.id, &sis_ids)
-                .await?;
-        for id in found {
-            if !mapped_ids.contains(&id) {
-                mapped_ids.push(id);
-            }
-        }
     }
 
     let now = call.ctx.clock.now_naive();
@@ -4267,7 +4176,7 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
         PerformableMethod::on_class("Course", "do_batch_update")
             .arg(RubyValue::ActiveRecord { class: "Progress".into(), id: prog.id })
             .arg(RubyValue::ActiveRecord { class: "User".into(), id: me })
-            .arg(RubyValue::Array(mapped_ids.into_iter().map(RubyValue::Int).collect()))
+            .arg(RubyValue::Array(mapped_ids.into_iter().map(RubyValue::UInt).collect()))
             .arg(RubyValue::HashWithIndifferentAccess(vec![(
                 RubyValue::Str("event".into()),
                 RubyValue::Str(ev.to_string()),
@@ -4402,11 +4311,11 @@ async fn reset_course(
     source: &str,
 ) -> Result<Result<i64, Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let chain: Vec<i64> = cdb::account_chain(pool, course.account_id).await?.iter().map(|a| a.id).collect();
+    let accounts = cdb::account_chain(pool, course.account_id).await?;
+    let chain: Vec<i64> = accounts.iter().map(|a| a.id).collect();
     let src = cdb::reset_source(pool, course.id, &chain)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    let name = src.name.as_deref().unwrap_or("");
     if src.course_template {
         return Err(Fallback("reset_content copy_from_course_template"));
     }
@@ -4415,35 +4324,53 @@ async fn reset_course(
     if site_admin == Some(course.root_account_id) {
         return Err(Fallback("reset_content course on site_admin"));
     }
-    if src.has_profile {
-        return Err(Fallback("reset_content course profile"));
-    }
     // the new course keeps the old code; only a missing one is generated
-    if src.self_enrollment.unwrap_or(false) && !src.has_self_enrollment_code {
-        return Err(Fallback("reset_content set_self_enrollment_code"));
-    }
-    if src.group_weighting_scheme.as_deref() == Some("percent") {
-        return Err(Fallback("reset_content show_total_grade_as_points"));
-    }
-    if course.horizon_course || course.career_learning_library_only {
-        return Err(Fallback("reset_content horizon course"));
-    }
-    // `assert_defaults` and `validate_license` would rewrite these
-    if name.trim().is_empty() || name.contains('\r') || src.course_code.as_deref().is_none_or(str::is_empty) {
-        return Err(Fallback("reset_content assert_defaults name or course_code"));
-    }
-    if src.license.as_deref().is_some_and(|l| l != "private" && super::home_html::content_license(l).is_none()) {
-        return Err(Fallback("reset_content validate_license"));
-    }
-    if src.settings.as_deref().is_some_and(|y| y.contains("course_format")) {
-        return Err(Fallback("reset_content course_format"));
-    }
+    let generated_code = if src.self_enrollment.unwrap_or(false) && !src.has_self_enrollment_code
+        && super::self_enroll::allowed(accounts.iter().map(|a| a.settings.as_deref()), course.sis_source_id.is_some())
+    {
+        super::self_enroll::generate_code(pool).await?
+    } else {
+        None
+    };
     let root = ContextRef::Account(course.root_account_id);
-    for f in ["restrict_quantitative_data", "default_discussion_options", "horizon_course_setting", "horizon_learning_library_ms2"] {
-        if flag_enabled(call, root.clone(), f).await? {
-            return Err(Fallback("reset_content create callback flag"));
-        }
+    let horizon = super::settings::resolve_inherited_bool(&accounts, "horizon_account", false)?.0
+        && flag_enabled(call, ContextRef::Account(course.account_id), "horizon_course_setting").await?;
+    let career_only = course.career_learning_library_only && horizon
+        && flag_enabled(call, root.clone(), "horizon_learning_library_ms2").await?;
+
+    // Both saves run assert_defaults and validate_license. Only the new
+    // course is changing its weighting scheme and running before_create.
+    let raw_name = src.name.as_deref().unwrap_or_default();
+    let name = if raw_name.trim().is_empty() { "Unnamed Course".to_owned() } else { raw_name.replace('\r', "") };
+    let course_code = src.course_code.filter(|s| !s.is_empty()).unwrap_or_else(|| derive_course_code(&name));
+    let mut settings = super::settings::decode_settings_yaml(src.settings.as_deref())?;
+    let format = get_yaml_val(&settings, "course_format").and_then(YamlVal::as_str);
+    let old_settings = if format.is_some_and(|f| !matches!(f, "on_campus" | "online" | "blended")) {
+        set_course_setting(&mut settings, "course_format", None);
+        Some(yaml::encode(&YamlVal::Hash(settings.clone())))
+    } else {
+        None
+    };
+    let before_create = settings.clone();
+    if src.group_weighting_scheme.as_deref() == Some("percent") {
+        set_course_setting(&mut settings, "show_total_grade_as_points", Some(YamlVal::Bool(false)));
     }
+    // A course template was ruled out above, so the discussion default
+    // snapshot has no work, even with default_discussion_options enabled.
+    if flag_enabled(call, root.clone(), "restrict_quantitative_data").await?
+        && super::settings::resolve_inherited_bool(&accounts, "restrict_quantitative_data", false)? == (true, true)
+    {
+        set_course_setting(&mut settings, "restrict_quantitative_data", Some(YamlVal::Bool(true)));
+    }
+    let defaults = cdb::ResetDefaults {
+        name,
+        course_code,
+        old_settings,
+        new_settings: (settings != before_create).then(|| yaml::encode(&YamlVal::Hash(settings))),
+        horizon,
+        career_only,
+        generated_code,
+    };
     let reset_uuid = flag_enabled(call, root, "reset_uuid_on_course_reset").await?;
     let now = call.ctx.clock.now_naive();
     let fresh_uuid = crate::file_store::generate_uuid();
@@ -4451,7 +4378,7 @@ async fn reset_course(
 
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let (new_id, user_ids) = cdb::reset_course_content(
-        &mut tx, course.id, course.root_account_id, &chain, workflow_state, reset_uuid, &fresh_uuid, now,
+        &mut tx, course.id, course.root_account_id, &chain, workflow_state, reset_uuid, &fresh_uuid, defaults, now,
     )
     .await
     .map_err(Fallback::after_write)?;
@@ -4602,8 +4529,6 @@ async fn handle_course_event_only(
         precheck_web_course_json(
             call,
             course.id,
-            course.self_enrollment,
-            course.self_enrollment_code.as_deref(),
             course.tab_configuration.is_some(),
         )
         .await?;
@@ -4797,12 +4722,6 @@ async fn web_update_action(
         }
     }
     english(&call, lang.as_deref()).await?;
-    if call.ctx.login.is_none() {
-        if !accept_json {
-            return Err(Fallback::LOGIN_REQUIRED);
-        }
-        return Ok(call.error(ApiError::Unauthenticated));
-    }
     let course = match find_course_full(&call, strip_json(&raw_id), true).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),

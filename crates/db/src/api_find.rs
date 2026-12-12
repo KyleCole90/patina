@@ -6,12 +6,7 @@ use sqlx::PgPool;
 /// `api_find(Course, "<column>:<value>")` within `root_account_id`, for the
 /// `SIS_MAPPINGS["courses"]` columns scoped to an account (at most two ids).
 pub async fn course_id_by(pool: &PgPool, column: CourseColumn, value: &str, root_account_id: i64) -> Result<Vec<i64>, sqlx::Error> {
-    let col = match column {
-        CourseColumn::SisSourceId => "sis_source_id",
-        CourseColumn::IntegrationId => "integration_id",
-        CourseColumn::LtiContextId => "lti_context_id",
-        CourseColumn::Uuid => "uuid",
-    };
+    let col = column.name();
     let ids: Vec<i64> = sqlx::query_scalar(&format!(
         "SELECT id FROM public.courses WHERE {col} = $1 AND root_account_id = $2 ORDER BY id LIMIT 2"
     ))
@@ -28,6 +23,39 @@ pub enum CourseColumn {
     IntegrationId,
     LtiContextId,
     Uuid,
+}
+
+impl CourseColumn {
+    fn name(self) -> &'static str {
+        match self {
+            Self::SisSourceId => "sis_source_id",
+            Self::IntegrationId => "integration_id",
+            Self::LtiContextId => "lti_context_id",
+            Self::Uuid => "uuid",
+        }
+    }
+}
+
+
+/// `Api.map_ids` appends the results of one unordered pluck, even for a
+/// mixture of SIS, integration, LTI and UUID identifiers.
+pub async fn mapped_course_ids(
+    pool: &PgPool,
+    root_account_id: i64,
+    columns: &[(CourseColumn, Vec<String>)],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut q = sqlx::QueryBuilder::new("SELECT id FROM public.courses WHERE root_account_id = ");
+    q.push_bind(root_account_id).push(" AND (");
+    for (index, (column, ids)) in columns.iter().enumerate() {
+        if index > 0 {
+            q.push(" OR ");
+        }
+        q.push(column.name()).push(" = ANY(").push_bind(ids).push(")");
+    }
+    q.push(")").build_query_scalar().fetch_all(pool).await
 }
 
 /// The `locale` of an active course (for `infer_locale`'s first source).

@@ -13,7 +13,8 @@ use crate::page::{self, Page, Req, Shell, assets};
 use crate::redirect::html_escape;
 
 pub async fn new(State(app): State<AppState>, Path(code): Path<String>, req: Request) -> Response {
-    page::serve(app, req, move |r| new_page(r, code)).await
+    let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    page::serve(app, req, move |r| new_page(r, code, cookie)).await
 }
 
 /// `Course#self_enrollment_enabled?`: the course flag and the nearest
@@ -25,16 +26,49 @@ fn self_enrollment_enabled(c: &db::EnrollCourse) -> bool {
 /// `Course#self_enrollment_enabled?` from the course's flag, SIS id and
 /// account settings chain (child first).
 pub(super) fn enabled(self_enrollment: Option<bool>, sis_source_id: Option<&str>, account_settings: &[Option<String>]) -> bool {
-    if self_enrollment != Some(true) {
-        return false;
-    }
-    for raw in account_settings {
-        let s = Settings::parse(raw.as_deref());
-        if let Some(v) = s.str("self_enrollment").filter(|v| !v.is_empty()) {
-            return v == "any" || (sis_source_id.is_none() && v == "manually_created");
+    self_enrollment == Some(true) && allowed(account_settings.iter().map(Option::as_deref), sis_source_id.is_some())
+}
+
+/// Account#self_enrollment_allowed? walks from the nearest account up.
+pub(super) fn allowed<'a>(
+    chain: impl Iterator<Item = Option<&'a str>>,
+    has_sis_id: bool,
+) -> bool {
+    for raw in chain {
+        let s = Settings::parse(raw);
+        let blank = match s.get("self_enrollment") {
+            None | Some(yaml_rust2::Yaml::Null) | Some(yaml_rust2::Yaml::Boolean(false)) => true,
+            Some(yaml_rust2::Yaml::String(v)) => v.trim().is_empty(),
+            _ => false,
+        };
+        if blank {
+            continue;
         }
+        return match s.word("self_enrollment") {
+            Some("any") => true,
+            Some("manually_created") => !has_sis_id,
+            _ => false,
+        };
     }
     false
+}
+
+pub(crate) async fn generate_code(pool: &canvas_db::PgPool) -> Result<Option<String>, Fallback> {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPRTWXY346789";
+    for _ in 0..10 {
+        // Match Array#sample without giving some letters extra weight.
+        let code: String = std::iter::repeat_with(crate::routes::auth::crypto::random_bytes::<8>)
+            .flatten()
+            .map(usize::from)
+            .filter(|&b| b < 256 - 256 % ALPHABET.len())
+            .take(6)
+            .map(|b| ALPHABET[b % ALPHABET.len()] as char)
+            .collect();
+        if !canvas_db::courses_rows::self_enrollment_code_exists(pool, &code).await? {
+            return Ok(Some(code));
+        }
+    }
+    Ok(None)
 }
 
 /// `mt(key, default, course: name)`; `new_page` checked the name with `mt_value`.
@@ -42,7 +76,7 @@ fn mt_course(locale: &str, key: &str, default: &str, name: &str) -> String {
     crate::i18n::mt_literal(locale, key, default, &[("course", name)]).unwrap_or_default()
 }
 
-async fn new_page(mut req: Req, code: String) -> Result<Response, Fallback> {
+async fn new_page(mut req: Req, code: String, cookie: Option<String>) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let root_id = req.ctx.domain_root_account.id;
     // `infer_signup_info`: an unknown code raises RecordNotFound
@@ -51,17 +85,8 @@ async fn new_page(mut req: Req, code: String) -> Result<Response, Fallback> {
     if crate::i18n::mt_value(&name).is_none() {
         return Err(Fallback("self_enrollments#new markdown course name"));
     }
-    if course.account_settings.iter().flatten().any(|s| s.contains(":enable_as_k5_account:\n  :value: true")) {
-        return Err(Fallback("self_enrollments#new k5 course"));
-    }
-    if course.maybe_concluded {
-        return Err(Fallback("self_enrollments#new course dates"));
-    }
     let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let settings = Settings::parse(root.settings.as_deref());
-    if settings.get("password_policy").is_some() || settings.get("registration_summary").is_some() {
-        return Err(Fallback("self_enrollments#new password policy"));
-    }
     let provider = db::first_provider(pool, root_id).await?;
     let (provider_type, jit, provider_settings) = provider.unwrap_or_else(|| ("canvas".into(), Some(false), None));
     if provider_settings.as_deref().is_some_and(|s| s.contains("enable_captcha")) {
@@ -69,8 +94,12 @@ async fn new_page(mut req: Req, code: String) -> Result<Response, Fallback> {
     }
     let logged_in = req.ctx.login.is_some();
     // the anonymous redirects to discovery or a delegated login
-    if !logged_in && (settings.get("auth_discovery_url").is_some() || !matches!(provider_type.as_str(), "canvas" | "ldap")) {
-        return Err(Fallback("self_enrollments#new delegated login"));
+    let selected = req.params.get("authentication_provider");
+    let discover = settings.truthy("auth_discovery_url") && selected.is_none();
+    let delegated = !matches!(provider_type.as_str(), "canvas" | "ldap");
+    if !logged_in && (discover || (delegated && selected != Some("canvas"))) {
+        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie.as_deref())
+            .map(crate::routes::auth::login_redirect::no_cache);
     }
     let base = req.base_url();
     let privacy = canvas_db::settings::get(pool, "privacy_policy_url")
@@ -111,7 +140,8 @@ async fn new_page(mut req: Req, code: String) -> Result<Response, Fallback> {
         html_escape(&privacy_txt)
     );
     let mut js_bundles = vec!["self_enrollment"];
-    let body = if !self_enrollment_enabled(&course) || course.workflow_state == "completed" || course.is_master {
+    let concluded = course.workflow_state == "completed" || course.student_end_at.is_some_and(|end| end < now);
+    let body = if !self_enrollment_enabled(&course) || concluded || course.is_master {
         let closed = mt_course(
             l,
             "self_enrollments.enrollment_closed.enrollment_is_closed",
@@ -334,7 +364,7 @@ async fn new_page(mut req: Req, code: String) -> Result<Response, Fallback> {
     content.push_str(if logged_in { "\n  \n  \n</div>\n" } else { "\n  </div>\n  \n</div>\n" });
 
     let mut env = Map::new();
-    env.insert("PASSWORD_POLICY".into(), json!({ "minimum_character_length": "8", "maximum_login_attempts": "10" }));
+    env.insert("PASSWORD_POLICY".into(), crate::routes::users::password_policy_json(root.settings.as_deref()));
     let mb = |v: Option<i64>, d: i64| v.map_or(d, |b| b / 1_000_000);
     env.insert(
         "ACCOUNT".into(),

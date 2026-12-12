@@ -27,20 +27,19 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::wiki_page::{WikiScope, load_wiki};
 use canvas_policy::Policy;
 use canvas_serializers::{Need, Rows, View};
-use chrono::{Datelike, NaiveDate, NaiveDateTime};
-use minijinja::{Environment as JinjaEnv, context as jinja_ctx};
+use chrono::NaiveDateTime;
+use minijinja::Environment as JinjaEnv;
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::Fallback;
-use crate::page::assets;
 use crate::page::env_helpers::{
     ConditionalReleaseOpts, account_inherited_bool, course_date_range_json, course_inherited_bool,
     insert_conditional_release_js_env, insert_js_rights, insert_tutorial_js_env, section_list_json,
 };
-use crate::page::nav::{Crumb, TAB_ACCESSIBILITY, TAB_FILES, TAB_PEOPLE};
+use crate::page::nav::{Crumb, TAB_ACCESSIBILITY, TAB_PEOPLE};
 use crate::page::rce::{
-    RceContext, RceInputs, ToolContext, external_tools_display_hashes, insert_rce_js_env,
+    ToolContext, external_tools_display_hashes,
 };
 use crate::page::wiki_env::{WikiDataInputs, WikiPageData, insert_js_wiki_data};
 use crate::page::{self, CourseShell, Owner, Page, Req, Shell};
@@ -341,30 +340,15 @@ async fn course_show_page(
         return Err(Fallback("courses#show non-html format suffix"));
     }
     let has_reg_success = req.params.get("registration_success").is_some();
-    // `embed` only changes the K-5 dashboard (`in_mobile_webview?` has no
-    // callers); `invitation` and `verification` are read in `check_invitation`
-    if req.params.get("view").is_some_and(|v| v != "feed") {
-        return Err(Fallback("courses#show non-feed view param"));
-    }
-
     let for_reload = req.params.get("for_reload").is_some();
     req.ctx.localized = true;
-    // nobody logged in: a public K-5 subject home renders on the anonymous shell
-    if req.ctx.login.is_none() && !for_reload {
-        let pool = req.ctx.app.db.default_pool();
-        if let Some(course) = cdb::course_by_id(pool, cid).await?
-            && !course.horizon_course
-            && !course.homeroom_course
-            && account_inherited_bool(&pedb::account_chain_settings(pool, course.account_id).await?, "enable_as_k5_account", false)
-            && crate::routes::auth::login_redirect::anon_can_read_course(&req, cid).await?
-        {
-            let shell = Shell::load_anonymous(&req).await?;
-            return crate::routes::k5_subject::course_show_k5_subject(req, shell, cid, course, cookie_header, headers).await;
-        }
-    }
-    let shell = Shell::load_k5_observed_nicknames_embed(&req, Some(cid), cookie_header.as_deref()).await?;
     let pool = req.ctx.app.db.default_pool();
-    let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
+    let course = cdb::course_by_id(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
+    let shell = if req.ctx.login.is_none() && !course.homeroom_course {
+        Shell::load_anonymous(&req).await?
+    } else {
+        Shell::load_k5_observed_nicknames_embed(&req, Some(cid), cookie_header.as_deref()).await?
+    };
     if !course.horizon_course {
         let acct_chain = pedb::account_chain_settings(pool, course.account_id).await?;
         if account_inherited_bool(&acct_chain, "enable_as_k5_account", false) {
@@ -399,7 +383,7 @@ async fn course_show_page(
     }
     // `@context.claim if @context.created?` (before any rights check):
     // the save's `update_enrolled_users` touches enrollments and users
-    let course = if course.workflow_state == "created" {
+    let mut course = if course.workflow_state == "created" {
         let now = req.ctx.clock.now_naive();
         let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
         // write-safety: Rails' rerun finds the course claimed
@@ -425,26 +409,6 @@ async fn course_show_page(
         return Err(Fallback("courses#show k5 subject course"));
     }
     let l = shell.locale.as_str();
-    // `@context.public_license?`: the banner above `#wizard_box`
-    let license_html = match course.license.as_deref().filter(|l| !l.is_empty() && *l != "private") {
-        None => String::new(),
-        Some(lic) => {
-            if l != "en" {
-                return Err(Fallback("courses#show public license in a locale"));
-            }
-            let Some((readable, url)) = content_license(lic) else {
-                return Err(Fallback("courses#show unknown license"));
-            };
-            let img = page::assets::get()
-                .ok()
-                .and_then(|a| a.url_for(&format!("images/cc/{lic}.png")))
-                .ok_or(Fallback("courses#show license image"))?;
-            format!(
-                "  <div class=\"public-license\" style=\"margin-top: 20px;\">\n\n    <a class=\"public-license-image-link\" href=\"{url}\"><img alt=\"{readable}\" src=\"{img}\" /></a>\n    <span class=\"public-license-text\">This course content is offered under a <b><a href=\"{url}\">{readable}</a></b> license.  Content in this course can be considered under this license unless otherwise noted.</span>\n    <div class=\"clear\"></div>\n  </div>\n"
-            )
-        }
-    };
-
     let invite = check_invitation(&req, &course, cookie_header.as_deref()).await?;
     if invite.is_some() && l != "en" {
         return Err(Fallback("courses#show invitation in a locale"));
@@ -461,13 +425,28 @@ async fn course_show_page(
     if !can_read && can_read_as_admin {
         return Ok(crate::redirect::found(&format!("/courses/{cid}/settings")));
     }
+    if !can_read && shell.anonymous && !course.indexed.unwrap_or(false) && invite.is_none() {
+        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie_header.as_deref())
+            .map(crate::routes::auth::login_redirect::no_cache);
+    }
     if !can_read {
         return render_show_unauthorized(&req, &shell, &headers, ctx, &course, invite.is_some()).await;
     }
     ctx.set_badge(&req, &shell).await?;
 
     let me = shell.user.id;
+    let viewer = (!shell.anonymous).then_some(me);
     let now = req.ctx.clock.now_naive();
+
+    // `wiki_for_context` saves the course on first use. Its before_save
+    // generates the same code the self-enrollment link renders.
+    let chain = canvas_db::courses_self_enroll::course_account_settings_chain(pool, cid).await?;
+    let self_enrollment = super::self_enroll::enabled(course.self_enrollment, course.sis_source_id.as_deref(), &chain);
+    if self_enrollment && course.self_enrollment_code.is_none()
+        && (course.wiki_id.is_none() || course.open_enrollment == Some(true))
+    {
+        course.self_enrollment_code = super::self_enroll::generate_code(pool).await?;
+    }
 
     // Determine `@course_home_view`
     let default_view = course
@@ -475,15 +454,40 @@ async fn course_show_page(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("modules");
-    let front_page_title = cdb::course_wiki_front_page_title(pool, cid).await?;
-    let mut home_view = if req.params.get("view") == Some("feed") {
+    let notifications = req.params.get("view") == Some("notifications");
+    let mut home_view = if notifications || req.params.get("view") == Some("feed") {
         "feed"
     } else {
         default_view
     };
-    if home_view == "wiki" && front_page_title.is_none() {
-        home_view = "modules";
-    }
+    // Wiki#front_page builds a temporary page when a configured URL has
+    // no live page. Only an unset front page selects default_home_page.
+    let front_page = if home_view == "wiki"
+        && let Some(wid) = course.wiki_id
+        && let Some(wiki) = pgdb::find_wiki(pool, wid).await?
+        && let Some(url) = wiki.get_front_page_url()
+    {
+        let perm_links = flag_enabled_on(
+            &req, &shell, ContextRef::Account(shell.site_admin), "permanent_page_links",
+        ).await?;
+        let page = crate::routes::pages::find_wiki_page(pool, wid, url, perm_links).await?
+            .unwrap_or_else(|| crate::routes::pages::temporary_course_page(
+                cid, course.root_account_id, wid, crate::inflector::titleize(url), url.to_owned(),
+                course.default_wiki_editing_roles.clone().unwrap_or_else(|| "teachers".into()),
+                "active".into(), None, now,
+            ));
+        Some((wid, page))
+    } else {
+        None
+    };
+    let front_page_title = if home_view == "wiki" {
+        if front_page.is_none() {
+            home_view = "modules";
+        }
+        front_page.as_ref().and_then(|(_, page)| page.title.clone())
+    } else {
+        cdb::course_wiki_front_page_title(pool, cid).await?
+    };
 
     let (is_modules_v2, is_modules_classic, is_wiki_home, is_syllabus_home, is_assignments_home) =
         if home_view == "modules" {
@@ -503,6 +507,9 @@ async fn course_show_page(
                     "modules_page_rewrite_student_view",
                 )
                 .await?
+                    && (!shell.anonymous || flag_enabled_on(
+                        &req, &shell, ContextRef::Account(course.root_account_id), "graphql_persisted_queries",
+                    ).await?)
             };
             if use_rewrite {
                 (true, false, false, false, false)
@@ -515,10 +522,9 @@ async fn course_show_page(
             (false, false, false, true, false)
         } else if home_view == "assignments" {
             (false, false, false, false, true)
-        } else if home_view == "feed" {
-            (false, false, false, false, false)
         } else {
-            return Err(Fallback("courses#show non-feed home view"));
+            // CoursesController's final `else` renders the activity feed.
+            (false, false, false, false, false)
         };
     let is_modules_home = is_modules_v2 || is_modules_classic;
     let is_non_feed = is_modules_home || is_wiki_home || is_syllabus_home || is_assignments_home;
@@ -526,18 +532,8 @@ async fn course_show_page(
         return Err(Fallback("courses#show classic modules or syllabus in a locale"));
     }
 
-    if flag_enabled_on(
-        &req,
-        &shell,
-        ContextRef::Account(course.account_id),
-        "intelligent_insights_modernisation",
-    )
-    .await?
-    {
-        return Err(Fallback("courses#show intelligent_insights_modernisation"));
-    }
     // `@current_conferences` (`shared/_dashboard_messages`), feed homes only
-    let conference_html = if !is_non_feed && cdb::course_has_web_conferences(pool, cid).await? {
+    let conference_html = if !notifications && !shell.anonymous && !is_non_feed && cdb::course_has_web_conferences(pool, cid).await? {
         let can = |r: &str| ctx.try_can(r).expect("in SHOW_RIGHTS");
         let at = crate::routes::groups_collab::pages::NoticeContext {
             context_type: "Course",
@@ -566,16 +562,19 @@ async fn course_show_page(
         false
     };
 
-    let enrollment = cdb::first_course_enrollment_for_user(pool, cid, me).await?;
+    let enrollment = match viewer {
+        Some(uid) => cdb::first_course_enrollment_for_user(pool, cid, uid).await?,
+        None => None,
+    };
     let is_observer_enrolled = enrollment
         .as_ref()
         .is_some_and(|e| e.r#type == "ObserverEnrollment");
-    let is_student = cdb::user_is_student_in_course(pool, cid, me).await?;
+    let is_student = !shell.anonymous && cdb::user_is_student_in_course(pool, cid, me).await?;
     // `@context.user_is_student?(@current_user)` (course ENV, Recent Feedback,
     // web export) and `participate_as_student` (`@is_student` on the modules
     // home, `IS_STUDENT`); both are false for an invited or concluded student
-    let user_is_student = course.workflow_state == "available" && cdb::course_user_is_active_student(pool, cid, me).await?;
-    let is_instructor = cdb::course_user_is_instructor(pool, cid, me).await? || can_read_as_admin;
+    let user_is_student = !shell.anonymous && course.workflow_state == "available" && cdb::course_user_is_active_student(pool, cid, me).await?;
+    let is_instructor = can_read_as_admin || (!shell.anonymous && cdb::course_user_is_instructor(pool, cid, me).await?);
     let observed_rows = if is_observer_enrolled {
         let has_obs_cookie = cookie_header
             .as_deref()
@@ -606,7 +605,7 @@ async fn course_show_page(
         return Err(Fallback("courses#show pending enrollment invitation"));
     }
     // the feed's stream items render below (`shared/_recent_activity`)
-    let feed_has_items = !is_non_feed && facts.has_stream_items;
+    let feed_has_items = !shell.anonymous && !notifications && !is_non_feed && facts.has_stream_items;
     if feed_has_items && (facts.has_course_groups_any || course.workflow_state == "completed") {
         // `@contexts += groups`, or a concluded course the stream skips
         return Err(Fallback("courses#show stream items with groups or concluded"));
@@ -633,12 +632,12 @@ async fn course_show_page(
             },
         )
         .await?;
-        course_home_sub_nav_links(&tools)?
+        super::sub_navigation::links(&tools, super::sub_navigation::Placement::Home)?
     };
     // `courses/_to_do_list` (`show_legacy_todo_list`) and Coming Up for a
     // non-student, through the dashboard's renderer with `contexts: [@context]`
     let shows_coming_up = !enrollment_is_student && !is_syllabus_home && !is_assignments_home;
-    let todo_coming_up = if !enrollment_is_student
+    let todo_coming_up = if !shell.anonymous && !notifications && !enrollment_is_student
         && (facts.has_todo_items || (facts.has_upcoming_events && !is_syllabus_home && !is_assignments_home))
     {
         if l != "en" {
@@ -676,12 +675,17 @@ async fn course_show_page(
 
     let course_name = course.name.clone().unwrap_or_default();
     let course_code = course.course_code.clone().unwrap_or_else(|| course_name.clone());
-    let nickname = cdb::course_nickname_for_user(pool, me, cid).await?;
+    let nickname = match viewer {
+        Some(uid) => cdb::course_nickname_for_user(pool, uid, cid).await?,
+        None => None,
+    };
     let display_name = nickname.as_deref().unwrap_or(&course_name);
     let display_short = nickname.as_deref().unwrap_or(&course_code);
 
-    let email = cdb::user_primary_email(pool, me).await?;
-    let user_groups = cdb::course_user_groups(pool, cid, me).await?;
+    let user_groups = match viewer {
+        Some(uid) => cdb::course_user_groups(pool, cid, uid).await?,
+        None => vec![],
+    };
     let stream_html = if feed_has_items {
         if l != "en" {
             return Err(Fallback("courses#show stream items in a locale"));
@@ -714,63 +718,71 @@ async fn course_show_page(
 
     // Build ENV
     let mut env = Map::new();
-    let user_created = shell.user.created_at;
-    let user_sortable = cdb::user_sortable_name(pool, me)
-        .await?
-        .unwrap_or_else(|| shell.user.name.clone().unwrap_or_default());
-    let observed_list = if is_observer_enrolled {
-        let list: Vec<Value> = observed_rows
-            .iter()
-            .map(|(uid, name, short_name, sortable_name, created_at)| {
-                let n = name.as_deref().unwrap_or("");
-                json!({
-                    "id": uid.to_string(),
-                    "name": n,
-                    "created_at": iso8601(*created_at),
-                    "sortable_name": sortable_name.as_deref().unwrap_or(n),
-                    "short_name": short_name.as_deref().unwrap_or(n),
+    if let Some(me) = viewer {
+        let email = cdb::user_primary_email(pool, me).await?;
+        let user_created = shell.user.created_at;
+        let user_sortable = cdb::user_sortable_name(pool, me)
+            .await?
+            .unwrap_or_else(|| shell.user.name.clone().unwrap_or_default());
+        let observed_list = if is_observer_enrolled {
+            let list: Vec<Value> = observed_rows
+                .iter()
+                .map(|(uid, name, short_name, sortable_name, created_at)| {
+                    let n = name.as_deref().unwrap_or("");
+                    json!({
+                        "id": uid.to_string(),
+                        "name": n,
+                        "created_at": iso8601(*created_at),
+                        "sortable_name": sortable_name.as_deref().unwrap_or(n),
+                        "short_name": short_name.as_deref().unwrap_or(n),
+                    })
                 })
-            })
-            .collect();
-        Value::Array(list)
-    } else if cdb::course_user_has_own_current_enrollment(pool, cid, me).await? {
-        let mut me_json = json!({
-            "id": me.to_string(),
-            "name": shell.user.name.as_deref().unwrap_or(""),
-            "created_at": iso8601(user_created),
-            "sortable_name": user_sortable,
-            "short_name": shell.user.short_name(),
+                .collect();
+            Value::Array(list)
+        } else if cdb::course_user_has_own_current_enrollment(pool, cid, me).await? {
+            let mut me_json = json!({
+                "id": me.to_string(),
+                "name": shell.user.name.as_deref().unwrap_or(""),
+                "created_at": iso8601(user_created),
+                "sortable_name": user_sortable,
+                "short_name": shell.user.short_name(),
+            });
+            if let Some(pronouns) = super::roster_user::translate_pronouns(
+                l, shell.user.pronouns.as_deref(), shell.root_settings.truthy("can_add_pronouns"),
+            ) {
+                me_json["pronouns"] = json!(pronouns);
+            }
+            // `user_json`'s `avatar_url` include: `avatar_url_for_user`, as the shell has it
+            if avatars_service_enabled(shell.root.allowed_services.as_deref()) {
+                me_json["avatar_url"] = json!(shell.avatar_url);
+            }
+            json!([me_json])
+        } else {
+            json!([])
+        };
+        let can_add_observee = shell.root_settings.get("self_registration").is_some_and(|v| {
+            matches!(v.as_str(), Some("all" | "observer"))
         });
-        // `user_json`'s `avatar_url` include: `avatar_url_for_user`, as the shell has it
-        if avatars_service_enabled(shell.root.allowed_services.as_deref()) {
-            me_json["avatar_url"] = json!(shell.avatar_url);
-        }
-        json!([me_json])
-    } else {
-        json!([])
-    };
-    let can_add_observee = shell.root_settings.get("self_registration").is_some_and(|v| {
-        matches!(v.as_str(), Some("all" | "observer"))
-    });
-    env.insert(
-        "OBSERVER_OPTIONS".into(),
-        json!({
-            "OBSERVED_USERS_LIST": observed_list,
-            "CAN_ADD_OBSERVEE": can_add_observee,
-        }),
-    );
-    let incomplete_reg = if has_reg_success {
-        let pre = req
-            .ctx
-            .login
-            .as_ref()
-            .is_some_and(|l| l.user.workflow_state == "pre_registered");
-        json!(pre)
-    } else {
-        Value::Null
-    };
-    env.insert("INCOMPLETE_REGISTRATION".into(), incomplete_reg);
-    env.insert("USER_EMAIL".into(), json!(email));
+        env.insert(
+            "OBSERVER_OPTIONS".into(),
+            json!({
+                "OBSERVED_USERS_LIST": observed_list,
+                "CAN_ADD_OBSERVEE": can_add_observee,
+            }),
+        );
+        let incomplete_reg = if has_reg_success {
+            let pre = req
+                .ctx
+                .login
+                .as_ref()
+                .is_some_and(|l| l.user.workflow_state == "pre_registered");
+            json!(pre)
+        } else {
+            Value::Null
+        };
+        env.insert("INCOMPLETE_REGISTRATION".into(), incomplete_reg);
+        env.insert("USER_EMAIL".into(), json!(email));
+    }
     // `set_badge_counts_for` runs before `set_tutorial_js_env`; the layout
     // writes the same value again, keeping this position
     if let Some(badge) = ctx.badge() {
@@ -785,6 +797,11 @@ async fn course_show_page(
     };
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
 
+    let remotes = if flag_enabled_on(&req, &shell, ContextRef::Account(course.account_id), "intelligent_insights_modernisation").await? {
+        Some(crate::routes::k5_subject::course_criteria_env(&req, &mut env, cid, course.account_id).await?)
+    } else {
+        None
+    };
     let base_url = req.base_url();
     env.insert(
         "COURSE".into(),
@@ -809,35 +826,32 @@ async fn course_show_page(
             json!(course.home_page_announcement_limit.unwrap_or(5)),
         );
     }
+    let student_view_button = ctx.can("use_student_view")
+        .then(|| format!("/courses/{cid}/student_view/1"));
+    if notifications {
+        let (categories, send_scores) = crate::routes::profile::notification_options(pool, &shell).await?;
+        env.insert("course_name".into(), json!(course.name));
+        env.insert("NOTIFICATION_PREFERENCES_OPTIONS".into(), json!({
+            "allowed_push_categories": categories.split_terminator(',').collect::<Vec<_>>(),
+            "send_scores_in_emails_text": send_scores,
+        }));
+        let page = ctx.page(Page {
+            env,
+            remotes,
+            student_view_button,
+            immersive_reader_page: !shell.anonymous,
+            js_bundles: vec!["course_notification_settings"],
+            crumbs: vec![Crumb::text(crate::i18n::t_inferred(l, "Course Notification Settings", &[]))],
+            ..Page::default()
+        });
+        return render_home(&req, &shell, &course, page, display_short, enrollment.as_ref(), invite, false).await;
+    }
     if active_tag_conversion_job {
         env.insert("ACTIVE_TAG_CONVERSION_JOB".into(), json!(true));
     }
 
     // Populate `set_js_rights [:wiki, :page]` + `set_js_wiki_data(course_home: true)` when `home_view == "wiki"`
-    if is_wiki_home {
-        let Some(wid) = course.wiki_id else {
-            return Err(Fallback("courses#show wiki missing wiki_id"));
-        };
-        let Some(wiki) = pgdb::find_wiki(pool, wid).await? else {
-            return Err(Fallback("courses#show wiki row missing"));
-        };
-        let Some(fp_url) = wiki.get_front_page_url() else {
-            return Err(Fallback("courses#show wiki front_page_url missing"));
-        };
-        let perm_links = flag_enabled_on(
-            &req,
-            &shell,
-            ContextRef::Account(shell.site_admin),
-            "permanent_page_links",
-        )
-        .await?;
-        // `Wiki#front_page` -> `find_page`, which reads `wiki_page_lookups` under permanent_page_links
-        let Some(pg) = crate::routes::pages::find_wiki_page(pool, wid, fp_url, perm_links).await? else {
-            return Err(Fallback("courses#show wiki front_page row missing"));
-        };
-        if pg.workflow_state == "deleted" {
-            return Err(Fallback("courses#show wiki front_page deleted"));
-        }
+    if let Some((wid, pg)) = front_page {
         let block_ed = flag_enabled_on(&req, &shell, ContextRef::Course(cid), "block_editor").await?;
         let block_content_ed =
             flag_enabled_on(&req, &shell, ContextRef::Course(cid), "block_content_editor").await?;
@@ -851,14 +865,14 @@ async fn course_show_page(
             "Course",
             cid,
             pg.id,
-            Some(me),
+            viewer,
             has_brand_overrides,
             pg.body.as_deref(),
         )
         .await?;
 
         let wscope = WikiScope {
-            users: vec![UserId(me)],
+            users: viewer.map(UserId).into_iter().collect(),
             accounts: vec![
                 AccountId(shell.site_admin),
                 AccountId(shell.root.id),
@@ -867,10 +881,13 @@ async fn course_show_page(
             ],
             courses: vec![CourseId(cid)],
             wikis: vec![wid],
-            wiki_pages: vec![pg.id],
+            wiki_pages: if pg.id == 0 { vec![] } else { vec![pg.id] },
             ..Default::default()
         };
-        let wfacts = load_wiki(pool, &wscope).await?;
+        let mut wfacts = load_wiki(pool, &wscope).await?;
+        if pg.id == 0 {
+            crate::routes::pages::add_temporary_page_facts(&mut wfacts, &pg);
+        }
         let need = Need {
             course: Some(cid),
             users: pg.user_id.into_iter().collect(),
@@ -889,14 +906,14 @@ async fn course_show_page(
                 let w = p.wiki(wid);
                 let wr: Vec<(&'static str, bool)> = WIKI_POLICY_RIGHTS
                     .iter()
-                    .map(|&r| (r, p.grants(w, Some(UserId(me)), r)))
+                    .map(|&r| (r, p.grants(w, viewer.map(UserId), r)))
                     .collect();
                 let wp = p.wiki_page(pg.id);
                 let pr: Vec<(&'static str, bool)> = PAGE_POLICY_RIGHTS
                     .iter()
-                    .map(|&r| (r, p.grants(wp, Some(UserId(me)), r)))
+                    .map(|&r| (r, p.grants(wp, viewer.map(UserId), r)))
                     .collect();
-                let is_locked = p.wiki_page_locked_for(wp, Some(UserId(me)), true);
+                let is_locked = p.wiki_page_locked_for(wp, viewer.map(UserId), true);
                 if is_locked {
                     return (wr, pr, Err(Fallback("courses#show wiki locked front page")));
                 }
@@ -904,7 +921,7 @@ async fn course_show_page(
                 let mut h = Map::new();
                 h.insert("url".into(), Value::String(eff_url.to_string()));
                 h.insert("title".into(), json!(pg.title));
-                h.insert("created_at".into(), Value::String(iso8601(pg.created_at)));
+                h.insert("created_at".into(), json!((pg.id != 0).then(|| iso8601(pg.created_at))));
                 h.insert(
                     "editing_roles".into(),
                     Value::String(
@@ -920,7 +937,7 @@ async fn course_show_page(
                         let view = View {
                             p: &p,
                             rows: &srows,
-                            viewer: Some(me),
+                            viewer: viewer,
                             domain_root: shell.root.id,
                             origin: &base_url,
                         };
@@ -952,7 +969,11 @@ async fn course_show_page(
                 h.insert("front_page".into(), json!(true));
                 h.insert(
                     "html_url".into(),
-                    Value::String(format!("{base_url}/courses/{cid}/pages/{eff_url}")),
+                    Value::String(if pg.id == 0 {
+                        format!("{base_url}/courses/{cid}/pages")
+                    } else {
+                        format!("{base_url}/courses/{cid}/pages/{eff_url}")
+                    }),
                 );
                 h.insert("todo_date".into(), pg.todo_date.map(iso8601).map_or(Value::Null, Value::String));
                 h.insert("publish_at".into(), pg.publish_at.map(iso8601).map_or(Value::Null, Value::String));
@@ -1045,15 +1066,23 @@ async fn course_show_page(
         classic_kb_nav = m.keyboard_navigation;
         delegated = true;
     }
+    let mut active_periods = None;
+    if is_assignments_home || (is_modules_home && !delegated) {
+        let (period_group, periods) =
+            canvas_db::gradebook_rows::course_grading_periods(pool, cid, course.enrollment_term_id).await?;
+        if !periods.is_empty() {
+            let (active, _) = crate::routes::gradebook::build_grading_periods_json(
+                pool, &fenv, &shell, &ctx, period_group.as_ref(), &periods, now,
+            ).await?;
+            active_periods = Some(Value::Array(active));
+        }
+    }
     if is_modules_home && !delegated {
         let course_env = pedb::course_env(pool, cid)
             .await?
-            .ok_or(Fallback("courses#show modules course_env"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
         let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
-        if astore::course_has_grading_periods(pool, cid, Some(course.enrollment_term_id)).await? {
-            return Err(Fallback("courses#show modules grading_periods"));
-        }
         let allow_web_export = account_inherited_bool(&account_chain, "enable_offline_web_export", false)
             && course_inherited_bool(
                 course.settings.as_deref(),
@@ -1061,10 +1090,15 @@ async fn course_show_page(
                 "enable_offline_web_export",
                 false,
             )
-            && (user_is_student || can_read_as_admin);
-        if allow_web_export {
-            return Err(Fallback("courses#show modules web_zip_export"));
-        }
+            && (ctx.can("participate_as_student") || can_read_as_admin);
+        let last_export = if allow_web_export {
+            let zone = shell.zone()?;
+            canvas_db::modules_html_rows::last_web_zip_export_created_at(pool, cid, me)
+                .await?
+                .map(|dt| crate::routes::modules::datetime_string_in(dt, now, &zone))
+        } else {
+            None
+        };
         // only Modules V2 reaches here with menu tools: `module_tool_definitions`
         let module_tools = if has_menu_tools {
             use crate::routes::modules::progression::{load_menu_tools_for_course, modal_launch_definitions};
@@ -1087,16 +1121,10 @@ async fn course_show_page(
                 "module_menu_modal": [],
             })
         };
-        let rqd = account_inherited_bool(&account_chain, "restrict_quantitative_data", false)
-            || course_inherited_bool(
-                course.settings.as_deref(),
-                &account_chain,
-                "restrict_quantitative_data",
-                false,
-            );
-        if rqd {
-            return Err(Fallback("courses#show modules restrict_quantitative_data"));
-        }
+        let rqd = !shell.anonymous && crate::routes::gradebook::restrict_quantitative_data(
+            pool, &fenv, &req.ctx.app.flags, &Settings::parse(course.settings.as_deref()),
+            course.root_account_id, course.account_id, me, now,
+        ).await?;
         // Selective release only changes `module_items_visible_to(user).count`,
         // which this page reads against the pagination threshold below
         let selective_release =
@@ -1258,7 +1286,7 @@ async fn course_show_page(
         env.insert("MODULE_TOOLS".into(), module_tools);
         env.insert("DEFAULT_POST_TO_SIS".into(), json!(default_post_to_sis));
         env.insert("PUBLISH_FINAL_GRADE".into(), json!(publish_final_grade));
-        env.insert("restrict_quantitative_data".into(), json!(false));
+        env.insert("restrict_quantitative_data".into(), json!(rqd));
         env.insert("NEW_QUIZZES_ENABLED".into(), json!(new_quizzes_enabled));
         env.insert("NEW_QUIZZES_BY_DEFAULT".into(), json!(new_quizzes_by_default));
         if is_master_course || is_child_course {
@@ -1312,7 +1340,7 @@ async fn course_show_page(
         }
 
         let sections = pedb::active_course_sections(pool, cid).await?;
-        env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+        env.insert("HAS_GRADING_PERIODS".into(), json!(active_periods.is_some()));
         env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
         env.insert("POST_TO_SIS".into(), json!(post_to_sis));
         env.insert("SECTION_LIST".into(), section_list_json(&sections, false));
@@ -1325,6 +1353,9 @@ async fn course_show_page(
             json!(discussion_checkpoints),
         );
 
+        if let Some(periods) = active_periods.take() {
+            env.insert("active_grading_periods".into(), periods);
+        }
         let can_read_or_manage_assignments = ctx.can("read")
             || ctx.can("manage_assignments_add")
             || ctx.can("manage_assignments_edit")
@@ -1382,14 +1413,14 @@ async fn course_show_page(
                         "exportCourseContent": {
                             "label": crate::i18n::t_inferred(l, "Export Course Content", &[]),
                             "url": format!("/courses/{cid}/start_offline_web_export"),
-                            "visible": serde_json::Value::Null,
+                            "visible": allow_web_export.then_some(true),
                         },
                     },
                     "lastExport": {
                         "label": crate::i18n::t(l, "context_modules.last_export", "Last Export: ", &[]),
                         "url": format!("/courses/{cid}/offline_web_exports"),
-                        "date": Value::Null,
-                        "visible": false,
+                        "date": last_export,
+                        "visible": last_export.is_some(),
                     },
                 }),
             );
@@ -1432,12 +1463,7 @@ async fn course_show_page(
                 }),
             );
         } else {
-            if cdb::course_active_module_batch_progress_id(pool, cid)
-                .await?
-                .is_some()
-            {
-                return Err(Fallback("courses#show modules batch progress"));
-            }
+            let progress_id = cdb::course_active_module_batch_progress_id(pool, cid).await?;
             let modules_perf_flag = flag_enabled_on(
                 &req,
                 &shell,
@@ -1457,7 +1483,7 @@ async fn course_show_page(
             env.insert("COLLAPSED_MODULES".into(), json!([]));
             env.insert("IS_STUDENT".into(), json!(ctx.can("participate_as_student")));
             env.insert("COURSE_ID".into(), json!(cid));
-            env.insert("PUBLISH_MENU_PROGRESS_ID".into(), Value::Null);
+            env.insert("PUBLISH_MENU_PROGRESS_ID".into(), json!(progress_id));
             env.insert("NO_MODULE_PROGRESSIONS".into(), json!(large_roster));
             env.insert("FEATURE_MODULES_PERF".into(), json!(modules_perf_active));
             env.insert("EXPANDED_MODULES".into(), json!([]));
@@ -1470,13 +1496,7 @@ async fn course_show_page(
                 "additional_speedgrader_links",
             )
             .await?;
-            let prefers_no_kb = flag_enabled_on(
-                &req,
-                &shell,
-                ContextRef::User(me),
-                "disable_keyboard_shortcuts",
-            )
-            .await?;
+            let prefers_no_kb = shell.flag(Owner::User, "disable_keyboard_shortcuts");
             classic_instui_header = instui_header;
             classic_can_add_or_edit = can_add || can_edit;
             if !prefers_no_kb {
@@ -1531,7 +1551,10 @@ async fn course_show_page(
                 course_name: &course_name,
                 abs_ctx_url: &abs_ctx_url,
                 base_url: &base_url,
-                me,
+                viewer,
+                progress_id,
+                allow_web_export,
+                last_export: last_export.as_deref(),
                 is_student: ctx.can("participate_as_student"),
                 can_add,
                 can_edit,
@@ -1565,141 +1588,23 @@ async fn course_show_page(
     }
 
     // Populate `syllabus` or `assignments` home view ENV / HTML / prefetches
+    let mut syllabus_summary = false;
     let mut syllabus_html: Option<String> = None;
     let mut syllabus_right_html: Option<String> = None;
     let mut prefetches = String::new();
     if is_syllabus_home {
-        let body = course.syllabus_body.as_deref();
-        if body.is_some_and(|b| !syllabus_body_is_plain(b)) {
-            return Err(Fallback("courses#show syllabus rich body"));
-        }
-        let summary = Settings::parse(course.settings.as_deref())
-            .get("syllabus_course_summary")
-            .map_or(true, |v| {
-                !matches!(v, yaml_rust2::Yaml::Boolean(false))
-                    && !matches!(v, yaml_rust2::Yaml::String(s) if s == "false" || s == "0")
-            });
-        let weighted = course.group_weighting_scheme.as_deref() == Some("percent");
-        let groups = if summary {
-            if astore::course_has_grading_periods(pool, cid, Some(course.enrollment_term_id)).await? {
-                return Err(Fallback("courses#show syllabus grading periods"));
-            }
-            let g = astore::syllabus_assignment_groups(pool, cid).await?;
-            if weighted && g.windows(2).any(|w| w[0].0 == w[1].0) {
-                return Err(Fallback("courses#show syllabus group tie"));
-            }
-            g
-        } else {
-            vec![]
-        };
-        if flag_enabled_on(&req, &shell, ContextRef::Account(course.root_account_id), "immersive_reader_wiki_pages").await?
-            || flag_enabled_on(&req, &shell, ContextRef::User(me), "user_immersive_reader_wiki_pages").await?
-        {
-            return Err(Fallback("courses#show syllabus immersive reader"));
-        }
-        let versioning = flag_enabled_on(&req, &shell, ContextRef::Account(course.account_id), "syllabus_versioning").await?;
-        let files_tab_enabled = ctx.tab_enabled(TAB_FILES);
-        insert_rce_js_env(
-            &mut env,
-            &RceInputs {
-                pool,
-                test_mode: req.ctx.app.test_mode,
-                domain: &req.host,
-                has_user: true,
-                context: RceContext::Course {
-                    account_id: course.account_id,
-                    can_upload_files: ctx.can("manage_files_add"),
-                    can_edit_files: ctx.can("manage_files_edit"),
-                    read_as_admin: can_read_as_admin,
-                    files_tab_enabled,
-                },
-                account_chain: Some(&acct_chain_top),
-            },
-        )
-        .await?;
-        env.insert("CAN_READ".into(), json!(true));
-        env.insert("SYLLABUS_BODY".into(), json!(body.unwrap_or("")));
-
-        let today = now.date();
-        let weeks = mini_calendar_weeks(today);
-        let (month_name, year) = (SYL_MONTH_NAMES[today.month0() as usize], today.year());
-        let mut tally = 0.0;
-        let groups_ctx: Vec<Value> = groups
-            .iter()
-            .map(|(_, name, w)| {
-                tally += w.unwrap_or(0.0);
-                json!({
-                    "name": name.clone().unwrap_or_else(|| "Group".into()),
-                    "weight_display": w.map_or_else(|| "none".to_string(), syl_percentage),
-                })
-            })
-            .collect();
-        let can_edit_syl = ctx.can("manage_course_content_edit");
-        let can_manage_content_syl = ctx.can("manage_course_content_add")
-            || can_edit_syl
-            || ctx.can("manage_course_content_delete");
-        let help_text_html = "<p>The syllabus page shows a table-oriented view of the course schedule, and the basics of\ncourse grading.  You can add any other comments, notes, or thoughts you have about the course\nstructure, course policies or anything else.</p>\n\n<p>To add some comments, click the &quot;Edit&quot; link at the top.</p>";
-        let tpl = syllabus_templates();
-        let s_content = tpl
-            .get_template("syllabus.html")
-            .and_then(|t| {
-                t.render(jinja_ctx! {
-                    header_content => display_name,
-                    show_summary => summary,
-                    can_edit => can_edit_syl,
-                    syllabus_versioning => versioning,
-                    course_id => cid,
-                    syllabus_body_html => body.unwrap_or(""),
-                    show_help_text => can_manage_content_syl && body.is_none_or(|b| b.trim().is_empty()),
-                    help_text_html,
-                    csrf_input => syllabus_csrf_input(&req),
-                    description_label => "Syllabus Description",
-                    show_summary_checkbox => true,
-                    syllabus_course_summary => summary,
-                    submit_btn_text => "Update Syllabus",
-                })
-            })
-            .map_err(|e| Fallback::template_error("courses#show syllabus", &e))?;
-        let s_right = tpl
-            .get_template("syllabus_right_side.html")
-            .and_then(|t| {
-                t.render(jinja_ctx! {
-                    syllabus_course_summary => summary,
-                    mini_calendar => !course.horizon_course,
-                    month_name,
-                    year_number => year,
-                    month_number => today.month(),
-                    day_names => SYL_DAY_NAMES,
-                    weeks,
-                    weighted,
-                    // grading periods fall back above, so they are never weighted here
-                    weighted_periods => None::<Vec<Value>>,
-                    groups => groups_ctx,
-                    total_weight_display => syl_percentage(tally),
-                })
-            })
-            .map_err(|e| Fallback::template_error("courses#show syllabus right", &e))?;
-        syllabus_html = Some(s_content);
-        syllabus_right_html = Some(s_right);
-
-        let a = assets::get().map_err(Fallback)?;
-        let entries = a.entries();
-        for url in a.scripts_for("syllabus") {
-            if !entries.contains(&url) {
-                prefetches.push_str(&format!(
-                    "<link rel=\"preload\" href=\"{}\" as=\"script\" type=\"text/javascript\">\n",
-                    crate::redirect::html_escape(&url)
-                ));
-            }
-        }
-        prefetches.push_str("<script>\n//<![CDATA[\n(window.deferredBundles || (window.deferredBundles = [])).push('syllabus');\n//]]>\n</script>");
+        let syllabus_course = astore::syllabus_course(pool, cid).await?;
+        let view = crate::routes::assignments::syllabus_view(
+            &req, &shell, &ctx, cid, &syllabus_course, Some(display_name),
+        ).await?;
+        env.extend(view.env);
+        syllabus_html = Some(view.content);
+        syllabus_right_html = view.right_side;
+        syllabus_summary = view.show_summary;
     } else if is_assignments_home {
-        if astore::course_has_grading_periods(pool, cid, Some(course.enrollment_term_id)).await? {
-            return Err(Fallback("courses#show assignments grading periods"));
-        }
         let course_env = pedb::course_env(pool, cid)
             .await?
-            .ok_or(Fallback("courses#show assignments course_env"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let account_ids: Vec<i64> = acct_chain_top.iter().map(|a| a.id).collect();
         let root_settings = acct_chain_top
             .first()
@@ -1728,7 +1633,7 @@ async fn course_show_page(
         let mut by_assignment_id = Map::new();
         if !all_assignment_ids.is_empty() {
             let gscope = GroupScope {
-                users: vec![UserId(me)],
+                users: viewer.map(UserId).into_iter().collect(),
                 accounts: vec![AccountId(shell.site_admin), AccountId(shell.root.id)],
                 courses: vec![CourseId(cid)],
                 ..Default::default()
@@ -1750,9 +1655,9 @@ async fn course_show_page(
                     for &aid in &all_assignment_ids {
                         if let Some(a) = cw_facts.coursework.assignments.get(&aid) {
                             let mut m = Map::new();
-                            m.insert("update".into(), json!(p.grants(a, Some(UserId(me)), "update")));
-                            m.insert("delete".into(), json!(p.grants(a, Some(UserId(me)), "delete")));
-                            m.insert("manage_assign_to".into(), json!(p.grants(a, Some(UserId(me)), "manage_assign_to")));
+                            m.insert("update".into(), json!(p.grants(a, viewer.map(UserId), "update")));
+                            m.insert("delete".into(), json!(p.grants(a, viewer.map(UserId), "delete")));
+                            m.insert("manage_assign_to".into(), json!(p.grants(a, viewer.map(UserId), "manage_assign_to")));
                             map.insert(aid.to_string(), Value::Object(m));
                         }
                     }
@@ -1818,7 +1723,7 @@ async fn course_show_page(
         );
         env.insert("POST_TO_SIS".into(), json!(post_to_sis));
         env.insert("PERMISSIONS".into(), Value::Object(permissions));
-        env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+        env.insert("HAS_GRADING_PERIODS".into(), json!(active_periods.is_some()));
         env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
         env.insert("assignment_menu_tools".into(), Value::Array(assignment_menu_tools));
         env.insert("assignment_index_menu_tools".into(), Value::Array(assignment_index_menu_tools));
@@ -1847,6 +1752,9 @@ async fn course_show_page(
         )
         .await?;
 
+        if let Some(periods) = active_periods {
+            env.insert("active_grading_periods".into(), periods);
+        }
         let sis_name = root_settings
             .get("sis_name")
             .and_then(|v| match v {
@@ -1890,7 +1798,7 @@ async fn course_show_page(
         .split(',')
         .any(|f| f == "cc_prefs");
     let show_cc_prefs = pseud_id.is_some() && login_count < 10 && !used_cc;
-    let show_welcome = !facts.has_user_active_enrollment;
+    let show_welcome = !shell.anonymous && !facts.has_user_active_enrollment;
 
     // Build `#content`
     let mut content = if is_wiki_home || is_syllabus_home {
@@ -2027,7 +1935,7 @@ async fn course_show_page(
     let unpublished = matches!(course.workflow_state.as_str(), "created" | "claimed");
     let unpublishable = !facts.has_unpublish_blocker;
     let show_course_wizard = can_manage && !shell.flag(Owner::Root, "new_user_tutorial");
-    let a11y_scan_enabled = ctx.tab_enabled(TAB_ACCESSIBILITY);
+    let a11y_scan_enabled = !shell.anonymous && ctx.tab_enabled(TAB_ACCESSIBILITY);
 
     let mut right = String::from("<div id=\"course_show_secondary\">\n");
     if can_publish && (unpublished || unpublishable) {
@@ -2052,13 +1960,13 @@ async fn course_show_page(
             "  <a id=\"import_existing_content_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/content_migrations\">\n    <i class=\"icon-import\"></i>\n    {import_lbl}\n  </a>\n"
         ));
     }
-    if can_manage || can_create_ann || is_non_feed || !sub_nav_links.is_empty() {
+    if can_manage || can_create_ann || home_view != "feed" || !sub_nav_links.is_empty() {
         right.push_str("  <div class=\"course-options\">\n");
         right.push_str(&sub_nav_links);
         if can_content_any {
             right.push_str("    <div id=\"choose_home_page\"></div>\n    <div id=\"choose_home_page_not_modules\"></div>\n");
         }
-        if is_non_feed {
+        if home_view != "feed" {
             let stream_lbl = html_escape(&crate::i18n::t(
                 l,
                 "courses.course_show_secondary.links.view_course_stream",
@@ -2138,14 +2046,13 @@ async fn course_show_page(
         right.push_str("    </div>\n");
     }
     // `visible_self_enrollment_option`
-    let chain = canvas_db::courses_self_enroll::course_account_settings_chain(pool, cid).await?;
     let active_enrollment = enrollment.as_ref().filter(|e| e.workflow_state == "active");
     if course.workflow_state == "available"
-        && super::self_enroll::enabled(course.self_enrollment, course.sis_source_id.as_deref(), &chain)
+        && self_enrollment
         && course.open_enrollment.unwrap_or(false)
         && active_enrollment.is_none()
     {
-        let code = course.self_enrollment_code.as_deref().ok_or(Fallback("courses#show self enrollment without a code"))?;
+        let code = course.self_enrollment_code.as_deref().unwrap_or_default();
         let join_lbl = html_escape(&crate::i18n::t(
             l,
             "courses.course_show_secondary.links.join_course",
@@ -2215,6 +2122,9 @@ async fn course_show_page(
             ));
         }
         right.push_str("  </ul>\n");
+    }
+    if shell.anonymous {
+        right.push_str("    &nbsp;\n");
     }
     right.push_str("  </div>\n");
 
@@ -2291,7 +2201,7 @@ async fn course_show_page(
     let mut css_bundles = vec!["dashboard"];
     // `css_bundle :react_todo_sidebar if planner_enabled?`: a student enrollment
     // anywhere, or the observer role
-    if cdb::user_has_student_enrollment(pool, me).await? || shell.roles().contains(&"observer") {
+    if !shell.anonymous && (cdb::user_has_student_enrollment(pool, me).await? || shell.roles().contains(&"observer")) {
         css_bundles.push("react_todo_sidebar");
     }
     if is_wiki_home {
@@ -2314,6 +2224,9 @@ async fn course_show_page(
     css_bundles.push("course_show_secondary");
     if show_course_wizard {
         css_bundles.push("course_wizard");
+    }
+    if syllabus_summary {
+        css_bundles.push("syllabus");
     }
     if is_modules_classic {
         css_bundles.push("react_files");
@@ -2357,13 +2270,10 @@ async fn course_show_page(
         js_bundles.push("past_global_alert");
     }
 
-    let student_view_button = ctx
-        .can("use_student_view")
-        .then(|| format!("/courses/{cid}/student_view/1"));
-
-    if !license_html.is_empty() {
-        content = content.replacen("<div id=\"wizard_box\">", &format!("{license_html}<div id=\"wizard_box\">"), 1);
-    }
+    // Creating the wiki saves the course, running `validate_license`.
+    let license = course.license.as_deref()
+        .filter(|value| course.wiki_id.is_some() || cdb::VALID_LICENSES.contains(value));
+    let content = crate::routes::k5_subject::with_license_banner(content, l, license);
     // `csp_enabled?` reads the course's own root account
     let csp_flag = course.root_account_id != shell.root.id
         && flag_enabled_on(&req, &shell, ContextRef::Account(course.root_account_id), "javascript_csp").await?;
@@ -2371,12 +2281,15 @@ async fn course_show_page(
         pool, &shell, cid, course.account_id, course.root_account_id, csp_flag,
     )
     .await?;
-    let mut page = ctx.page(Page {
+    let page = ctx.page(Page {
         title: Some(display_name.to_string()),
+        remotes,
         csp,
         js_bundles,
         css_bundles,
         env,
+        immersive_reader_page: !shell.anonymous,
+        deferred_js_bundles: if is_syllabus_home { vec!["syllabus"] } else { vec![] },
         body_classes: if is_assignments_home {
             vec!["with_item_groups"]
         } else {
@@ -2408,55 +2321,65 @@ async fn course_show_page(
         },
         ..Page::default()
     });
-    let crumb_href = format!("{base_url}/courses/{cid}");
+    render_home(&req, &shell, &course, page, display_short, enrollment.as_ref(), invite, is_assignments_home).await
+}
+
+async fn render_home(
+    req: &Req,
+    shell: &Shell,
+    course: &cdb::CourseFull,
+    mut page: Page,
+    display_short: &str,
+    enrollment: Option<&cdb::CourseHomeEnrollmentRow>,
+    invite: Option<Invite>,
+    assignments_home: bool,
+) -> Result<Response, Fallback> {
+    let cid = course.id;
+    let pool = req.ctx.app.db.default_pool();
+    let now = req.ctx.clock.now_naive();
+    let crumb_href = format!("{}/courses/{cid}", req.base_url());
     if let Some(first) = page.crumbs.first_mut() {
         first.name = display_short.to_string();
         first.url = Some(crumb_href);
     }
     page.crumb_ids = vec![Some(format!("crumb_course_{cid}"))];
-    let mut res = page::render(&req, &shell, page).await?;
+    let mut res = page::render(req, shell, page).await?;
     // `COURSE.front_page_title = @context&.wiki&.front_page&.title`: `wiki`
     // creates the course's wiki on first use (done here, once no Fallback can follow)
-    canvas_db::pages_store::ensure_wiki_for_context(
+    canvas_db::pages_store::ensure_wiki_with_code(
         pool,
         "Course",
         cid,
         course.name.as_deref().unwrap_or(""),
         course.root_account_id,
         now,
+        course.self_enrollment_code.as_deref(),
     )
     .await
     .map_err(Fallback::after_write)?;
-    // AssetUserAccess, logged once no Fallback can follow
-    if is_assignments_home && !is_syllabus_home {
+    if !shell.anonymous {
+        let me = shell.user.id;
+        // `log_asset_access` stores one pending asset. The assignments
+        // list replaces the home entry before the request is recorded.
+        let (asset, membership) = if assignments_home {
+            ("assignments", enrollment.map(|e| e.r#type.as_str()))
+        } else {
+            ("home", Some(enrollment.map_or("NilClass", |e| e.r#type.as_str())))
+        };
         let _ = cdb::log_course_asset_access(
             pool,
             me,
             cid,
             course.root_account_id,
-            &format!("assignments:course_{cid}"),
-            "assignments",
+            &format!("{asset}:course_{cid}"),
+            asset,
             "other",
-            enrollment.as_ref().map(|e| e.r#type.as_str()),
-            Some(&course_name),
+            membership,
+            course.name.as_deref(),
             now,
         )
         .await;
     }
-    let _ = cdb::log_course_asset_access(
-        pool,
-        me,
-        cid,
-        course.root_account_id,
-        &format!("home:course_{cid}"),
-        "home",
-        "other",
-        // `@context_enrollment.class.to_s`: "NilClass" without one
-        Some(enrollment.as_ref().map_or("NilClass", |e| e.r#type.as_str())),
-        Some(&course_name),
-        now,
-    )
-    .await;
     if let Some(i) = invite {
         // `flash_notices` deletes the notice it renders, so the flash ends empty
         res.headers_mut().append(axum::http::header::SET_COOKIE, i.cookie);
@@ -2562,13 +2485,8 @@ fn sortable_th(
 }
 
 async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
-    // the HTML index reads only the sort params; the header links keep the
-    // permitted ones (`get_courses_params`), so any other param changes nothing
-    for k in ["cc_sort", "pc_sort", "fc_sort"] {
-        if req.params.get(k) == Some("accessibility") {
-            return Err(Fallback("courses#index sort accessibility"));
-        }
-    }
+    let sort_accessibility = ["cc_sort", "pc_sort", "fc_sort"].iter()
+        .any(|key| req.params.get(key) == Some("accessibility"));
     // `set_k5_mode(require_k5_theme: true)` and the K-5 titles are ported
     req.ctx.localized = true;
     let shell = Shell::load_k5_nicknames(&req).await?;
@@ -2577,9 +2495,6 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
 
-    if shell.root_settings.truthy("enable_course_catalog") {
-        return Err(Fallback("courses#index course catalog link"));
-    }
     let visible_groups = cdb::user_visible_groups(pool, me).await?;
 
     // Check create_courses permissions on root account + MCC account
@@ -2610,52 +2525,31 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
         local: req.ctx.app.test_mode,
     };
     let subacct_picker = shell.flag(Owner::Root, "create_course_subaccount_picker");
-    let (can_create_sym, restrict_to_mcc, show_create_btn, is_acct_user, manage_vis) = pflags
+    let creation = pflags
         .settle(&fenv, |f| {
-            let p = Policy::new(&facts, f, now);
-            let u = UserId(me);
-            let acct_u = facts.account_users.iter().any(|au| au.active && au.user == u);
-            // write-safety: a rights check, not a write
-            let root_perm = crate::routes::dashboard::page_views::create_courses_right(
-                &p,
-                shell.root.id,
-                mcc_id,
-                u,
-                true,
-                shell.fake_student(),
-            );
-            // write-safety: a rights check, not a write
-            let mcc_perm = crate::routes::dashboard::page_views::create_courses_right(
-                &p,
-                mcc_id,
-                mcc_id,
-                u,
-                false,
-                shell.fake_student(),
-            );
-            let mcc_only = !(root_perm.is_some() && subacct_picker);
-            let can_create = root_perm.or(mcc_perm);
-            let show_btn = p.grants(p.account(AccountId(mcc_id)), Some(u), "create_courses");
-            let manage_vis = p.grants(p.account(AccountId(mcc_id)), Some(u), "manage_course_visibility");
-            (can_create, mcc_only, show_btn, acct_u, manage_vis)
+            crate::routes::dashboard::page_views::course_creation_permissions(
+                &Policy::new(&facts, f, now), &shell, mcc_id,
+            )
         })
         .await?;
-    // account users get `alternate_account_for_course_creation` and
-    // `VIEWABLE_ACCOUNT_IDS`
-    if is_acct_user {
-        return Err(Fallback("courses#index admin permissions"));
-    }
 
     let mut enrolls = cdb::user_enrollments_for_courses_index(pool, me).await?;
-    if enrolls.iter().any(|e| e.horizon_course) {
-        return Err(Fallback("courses#index invited or k5/horizon enrollment"));
-    }
     // `Course#elementary_enabled?` and `account.restrict_student_future_listing`
     // per listed course
     let mut elementary = HashSet::new();
     let mut restrict_listing = HashSet::new();
+    let mut accessibility = HashMap::new();
     for e in &enrolls {
         let course = cdb::course_by_id(pool, e.course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        if sort_accessibility && !accessibility.contains_key(&course.id) {
+            let account = ContextRef::Account(course.account_id);
+            let enabled = flag_enabled_on(&req, &shell, account, "a11y_checker_ga1").await?
+                || (flag_enabled_on(&req, &shell, account, "a11y_checker").await?
+                    && flag_enabled_on(&req, &shell, ContextRef::Course(course.id), "a11y_checker_eap").await?);
+            let mut conn = pool.acquire().await?;
+            let count = cdb::count_active_course_a11y_issues(&mut conn, course.id).await?;
+            accessibility.insert(course.id, (enabled, count));
+        }
         let chain = cdb::account_chain(pool, course.account_id).await?;
         if super::settings::resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0 {
             elementary.insert(e.course_id);
@@ -2667,7 +2561,7 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
     let roles = shell.roles();
     // `load_enrollments_for_index`: students drop `elementary_homeroom_course?`
     if roles.iter().all(|r| matches!(*r, "student" | "user")) {
-        enrolls.retain(|e| !(e.homeroom_course && elementary.contains(&e.course_id)));
+        enrolls.retain(|e| !e.horizon_course && !(e.homeroom_course && elementary.contains(&e.course_id)));
     }
     let teacher_role = roles.contains(&"teacher");
     // `Enrollment#allows_favoriting?`
@@ -2714,45 +2608,65 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
             .into_iter()
             .map(|s| (s.enrollment_id, s))
             .collect();
-    let mut seen = HashSet::new();
+    let mut eff = HashMap::new();
+    let mut stale = Vec::new();
+    let mut groups = HashMap::new();
     for e in &enrolls {
-        if !seen.insert((e.course_id, e.r#type.clone())) {
-            return Err(Fallback("courses#index several enrollments of one type"));
-        }
-    }
-    let mut eff: HashMap<i64, String> = HashMap::new();
-    for e in &enrolls {
-        let st = states.get_mut(&e.id).ok_or(Fallback("courses#index enrollment state"))?;
+        let st = states.get_mut(&e.id).ok_or(Fallback::NOT_FOUND)?;
         let state = if matches!(e.workflow_state.as_str(), "invited" | "active" | "completed") {
-            if st.current != Some(true) {
-                let cur = crate::routes::enrollments::current_state::ensure_current(pool, e.id, now).await?;
-                (st.state, st.restricted_access, st.current) = (Some(cur.state), Some(cur.restricted_access), Some(true));
-            }
-            let st = &*st;
-            match (st.restricted_access, st.state.as_deref()) {
-                (Some(true), _) => "inactive".to_string(),
-                (_, Some("pending_invited")) => "invited".to_string(),
-                (_, Some("pending_active")) => "accepted".to_string(),
-                (_, Some(s)) => s.to_string(),
-                (_, None) => return Err(Fallback("courses#index enrollment state")),
-            }
+            let cur = match st.state.as_ref() {
+                Some(state) if st.current == Some(true) => crate::routes::enrollments::current_state::Current {
+                    state: state.clone(),
+                    restricted_access: st.restricted_access == Some(true),
+                },
+                _ => {
+                    let cur = crate::routes::enrollments::current_state::preview_current(pool, e.id, now).await?;
+                    stale.push(e.id);
+                    st.state = Some(cur.state.clone());
+                    st.restricted_access = Some(cur.restricted_access);
+                    cur
+                }
+            };
+            cur.effective().to_owned()
         } else {
             e.workflow_state.clone()
         };
-        // `shared/_current_enrollment` renders `shared/_invitation` for these
-        if e.workflow_state == "invited" && state != "inactive" {
-            if crate::i18n::mt_value(&long_name(e, st)).is_none() {
-                return Err(Fallback("courses#index invitation markdown name"));
-            }
+        // `min_by(&:state_with_date_sortable)` and, independently,
+        // `max_by { |cs| cs.end_at || CanvasSort::Last }` (first on ties).
+        let rank = crate::routes::enrollments::current_state::state_rank(&state).unwrap_or(u8::MAX);
+        let end = (st.section_end_at.is_none(), st.section_end_at);
+        let choice = groups.entry((e.course_id, e.r#type.clone())).or_insert((rank, e.id, end, e.id));
+        if rank < choice.0 {
+            (choice.0, choice.1) = (rank, e.id);
+        }
+        if end > choice.2 {
+            (choice.2, choice.3) = (end, e.id);
         }
         eff.insert(e.id, state);
     }
+    let mut selected = HashSet::new();
+    for (_, id, _, section) in groups.into_values() {
+        selected.insert(id);
+        if id != section {
+            let src = states[&section].clone();
+            let dst = states.get_mut(&id).expect("selected enrollment");
+            dst.section_start_at = src.section_start_at;
+            dst.section_end_at = src.section_end_at;
+            dst.section_name = src.section_name;
+        }
+    }
+    enrolls.retain(|e| selected.contains(&e.id));
     let mut current = Vec::new();
     let mut past = Vec::new();
     let mut future = Vec::new();
     for e in &enrolls {
         let state = eff[&e.id].as_str();
         let st = &states[&e.id];
+        if e.workflow_state == "invited" && state != "inactive"
+            && crate::i18n::mt_value(&long_name(e, st)).is_none()
+        {
+            return Err(Fallback("courses#index invitation markdown name"));
+        }
         let admin = matches!(e.r#type.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment");
         // `section_or_course_date_in_past?`
         let date_in_past = match st.section_end_at {
@@ -2819,6 +2733,7 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
                         ))
                 });
             }
+            Some("accessibility") => rows.sort_by_key(|e| accessibility[&e.course_id]),
             Some("enrolled_as") => {
                 rows.sort_by(|a, b| readable_role_name(l, a).cmp(&readable_role_name(l, b)));
             }
@@ -3042,7 +2957,7 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
             crate::i18n::t_inferred(l, "Add a Course", &[]),
         )
     };
-    let create_btn_html = if show_create_btn {
+    let create_btn_html = if creation.mcc_create {
         // `shared/_new_course_form` unless K-5 or the subaccount picker
         let holder = if shell.k5_user || subacct_picker {
             "    <div id=\"create_subject_modal_container\"></div>\n".to_string()
@@ -3050,7 +2965,7 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
             if l != "en" {
                 return Err(Fallback("courses#index new course form in locale"));
             }
-            crate::routes::dashboard::page_views::render_new_course_form(&req.ctx.csrf.token, manage_vis)
+            crate::routes::dashboard::page_views::render_sidebar_new_course_form(&req.ctx.csrf.token, creation.manage_visibility)
         };
         format!(
             "    <button type=\"button\" id=\"start_new_course\" class=\"Button element_toggler\" aria-controls=\"new_course_form\" aria-label=\"{}\"><i class=\"icon-plus\"></i> {}</button>\n{holder}",
@@ -3060,8 +2975,14 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
     } else {
         String::new()
     };
+    let catalog = if shell.root_settings.truthy("enable_course_catalog") {
+        let label = crate::i18n::t(l, "courses.index.browse_more_courses", "Browse More Courses", &[]);
+        format!("      <a class=\"Button\" href=\"/search/all_courses/\">{}</a>\n", html_escape(&label))
+    } else {
+        String::new()
+    };
     let mut content = format!(
-        "<div class=\"header-bar\">\n  <h1>{}</h1>\n</div>\n<div class=\"ic-Action-header content--hasMarginTop\">\n  <div class=\"ic-Action-header__Secondary\">\n{create_btn_html}  </div>\n</div>\n",
+        "<div class=\"header-bar\">\n  <h1>{}</h1>\n</div>\n<div class=\"ic-Action-header content--hasMarginTop\">\n  <div class=\"ic-Action-header__Secondary\">\n{catalog}{create_btn_html}  </div>\n</div>\n",
         html_escape(&all_title),
     );
     if current.is_empty() {
@@ -3103,9 +3024,9 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
     env.insert(
         "CREATE_COURSES_PERMISSIONS".into(),
         json!({
-            "PERMISSION": can_create_sym,
-            "RESTRICT_TO_MCC_ACCOUNT": restrict_to_mcc,
-            "VIEWABLE_ACCOUNT_IDS": Value::Null,
+            "PERMISSION": creation.permission,
+            "RESTRICT_TO_MCC_ACCOUNT": creation.restrict_to_mcc,
+            "VIEWABLE_ACCOUNT_IDS": creation.viewable_account_ids,
         }),
     );
 
@@ -3139,7 +3060,12 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
         head_extra,
         ..Page::default()
     };
-    page::render(&req, &shell, page).await
+    let response = page::render(&req, &shell, page).await?;
+    for id in stale {
+        crate::routes::enrollments::current_state::ensure_current(pool, id, now)
+            .await.map_err(Fallback::after_write)?;
+    }
+    Ok(response)
 }
 
 // ============================================================================
@@ -3396,7 +3322,10 @@ struct ClassicEmptyModulesArgs<'a> {
     course_name: &'a str,
     abs_ctx_url: &'a str,
     base_url: &'a str,
-    me: i64,
+    viewer: Option<i64>,
+    progress_id: Option<i64>,
+    allow_web_export: bool,
+    last_export: Option<&'a str>,
     is_student: bool,
     can_add: bool,
     can_edit: bool,
@@ -3498,14 +3427,14 @@ fn render_classic_empty_modules_html(a: &ClassicEmptyModulesArgs<'_>) -> String 
         let props = json!({
             "title": "Modules",
             "viewProgress": {"label": "View Progress", "url": format!("/courses/{cid}/modules/progressions"), "visible": a.can_view_grades},
-            "publishMenu": {"courseId": cid, "runningProgressId": Value::Null, "disabled": true, "visible": a.can_edit},
+            "publishMenu": {"courseId": cid, "runningProgressId": a.progress_id, "disabled": true, "visible": a.can_edit},
             "addModule": {"label": "Add Module", "visible": a.can_add},
             "moreMenu": {
                 "label": "Modules Settings",
                 "menuTools": {"items": [], "visible": false},
-                "exportCourseContent": {"label": "Export Course Content", "url": format!("{abs_ctx_url}/start_offline_web_export"), "visible": Value::Null},
+                "exportCourseContent": {"label": "Export Course Content", "url": format!("{abs_ctx_url}/start_offline_web_export"), "visible": a.allow_web_export.then_some(true)},
             },
-            "lastExport": {"label": "Last Export: ", "url": format!("{abs_ctx_url}/offline_web_exports"), "date": Value::Null, "visible": false},
+            "lastExport": {"label": "Last Export: ", "url": format!("{abs_ctx_url}/offline_web_exports"), "date": a.last_export, "visible": a.last_export.is_some()},
         });
         // ActiveSupport's `to_json` escapes HTML entities; ERB then escapes the string
         props.to_string().replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026")
@@ -3551,7 +3480,10 @@ fn render_classic_empty_modules_html(a: &ClassicEmptyModulesArgs<'_>) -> String 
         .collect();
     let ctx = json!({
         "cid": cid,
-        "me": a.me,
+        "me": a.viewer.map(|id| id.to_string()).unwrap_or_default(),
+        "allow_web_export": a.allow_web_export,
+        "last_export": a.last_export,
+        "progress_id": a.progress_id.map(|id| id.to_string()).unwrap_or_default(),
         "course_name": a.course_name,
         "base_url": a.base_url,
         "img_min_score": a.img_min_score,
@@ -3624,102 +3556,6 @@ fn modules_home_templates() -> &'static JinjaEnv<'static> {
             .expect("modules_home.html template");
         e
     })
-}
-
-const SYL_MONTH_NAMES: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
-    "November", "December",
-];
-const SYL_DAY_NAMES: [&str; 7] = [
-    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
-];
-
-fn syllabus_templates() -> &'static JinjaEnv<'static> {
-    static ENV: OnceLock<JinjaEnv<'static>> = OnceLock::new();
-    ENV.get_or_init(|| {
-        let mut e = JinjaEnv::new();
-        e.add_template(
-            "syllabus.html",
-            include_str!("../../../templates/assignments/syllabus.html"),
-        )
-        .expect("syllabus.html template");
-        e.add_template(
-            "syllabus_right_side.html",
-            include_str!("../../../templates/assignments/syllabus_right_side.html"),
-        )
-        .expect("syllabus_right_side.html template");
-        e
-    })
-}
-
-fn syllabus_body_is_plain(b: &str) -> bool {
-    let mut rest = b;
-    if b.contains('&') {
-        return false;
-    }
-    while let Some(i) = rest.find('<') {
-        let Some(j) = rest[i..].find('>') else {
-            return false;
-        };
-        let tag = &rest[i + 1..i + j];
-        if !matches!(tag, "p" | "/p" | "strong" | "/strong" | "em" | "/em" | "br") {
-            return false;
-        }
-        rest = &rest[i + j + 1..];
-    }
-    !rest.contains('>')
-}
-
-fn syl_percentage(x: f64) -> String {
-    let s = format!("{x:.5}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    format!("{s}%")
-}
-
-fn syllabus_csrf_input(req: &Req) -> String {
-    if !req.ctx.csrf.protect {
-        return String::new();
-    }
-    let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
-    getrandom::fill(&mut pad).expect("OS randomness");
-    let tok = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
-    format!(
-        "<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />",
-        crate::redirect::html_escape(&tok)
-    )
-}
-
-fn mini_calendar_weeks(today: NaiveDate) -> Vec<Vec<Value>> {
-    let first = today.with_day(1).expect("day 1");
-    let last_prev = first.pred_opt().expect("prev day");
-    let mut day =
-        last_prev - chrono::Duration::days(i64::from(last_prev.weekday().num_days_from_sunday()));
-    let cur = first.month();
-    // Match Rails `_mini_calendar.html.erb`: `(cur + 1) % 12` (so in Nov, Dec days get previous_month).
-    let next_m = (cur + 1) % 12;
-    let mut weeks = vec![];
-    for _ in 0..6 {
-        let mut week = vec![];
-        for _ in 0..7 {
-            let month_class = if day.month() == cur {
-                "current_month".to_string()
-            } else if day.month() == next_m {
-                "other_month next_month".to_string()
-            } else {
-                "other_month previous_month".to_string()
-            };
-            let today_class = if day == today { " today" } else { "" };
-            week.push(json!({
-                "id": day.format("mini_day_%Y_%m_%d").to_string(),
-                "class_attr": format!("mini_calendar_day day {month_class}{today_class} {}", day.format("date_%m_%d_%Y")),
-                "sr_date": day.format("%e %B %Y").to_string(),
-                "day": day.day(),
-            }));
-            day = day.succ_opt().expect("next day");
-        }
-        weeks.push(week);
-    }
-    weeks
 }
 
 fn build_asg_groups_prefetch_url(
@@ -3814,12 +3650,6 @@ struct Invite {
 /// `html_notice`.
 async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Option<&str>) -> Result<Option<Invite>, Fallback> {
     use super::invitation;
-    if req.ctx.login.is_none() {
-        if req.params.get("verification").is_some() {
-            return Err(Fallback("courses#show verification logged out"));
-        }
-        return Ok(None);
-    }
     let key = &req.ctx.app.cookie_key;
     let now_ts = req.ctx.clock.now().timestamp();
     let mut hdrs = axum::http::HeaderMap::new();
@@ -3888,51 +3718,6 @@ async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Op
     invitation::transition(&req.ctx, course, p.enrollment.id, "active").await?;
     sess.set_str("accepted_enrollment_uuid", &p.enrollment.uuid);
     Ok(Some(Invite { notice: Some(("notice", invitation::accepted_notice(course))), cookie: sess.to_set_cookie(key, now_ts), banner: None }))
-}
-
-/// `ContentLicenses::LICENSES`: readable name and URL.
-pub(super) fn content_license(license: &str) -> Option<(&'static str, &'static str)> {
-    Some(match license {
-        "public_domain" => ("Public Domain", "http://en.wikipedia.org/wiki/Public_domain"),
-        "cc_by" => ("CC Attribution", "http://creativecommons.org/licenses/by/4.0"),
-        "cc_by_sa" => ("CC Attribution Share Alike", "http://creativecommons.org/licenses/by-sa/4.0"),
-        "cc_by_nc" => ("CC Attribution Non-Commercial", "http://creativecommons.org/licenses/by-nc/4.0"),
-        "cc_by_nc_sa" => ("CC Attribution Non-Commercial Share Alike", "http://creativecommons.org/licenses/by-nc-sa/4.0"),
-        "cc_by_nd" => ("CC Attribution No Derivatives", "http://creativecommons.org/licenses/by-nd/4.0"),
-        "cc_by_nc_nd" => ("CC Attribution Non-Commercial No Derivatives", "http://creativecommons.org/licenses/by-nc-nd/4.0/"),
-        _ => return None,
-    })
-}
-
-/// `external_tools_menu_items(@course_home_sub_navigation_tools, link_id:
-/// "import_from_commons_btn", ...)`: one `<a>` per tool, with the
-/// `external_tools/helpers/_icon` partial before its title.
-fn course_home_sub_nav_links(tools: &[Value]) -> Result<String, Fallback> {
-    use crate::page::nav::esc;
-    let mut out = String::new();
-    for t in tools {
-        let s = |k: &str| t.get(k).and_then(Value::as_str);
-        let id = t.get("id").and_then(Value::as_i64).ok_or(Fallback("sub_navigation tool id"))?;
-        let launch_method = match t.get("launch_method") {
-            None => String::new(),
-            Some(Value::String(m)) => esc(m),
-            Some(_) => return Err(Fallback("sub_navigation tool launch_method")),
-        };
-        let icon = match (t.get("canvas_icon_class"), t.get("icon_url")) {
-            (Some(Value::String(c)), _) => format!("\n\n\n  <i class=\"{}\"></i>\n", esc(c)),
-            (Some(Value::Null) | None, Some(Value::String(u))) => {
-                format!("\n\n\n  <img class=\"icon lti_tool_icon\" alt=\"\" src=\"{}\" />\n", esc(u))
-            }
-            (Some(Value::Null) | None, Some(Value::Null) | None) => "\n\n\n".to_string(),
-            _ => return Err(Fallback("sub_navigation tool icon")),
-        };
-        out.push_str(&format!(
-            "<a href=\"{}\" data-tool-id=\"{id}\" data-tool-launch-type=\"course_home_sub_navigation\" data-tool-launch-method=\"{launch_method}\" id=\"import_from_commons_btn\" class=\"btn button-sidebar-wide course-home-sub-navigation-lti\">{icon}{}</a>",
-            esc(s("base_url").unwrap_or_default()),
-            esc(s("title").unwrap_or_default()),
-        ));
-    }
-    Ok(out)
 }
 
 /// `context/roster_user_services.html.erb` with no services listed, for the

@@ -452,11 +452,19 @@ pub async fn api_users(call: Call, raw_id: String, lang: Option<String>) -> Outc
     };
     let link = crate::routes::courses::links_total(&call, &format!("/api/v1/sections/{raw_id}/users"), &page, total);
 
-    let includes = ruby_array(params, "include").unwrap_or_default();
+    let mut includes = ruby_array(params, "include").unwrap_or_default();
     let excludes = ruby_array(params, "exclude").unwrap_or_default();
-    if includes.iter().any(|i| matches!(i.as_str(), "enrollments" | "uuid" | "lti_id")) {
-        return Err(Fallback("sections#users complex include"));
+    let uuid = includes.iter().any(|i| i == "uuid");
+    let lti_id = includes.iter().any(|i| i == "lti_id");
+    let mut user_ids = HashMap::new();
+    if uuid || lti_id {
+        for row in canvas_db::courses_rows::section_user_ids(pool, section.id, &ids).await? {
+            user_ids.insert(row.id, row);
+        }
     }
+    // Section rights do not include read_email_addresses. users_json is
+    // passed nil enrollments even when the include parameter names them.
+    includes.retain(|i| !matches!(i.as_str(), "uuid" | "lti_id" | "email" | "enrollments"));
 
     let need = Need {
         course: Some(course.id),
@@ -472,7 +480,7 @@ pub async fn api_users(call: Call, raw_id: String, lang: Option<String>) -> Outc
             let v = view(&call, p, &rows);
             ids.iter()
                 .map(|&id| {
-                    let obj = v.user_json(&UserArgs {
+                    let mut obj = v.user_json(&UserArgs {
                         user: id,
                         includes: &includes,
                         // `users_json(..., @context)` passes the `CourseSection`, not the `Course`.
@@ -480,6 +488,17 @@ pub async fn api_users(call: Call, raw_id: String, lang: Option<String>) -> Outc
                         enrollments: None,
                         excludes: &excludes,
                     })?;
+                    if lti_id {
+                        obj.insert("lti_id".into(), json!(user_ids.get(&id).and_then(|u| u.lti_id.as_deref())));
+                    }
+                    if uuid {
+                        if let Some(past) = user_ids.get(&id).and_then(|u| u.past_uuid.as_deref()) {
+                            obj.insert("past_uuid".into(), json!(past));
+                        }
+                        obj.insert("uuid".into(), json!(rows.users.get(&id).and_then(|u| u.uuid.as_deref())));
+                        let root = rows.accounts.get(&call.ctx.domain_root_account.id);
+                        obj.insert("account_uuid".into(), json!(root.and_then(|a| a.row.uuid.as_deref())));
+                    }
                     Ok(Value::Object(obj))
                 })
                 .collect::<Result<Vec<_>, Unported>>()

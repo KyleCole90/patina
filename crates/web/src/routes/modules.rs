@@ -20,6 +20,7 @@ mod assignment_info;
 mod course_paces;
 mod html_fragments;
 mod html_views;
+pub(crate) use html_views::datetime_string_in;
 mod item_tail;
 mod mastery_paths;
 pub(crate) use mastery_paths::sequence_mastery_paths;

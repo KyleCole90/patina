@@ -32,12 +32,13 @@ pub struct CustomRole {
 }
 
 /// `Role.custom_roles_and_counts_for_course(course, user, include_inactive: true)`
-/// for a viewer whose visibility level is `:full`.
-pub async fn role_data_full(
+/// for `:full` (None) or `:sections` visibility.
+pub async fn role_data(
     pool: &PgPool,
     course_id: i64,
     account_id: i64,
     root_account_id: i64,
+    section_ids: Option<&[i64]>,
 ) -> Result<RoleData, sqlx::Error> {
     let has_custom_roles: bool = sqlx::query_scalar(&format!(
         "WITH RECURSIVE chain AS (
@@ -65,11 +66,13 @@ pub async fn role_data_full(
         "SELECT e.type, COUNT(DISTINCT e.user_id)
          FROM public.enrollments e JOIN public.users u ON u.id = e.user_id
          WHERE e.course_id = $1 AND e.role_id = ANY($2)
+           AND ($3::bigint[] IS NULL OR e.course_section_id = ANY($3))
            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
          GROUP BY e.type",
     )
     .bind(course_id)
     .bind(&ids)
+    .bind(section_ids)
     .fetch_all(pool)
     .await?;
     let custom_roles: Vec<CustomRole> = sqlx::query_as(&format!(
@@ -81,6 +84,7 @@ pub async fn role_data_full(
          SELECT r.id, r.base_role_type, r.name, r.workflow_state, c.depth,
                 (SELECT COUNT(DISTINCT e.user_id) FROM public.enrollments e
                   WHERE e.course_id = $2 AND e.role_id = r.id
+                    AND ($3::bigint[] IS NULL OR e.course_section_id = ANY($3))
                     AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) AS count
            FROM public.roles r JOIN chain c ON c.id = r.account_id
           WHERE r.workflow_state IN ('active', 'inactive') AND r.base_role_type IN {COURSE_ROLE_TYPES}
@@ -88,6 +92,7 @@ pub async fn role_data_full(
     ))
     .bind(account_id)
     .bind(course_id)
+    .bind(section_ids)
     .fetch_all(pool)
     .await?;
     Ok(RoleData {
@@ -102,7 +107,8 @@ pub async fn role_data_full(
 pub struct SectionRow {
     pub id: i64,
     pub course_id: i64,
-    pub nonxlist_course_id: Option<i64>,
+    pub crosslist_id: Option<i64>,
+    pub crosslist_name: Option<String>,
     pub name: String,
     pub sis_source_id: Option<String>,
     pub default_section: Option<bool>,
@@ -115,24 +121,24 @@ pub struct SectionRow {
 /// (collation key), with `enrollments.not_fake.where.not(workflow_state: "rejected").count`.
 pub async fn sections(pool: &PgPool, course_id: i64) -> Result<Vec<SectionRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT s.id, s.course_id, s.nonxlist_course_id, COALESCE(s.name, '') AS name, s.sis_source_id,
+        "SELECT s.id, s.course_id, other.id AS crosslist_id, other.name AS crosslist_name,
+                COALESCE(s.name, '') AS name, s.sis_source_id,
                 s.default_section, s.start_at, s.end_at,
                 (SELECT COUNT(*) FROM public.enrollments e
                   WHERE e.course_section_id = s.id AND e.type <> 'StudentViewEnrollment'
                     AND e.workflow_state <> 'rejected') AS enrollment_count
-         FROM public.course_sections s
-         WHERE (s.course_id = $1 OR s.nonxlist_course_id = $1) AND s.workflow_state <> 'deleted'
-         ORDER BY s.name COLLATE \"und-x-icu\", s.id",
+         FROM (
+             SELECT * FROM public.course_sections WHERE course_id = $1 AND workflow_state <> 'deleted'
+             UNION
+             SELECT * FROM public.course_sections WHERE nonxlist_course_id = $1 AND workflow_state <> 'deleted'
+         ) s
+         LEFT JOIN public.courses other ON other.id =
+             CASE WHEN s.course_id = $1 THEN s.nonxlist_course_id ELSE s.course_id END
+         ORDER BY s.name COLLATE \"und-u-kn-true\"",
     )
     .bind(course_id)
     .fetch_all(pool)
     .await
-}
-
-/// Whether two active sections share a name (the collation order would then
-/// depend on Postgres' unspecified tie order).
-pub fn has_name_ties(rows: &[SectionRow]) -> bool {
-    rows.windows(2).any(|w| w[0].name == w[1].name)
 }
 
 #[derive(sqlx::FromRow)]
@@ -214,21 +220,18 @@ pub struct TermRow {
     pub end_at: Option<NaiveDateTime>,
     pub student_override_start_at: Option<NaiveDateTime>,
     pub student_override_end_at: Option<NaiveDateTime>,
-    /// More than one StudentEnrollment override row (Rails' `detect` would be order-dependent).
-    pub ambiguous_override: bool,
+    pub has_student_override: bool,
 }
 
 pub async fn enrollment_term(pool: &PgPool, term_id: i64) -> Result<Option<TermRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT t.id, COALESCE(t.name, '') AS name, t.sis_source_id, t.start_at, t.end_at,
                 o.start_at AS student_override_start_at, o.end_at AS student_override_end_at,
-                (SELECT COUNT(*) FROM public.enrollment_dates_overrides x
-                  WHERE x.enrollment_term_id = t.id AND x.enrollment_type = 'StudentEnrollment') > 1
-                  AS ambiguous_override
+                o.id IS NOT NULL AS has_student_override
          FROM public.enrollment_terms t
-         LEFT JOIN LATERAL (SELECT start_at, end_at FROM public.enrollment_dates_overrides
+         LEFT JOIN LATERAL (SELECT id, start_at, end_at FROM public.enrollment_dates_overrides
                             WHERE enrollment_term_id = t.id AND enrollment_type = 'StudentEnrollment'
-                            ORDER BY id LIMIT 1) o ON true
+                            LIMIT 1) o ON true
          WHERE t.id = $1",
     )
     .bind(term_id)

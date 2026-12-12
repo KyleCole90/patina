@@ -14,7 +14,7 @@ use crate::page::{self, Crumb, Page, Req, Shell, nav};
 
 pub async fn communication(State(app): State<AppState>, req: Request) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| communication_page(req, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| communication_page(req, headers)).await
 }
 
 pub async fn past_global_announcements(State(app): State<AppState>, req: Request) -> Response {
@@ -25,6 +25,30 @@ pub async fn past_global_announcements(State(app): State<AppState>, req: Request
 const PUSH_CATEGORIES: &str = "announcement,appointment_availability,appointment_cancelations,\
 calendar,conversation_message,course_content,discussion_mention,reported_reply,due_date,grading,\
 invitation,student_appointment_signups,submission_comment,discussion,discussion_entry";
+
+/// The two notification preferences shared by the profile and course views.
+pub(super) async fn notification_options(pool: &canvas_db::PgPool, shell: &Shell) -> Result<(String, Value), Fallback> {
+    let categories = canvas_db::settings::get(pool, "allowed_push_notification_categories")
+        .await?
+        .unwrap_or_else(|| PUSH_CATEGORIES.into());
+    let l = shell.locale.as_str();
+    let grading = canvas_db::notifications::first_in_category(pool, "Grading").await?;
+    let send_scores = match grading {
+        Some(id) if !shell.anonymous && shell.root_settings.not_false("allow_sending_scores_in_emails") => json!({
+            "name": "send_scores_in_emails",
+            "value": yaml_scalar(&shell.prefs, "send_scores_in_emails")?,
+            "label": crate::i18n::t(
+                l,
+                "include_scores_when_alerting_about_grades_if_your__b221c2c8",
+                "Include scores when alerting about grades.\nIf your email is not an institution email this means sensitive content will be sent outside of the institution.",
+                &[],
+            ),
+            "id": format!("cat_{id}_option"),
+        }),
+        _ => Value::Null,
+    };
+    Ok((categories, send_scores))
+}
 
 async fn communication_page(mut req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
@@ -55,25 +79,8 @@ async fn communication_page(mut req: Req, headers: axum::http::HeaderMap) -> Res
             return Err(Fallback("used_feature save with callbacks"));
         }
     }
-    let categories = canvas_db::settings::get(pool, "allowed_push_notification_categories")
-        .await?
-        .unwrap_or_else(|| PUSH_CATEGORIES.into());
     let l = shell.locale.as_str();
-    let grading = canvas_db::notifications::first_in_category(pool, "Grading").await?;
-    let send_scores = match grading {
-        Some(id) if shell.root_settings.not_false("allow_sending_scores_in_emails") => json!({
-            "name": "send_scores_in_emails",
-            "value": yaml_scalar(&shell.prefs, "send_scores_in_emails")?,
-            "label": crate::i18n::t(
-                l,
-                "include_scores_when_alerting_about_grades_if_your__b221c2c8",
-                "Include scores when alerting about grades.\nIf your email is not an institution email this means sensitive content will be sent outside of the institution.",
-                &[],
-            ),
-            "id": format!("cat_{id}_option"),
-        }),
-        _ => Value::Null,
-    };
+    let (categories, send_scores) = notification_options(pool, &shell).await?;
     let login_account = canvas_db::users::first_login_account(pool, shell.user.id).await?.unwrap_or(0);
     let (weekday, start, end) =
         weekly_range(l, req.ctx.clock.now(), weekly_bucket(shell.shard, login_account, shell.user.id), &shell.zone()?, &notify);

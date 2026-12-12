@@ -539,7 +539,7 @@ async fn resolve_role_ids_for_index(
     Ok(Ok(Some(ids)))
 }
 
-async fn find_course_role_by_name(
+pub(crate) async fn find_course_role_by_name(
     pool: &canvas_db::PgPool,
     root_account_id: i64,
     account_chain: &[i64],
@@ -698,11 +698,22 @@ async fn uses_numeric_pagination(call: &Call) -> Result<bool, Fallback> {
     Ok(v.split(',').any(|s| api::paginate::ruby_to_i(s) == global_dk))
 }
 
-async fn check_index_common_guards(call: &Call) -> Result<(), Fallback> {
-    if uses_numeric_pagination(call).await? {
-        return Err(Fallback("pagination_override_key_list"));
-    }
-    Ok(())
+/// The developer-key override uses ordinary numbered pages, including
+/// when the course or section index is filtered by a user.
+async fn numeric_page(
+    call: &Call,
+    base_url: &str,
+    ids: &[i64],
+    course_id: Option<i64>,
+    grading_period_id: Option<i64>,
+) -> Outcome {
+    let Some(page) = api::paginate::Page::from_params(&call.params, ids.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let link = page.link_header(base_url, &call.params);
+    let includes = ruby_array(&call.params, "include").unwrap_or_default();
+    let body = render_enrollments_json(call, page.slice(ids), course_id, &includes, true, grading_period_id).await?;
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
 
 async fn resolve_grading_period_for_course(
@@ -838,7 +849,7 @@ async fn course_or_section_index_in(
 
     // If `user_id` is passed on course/section enrollments, Rails delegates to `user_index_enrollments(course: @context)`.
     if let Some(uid_param) = call.params.get("user_id").filter(|s| !s.is_empty()).map(str::to_string) {
-        return run_user_index(&call, &uid_param, Some(&course), section.as_ref(), &base_url, &raw).await;
+        return run_user_index(&call, &uid_param, Some(&course), section.as_ref(), &base_url, &raw, numeric).await;
     }
 
     let me = call.ctx.login.as_ref().expect("require_user").user.id;
@@ -976,14 +987,8 @@ async fn course_or_section_index_in(
         // through `Api.paginate`: the bookmark query's order, sliced by page
         let all = store::query_course_enrollments(pool, course.id, &vis, default_state, &filter, None, i64::MAX)
             .await?;
-        let Some(page) = api::paginate::Page::from_params(&call.params, all.len()) else {
-            return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
-        };
-        let link = page.link_header(&base_url, &call.params);
-        let includes = ruby_array(&call.params, "include").unwrap_or_default();
-        let eids: Vec<i64> = page.slice(&all).iter().map(|k| k.id).collect();
-        let body = render_enrollments_json(&call, &eids, Some(course.id), &includes, true, grading_period_id).await?;
-        return Ok(api::with_link(call.json(Value::Array(body)), &link));
+        let ids: Vec<_> = all.iter().map(|k| k.id).collect();
+        return numeric_page(&call, &base_url, &ids, Some(course.id), grading_period_id).await;
     }
 
     let mut keys = store::query_course_enrollments(
@@ -1023,12 +1028,12 @@ pub async fn user_index(
     raw: crate::routes::raw_request::RawRequest,
 ) -> Outcome {
     check_english(&call, lang.as_deref()).await?;
-    check_index_common_guards(&call).await?;
+    let numeric = uses_numeric_pagination(&call).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
     let base_url = format!("{}/api/v1/users/{}/enrollments", call.origin, raw_user);
-    run_user_index(&call, &raw_user, None, None, &base_url, &raw).await
+    run_user_index(&call, &raw_user, None, None, &base_url, &raw, numeric).await
 }
 
 async fn run_user_index(
@@ -1038,6 +1043,7 @@ async fn run_user_index(
     section: Option<&SectionRow>,
     base_url: &str,
     raw: &crate::routes::raw_request::RawRequest,
+    numeric: bool,
 ) -> Outcome {
     let target_user = match api_find_user(call, raw_user).await? {
         Ok(u) => u,
@@ -1080,6 +1086,9 @@ async fn run_user_index(
                 .map_or(api::paginate::PER_PAGE, api::paginate::ruby_to_i)
                 .clamp(1, api::paginate::MAX_PER_PAGE);
             if !as_recipient && !as_provider {
+                if numeric {
+                    return numeric_page(call, base_url, &[], course.map(|c| c.id), None).await;
+                }
                 let link = bookmark_link_header(call, base_url, per_page, "first", None);
                 return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
             }
@@ -1133,9 +1142,13 @@ async fn run_user_index(
                 as_recipient,
                 expanded.as_deref(),
                 &filter,
+                numeric,
             )
             .await?;
             if candidates.is_empty() {
+                if numeric {
+                    return numeric_page(call, base_url, &[], course.map(|c| c.id), None).await;
+                }
                 let link = bookmark_link_header(call, base_url, per_page, "first", None);
                 return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
             }
@@ -1172,18 +1185,32 @@ async fn run_user_index(
             if authorized.is_empty() {
                 return Ok(unauthorized(call));
             }
+            if numeric {
+                let ids: Vec<_> = authorized.iter().map(|row| row.id).collect();
+                return numeric_page(call, base_url, &ids, course.map(|c| c.id), grading_period_id).await;
+            }
             let (start_idx, current_tok) = match call.params.get("page").filter(|s| !s.is_empty()) {
                 None | Some("first") | Some("1") => (0usize, "first".to_string()),
                 Some(raw) if raw.starts_with("bookmark:") => {
                     let tok = &raw["bookmark:".len()..];
-                    let bm_id = URL_SAFE_NO_PAD
-                        .decode(tok.trim_end_matches('='))
-                        .ok()
-                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                        .and_then(|v| v.as_array().and_then(|a| a.get(3)).and_then(Value::as_i64));
-                    match bm_id.and_then(|id| authorized.iter().position(|c| c.id == id)) {
-                        Some(pos) => (pos + 1, raw.to_string()),
-                        None => return Err(Fallback("temporary enrollment bookmark anchor missing")),
+                    // The anchor can have disappeared since the prior
+                    // page. Compare its full key, with SQL ASC NULLS LAST.
+                    type Key = (String, Option<String>, Option<String>, i64);
+                    let key = URL_SAFE_NO_PAD.decode(tok.trim_end_matches('=')).ok()
+                        .and_then(|b| serde_json::from_slice::<Key>(&b).ok())
+                        .and_then(|(kind, start, end, id)| {
+                            let parse = |date: String| chrono::DateTime::parse_from_rfc3339(&date).map(|d| d.naive_utc());
+                            Some((kind, start.map(parse).transpose().ok()?, end.map(parse).transpose().ok()?, id))
+                        });
+                    if let Some((kind, start, end, id)) = key {
+                        let nullable = |d: Option<NaiveDateTime>| (d.is_none(), d);
+                        let anchor = (kind.as_str(), nullable(start), nullable(end), id);
+                        let idx = authorized.partition_point(|row| {
+                            (row.kind.as_str(), nullable(row.start_at), nullable(row.end_at), row.id) <= anchor
+                        });
+                        (idx, raw.to_owned())
+                    } else {
+                        (0, "first".to_owned())
                     }
                 }
                 Some(raw) if api::paginate::bookmark_page_invalid(raw) => {
@@ -1354,9 +1381,13 @@ async fn run_user_index(
         },
     };
 
-    let parsed_page = match parse_bookmark_page(call)? {
-        Ok(p) => p,
-        Err(res) => return Ok(res),
+    let parsed_page = if numeric {
+        ParsedPage::First
+    } else {
+        match parse_bookmark_page(call)? {
+            Ok(p) => p,
+            Err(res) => return Ok(res),
+        }
     };
     let per_page = call
         .params
@@ -1392,10 +1423,14 @@ async fn run_user_index(
         &mode,
         &filter,
         bm.as_ref(),
-        per_page + 1,
+        if numeric { i64::MAX } else { per_page + 1 },
     )
     .await?;
 
+    if numeric {
+        let ids: Vec<_> = keys.iter().map(|k| k.id).collect();
+        return numeric_page(call, base_url, &ids, course.map(|c| c.id), grading_period_id).await;
+    }
     let has_more = keys.len() as i64 > per_page;
     if has_more {
         keys.truncate(per_page as usize);

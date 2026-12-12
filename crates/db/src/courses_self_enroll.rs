@@ -11,8 +11,9 @@ pub struct EnrollCourse {
     pub self_enrollment: Option<bool>,
     pub sis_source_id: Option<String>,
     pub self_enrollment_limit: Option<i32>,
-    /// A date or term that `concluded?("StudentEnrollment")` would read.
-    pub maybe_concluded: bool,
+    /// `Course#soft_concluded?("StudentEnrollment")` prefers the restricted
+    /// course end, then the first student override, then the term.
+    pub student_end_at: Option<chrono::NaiveDateTime>,
     /// `MasterCourses::MasterTemplate.is_master_course?`.
     pub is_master: bool,
     /// Settings YAML from the course's account up to the root.
@@ -23,8 +24,10 @@ pub struct EnrollCourse {
 pub async fn course_for_code(pool: &PgPool, root_id: i64, code: &str) -> Result<Option<EnrollCourse>, sqlx::Error> {
     sqlx::query_as(
         "SELECT c.id, c.name, c.workflow_state, c.self_enrollment, c.sis_source_id, c.self_enrollment_limit,
-                (c.workflow_state = 'completed' OR c.conclude_at IS NOT NULL OR t.end_at IS NOT NULL
-                 OR EXISTS (SELECT 1 FROM public.enrollment_dates_overrides o WHERE o.enrollment_term_id = t.id)) AS maybe_concluded,
+                COALESCE(CASE WHEN c.restrict_enrollments_to_course_dates THEN c.conclude_at END,
+                         (SELECT o.end_at FROM public.enrollment_dates_overrides o
+                          WHERE o.enrollment_term_id = t.id AND o.enrollment_type = 'StudentEnrollment'
+                          ORDER BY o.id LIMIT 1), t.end_at) AS student_end_at,
                 EXISTS (SELECT 1 FROM public.master_courses_master_templates m
                         WHERE m.course_id = c.id AND m.workflow_state = 'active') AS is_master,
                 ARRAY(WITH RECURSIVE chain(id, settings, parent, depth) AS (

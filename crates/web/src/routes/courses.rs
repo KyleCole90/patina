@@ -14,6 +14,7 @@ mod self_enroll;
 mod settings;
 pub(crate) use settings::course_inherited_bool;
 mod settings_html;
+mod sub_navigation;
 pub(crate) use settings::new_quizzes_selection_update;
 pub(crate) use settings::normalize_due_time;
 mod show_index;
@@ -29,7 +30,7 @@ mod notebook;
 mod locks;
 mod translation;
 mod writes;
-pub(crate) use writes::generate_self_enrollment_code;
+pub(crate) use self_enroll::generate_code as generate_self_enrollment_code;
 pub(crate) use writes::recalculate_course_enrollment_states_of;
 
 use axum::extract::{Path, Request, State};

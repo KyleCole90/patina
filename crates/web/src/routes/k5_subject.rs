@@ -229,7 +229,7 @@ fn self_enrollment_allowed(chain_root_first: &[pedb::AccountSettingRow], has_sis
 /// `courses#show` with `intelligent_insights_modernisation` on the course's
 /// account: `CANVAS_COURSE_CRITERIA` in ENV, and the `remote_env` (`REMOTES`)
 /// with `Services::CanvasCourseCriteria.launch_url`.
-async fn course_criteria_env(req: &Req, env: &mut Map<String, Value>, cid: i64, account_id: i64) -> Result<Value, Fallback> {
+pub(super) async fn course_criteria_env(req: &Req, env: &mut Map<String, Value>, cid: i64, account_id: i64) -> Result<Value, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     // `YAML.safe_load(DynamicSettings.find(tree: :private)["canvas_course_criteria.yml", failsafe: nil] || "{}")`
     let raw = crate::dynamic_settings::find(None)
@@ -277,7 +277,7 @@ async fn tag_converter(
 /// `courses/show`'s banner when `@context.public_license?` (any license but
 /// `private`), above `#wizard_box`. A license `validate_license` would have
 /// reset reads as `private`'s (`license_data`).
-fn with_license_banner(content: String, l: &str, license: Option<&str>) -> String {
+pub(super) fn with_license_banner(content: String, l: &str, license: Option<&str>) -> String {
     let Some(lic) = license.filter(|l| *l != "private") else {
         return content;
     };

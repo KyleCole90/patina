@@ -21,6 +21,7 @@ mod moderation;
 mod overrides;
 mod page_assignment;
 mod pages;
+pub(crate) use pages::syllabus_view;
 mod relock;
 mod slm;
 mod peer_assign;

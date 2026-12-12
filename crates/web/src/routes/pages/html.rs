@@ -2300,14 +2300,22 @@ async fn build_new_course_page(
         .default_wiki_editing_roles
         .clone()
         .unwrap_or_else(|| "teachers".to_string());
+    let pg = temporary_course_page(cid, course.root_account_id, wid, title, url, editing_roles, workflow_state, body, now);
+    add_temporary_page_facts(&mut facts, &pg);
+    Ok((pg, facts))
+}
+
+/// WikiPage.temp_record is never inserted. The synthetic id lets the
+/// normal page policy evaluate the temporary page too.
+pub(crate) fn add_temporary_page_facts(facts: &mut canvas_policy::facts::Facts, pg: &WikiPageRow) {
     facts.wiki.wiki_pages.insert(
         0,
         canvas_policy::wiki_page::WikiPage {
             id: 0,
-            wiki_id: wid,
-            context: canvas_policy::wiki_page::WikiContext::Course(CourseId(cid)),
-            workflow_state: workflow_state.clone(),
-            editing_roles: Some(editing_roles.clone()),
+            wiki_id: pg.wiki_id,
+            context: canvas_policy::wiki_page::WikiContext::Course(CourseId(pg.context_id)),
+            workflow_state: pg.workflow_state.clone(),
+            editing_roles: pg.editing_roles.clone(),
             unlock_at: None,
             lock_at: None,
             assignment_id: None,
@@ -2315,7 +2323,14 @@ async fn build_new_course_page(
             only_visible_to_overrides: false,
         },
     );
-    let pg = WikiPageRow {
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn temporary_course_page(
+    cid: i64, root_id: i64, wid: i64, title: String, url: String,
+    editing_roles: String, workflow_state: String, body: Option<String>, now: chrono::NaiveDateTime,
+) -> WikiPageRow {
+    WikiPageRow {
         id: 0,
         wiki_id: wid,
         title: Some(title),
@@ -2336,14 +2351,13 @@ async fn build_new_course_page(
         todo_date: None,
         context_id: cid,
         context_type: "Course".to_string(),
-        root_account_id: Some(course.root_account_id),
+        root_account_id: Some(root_id),
         publish_at: None,
         current_lookup_id: None,
         unlock_at: None,
         lock_at: None,
         only_visible_to_overrides: false,
-    };
-    Ok((pg, facts))
+    }
 }
 
 async fn determine_editor_feature(

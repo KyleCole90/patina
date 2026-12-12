@@ -2189,7 +2189,7 @@ async fn build_module_file_details(
     Ok(Value::Object(out))
 }
 
-pub(super) fn datetime_string_in(
+pub(crate) fn datetime_string_in(
     dt: chrono::NaiveDateTime,
     now: chrono::NaiveDateTime,
     tz: &crate::routes::calendar::tz::CalTz,

@@ -26,8 +26,15 @@
 {% if can_view_grades %}
         <a class="btn module_progressions_link" href="/courses/{{ cid }}/modules/progressions">View Progress</a>
 {% endif %}
+{% if allow_web_export %}
+        <form action="/courses/{{ cid }}/start_offline_web_export" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{% if csrf_token %}<input type="hidden" name="authenticity_token" value="{{ csrf_token }}" autocomplete="off" />{% endif +%}
+          <button type="submit" class="btn offline_web_export">
+            <i class="icon-export" role="presentation"></i>
+            Export Course Content
+          </button>
+</form>{% endif %}
 {% if can_publish %}
-        <div id="context-modules-publish-menu" data-course-id="{{ cid }}" data-progress-id="" style="display: inline-block;" data-disabled="true"></div>
+        <div id="context-modules-publish-menu" data-course-id="{{ cid }}" data-progress-id="{{ progress_id }}" style="display: inline-block;" data-disabled="true"></div>
 {% endif %}
 {% if can_add %}
         <button class="btn btn-primary add_module_link">
@@ -37,6 +44,14 @@
         </button>
 {% endif %}
     </div>
+{% if last_export %}
+      <small class="muted">
+        Last Export:{{ " " }}
+        <a href="/courses/{{ cid }}/offline_web_exports">
+          {{ last_export }}
+        </a>
+      </small>
+{% endif %}
   </div>
 </div>
 {% endif %}
