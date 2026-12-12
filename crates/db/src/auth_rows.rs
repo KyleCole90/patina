@@ -576,14 +576,8 @@ pub async fn insert_access_token(
     .fetch_one(pool)
     .await?;
 
-    // Increment developer_key access_token_count (inline in test / non-prod)
-    let _ = sqlx::query(
-        "UPDATE public.developer_keys SET access_token_count = access_token_count + 1 WHERE id = $1",
-    )
-    .bind(new.developer_key_id)
-    .execute(pool)
-    .await;
-
+    // AccessToken#queue_developer_key_token_count_increment skips keys
+    // on Shard.default, which is the pool used here.
     find_access_token_by_id_for_user(pool, new.user_id, id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)

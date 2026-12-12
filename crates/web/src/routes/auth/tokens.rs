@@ -31,20 +31,17 @@ async fn ensure_default_developer_key(call: &Call) -> Result<AuthDeveloperKeyRow
     {
         return Ok(key);
     }
-    if !call.ctx.app.test_mode {
-        return Err(Fallback("DeveloperKey.default creation"));
-    }
     let now = call.ctx.clock.now_naive();
     let api_key = crate::ctx::random_alnum(64);
     let site_admin_uuid = crate::ctx::random_alnum(40);
     let dummy_uuid = crate::ctx::random_alnum(40);
-    canvas_db::developer_keys::ensure_default(pool, &api_key, &site_admin_uuid, &dummy_uuid, now)
+    let id = canvas_db::developer_keys::ensure_default(pool, &api_key, &site_admin_uuid, &dummy_uuid, now)
         .await
-        .map_err(crate::api::raised::db_err)?;
-    db::default_developer_key(pool)
+        .map_err(Fallback::after_write)?;
+    db::find_developer_key(pool, id)
         .await
-        .map_err(crate::api::raised::db_err)?
-        .ok_or(Fallback("DeveloperKey.default creation"))
+        .map_err(Fallback::after_write)?
+        .ok_or(Fallback::AFTER_WRITE)
 }
 
 const MAX_STUDENT_EXPIRATION_DAYS: i64 = 120;
@@ -112,16 +109,9 @@ pub async fn method_override(
 }
 
 /// `POST /profile/tokens/:id/activate` (`tokens#activate`) outside `/api`:
-/// the context is the current user, so the token is always theirs. Its
-/// error pages are HTML (login redirect, 404), so only a logged-in JSON
-/// request is served here.
+/// `get_context` uses the current user. Even HTML requests render JSON
+/// once the login and token lookup filters pass.
 pub async fn activate(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
-    let json = req.uri().path().ends_with(".json")
-        || req
-            .headers()
-            .get(axum::http::header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|a| a.starts_with("application/json"));
     let xhr = req
         .headers()
         .get("x-requested-with")
@@ -129,28 +119,29 @@ pub async fn activate(State(app): State<AppState>, Path(id): Path<String>, req: 
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
     let rq = Rq::of(&req);
     api::serve(app, req, move |call| async move {
-        let res = activate_action(call, rq, id, json, xhr).await?;
+        let res = activate_action(call, rq, id, xhr).await?;
         Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
     })
     .await
 }
 
-async fn activate_action(call: Call, rq: Rq, raw_id: String, json: bool, xhr: bool) -> Outcome {
-    if call.ctx.login.is_none() || !json {
-        return Err(Fallback("tokens#activate login redirect or HTML format"));
+async fn activate_action(call: Call, rq: Rq, raw_id: String, xhr: bool) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let (_current, _logged_in, target_user_id) = match load_token_ctx(&call, "self").await? {
         Ok(ids) => ids,
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    let Some(token) = find_token_for_user(pool, target_user_id, &raw_id).await? else {
-        return Err(Fallback::NOT_FOUND);
+    let Some(token) = find_token_for_user(pool, target_user_id, &raw_id).await?
+        .filter(|token| token.workflow_state != "deleted")
+    else {
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            ctx: Some(("User", target_user_id)),
+            ..Default::default()
+        }));
     };
-    // `@context.access_tokens` holds only active and pending tokens
-    if token.workflow_state == "deleted" {
-        return Err(Fallback::NOT_FOUND);
-    }
     if let Some(res) = password_session(&call, &rq).await? {
         return Ok(res);
     }
@@ -161,11 +152,7 @@ async fn activate_action(call: Call, rq: Rq, raw_id: String, json: bool, xhr: bo
         *res.status_mut() = axum::http::StatusCode::BAD_REQUEST;
         return Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res));
     }
-    // `activate!` saves with validations: a token whose `purpose` or scopes
-    // the save would change or refuse goes to Rails first
-    if token.purpose.as_deref().is_none_or(str::is_empty) || !parse_yaml_string_array(token.scopes.as_deref()).is_empty() {
-        return Err(Fallback("tokens#activate purpose or scopes validation"));
-    }
+    // Workflow#persist_workflow_state uses update_attribute and skips validations.
     let default_key_id = db::default_developer_key(pool).await.map_err(crate::api::raised::db_err)?.map(|k| k.id);
     let now = call.ctx.clock.now_naive();
     db::activate_access_token(pool, token.id, now).await.map_err(crate::api::raised::db_err)?;
@@ -357,10 +344,6 @@ async fn create_action(call: Call, rq: Rq, raw_user_id: String) -> Outcome {
 
     let default_key = ensure_default_developer_key(&call).await?;
 
-    if token_param.contains_key("scopes") && default_key.require_scopes {
-        return Err(Fallback("scoped token creation"));
-    }
-
     // Policy check: `@token.grants_right?(logged_in_user, account_session, :create)`
     if !token_grants_create_or_update(&call.ctx, target_user_id, logged_in_user_id).await? {
         return Ok(call.error(ApiError::Unauthorized));
@@ -407,21 +390,12 @@ async fn create_action(call: Call, rq: Rq, raw_user_id: String) -> Outcome {
         }
     }
 
-    // Purpose validation: `validates :purpose, length: { minimum: 1, maximum: 255 }`
-    if purpose.is_empty() {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "purpose": [{ "attribute": "purpose", "type": "too_short", "message": "is too short (minimum is 1 character)", "options": { "count": 1 } }] }),
-        )));
-    }
-    if purpose.chars().count() > 255 {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "purpose": [{ "attribute": "purpose", "type": "too_long", "message": "is too long (maximum is 255 characters)", "options": { "count": 255 } }] }),
-        )));
+    let scopes = token_scopes(token_param.get("scopes"), None);
+    if let Some(res) = validation_errors(&call, &purpose, scopes.as_deref(), &default_key)? {
+        return Ok(res);
     }
 
-    // Check site_admin_access_token_expiration feature flag -> fallback if enabled for site admin
+    // AccessToken#set_permanent_expiration keeps the earlier limit on creation.
     if let Some(site_admin) = canvas_db::accounts::special(pool, "site_admin")
         .await
         .map_err(crate::api::raised::db_err)?
@@ -432,7 +406,15 @@ async fn create_action(call: Call, rq: Rq, raw_user_id: String) -> Outcome {
         })
         .await?;
         if site_admin_exp {
-            return Err(Fallback("site_admin_access_token_expiration"));
+            let seconds = crate::dynamic_settings::find(None)
+                .tree("private")
+                .get_failsafe(Some(pool), call.ctx.app.test_mode, "site_admin_access_token_expires_in")
+                .await
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(604_800);
+            if let Some(limit) = Duration::try_seconds(seconds).and_then(|d| now.checked_add_signed(d)) {
+                permanent_expires_at = Some(permanent_expires_at.map_or(limit, |t| t.min(limit)));
+            }
         }
     }
 
@@ -463,7 +445,7 @@ async fn create_action(call: Call, rq: Rq, raw_user_id: String) -> Outcome {
             crypted_token: &crypted_token,
             token_hint: &token_hint,
             crypted_refresh_token: &crypted_refresh,
-            scopes: None,
+            scopes: scopes.as_deref(),
             remember_access: None,
             expires_at,
             permanent_expires_at,
@@ -504,10 +486,6 @@ async fn update_action(call: Call, rq: Rq, raw_user_id: String, raw_id: String) 
         Err(e) => return Ok(call.error(e)),
     };
     let default_key = ensure_default_developer_key(&call).await?;
-    if token_param.contains_key("scopes") && default_key.require_scopes {
-        return Err(Fallback("scoped token update"));
-    }
-
     let now_dt = call.ctx.clock.now();
     let now = now_dt.naive_utc();
     let manually_created = token.developer_key_id == default_key.id;
@@ -562,11 +540,17 @@ async fn update_action(call: Call, rq: Rq, raw_user_id: String, raw_id: String) 
     } else {
         token.purpose.clone()
     };
-    if new_purpose.as_deref().unwrap_or("").is_empty() {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "purpose": [{ "attribute": "purpose", "type": "too_short", "message": "is too short (minimum is 1 character)", "options": { "count": 1 } }] }),
-        )));
+    let scopes = token_scopes(token_param.get("scopes"), token.scopes);
+    let key = if manually_created {
+        default_key.clone()
+    } else {
+        db::find_developer_key(pool, token.developer_key_id)
+            .await
+            .map_err(api::raised::db_err)?
+            .ok_or(Fallback::NOT_FOUND)?
+    };
+    if let Some(res) = validation_errors(&call, new_purpose.as_deref().unwrap_or(""), scopes.as_deref(), &key)? {
+        return Ok(res);
     }
 
     let updated = db::update_access_token(
@@ -576,7 +560,7 @@ async fn update_action(call: Call, rq: Rq, raw_user_id: String, raw_id: String) 
         new_purpose.as_deref(),
         new_permanent_expires_at,
         new_expires_at,
-        token.scopes.as_deref(),
+        scopes.as_deref(),
         &new_workflow_state,
         new_crypted.as_deref(),
         new_hint.as_deref(),
@@ -870,11 +854,45 @@ pub fn dev_key_permanent_expiration(
 /// `params.require(:token).permit(...)` on a token that isn't a hash.
 /// `@context` is the token's user (`get_context`).
 fn permit_on(p: &Param, user_id: i64) -> Fallback {
-    let class = match p {
-        Param::Str(_) => "String",
-        Param::List(_) => "Array",
-        _ => return Fallback("non-hash token param"),
-    };
     crate::after_write::note_context("User", user_id);
-    Fallback::raised("NoMethodError", format!("undefined method 'permit' for an instance of {class}"))
+    Fallback::no_method_on("permit", p)
+}
+
+/// Strong parameters permit an array of scalars. An omitted or rejected
+/// parameter leaves the column alone. ActiveRecord serializes [] as NULL.
+fn token_scopes(param: Option<&Param>, previous: Option<String>) -> Option<String> {
+    let Some(Param::List(items)) = param else { return previous };
+    if items.iter().any(|p| matches!(p, Param::Hash(_) | Param::List(_))) {
+        return previous;
+    }
+    let scopes: Vec<_> = items.iter()
+        .filter(|p| !matches!(p, Param::Null))
+        .map(|p| crate::routes::quizzes::common::json_to_yaml(&p.to_json()))
+        .collect();
+    (!scopes.is_empty()).then(|| yaml::encode(&Yaml::Array(scopes)))
+}
+
+fn validation_errors(
+    call: &Call,
+    purpose: &str,
+    scopes: Option<&str>,
+    key: &AuthDeveloperKeyRow,
+) -> Result<Option<Response>, Fallback> {
+    let mut errors = Vec::new();
+    if purpose.is_empty() {
+        errors.push(("purpose", "is too short (minimum is 1 character)".into(), Some("too_short")));
+    } else if purpose.chars().count() > 255 {
+        errors.push(("purpose", "is too long (maximum is 255 characters)".into(), Some("too_long")));
+    }
+    if key.require_scopes && let Some(raw) = scopes {
+        let allowed = key.scopes.as_deref().map(api::raised::yaml).transpose()?;
+        let allowed = allowed.as_ref().and_then(Yaml::as_array).unwrap_or_default();
+        if let Yaml::Array(requested) = api::raised::yaml(raw)?
+            && requested.iter().any(|scope| !allowed.contains(scope))
+        {
+            let message = "requested scopes must match scopes on developer key";
+            errors.push(("scopes", message.into(), None));
+        }
+    }
+    Ok((!errors.is_empty()).then(|| super::pseudonyms::model_errors(call, errors)))
 }
