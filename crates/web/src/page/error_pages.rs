@@ -310,19 +310,17 @@ async fn raised_page(
         let content = page_error_content(&req, &shell).await?;
         let l = shell.locale.as_str();
         // a non-HTML request renders the template with an empty `js_env`
-        let mut env = serde_json::Map::new();
+        let mut page = *crate::after_write::take_page().unwrap_or_default();
         if !json_request {
-            env.insert("SENTRY_BOOT_MESSAGE".into(), "Invalid authenticity token on post".into());
+            page.env.insert("SENTRY_BOOT_MESSAGE".into(), "Invalid authenticity token on post".into());
+        } else {
+            page.env.clear();
         }
-        let mut page = crate::page::Page {
-            title: Some(crate::i18n::t(l, "shared.errors.500_message.title", "Page Error", &[])),
-            body_classes: vec!["full-width"],
-            js_bundles: vec!["error_form"],
-            env,
-            content,
-            js_env_from_view: json_request,
-            ..crate::page::Page::default()
-        };
+        page.title = Some(crate::i18n::t(l, "shared.errors.500_message.title", "Page Error", &[]));
+        page.body_classes.push("full-width");
+        page.js_bundles.push("error_form");
+        page.content = content;
+        page.js_env_from_view = json_request;
         if let Some(layout) = layout {
             page = layout(page);
             if json_request {

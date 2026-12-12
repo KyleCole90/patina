@@ -25,6 +25,7 @@ struct State {
     who: Option<(Option<i64>, i64)>,
     /// `exception.class.name` and the report's message.
     raised: Option<(String, String)>,
+    page: Option<Box<crate::page::Page>>,
     /// Where a [`crate::api::Fallback::NOT_FOUND`] or `UNAUTHORIZED` was raised.
     error_at: Option<crate::page::error_pages::ErrorAt>,
     /// `@context` when the action doesn't take it from the route: `""`
@@ -51,6 +52,16 @@ pub(crate) fn note_who(user_id: Option<i64>, account_id: i64) {
 /// `@current_user`'s id as `Ctx::build` noted it; `None` before any `Ctx`.
 pub(crate) fn who_user() -> Option<Option<i64>> {
     STATE.try_with(|s| s.borrow().who.as_ref().map(|w| w.0)).ok().flatten()
+}
+
+/// Page state set by the action before it raised. The HTML rescue keeps
+/// its js_env, bundles and tab while replacing the content and crumbs.
+pub(crate) fn note_page(page: crate::page::Page) {
+    let _ = STATE.try_with(|s| s.borrow_mut().page = Some(Box::new(page)));
+}
+
+pub(crate) fn take_page() -> Option<Box<crate::page::Page>> {
+    STATE.try_with(|s| s.borrow_mut().page.take()).ok().flatten()
 }
 
 pub(crate) fn note_error_at(at: crate::page::error_pages::ErrorAt) {
