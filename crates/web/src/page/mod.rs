@@ -447,7 +447,7 @@ fn before_actions(ctx: &Ctx, parts: &Parts, csrf_exempt_post: bool, any_format: 
     // a JSON or JS request to a page action renders something else, except
     // where the action has no `respond_to`
     let format = format_of(parts);
-    if any_format {
+    if any_format || answers_json_itself(parts.uri.path()) {
         return Ok(());
     }
     if parts.uri.path().ends_with(".json")
@@ -518,6 +518,14 @@ fn renders_html_for_any_format(path: &str) -> bool {
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(id, action)| id.bytes().all(|b| b.is_ascii_digit()) && matches!(action, "modules" | "grades"));
     path == "/" || course_action
+}
+
+/// Actions whose handler answers its JSON requests (`.json` or a JSON
+/// Accept) itself and refuses the formats it doesn't: `sub_accounts#index`'s
+/// search.
+fn answers_json_itself(path: &str) -> bool {
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    matches!(segs.as_slice(), ["accounts", _, "sub_accounts" | "sub_accounts.json"])
 }
 
 /// Actions whose handler answers every format itself (`media_objects#show`

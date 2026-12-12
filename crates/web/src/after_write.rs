@@ -253,7 +253,8 @@ pub(crate) fn page_raise(parts: &Parts) -> Option<PageRaise> {
     let path_params = error_report::route_path_parameters(parts);
     let (meta_headers, default_team) = meta_and_team(parts, &path_params, context.as_deref());
     let team = noted_team.map(String::from).unwrap_or(default_team);
-    let in_context = !context_meta(&path_params).is_empty();
+    // `note_no_context`: the raise came before `get_context` set `@context`
+    let in_context = context.as_deref() != Some("") && !context_meta(&path_params).is_empty();
     Some(PageRaise { class, message, meta_headers, team, in_context })
 }
 
