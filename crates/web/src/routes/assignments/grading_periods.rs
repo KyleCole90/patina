@@ -237,7 +237,19 @@ pub(super) async fn update_grading_period_grades(
     recomputes_anyway: bool,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+    update_for_app(&call.ctx.app, course_id, due_was, due_now, recomputes_anyway, now).await
+}
+
+/// The assignment save callback also runs on AGS requests without a Canvas user.
+pub(crate) async fn update_for_app(
+    app: &crate::AppState,
+    course_id: i64,
+    due_was: Option<NaiveDateTime>,
+    due_now: Option<NaiveDateTime>,
+    recomputes_anyway: bool,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = app.db.default_pool();
     let periods = qdb::course_grading_periods(pool, course_id).await?;
     let was = period_for_date(&periods, due_was);
     let is = period_for_date(&periods, due_now);
@@ -245,18 +257,18 @@ pub(super) async fn update_grading_period_grades(
         return Ok(());
     }
     if let Some(gp) = was {
-        recompute_period(call, course_id, Some(gp), now).await?;
+        recompute_period(app, course_id, Some(gp), now).await?;
     }
     if !recomputes_anyway {
-        recompute_period(call, course_id, is, now).await?;
+        recompute_period(app, course_id, is, now).await?;
     }
     Ok(())
 }
 
 /// `context.recompute_student_scores(grading_period_id:, ...)`.
-async fn recompute_period(call: &Call, course_id: i64, grading_period_id: Option<i64>, now: NaiveDateTime) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    if call.ctx.app.test_mode {
+async fn recompute_period(app: &crate::AppState, course_id: i64, grading_period_id: Option<i64>, now: NaiveDateTime) -> Result<(), Fallback> {
+    let pool = app.db.default_pool();
+    if app.test_mode {
         let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, course_id).await?;
         let opts = canvas_db::grade_calculator::RecomputeOptions { grading_period_id, ..Default::default() };
         canvas_db::grade_calculator::recompute_final_score(pool, &students, course_id, now, opts).await?;

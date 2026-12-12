@@ -1811,6 +1811,16 @@ pub async fn insert_attachment(
     pool: &PgPool,
     a: &NewAttachment<'_>,
 ) -> Result<AttachmentRow, sqlx::Error> {
+    precreate_attachment(pool, a, true).await
+}
+
+/// URL upload preflight can save a placeholder with only a display name
+/// before a filename is available.
+pub async fn precreate_attachment(
+    pool: &PgPool,
+    a: &NewAttachment<'_>,
+    has_filename: bool,
+) -> Result<AttachmentRow, sqlx::Error> {
     let pos = match a.folder_id {
         Some(fid) => next_attachment_position(pool, fid).await?,
         None => 1,
@@ -1832,7 +1842,7 @@ pub async fn insert_attachment(
     .bind(a.root_account_id)
     .bind(a.folder_id)
     .bind(a.user_id)
-    .bind(a.filename)
+    .bind(has_filename.then_some(a.filename))
     .bind(a.display_name)
     .bind(a.content_type)
     .bind(a.uuid)

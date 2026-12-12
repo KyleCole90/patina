@@ -5479,7 +5479,7 @@ pub async fn course_quiz_lti_tool(
 pub async fn insert_assignment_external_tool_tag(
     pool: &PgPool,
     assignment_id: i64,
-    tool_id: i64,
+    tool_id: impl Into<Option<i64>>,
     title: &str,
     url: Option<&str>,
     root_account_id: Option<i64>,
@@ -5492,7 +5492,7 @@ pub async fn insert_assignment_external_tool_tag(
          VALUES ($1, 'ContextExternalTool', $2, 'Assignment', $3, $4, '', 'default', \
                  'assignment_' || $2::text, 'active', $5, $6, $6) RETURNING id",
     )
-    .bind(tool_id)
+    .bind(tool_id.into())
     .bind(assignment_id)
     .bind(title)
     .bind(url)

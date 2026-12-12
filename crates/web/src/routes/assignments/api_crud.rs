@@ -883,7 +883,7 @@ async fn load_sis_account_rules(
 }
 
 /// Enqueue `assignment.delay_if_production.update_submissions` outside test mode.
-pub(super) async fn enqueue_update_submissions(
+pub(crate) async fn enqueue_update_submissions(
     pool: &canvas_db::PgPool,
     record_type: &str,
     asg_id: i64,

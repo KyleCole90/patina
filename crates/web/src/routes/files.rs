@@ -6835,7 +6835,7 @@ fn form_pct(s: &str) -> String {
     out
 }
 
-fn default_canvas_host() -> String {
+pub(super) fn default_canvas_host() -> String {
     if let Ok(h) = std::env::var("RAILS_HOST_WITH_PORT") {
         if !h.is_empty() {
             return h;

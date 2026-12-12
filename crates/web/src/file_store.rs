@@ -1974,7 +1974,7 @@ fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn extract_boundary(ct: &str) -> Option<String> {
+pub(crate) fn extract_boundary(ct: &str) -> Option<String> {
     for part in ct.split(';').skip(1) {
         let p = part.trim();
         if let Some(rest) = p
