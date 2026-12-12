@@ -76,7 +76,7 @@ fn deep_merge(target: &mut Map<String, Value>, other: Map<String, Value>) {
 }
 
 /// `DeveloperKey.nondeleted.find(params[:developer_key_id])`
-async fn find_nondeleted_dk(e: &Env<'_>, raw: &str) -> Result<Option<Key>, Fallback> {
+pub(super) async fn find_nondeleted_dk(e: &Env<'_>, raw: &str) -> Result<Option<Key>, Fallback> {
     let Some(id) = int_id(e, raw)? else {
         return Ok(None);
     };
@@ -109,7 +109,7 @@ async fn check_manage_dev_keys(e: &Env<'_>, acc: &AccountRow) -> Result<Option<R
 }
 
 /// `developer_key.usable_in_context?(context)`.
-async fn usable_in_context(e: &Env<'_>, dk: &Key, ctx_account_id: i64, root_account_id: i64) -> Result<bool, Fallback> {
+pub(super) async fn usable_in_context(e: &Env<'_>, dk: &Key, ctx_account_id: i64, root_account_id: i64) -> Result<bool, Fallback> {
     if canvas_db::settings::get(e.pool, "dev_key_test_cluster_checks_enabled")
         .await?
         .is_some_and(|v| !v.trim().is_empty())
@@ -238,7 +238,7 @@ async fn serialize_dk_for_tool_config(e: &Env<'_>, dk: &Key, owner: &AccountRow)
 }
 
 /// `Lti::Registration#canvas_configuration(context:)` with overlay applied.
-async fn canvas_configuration_for(e: &Env<'_>, reg_id: i64, ctx_root_id: i64) -> Result<Value, Fallback> {
+pub(crate) async fn canvas_configuration_for(e: &Env<'_>, reg_id: i64, ctx_root_id: i64) -> Result<Value, Fallback> {
     // `lti_registration` (any state); `reg_id` is a foreign key
     let reg = canvas_db::lti_reg_rows::registration_full_any_state(e.pool, reg_id)
         .await?

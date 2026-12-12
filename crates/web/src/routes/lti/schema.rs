@@ -263,7 +263,7 @@ pub fn from_lti_configuration(lti_config: &Map<String, Value>) -> Result<Map<Str
 }
 
 /// How Ruby 3.4's `NoMethodError` names a JSON value's receiver.
-pub(super) fn receiver(v: &Value) -> &'static str {
+pub(crate) fn receiver(v: &Value) -> &'static str {
     match v {
         Value::Null => "nil",
         Value::Bool(true) => "true",
@@ -427,6 +427,7 @@ fn ruby_inspect(v: &Value) -> String {
     match v {
         Value::Null => "nil".into(),
         Value::Bool(b) => b.to_string(),
+        Value::Number(n) if n.is_f64() => crate::throttle::ruby_float(n.as_f64().expect("float")),
         Value::Number(n) => n.to_string(),
         Value::String(s) => {
             let mut o = String::from("\"");

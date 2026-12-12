@@ -1507,17 +1507,29 @@ async fn prepare_new_external_tool_with_app(
 
 /// `sync_app_id`: local copy id when a Site Admin registration is referenced in
 /// a non-Site-Admin root account; else `Some(reg_id)`.
-async fn resolve_app_id(
+pub(super) async fn resolve_app_id(
     e: &Env<'_>,
     reg_id: i64,
     reg_account_id: i64,
     root_account_id: i64,
 ) -> Result<Option<i64>, Fallback> {
-    if reg_account_id == e.site_admin && root_account_id != e.site_admin {
-        if let Some((local_id, _)) = reg_rows::active_local_copy_id(e.pool, reg_id, root_account_id).await? {
+    install_app_id(e.pool, e.site_admin, reg_id, reg_account_id, root_account_id,
+        e.account_flag(root_account_id, "lti_registrations_templates")).await
+}
+
+pub(super) async fn install_app_id(
+    pool: &PgPool,
+    site_admin: i64,
+    reg_id: i64,
+    reg_account_id: i64,
+    root_account_id: i64,
+    templates: impl std::future::Future<Output = Result<bool, Fallback>>,
+) -> Result<Option<i64>, Fallback> {
+    if reg_account_id == site_admin && root_account_id != site_admin {
+        if let Some((local_id, _)) = reg_rows::active_local_copy_id(pool, reg_id, root_account_id).await? {
             return Ok(Some(local_id));
         }
-        let templates = e.account_flag(root_account_id, "lti_registrations_templates").await?;
+        let templates = templates.await?;
         if templates {
             return Err(Fallback("lti sync_app_id LocalAppNotFound"));
         }
@@ -1632,35 +1644,62 @@ pub(super) async fn create_deployment_for_reg(
     user_id: Option<i64>,
     available: Option<bool>,
 ) -> Result<i64, Fallback> {
-    let parts = grows::registration_parts(e.pool, reg.id).await?;
+    let app_id = resolve_app_id(e, reg.id, reg.account_id, ctx.root_account_id()).await?;
+    let prepared = match prepare_registration_deployment(e.pool, e.site_admin, reg, app_id, ctx, available).await?
+    {
+        Ok(p) => p,
+        // `rescue Lti::ContextExternalToolErrors` renders with `MIME_TYPE`,
+        // which `Lti::DeploymentsController` doesn't define
+        Err(_) => {
+            return Err(Fallback::raised(
+                "NameError",
+                "uninitialized constant Lti::DeploymentsController::MIME_TYPE".into(),
+            ));
+        }
+    };
+
+    save_deployment(e.pool, &prepared, user_id, e.call.ctx.clock.now_naive(), e.call.ctx.app.test_mode).await
+}
+
+/// Both external tool APIs need the proposed URL and domain for the
+/// optional duplicate check before any deployment or history writes.
+pub(super) async fn prepare_registration_deployment(
+    pool: &PgPool,
+    site_admin: i64,
+    reg: &grows::RegistrationRow,
+    app_id: Option<i64>,
+    ctx: DeployContext,
+    available: Option<bool>,
+) -> Result<Result<PreparedDeployment, Map<String, Value>>, Fallback> {
+    let parts = grows::registration_parts(pool, reg.id).await?;
     if parts.developer_keys.len() > 1 || parts.ims.len() > 1 || parts.manual.len() > 1 {
         return Err(Fallback("lti deployment create registration with two has_one rows"));
     }
     let dk_id = match parts.developer_keys.first().copied() {
         Some(id) => Some(id),
         None => match reg.template_registration_id {
-            Some(tpl) => grows::registration_parts(e.pool, tpl).await?.developer_keys.first().copied(),
+            Some(tpl) => grows::registration_parts(pool, tpl).await?.developer_keys.first().copied(),
             None => None,
         },
     };
     let ims_list = if !parts.ims.is_empty() {
-        dev_keys_lti::ims_for_registration(e.pool, reg.id).await?
+        dev_keys_lti::ims_for_registration(pool, reg.id).await?
     } else {
         Vec::new()
     };
     let ims = ims_list.first();
     let manual = if ims.is_none() {
-        reg_rows::tool_config_for_registration(e.pool, reg.id).await?
+        reg_rows::tool_config_for_registration(pool, reg.id).await?
     } else {
         None
     };
 
     let base_config = base_config_from(manual.as_ref(), ims)?;
     let ctx_root = ctx.root_account_id();
-    let ov = match reg_rows::find_overlay(e.pool, reg.id, ctx_root).await? {
+    let ov = match reg_rows::find_overlay(pool, reg.id, ctx_root).await? {
         Some(o) => Some(parse_overlay_map(&o.data)?),
-        None if reg.account_id == e.site_admin && ctx_root != e.site_admin => {
-            match reg_rows::find_overlay(e.pool, reg.id, e.site_admin).await? {
+        None if reg.account_id == site_admin && ctx_root != site_admin => {
+            match reg_rows::find_overlay(pool, reg.id, site_admin).await? {
                 Some(o) => Some(parse_overlay_map(&o.data)?),
                 None => None,
             }
@@ -1682,7 +1721,7 @@ pub(super) async fn create_deployment_for_reg(
             .unwrap_or_else(|| DEFAULT_PRIVACY_LEVEL.to_string())
     };
     let utid = if let Some(i) = ims {
-        reg_rows::ims_unified_tool_id(e.pool, i.id).await?
+        reg_rows::ims_unified_tool_id(pool, i.id).await?
     } else {
         manual.as_ref().and_then(|m| m.unified_tool_id.clone())
     };
@@ -1695,10 +1734,10 @@ pub(super) async fn create_deployment_for_reg(
             .unwrap_or_default()
     };
 
-    let prepared = match prepare_new_external_tool(
-        e,
+    prepare_new_external_tool_with_app(
+        pool,
         reg.id,
-        reg.account_id,
+        app_id,
         dk_id,
         &privacy_level,
         utid.as_deref(),
@@ -1708,23 +1747,19 @@ pub(super) async fn create_deployment_for_reg(
         available,
         true,
     )
-    .await?
-    {
-        Ok(p) => p,
-        // `rescue Lti::ContextExternalToolErrors` renders with `MIME_TYPE`,
-        // which `Lti::DeploymentsController` doesn't define
-        Err(_) => {
-            return Err(Fallback::raised(
-                "NameError",
-                "uninitialized constant Lti::DeploymentsController::MIME_TYPE".into(),
-            ));
-        }
-    };
+    .await
+}
 
-    let shard = canvas_db::default_shard_id(e.pool).await?;
-    let now = e.call.ctx.clock.now_naive();
-    let mut tx = e.pool.begin().await?;
-    let (dep_id, cet_job) = write_new_external_tool(&mut *tx, &prepared, user_id, now, shard)
+pub(super) async fn save_deployment(
+    pool: &PgPool,
+    prepared: &PreparedDeployment,
+    user_id: Option<i64>,
+    now: NaiveDateTime,
+    test_mode: bool,
+) -> Result<i64, Fallback> {
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let mut tx = pool.begin().await?;
+    let (dep_id, cet_job) = write_new_external_tool(&mut *tx, prepared, user_id, now, shard)
         .await
         .map_err(Fallback::after_write)?;
     rjob::enqueue(&mut *tx, &cet_job.0, &cet_job.1, now)
@@ -1732,11 +1767,11 @@ pub(super) async fn create_deployment_for_reg(
         .map_err(|_| Fallback::AFTER_WRITE)?;
     tx.commit().await.map_err(Fallback::after_write)?;
 
-    db::touch_context(e.pool, prepared.ctx.context_type(), prepared.ctx.context_id(), now)
+    db::touch_context(pool, prepared.ctx.context_type(), prepared.ctx.context_id(), now)
         .await
         .map_err(|_| Fallback::AFTER_WRITE)?;
-    if !e.call.ctx.app.test_mode && prepared.uses_cached_placements {
-        if let Ok(Some(ts)) = reg_rows::account_updated_at(e.pool, prepared.ctx.root_account_id()).await {
+    if !test_mode && prepared.uses_cached_placements {
+        if let Ok(Some(ts)) = reg_rows::account_updated_at(pool, prepared.ctx.root_account_id()).await {
             invalidate_navigation_cache(false, shard, prepared.ctx.root_account_id(), ts);
         }
     }

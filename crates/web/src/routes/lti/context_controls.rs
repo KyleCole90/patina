@@ -218,14 +218,20 @@ pub(super) async fn record_control_edit(
 /// `invalidate_navigation_cache_for_deployments`: deletes the `Rails.cache`
 /// `Lti::NavigationCache` key in Redis (a no-op in `test_mode`).
 pub(crate) async fn nav_cache_ok(e: &Env<'_>, deployment_ids: &[i64]) -> Result<(), Fallback> {
-    if e.call.ctx.app.test_mode {
+    invalidate_tool_cache(e.pool, e.call.ctx.app.test_mode, e.shard, deployment_ids).await
+}
+
+pub(super) async fn invalidate_tool_cache(
+    pool: &canvas_db::PgPool, test_mode: bool, shard: i64, deployment_ids: &[i64],
+) -> Result<(), Fallback> {
+    if test_mode {
         return Ok(());
     }
     for id in deployment_ids {
-        if rows::tool_uses_cached_placements(e.pool, *id).await? {
-            if let Some(tool) = canvas_db::lti_rows::find_external_tool(e.pool, *id).await? {
-                if let Some(ts) = canvas_db::lti_reg_rows::account_updated_at(e.pool, tool.root_account_id).await? {
-                    super::reg_services::invalidate_navigation_cache(false, e.shard, tool.root_account_id, ts);
+        if rows::tool_uses_cached_placements(pool, *id).await? {
+            if let Some(tool) = canvas_db::lti_rows::find_external_tool(pool, *id).await? {
+                if let Some(ts) = canvas_db::lti_reg_rows::account_updated_at(pool, tool.root_account_id).await? {
+                    super::reg_services::invalidate_navigation_cache(false, shard, tool.root_account_id, ts);
                 }
             }
         }
