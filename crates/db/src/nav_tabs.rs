@@ -389,7 +389,7 @@ pub async fn unported_tab_sources(pool: &PgPool) -> Result<bool, sqlx::Error> {
                         WHERE disabled IS NOT TRUE
                           AND name NOT IN (
                             'etherpad', 'google_drive', 'wimba', 'big_blue_button',
-                            'grade_export', 'canvadocs'
+                            'grade_export', 'canvadocs', 'asset_user_access_logs'
                           ))",
     )
     .fetch_one(pool)
@@ -516,7 +516,7 @@ pub async fn unported_tab_sources_for(
                         WHERE disabled IS NOT TRUE
                           AND name NOT IN (
                             'etherpad', 'google_drive', 'wimba', 'big_blue_button',
-                            'grade_export', 'canvadocs'
+                            'grade_export', 'canvadocs', 'asset_user_access_logs'
                           ))",
     )
     .bind(context_type)
