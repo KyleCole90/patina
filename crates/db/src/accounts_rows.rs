@@ -565,7 +565,9 @@ pub async fn sis_source_id_taken(
     .await
 }
 
-/// Create a new sub-account under `parent_account_id` / `root_account_id`.
+/// Create a new sub-account under `parent_account_id` / `root_account_id`:
+/// `ensure_defaults` (`lti_guid` from the uuid, `name` without `\r`) and the
+/// SIS stickiness of a save outside a SIS batch.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_sub_account(
     pool: &PgPool,
@@ -584,14 +586,15 @@ pub async fn create_sub_account(
         "INSERT INTO public.accounts (
              name, parent_account_id, root_account_id, workflow_state,
              sis_source_id, default_storage_quota, default_user_storage_quota,
-             default_group_storage_quota, uuid, lti_context_id,
-             account_calendar_subscription_type, account_calendar_visible,
+             default_group_storage_quota, uuid, lti_context_id, lti_guid,
+             stuck_sis_fields, account_calendar_subscription_type, account_calendar_visible,
              created_at, updated_at
          )
-         VALUES ($1, $2, $3, 'active', $4, $5, $6, $7, $8, $9, 'manual', false, $10, $10)
+         VALUES ($1, $2, $3, 'active', $4, $5, $6, $7, $8, $9, $8 || ':canvas-lms',
+                 'name,parent_account_id', 'manual', false, $10, $10)
          RETURNING id",
     )
-    .bind(name)
+    .bind(name.replace('\r', ""))
     .bind(parent_account_id)
     .bind(root_account_id)
     .bind(sis_source_id)

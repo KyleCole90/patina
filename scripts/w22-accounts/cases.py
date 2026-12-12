@@ -155,5 +155,69 @@ def horizon(s):
     ]
 
 
-SETS = {"horizon": horizon, "feeds": feeds, "users_term": users_term, "csp": csp, "progress": progress, "flags": flags,
+def confirm(s):
+    j = "application/json"
+    return [
+        Case("confirm no channel", "/register/nosuchnonce", accept=HTML),
+        Case("confirm no channel query", "/register/nosuchnonce?x=1", accept=HTML),
+        Case("confirm no channel admin", "/register/nosuchnonce", who="admin", accept=HTML),
+        Case("confirm no channel deprecated", "/pseudonyms/1/register/nosuchnonce", accept=HTML),
+        Case("confirm no channel post json", "/register/nosuchnonce", method="POST", form={"register": "1"},
+             accept=j, write=True),
+        Case("confirm no channel post json admin", "/register/nosuchnonce", who="admin", method="POST",
+             form={"register": "1"}, accept=j, write=True),
+    ] + ([
+        Case("confirm bad address", "/register/badaddresscode", accept=HTML),
+        Case("confirm bad address admin", "/register/badaddresscode", who="admin", accept=HTML),
+        Case("confirm bad address post json", "/register/badaddresscode", method="POST", form={"register": "1"},
+             accept=j, write=True),
+        Case("confirm sms", "/register/smsonlycode", accept=HTML),
+        Case("confirm registered logged out", "/register/regunconfirmed", accept=HTML),
+        Case("confirm registered admin", "/register/regunconfirmed", who="admin", accept=HTML),
+        Case("confirm registered deprecated", "/pseudonyms/1/register/regunconfirmed", accept=HTML),
+        Case("confirm registered own", "/register/regunconfirmed", who="reg", accept=HTML, write=True),
+        Case("confirm registered no login", "/register/nologinunconfirmed", accept=HTML),
+        Case("confirm registered query", "/register/regunconfirmed?x=1", accept=HTML),
+    ] if "bad_cc_code" in s else [])
+
+
+def sub_create(s):
+    root, sub = s["root"], s["sub"]
+    path = f"/api/v1/accounts/{root}/sub_accounts"
+    c = lambda name, body, **kw: Case(name, path, who="admin", method="POST", json_body=body, write=True, **kw)
+    return [
+        c("create plain", {"account": {"name": "New One"}}),
+        c("create under sub", {"account": {"name": "New Two", "parent_account_id": str(sub)}}),
+        c("create under sub int", {"account": {"name": "New Three", "parent_account_id": sub}}),
+        c("create sis id", {"account": {"name": "New Four", "sis_account_id": "new-four"}}),
+        c("create no name", {"account": {"name": ""}}),
+        c("create string", {"account": "x"}),
+        c("create int", {"account": 5}),
+        c("create float", {"account": 1.5}),
+        c("create list", {"account": [1]}),
+        c("create true", {"account": True}),
+        c("create null", {"account": None}),
+        c("create missing", {"x": 1}),
+        c("create huge parent", {"account": {"name": "Huge", "parent_account_id": "99999999999999999999"}}),
+        c("create neg huge parent", {"account": {"name": "Huge", "parent_account_id": "-99999999999999999999"}}),
+        c("create missing parent", {"account": {"name": "Gone", "parent_account_id": "987654"}}),
+        c("create parent to_i form", {"account": {"name": "ToI", "parent_account_id": f" {sub}abc"}}),
+        c("create parent tilde", {"account": {"name": "Tilde", "parent_account_id": f"{sub}~1"}}),
+        c("create parent null", {"account": {"name": "PNull", "parent_account_id": None}}),
+        c("create parent false", {"account": {"name": "PFalse", "parent_account_id": False}}),
+        c("create parent true", {"account": {"name": "PTrue", "parent_account_id": True}}),
+        c("create parent list", {"account": {"name": "PList", "parent_account_id": [sub]}}),
+        c("create parent float", {"account": {"name": "PFloat", "parent_account_id": float(sub)}}),
+        c("create parent zero", {"account": {"name": "PZero", "parent_account_id": "0"}}),
+        c("create name with cr", {"account": {"name": "Car\rriage"}}),
+        Case("create string teacher", path, who="teacher", method="POST", json_body={"account": "x"}, write=True),
+        Case("create string logged out", path, method="POST", json_body={"account": "x"}, write=True),
+        Case("create string missing account", "/api/v1/accounts/987654/sub_accounts", who="admin", method="POST",
+             json_body={"account": "x"}, write=True),
+        Case("create teacher", path, who="teacher", method="POST", json_body={"account": {"name": "T"}}, write=True),
+        Case("create logged out", path, method="POST", json_body={"account": {"name": "T"}}, write=True),
+    ]
+
+
+SETS = {"sub_create": sub_create, "confirm": confirm, "horizon": horizon, "feeds": feeds, "users_term": users_term, "csp": csp, "progress": progress, "flags": flags,
         "accounts_api": accounts_api, "branding": branding}

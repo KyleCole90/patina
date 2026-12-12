@@ -9,7 +9,6 @@ use std::collections::{BTreeSet, HashSet};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::accounts_ext_rows as xdb;
 use canvas_db::accounts_rows::{self as adb, AccountRow};
@@ -1037,6 +1036,7 @@ async fn manually_created_courses_account_action(call: Call, lang: Option<String
                 now,
             )
             .await?;
+            super::invalidate_inherited_caches_on_create(pool, new_id, now).await.map_err(Fallback::after_write)?;
             adb::find_account(pool, new_id)
                 .await?
                 .ok_or(crate::api::Fallback::AFTER_WRITE)?
@@ -2015,6 +2015,12 @@ async fn create_sub_account_action(
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
+    // `get_context`'s `params.dig(:account, :event)`, before `@context` and
+    // the permission check
+    if let Err(e) = super::account_param_dig(&call.params) {
+        crate::after_write::note_no_context();
+        return Err(e);
+    }
     let account = match resolve_account(&call, &raw_account).await? {
         Ok(a) => a,
         Err(res) => return Ok(res),
@@ -2039,30 +2045,34 @@ async fn create_sub_account_action(
         return Ok(unauthorized(&call));
     }
 
-    // a string or array crashes the action's `dig` before `require`
-    if matches!(call.params.value("account"), Some(Param::Str(_) | Param::List(_))) {
-        return Err(Fallback("sub_accounts#create non-hash account param"));
-    }
     let am = match call.params.require("account") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("sub_accounts#create non-hash account param")),
+        Ok(_) => unreachable!("account_param_dig refused every other shape"),
         Err(e) => return Ok(call.error(e)),
     };
 
-    let parent_id = if let Some(pid_param) = am.get("parent_account_id") {
-        // `subaccount_or_self`: `account_id.to_i`
-        let raw_pid = param_to_opt_str(pid_param).unwrap_or_default();
-        match crate::api::paginate::ruby_to_i(&raw_pid) {
-            i64::MIN | i64::MAX => return Err(Fallback("sub_accounts#create parent_account_id past i64")),
-            // "4abc" creates the account; Rust's create differs there
-            // (stuck_sis_fields, the cache job): see w17-ids-a.md
-            id if id > 0 && GlobalId::parse(&raw_pid).is_none() => {
-                return Err(Fallback("sub_accounts#create parent_account_id to_i form"));
-            }
-            id => id,
+    // `params[:account].delete(:parent_account_id)` when truthy, then
+    // `subaccount_or_self`'s `account_id.to_i` and `find_child`'s cast
+    let parent_id = match am.get("parent_account_id") {
+        None | Some(Param::Null | Param::Bool(false)) => account.id,
+        Some(p @ (Param::Bool(true) | Param::List(_) | Param::Hash(_))) => {
+            return Err(Fallback::no_method_on("to_i", p));
         }
-    } else {
-        account.id
+        Some(Param::Num(n)) if n.contains(['e', 'E']) => {
+            return Err(Fallback("sub_accounts#create parent_account_id Float#to_i"));
+        }
+        Some(Param::Num(n) | Param::Str(n)) if n.contains('_') => {
+            return Err(Fallback("sub_accounts#create parent_account_id with underscores"));
+        }
+        Some(Param::Num(n) | Param::Str(n)) => match crate::api::paginate::ruby_to_i128(n) {
+            i128::MIN | i128::MAX => return Err(Fallback("sub_accounts#create parent_account_id past i128")),
+            id => i64::try_from(id).map_err(|_| {
+                Fallback::raised(
+                    "ActiveModel::RangeError",
+                    format!("{id} is out of range for ActiveModel::Type::Integer with limit 8 bytes"),
+                )
+            })?,
+        },
     };
 
     let parent = if parent_id == account.id {
@@ -2167,8 +2177,9 @@ async fn create_sub_account_action(
         now,
     )
     .await?;
+    super::invalidate_inherited_caches_on_create(pool, new_id, now).await.map_err(Fallback::after_write)?;
 
-    let mut list = render_accounts_list(&call, &[new_id], &[], false).await?;
+    let mut list = render_accounts_list(&call, &[new_id], &[], false).await.map_err(Fallback::after_write)?;
     Ok(call.json(list.pop().unwrap_or(Value::Null)))
 }
 

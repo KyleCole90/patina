@@ -257,7 +257,9 @@ def dump_tables(raw=None):
 # rule 3: values random per run (tokens, salts, codes); rule 5: Ruby process facts
 MASK = {"request_context_id", "backtrace", "uuid", "pid", "hostname", "request_id", "lti_context_id",
         "crypted_password", "password_salt", "persistence_token", "single_access_token", "perishable_token",
-        "confirmation_code", "code", "lti_id", "anonymous_id"}
+        "confirmation_code", "code", "lti_id", "anonymous_id",
+        # `"#{uuid}:canvas-lms"`, from the random uuid
+        "lti_guid"}
 
 # (table, column) Rails writes from the wall clock, not the frozen test clock
 # (`UserAccountAssociation` upserts use the database's now()), so two Rails

@@ -150,6 +150,12 @@ async fn confirm_get(State(app): State<AppState>, Path(nonce): Path<String>, req
 
 /// `confirm` for a logged-in user, else the registration form.
 async fn confirm_get_page(req: Req, nonce: String, headers: HeaderMap) -> Result<Response, Fallback> {
+    if channel_fails(&req.ctx, &nonce).await? {
+        return confirm_failed(&req).await;
+    }
+    if let Some(res) = login_to_confirm(&req, &nonce, &headers).await? {
+        return Ok(res);
+    }
     if req.ctx.login.is_some() && !req.fullpath.contains('?') {
         return confirm_own_channel(&req, &nonce, &headers).await;
     }
@@ -205,7 +211,7 @@ async fn confirm_own_channel(req: &Req, nonce: &str, headers: &HeaderMap) -> Res
     );
     let mut res = super::modules::redirect_302(&format!("{}/about/{}", req.base_url(), user.id), true).map_err(Fallback::after_write)?;
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
-    Ok(res)
+    Ok(frame_ancestors(&req.ctx, res))
 }
 
 async fn confirm_pseudonym_get(
@@ -213,7 +219,145 @@ async fn confirm_pseudonym_get(
     Path((_id, nonce)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| confirm_page(req, nonce)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| async move {
+        if channel_fails(&req.ctx, &nonce).await? {
+            return confirm_failed(&req).await;
+        }
+        if let Some(res) = login_to_confirm(&req, &nonce, &headers).await? {
+            return Ok(res);
+        }
+        confirm_page(req, nonce).await
+    })
+    .await
+}
+
+/// The `@user.registered? && cc.unconfirmed?` branch when `@current_user !=
+/// @user`: `session[:return_to] = request.url`, a flash, and a redirect to
+/// the login form for the user's first login. `None` for any other branch.
+async fn login_to_confirm(req: &Req, nonce: &str, headers: &HeaderMap) -> Result<Option<Response>, Fallback> {
+    use super::auth::session_cookie::{SessionVal, marshal_hash};
+    let pool = req.ctx.app.db.default_pool();
+    let Some(cc) = db::channel_by_code(pool, nonce).await? else { return Ok(None) };
+    let user = canvas_db::auth_rows::find_user(pool, cc.user_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    if user.workflow_state != "registered" || cc.workflow_state != "unconfirmed" {
+        return Ok(None);
+    }
+    if req.ctx.login.as_ref().is_some_and(|l| l.user.id == user.id) {
+        return Ok(None);
+    }
+    // Cases left to Rails return `None`: the rest of `confirm`'s port
+    // proxies a registered user's channel. `params[:enrollment]` picks the
+    // root account and `personal_email` adds a channel.
+    if req.fullpath.contains('?') {
+        return Ok(None);
+    }
+    // `infer_locale(user:, root_account:)` picks the flash's language
+    let root = canvas_db::auth_rows::find_account(pool, req.ctx.domain_root_account.id).await?;
+    let english = |l: Option<&str>| l.is_none_or(|l| l.is_empty() || l == "en");
+    if !english(user.locale.as_deref()) || !english(root.as_ref().and_then(|r| r.default_locale.as_deref())) {
+        return Ok(None);
+    }
+    // an admin role's root account (`adminable_accounts`) would pick the locale
+    if root.is_none() || db::user_has_enrollments_or_admin(pool, user.id).await? {
+        return Ok(None);
+    }
+    let key = &req.ctx.app.cookie_key;
+    let now_ts = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now_ts);
+    if sess.get("flash").is_some() {
+        return Ok(None);
+    }
+    // `@user.pseudonym.try(:unique_id)`
+    let logins = canvas_db::auth_rows::active_pseudonyms_by_position(pool, user.id).await?;
+    // `pseudonym_session: { unique_id: nil }` still writes the key
+    let unique_id = logins.first().map_or("", |(_, u, _, _)| u.as_str());
+    let base = req.base_url();
+    sess.set("return_to", SessionVal::str_utf8(&format!("{base}{}", req.fullpath)));
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            ("flashes", marshal_hash(vec![("notice", SessionVal::str_utf8("Please log in to confirm your e-mail address"))])),
+        ]),
+    );
+    let url = format!(
+        "{base}/login?expected_user_id={}&pseudonym_session%5Bunique_id%5D={}",
+        user.id,
+        crate::api::params::cgi_escape(unique_id)
+    );
+    let mut res = super::modules::redirect_302(&url, true)?;
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    Ok(Some(frame_ancestors(&req.ctx, res)))
+}
+
+/// `after_action :set_response_headers`' CSP on a redirect.
+fn frame_ancestors(ctx: &crate::Ctx, mut res: Response) -> Response {
+    let host = super::modules::default_host(ctx).unwrap_or_default();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("frame-ancestors 'self' {host};")) {
+        res.headers_mut().insert("content-security-policy", v);
+    }
+    res
+}
+
+/// `confirm`'s `failed = true` before it loads anything: no unretired,
+/// non-push channel has the nonce, or it's an email channel whose path
+/// `EmailAddressValidator` rejects. An address only Mail can decide goes on
+/// to `plain_email`, which refuses it.
+async fn channel_fails(ctx: &crate::Ctx, nonce: &str) -> Result<bool, Fallback> {
+    let Some(cc) = db::channel_by_code(ctx.app.db.default_pool(), nonce).await? else {
+        return Ok(true);
+    };
+    if cc.path_type != "email" {
+        return Ok(false);
+    }
+    Ok(super::users::email_address_valid(&cc.path) == Some(false))
+}
+
+/// `image_tag("login/canvas-logo@2x.png")`'s fingerprinted path.
+fn login_logo() -> Result<String, Fallback> {
+    assets::get()
+        .ok()
+        .and_then(|a| a.url_for("images/login/canvas-logo@2x.png"))
+        .ok_or(Fallback("asset login logo"))
+}
+
+/// `render :confirm_failed, status: :bad_request`.
+async fn confirm_failed(req: &Req) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let shell = if req.ctx.login.is_some() { Shell::load(req).await? } else { Shell::load_anonymous(req).await? };
+    let logo = login_logo()?;
+    let feedback = if canvas_db::settings::get(pool, "show_feedback_link").await?.as_deref() == Some("true") {
+        let root = canvas_db::auth_rows::find_account(pool, req.ctx.domain_root_account.id).await?;
+        let settings = canvas_policy::facts::Settings::parse(root.as_ref().and_then(|r| r.settings.as_deref()));
+        let name = settings.str("help_link_name").unwrap_or("Help");
+        format!(
+            "      <p>\n      {}\n",
+            html_escape(&format!(
+                "If you keep having problems, click the \"{name}\" link below to search the guides\n      or to let us know what's going on."
+            ))
+        )
+    } else {
+        String::new()
+    };
+    let content = format!(
+        "\n\n<div id=\"modal-box\" class=\"ic-Login-confirmation\">\n  <header class=\"ic-Login-confirmation__header\">\n    <img class=\"ic-Login-confirmation__logo\" alt=\"Canvas by Instructure\" src=\"{logo}\" />\n  </header>\n  <div class=\"ic-Login-confirmation__content\">\n    <h2 class=\"ic-Login-confirmation__headline\">\n      Problem with Registration\n    </h2>\n    <p>It looks like you may have already confirmed your registration.  Try\n    <a href=\"{login}\"><b>logging in</b></a>\n    with the email address and password you registered.  If you can&#39;t remember\n    your password, click the &quot;Forgot Password&quot; link and you should get a new link\n    that you can use to log in and re-set your password.</p>\n{feedback}    </p>\n  </div>\n</div>\n",
+        logo = html_escape(&logo),
+        login = html_escape(&format!("{}/login", req.base_url())),
+    );
+    let page = Page {
+        title: Some("Registration Confirmation Failed".into()),
+        // `!cc` skips the action's `js_env`
+        js_env_from_view: true,
+        css_bundles: vec!["login_confirm"],
+        no_headers: true,
+        body_classes: vec!["full-width", "modal", "body--login-confirmation"],
+        content,
+        ..Page::default()
+    };
+    let mut res = page::render(req, &shell, page).await?;
+    *res.status_mut() = StatusCode::BAD_REQUEST;
+    Ok(res)
 }
 
 /// `communication_channels/confirm.html.erb`: the registration form alone.
@@ -230,10 +374,7 @@ async fn confirm_page(req: Req, nonce: String) -> Result<Response, Fallback> {
     }
     let is_default = canvas_db::accounts::special(pool, "default").await?.is_some_and(|a| a.id == p.root.id);
     let shell = Shell::load_anonymous(&req).await?;
-    let logo = assets::get()
-        .ok()
-        .and_then(|a| a.url_for("images/login/canvas-logo@2x.png"))
-        .ok_or(Fallback("asset login logo"))?;
+    let logo = login_logo()?;
     let action = format!("{}/register/{}", req.base_url(), nonce);
     let uid_disabled = if p.unique_id.is_empty() { "" } else { "disabled=\"disabled\" " };
     let mut tz = String::from("<select name=\"user[time_zone]\" id=\"user_time_zone\">");
@@ -301,6 +442,15 @@ async fn confirm_register(
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.starts_with("application/json"));
+    if accepts_json && channel_fails(&call.ctx, &nonce).await? {
+        // `format.json { render json: {}, status: :bad_request }`
+        let mut res = call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({})));
+        let h = res.headers_mut();
+        h.append(header::SET_COOKIE, fresh_csrf_cookie().1);
+        h.insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        return Ok(res);
+    }
     if !accepts_json || call.params.get("register").is_none() {
         return Err(Fallback("confirm POST without register or JSON"));
     }
