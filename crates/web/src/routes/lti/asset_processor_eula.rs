@@ -8,7 +8,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use canvas_db::lti_ags as rows;
-use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use super::advantage::{self, AuthedKey, ToolContext, all_of, render_error};
@@ -95,12 +94,11 @@ fn param_missing_resp(call: &ServiceCall, k: &str) -> Response {
     call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": format!("{k} is missing") }] }))
 }
 
-fn require_str_param<'a>(call: &'a ServiceCall, k: &str) -> Result<Result<&'a str, Response>, Fallback> {
+/// `params.require(k)`: `blank?`, but `false` passes.
+fn require_param<'a>(call: &'a ServiceCall, k: &str) -> Result<&'a Param, Response> {
     match call.params.value(k) {
-        None | Some(Param::Null) => Ok(Err(param_missing_resp(call, k))),
-        Some(Param::Str(s)) if s.is_empty() => Ok(Err(param_missing_resp(call, k))),
-        Some(Param::Str(s)) => Ok(Ok(s)),
-        Some(_) => Err(Fallback("EULA param not a string")),
+        Some(p) if !p.blank() => Ok(p),
+        _ => Err(param_missing_resp(call, k)),
     }
 }
 
@@ -110,10 +108,14 @@ async fn create_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
         Err(res) => return Ok(res),
     };
     // `validate_user`: an active user with this LTI id in the tool context's root account
-    let lti_id = match require_str_param(call, "userId")? {
-        Ok(s) => s,
+    // `find_by(lti_id:)`: the string column casts a scalar ("t"/"f" for booleans)
+    let lti_id = match require_param(call, "userId") {
+        Ok(Param::Str(s) | Param::Num(s)) => s.clone(),
+        Ok(Param::Bool(b)) => if *b { "t" } else { "f" }.to_string(),
+        Ok(_) => return Err(Fallback("EULA userId list or hash (where IN)")),
         Err(res) => return Ok(res),
     };
+    let lti_id = lti_id.as_str();
     let user = rows::active_user_by_lti_id(&call.pool, lti_id).await?;
     let shard = call.default_shard().await?;
     let global_root = shard * canvas_core::id::IDS_PER_SHARD + t.root_account_id;
@@ -121,22 +123,22 @@ async fn create_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
         return Ok(render_error(StatusCode::NOT_FOUND, "not_found", "not found"));
     };
     // `validate_timestamp`: `Time.zone.iso8601`
-    let raw_ts = match require_str_param(call, "timestamp")? {
-        Ok(s) => s,
+    let raw_ts = match require_param(call, "timestamp") {
+        Ok(Param::Str(s)) => s,
+        Ok(p) => return Err(super::ags_scores::iso8601_type_error(p)),
         Err(res) => return Ok(res),
     };
-    let Ok(ts) = DateTime::parse_from_rfc3339(raw_ts) else {
+    let zone = super::ags_line_items::service_zone(call, t.root_account_id).await?;
+    let Some(ts) = crate::time_parse::zone_iso8601(&zone, raw_ts) else {
         return Ok(render_error(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "A valid ISO8601 timestamp must be provided",
         ));
     };
-    let ts = ts.with_timezone(&Utc).naive_utc();
-    let accepted = match call.params.value("accepted") {
-        None | Some(Param::Null) => return Ok(param_missing_resp(call, "accepted")),
-        Some(Param::Str(s)) if s.is_empty() => return Ok(param_missing_resp(call, "accepted")),
-        Some(p) => p.ar_bool().unwrap_or(true),
+    let accepted = match require_param(call, "accepted") {
+        Ok(p) => p.ar_bool().unwrap_or(true),
+        Err(res) => return Ok(res),
     };
     if rows::eula_acceptance_since(&call.pool, user_id, t.tool.id, ts).await? {
         return Ok(call.json(StatusCode::CONFLICT, json!({ "error": "timestamp older than latest" })));

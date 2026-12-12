@@ -202,6 +202,12 @@ pub(crate) async fn authenticate(
         Some(g) => canvas_db::dev_keys_store::find(pool, g % canvas_core::id::IDS_PER_SHARD).await?,
         None => None,
     };
+    // the IMS services never run `get_context`: no `@context` meta in a report
+    crate::after_write::note_no_context();
+    // `verify_developer_key`: the `dk` meta header for any key found
+    if let (Some(k), Some(rc)) = (&key, &call.request_context) {
+        rc.add_meta("dk", shard * canvas_core::id::IDS_PER_SHARD + k.id);
+    }
     let Some(key) = key.filter(|k| k.workflow_state == "active") else {
         return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unknown or inactive Developer Key")));
     };

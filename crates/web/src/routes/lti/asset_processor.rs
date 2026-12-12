@@ -10,7 +10,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use canvas_db::lti_ags::{self as rows, AssetProcessor, NewAssetReport};
-use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
 use super::advantage::{self, all_of, not_found, render_error};
@@ -70,11 +69,15 @@ async fn check(call: &ServiceCall, raw_id: &str, scope: &str) -> Result<Result<A
     Ok(Ok(p))
 }
 
-fn opt_str<'a>(call: &'a ServiceCall, k: &str) -> Result<Option<&'a str>, Fallback> {
+/// A string attribute through `params.permit`: a list or hash is dropped, and
+/// the column casts `true`/`false` to "t"/"f" and an integer to its digits.
+fn opt_str(call: &ServiceCall, k: &str) -> Result<Option<String>, Fallback> {
     match call.params.value(k) {
-        None | Some(Param::Null) => Ok(None),
-        Some(Param::Str(s)) => Ok(Some(s)),
-        Some(_) => Err(Fallback("asset report non-string attribute")),
+        None | Some(Param::Null | Param::List(_) | Param::Hash(_)) => Ok(None),
+        Some(Param::Str(s)) => Ok(Some(s.clone())),
+        Some(Param::Bool(b)) => Ok(Some(if *b { "t" } else { "f" }.to_string())),
+        Some(Param::Num(n)) if n.parse::<i64>().is_ok() => Ok(Some(n.clone())),
+        Some(Param::Num(_)) => Err(Fallback("asset report float attribute (Float#to_s)")),
     }
 }
 
@@ -94,28 +97,35 @@ async fn create_action(call: &ServiceCall, raw_id: &str) -> Result<Response, Fal
         Err(e) => return Ok(e.render(call.enc)),
     };
     // `verify_valid_report_timestamp`: `Time.zone.iso8601`
+    // `params.require(:timestamp)`: `blank?`, but `false` passes
     let ts = match call.params.value("timestamp") {
-        None | Some(Param::Null) => {
-            return Ok(call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": "timestamp is missing" }] })));
-        }
-        Some(Param::Str(s)) if s.is_empty() => {
-            return Ok(call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": "timestamp is missing" }] })));
-        }
-        Some(Param::Str(s)) => DateTime::parse_from_rfc3339(s).map_err(|_| Fallback("asset report timestamp outside RFC 3339"))?,
-        Some(_) => return Err(Fallback("asset report timestamp not a string")),
+        None => None,
+        Some(p) if p.blank() => None,
+        Some(Param::Str(s)) => Some(s.clone()),
+        // `Time.zone.iso8601` raises `TypeError` on anything but a string
+        Some(p) => return Err(super::ags_scores::iso8601_type_error(p)),
     };
-    let ts = ts.with_timezone(&Utc);
-    let ts_naive = ts.naive_utc();
+    let Some(ts) = ts else {
+        return Ok(call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": "timestamp is missing" }] })));
+    };
+    let course_root = canvas_db::lti_rows::find_course(&call.pool, p.course_id).await?.ok_or(Fallback::NOT_FOUND)?.root_account_id;
+    let zone = super::ags_line_items::service_zone(call, course_root).await?;
+    let Some(ts_naive) = crate::time_parse::zone_iso8601(&zone, &ts) else {
+        return Ok(bad("A valid ISO8601 timestamp must be provided"));
+    };
+    let ts = ts_naive.and_utc();
     // `verify_report_compatible_with_asset`
+    // `Lti::Asset.find_by(uuid: params.require(:assetId))`: the uuid column
+    // casts a scalar to its string ("t"/"f" for booleans)
     let asset_uuid = match call.params.value("assetId") {
-        None | Some(Param::Null) => {
-            return Ok(call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": "assetId is missing" }] })));
-        }
-        Some(Param::Str(s)) if s.is_empty() => {
-            return Ok(call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": "assetId is missing" }] })));
-        }
-        Some(Param::Str(s)) => s.clone(),
-        Some(_) => return Err(Fallback("asset report assetId not a string")),
+        None => None,
+        Some(p) if p.blank() => None,
+        Some(Param::Str(s) | Param::Num(s)) => Some(s.clone()),
+        Some(Param::Bool(b)) => Some(if *b { "t" } else { "f" }.to_string()),
+        Some(_) => return Err(Fallback("asset report assetId list or hash (where IN)")),
+    };
+    let Some(asset_uuid) = asset_uuid else {
+        return Ok(call.json(StatusCode::BAD_REQUEST, json!({ "errors": [{ "message": "assetId is missing" }] })));
     };
     let asset = rows::asset_by_uuid(&call.pool, &asset_uuid).await?;
     let Some(asset) = asset.filter(|a| a.assignment_id == Some(p.assignment_id)) else {
@@ -126,13 +136,13 @@ async fn create_action(call: &ServiceCall, raw_id: &str) -> Result<Response, Fal
         return Ok(render_error(StatusCode::CONFLICT, "conflict", "An existing report has a newer timestamp"));
     }
     // `Lti::AssetReport` model validations (`RecordInvalid` -> 422 in Rails attribute order)
-    let title = opt_str(call, "title")?;
-    let comment = opt_str(call, "comment")?;
-    let indication_color = opt_str(call, "indicationColor")?;
-    let indication_alt = opt_str(call, "indicationAlt")?;
-    let error_code = opt_str(call, "errorCode")?;
-    let result = opt_str(call, "result")?;
+    let (title, comment) = (opt_str(call, "title")?, opt_str(call, "comment")?);
+    let (indication_color, indication_alt) = (opt_str(call, "indicationColor")?, opt_str(call, "indicationAlt")?);
+    let (error_code, result) = (opt_str(call, "errorCode")?, opt_str(call, "result")?);
     let progress = opt_str(call, "processingProgress")?;
+    let (title, comment, indication_color) = (title.as_deref(), comment.as_deref(), indication_color.as_deref());
+    let (indication_alt, error_code, result) = (indication_alt.as_deref(), error_code.as_deref(), result.as_deref());
+    let progress = progress.as_deref();
     let priority_opt = match call.params.value("priority") {
         Some(Param::Num(n)) => n.parse::<i32>().ok().filter(|n| (0..=5).contains(n)),
         Some(Param::Str(s)) => s.trim().parse::<i32>().ok().filter(|n| (0..=5).contains(n)),

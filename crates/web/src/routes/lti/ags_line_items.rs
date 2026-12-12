@@ -125,22 +125,44 @@ pub(super) async fn serialize(
     h.insert("startDateTime".into(), at(li.start_date_time));
     h.insert("endDateTime".into(), at(li.end_date_time));
     h.insert("resourceLinkId".into(), json!(li.resource_link_uuid));
-    match li.extensions.as_deref().map(serde_json::from_str::<Value>) {
-        None => {}
-        Some(Ok(Value::Object(ext))) => {
-            for (k, v) in ext {
-                h.insert(k, v);
-            }
-        }
-        Some(Ok(Value::Null)) => {}
-        Some(_) => return Err(Fallback("AGS line item extensions")),
-    }
+    merge_extensions(&mut h, li.extensions.as_deref())?;
     if launch_url {
         let url = rows::assignment_tool_tag_url(&call.pool, li.assignment_id).await?.flatten();
         h.insert(LAUNCH_URL_EXT.into(), json!(url));
     }
     h.retain(|_, v| !v.is_null());
     Ok(Value::Object(h))
+}
+
+/// Whether [`merge_extensions`] merges `raw` rather than raising. A paged
+/// index sets its `Link` header before it serializes, so its `TypeError`
+/// 500 carries one, which a raise from Rust can't: those fall back.
+pub(super) fn extensions_merge(raw: Option<&str>) -> bool {
+    matches!(raw.map(serde_json::from_str::<Value>), Some(Ok(Value::Object(_))))
+}
+
+/// `hash.merge(record.extensions)` on the jsonb column: anything but an
+/// object raises `TypeError` (SQL `NULL` and JSON `null` are both nil).
+pub(super) fn merge_extensions(h: &mut serde_json::Map<String, Value>, raw: Option<&str>) -> Result<(), Fallback> {
+    let v = match raw.map(serde_json::from_str::<Value>) {
+        None => Value::Null,
+        Some(Ok(v)) => v,
+        Some(Err(e)) => return Err(crate::api::raised::db_err(e)),
+    };
+    let class = match v {
+        Value::Object(ext) => {
+            h.extend(ext);
+            return Ok(());
+        }
+        Value::Null => "nil",
+        Value::Bool(true) => "true",
+        Value::Bool(false) => "false",
+        Value::Array(_) => "Array",
+        Value::String(_) => "String",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "Integer",
+        Value::Number(_) => "Float",
+    };
+    Err(Fallback::raised("TypeError", format!("no implicit conversion of {class} into Hash")))
 }
 
 pub(super) fn json_with(status: StatusCode, body: &Value, content_type: &'static str) -> Response {
@@ -182,6 +204,9 @@ async fn index_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Re
         page.per_page = n;
     }
     let launch = include_launch_url(call);
+    if page.slice(&items).iter().any(|li| !extensions_merge(li.extensions.as_deref())) {
+        return Err(Fallback("AGS index page with extensions that aren't a hash (500 with a Link header)"));
+    }
     let mut out = Vec::new();
     for li in page.slice(&items) {
         out.push(serialize(call, li, host, raw_course_id, launch, &zone).await?);

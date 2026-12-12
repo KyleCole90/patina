@@ -147,26 +147,27 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
+    // `params.require(:notice_type)`: `blank?`, but `false` passes
     let notice_type = match call.params.value("notice_type") {
-        None | Some(Param::Null) => {
-            return Ok(call.json(
-                StatusCode::BAD_REQUEST,
-                json!({ "errors": [{ "message": "notice_type is missing" }] }),
-            ));
-        }
-        Some(Param::Str(s)) if s.is_empty() => {
-            return Ok(call.json(
-                StatusCode::BAD_REQUEST,
-                json!({ "errors": [{ "message": "notice_type is missing" }] }),
-            ));
-        }
-        Some(Param::Str(s)) => s.clone(),
-        Some(_) => return Err(Fallback("PNS notice_type not a string")),
-    };
-    let handler = match call.params.value("handler") {
-        None | Some(Param::Null) => None,
+        None => None,
+        Some(p) if p.blank() => None,
         Some(Param::Str(s)) => Some(s.clone()),
-        Some(_) => return Err(Fallback("PNS non-string handler")),
+        // any other value is not in `NoticeTypes::ALL`
+        Some(_) => Some(String::new()),
+    };
+    let Some(notice_type) = notice_type else {
+        return Ok(call.json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": [{ "message": "notice_type is missing" }] }),
+        ));
+    };
+    // `handler_url.present?`; the `url` column casts `true` to "t"
+    let handler = match call.params.value("handler") {
+        None | Some(Param::Null | Param::Bool(false)) => None,
+        Some(Param::Str(s)) => Some(s.clone()),
+        Some(Param::Bool(true)) => Some("t".to_string()),
+        Some(Param::Num(n)) if n.bytes().all(|b| b.is_ascii_digit() || b == b'-') => Some(n.clone()),
+        Some(_) => return Err(Fallback("PNS handler that is a list, hash or float")),
     };
     let bad_request = |m: &str| render_error(StatusCode::BAD_REQUEST, "bad_request", m);
     let Some(handler) = handler else {

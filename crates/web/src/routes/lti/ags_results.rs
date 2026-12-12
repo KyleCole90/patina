@@ -42,15 +42,7 @@ fn serialize(r: &ResultRow, li_url: &str) -> Result<Value, Fallback> {
     h.insert("resultScore".into(), json!(score));
     h.insert("resultMaximum".into(), json!(r.result_maximum));
     h.insert("comment".into(), json!(r.comment));
-    match r.extensions.as_deref().map(serde_json::from_str::<Value>) {
-        None | Some(Ok(Value::Null)) => {}
-        Some(Ok(Value::Object(ext))) => {
-            for (k, v) in ext {
-                h.insert(k, v);
-            }
-        }
-        Some(_) => return Err(Fallback("AGS result extensions")),
-    }
+    super::ags_line_items::merge_extensions(&mut h, r.extensions.as_deref())?;
     h.retain(|_, v| !v.is_null());
     Ok(Value::Object(h))
 }
@@ -128,6 +120,9 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
             return Ok(crate::api::with_link(res, &link));
         }
         page.per_page = n;
+    }
+    if page.slice(&results).iter().any(|r| !super::ags_line_items::extensions_merge(r.extensions.as_deref())) {
+        return Err(Fallback("AGS index page with extensions that aren't a hash (500 with a Link header)"));
     }
     let out = page.slice(&results).iter().map(|r| serialize(r, &li_url)).collect::<Result<Vec<_>, _>>()?;
     let res = json_with(StatusCode::OK, &Value::Array(out), MIME_TYPE);

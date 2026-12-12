@@ -40,7 +40,9 @@ pub async fn check_domain_duplicates(State(app): State<AppState>, Path(p): Path<
         let domain = match e.call.params.value("domain") {
             None | Some(Param::Null) => None,
             Some(Param::Str(s)) => normalized(s)?,
-            Some(_) => return Err(Fallback("lti domain duplicates domain that isn't a string")),
+            // `domain.blank?` returns `[]`; anything else that isn't a string raises on `strip`
+            Some(v) if v.blank() || matches!(v, Param::Bool(false)) => None,
+            Some(v) => return Err(Fallback::no_method_on("strip", v)),
         };
         let mut out = Vec::new();
         if let Some(d) = domain {

@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::lti_ags::{self as rows, ResultAttrs};
 use canvas_db::submissions_grading as sg;
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use chrono::{Duration, NaiveDateTime};
 use serde_json::{Map, Value, json};
 
 use super::advantage::{self, all_of, not_found, render_error};
@@ -80,22 +80,60 @@ fn to_f(p: &Param) -> f64 {
     cut.replace('_', "").parse().unwrap_or(0.0)
 }
 
-/// `parse_timestamp`: `Time.zone.iso8601`, falling back to `Time.zone.parse`
-/// unless `enforce_iso8601_for_lti_scores == "true"`.
+/// `parse_timestamp`: `Time.zone.iso8601` (its `ArgumentError` rescued),
+/// then `Time.zone.parse` unless `enforce_iso8601_for_lti_scores` isn't
+/// "false"; `Time.zone.parse`'s own `ArgumentError` isn't rescued.
 fn parse_timestamp(
     raw: Option<&str>,
     zone: &crate::routes::calendar::tz::CalTz,
     now: NaiveDateTime,
     enforce_iso8601: bool,
-) -> Option<NaiveDateTime> {
-    let t = raw.filter(|t| !t.trim().is_empty())?;
-    if let Ok(d) = DateTime::parse_from_rfc3339(t.trim()) {
-        return Some(d.with_timezone(&Utc).naive_utc());
+) -> Result<Option<NaiveDateTime>, Fallback> {
+    let Some(t) = raw.filter(|t| !t.trim().is_empty()) else { return Ok(None) };
+    if let Some(at) = crate::time_parse::zone_iso8601(zone, t) {
+        return Ok(Some(at));
     }
     if enforce_iso8601 {
-        return None;
+        return Ok(None);
     }
-    crate::time_parse::zone_parse(zone, t.trim(), now).ok().flatten()
+    match crate::time_parse::zone_parse(zone, t, now) {
+        Ok(at) => Ok(at),
+        Err(crate::time_parse::Invalid::Raised(m)) => Err(Fallback::raised("ArgumentError", m)),
+        Err(crate::time_parse::Invalid::Unmodeled) => Err(Fallback("AGS timestamp outside chrono's range")),
+    }
+}
+
+/// `params.dig(outer, inner)`: `Hash#dig` raises `TypeError` on a value
+/// that has no `dig`, and `Array#dig` on a symbol.
+fn dig<'a>(call: &'a ServiceCall, outer: &str, inner: &str) -> Result<Option<&'a Param>, Fallback> {
+    let class = match call.params.value(outer) {
+        None | Some(Param::Null) => return Ok(None),
+        Some(h @ Param::Hash(_)) => return Ok(h.get(inner)),
+        Some(Param::List(_)) => {
+            return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()));
+        }
+        Some(Param::Str(_)) => "String",
+        Some(Param::Num(n)) if n.contains(['.', 'e', 'E']) => "Float",
+        Some(Param::Num(_)) => "Integer",
+        Some(Param::Bool(true)) => "TrueClass",
+        Some(Param::Bool(false)) => "FalseClass",
+    };
+    Err(Fallback::raised("TypeError", format!("{class} does not have #dig method")))
+}
+
+/// `Time.zone.iso8601(value)` on a present param that isn't a string.
+pub(super) fn iso8601_type_error(p: &Param) -> Fallback {
+    let class = match p {
+        Param::Num(n) if n.contains(['.', 'e', 'E']) => "Float",
+        Param::Num(_) => "Integer",
+        Param::Bool(true) => "true",
+        Param::Bool(false) => "false",
+        Param::List(_) => "Array",
+        Param::Hash(_) => "ActionController::Parameters",
+        Param::Null => "nil",
+        Param::Str(_) => "String",
+    };
+    Fallback::raised("TypeError", format!("no implicit conversion of {class} into String"))
 }
 
 /// The extension hash `scores_params` keeps (`EXTENSION_PARAMS`), as JSON,
@@ -104,8 +142,12 @@ fn extension(call: &ServiceCall) -> Result<(Option<Map<String, Value>>, Vec<File
     let Some(p) = call.params.value(AGS_EXT_SUBMISSION) else {
         return Ok((None, Vec::new()));
     };
-    let Param::Hash(h) = p else {
-        return Err(Fallback("AGS scores non-hash submission extension"));
+    let h = match p {
+        Param::Hash(h) => h,
+        // `permit` keeps an array of hashes, which `dig` then raises on
+        Param::List(_) => return Err(Fallback("AGS scores submission extension list")),
+        // and drops a scalar
+        _ => return Ok((None, Vec::new())),
     };
     let mut out = Map::new();
     let mut file_items = Vec::new();
@@ -247,13 +289,8 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         return Ok(parameter_missing("userId"));
     }
     for k in ["activityProgress", "gradingProgress", "timestamp"] {
-        let blank = match call.params.value(k) {
-            None | Some(Param::Null) => true,
-            Some(Param::Str(s)) => s.is_empty(),
-            Some(Param::List(l)) => l.is_empty(),
-            Some(Param::Hash(h)) => h.is_empty(),
-            _ => false,
-        };
+        // `params.require`: `blank?` but `false` passes
+        let blank = call.params.value(k).is_none_or(Param::blank);
         if blank {
             return Ok(parameter_missing(k));
         }
@@ -268,16 +305,21 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     }
     // `verify_valid_timestamp`
     let zone = super::ags_line_items::service_zone(call, adv.course.root_account_id).await?;
+    // `Setting.get("enforce_iso8601_for_lti_scores", "false") == "false"`
     let enforce_iso8601 = canvas_db::settings::get(pool, "enforce_iso8601_for_lti_scores")
         .await?
-        .as_deref()
-        == Some("true");
+        .is_some_and(|v| v != "false");
     let ts_param = call.params.value("timestamp");
     let ts_raw = match ts_param {
         Some(Param::Str(s)) => s.clone(),
-        _ => return Err(Fallback("AGS scores non-string timestamp")),
+        // `parse_timestamp`: `false.present?` is false, so no timestamp
+        Some(Param::Bool(false)) => {
+            return Ok(bad(StatusCode::BAD_REQUEST, "Provided timestamp of false not a valid timestamp"));
+        }
+        Some(p) => return Err(iso8601_type_error(p)),
+        None => unreachable!("timestamp was required above"),
     };
-    let Some(timestamp) = parse_timestamp(Some(&ts_raw), &zone, now, enforce_iso8601) else {
+    let Some(timestamp) = parse_timestamp(Some(&ts_raw), &zone, now, enforce_iso8601)? else {
         return Ok(bad(StatusCode::BAD_REQUEST, &format!("Provided timestamp of {ts_raw} not a valid timestamp")));
     };
     let all_results = rows::results_for_user(pool, li.id, user).await?;
@@ -318,16 +360,17 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     }
     let (ext, file_items) = extension(call)?;
     // `verify_valid_submitted_at`
-    let submitted_raw = match call.params.value("submission[submittedAt]") {
-        Some(Param::Str(s)) if !s.is_empty() => Some(s.clone()),
-        Some(Param::Str(_)) | Some(Param::Null) | None => match ext_text(ext.as_ref(), "submitted_at") {
-            Some(Value::String(s)) => Some(s.clone()),
-            None => None,
-            Some(_) => return Err(Fallback("AGS scores non-string submitted_at")),
-        },
-        Some(_) => return Err(Fallback("AGS scores non-string submittedAt")),
+    // `params.dig(:submission, :submittedAt) || params.dig(EXT, :submitted_at)`
+    let submitted = match dig(call, "submission", "submittedAt")? {
+        None | Some(Param::Null | Param::Bool(false)) => dig(call, AGS_EXT_SUBMISSION, "submitted_at")?,
+        found => found,
     };
-    let submitted_at = parse_timestamp(submitted_raw.as_deref(), &zone, now, enforce_iso8601);
+    let submitted_raw = match submitted {
+        None | Some(Param::Null | Param::Bool(false)) => None,
+        Some(Param::Str(s)) => Some(s.clone()),
+        Some(p) => return Err(iso8601_type_error(p)),
+    };
+    let submitted_at = parse_timestamp(submitted_raw.as_deref(), &zone, now, enforce_iso8601)?;
     if let (Some(raw), None) = (&submitted_raw, submitted_at) {
         if !raw.trim().is_empty() {
             return Ok(bad(StatusCode::BAD_REQUEST, &format!("Provided submitted_at timestamp of {raw} not a valid timestamp")));

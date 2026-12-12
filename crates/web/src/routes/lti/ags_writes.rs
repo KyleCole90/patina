@@ -356,10 +356,15 @@ async fn destroy_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str) -
         res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
         return Ok(res);
     }
+    let now = call.clock.now().naive_utc();
     if rows::first_line_item_id(&call.pool, li.assignment_id).await? == Some(li.id) {
-        return Err(Fallback("AGS line item destroy destroys its assignment"));
+        // the assignment owns its first line item: `assignment.destroy!`
+        crate::routes::assignments::api_crud::destroy_unlinked(&call.pool, call.app.test_mode, adv.course.id, li.assignment_id, now).await?;
+        // `touch_context` after the save's commit
+        canvas_db::lti_ags::touch_course(&call.pool, adv.course.id, now).await.map_err(crate::api::Fallback::after_write)?;
+    } else {
+        rows::soft_delete_line_item(&call.pool, li.id, now).await?;
     }
-    rows::soft_delete_line_item(&call.pool, li.id, call.clock.now().naive_utc()).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
