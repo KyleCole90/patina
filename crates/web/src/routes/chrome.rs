@@ -198,11 +198,6 @@ async fn forwarding(app: &AppState, parts: &Parts) -> Outcome {
     let test_header = |name: &str| {
         parts.headers.get(name).and_then(|v| v.to_str().ok()).filter(|_| app.test_mode)
     };
-    // fix_xhr_requests switches an XHR's format, which changes Vary; the
-    // browser loads this page in an iframe, never by XHR
-    if parts.headers.contains_key("x-requested-with") {
-        return Err(Fallback("xhr"));
-    }
     // `HostUrl.context_host`: the default host, `config/domain.yml`'s test domain
     let current = test_header("x-canvas-test-host").unwrap_or("localhost").to_string();
     let params = Params::from_query(parts.uri.query().unwrap_or(""));
@@ -237,9 +232,8 @@ async fn forwarding(app: &AppState, parts: &Parts) -> Outcome {
         Some(v) => crate::api::paginate::ruby_to_i(v.trim()),
     };
     let script = page::assets::get()
-        .map_err(Fallback)?
-        .url_for("javascripts/lti_post_message_forwarding.js")
-        .ok_or(Fallback("no forwarder script in the rev manifest"))?;
+        .map_err(|reason| Fallback::raised("ActionView::Template::Error", reason.into()))?
+        .path_to_asset("javascripts/lti_post_message_forwarding.js");
     // HostUrl.protocol is http: test domain.yml sets no ssl, and the env isn't production
     let origin = Encoding::default().encode(Value::String(format!("http://{parent}")));
     let html = format!(
@@ -253,16 +247,29 @@ async fn forwarding(app: &AppState, parts: &Parts) -> Outcome {
     if !ancestors.contains(&parent) {
         ancestors.push(parent);
     }
-    let mut res = (StatusCode::OK, html).into_response();
-    let h = res.headers_mut();
-    let mut set = |k: header::HeaderName, v: &str| {
-        h.insert(k, HeaderValue::from_str(v).map_err(|_| Fallback("header value"))?);
-        Ok::<(), Fallback>(())
+    // The iframe has no JSON template. On an explicit JSON XHR the
+    // exception renderer returns JSON, keeping the action's cache policy.
+    let xhr_json = parts.headers.get("x-requested-with").is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"XMLHttpRequest"))
+        && parts.headers.get(header::ACCEPT).is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+    let mut res = if xhr_json {
+        use super::auth::session_cookie::SessionHash;
+        let now = crate::ctx::request_clock(app, &parts.headers).now().timestamp();
+        let mut sess = SessionHash::from_headers(&app.cookie_key, &parts.headers, now);
+        if let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
+            rc.load_session_id(&sess.ensure_session_id());
+        }
+        let mut res = Encoding::default().render(StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"errors": {"base": "Unexpected error, ID: unknown"}, "status": "500 Internal Server Error"}));
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(&app.cookie_key, now));
+        res
+    } else {
+        axum::response::Html(html).into_response()
     };
-    set(header::CONTENT_TYPE, "text/html; charset=utf-8")?;
-    set(header::CACHE_CONTROL, &format!("max-age={ttl}, private"))?;
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_str(&format!("max-age={ttl}, private"))
+        .expect("integer max-age is a valid header"));
     if varies_on_accept(parts, &params) {
-        set(header::VARY, "Accept")?;
+        h.insert(header::VARY, HeaderValue::from_static("Accept"));
     }
     shared_headers(h, &ancestors.join(" "))?;
     Ok(res)
@@ -272,7 +279,8 @@ async fn forwarding(app: &AppState, parts: &Parts) -> Outcome {
 /// on every response.
 fn shared_headers(h: &mut axum::http::HeaderMap, ancestors: &str) -> Result<(), Fallback> {
     let csp = format!("frame-ancestors 'self' {ancestors};");
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).map_err(|_| Fallback("header value"))?);
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp)
+        .map_err(|_| Fallback::raised("ArgumentError", "header value cannot contain CR or LF".into()))?);
     for (k, v) in [
         ("x-content-type-options", "nosniff"),
         ("x-xss-protection", "1; mode=block"),
@@ -285,43 +293,40 @@ fn shared_headers(h: &mut axum::http::HeaderMap, ancestors: &str) -> Result<(), 
     Ok(())
 }
 
-/// `InfoController#help_links`: the root account's default help links
-/// (`Account::HelpLinks`) a user's roles can see. Custom links, other
-/// locales, and session state the port doesn't model go to Rails.
+/// `InfoController#help_links` uses the same session and OTP filters as
+/// other pages. The action renders JSON for every negotiated format.
 pub async fn help_links(State(app): State<AppState>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
-    let outcome = match Ctx::build(&app, &parts).await {
-        Ok(ctx) => help_links_for(ctx, &parts).await,
-        Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
-        Err(e) => return e.into_response(),
-    };
-    match outcome {
-        Ok(res) => res,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, body, why).await,
-    }
+    let request = Request::from_parts(parts.clone(), body);
+    page::serve(app, request, move |req| async move {
+        help_links_for(req, &parts).await
+    }).await
 }
 
-async fn help_links_for(ctx: Ctx, parts: &Parts) -> Outcome {
-    let params = Params::from_query(parts.uri.query().unwrap_or(""));
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp || s.unported_page_state) {
-        return Err(Fallback("session state"));
-    }
-    if params.get("session_token").is_some() {
-        return Err(Fallback("initiate_session_from_token"));
-    }
+async fn help_links_for(req: page::Req, parts: &Parts) -> Outcome {
+    let ctx = &req.ctx;
+    let params = &req.params;
     let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    let accept = header("accept").filter(|a| !a.trim().is_empty());
-    let xhr = header("x-requested-with") == Some("XMLHttpRequest");
-    // fix_xhr_requests turns an XHR that negotiated HTML into JS
-    if xhr && accept.is_none_or(|a| a.contains("html") || a.contains("*/*")) {
-        return Err(Fallback("xhr format"));
-    }
+    let xhr = header("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("XMLHttpRequest"));
     let pool = ctx.app.db.default_pool();
     let root = accounts::layout(pool, ctx.domain_root_account.id).await?.ok_or(Fallback::NOT_FOUND)?;
     let settings = Settings::parse(root.settings.as_deref());
-    // respect_account_privacy
-    if settings.truthy("require_user") {
-        return Err(Fallback("account privacy"));
+    // respect_account_privacy saves the return URL in the login session.
+    let private = settings.truthy("require_user") && ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none());
+    if private && !xhr && req.html_format {
+        return super::auth::login_redirect::redirect_to_login(&req, header("cookie"));
+    }
+    if ctx.login.is_none() && !super::misc::has_session_cookie(&parts.headers)
+        && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
+        rc.forget_session_id();
+    }
+    if private {
+        if header("accept").is_some_and(|v| v.starts_with("application/json")) {
+            let mut res = ApiError::Unauthenticated.render(Encoding::default());
+            res.headers_mut().remove(header::WWW_AUTHENTICATE);
+            return Ok(res);
+        }
+        return Ok((StatusCode::UNAUTHORIZED, "Unauthenticated").into_response());
     }
     let has_custom = settings.get("custom_help_links").is_some() || settings.truthy("new_custom_help_links");
     // set_locale: English only
@@ -393,7 +398,7 @@ async fn help_links_for(ctx: Ctx, parts: &Parts) -> Outcome {
         h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
-    if (xhr && params.get("format").is_none()) || varies_on_accept(parts, &params) {
+    if varies_on_accept(parts, params) {
         h.insert(header::VARY, HeaderValue::from_static("Accept"));
     }
     // `HostUrl.context_hosts`: the default host
@@ -404,6 +409,9 @@ async fn help_links_for(ctx: Ctx, parts: &Parts) -> Outcome {
 /// ActionDispatch's `should_apply_vary_header?` on a non-XHR: no `format`
 /// param, and an Accept header that isn't a browser's (`*/*` in a list).
 fn varies_on_accept(parts: &Parts, params: &Params) -> bool {
+    if parts.headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest")) {
+        return params.get("format").is_none();
+    }
     let accept = parts.headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let browser_like = |a: &str| {
         let squeezed: String = a.chars().filter(|c| !c.is_whitespace()).collect();
@@ -522,6 +530,33 @@ pub(crate) fn default_help_links(ada: bool, feedback: bool) -> Vec<Map<String, V
     all
 }
 
+fn help_link_index_error(value: &YamlVal) -> Fallback {
+    match value {
+        YamlVal::Array(_) => Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()),
+        YamlVal::Str(_) => Fallback::raised("TypeError", "no implicit conversion of Symbol into String".into()),
+        _ => match yaml_to_json(value) {
+            Ok(v) => no_method("[]", &v),
+            Err(e) => e,
+        },
+    }
+}
+
+/// Help link entries and JWT claims are ordinary Ruby objects, not
+/// ActionController::Parameters.
+fn no_method(method: &str, value: &Value) -> Fallback {
+    let receiver = match value {
+        Value::Null => "nil",
+        Value::Bool(true) => "true",
+        Value::Bool(false) => "false",
+        Value::String(_) => "an instance of String",
+        Value::Number(n) if n.is_f64() => "an instance of Float",
+        Value::Number(_) => "an instance of Integer",
+        Value::Array(_) => "an instance of Array",
+        Value::Object(_) => "an instance of Hash",
+    };
+    Fallback::raised("NoMethodError", format!("undefined method '{method}' for {receiver}"))
+}
+
 /// `Account#help_links` + `InfoController#help_links` role filtering when
 /// `custom_help_links` or `new_custom_help_links` is set in `accounts.settings`.
 fn build_custom_help_links(
@@ -557,7 +592,7 @@ pub(crate) fn account_help_links(
         Some(raw) => match crate::api::raised::yaml(raw)? {
             YamlVal::Nil => Vec::new(),
             YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => p,
-            _ => return Err(Fallback("custom help links yaml")),
+            v => return Err(help_link_index_error(&v)),
         },
     };
     let get = |name: &str| pairs.iter().find(|(k, _)| yaml_key(k) == Some(name)).map(|(_, v)| v);
@@ -571,7 +606,7 @@ pub(crate) fn account_help_links(
             let mut mapped = Vec::new();
             for item in arr {
                 let Value::Object(mut m) = yaml_to_json(item)? else {
-                    return Err(Fallback("custom help links entry"));
+                    return Err(help_link_index_error(item));
                 };
                 if is_ruby_blank(m.get("type")) {
                     m.insert("type".into(), json!("custom"));
@@ -611,7 +646,9 @@ pub(crate) fn account_help_links(
             }
             Some(mapped)
         }
-        _ => return Err(Fallback("custom help links type")),
+        Some(YamlVal::Hash(_) | YamlVal::HashWithIndifferentAccess(_)) =>
+            return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
+        Some(v) => return Err(no_method("each", &yaml_to_json(v)?)),
     };
 
     let mut result = if new_custom {
@@ -647,8 +684,7 @@ pub async fn favicon(State(app): State<AppState>, req: Request) -> Response {
         std::fs::read(format!("{root}/public/favicon.ico")).ok()
     });
     let Some(bytes) = bytes.as_ref() else {
-        let (parts, body) = req.into_parts();
-        return proxy::forward_parts(&app, parts, body, "no public/favicon.ico").await;
+        return no_route(app, req, false, false).await;
     };
     let mut res = (StatusCode::OK, bytes.clone()).into_response();
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/vnd.microsoft.icon"));
@@ -669,7 +705,7 @@ pub async fn error_reports_web_create(State(app): State<AppState>, req: Request)
 async fn error_reports_post(app: AppState, req: Request, is_api: bool) -> Response {
     let (parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, 1 << 20).await else {
-        return proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let outcome = match Ctx::build(&app, &parts).await {
         Ok(ctx) => create_error_report(ctx, &parts, &bytes, is_api).await,
@@ -707,6 +743,8 @@ async fn error_reports_get(app: AppState, show_id: Option<String>, req: Request)
     let headers = req.headers().clone();
 
     if wants_json {
+        let parts = req.into_parts();
+        let req = Request::from_parts(parts.0.clone(), parts.1);
         let req_headers = req.headers().clone();
         let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
         return api::serve(app, req, move |call| async move {
@@ -735,8 +773,16 @@ async fn error_reports_get(app: AppState, show_id: Option<String>, req: Request)
                 crate::routes::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
                 return Ok(res);
             }
-            // Site admin requesting JSON on index/show falls through to HTML 404 or view rendering
-            Err(Fallback("errors json for site admin"))
+            // Implicit rendering on index raises UnknownFormat. Show
+            // first looks up the report, then explicitly renders :index.
+            let Some(raw) = show_id else { return Err(Fallback::UNKNOWN_FORMAT) };
+            let at = ErrorAt::default();
+            let Some(id) = api::find::find_id(&raw)? else { return Err(Fallback::not_found_at(at)) };
+            if canvas_db::misc_rows::find_error_report(call.ctx.app.db.default_pool(), id).await?.is_none() {
+                return Err(Fallback::not_found_at(at));
+            }
+            let mut req = page::Req::from_parts(call.ctx, &parts.0);
+            page::error_pages::render_missing_template_at(&mut req, &req_headers, at).await
         })
         .await;
     }
@@ -1050,10 +1096,40 @@ fn truncate_ruby(s: &str, max: usize, omission: &str) -> String {
     out
 }
 
+/// CaptchaValidation#validate_captcha uses the credential, not the
+/// unrelated captcha_type setting. The caller skips authenticated users.
+async fn captcha_errors(ctx: &Ctx, parts: &Parts, params: &Params) -> Result<Option<Value>, Fallback> {
+    let root = std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
+    if root.join("config/credentials.yml.enc").exists() || crate::inst_access::vault_over_http(&root, ctx.app.test_mode) {
+        return Err(Fallback("reCAPTCHA keys in encrypted credentials or HTTP Vault"));
+    }
+    let Some(keys) = crate::inst_access::credentials_section("recaptcha_keys", ctx.app.test_mode) else {
+        return Ok(None);
+    };
+    let Some(key) = keys["server_key"].as_str().filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let response = crate::canvas_http::faraday_post_form(
+        "https://www.google.com/recaptcha/api/siteverify",
+        &[("secret", key), ("response", params.get("g-recaptcha-response").unwrap_or(""))],
+    ).await;
+    let Some(response) = response.ok().filter(|res| res.status == 200) else {
+        return Err(Fallback::raised("RuntimeError", "Failed to connect to captcha service".into()));
+    };
+    let data: Value = serde_json::from_slice(&response.body)
+        .map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?;
+    if data["success"] != true {
+        return Ok(data.get("error-codes").filter(|v| !v.is_null()).cloned());
+    }
+    let host = parts.headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    let host = host.parse::<axum::http::uri::Authority>().ok();
+    Ok((data["hostname"].as_str() != host.as_ref().map(|h| h.host())).then(|| json!(["invalid-hostname"])))
+}
+
 async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8], is_api: bool) -> Outcome {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
     if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
-        return Err(Fallback("check_pending_otp"));
+        return super::auth::otp::pending_otp(&ctx, parts).await;
     }
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
@@ -1067,30 +1143,39 @@ async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8], is_api: bool)
         } else if ct.starts_with("application/json") {
             match serde_json::from_slice(body) {
                 Ok(serde_json::Value::Object(map)) => params = params.with_json(map),
-                _ => return Err(Fallback("JSON body that isn't an object")),
+                Ok(other) => params = params.with_json(Map::from_iter([("_json".into(), other)])),
+                Err(_) => return Err(Fallback::PARAMETER_MISSING),
             }
-        } else {
-            return Err(Fallback("non-form request body"));
+        } else if ct.starts_with("multipart/form-data") {
+            params = params.with_multipart(ct, body).ok_or(Fallback::PARAMETER_MISSING)?;
+        } else if ct.is_empty() {
+            params = params.with_form(body);
         }
     }
     if params.malformed() {
-        return Err(Fallback("param shape Rack refuses"));
+        return Err(Fallback::PARAMETER_MISSING);
+    }
+    if ctx.login.is_none() && let Some(errors) = captcha_errors(&ctx, parts, &params).await? {
+        if wants_json {
+            return Ok(Encoding::default().render(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
+        }
+        if !page::html_format(parts) { return Err(Fallback::UNKNOWN_FORMAT); }
+        let req = page::Req::from_parts(ctx, parts);
+        let origin = req.base_url();
+        let loc = crate::redirect::back_or(&parts.headers, &origin, format!("{origin}/")).unwrap_or_else(|| format!("{origin}/"));
+        let key = &req.ctx.app.cookie_key;
+        let now = req.ctx.clock.now().timestamp();
+        let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now, req.ctx.session_expire_after);
+        sess.flash_keep_set("error", "Try again");
+        let mut res = crate::redirect::found(&loc);
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+        return Ok(res);
     }
     let pool = ctx.app.db.default_pool();
-    // Check captcha settings
-    if canvas_db::settings::get(pool, "captcha_type").await?.is_some_and(|v| !v.trim().is_empty()) {
-        return Err(Fallback("captcha validation"));
-    }
     let error_map = match params.value("error") {
         Some(Param::Hash(m)) => m.clone(),
-        None | Some(Param::Null | Param::Bool(false)) => Default::default(),
-        Some(other) if is_api => {
-            return Err(Fallback::raised(
-                "NoMethodError",
-                format!("undefined method 'to_unsafe_h' for {}", api::raised::receiver(other)),
-            ));
-        }
-        Some(_) => return Err(Fallback("error param not a hash")),
+        None | Some(Param::Null) => Default::default(),
+        Some(other) => return Err(Fallback::no_method_on("to_unsafe_h", other)),
     };
     // Honeypot field
     if error_map.get("username").and_then(Param::text).is_some_and(|s| !s.trim().is_empty()) {
@@ -1102,7 +1187,9 @@ async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8], is_api: bool)
             rc.forget_session_id();
         }
         let mut res = StatusCode::BAD_REQUEST.into_response();
-        if !is_api {
+        if is_api {
+            res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        } else {
             res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
             res = crate::routes::auth::login_redirect::cache_buster(xhr, res);
         }
@@ -1363,11 +1450,7 @@ fn build_error_report_http_env(parts: &Parts, body: &[u8], is_api: bool) -> Stri
     data.push((s("path_parameters"), s(path_params)));
     data.push((s("query_parameters"), YamlVal::Str(crate::api::error_report::inspect_form(query.as_bytes()))));
     let ct = header("content-type").unwrap_or_default();
-    let req_params = if ct.starts_with("application/x-www-form-urlencoded") {
-        crate::api::error_report::inspect_form(body)
-    } else {
-        "{}".into()
-    };
+    let req_params = crate::api::error_report::inspect_body(Some(&ct), body).unwrap_or_else(|| "{}".into());
     data.push((s("request_parameters"), YamlVal::Str(req_params.chars().take(65_535).collect())));
     yaml::encode(&YamlVal::Hash(data))
 }
@@ -1388,6 +1471,9 @@ pub async fn horizon_validate_course(
     let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
     api::serve(app, req, move |call| async move {
         let Some(login) = &call.ctx.login else {
+            if !super::misc::has_session_cookie(&req_headers) && let Some(rc) = &rc {
+                rc.forget_session_id();
+            }
             return Err(Fallback::LOGIN_REQUIRED);
         };
         if login.pseudonym.is_none() {
@@ -1408,7 +1494,7 @@ pub async fn horizon_validate_course(
         )
         .await?;
         let Some(course) = facts.courses.get(&CourseId(cid)) else {
-            return Err(Fallback("course facts"));
+            return Err(not_found());
         };
         let env = Env {
             pool,
@@ -1434,10 +1520,41 @@ pub async fn horizon_validate_course(
             }
             return Err(Fallback::unauthorized_at(ErrorAt::new("Course", cid, None)));
         }
-        if chrome_counts::horizon_has_entities(pool, cid).await? {
-            return Err(Fallback("horizon course entities"));
+        let data = canvas_db::courses_rows::horizon_validation_data(pool, cid).await.map_err(api::raised::db_err)?;
+        use canvas_db::undelete_rows::{RecordKind, model_records};
+        let issues = super::courses::validation_errors(cid, &data, |_, id, name, link, attrs| {
+            (id, name.map(str::to_owned), link, attrs.into_iter().map(|(k, m)| (k.to_owned(), m)).collect::<Vec<_>>())
+        });
+        let zone = crate::time_parse::request_zone(&call.ctx).await?;
+        let mut errors = Map::new();
+        for (key, entries) in issues {
+            let (kind, model) = match key {
+                "assignments" => (RecordKind::Assignment, "assignment"),
+                "groups" => (RecordKind::Group, "group"),
+                "discussions" => (RecordKind::DiscussionTopic, "discussion_topic"),
+                "quizzes" => (RecordKind::Quiz, "quiz"),
+                "collaborations" => (RecordKind::Collaboration, "collaboration"),
+                "outcomes" => (RecordKind::LearningOutcome, "learning_outcome"),
+                _ => unreachable!("Horizon validation entity"),
+            };
+            let ids = entries.iter().map(|e| e.0).collect::<Vec<_>>();
+            let mut rows = model_records(pool, kind, "Course", cid, &ids).await?
+                .into_iter().collect::<std::collections::HashMap<_, _>>();
+            let mut values = Vec::with_capacity(entries.len());
+            for (id, name, link, attrs) in entries {
+                let Some(raw) = rows.remove(&id) else { continue };
+                let row = super::pages::json::stored_json(&raw)?;
+                let base = json!({(model): super::context_pages::model_json(kind, row, &zone)?});
+                let mut details = Map::new();
+                for (attribute, message) in attrs {
+                    let detail = json!({"base": base, "attribute": attribute, "type": message, "raw_type": message, "options": {}});
+                    details.entry(attribute).or_insert_with(|| json!([])).as_array_mut().unwrap().push(detail);
+                }
+                values.push(json!({ "id": id, "name": name, "link": link, "errors": details }));
+            }
+            errors.insert(key.to_owned(), Value::Array(values));
         }
-        let mut res = call.json(json!({ "errors": {} }));
+        let mut res = call.json(json!({ "errors": errors }));
         super::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
         Ok(res)
     })
@@ -1449,30 +1566,6 @@ pub async fn horizon_validate_course(
 /// requests (including `fetch` with `Accept: */*`) get the 404 layout page.
 pub async fn api_session_not_found(State(app): State<AppState>, req: Request) -> Response {
     routing_not_found(app, req).await
-}
-
-/// A route Rails doesn't have: its `ExceptionsApp` renders the 404 page,
-/// for `Accept: application/json` too. An XHR or a request with a token is
-/// left to Rails.
-/// A `Bearer` token that is not a JWE and hashes to no access token.
-async fn unknown_bearer(app: &AppState, headers: &axum::http::HeaderMap) -> Result<bool, canvas_db::Error> {
-    let Some(token) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .filter(|t| !t.is_empty())
-    else {
-        return Ok(false);
-    };
-    if token.matches('.').count() == 4 {
-        return Ok(false);
-    }
-    let hashes: Vec<String> =
-        app.encryption_keys.iter().map(|k| crate::routes::lti::crypto::hmac_sha1_hex(token, k)).collect();
-    if hashes.is_empty() {
-        return Ok(false);
-    }
-    Ok(!canvas_db::bearer_tokens::any_with_crypted_token(app.db.default_pool(), &hashes).await?)
 }
 
 pub(crate) async fn routing_not_found_route(State(app): State<AppState>, req: Request) -> Response {
@@ -1498,25 +1591,22 @@ async fn no_route(app: AppState, req: Request, action_missing: bool, legacy_math
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
-    // a token is checked (401) before the page renders here, but Rails'
-    // router 404s first
-    if xhr {
-        return crate::proxy::forward(State(app), req).await;
-    }
-    let mut req = req;
-    if req.headers().contains_key(header::AUTHORIZATION) {
-        // `rescue_action_dispatch_exception` renders the logged-out page for a
-        // Bearer token no `access_tokens` row hashes to (an LTI 2 tool's JWT);
-        // a real token, or a services JWE, goes to Rails
-        let unknown = match unknown_bearer(&app, req.headers()).await {
-            Ok(u) => u,
-            Err(_) => false,
-        };
-        if !unknown {
-            return crate::proxy::forward(State(app), req).await;
+    if xhr || req.headers().get(header::ACCEPT).is_some_and(|v| v.as_bytes().starts_with(b"text/plain")) {
+        let mut res = routing_error_json();
+        if xhr {
+            res.headers_mut().remove(header::CACHE_CONTROL);
+            res.extensions_mut().insert(crate::conditional::OutsideEtag);
+        } else {
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
         }
-        req.headers_mut().remove(header::AUTHORIZATION);
+        return res;
     }
+    // ExceptionsApp dispatches ApplicationController with PATH_INFO
+    // changed to /404. It never calls load_pseudonym_from_access_token
+    // or load_pseudonym_from_jwt on that non-API path.
+    let mut req = req;
+    req.headers_mut().remove(header::AUTHORIZATION);
     // The router raises before any controller runs and renders the HTML
     // page for any Accept, so render it as a GET for HTML. A non-GET moves
     // to a sub-path no route has, so a fallback proxies a 404 too (the GET
@@ -1547,7 +1637,12 @@ async fn no_route(app: AppState, req: Request, action_missing: bool, legacy_math
     if !keep_accept {
         parts.headers.insert(header::ACCEPT, HeaderValue::from_static("text/html"));
     }
-    not_found_page(app, Request::from_parts(parts, axum::body::Body::empty()), sentry_boot, legacy_math).await
+    let mut res = not_found_page(app, Request::from_parts(parts, Body::empty()), sentry_boot, legacy_math).await;
+    if !action_missing {
+        res.headers_mut().remove(header::SET_COOKIE);
+        res.extensions_mut().insert(proxy::RoutingError);
+    }
+    res
 }
 
 /// Rails' answer for a path no route matches (`ActionController::RoutingError`
@@ -1567,25 +1662,29 @@ async fn routing_not_found(app: AppState, req: Request) -> Response {
         && !accept.contains("text/html")
         && !accept.contains("*/*");
     if is_xhr || explicit_json {
-        let mut res = (
-            StatusCode::NOT_FOUND,
-            serde_json::to_string(&json!({
-                "errors": { "base": "Unexpected error, ID: unknown" },
-                "status": "404 Not Found",
-            }))
-            .expect("json"),
-        )
-            .into_response();
-        let h = res.headers_mut();
-        h.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json; charset=utf-8"),
-        );
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        h.insert(header::VARY, HeaderValue::from_static("Accept"));
-        return res;
+        return routing_error_json();
     }
     not_found_page(app, req, true, false).await
+}
+
+fn routing_error_json() -> Response {
+    let mut res = (
+        StatusCode::NOT_FOUND,
+        serde_json::to_string(&json!({
+            "errors": { "base": "Unexpected error, ID: unknown" },
+            "status": "404 Not Found",
+        }))
+        .expect("json"),
+    )
+        .into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::VARY, HeaderValue::from_static("Accept"));
+    res
 }
 
 /// `shared/errors/404_message` in the layout, status 404.
@@ -1882,7 +1981,11 @@ async fn refresh_for_user(
     }
     // `past_refresh_window?(payload[:exp])`
     let Some(exp) = payload.get("exp").and_then(Value::as_f64) else {
-        return Err(Fallback("jwts refresh exp that isn't a number"));
+        return Err(match payload.get("exp") {
+            Some(Value::String(_)) => Fallback::raised("TypeError", "no implicit conversion of Integer into String".into()),
+            Some(Value::Array(_)) => Fallback::raised("TypeError", "no implicit conversion of Integer into Array".into()),
+            v => no_method("+", v.unwrap_or(&Value::Null)),
+        });
     };
     if exp + 21600.0 <= now as f64 {
         return Ok(Refreshed::Invalid);
@@ -1892,19 +1995,23 @@ async fn refresh_for_user(
         None => None,
         Some(Value::String(t)) if matches!(t.as_str(), "Course" | "Group" | "Account" | "User") => {
             let id = match payload.get("context_id") {
-                Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse::<i64>().ok(),
+                Some(Value::String(s)) => api::find::find_id(s)?,
                 Some(Value::Number(n)) => n.as_i64(),
                 _ => None,
             };
-            let Some(id) = id.filter(|&i| i < canvas_core::id::IDS_PER_SHARD) else {
-                return Err(Fallback("jwts refresh context_id that isn't a local id"));
-            };
+            let Some(id) = id else { return Ok(Refreshed::NotFound) };
+            let gid = canvas_core::id::GlobalId(id);
+            if gid.shard() != 0 && id - gid.local() != base {
+                return Ok(Refreshed::NotFound);
+            }
+            let id = gid.local();
             if !canvas_db::user_content_store::context_exists(pool, t, id).await.map_err(api::raised::db_err)? {
                 return Ok(Refreshed::NotFound);
             }
             Some((t.clone(), id))
         }
-        Some(_) => return Err(Fallback("jwts refresh context_type")),
+        Some(Value::String(name)) => return Err(Fallback::raised("NameError", format!("uninitialized constant {name}"))),
+        Some(value) => return Err(no_method("constantize", value)),
     };
     // `for_user(domain, user, real_user:, workflows: payload[:workflows], context:, symmetric: true)`
     let me = who.user;
@@ -1918,7 +2025,12 @@ async fn refresh_for_user(
     }
     if let Some(workflows) = payload.get("workflows").filter(|v| present(v)) {
         let Value::Array(labels) = workflows else {
-            return Err(Fallback("jwts refresh workflows that aren't an array"));
+            // Hash#inject yields [key, value] pairs to JWTWorkflow.get.
+            return Err(if workflows.is_object() {
+                no_method("to_sym", &Value::Array(Vec::new()))
+            } else {
+                no_method("inject", workflows)
+            });
         };
         let mut state = Map::new();
         for label in labels {
@@ -1955,7 +2067,7 @@ async fn refresh_for_user(
                     }
                 }
                 Some(_) => {}
-                None => return Err(Fallback("jwts refresh workflow that isn't a string")),
+                None => return Err(no_method("to_sym", label)),
             }
         }
         claims.insert("workflows".into(), workflows.clone());
@@ -1981,7 +2093,7 @@ async fn refresh_for_user(
         return Ok(Refreshed::InvalidToken);
     };
     let Ok(encryption) = <&[u8; 32]>::try_from(encryption) else {
-        return Err(Fallback("jwts refresh encryption secret that isn't 32 bytes"));
+        return Err(Fallback::raised("ArgumentError", "key must be 32 bytes".into()));
     };
     let environment = crate::dynamic_settings::rails_env(ctx.app.test_mode);
     Ok(Refreshed::Token(sj::encode_services_jwt(&Value::Object(payload), signing, encryption, Some(&environment))))

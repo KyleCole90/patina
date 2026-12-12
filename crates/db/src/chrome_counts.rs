@@ -168,18 +168,3 @@ pub async fn course_active(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::
     .fetch_one(pool)
     .await
 }
-
-/// True if a course has any active entities `HorizonService.validate_course_contents` inspects.
-pub async fn horizon_has_entities(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state != 'deleted')
-           OR EXISTS (SELECT 1 FROM public.groups WHERE context_type = 'Course' AND context_id = $1 AND workflow_state != 'deleted')
-           OR EXISTS (SELECT 1 FROM public.discussion_topics WHERE context_type = 'Course' AND context_id = $1 AND workflow_state != 'deleted')
-           OR EXISTS (SELECT 1 FROM public.quizzes WHERE context_type = 'Course' AND context_id = $1 AND workflow_state != 'deleted')
-           OR EXISTS (SELECT 1 FROM public.collaborations WHERE context_type = 'Course' AND context_id = $1 AND workflow_state != 'deleted')
-           OR EXISTS (SELECT 1 FROM public.learning_outcome_links WHERE context_type = 'Course' AND context_id = $1 AND workflow_state != 'deleted')",
-    )
-    .bind(course_id)
-    .fetch_one(pool)
-    .await
-}
