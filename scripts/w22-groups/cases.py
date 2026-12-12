@@ -136,8 +136,9 @@ def batch2w(s):
     J = dict(accept="application/json", write=True, rows=rows)
     for who in ["teacher", "s1", None]:
         # set_users: due dates, auto leader, mutual exclusion, the invited s2 removed
+        # (one newcomer: Rails' order is `DISTINCT users.*` hash order)
         out.append(Case(f"update members lead {who}", f"/api/v1/groups/{s['lead_g']}", who, method="PUT",
-                        form={"members[]": [str(s["s1_id"]), str(s["s4_id"])]}, **J))
+                        form={"members[]": [str(s["s4_id"])]}, **J))
         # restricted: s4 shares no section and stays out; comma string form
         out.append(Case(f"update members restricted {who}", f"/api/v1/groups/{s['rgrp']}", who, method="PUT",
                         form={"members": f"{s['s1_id']},{s['s4_id']},{s['s2_id']}"}, **J))

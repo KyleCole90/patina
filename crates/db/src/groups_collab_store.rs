@@ -4023,17 +4023,22 @@ pub async fn set_group_category_sis_id(pool: &PgPool, category_id: i64, sis: &st
         .map(drop)
 }
 
-/// `course.users.where(id: user_ids)` (users with a non-deleted enrollment), ids only.
+/// `course.users.where(id: user_ids)` (users with a non-deleted enrollment), ids
+/// in the relation's own order: Rails' `SELECT DISTINCT users.*` has no
+/// `ORDER BY`, so the order is the plan's (a hash over whole rows), and
+/// `set_users` invites (and picks an auto leader) in it.
 pub async fn course_users_in_order(pool: &PgPool, course_id: i64, user_ids: &[i64]) -> Result<Vec<i64>, Error> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT users.id FROM public.users \
-         INNER JOIN public.enrollments ON enrollments.user_id = users.id \
-         WHERE enrollments.course_id = $1 AND enrollments.workflow_state <> 'deleted' AND users.id = ANY($2)",
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT DISTINCT users.* FROM public.users \
+         INNER JOIN public.enrollments ON users.id = enrollments.user_id \
+         WHERE enrollments.course_id = $1 AND (enrollments.workflow_state<>'deleted') AND users.id = ANY($2)",
     )
     .bind(course_id)
     .bind(user_ids)
     .fetch_all(pool)
-    .await
+    .await?;
+    rows.iter().map(|r| r.try_get::<i64, _>("id")).collect()
 }
 
 /// `user.upcoming_events(contexts: group)` calendar events: active `group_N` events with no
