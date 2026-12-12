@@ -94,7 +94,7 @@ pub async fn oauth2_confirm(State(app): State<AppState>, req: Request) -> Respon
     page::serve(app, req, move |r| oauth2_confirm_page(r, cookie_hdr)).await
 }
 
-fn html_escape(s: &str) -> String {
+pub(super) fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -269,11 +269,6 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     // `fix_ms_office_redirects`
     if super::login_redirect::ms_office(header_str(&parts.headers, "user-agent")) {
         return Ok(super::login_redirect::ms_office_page(&ctx));
-    }
-    // `mobile_device?`: `params[:mobile]` or `/ipod|iphone|ipad|Android/i`
-    let ua = header_str(&parts.headers, "user-agent").unwrap_or_default().to_ascii_lowercase();
-    if params.get("mobile").is_some() || ["ipod", "iphone", "ipad", "android"].iter().any(|m| ua.contains(m)) {
-        return Err(Fallback("mobile login page"));
     }
 
     let Some(root_row) = db::find_account(pool, root_id)
@@ -474,6 +469,62 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         }
         if let Some(c) = outgoing_session_cookie {
             h.append(header::SET_COOKIE, c);
+        }
+        return Ok(res);
+    }
+    // `maybe_render_mobile_login`
+    if super::mobile_login::mobile_device(&parts.headers, params.get("mobile").is_some()) {
+        if self_reg_type == Some("observer") {
+            return Err(Fallback("mobile login observer coenrollment banner"));
+        }
+        // `url_for(action: :create).merge(params.slice(:id))`
+        if params.get("id").is_some() {
+            return Err(Fallback("mobile login form with an id"));
+        }
+        let mut req = Req::from_parts(ctx, &parts);
+        req.ctx.localized = true;
+        // the layout renders no flash; the handler's own session write sweeps it
+        if let Some(sess) = req.ctx.session.as_mut() {
+            sess.flash = None;
+            sess.page_state_besides_flash = false;
+            sess.page_state_besides_flash_and_brand = false;
+        }
+        let shell = if req.ctx.login.is_some() { Shell::load(&req).await? } else { Shell::load_anonymous(&req).await? };
+        let csrf = req.ctx.csrf.protect.then(|| {
+            let mut pad = [0u8; 32];
+            let _ = getrandom::fill(&mut pad);
+            canvas_core::csrf::mask(&req.ctx.csrf.token, pad)
+        });
+        let forgot_password_url = if params.get("canvas_login").is_some_and(|v| !v.trim().is_empty()) {
+            None
+        } else {
+            account_setting_str(root_row.settings.as_deref(), "change_password_url").filter(|s| !s.is_empty())
+        };
+        // `customized_login_handle_name`: the setting, else "Login" when the
+        // first active provider is a delegated one
+        let delegated = all_aps
+            .first()
+            .and_then(|ap| ap.auth_type.as_deref())
+            .is_some_and(|t| !matches!(t, "canvas" | "ldap"));
+        let form = super::mobile_login::Form {
+            login_handle_name: login_handle_name.as_deref().unwrap_or(if delegated { "Login" } else { "Email" }),
+            unique_id: params.get("login_hint").or(params.get("pseudonym_session[unique_id]")).unwrap_or_default(),
+            forgot_password_url: forgot_password_url.as_deref(),
+            self_registration: canvas_ap.jit_provisioning,
+            csrf: csrf.as_deref(),
+        };
+        let mut res = super::mobile_login::render(&req, &shell, &form).await?;
+        match outgoing_session_cookie {
+            Some(c) => {
+                res.headers_mut().append(header::SET_COOKIE, c);
+            }
+            // the layout never loads the session: no new session id to log
+            None if req.ctx.session_cookie.is_none() => {
+                if let Some(rc) = &req.ctx.request_context {
+                    rc.forget_session_id();
+                }
+            }
+            None => {}
         }
         return Ok(res);
     }

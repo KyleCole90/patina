@@ -96,11 +96,21 @@ otp_cookie_other_ip = otp_user.otp_secret_key_remember_me_cookie(Time.now.utc, n
 root.authentication_providers.create!(auth_type: "canvas") unless root.authentication_providers.active.where(auth_type: "canvas").exists?
 user, user_p = make_user(root, "Plain User")
 
+# mob: self-registration and an external password page; mob2: a delegated provider first
+mob = Account.create!(name: "Mobile Root")
+mob.authentication_providers.create!(auth_type: "canvas", jit_provisioning: true, self_registration: "all")
+mob.settings[:change_password_url] = "https://pw.example.com/reset"
+mob.save!
+mob2 = Account.create!(name: "Mobile Root 2")
+mob2.authentication_providers.create!(auth_type: "cas", auth_base: "https://cas.example.com/cas")
+mob2.authentication_providers.create!(auth_type: "canvas")
+nonce_num_state = Canvas::Security.create_jwt({ aac_id: oidc.global_id, nonce: 5, host: "www.example.com" }, 1.year.from_now)
+nonce_blank_state = Canvas::Security.create_jwt({ aac_id: oidc.global_id, nonce: [], host: "www.example.com" }, 1.year.from_now)
 nonce_state = Canvas::Security.create_jwt({ aac_id: oidc.global_id, nonce: "seed-nonce", host: "www.example.com" }, 1.year.from_now)
 puts({
   root: root.id, user_p: user_p.id,
   sso: sso.id, sso_p: sso_p.id, cas: cas.id, oidc: oidc.id, google: google.id, microsoft: microsoft.id, clever: clever.id,
   flagged: flagged.id, fl_p: fl_p.id, fcas: fcas.id, foidc: foidc.id,
   disco: disco.id, doidc: doidc.id, disco2: disco2.id,
-  mfa: mfa.id, otp_cookie:, otp_cookie_other_ip:, gw_ip:, sa_admin_p: sa_admin_p.id, nonce_state:,
+  mfa: mfa.id, otp_cookie:, otp_cookie_other_ip:, gw_ip:, sa_admin_p: sa_admin_p.id, nonce_state:, nonce_num_state:, nonce_blank_state:, mob: mob.id, mob2: mob2.id,
 }.to_json)

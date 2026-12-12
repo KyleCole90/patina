@@ -25,6 +25,7 @@ OFFICE = {"User-Agent": "Mozilla/4.0 (compatible; ms-office; MSOffice 16)"}
 WORD = {"User-Agent": "Microsoft Office Word/16.0 (Windows NT 10.0)"}
 NOT_OFFICE = {"User-Agent": "Microsoft Office Word/sixteen"}
 IPHONE = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)"}
+ANDROID = {"User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile"}
 FILES = {"X-Canvas-Test-Host": "files.example.com"}
 
 
@@ -45,6 +46,14 @@ def ms_office(s):
         Case("ms-office /login/canvas on a root without canvas", "/login/canvas", root="disco", headers=OFFICE),
         Case("iphone /login/canvas", "/login/canvas", headers=IPHONE),
         Case("mobile=1 /login/canvas", "/login/canvas?mobile=1"),
+        Case("android /login/canvas, login_hint", "/login/canvas?login_hint=a%22b%40example.com", headers=ANDROID),
+        Case("iphone /login/canvas in the sso root", "/login/canvas", root="sso", headers=IPHONE),
+        Case("iphone /login/canvas, self-registration", "/login/canvas", root="mob", headers=IPHONE),
+        Case("iphone /login/canvas, canvas_login=1", "/login/canvas?canvas_login=1", root="mob", headers=IPHONE),
+        Case("iphone /login/canvas, delegated first", "/login/canvas", root="mob2", headers=IPHONE),
+        Case("iphone /login/canvas with a flash", "/login/canvas", headers=IPHONE, write=True,
+             pre=[Case("bad", "/login/canvas", method="POST", form={"pseudonym_session[unique_id]": "x@example.com", "pseudonym_session[password]": "nope"})]),
+        Case("iphone /login/canvas logged in", "/login/canvas", headers=IPHONE, pre=[login("plain.user@example.com")]),
     ]
     return out
 
@@ -102,6 +111,9 @@ def delegated(s):
         Case("callback nonce mismatch", lambda s: f"/login/oauth2/callback?code=c&state={s['nonce_state']}", root="sso", write=True,
              pre=[Case("n", "/login/openid_connect", root="sso")]),
         Case("callback bad state jwt", "/login/oauth2/callback?code=c&state=garbage", root="sso", write=True),
+        Case("callback numeric nonce", lambda s: f"/login/oauth2/callback?code=c&state={s['nonce_num_state']}", root="sso", write=True,
+             pre=[Case("n", "/login/openid_connect", root="sso")]),
+        Case("callback blank nonce", lambda s: f"/login/oauth2/callback?code=c&state={s['nonce_blank_state']}", root="sso", write=True),
     ]
 
 
@@ -229,4 +241,5 @@ SETS = {
 }
 SETS["gate4"] = lambda s: ms_office(s) + remember_me(s)
 SETS["gate4b"] = lambda s: delegated(s) + logout_pages(s)
-SETS["all"] = lambda s: [c for k in list(SETS) if k not in ("all", "gate4", "gate4b") for c in SETS[k](s)]
+SETS["gate4c"] = lambda s: ms_office(s) + delegated(s)
+SETS["all"] = lambda s: [c for k in list(SETS) if k not in ("all", "gate4", "gate4b", "gate4c") for c in SETS[k](s)]

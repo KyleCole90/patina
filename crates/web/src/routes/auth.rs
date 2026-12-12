@@ -20,6 +20,7 @@ mod login;
 pub(crate) use login::{LoginError, audit_login_registry, check_require_acceptance_of_terms};
 pub(crate) mod login_redirect;
 mod login_pages;
+mod mobile_login;
 mod oauth2;
 mod oidc;
 pub(crate) mod otp;

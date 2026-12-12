@@ -38,7 +38,6 @@ use crate::routes::auth::oauth2;
 use crate::routes::auth::redis_client::RedisClient;
 use crate::routes::auth::session_cookie::{
     SessionHash, SessionVal, clean_return_to, fresh_csrf_cookie, hash_get, hash_get_str,
-    marshal_hash,
 };
 use crate::routes::auth::{
     Outcome, account_setting_bool, account_setting_str, eval_policy, fmt_time, fmt_time_opt, parse_local_id,

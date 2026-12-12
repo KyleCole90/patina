@@ -30,7 +30,7 @@ use crate::routes::auth::Outcome;
 use crate::routes::auth::crypto::random_hex;
 use crate::routes::auth::redis_client::RedisClient;
 use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_str_array};
-use crate::routes::lti::crypto::{JwtError, decode_canvas_jwt, sign_jwt_hs256};
+use crate::routes::lti::crypto::{decode_canvas_jwt, sign_jwt_hs256};
 
 const LOGIN_SAVED_SESSION_KEYS: &[&str] = &[
     "return_to",
@@ -523,21 +523,24 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
     if blank(text("code")?) {
         return flash_redirect(&ctx, sess, &origin, "Missing code parameter from external authentication service");
     }
-    let jwt = match decode_canvas_jwt(state.unwrap_or_default(), now, false) {
-        Ok(j) => j,
-        Err(JwtError::TokenExpired) => {
-            return flash_redirect(&ctx, sess, &origin, "It took too long to login. Please try again");
-        }
-        Err(_) => return Err(Fallback("oidc invalid state jwt")),
+    // `rescue Canvas::Security::TokenExpired`, an alias of
+    // `AuthenticationError`: an invalid token is answered as an expired one
+    let Ok(jwt) = decode_canvas_jwt(state.unwrap_or_default(), now, false) else {
+        return flash_redirect(&ctx, sess, &origin, "It took too long to login. Please try again");
     };
-    let nonce = match jwt.get("nonce") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(_) => return Err(Fallback("oidc non-string nonce")),
+    let nonce = jwt.get("nonce").unwrap_or(&Value::Null);
+    let blank = match nonce {
+        Value::Null | Value::Bool(false) => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        Value::Bool(true) | Value::Number(_) => false,
     };
-    let Some(nonce) = nonce.filter(|n| !n.trim().is_empty()) else {
+    if blank {
         return flash_redirect(&ctx, sess, &origin, "Missing nonce from external authentication service");
-    };
+    }
+    // a stored nonce is a string: any other claim is never found
+    let nonce = nonce.as_str();
     // `pop_nonce`; a miss raises `InvalidAuthenticityToken`
     let mut nonces: Vec<String> = match sess.get("oauth2_nonce") {
         None | Some(SessionVal::Nil) => return Err(Fallback("CSRF token")),
@@ -550,7 +553,7 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
         }
         Some(v) => vec![v.as_str().ok_or(Fallback("oidc stored nonce shape"))?],
     };
-    let Some(found) = nonces.iter().position(|n| n == nonce) else {
+    let Some(found) = nonces.iter().position(|n| Some(n.as_str()) == nonce) else {
         // an empty list is deleted before the raise: a session write
         if nonces.is_empty() {
             return Err(Fallback("oidc nonce mismatch"));
