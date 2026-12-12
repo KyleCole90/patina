@@ -28,6 +28,15 @@ pub fn validate_url_any_scheme(raw: &str) -> Checked {
     check(raw, false)
 }
 
+/// `CanvasHttp.validate_url(raw)[1].host`; `None` where it raises or the
+/// port doesn't model the value.
+pub fn validated_host(raw: &str) -> Option<String> {
+    match validate_url(raw) {
+        Checked::Valid(v) => split(&v).and_then(|u| u.host).map(str::to_string),
+        _ => None,
+    }
+}
+
 fn check(raw: &str, http_only: bool) -> Checked {
     let allowed = |scheme: &str, host: Option<&str>| {
         (!http_only || matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https"))

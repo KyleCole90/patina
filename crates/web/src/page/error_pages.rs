@@ -248,6 +248,7 @@ async fn raised_page(
     let parts2 = parts.clone();
     let request_parameters =
         crate::api::error_report::inspect_body(h("content-type").as_deref(), &body).unwrap_or_else(|| "{}".into());
+    let before_format = error_at.is_some_and(|a| a.before_format);
     crate::page::serve_exception_page(app, parts, body, move |mut req| async move {
         // a registered path extension (`.atom`) decides the format before Accept
         let json_request = !req.html_format || request_format(&req).is_some_and(|f| !f.is_empty() && f != "html");
@@ -339,7 +340,7 @@ async fn raised_page(
         }
         let mut res = crate::page::render(&req, &shell, page).await?;
         *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-        if json_request {
+        if json_request && !before_format {
             // the HTML template keeps the request's JSON content type
             res.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json; charset=utf-8"));
         }
@@ -826,6 +827,9 @@ pub struct ErrorAt {
     /// The controller's `use_new_math_equation_handling?` is false
     /// (`question_banks`, `eportfolio_entries`, `quizzes/quizzes#edit`).
     pub legacy_math: bool,
+    /// The raise came inside `respond_to` before it picked `format.json`, so
+    /// the 500 page keeps `formats: [:html]`'s `text/html`.
+    pub before_format: bool,
 }
 
 /// A controller's `add_crumb { named_context_url(@context, ...) }`: its

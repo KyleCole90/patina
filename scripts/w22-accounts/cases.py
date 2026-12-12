@@ -245,5 +245,46 @@ def sub_search(s):
     ]
 
 
-SETS = {"sub_search": sub_search, "sub_create": sub_create, "confirm": confirm, "horizon": horizon, "feeds": feeds, "users_term": users_term, "csp": csp, "progress": progress, "flags": flags,
+
+def web_update(s):
+    """accounts#update: turnitin host and secret, integration keys, dashboards."""
+    sub, root = s["sub"], s["root"]
+    j = "application/json"
+
+    def put(name, acct, form, who="admin", accept=HTML):
+        return Case(name, f"/accounts/{acct}", who=who, method="PUT", form=form, accept=accept, write=True)
+
+    def put_json(name, acct, body, who="admin"):
+        return Case(name, f"/accounts/{acct}", who=who, method="PUT", json_body=body, accept=j, write=True)
+
+    return [
+        put("host https url", sub, {"account[turnitin_host]": "https://API.Turnitin.com/x?y=1"}),
+        put("host bare", sub, {"account[turnitin_host]": " api.turnitinuk.com "}),
+        put("host scheme-relative port", sub, {"account[turnitin_host]": "//h.example.com:0080/p"}),
+        put("host ipv6", sub, {"account[turnitin_host]": "http://[::1]:3000/"}),
+        put("host blank", sub, {"account[turnitin_host]": "  "}),
+        put("host ftp invalid", sub, {"account[turnitin_host]": "ftp://x.example.com"}),
+        put("host opaque invalid", sub, {"account[turnitin_host]": "http:opaque"}),
+        put_json("host json", root, {"account": {"turnitin_host": "sandbox.turnitin.com"}}),
+        put_json("host json false", root, {"account": {"turnitin_host": False}}),
+        put_json("host json number", root, {"account": {"turnitin_host": 5}}),
+        put_json("host json hash", root, {"account": {"turnitin_host": {"a": "b"}}}),
+        put("secret set", sub, {"account[turnitin_shared_secret]": "s3cret pass"}),
+        put("secret blank", sub, {"account[turnitin_shared_secret]": " "}),
+        put_json("secret json", root, {"account": {"turnitin_shared_secret": "abc", "turnitin_account_id": "77"}}),
+        put_json("secret json hash", root, {"account": {"turnitin_shared_secret": {"a": 1}}}),
+        put_json("secret json number", root, {"account": {"turnitin_shared_secret": 42}}),
+        put("integration keys hash", sub, {"account[external_integration_keys][foo]": "bar"}),
+        put("integration keys string", sub, {"account[external_integration_keys]": "bar"}),
+        put("force dashboards", root, {"account[settings][force_default_dashboard_view]": "1",
+                                       "account[settings][default_dashboard_view]": "cards"}),
+        put("force dashboards off", root, {"account[settings][force_default_dashboard_view]": "0"}),
+        put_json("force dashboards json", sub, {"account": {"settings": {"force_default_dashboard_view": True}}}),
+        put_json("json no account sub", sub, {"x": 1}),
+        put_json("json no account root", root, {"x": 1}),
+        put("teacher host", sub, {"account[turnitin_host]": "api.turnitin.com"}, who="teacher"),
+        put("logged out secret", sub, {"account[turnitin_shared_secret]": "x"}, who=None),
+    ]
+
+SETS = {"web_update": web_update, "sub_search": sub_search, "sub_create": sub_create, "confirm": confirm, "horizon": horizon, "feeds": feeds, "users_term": users_term, "csp": csp, "progress": progress, "flags": flags,
         "accounts_api": accounts_api, "branding": branding}

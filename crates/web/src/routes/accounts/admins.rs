@@ -462,11 +462,8 @@ async fn create_action(call: Call, raw_account: String, lang: Option<String>) ->
     if !can_manage {
         return Ok(unauthorized(&call));
     }
-    // a role no scoped user holds isn't in the facts yet
+    // a role no scoped user holds isn't in the facts yet (the row exists, so this loads it)
     canvas_policy::load::load_roles(pool, &mut perm.facts, &[RoleId(role.id)]).await?;
-    if !perm.facts.roles.contains_key(&RoleId(role.id)) {
-        return Err(Fallback("admins#create role not in policy facts"));
-    }
     let plugins = rdb::enabled_plugins(pool).await?;
     let allowed = perm
         .ask(|p| {
@@ -616,11 +613,8 @@ async fn destroy_action(
     if !can_manage {
         return Ok(unauthorized(&call));
     }
-    // a role no scoped user holds isn't in the facts yet
+    // a role no scoped user holds isn't in the facts yet (the row exists, so this loads it)
     canvas_policy::load::load_roles(pool, &mut perm.facts, &[RoleId(admin.role_id)]).await?;
-    if !perm.facts.roles.contains_key(&RoleId(admin.role_id)) {
-        return Err(Fallback("admins#destroy role not in policy facts"));
-    }
     let plugins = rdb::enabled_plugins(pool).await?;
     let allowed = perm
         .ask(|p| {
@@ -711,9 +705,6 @@ async fn remove_account_user_action(
         return Ok(unauthorized(&call));
     }
     canvas_policy::load::load_roles(pool, &mut perm.facts, &[RoleId(admin.role_id)]).await?;
-    if !perm.facts.roles.contains_key(&RoleId(admin.role_id)) {
-        return Err(Fallback("remove_account_user role not in policy facts"));
-    }
     let plugins = rdb::enabled_plugins(pool).await?;
     let allowed = perm
         .ask(|p| {
@@ -881,9 +872,6 @@ async fn web_add_account_user_action(call: Call, raw_account: String, lang: Opti
 
     // every fallback runs before `UserList#users` saves a new user
     canvas_policy::load::load_roles(pool, &mut perm.facts, &[RoleId(role.id)]).await?;
-    if !perm.facts.roles.contains_key(&RoleId(role.id)) {
-        return Err(Fallback("add_account_user role not in policy facts"));
-    }
     let chain_ids: Vec<i64> = adb::account_chain(pool, account.id).await?.into_iter().map(|a| a.id).collect();
     if !role.is_built_in()
         && (!role.is_account_role() || !role.account_id.is_some_and(|aid| chain_ids.contains(&aid)))

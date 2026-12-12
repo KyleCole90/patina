@@ -1242,6 +1242,8 @@ pub async fn update_account_web_row(
     turnitin_pledge: Option<&str>,
     turnitin_originality: Option<&str>,
     stuck_sis_fields: Option<&str>,
+    // `turnitin_shared_secret=`: `(crypted, salt)`, kept when `None`
+    turnitin_secret: Option<(&str, &str)>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -1266,6 +1268,8 @@ pub async fn update_account_web_row(
              turnitin_pledge = $19,
              turnitin_originality = $20,
              stuck_sis_fields = $21,
+             turnitin_crypted_secret = COALESCE($23, turnitin_crypted_secret),
+             turnitin_salt = COALESCE($24, turnitin_salt),
              -- ActiveRecord skips the save (and the timestamp) when nothing changed
              updated_at = CASE WHEN (name, sis_source_id, default_time_zone, default_locale, storage_quota,
                  default_storage_quota, default_user_storage_quota, default_group_storage_quota,
@@ -1273,7 +1277,7 @@ pub async fn update_account_web_row(
                  brand_config_md5, turnitin_account_id, turnitin_host, turnitin_comments,
                  turnitin_pledge, turnitin_originality, stuck_sis_fields)
                IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                 $17, $18, $19, $20, $21)
+                 $17, $18, $19, $20, $21) OR $23 IS NOT NULL
                THEN $22 ELSE updated_at END
          WHERE id = $1",
     )
@@ -1299,6 +1303,8 @@ pub async fn update_account_web_row(
     .bind(turnitin_originality)
     .bind(stuck_sis_fields)
     .bind(now)
+    .bind(turnitin_secret.map(|t| t.0))
+    .bind(turnitin_secret.map(|t| t.1))
     .execute(pool)
     .await?;
     Ok(())

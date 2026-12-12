@@ -190,6 +190,8 @@ def norm(b):
     b = re.sub(SEED_DAY + r'[T ][0-9:.]+Z?', 'SEEDTIME', b)
     b = re.sub(r'Unexpected error, ID: \d+', 'Unexpected error, ID: N', b)
     b = re.sub(r'"error_report_id":\s*\d+', '"error_report_id":N', b)
+    # `encrypt_password`'s random IV (the DB diff masks the columns too)
+    b = re.sub(r'"(turnitin_crypted_secret|turnitin_salt)":"[A-Za-z0-9+/=\\n]+"', r'"\1":"ENC"', b)
     b = re.sub(r'"lti_id":"[0-9a-f-]{36}"', '"lti_id":"UUID"', b)
     # random per run: `lti_context_id` and the `secure_params` JWT carrying it
     b = re.sub(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', 'UUID', b)
@@ -259,7 +261,9 @@ MASK = {"request_context_id", "backtrace", "uuid", "pid", "hostname", "request_i
         "crypted_password", "password_salt", "persistence_token", "single_access_token", "perishable_token",
         "confirmation_code", "code", "lti_id", "anonymous_id",
         # `"#{uuid}:canvas-lms"`, from the random uuid
-        "lti_guid"}
+        "lti_guid",
+        # `encrypt_password` uses a random IV (decrypted and compared separately)
+        "turnitin_crypted_secret", "turnitin_salt"}
 
 # (table, column) Rails writes from the wall clock, not the frozen test clock
 # (`UserAccountAssociation` upserts use the database's now()), so two Rails

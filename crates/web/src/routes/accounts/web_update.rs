@@ -394,7 +394,7 @@ async fn web_update_action(
     // a nil `params[:account]`: `[:terms_of_service]` on a root, else `.delete`
     let Some(Param::Hash(orig_acct_map)) = call.params.value("account") else {
         crate::after_write::note_context("Account", account.id);
-        crate::after_write::note_error_at(ErrorAt::new("Account", account.id, None));
+        crate::after_write::note_error_at(ErrorAt { before_format: true, ..ErrorAt::new("Account", account.id, None) });
         return Err(Fallback::nil_method(if account.is_root() { "[]" } else { "delete" }));
     };
 
@@ -412,25 +412,38 @@ async fn web_update_action(
     if acct_params.contains_key("parent_account") {
         return Err(Fallback("accounts#update parent_account"));
     }
-    if let Some(p) = acct_params.get("turnitin_shared_secret") {
-        if p.text().is_some_and(|s| !s.trim().is_empty()) {
-            return Err(Fallback("accounts#update turnitin_shared_secret"));
+    // `turnitin_shared_secret=`: skipped when blank, else encrypted
+    let turnitin_secret = match acct_params.get("turnitin_shared_secret") {
+        // `permit` drops lists and hashes
+        None | Some(Param::List(_) | Param::Hash(_) | Param::Bool(false)) => None,
+        Some(p) if p.blank() => None,
+        Some(Param::Str(secret)) => {
+            let mut iv = [0u8; 16];
+            getrandom::fill(&mut iv).expect("OS randomness");
+            Some(canvas_core::security::encrypt_password(
+                secret,
+                "instructure_turnitin_secret_shared",
+                call.ctx.app.encryption_keys.current(),
+                iv,
+            ))
         }
-    }
+        // `cipher.update(42)` raises TypeError
+        Some(_) => return Err(Fallback("accounts#update non-string turnitin_shared_secret")),
+    };
     if let Some(p) = acct_params.get("external_integration_keys") {
         match p {
-            Param::Null => {}
-            Param::Hash(h) if h.is_empty() => {}
-            _ => return Err(Fallback("accounts#update external_integration_keys")),
+            // `process_external_integration_keys`: no key type is registered,
+            // so no key grants `:write` and a hash changes nothing
+            Param::Null | Param::Bool(false) | Param::Hash(_) => {}
+            // `params_keys.key?` raises only when the account has keys
+            _ => return Err(Fallback("accounts#update non-hash external_integration_keys")),
         }
     }
-    if let Some(ref sm) = settings_params {
-        if let Some(v) = sm.get("force_default_dashboard_view") {
-            if param_to_bool(Some(v))? {
-                return Err(Fallback("accounts#update force_default_dashboard_view"));
-            }
-        }
-    }
+    // `update_user_dashboards` after the save
+    let force_dashboards = match settings_params.as_ref().and_then(|sm| sm.get("force_default_dashboard_view")) {
+        Some(v) => param_to_bool(Some(v))?,
+        None => false,
+    };
 
     // Load full account row so we preserve all columns cleanly
     let full = adb::find_account_full(pool, account.id)
@@ -556,11 +569,22 @@ async fn web_update_action(
     }
 
     // 4. Turnitin host
+    // `validated_turnitin_host`: `CanvasHttp.validate_url(host)[1].host`
     if let Some(th) = acct_params.get("turnitin_host") {
-        if th.text().is_some_and(|s| !s.trim().is_empty()) {
-            return Err(Fallback("accounts#update turnitin_host validation"));
-        }
-        acct_params.insert("turnitin_host".into(), Param::Null);
+        let host = match th {
+            Param::Bool(false) => Param::Null,
+            p if p.blank() => Param::Null,
+            Param::Str(raw) => match crate::ruby_uri::validated_host(raw) {
+                Some(h) => Param::Str(h),
+                None => return Err(Fallback("accounts#update invalid turnitin_host")),
+            },
+            other => {
+                crate::after_write::note_context("Account", account.id);
+                crate::after_write::note_error_at(ErrorAt { before_format: true, ..ErrorAt::new("Account", account.id, None) });
+                return Err(Fallback::no_method_on("strip", other));
+            }
+        };
+        acct_params.insert("turnitin_host".into(), host);
     }
 
     // 5. allow_sis_import & storage quota gates
@@ -1549,6 +1573,7 @@ async fn web_update_action(
         new_turnitin_pledge.as_deref(),
         new_turnitin_originality.as_deref(),
         new_stuck_sis_fields.as_deref(),
+        turnitin_secret.as_ref().map(|(c, salt)| (c.as_str(), salt.as_str())),
         now,
     )
     .await?;
@@ -1563,6 +1588,9 @@ async fn web_update_action(
     )
     .await
     .map_err(Fallback::after_write)?;
+    if force_dashboards {
+        enqueue_update_user_dashboards(pool, account.id, now).await?;
+    }
 
     if is_json {
         let updated = adb::find_account_full(pool, account.id)
@@ -1574,6 +1602,30 @@ async fn web_update_action(
     }
 
     Ok(cache_buster(frame_ancestors(&call, crate::redirect::found(&settings_url))))
+}
+
+/// `handle_asynchronously :update_user_dashboards, priority: LOW, max_attempts: 1`
+async fn enqueue_update_user_dashboards(
+    pool: &canvas_db::PgPool,
+    account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_jobs::ruby::{self as rjob, PerformableMethod, RubyJob, RubyOptions};
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_record("Account", account_id, "update_user_dashboards")
+            .kwarg("synchronous", canvas_core::yaml::RubyValue::Bool(true))
+            .sender(rjob::Sender::SelfObject),
+    );
+    let shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+    let opts = RubyOptions {
+        priority: canvas_jobs::queue::priority::LOW,
+        max_attempts: 1,
+        shard_id: rjob::shard_id_from_default(shard),
+        ..Default::default()
+    };
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+    rjob::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+    Ok(())
 }
 
 /// `after_action :set_response_headers` on the HTML redirects.
