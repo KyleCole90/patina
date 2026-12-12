@@ -703,7 +703,9 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
     }
     out.push(("controller".into(), controller.into()));
     out.push(("action".into(), action.into()));
-    out.extend(binds);
+    // Journey splits the path before unescaping each captured segment.
+    // A literal '+' in a path is not a space.
+    out.extend(binds.into_iter().map(|(key, value)| (key, crate::activity::percent_decode(&value))));
     if let (false, Some(ext)) = (api, suffix) {
         out.push(("format".into(), ext.into()));
     }

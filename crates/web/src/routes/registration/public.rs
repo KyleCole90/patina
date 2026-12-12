@@ -26,7 +26,7 @@ pub(super) async fn simple_response(State(app): State<AppState>, req: Request) -
     if let Some(t) = modified.and_then(|t| HeaderValue::from_str(&t.format("%a, %d %b %Y %H:%M:%S GMT").to_string()).ok()) {
         h.insert(header::LAST_MODIFIED, t);
     }
-    res.extensions_mut().insert(crate::conditional::StaticFile);
+    res.extensions_mut().insert(crate::conditional::OutsideEtag);
     res
 }
 

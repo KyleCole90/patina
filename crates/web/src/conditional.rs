@@ -13,10 +13,10 @@ use sha2::{Digest, Sha256};
 use crate::AppState;
 use crate::proxy::Proxied;
 
-/// Response extension for a file Rails serves from `public/` (no ETag or
-/// Cache-Control is added).
+/// ActionDispatch::Static and ExceptionsApp can answer outside Rack::ETag,
+/// so neither a digest nor a default Cache-Control should be added.
 #[derive(Clone, Copy)]
-pub struct StaticFile;
+pub struct OutsideEtag;
 
 pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
     let method = req.method().clone();
@@ -51,8 +51,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         );
         return res;
     }
-    // `ActionDispatch::Static` answers before `Rack::ETag` sees the response
-    let mut res = if res.extensions().get::<StaticFile>().is_some() { res } else { etag(res).await };
+    let mut res = if res.extensions().get::<OutsideEtag>().is_some() { res } else { etag(res).await };
     if conditional
         && res.status() == StatusCode::OK
         && fresh(res.headers(), if_none_match.as_deref(), if_modified_since.as_deref())
