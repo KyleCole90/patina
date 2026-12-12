@@ -202,6 +202,25 @@ pub async fn request(method: &'static str, url: &str, redirect_limit: u32, test_
 
 /// Like [`request`], returning lowercase response headers alongside status and body.
 pub async fn request_full(method: &'static str, url: &str, redirect_limit: u32, test_mode: bool) -> Result<HttpFullResponse, HttpError> {
+    request_body(method, url, redirect_limit, test_mode, None, None).await
+}
+
+/// CanvasHttp.put with a JSON body. Use the same DNS, address policy,
+/// timeouts and circuit breaker as GET and HEAD.
+pub async fn put_json(url: &str, body: &[u8], test_mode: bool) -> Result<HttpFullResponse, HttpError> {
+    request_body("PUT", url, 1, test_mode, Some(body), None).await
+}
+
+/// CanvasHttp.get with a service bearer token. Do not forward credentials
+/// to a redirect target.
+pub async fn get_with_bearer(url: &str, token: &str, test_mode: bool) -> Result<HttpFullResponse, HttpError> {
+    if token.bytes().any(|b| b.is_ascii_control()) { return Err(HttpError::Url); }
+    request_body("GET", url, 1, test_mode, None, Some(token)).await
+}
+
+async fn request_body(
+    method: &'static str, url: &str, redirect_limit: u32, test_mode: bool, json: Option<&[u8]>, bearer: Option<&str>,
+) -> Result<HttpFullResponse, HttpError> {
     let mut url_str = url.to_string();
     let mut last: Option<Url> = None;
     let mut limit = redirect_limit;
@@ -229,7 +248,7 @@ pub async fn request_full(method: &'static str, url: &str, redirect_limit: u32, 
         }
         // `request_cost += elapsed_time` per request in the chain
         let started = std::time::Instant::now();
-        let fetched = fetch(method, &u, &addrs).await;
+        let fetched = fetch(method, &u, &addrs, json, bearer).await;
         canvas_db::query_time::add_http(started.elapsed().as_secs_f64());
         let res = match fetched {
             Err(e @ (HttpError::OpenTimeout | HttpError::ReadTimeout)) => {
@@ -261,9 +280,15 @@ fn trip_if_necessary(host: &str, test_mode: bool) {
 }
 
 /// One bodyless request as `CanvasHttp` sends it: (status, Location, headers, body).
-async fn fetch(method: &str, u: &Url, addrs: &[std::net::SocketAddr]) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
-    let head = format!("{method} {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\n", u.path);
-    send(u, addrs, head, &[], OPEN_TIMEOUT, READ_TIMEOUT).await
+async fn fetch(method: &str, u: &Url, addrs: &[std::net::SocketAddr], json: Option<&[u8]>, bearer: Option<&str>) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
+    let mut head = format!("{method} {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\n", u.path);
+    if let Some(token) = bearer {
+        head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(body) = json {
+        head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
+    }
+    send(u, addrs, head, json.unwrap_or_default(), OPEN_TIMEOUT, READ_TIMEOUT).await
 }
 
 /// One request: the request line and headers in `head` (Host and Connection

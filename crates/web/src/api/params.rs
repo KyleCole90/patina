@@ -39,6 +39,19 @@ impl Param {
         }
     }
 
+    pub(crate) fn ruby_class(&self) -> &'static str {
+        match self {
+            Param::Null => "NilClass",
+            Param::Str(_) => "String",
+            Param::Bool(true) => "TrueClass",
+            Param::Bool(false) => "FalseClass",
+            Param::Num(s) if s.contains(['.', 'e', 'E']) => "Float",
+            Param::Num(_) => "Integer",
+            Param::List(_) => "Array",
+            Param::Hash(_) => "Hash",
+        }
+    }
+
     /// Ruby's `value.to_s` for any param: a list or hash prints its
     /// `inspect` (`Parameters#to_s` is its hash's), nil prints `""`.
     pub fn ruby_to_s(&self) -> String {
@@ -168,10 +181,14 @@ impl Params {
     /// multipart parser does. `None` for a body Rust doesn't model: a file
     /// or typed part, a name needing unescaping, or bytes that aren't UTF-8.
     pub fn with_multipart(self, content_type: &str, body: &[u8]) -> Option<Params> {
-        let pairs = multipart_fields(content_type, body)?;
+        Some(self.with_fields(&multipart_fields(content_type, body)?))
+    }
+
+    /// Add decoded form fields, preserving Rack's nested-key handling.
+    pub(crate) fn with_fields(self, pairs: &[(String, String)]) -> Params {
         let mut tree = Hash::new();
         let ok = rack_parse(&mut tree, 0, pairs.iter().map(|(k, v)| (k.as_str(), Some(v.as_str()))));
-        Some(self.under(tree, ok))
+        self.under(tree, ok)
     }
 
     /// Adds a JSON object body.

@@ -166,3 +166,12 @@ pub fn stored_yaml(e: canvas_db::modules_rows::StoredYamlError) -> Fallback {
         canvas_db::modules_rows::StoredYamlError::Shape(_) => Fallback("module yaml shape"),
     }
 }
+
+/// ActiveRecord::Coders::ColumnSerializer#assert_valid_value on load.
+pub(crate) fn serialization_type_mismatch(column: &str, expected: &str, value: serde_json::Value) -> Fallback {
+    let param = crate::api::Param::from_json(value);
+    Fallback::raised("ActiveRecord::SerializationTypeMismatch", format!(
+        "can't load `{column}`: was supposed to be a {expected}, but was a {}. -- {}",
+        param.ruby_class(), param.ruby_inspect(),
+    ))
+}
