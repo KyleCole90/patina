@@ -50,7 +50,7 @@ pub(super) async fn render(req: &Req, shell: &Shell, form: &Form<'_>) -> Result<
             env.insert(k.into(), serde_json::json!(n));
         }
     }
-    let env = serde_json::to_string(&Value::Object(env)).map_err(|_| Fallback("mobile login js_env"))?;
+    let env = Value::Object(env).to_string();
     let variant = shell.css_variant(false);
     let brand_css = shell.brand_url(a, "css", false);
     let common_css = a.css_url("common", &variant).map_err(Fallback)?;
