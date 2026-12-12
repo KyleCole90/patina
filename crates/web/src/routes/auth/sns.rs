@@ -25,7 +25,7 @@ pub(crate) fn creds(test_mode: bool) -> Result<Option<SnsCreds>, Fallback> {
     if root.join("config/credentials.yml.enc").exists() {
         return Err(Fallback("SNS credentials in encrypted credentials"));
     }
-    if vault_over_http(&root, test_mode) {
+    if crate::inst_access::vault_over_http(&root, test_mode) {
         return Err(Fallback("SNS credentials in Vault"));
     }
     let Some(c) = crate::inst_access::credentials_section("sns_creds", test_mode) else {
@@ -38,22 +38,6 @@ pub(crate) fn creds(test_mode: bool) -> Result<Option<SnsCreds>, Fallback> {
         session_token: s("session_token"),
         endpoint: s("endpoint"),
     }))
-}
-
-/// `Canvas::Vault.addr` names a real Vault server for this environment.
-fn vault_over_http(root: &std::path::Path, test_mode: bool) -> bool {
-    let env = crate::dynamic_settings::rails_env(test_mode);
-    let cfg = std::fs::read_to_string(root.join("config/vault.yml"))
-        .ok()
-        .and_then(|t| yaml_rust2::YamlLoader::load_from_str(&t).ok())
-        .and_then(|d| d.into_iter().next())
-        .map(|d| d[env.as_str()].clone())
-        .filter(|c| !c.is_badvalue() && !c.is_null());
-    let addr = cfg
-        .as_ref()
-        .and_then(|c| c["addr_path"].as_str().map(|_| "path".to_string()).or_else(|| c["addr"].as_str().map(str::to_string)))
-        .or_else(|| std::env::var("VAULT_ADDR").ok().filter(|s| !s.is_empty()));
-    addr.is_some_and(|a| a != "file")
 }
 
 /// What an SNS call answered.
