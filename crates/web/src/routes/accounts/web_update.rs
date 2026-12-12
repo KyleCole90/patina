@@ -1629,12 +1629,8 @@ async fn enqueue_update_user_dashboards(
 }
 
 /// `after_action :set_response_headers` on the HTML redirects.
-fn frame_ancestors(call: &Call, mut res: Response) -> Response {
-    let host = crate::routes::modules::default_host(&call.ctx).unwrap_or_default();
-    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("frame-ancestors 'self' {host};")) {
-        res.headers_mut().insert("content-security-policy", v);
-    }
-    res
+fn frame_ancestors(call: &Call, res: Response) -> Response {
+    crate::page::frame_ancestors(res, &crate::routes::modules::default_host(&call.ctx).unwrap_or_default())
 }
 
 fn redirect_with_flash_error(call: &Call, headers: &HeaderMap, target: &str) -> Response {

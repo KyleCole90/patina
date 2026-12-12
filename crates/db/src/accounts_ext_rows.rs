@@ -1640,19 +1640,41 @@ pub async fn account_user_record(pool: &PgPool, id: i64) -> Result<Option<Accoun
     .await?)
 }
 
-/// The root's one active enrollment term when it is the default term
-/// (`EnrollmentTerm::DEFAULT_TERM_NAME`), else `None`.
-pub async fn only_default_term(pool: &PgPool, root_id: i64) -> Result<Option<i64>, sqlx::Error> {
-    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+/// The terms `shared/_enrollment_term_select` lists for a root account:
+/// `default_enrollment_term`, then its other active terms
+/// (`not_default`) split into started/not ended, not started, and ended,
+/// each `by_name`.
+pub struct TermSelect {
+    pub default: Option<(i64, String)>,
+    pub active: Vec<(i64, String)>,
+    pub future: Vec<(i64, String)>,
+    pub past: Vec<(i64, String)>,
+}
+
+pub async fn term_select(pool: &PgPool, root_id: i64, now: NaiveDateTime) -> Result<TermSelect, sqlx::Error> {
+    let default: Option<(i64, String)> = sqlx::query_as(
         "SELECT id, name FROM public.enrollment_terms
-         WHERE root_account_id = $1 AND workflow_state = 'active' ORDER BY id LIMIT 2",
+         WHERE root_account_id = $1 AND workflow_state <> 'deleted' AND name = 'Default Term' ORDER BY id LIMIT 1",
     )
     .bind(root_id)
-    .fetch_all(pool)
+    .fetch_optional(pool)
     .await?;
-    Ok(match rows.as_slice() {
-        [(id, Some(name))] if name == "Default Term" => Some(*id),
-        _ => None,
+    let bucket = |cond: &str| {
+        format!(
+            "SELECT id, name FROM public.enrollment_terms
+             WHERE root_account_id = $1 AND workflow_state <> 'deleted' AND name <> 'Default Term' AND {cond}
+             ORDER BY (name COLLATE public.\"und-u-kn-true\"), id"
+        )
+    };
+    let fetch = |cond: &str| {
+        let sql = bucket(cond);
+        async move { sqlx::query_as::<_, (i64, String)>(&sql).bind(root_id).bind(now).fetch_all(pool).await }
+    };
+    Ok(TermSelect {
+        default,
+        active: fetch("(start_at IS NULL OR start_at < $2) AND (end_at IS NULL OR end_at >= $2)").await?,
+        future: fetch("start_at IS NOT NULL AND start_at > $2").await?,
+        past: fetch("end_at < $2").await?,
     })
 }
 

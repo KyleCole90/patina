@@ -343,5 +343,18 @@ def register(s):
              headers={"X-Canvas-Test-Forgery": "0", "X-Requested-With": "XMLHttpRequest"}),
     ]
 
-SETS = {"register": register, "admins": admins, "web_update": web_update, "sub_search": sub_search, "sub_create": sub_create, "confirm": confirm, "horizon": horizon, "feeds": feeds, "users_term": users_term, "csp": csp, "progress": progress, "flags": flags,
+def terms(s):
+    """seed_terms: the reports' term selects with active, future and past terms."""
+    root, sub = s["root"], s["sub"]
+    j = "application/json"
+    inc = "?include[]=description_html&include[]=parameters_html"
+    return [
+        Case("reports_tab root", f"/accounts/{root}/reports_tab", who="admin", accept=HTML),
+        Case("reports_tab sub", f"/accounts/{sub}/reports_tab", who="admin", accept=HTML),
+        Case("available reports partials", f"/api/v1/accounts/{root}/reports{inc}", who="admin", accept=j),
+        Case("available reports partials sub", f"/api/v1/accounts/{sub}/reports{inc}", who="admin", accept=j),
+    ]
+
+
+SETS = {"terms": terms, "register": register, "admins": admins, "web_update": web_update, "sub_search": sub_search, "sub_create": sub_create, "confirm": confirm, "horizon": horizon, "feeds": feeds, "users_term": users_term, "csp": csp, "progress": progress, "flags": flags,
         "accounts_api": accounts_api, "branding": branding}

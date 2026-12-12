@@ -42,12 +42,6 @@ fn permission_denied_redirect(ctx: &crate::ctx::Ctx, base_url: &str, locale: &st
     flash_redirect(ctx, &format!("{base_url}/"), "error", &msg, false)
 }
 
-fn with_frame_ancestors(mut res: Response, default_host: &str) -> Response {
-    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("frame-ancestors 'self' {default_host};")) {
-        res.headers_mut().insert("content-security-policy", v);
-    }
-    res
-}
 
 fn plugin_doesnt_exist_redirect(
     ctx: &crate::ctx::Ctx,
@@ -64,7 +58,7 @@ fn plugin_doesnt_exist_redirect(
         &[("id", id)],
     );
     let res = flash_redirect(ctx, &format!("{base_url}/plugins"), flash_key, &msg, false)?;
-    Ok(with_frame_ancestors(
+    Ok(crate::page::frame_ancestors(
         crate::routes::auth::login_redirect::no_cache(res),
         default_host,
     ))
@@ -450,7 +444,7 @@ async fn update_action(
             "Plugin settings successfully updated.",
             false,
         )?;
-        Ok(with_frame_ancestors(
+        Ok(crate::page::frame_ancestors(
             crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res),
             &default_host,
         ))

@@ -381,6 +381,16 @@ where
     }
 }
 
+/// `after_action :set_response_headers`' CSP on responses that skip the
+/// layout (redirects, `layout: false` pages): `frame-ancestors` for the
+/// default host.
+pub(crate) fn frame_ancestors(mut res: Response, default_host: &str) -> Response {
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("frame-ancestors 'self' {default_host};")) {
+        res.headers_mut().insert("content-security-policy", v);
+    }
+    res
+}
+
 /// Response extension indicating the handler already rewrote `_normandy_session`
 /// (sweeping or replacing `flash`), so [`sweep_flash`] should not run again.
 #[derive(Clone, Copy)]

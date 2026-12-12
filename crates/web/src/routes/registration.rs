@@ -211,7 +211,7 @@ async fn confirm_own_channel(req: &Req, nonce: &str, headers: &HeaderMap) -> Res
     let mut res = super::modules::redirect_302(&dest, true).map_err(Fallback::after_write)?;
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
     res.extensions_mut().insert(page::FlashSwept);
-    Ok(frame_ancestors(&req.ctx, res))
+    Ok(page::frame_ancestors(res, &super::modules::default_host(&req.ctx).unwrap_or_default()))
 }
 
 async fn confirm_pseudonym_get(
@@ -288,16 +288,7 @@ async fn login_to_confirm(req: &Req, nonce: &str, headers: &HeaderMap) -> Result
     );
     let mut res = super::modules::redirect_302(&url, true)?;
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
-    Ok(Some(frame_ancestors(&req.ctx, res)))
-}
-
-/// `after_action :set_response_headers`' CSP on a redirect.
-fn frame_ancestors(ctx: &crate::Ctx, mut res: Response) -> Response {
-    let host = super::modules::default_host(ctx).unwrap_or_default();
-    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("frame-ancestors 'self' {host};")) {
-        res.headers_mut().insert("content-security-policy", v);
-    }
-    res
+    Ok(Some(page::frame_ancestors(res, &super::modules::default_host(&req.ctx).unwrap_or_default())))
 }
 
 /// `confirm`'s `failed = true` before it loads anything: no unretired,
@@ -617,7 +608,7 @@ async fn confirm_register(
         sess.flash_set("notice", "Registration confirmed!");
         let dest = return_to.map_or(url, |r| crate::redirect::location(&call.origin, &r));
         let res = super::modules::redirect_302(&dest, true).map_err(Fallback::after_write)?;
-        frame_ancestors(&call.ctx, res)
+        page::frame_ancestors(res, &super::modules::default_host(&call.ctx).unwrap_or_default())
     };
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
     res.headers_mut().append(header::SET_COOKIE, fresh_csrf_cookie().1);

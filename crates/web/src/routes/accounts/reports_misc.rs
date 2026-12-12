@@ -188,20 +188,21 @@ async fn available_reports_inner(
     // `add_description_partials`: Rails reads only these two includes
     let want_desc = includes.iter().any(|i| i == "description_html");
     let want_params = includes.iter().any(|i| i == "parameters_html");
-    let mut term_id = None;
+    let mut terms = None;
     if want_desc || want_params {
-        // the partials as the captured reports tab renders them: the
-        // default term only, no plugin report settings or institutional tags
+        // the partials as the captured reports tab renders them: no plugin
+        // report settings or institutional tags
         let pool = call.ctx.app.db.default_pool();
         let root_id = account.resolved_root_account_id();
         if canvas_db::outcomes_rubrics_rows::plugin_settings_by_name(pool, "account_reports").await?.is_some() {
             return Err(Fallback("available_reports html partials plugin settings"));
         }
-        term_id = Some(
-            edb::only_default_term(pool, root_id)
-                .await?
-                .ok_or(Fallback("available_reports html partials enrollment terms"))?,
-        );
+        let t = edb::term_select(pool, root_id, call.ctx.clock.now_naive()).await?;
+        if t.default.is_none() {
+            // `default_enrollment_term` would create it
+            return Err(Fallback("available_reports html partials without a default term"));
+        }
+        terms = Some(t);
         if perm.feature_enabled_account(root_id, "institutional_tags").await? {
             return Err(Fallback("available_reports html partials institutional tags"));
         }
@@ -246,9 +247,9 @@ async fn available_reports_inner(
         obj.insert("parameters".into(), params_val);
         obj.insert("report".into(), key.clone().into());
         obj.insert("last_run".into(), last_run);
-        if let Some(term) = term_id {
+        if let Some(terms) = &terms {
             let (desc, params) = super::pages::report_partials(key);
-            let fill = |t: &str| t.replace("%%ACCOUNT%%", &account.id.to_string()).replace("%%TERM%%", &term.to_string());
+            let fill = |t: &str| super::pages::fill_terms(&t.replace("%%ACCOUNT%%", &account.id.to_string()), terms);
             if want_desc && let Some(d) = desc {
                 obj.insert("description_html".into(), fill(d).into());
             }

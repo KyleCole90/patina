@@ -831,13 +831,9 @@ async fn sub_accounts_page(mut req: Req, account_raw: String, headers: axum::htt
         let base = req.base_url();
         if !json_request {
             if let [(_, id, _)] = keyed.as_slice() {
-                let mut res = super::super::modules::redirect_302(&format!("{base}/accounts/{id}"), true)?;
-                // `set_response_headers`' CSP on a redirect
+                let res = super::super::modules::redirect_302(&format!("{base}/accounts/{id}"), true)?;
                 let host = super::super::modules::default_host(&req.ctx).unwrap_or_default();
-                if let Ok(v) = axum::http::HeaderValue::from_str(&format!("frame-ancestors 'self' {host};")) {
-                    res.headers_mut().insert("content-security-policy", v);
-                }
-                return Ok(res);
+                return Ok(page::frame_ancestors(res, &host));
             }
         } else {
             let body: Vec<Value> = keyed
@@ -1484,7 +1480,7 @@ fn theme_editor_schema() -> &'static Value {
 
 /// `accounts#reports_tab` (`render layout: false`): the account_reports
 /// plugin's reports with their description and parameter partials, dumped
-/// from Rails for an account whose root has only its default term. Report
+/// from Rails, with the root's terms in each term select. Report
 /// history, plugin report settings and institutional tags stay in Rails.
 async fn reports_tab_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
@@ -1502,9 +1498,11 @@ async fn reports_tab_page(req: Req, account_raw: String, headers: axum::http::He
     if canvas_db::outcomes_rubrics_rows::plugin_settings_by_name(pool, "account_reports").await?.is_some() {
         return Err(Fallback("reports_tab plugin report settings"));
     }
-    let Some(term_id) = canvas_db::accounts_ext_rows::only_default_term(pool, root_id).await? else {
-        return Err(Fallback("reports_tab enrollment terms"));
-    };
+    let terms = canvas_db::accounts_ext_rows::term_select(pool, root_id, req.ctx.clock.now_naive()).await?;
+    if terms.default.is_none() {
+        // `default_enrollment_term` would create it
+        return Err(Fallback("reports_tab without a default term"));
+    }
     let history = if canvas_db::accounts_ext_rows::has_account_reports(pool, account_id).await? {
         Some(report_history(&req, &shell, account_id).await?)
     } else {
@@ -1540,14 +1538,35 @@ async fn reports_tab_page(req: Req, account_raw: String, headers: axum::http::He
     if let Some(rows) = history {
         html = apply_report_history(html, &rows);
     }
-    let html = html
-        .replace("%%ALERT%%", &alert)
-        .replace("%%ACCOUNT%%", &param)
-        .replace("%%TERM%%", &term_id.to_string());
+    let html = fill_terms(&html.replace("%%ALERT%%", &alert).replace("%%ACCOUNT%%", &param), &terms);
     // `set_no_cache_headers`: `render layout: false` keeps the cache buster
-    Ok(crate::routes::lti::ims_services::with_no_store(axum::response::IntoResponse::into_response(
+    let res = crate::routes::lti::ims_services::with_no_store(axum::response::IntoResponse::into_response(
         axum::response::Html(html),
-    )))
+    ));
+    Ok(page::frame_ancestors(res, &shell.default_host))
+}
+
+/// The captured partials' term selects (`shared/_enrollment_term_select`)
+/// with the root's terms.
+pub(super) fn fill_terms(html: &str, terms: &canvas_db::accounts_ext_rows::TermSelect) -> String {
+    html.replace("    <option value=\"%%TERM%%\" >Default Term</option>\n", &term_options(terms))
+}
+
+/// `shared/_enrollment_term_select`'s options after "All Terms", none selected.
+fn term_options(terms: &canvas_db::accounts_ext_rows::TermSelect) -> String {
+    use crate::redirect::html_escape;
+    let option = |indent: &str, (id, name): &(i64, String)| format!("{indent}<option value=\"{id}\" >{}</option>\n", html_escape(name));
+    let mut out = terms.default.as_ref().map(|t| option("    ", t)).unwrap_or_default();
+    for (label, list) in [("Active Terms", &terms.active), ("Future Terms", &terms.future), ("Past Terms", &terms.past)] {
+        if !list.is_empty() {
+            out.push_str(&format!("    <optgroup label=\"{label}\">\n"));
+            for t in list {
+                out.push_str(&option("        ", t));
+            }
+            out.push_str("    </optgroup>\n");
+        }
+    }
+    out
 }
 
 /// One report row's `@last_complete_reports` / `@last_reports` state.
@@ -1730,14 +1749,11 @@ async fn sis_import_page(mut req: Req, account_raw: String, headers: axum::http:
         return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
     if !ctx.account.allow_sis_import || ctx.account.root_account_id.is_some_and(|r| r != 0) {
-        let mut res = crate::routes::auth::login_redirect::no_cache(redirect::found(&format!(
+        let res = crate::routes::auth::login_redirect::no_cache(redirect::found(&format!(
             "{}/accounts/{account_id}/settings",
             req.base_url()
         )));
-        if let Ok(v) = axum::http::HeaderValue::from_str(&format!("frame-ancestors 'self' {};", shell.default_host)) {
-            res.headers_mut().insert("content-security-policy", v);
-        }
-        return Ok(res);
+        return Ok(page::frame_ancestors(res, &shell.default_host));
     }
     let pool = req.ctx.app.db.default_pool();
     let (current_batch, batches, is_account_user) = xdb::sis_import_state(pool, account_id, shell.user.id).await?;
