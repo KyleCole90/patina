@@ -611,7 +611,12 @@ pub async fn find_or_create_default_outcome_proficiency(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(OutcomeProficiencyRow, Vec<OutcomeProficiencyRatingRow>), Error> {
-    let defaults = [
+    let defaults = default_proficiency_ratings();
+    upsert_outcome_proficiency(pool, context_type, context_id, root_account_id, &defaults, now).await
+}
+
+pub fn default_proficiency_ratings() -> [RatingInput; 5] {
+    [
         RatingInput {
             description: "Exceeds Mastery".into(),
             points: 4.0,
@@ -642,8 +647,7 @@ pub async fn find_or_create_default_outcome_proficiency(
             mastery: false,
             color: "E62429".into(),
         },
-    ];
-    upsert_outcome_proficiency(pool, context_type, context_id, root_account_id, &defaults, now).await
+    ]
 }
 
 // ---- LiveAssessments::Result & Submission ----

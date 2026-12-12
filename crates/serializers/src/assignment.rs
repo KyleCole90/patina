@@ -202,13 +202,14 @@ fn turnitin_val_to_bool(v: &Value) -> bool {
     }
 }
 
-/// `Api::V1::Assignment#turnitin_settings_json` (`lib/api/v1/assignment.rb:577-594`).
-pub fn build_turnitin_settings_json(
+/// Assignment#turnitin_settings, before the API coerces the flags and
+/// rewrites the exclude keys. Active Record JSON uses these raw values.
+pub fn turnitin_settings(
     raw_yaml: Option<&str>,
     default_originality: &str,
 ) -> Result<Map<String, Value>, Unported> {
     let parsed = yaml_hash_to_json_value(raw_yaml)?;
-    let mut settings: Map<String, Value> = match parsed {
+    let settings: Map<String, Value> = match parsed {
         Value::Object(m) if !m.is_empty() => m,
         _ => {
             let mut m = Map::new();
@@ -227,6 +228,15 @@ pub fn build_turnitin_settings_json(
             m
         }
     };
+    Ok(settings)
+}
+
+/// `Api::V1::Assignment#turnitin_settings_json` (`lib/api/v1/assignment.rb:577-594`).
+pub fn build_turnitin_settings_json(
+    raw_yaml: Option<&str>,
+    default_originality: &str,
+) -> Result<Map<String, Value>, Unported> {
+    let mut settings = turnitin_settings(raw_yaml, default_originality)?;
     for key in [
         "s_paper_check",
         "internet_check",
