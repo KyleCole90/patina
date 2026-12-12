@@ -727,6 +727,11 @@ impl<'a> Parser<'a> {
         if i >= b.len() {
             return false;
         }
+        // A colon inside a flow collection belongs to that collection, not
+        // to a second block mapping entry on the same line.
+        if matches!(b[i], b'{' | b'[') {
+            return false;
+        }
         let key_start = i;
         if b[i] == b'?' && matches!(b.get(i + 1), None | Some(b' ' | b'\n' | b'\r')) {
             return true;
@@ -3092,6 +3097,22 @@ fn format_ruby_time(t: &Time) -> String {
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} {}{:02}:{:02}",
             t.year, t.month, t.day, t.hour, t.min, t.sec, t.nsec, sign, hh, mm
         )
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+
+    #[test]
+    fn nested_flow_collections_are_block_values() {
+        let input = "---\n:widget_dashboard_config: {filters: true}\nlist: [{name: hello}]\n";
+        let value = decode(input).unwrap();
+        assert_eq!(value.get("widget_dashboard_config").unwrap().get("filters"), Some(&Value::Bool(true)));
+        assert_eq!(value.get("list"), Some(&Value::Array(vec![Value::Hash(vec![
+            (Value::Str("name".into()), Value::Str("hello".into())),
+        ])])));
+        assert!(decode("a: b: c\n").is_err());
     }
 }
 
