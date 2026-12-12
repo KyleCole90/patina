@@ -277,9 +277,8 @@ async fn raised_page(
                 serde_json::json!({ "errors": { "base": format!("Unexpected error, ID: {id}") }, "status": "500 Internal Server Error" }),
             );
             let now = req.ctx.clock.now().timestamp();
-            let mut sess = SessionHash::from_headers_with_expiry(key, &parts2.headers, now, req.ctx.session_expire_after);
-            sess.set("last_error_id", SessionVal::Int(id));
-            res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+            let sess = SessionHash::from_headers_with_expiry(key, &parts2.headers, now, req.ctx.session_expire_after);
+            save_error_session(&mut res, sess, id, key, now);
             return Ok(res);
         }
         let routed = crate::api::error_report::route_path_parameters(&parts2);
@@ -361,12 +360,20 @@ async fn raised_page(
         let rcid = crate::api::error_report::request_context_id();
         let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
         let now = req.ctx.clock.now().timestamp();
-        let mut sess = SessionHash::from_headers_with_expiry(key, &parts2.headers, now, req.ctx.session_expire_after);
-        sess.set("last_error_id", SessionVal::Int(id));
-        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+        let sess = SessionHash::from_headers_with_expiry(key, &parts2.headers, now, req.ctx.session_expire_after);
+        save_error_session(&mut res, sess, id, key, now);
         Ok(res)
     })
     .await
+}
+
+/// The report is already written. Sweep the flash in this same session
+/// cookie so the page wrapper never retries the request in Rails.
+fn save_error_session(res: &mut Response, mut sess: SessionHash, id: i64, key: &canvas_core::cookie::CookieKey, now: i64) {
+    sess.set("last_error_id", SessionVal::Int(id));
+    sess.delete("flash");
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    res.extensions_mut().insert(crate::page::FlashSwept);
 }
 
 /// `shared/errors/500_message` with its `_error_form` partial (category 500),
@@ -1081,11 +1088,20 @@ async fn context_layout(
                 "type": "User",
                 "url": format!("{}/about/{id}", shell.base_url),
             });
-            Some(Box::new(move |p| crate::page::Page {
-                user_current_context: Some(current),
-                context_asset: Some(format!("user_{id}")),
-                context_in_env: true,
-                ..p
+            let zone = shell.user.time_zone.as_deref().and_then(crate::time_parse::known_zone);
+            if let Some(z) = &zone {
+                crate::page::layout::preflight_zone(&z.iana)?;
+            }
+            Some(Box::new(move |mut p: crate::page::Page| {
+                if let Some(z) = zone {
+                    p.env.insert("CONTEXT_TIMEZONE".into(), serde_json::json!(z.iana));
+                }
+                crate::page::Page {
+                    user_current_context: Some(current),
+                    context_asset: Some(format!("user_{id}")),
+                    context_in_env: true,
+                    ..p
+                }
             }))
         }
         Some(_) => return Err(Fallback("error page outside a known context")),
