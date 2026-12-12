@@ -237,6 +237,12 @@ pub async fn create_web(
     let path = req.uri().path().to_string();
     let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve_json(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            if call.ctx.session_cookie.is_none() && let Some(rc) = &call.ctx.request_context {
+                rc.forget_session_id();
+            }
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
         let html = !super::login::wants_json(&headers, &path);
         let mut res = create_login(&call, None, Some(user_id)).await?;
         if html {
@@ -311,24 +317,25 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
             // `params[:pseudonym].delete(:account_id)`, else `@domain_root_account`
             let h = match call.params.value("pseudonym") {
                 Some(Param::Hash(h)) => h,
-                None => return Err(Fallback::raised("NoMethodError", "undefined method 'delete' for nil".into())),
-                Some(_) => return Err(Fallback("pseudonyms#create non-hash pseudonym params")),
+                None => return Err(Fallback::nil_method("delete")),
+                Some(Param::Str(_)) => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into String".into())),
+                Some(Param::List(_)) => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
+                Some(other) => return Err(Fallback::no_method_on("delete", other)),
             };
             let root = call.ctx.domain_root_account.id.to_string();
-            match h.get("account_id").map(Param::text) {
-                None => root,
-                Some(Some(raw)) if raw == root => root,
+            match h.get("account_id") {
+                None | Some(Param::Null | Param::Bool(false)) => root,
+                Some(v) if v.text() == Some(root.as_str()) => root,
                 // `Account.root_accounts.find(account_id)`
-                Some(Some(raw)) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
-                    let id: i64 = raw.parse().map_err(|_| Fallback::NOT_FOUND)?;
+                Some(v) => {
+                    let id = api::find::find_id(v.text().unwrap_or_default())?.ok_or(Fallback::NOT_FOUND)?;
                     let row = canvas_db::auth_rows::find_account(pool, id).await.map_err(crate::api::raised::db_err)?;
                     match row {
-                        Some(a) if a.is_root_account() && a.workflow_state != "deleted" => raw.to_string(),
+                        Some(a) if a.is_root_account() && a.workflow_state != "deleted" => id.to_string(),
                         Some(a) if a.is_root_account() => return Err(Fallback("pseudonyms#create in a deleted root account")),
                         _ => return Err(Fallback::NOT_FOUND),
                     }
                 }
-                Some(_) => return Err(Fallback("pseudonyms#create account_id not an id")),
             }
         }
     };
@@ -432,12 +439,6 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
         .get("password")
         .and_then(Param::text)
         .map(str::to_string);
-    // The API copies `password` into `password_confirmation`; the web form sends both.
-    if web
-        && login_map.get("password_confirmation").and_then(Param::text).map(str::to_string) != requested_password
-    {
-        return Err(Fallback("pseudonyms#create password confirmation"));
-    }
     if login_map.contains_key("password") {
         if !perms.passwordable {
             return Ok(call.error(ApiError::Json(
@@ -524,8 +525,20 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
     // Validate password if explicitly given; else generate temporary password
     let (plain_pw, auto_generated) = match requested_password {
         Some(pw) => {
+            // The API copies the password into the confirmation field.
+            let confirmation = if web {
+                login_map.get("password_confirmation").and_then(Param::text)
+            } else {
+                Some(pw.as_str())
+            };
+            if confirmation.is_some_and(|c| c != pw) {
+                errors.push(("password_confirmation", "doesn't match Password".into(), Some("confirmation")));
+            }
             if let Some(pw_errs) = validate_password_policy(&call.ctx, &account, &pw).await? {
                 errors.extend(pw_errs.into_iter().map(|e| ("password", e.to_string(), None)));
+            }
+            if confirmation.is_none_or(|c| c.trim().is_empty()) {
+                errors.push(("password_confirmation", "can't be blank".into(), Some("blank")));
             }
             (pw, false)
         }
@@ -1469,8 +1482,38 @@ pub(crate) async fn validate_password_policy(
     {
         return Err(Fallback("custom password dictionary attachment"));
     }
-    if get_pol("max_repeats").is_some() || get_pol("max_sequence").is_some() {
-        return Err(Fallback("custom password_policy repeats/sequence"));
+    // `PasswordPolicy.validate` checks runs before the complexity feature flag.
+    let repeats = match get_pol("max_repeats") {
+        Some(Yaml::Int(n)) => usize::try_from(n).ok(),
+        Some(Yaml::Str(s)) => s.parse::<usize>().ok(),
+        _ => None,
+    };
+    if let Some(limit) = repeats {
+        let mut last = None;
+        let mut run = 0;
+        for c in password.chars() {
+            run = if last == Some(c) { run + 1 } else { 1 };
+            if c != '\n' && run > limit {
+                errs.push("repeated");
+                break;
+            }
+            last = Some(c);
+        }
+    }
+    match get_pol("max_sequence") {
+        Some(Yaml::Int(n)) if (0..26).contains(&n) => {
+            // The Rails sequences are ASCII. A non-ASCII byte cannot match
+            // a window in one of these rows in either direction.
+            const ROWS: &[&[u8]] = &[b"abcdefghijklmnopqrstuvwxyz", b"`1234567890-=", b"qwertyuiop[]\\", b"asdfghjkl;'", b"zxcvbnm,./"];
+            let width = n as usize + 1;
+            if password.as_bytes().windows(width).any(|candidate| {
+                ROWS.iter().any(|row| row.windows(width).any(|w| w == candidate || w.iter().rev().eq(candidate)))
+            }) {
+                errs.push("sequence");
+            }
+        }
+        Some(Yaml::Str(_)) => return Err(Fallback::raised("ArgumentError", "comparison of Integer with String failed".into())),
+        _ => {}
     }
     let disallow_common = match get_pol("disallow_common_passwords") {
         Some(Yaml::Bool(b)) => b,
@@ -1521,11 +1564,11 @@ pub(crate) async fn validate_password_policy(
     }
 }
 
-const TAKEN: &str = "ID already in use for this account and authentication provider";
+pub(super) const TAKEN: &str = "ID already in use for this account and authentication provider";
 
 /// `validates :unique_id, format: /\A[[:print:]]+\z/, length: 1..100`
 /// for an ASCII `unique_id`.
-fn unique_id_errors(unique_id: &str) -> Vec<(&'static str, String, Option<&'static str>)> {
+pub(super) fn unique_id_errors(unique_id: &str) -> Vec<(&'static str, String, Option<&'static str>)> {
     let mut out = Vec::new();
     if unique_id.is_empty() || !unique_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
         out.push(("unique_id", "is invalid".to_string(), Some("invalid")));
@@ -1542,19 +1585,13 @@ fn unique_id_errors(unique_id: &str) -> Vec<(&'static str, String, Option<&'stat
 /// errors, in the order they were added, as `{attribute, message, type}`.
 /// An error added with a plain string message has that string as its type.
 fn model_errors_json(errors: Vec<(&'static str, String, Option<&'static str>)>) -> Value {
-    let mut by_attr: Vec<(&str, Vec<Value>)> = Vec::new();
-    for (attr, message, kind) in errors {
-        let item = json!({ "attribute": attr, "message": message, "type": kind.map_or(message.clone(), str::to_string) });
-        match by_attr.iter_mut().find(|(a, _)| *a == attr) {
-            Some((_, list)) => list.push(item),
-            None => by_attr.push((attr, vec![item])),
-        }
-    }
-    let map: serde_json::Map<String, Value> = by_attr.into_iter().map(|(a, l)| (a.to_string(), Value::Array(l))).collect();
-    json!({ "errors": map })
+    let entries = errors.iter().map(|(attr, msg, kind)| {
+        (*attr, msg.as_str(), kind.as_deref().unwrap_or(msg.as_str()))
+    }).collect::<Vec<_>>();
+    api::error::record_errors(&entries)
 }
 
-fn model_errors(call: &Call, errors: Vec<(&'static str, String, Option<&'static str>)>) -> Response {
+pub(super) fn model_errors(call: &Call, errors: Vec<(&'static str, String, Option<&'static str>)>) -> Response {
     call.error(ApiError::Json(StatusCode::BAD_REQUEST, model_errors_json(errors)))
 }
 
