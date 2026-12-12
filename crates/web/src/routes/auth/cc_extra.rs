@@ -296,73 +296,7 @@ async fn delete_push_token_action(call: Call) -> Outcome {
         cdb::soft_delete_notification_endpoint(pool, ep.id, now)
             .await
             .map_err(Fallback::after_write)?;
-        // `after_destroy :delete_platform_endpoint`
-        let Some(region) = ep.sns_arn.as_deref().and_then(super::sns::arn_region) else {
-            return Err(Fallback::after_write(crate::after_write::RubyError {
-                class: "Aws::Errors::InvalidARNError",
-                message: "Aws::Errors::InvalidARNError".into(),
-            }));
-        };
-        let Some(ref creds) = creds else {
-            return Err(Fallback::after_write(crate::after_write::RubyError {
-                class: "NoMethodError",
-                message: "undefined method 'get_endpoint_attributes' for nil".into(),
-            }));
-        };
-        let Some(ref arn) = ep.arn else {
-            return Err(Fallback::after_write(crate::after_write::RubyError {
-                class: "ArgumentError",
-                message: "missing required parameter params[:endpoint_arn]".into(),
-            }));
-        };
-        let attrs = match super::sns::get_endpoint_attributes(creds, region, arn).await {
-            Ok(a) => a,
-            Err(super::sns::SnsCallError::Sns { code, .. }) if code == "NotFound" => continue,
-            Err(super::sns::SnsCallError::Sns { code, message }) => {
-                return Err(Fallback::after_write(crate::after_write::DynamicRubyError {
-                    class: format!("Aws::SNS::Errors::{code}"),
-                    message,
-                }));
-            }
-            Err(super::sns::SnsCallError::Network(message)) => {
-                return Err(Fallback::after_write(crate::after_write::RubyError {
-                    class: "Seahorse::Client::NetworkingError",
-                    message,
-                }));
-            }
-            Err(super::sns::SnsCallError::Unexpected(message)) => {
-                return Err(Fallback::after_write(crate::after_write::RubyError {
-                    class: "Aws::SNS::Errors::ServiceError",
-                    message,
-                }));
-            }
-        };
-        let global_at = crate::routes::speedgrader::common::global_id(pool, ep.access_token_id)
-            .await
-            .map_err(Fallback::after_write)?;
-        if attrs.get("CustomUserData").is_some_and(|v| v == &global_at.to_string()) {
-            match super::sns::delete_endpoint(creds, region, arn).await {
-                Ok(()) => {}
-                Err(super::sns::SnsCallError::Sns { code, message }) => {
-                    return Err(Fallback::after_write(crate::after_write::DynamicRubyError {
-                        class: format!("Aws::SNS::Errors::{code}"),
-                        message,
-                    }));
-                }
-                Err(super::sns::SnsCallError::Network(message)) => {
-                    return Err(Fallback::after_write(crate::after_write::RubyError {
-                        class: "Seahorse::Client::NetworkingError",
-                        message,
-                    }));
-                }
-                Err(super::sns::SnsCallError::Unexpected(message)) => {
-                    return Err(Fallback::after_write(crate::after_write::RubyError {
-                        class: "Aws::SNS::Errors::ServiceError",
-                        message,
-                    }));
-                }
-            }
-        }
+        delete_platform_endpoint(pool, ep, creds.as_ref()).await?;
     }
     let _ = db::touch_user(pool, actor_id, now).await;
     Ok(call.json(json!({ "success": true })))
@@ -781,4 +715,80 @@ async fn bulk_action_perform(call: Call, raw_account: String, kind: BulkKind) ->
             Ok(call.json(json!({ "scheduled_reset_approximate_count": count })))
         }
     }
+}
+
+/// NotificationEndpoint#delete_platform_endpoint after soft deletion.
+/// A token may only remove a platform endpoint that it still owns.
+pub(crate) async fn delete_platform_endpoint(
+    pool: &canvas_db::PgPool,
+    ep: &cdb::UserNotificationEndpointRow,
+    creds: Option<&super::sns::SnsCreds>,
+) -> Result<(), Fallback> {
+    let Some(region) = ep.sns_arn.as_deref().and_then(super::sns::arn_region) else {
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "Aws::Errors::InvalidARNError",
+            message: "Aws::Errors::InvalidARNError".into(),
+        }));
+    };
+    let Some(creds) = creds else {
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: "undefined method 'get_endpoint_attributes' for nil".into(),
+        }));
+    };
+    let Some(ref arn) = ep.arn else {
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "ArgumentError",
+            message: "missing required parameter params[:endpoint_arn]".into(),
+        }));
+    };
+    let attrs = match super::sns::get_endpoint_attributes(creds, region, arn).await {
+        Ok(a) => a,
+        Err(super::sns::SnsCallError::Sns { code, .. }) if code == "NotFound" => return Ok(()),
+        Err(super::sns::SnsCallError::Sns { code, message }) => {
+            return Err(Fallback::after_write(crate::after_write::DynamicRubyError {
+                class: format!("Aws::SNS::Errors::{code}"),
+                message,
+            }));
+        }
+        Err(super::sns::SnsCallError::Network(message)) => {
+            return Err(Fallback::after_write(crate::after_write::RubyError {
+                class: "Seahorse::Client::NetworkingError",
+                message,
+            }));
+        }
+        Err(super::sns::SnsCallError::Unexpected(message)) => {
+            return Err(Fallback::after_write(crate::after_write::RubyError {
+                class: "Aws::SNS::Errors::ServiceError",
+                message,
+            }));
+        }
+    };
+    let global_at = crate::routes::speedgrader::common::global_id(pool, ep.access_token_id)
+        .await
+        .map_err(Fallback::after_write)?;
+    if attrs.get("CustomUserData").is_some_and(|v| v == &global_at.to_string()) {
+        match super::sns::delete_endpoint(creds, region, arn).await {
+            Ok(()) => {}
+            Err(super::sns::SnsCallError::Sns { code, message }) => {
+                return Err(Fallback::after_write(crate::after_write::DynamicRubyError {
+                    class: format!("Aws::SNS::Errors::{code}"),
+                    message,
+                }));
+            }
+            Err(super::sns::SnsCallError::Network(message)) => {
+                return Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "Seahorse::Client::NetworkingError",
+                    message,
+                }));
+            }
+            Err(super::sns::SnsCallError::Unexpected(message)) => {
+                return Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "Aws::SNS::Errors::ServiceError",
+                    message,
+                }));
+            }
+        }
+    }
+    Ok(())
 }

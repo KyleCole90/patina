@@ -5066,13 +5066,17 @@ pub async fn submit_homework(
         }
 
         sub.grade_matches_current_submission = Some(sub.score.is_none());
-        sub.submission_type = opts.submission_type.map(str::to_string);
-        sub.body = opts.body.map(str::to_string);
-        sub.url = normalized_url.clone();
+        // Without a submission type AGS assigns only submitted_at.
+        // The previous submission's content remains on the record.
+        if let Some(kind) = opts.submission_type {
+            sub.submission_type = Some(kind.to_owned());
+        }
+        if opts.body.is_some() { sub.body = opts.body.map(str::to_string); }
+        if opts.url.is_some() { sub.url = normalized_url.clone(); }
         sub.attachment_id = None;
-        sub.attachment_ids = att_ids_csv.clone();
-        sub.media_comment_id = clean_media_id.map(str::to_string);
-        sub.media_comment_type = opts.media_comment_type.map(str::to_string);
+        if opts.attachment_ids.is_some() { sub.attachment_ids = att_ids_csv.clone(); }
+        if opts.media_comment_id.is_some() { sub.media_comment_id = clean_media_id.map(str::to_string); }
+        if opts.media_comment_type.is_some() { sub.media_comment_type = opts.media_comment_type.map(str::to_string); }
         sub.processed = Some(false);
         sub.workflow_state = target_wf.to_string();
         sub.group_id = group_id;
@@ -5131,7 +5135,14 @@ pub async fn submit_homework(
             ignore_unposted_anonymous: false,
             suspend_delete_submission_drafts: group_id.is_some(),
             request_id: opts.request_id,
-            loaded_version_leading: Some(SUBMIT_LEADING),
+            loaded_version_leading: Some(if opts.submission_type.is_none() && opts.body.is_none() && opts.url.is_none()
+                && opts.attachment_ids.is_none() && opts.media_comment_id.is_none() && opts.media_comment_type.is_none()
+            {
+                &["assignment_id", "user_id", "grade_matches_current_submission", "submitted_at", "attachment_id",
+                  "processed", "workflow_state", "group_id", "lti_user_id", "resource_link_lookup_uuid", "grade"]
+            } else {
+                SUBMIT_LEADING
+            }),
             already_sent_to_stream: false,
             suspend_assignment_callbacks: false,
         };

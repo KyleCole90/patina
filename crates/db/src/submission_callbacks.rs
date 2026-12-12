@@ -34,8 +34,16 @@ pub async fn send_to_stream(
 /// (an author other than the student, no provisional grade): the stream
 /// item is the reloaded submission's (`StreamItem.root_object`).
 pub async fn send_comment_to_stream(pool: &PgPool, submission_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    send_loaded_comment_to_stream(pool, submission_id, &["assignment_id", "group_id"], now).await
+}
+
+/// Stream a comment made on an already loaded submission. ActiveRecord
+/// serializes the columns assigned on that instance ahead of the rest.
+pub async fn send_loaded_comment_to_stream(
+    pool: &PgPool, submission_id: i64, leading: &[&str], now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     match crate::submissions_grading::load_submission_by_id(pool, submission_id).await? {
-        Some(sub) => generate_all_for(pool, &sub, &["assignment_id", "group_id"], &[sub.user_id], now).await,
+        Some(sub) => generate_all_for(pool, &sub, leading, &[sub.user_id], now).await,
         None => Ok(()),
     }
 }

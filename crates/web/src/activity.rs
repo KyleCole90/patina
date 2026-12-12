@@ -112,6 +112,15 @@ pub(crate) fn course_context_target(
 ) -> Option<CourseTarget> {
     let trimmed = path.trim_end_matches('/');
 
+    // MembershipServiceController#get_context also runs for LTI's
+    // course endpoint. The group action has no course enrollment.
+    if *method == Method::GET
+        && let Some(id) = trimmed.strip_prefix("/api/lti/courses/").and_then(|p| p.strip_suffix("/membership_service"))
+        && !id.is_empty() && !id.contains('/')
+    {
+        return Some(CourseTarget::Course(percent_decode(id)));
+    }
+
     // ExternalToolsController#jwt_token also calls require_context.
     if let Some(id) = trimmed.strip_prefix("/api/lti/courses/").and_then(|p| p.strip_suffix("/jwt_token"))
         && !id.is_empty() && !id.contains('/') && matches!(*method, Method::GET | Method::HEAD)

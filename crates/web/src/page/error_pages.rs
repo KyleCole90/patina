@@ -950,7 +950,7 @@ async fn render_not_found_at(req: &crate::page::Req, headers: &axum::http::Heade
 }
 
 /// The 406 page in `at`'s context, after the action's `get_context`.
-async fn render_not_acceptable_at(
+pub(crate) async fn render_not_acceptable_at(
     req: &mut crate::page::Req,
     headers: &axum::http::HeaderMap,
     at: ErrorAt,

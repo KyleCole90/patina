@@ -79,7 +79,7 @@ pub async fn find_user_notification_endpoints(
 
 /// `Canvas::SoftDeletable#destroy` on a `NotificationEndpoint`.
 pub async fn soft_delete_notification_endpoint(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {

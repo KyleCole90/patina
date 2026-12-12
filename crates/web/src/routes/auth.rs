@@ -11,6 +11,8 @@
 mod auth_providers_page;
 mod cas;
 mod cc_extra;
+pub(crate) use cc_extra::delete_platform_endpoint;
+pub(crate) use sns::creds as sns_credentials;
 mod communication_channels;
 mod sns;
 pub mod crypto;
