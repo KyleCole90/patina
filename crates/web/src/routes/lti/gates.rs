@@ -3,13 +3,12 @@
 //! account and feature-flag checks, and `require_context_with_permission`.
 //! A request that passes every check goes to Rails under the action's name.
 
-use axum::extract::{Path, Request, State};
+use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::Response;
 use serde_json::json;
 
 use super::{ContextKind, Env, Outcome, path_id};
-use crate::AppState;
 use crate::api::{self, ApiError, Fallback};
 
 /// `require_context_with_permission`: for JSON `render_json_unauthorized`
@@ -67,18 +66,6 @@ pub(super) enum Family {
     /// `Lti::AssetProcessorTiiMigrationsApiController`: the permission,
     /// then `require_feature_enabled` (`not_found`).
     TiiMigrations { root: bool },
-}
-
-/// One gated account action: `reason` names what Rails still does.
-pub(super) async fn account_action(app: AppState, req: Request, raw_account: String, family: Family, reason: &'static str) -> Response {
-    let json = api_json(&req);
-    api::serve_json(app, req, move |call| async move {
-        match account_checks(&call, json, &raw_account, family).await? {
-            Gate::Done(res) => Ok(res),
-            Gate::Pass(..) => Err(Fallback(reason)),
-        }
-    })
-    .await
 }
 
 /// The account `before_action`s of `family`'s controllers.
@@ -150,7 +137,8 @@ pub(super) async fn account_checks<'a>(
                 return done(refuse(&e, json));
             }
             if !e.account_flag(root_id, "lti_asset_processor_tii_migration").await? {
-                return Err(Fallback("tii migrations feature off (not_found)"));
+                // `require_feature_enabled`: `not_found` raises `RoutingError`
+                return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Account", acc.id, None)));
             }
             Ok(Gate::Pass(e, acc))
         }
@@ -196,18 +184,4 @@ pub(super) async fn course_checks<'a>(call: &'a api::Call, json: bool, raw_cours
     }
     let ContextKind::Course(c) = ctx else { unreachable!() };
     Ok(Gate::Pass(e, c))
-}
-
-macro_rules! account_routes {
-    ($($name:ident, $family:expr, $reason:literal);* $(;)?) => {$(
-        pub async fn $name(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
-            let raw = p.iter().find(|(k, _)| k == "account_id" || k == "current_account_id").map(|(_, v)| v.clone()).unwrap_or_default();
-            account_action(app, req, raw, $family, $reason).await
-        }
-    )*};
-}
-
-account_routes! {
-    tii_migrations_root, Family::TiiMigrations { root: true }, "tii migrations action";
-    tii_migrations_any, Family::TiiMigrations { root: false }, "tii migrations create";
 }

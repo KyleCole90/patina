@@ -64,6 +64,7 @@ pub mod settings;
 mod tool_configurations_api;
 pub(crate) mod tool_finder;
 mod tool_settings;
+mod tii_migrations;
 mod unregistered;
 mod web_index;
 

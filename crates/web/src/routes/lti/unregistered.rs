@@ -10,7 +10,6 @@ use super::context_search as cs;
 use super::deployments as dp;
 use super::dynamic_registration as dr;
 use super::registrations as rg;
-use super::gates as g;
 use super::resource_links as rl;
 use super::service_gates as sg;
 use super::tool_configurations_api as tca;
@@ -60,8 +59,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}", ported(get(dp::show).delete(super::deployment_writes::destroy)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}/controls", ported(get(dp::list_controls)))
         // `Lti::AssetProcessorTiiMigrationsApiController`
-        .route("/api/v1/accounts/{account_id}/asset_processors/tii_migrations", ported(get(g::tii_migrations_root).post(g::tii_migrations_any)))
-        .route("/api/v1/accounts/{account_id}/asset_processors/tii_migrations/migrate_all", ported(post(g::tii_migrations_root)))
+        .route("/api/v1/accounts/{account_id}/asset_processors/tii_migrations", ported(get(super::tii_migrations::index).post(super::tii_migrations::create)))
+        .route("/api/v1/accounts/{account_id}/asset_processors/tii_migrations/migrate_all", ported(post(super::tii_migrations::migrate_all)))
         // `Lti::ResourceLinksController`
         .route("/api/v1/courses/{course_id}/lti_resource_links", ported(get(rl::index).post(rl::create)))
         .route("/api/v1/courses/{course_id}/lti_resource_links/bulk", ported(post(rl::bulk_create)))
