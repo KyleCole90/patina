@@ -2114,6 +2114,28 @@ async fn update_sso_settings_action(
     }
 }
 
+/// `require_root_account_management` on the provider diagnostics routes.
+pub(super) async fn check_provider_management(
+    call: &Call,
+    account: &AuthAccountRow,
+    json: bool,
+) -> Result<Option<Response>, Fallback> {
+    if account.parent_account_id.is_some() {
+        return Ok(Some(redirect::found(&format!("{}/accounts/{}", call.origin, account.id))));
+    }
+    let denied = check_root_account_management(call, account, true).await?;
+    if denied.is_none() || json {
+        return Ok(denied);
+    }
+    if call.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
+    Err(Fallback::unauthorized_at(ErrorAt {
+        page_no_cache: true,
+        ..ErrorAt::new("Account", account.id, None)
+    }))
+}
+
 /// `GET /accounts/:account_id/test_ldap_connections`
 /// (`authentication_providers#test_ldap_connection`): opens a TCP connection
 /// to each active LDAP provider's host and port, as `TCPSocket.open` does,
@@ -2130,17 +2152,7 @@ pub async fn test_ldap_connections(State(app): State<AppState>, Path(account): P
         let Some(account) = resolve_account(&call.ctx, &account).await? else {
             return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         };
-        // `require_root_account_management`; its HTML refusals are pages
-        if let Some(resp) = check_root_account_management(&call, &account, true).await? {
-            if !wants_json {
-                if call.ctx.login.is_none() {
-                    return Err(Fallback::LOGIN_REQUIRED);
-                }
-                if account.parent_account_id.is_none() {
-                    return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
-                }
-                return Err(Fallback("test_ldap_connections refused HTML"));
-            }
+        if let Some(resp) = check_provider_management(&call, &account, wants_json).await? {
             return Ok(resp);
         }
         let pool = call.ctx.app.db.default_pool();
@@ -2352,16 +2364,7 @@ pub async fn test_ldap_binds(
         let Some(account) = resolve_account(&call.ctx, &account).await? else {
             return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         };
-        if let Some(resp) = check_root_account_management(&call, &account, true).await? {
-            if !wants_json {
-                if call.ctx.login.is_none() {
-                    return Err(Fallback::LOGIN_REQUIRED);
-                }
-                if account.parent_account_id.is_none() {
-                    return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
-                }
-                return Err(Fallback("test_ldap_binds refused HTML"));
-            }
+        if let Some(resp) = check_provider_management(&call, &account, wants_json).await? {
             return Ok(resp);
         }
         let pool = call.ctx.app.db.default_pool();
@@ -2417,16 +2420,7 @@ pub async fn test_ldap_searches(
         let Some(account) = resolve_account(&call.ctx, &account).await? else {
             return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         };
-        if let Some(resp) = check_root_account_management(&call, &account, true).await? {
-            if !wants_json {
-                if call.ctx.login.is_none() {
-                    return Err(Fallback::LOGIN_REQUIRED);
-                }
-                if account.parent_account_id.is_none() {
-                    return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
-                }
-                return Err(Fallback("test_ldap_searches refused HTML"));
-            }
+        if let Some(resp) = check_provider_management(&call, &account, wants_json).await? {
             return Ok(resp);
         }
         let pool = call.ctx.app.db.default_pool();
@@ -2488,16 +2482,7 @@ pub async fn test_ldap_logins(
         let Some(account) = resolve_account(&call.ctx, &account).await? else {
             return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         };
-        if let Some(resp) = check_root_account_management(&call, &account, true).await? {
-            if !wants_json {
-                if call.ctx.login.is_none() {
-                    return Err(Fallback::LOGIN_REQUIRED);
-                }
-                if account.parent_account_id.is_none() {
-                    return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
-                }
-                return Err(Fallback("test_ldap_logins refused HTML"));
-            }
+        if let Some(resp) = check_provider_management(&call, &account, wants_json).await? {
             return Ok(resp);
         }
         // NOTE: Rails uses `render json: ..., status_code: 400` (not `status:`),
