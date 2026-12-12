@@ -145,9 +145,7 @@ async fn check_conf_config(call: &Call, json: bool, kind: CtxKind, ctx_id: i64) 
 /// `WebConference#active?` (including BBB `isMeetingRunning` when timestamps
 /// don't decide). Matches `app/models/web_conference.rb` lines 410-412 literally.
 async fn conference_active(
-    pool: &canvas_db::PgPool,
-    keys: &[String],
-    test_mode: bool,
+    ctx: &crate::ctx::Ctx,
     c: &ConferenceFullRow,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
@@ -164,9 +162,9 @@ async fn conference_active(
     }
     if c.kind.as_deref() == Some("BigBlueButtonConference") {
         let Some(ref key) = c.conference_key else { return Ok(false) };
-        let bbb = Bbb::load(pool, keys).await?;
+        let bbb = Bbb::load(ctx).await?;
         let fb = bbb.uses_fallback(c.settings.as_deref());
-        let xml = bbb.request(pool, test_mode, "isMeetingRunning", &[("meetingID", key)], fb).await?;
+        let xml = bbb.request(ctx.app.db.default_pool(), ctx.app.test_mode, "isMeetingRunning", &[("meetingID", key)], fb).await?;
         return Ok(xml.as_deref().and_then(|x| bbb::top_level_text(x, "running")).as_deref() == Some("true"));
     }
     // Wimba / default
@@ -175,9 +173,7 @@ async fn conference_active(
 
 /// `BigBlueButtonConference#end_meeting`.
 async fn bbb_end_meeting(
-    pool: &canvas_db::PgPool,
-    keys: &[String],
-    test_mode: bool,
+    ctx: &crate::ctx::Ctx,
     c: &ConferenceFullRow,
 ) -> Result<(), Fallback> {
     if c.kind.as_deref() != Some("BigBlueButtonConference") {
@@ -185,9 +181,9 @@ async fn bbb_end_meeting(
     }
     let Some(ref key) = c.conference_key else { return Ok(()) };
     let pw = yaml_get_str_pub(c.settings.as_deref(), "admin_key").unwrap_or_default();
-    let bbb = Bbb::load(pool, keys).await?;
+    let bbb = Bbb::load(ctx).await?;
     let fb = bbb.uses_fallback(c.settings.as_deref());
-    let _ = bbb.request(pool, test_mode, "end", &[("meetingID", key), ("password", &pw)], fb).await?;
+    let _ = bbb.request(ctx.app.db.default_pool(), ctx.app.test_mode, "end", &[("meetingID", key), ("password", &pw)], fb).await?;
     Ok(())
 }
 
@@ -291,9 +287,7 @@ fn extract_tag(chunk: &str, name: &str) -> Option<String> {
 }
 
 async fn fetch_bbb_recordings(
-    pool: &canvas_db::PgPool,
-    keys: &[String],
-    test_mode: bool,
+    ctx: &crate::ctx::Ctx,
     c: &ConferenceFullRow,
 ) -> Result<Vec<Value>, Fallback> {
     if c.kind.as_deref() != Some("BigBlueButtonConference") {
@@ -303,9 +297,9 @@ async fn fetch_bbb_recordings(
     if !yaml_get_bool_pub(c.settings.as_deref(), "record") {
         return Ok(vec![]);
     }
-    let bbb = Bbb::load(pool, keys).await?;
+    let bbb = Bbb::load(ctx).await?;
     let fb = bbb.uses_fallback(c.settings.as_deref());
-    let Some(xml) = bbb.request(pool, test_mode, "getRecordings", &[("meetingID", key)], fb).await? else {
+    let Some(xml) = bbb.request(ctx.app.db.default_pool(), ctx.app.test_mode, "getRecordings", &[("meetingID", key)], fb).await? else {
         return Ok(vec![]);
     };
     Ok(parse_bbb_recordings(&xml))
@@ -387,7 +381,7 @@ async fn serve_recording_ready(
             let raised = crate::rescue::Raised { class: "NoMethodError", message: "undefined method '[]' for nil" };
             return crate::rescue::api_error(&call, &facts, &act, &raised).await;
         }
-        let bbb = Bbb::load(pool, &call.ctx.app.encryption_keys).await?;
+        let bbb = Bbb::load(&call.ctx).await?;
         let secret = bbb.secret(false).unwrap_or_default().to_string();
         let signed = call.params.get("signed_parameters").unwrap_or("");
         let now_ts = call.ctx.clock.now_naive().and_utc().timestamp();
@@ -543,7 +537,7 @@ async fn settings_action(
     };
     let now = req.ctx.clock.now_naive();
     let finished = if conf.started_at.is_some() {
-        !conference_active(pool, &req.ctx.app.encryption_keys, req.ctx.app.test_mode, &conf, now).await?
+        !conference_active(&req.ctx, &conf, now).await?
     } else {
         false
     };
@@ -633,7 +627,7 @@ async fn recording_action(
         return Ok(unauthorized(&call));
     }
     let body = if let Some(rec_id) = call.params.get("recording_id") {
-        let recs = fetch_bbb_recordings(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &conf).await?;
+        let recs = fetch_bbb_recordings(&call.ctx, &conf).await?;
         recs.into_iter()
             .find(|r| r.get("recording_id").and_then(|v| v.as_str()) == Some(rec_id))
             .map(strip_state)
@@ -704,7 +698,7 @@ async fn delete_recording_action(
     }
     let deleted = if conf.kind.as_deref() == Some("BigBlueButtonConference") {
         if let Some(rec_id) = call.params.get("recording_id") {
-            let bbb = Bbb::load(pool, &call.ctx.app.encryption_keys).await?;
+            let bbb = Bbb::load(&call.ctx).await?;
             let fb = bbb.uses_fallback(conf.settings.as_deref());
             let xml = bbb
                 .request(pool, call.ctx.app.test_mode, "deleteRecordings", &[("recordID", rec_id)], fb)
@@ -784,11 +778,11 @@ async fn destroy_action(
         return Ok(unauthorized(&call));
     }
     // `after_destroy :end_meeting` & `after_destroy :delete_all_recordings`
-    let recs = fetch_bbb_recordings(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &conf).await?;
+    let recs = fetch_bbb_recordings(&call.ctx, &conf).await?;
     edb::destroy_conference(pool, conf.id).await?;
-    let _ = bbb_end_meeting(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &conf).await;
+    let _ = bbb_end_meeting(&call.ctx, &conf).await;
     if conf.kind.as_deref() == Some("BigBlueButtonConference") && !recs.is_empty() {
-        if let Ok(bbb) = Bbb::load(pool, &call.ctx.app.encryption_keys).await {
+        if let Ok(bbb) = Bbb::load(&call.ctx).await {
             let fb = bbb.uses_fallback(conf.settings.as_deref());
             for rec in &recs {
                 if let Some(rid) = rec.get("recording_id").and_then(|v| v.as_str()) {
@@ -911,7 +905,7 @@ async fn close_action(
         return Ok(unauthorized(&call));
     }
     let now = call.ctx.clock.now_naive();
-    let active = conference_active(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &conf, now).await?;
+    let active = conference_active(&call.ctx, &conf, now).await?;
     if !active {
         return Ok(call.json(json!({ "message": "conference is not active", "status": "bad_request" })));
     }
@@ -922,7 +916,7 @@ async fn close_action(
         return Err(Fallback("web_conference long_running active? check"));
     }
     // `BigBlueButtonConference#close` calls `end_meeting` then `super` (`ended_at = Time.now; save`)
-    let _ = bbb_end_meeting(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &conf).await;
+    let _ = bbb_end_meeting(&call.ctx, &conf).await;
     let merged_settings = if conf.kind.as_deref() == Some("BigBlueButtonConference") {
         Some(merge_bbb_settings_yaml(conf.settings.as_deref(), None)?)
     } else {
@@ -937,13 +931,13 @@ async fn close_action(
     if let Some(s) = merged_settings {
         closed.settings = Some(s);
     }
-    let recs = fetch_bbb_recordings(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &closed).await.map_err(Fallback::after_write)?;
+    let recs = fetch_bbb_recordings(&call.ctx, &closed).await.map_err(Fallback::after_write)?;
     let recs_out: Vec<Value> = recs
         .into_iter()
         .filter(|r| r.get("_state").and_then(|v| v.as_str()) != Some("deleted"))
         .map(strip_state)
         .collect();
-    let after_active = conference_active(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &closed, now).await.map_err(Fallback::after_write)?;
+    let after_active = conference_active(&call.ctx, &closed, now).await.map_err(Fallback::after_write)?;
     let finished = closed.started_at.is_some() && !after_active;
     let body = conference_with_perms_json(&call, kind, ctx_id, &r, &closed, recs_out, finished).await?;
     Ok(call.json(body))
@@ -1011,7 +1005,7 @@ async fn update_action(
         return Err(Fallback("conference update plugin"));
     }
     let now = call.ctx.clock.now_naive();
-    let active = conference_active(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &conf, now).await?;
+    let active = conference_active(&call.ctx, &conf, now).await?;
     let finished = conf.started_at.is_some() && !active;
     if !(r.create_conferences && r.content_edit && !finished) {
         if !json_req {
@@ -1209,7 +1203,7 @@ async fn update_action(
         let updated = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf.id)
             .await?
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        let recs = fetch_bbb_recordings(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &updated).await.map_err(Fallback::after_write)?;
+        let recs = fetch_bbb_recordings(&call.ctx, &updated).await.map_err(Fallback::after_write)?;
         let recs_out: Vec<Value> = recs
             .into_iter()
             .filter(|r| r.get("_state").and_then(|v| v.as_str()) != Some("deleted"))

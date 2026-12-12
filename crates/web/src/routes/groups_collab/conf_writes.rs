@@ -414,7 +414,7 @@ async fn create_action(
         if plugin != Plugin::BigBlueButton {
             return Err(Fallback("web_conference long_running active? check"));
         }
-        let bbb = super::bbb::Bbb::load(pool, &call.ctx.app.encryption_keys).await?;
+        let bbb = super::bbb::Bbb::load(&call.ctx).await?;
         let fallback = bbb.uses_fallback(None);
         bbb.send_request(pool, call.ctx.app.test_mode, "isMeetingRunning", &[("meetingID", "")], fallback).await?;
     }

@@ -18,6 +18,7 @@ struct Config {
 }
 
 pub(super) struct Bbb {
+    clock: crate::ctx::Clock,
     config: Option<Config>,
     fallback: Option<Config>,
     /// The current config's `use_fallback`.
@@ -52,13 +53,16 @@ fn escape(s: &str) -> String {
 
 impl Bbb {
     /// The `big_blue_button` and `big_blue_button_fallback` plugin settings.
-    pub(super) async fn load(pool: &canvas_db::PgPool, keys: &[String]) -> Result<Bbb, Fallback> {
+    pub(super) async fn load(ctx: &crate::ctx::Ctx) -> Result<Bbb, Fallback> {
+        let pool = ctx.app.db.default_pool();
+        let keys = &ctx.app.encryption_keys;
         let rows: Vec<PluginSettingRow> = sqlx_rows(pool).await?;
         let current = rows.iter().find(|r| r.name == "big_blue_button" && !r.disabled.unwrap_or(false));
         let use_fallback = current
             .and_then(|r| yaml_str(r.settings.as_deref(), "use_fallback"))
             .is_some_and(|v| !matches!(v.as_str(), "" | "false" | "0" | "f" | "off" | "no"));
         Ok(Bbb {
+            clock: ctx.clock,
             use_fallback,
             config: config(rows.iter().find(|r| r.name == "big_blue_button"), keys)?,
             fallback: config(rows.iter().find(|r| r.name == "big_blue_button_fallback"), keys)?,
@@ -101,7 +105,10 @@ impl Bbb {
         let Some(url) = self.generate_request(action, options, use_fallback_config) else { return Ok(None) };
         // Rails' `logger.debug "big blue button api call: #{url_str}"`
         tracing::info!(url = %url, "big blue button api call");
-        let res = canvas_http::timeout_protection(pool, "big_blue_button", test_mode, canvas_http::get(&url, 5, test_mode)).await?;
+        let res = canvas_http::timeout_protection(
+            pool, "big_blue_button", test_mode, self.clock, canvas_http::get(&url, 5, test_mode),
+        )
+        .await?;
         match res {
             Some(Ok(r)) if (200..300).contains(&r.status) => {
                 let body = String::from_utf8_lossy(&r.body).into_owned();

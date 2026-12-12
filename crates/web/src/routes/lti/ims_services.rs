@@ -2078,7 +2078,13 @@ async fn manage_subscription(
         ("POST", base, body.to_string().into_bytes())
     };
     let request = canvas_http::send_with_headers(method, &url, &headers, &body, std::time::Duration::from_secs(10));
-    let response = canvas_http::timeout_protection(pool, "live-events-subscription-service-session", test_mode, request)
+    let response = canvas_http::timeout_protection(
+        pool,
+        "live-events-subscription-service-session",
+        test_mode,
+        crate::ctx::Clock::Frozen(chrono::DateTime::from_timestamp(now, 0).unwrap_or_default()),
+        request,
+    )
         .await?
         .ok_or_else(|| Fallback::raised("Timeout::Error", "execution expired".into()))?
         .map_err(|err| http_error(&err, &url))?;

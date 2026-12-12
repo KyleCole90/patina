@@ -547,6 +547,47 @@ fn dechunk(mut raw: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// The Lua scripts are shared with Canvas::FailurePercentCounter. Both
+/// sorted sets must use the same Redis hash tag and the request's clock.
+struct PercentCounter {
+    count: String,
+    failures: String,
+    window: String,
+    clock: crate::ctx::Clock,
+}
+
+impl PercentCounter {
+    fn rate(&self, redis: &mut RedisClient, min_samples: i64) -> f64 {
+        const RATE: &str = include_str!("../../../../lib/canvas/failure_percent_counter/failure_rate.lua");
+        let now = self.clock.now().timestamp().to_string();
+        redis
+            .cmd(&["EVAL", RATE, "1", &self.count, &self.failures, &now, &self.window, &min_samples.to_string()])
+            .ok()
+            .and_then(|v| v.into_string())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0)
+    }
+
+    fn increment(&self, redis: &mut RedisClient, key: &str) {
+        const INCREMENT: &str = include_str!("../../../../lib/canvas/failure_percent_counter/increment_counter.lua");
+        let now = self.clock.now().timestamp().to_string();
+        let uuid = crate::api::error_report::request_context_id();
+        let _ = redis.cmd(&["EVAL", INCREMENT, "1", &self.count, key, &now, &uuid, &self.window]);
+    }
+}
+
+async fn service_setting(
+    pool: &canvas_db::PgPool,
+    service: &str,
+    name: &str,
+    default: &str,
+) -> Result<String, crate::api::Fallback> {
+    if let Some(value) = canvas_db::settings::get(pool, &format!("service_{service}_{name}")).await? {
+        return Ok(value);
+    }
+    Ok(canvas_db::settings::get(pool, &format!("service_generic_{name}")).await?.unwrap_or_else(|| default.into()))
+}
+
 /// `Canvas.timeout_protection(service)` without `raise_on_timeout`: `None`
 /// when the service's timeout count has reached its cutoff (the call is
 /// skipped) or the call times out (counted).
@@ -554,48 +595,69 @@ pub async fn timeout_protection<T, F>(
     pool: &canvas_db::PgPool,
     service: &str,
     test_mode: bool,
+    clock: crate::ctx::Clock,
     call: F,
 ) -> Result<Option<T>, crate::api::Fallback>
 where
     F: std::future::Future<Output = T>,
 {
+    use crate::api::paginate::ruby_to_i;
     let setting = |name: String| async move { canvas_db::settings::get(pool, &name).await };
-    let timeout: f64 = match setting(format!("service_{service}_timeout")).await? {
-        Some(v) => v.trim().parse().unwrap_or(0.0),
-        None => 15.0,
-    };
-    let mut r = redis(test_mode);
-    // `timeout_protection_method == "percentage"` keeps other Redis state
-    if setting(format!("service_{service}_timeout_protection_method")).await?.as_deref() == Some("percentage") && r.is_some() {
-        return Err(crate::api::Fallback("timeout_protection percentage method"));
-    }
+    let timeout = setting(format!("service_{service}_timeout")).await?
+        .map_or(15.0, |s| s.trim().parse::<f64>().unwrap_or(0.0));
+    let mut redis = redis(test_mode);
     let key = format!("service:timeouts:{service}:error_count");
-    if let Some(client) = r.as_mut() {
-        let cutoff: i64 = match setting(format!("service_{service}_cutoff")).await? {
-            Some(v) => v.trim().parse().unwrap_or(0),
-            None => match setting("service_generic_cutoff".into()).await? {
-                Some(v) => v.trim().parse().unwrap_or(0),
-                None => 3,
-            },
-        };
-        let count: i64 = client.get(&key).ok().flatten().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        if count >= cutoff {
-            return Ok(None);
+    let mut percent = None;
+    let mut ttl = 0;
+    if let Some(client) = redis.as_mut() {
+        // Finish all settings reads before mutating Redis or issuing the request.
+        ttl = ruby_to_i(&service_setting(pool, service, "error_ttl", "60").await?);
+        if setting(format!("service_{service}_timeout_protection_method")).await?.as_deref() == Some("percentage") {
+            let base = format!("service:timeouts:{service}:percent_counter");
+            let active = format!("{base}:protection_activated");
+            if client.get(&active).ok().flatten().is_some() {
+                return Ok(None);
+            }
+            let threshold = service_setting(pool, service, "failure_rate_cutoff", ".2").await?;
+            let min = ruby_to_i(&service_setting(pool, service, "min_samples", "100").await?);
+            let period = ruby_to_i(&service_setting(pool, service, "counter_window", "60").await?);
+            let counter = PercentCounter {
+                count: format!("{{{base}}}:total_count"),
+                failures: format!("{{{base}}}:fail"),
+                window: period.to_string(),
+                clock,
+            };
+            // Rails tests the rate *before* counting this call. Even a
+            // success can take the counter over the minimum sample size.
+            if counter.rate(client, min) >= threshold.trim().parse::<f64>().unwrap_or(0.0) {
+                let _ = client.cmd(&["SET", &active, "true"]);
+                let _ = client.expire(&active, ttl);
+                return Ok(None);
+            }
+            counter.increment(client, &counter.count);
+            percent = Some(counter);
+        } else {
+            let cutoff = ruby_to_i(&service_setting(pool, service, "cutoff", "3").await?);
+            let count = client.get(&key).ok().flatten().as_deref().map_or(0, ruby_to_i);
+            if count >= cutoff {
+                return Ok(None);
+            }
         }
     }
-    match tokio::time::timeout(Duration::from_secs_f64(timeout.max(0.0)), call).await {
+    // Timeout.timeout(nil or 0) runs the block without a deadline.
+    if timeout == 0.0 {
+        return Ok(Some(call.await));
+    }
+    match tokio::time::timeout(Duration::try_from_secs_f64(timeout).unwrap_or_default(), call).await {
         Ok(v) => Ok(Some(v)),
         Err(_) => {
-            if let Some(client) = r.as_mut() {
-                let ttl: i64 = match setting(format!("service_{service}_error_ttl")).await? {
-                    Some(v) => v.trim().parse().unwrap_or(0),
-                    None => match setting("service_generic_error_ttl".into()).await? {
-                        Some(v) => v.trim().parse().unwrap_or(0),
-                        None => 60,
-                    },
-                };
-                let _ = client.cmd(&["INCRBY", &key, "1"]);
-                let _ = client.expire(&key, ttl);
+            if let Some(client) = redis.as_mut() {
+                if let Some(counter) = percent {
+                    counter.increment(client, &counter.failures);
+                } else {
+                    let _ = client.cmd(&["INCRBY", &key, "1"]);
+                    let _ = client.expire(&key, ttl);
+                }
             }
             Ok(None)
         }

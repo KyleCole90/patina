@@ -278,7 +278,7 @@ async fn join(
     }
     let author = row.user_id == Some(me);
     let can_initiate = cc && (author || can_add);
-    let bbb = Bbb::load(pool, &req.ctx.app.encryption_keys).await?;
+    let bbb = Bbb::load(&req.ctx).await?;
     if truthy(Some(&bbb.config_value("send_avatar"))) {
         return Err(Fallback("conference join avatarURL"));
     }

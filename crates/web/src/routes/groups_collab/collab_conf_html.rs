@@ -699,6 +699,11 @@ pub(crate) async fn render_collaborations_index(
             action = esc(&form_action),
         ));
         for &(name, kind) in &collab_types {
+            // _forms checks both the plugin (in collab_types) and
+            // the domain root account's allowed_services.
+            if kind == "google_docs" && !crate::page::root_service_enabled(shell.root.allowed_services.as_deref(), "google_drive") {
+                continue;
+            }
             if kind == "etherpad" && sunsetting_etherpad {
                 continue;
             }
@@ -1422,7 +1427,7 @@ pub(crate) async fn render_conferences_index(
     // from leaves no recordings and an inactive conference.
     let mut bbb_inactive: HashSet<i64> = HashSet::new();
     if conferences.iter().any(|c| bbb_needs_external_call(c, now)) {
-        let bbb = super::bbb::Bbb::load(pool, &req.ctx.app.encryption_keys).await?;
+        let bbb = super::bbb::Bbb::load(&req.ctx).await?;
         let test_mode = req.ctx.app.test_mode;
         let is_bbb = |c: &&WebConferenceRow| c.conference_type.as_deref() == Some("BigBlueButton");
         let recorded: Vec<&WebConferenceRow> = conferences
