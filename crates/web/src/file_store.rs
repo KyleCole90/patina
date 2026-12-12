@@ -2106,3 +2106,23 @@ pub fn number_to_human_size(size: i64) -> String {
     }
     format!("{s} {}", UNITS[unit])
 }
+
+/// Attachment#run_after_attachment_saved schedules delay.infer_encoding
+/// on the attachment itself for text without a known encoding.
+pub(crate) async fn enqueue_infer_encoding(
+    conn: &mut sqlx::PgConnection,
+    id: i64,
+    shard: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), crate::api::Fallback> {
+    use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions, Sender};
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_record("Attachment", id, "infer_encoding").sender(Sender::SelfObject),
+    );
+    let opts = RubyOptions {
+        shard_id: ruby::shard_id_from_default(shard),
+        ..Default::default()
+    };
+    ruby::enqueue(conn, &job, &opts, now).await.map_err(crate::api::Fallback::after_write)?;
+    Ok(())
+}

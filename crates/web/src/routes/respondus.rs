@@ -1005,20 +1005,9 @@ impl Api<'_> {
         if d.root_attachment.is_none() {
             d.store.write(att, "qti_import.zip", &d.bytes).map_err(Fallback::after_write)?;
             if d.content_type.contains("text") {
-                // `delay.infer_encoding`
                 let shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
-                let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-                    canvas_jobs::ruby::PerformableMethod::on_record("Attachment", att, "infer_encoding")
-                        .sender(canvas_jobs::ruby::Sender::SelfObject),
-                );
-                let opts = canvas_jobs::ruby::RubyOptions {
-                    shard_id: canvas_jobs::ruby::shard_id_from_default(shard),
-                    ..canvas_jobs::ruby::RubyOptions::default()
-                };
                 let mut conn = pool.acquire().await.map_err(db_err)?;
-                canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
-                    .await
-                    .map_err(Fallback::after_write)?;
+                crate::file_store::enqueue_infer_encoding(&mut conn, att, shard, now).await?;
             }
         }
         rdb::set_migration_attachment(pool, cm_id, att, now).await.map_err(db_err)?;

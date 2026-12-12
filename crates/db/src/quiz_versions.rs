@@ -56,12 +56,28 @@ pub async fn after_save_leading(
     now: NaiveDateTime,
     leading: &[&str],
 ) -> Result<RowAttrs, sqlx::Error> {
+    after_save_in_zone(pool, before, quiz_id, now, leading, |_| {}).await
+}
+
+/// Like after_save_leading, with the request's Time.zone applied to the
+/// version snapshot. Keep UTC for comparing old and new attributes.
+pub async fn after_save_in_zone(
+    pool: &PgPool,
+    before: Option<&RowAttrs>,
+    quiz_id: i64,
+    now: NaiveDateTime,
+    leading: &[&str],
+    in_zone: impl FnOnce(&mut RowAttrs),
+) -> Result<RowAttrs, sqlx::Error> {
     if let Some(b) = before {
         set_last_assignment_id(pool, b).await?;
     }
-    let after = snapshot(pool, quiz_id).await?;
+    let mut after = snapshot(pool, quiz_id).await?;
+    if before.is_some_and(|b| b.same_except_updated_at(&after)) {
+        return Ok(after);
+    }
+    in_zone(&mut after);
     let yaml = match before {
-        Some(b) if b.same_except_updated_at(&after) => return Ok(after),
         Some(_) => after.version_yaml(leading),
         None => after.new_record_version_yaml(),
     };
