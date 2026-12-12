@@ -10,6 +10,7 @@
 
 mod accounts_api;
 mod accounts_extra;
+mod admin_notices;
 pub(crate) mod admins;
 mod alerts;
 mod apps_page;

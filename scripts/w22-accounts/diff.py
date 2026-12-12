@@ -287,7 +287,9 @@ def masked(cols, lines, table=""):
             i = names.index("data")
             if i < len(f):
                 f[i] = re.sub(r'(hostname|pid|request_id|session_id|REMOTE_ADDR|hash|lti_id): [^\\]*', r'\1: M', f[i])
-        out.append(re.sub(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', 'UUID', "\t".join(f)))
+        row = re.sub(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', 'UUID', "\t".join(f))
+        # a new channel's random `confirmation_code` in its registration link
+        out.append(re.sub(r'/register/[A-Za-z0-9]{25}\b', '/register/CODE', row))
     return sorted(out)
 
 def full_diff(ta, tb):

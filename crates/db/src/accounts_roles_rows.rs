@@ -181,17 +181,6 @@ pub async fn user_has_any_active_pseudonym(
     .await
 }
 
-pub async fn any_admin_notifications_configured(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(
-             SELECT 1 FROM public.notifications
-             WHERE name IN ('New Account User', 'Account User Registration', 'Account User Notification')
-         )",
-    )
-    .fetch_one(pool)
-    .await
-}
-
 pub async fn create_or_reactivate_account_user(
     pool: &PgPool,
     account_id: i64,
@@ -223,6 +212,9 @@ pub async fn create_or_reactivate_account_user(
             .bind(now)
             .execute(&mut *tx)
             .await?;
+            // `update_account_associations_later` (inline outside production):
+            // the account chain joins the user's associations
+            insert_chain_associations(&mut tx, user_id, root_account_id, account_chain_ids, user_workflow_state, now).await?;
             sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
                 .bind(user_id)
                 .bind(now)
@@ -245,25 +237,7 @@ pub async fn create_or_reactivate_account_user(
         .fetch_one(&mut *tx)
         .await?;
 
-        if user_workflow_state != "creation_pending" && user_workflow_state != "deleted" {
-            for (depth, &aid) in account_chain_ids.iter().enumerate() {
-                sqlx::query(
-                    "INSERT INTO public.user_account_associations
-                         (user_id, account_id, depth, root_account_id, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $5)
-                     ON CONFLICT (user_id, account_id) DO UPDATE
-                     SET depth = LEAST(public.user_account_associations.depth, EXCLUDED.depth),
-                         updated_at = EXCLUDED.updated_at",
-                )
-                .bind(user_id)
-                .bind(aid)
-                .bind(depth as i32)
-                .bind(root_account_id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
+        insert_chain_associations(&mut tx, user_id, root_account_id, account_chain_ids, user_workflow_state, now).await?;
         sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
             .bind(user_id)
             .bind(now)
@@ -274,6 +248,39 @@ pub async fn create_or_reactivate_account_user(
 
     tx.commit().await?;
     Ok(id)
+}
+
+/// `user.update_account_associations` with the account chain precalculated:
+/// each chain account at its depth (skipped for creation-pending or deleted users).
+async fn insert_chain_associations(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: i64,
+    root_account_id: i64,
+    account_chain_ids: &[i64],
+    user_workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if user_workflow_state == "creation_pending" || user_workflow_state == "deleted" {
+        return Ok(());
+    }
+    for (depth, &aid) in account_chain_ids.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO public.user_account_associations
+                 (user_id, account_id, depth, root_account_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $5)
+             ON CONFLICT (user_id, account_id) DO UPDATE
+             SET depth = EXCLUDED.depth, updated_at = EXCLUDED.updated_at
+             WHERE public.user_account_associations.depth > EXCLUDED.depth",
+        )
+        .bind(user_id)
+        .bind(aid)
+        .bind(depth as i32)
+        .bind(root_account_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn soft_delete_account_user(
@@ -653,4 +660,46 @@ fn escape_like(s: &str) -> String {
         }
     }
     out
+}
+
+/// `account.active_account_users`: each active admin's user and role.
+pub async fn active_account_user_roles(pool: &PgPool, account_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT user_id, role_id FROM public.account_users
+         WHERE account_id = $1 AND workflow_state = 'active' ORDER BY id",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// What the new-admin messages read off the admin: `user.name`, `user.email`
+/// (`email_channel`), `user.pseudonym.unique_id` and
+/// `user.communication_channel.confirmation_code` (any type, by position).
+#[derive(Debug, FromRow)]
+pub struct AdminNoticeUser {
+    pub name: Option<String>,
+    pub workflow_state: String,
+    pub email: Option<String>,
+    pub login: Option<String>,
+    pub cc_code: Option<String>,
+}
+
+pub async fn admin_notice_user(pool: &PgPool, user_id: i64) -> Result<Option<AdminNoticeUser>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.name, u.workflow_state,
+                (SELECT path FROM public.communication_channels
+                 WHERE user_id = u.id AND path_type = 'email' AND workflow_state <> 'retired'
+                 ORDER BY position, id LIMIT 1) AS email,
+                (SELECT unique_id FROM public.pseudonyms
+                 WHERE user_id = u.id AND workflow_state <> 'deleted'
+                 ORDER BY position, id LIMIT 1) AS login,
+                (SELECT confirmation_code FROM public.communication_channels
+                 WHERE user_id = u.id AND workflow_state <> 'retired'
+                 ORDER BY position, id LIMIT 1) AS cc_code
+         FROM public.users u WHERE u.id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
 }

@@ -220,7 +220,7 @@ pub(crate) fn layout_loc(base: &str, locale: &str, inner: &str, footer_link: Opt
 }
 
 /// `populate_body`'s email footer after the text body.
-fn with_footer(base: &str, body: &str) -> String {
+pub(crate) fn with_footer(base: &str, body: &str) -> String {
     with_footer_loc(base, "en", body)
 }
 
@@ -1566,7 +1566,7 @@ fn new_discussion_topic(base: &str, course_id: i64, course_name: &str, topic_id:
 /// `DelayedMessage#set_send_at` for one summary: daily at 6pm in the user's zone
 /// (Denver without one), weekly in the user's bucket of the 24 hours from
 /// Saturday midnight Eastern (`User#weekly_notification_time`).
-fn summary_send_at(
+pub(crate) fn summary_send_at(
     s: &ns::Summary,
     shard_id: i64,
     now: chrono::NaiveDateTime,

@@ -519,9 +519,25 @@ async fn create_action(call: Call, raw_account: String, lang: Option<String>) ->
     } else {
         true
     };
-    if send_confirmation && rdb::any_admin_notifications_configured(pool).await? {
-        return Err(Fallback("admins#create broadcast notification"));
-    }
+    // `admin.save` runs only for a new or reactivated row
+    let existing = rdb::find_account_user(pool, account.id, target_uid, role.id).await?;
+    let notices = match &existing {
+        Some(au) if au.workflow_state == "active" => None,
+        _ => Some(
+            super::admin_notices::plan(
+                &call,
+                &mut perm,
+                account.id,
+                account.name.as_deref().unwrap_or_default(),
+                root_id,
+                (role.id, &role.name),
+                target_uid,
+                existing.is_none(),
+                send_confirmation,
+            )
+            .await?,
+        ),
+    };
 
     let now = call.ctx.clock.now_naive();
     let au_id = rdb::create_or_reactivate_account_user(
@@ -535,6 +551,10 @@ async fn create_action(call: Call, raw_account: String, lang: Option<String>) ->
         now,
     )
     .await?;
+
+    if let Some(notices) = notices {
+        notices.write(pool, au_id, now).await?;
+    }
 
     let row = AccountUserRow {
         id: au_id,
@@ -809,13 +829,16 @@ pub async fn web_add_account_user(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| web_add_account_user_action(call, account_id, lang)).await
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    api::serve_json(app, req, move |call| web_add_account_user_action(call, account_id, lang, xhr)).await
 }
 
 /// Adds the `UserList` v1 users as admins with `role_id` (or `AccountAdmin`).
 /// Lists that would create users, or add several (`User.where` has no
 /// order), stay in Rails.
-async fn web_add_account_user_action(call: Call, raw_account: String, lang: Option<String>) -> Outcome {
+async fn web_add_account_user_action(call: Call, raw_account: String, lang: Option<String>, xhr: bool) -> Outcome {
+    // `cache_buster`, for what the action renders
+    let cache_buster = |res| crate::routes::auth::login_redirect::cache_buster(xhr, res);
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -865,7 +888,7 @@ async fn web_add_account_user_action(call: Call, raw_account: String, lang: Opti
     let list = crate::routes::users::user_list_v1::resolve(pool, root_id, preferred, call.params.value("user_list")).await?;
     let [target] = list.addresses.as_slice() else {
         if list.addresses.is_empty() {
-            return Ok(call.json(json!([])));
+            return Ok(cache_buster(call.json(json!([]))));
         }
         return Err(Fallback("add_account_user several users"));
     };
@@ -877,9 +900,6 @@ async fn web_add_account_user_action(call: Call, raw_account: String, lang: Opti
         && (!role.is_account_role() || !role.account_id.is_some_and(|aid| chain_ids.contains(&aid)))
     {
         return Err(Fallback("add_account_user invalid role"));
-    }
-    if rdb::any_admin_notifications_configured(pool).await? {
-        return Err(Fallback("add_account_user broadcast notification"));
     }
     let new_name = match target.user_id {
         Some(_) => None,
@@ -917,6 +937,27 @@ async fn web_add_account_user_action(call: Call, raw_account: String, lang: Opti
     let user = canvas_db::users_rows::find_user(pool, target_uid)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
+    // `admin.save!` and its notices run only for a new or reactivated row
+    let existing = rdb::find_account_user(pool, account.id, target_uid, role.id).await?;
+    let notices = match &existing {
+        Some(au) if au.workflow_state == "active" => None,
+        _ => {
+            let planned = super::admin_notices::plan(
+                &call,
+                &mut perm,
+                account.id,
+                account.name.as_deref().unwrap_or_default(),
+                root_id,
+                (role.id, &role.name),
+                target_uid,
+                existing.is_none(),
+                true,
+            )
+            .await;
+            // a user `UserList#users` just created is already saved
+            Some(planned.map_err(|e| if target.user_id.is_none() { Fallback::after_write(e) } else { e })?)
+        }
+    };
     let now = call.ctx.clock.now_naive();
     let au_id = rdb::create_or_reactivate_account_user(
         pool,
@@ -929,9 +970,12 @@ async fn web_add_account_user_action(call: Call, raw_account: String, lang: Opti
         now,
     )
     .await?;
+    if let Some(notices) = notices {
+        notices.write(pool, au_id, now).await?;
+    }
     let membership_type = if role.name == "AccountAdmin" || role.name.is_empty() { "Account Admin".to_string() } else { role.name.clone() };
     let email = canvas_db::users::email(pool, target_uid).await?;
-    Ok(call.json(json!([{ "enrollment": {
+    Ok(cache_buster(call.json(json!([{ "enrollment": {
         "id": au_id,
         "name": user.name,
         "role_id": role.id,
@@ -940,7 +984,7 @@ async fn web_add_account_user_action(call: Call, raw_account: String, lang: Opti
         "user_id": target_uid,
         "type": "admin",
         "email": email,
-    } }])))
+    } }]))))
 }
 
 /// `User.new(name: a[:name] || a[:address])`'s name and sortable name, for
