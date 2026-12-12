@@ -257,6 +257,13 @@ async fn raised_page(
             req.ctx.login = None;
             crate::after_write::note_who(None, req.ctx.domain_root_account.id);
         }
+        if let Some(uid) = error_at.and_then(|at| at.feed_user) {
+            let user = canvas_db::users::find(req.ctx.app.db.default_pool(), uid)
+                .await?.ok_or(Fallback::AFTER_WRITE)?;
+            req.ctx.login = Some(crate::auth::Login {
+                user, pseudonym: None, source: crate::auth::Source::Session, real: None,
+            });
+        }
         // a registered path extension (`.atom`) decides the format before Accept
         let json_request = !req.html_format || request_format(&req).is_some_and(|f| !f.is_empty() && f != "html");
         if xhr || is_text {
@@ -343,11 +350,19 @@ async fn raised_page(
             page.context_crumbs = 0;
             page.active_tab = action_tab.or_else(|| noted_tab.map(Into::into));
         }
+        if error_at.is_some_and(|at| at.feed_user.is_some() && matches!(at.ctx, Some(("User", _)))) {
+            page.context_features = Some([false, false]);
+        }
         let mut res = crate::page::render(&req, &shell, page).await?;
         *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
         if json_request && !before_format {
-            // the HTML template keeps the request's JSON content type
-            res.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json; charset=utf-8"));
+            // The HTML template keeps the negotiated content type.
+            let content_type = if parts2.uri.path().ends_with(".atom") {
+                "application/atom+xml; charset=utf-8"
+            } else {
+                "application/json; charset=utf-8"
+            };
+            res.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static(content_type));
         }
         // the page is rendered (it never shows the id): write the report
         let path_parameters: Vec<(&str, &str)> = if path_parameters.is_empty() {
@@ -809,6 +824,10 @@ fn request_format(req: &crate::page::Req) -> Option<&'static str> {
 /// [`Fallback::not_found_at`] or [`Fallback::unauthorized_at`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ErrorAt {
+    /// get_feed_context overrides the session login for this request.
+    pub feed_user: Option<i64>,
+    /// The action can load elementary courses in the regular error layout.
+    pub allow_k5: bool,
     /// `@context` as (`"Course"`, id); `None` for no context, or the viewer
     /// on the 401 page (bare `/files/:id`).
     pub ctx: Option<(&'static str, i64)>,
@@ -1070,6 +1089,7 @@ async fn context_layout(
             let load = crate::page::context::LoadOpts {
                 any_root: true,
                 defer_badge: at.no_badge,
+                k5: at.allow_k5,
                 ..Default::default()
             };
             let c = CourseShell::load_opts(req, shell, id, &[], load).await?;

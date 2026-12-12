@@ -263,7 +263,7 @@ async fn calendars_show_page(
         vec![]
     };
 
-    // If include_contexts names any context not already loaded, fall back to Rails
+    // Contexts already loaded by membership or subscription stay first.
     let mut loaded_assets: HashSet<String> = HashSet::new();
     if cal_ctx == CalCtx::User {
         loaded_assets.insert(format!("user_{me}"));
@@ -277,42 +277,35 @@ async fn calendars_show_page(
     for a in &enabled_accts {
         loaded_assets.insert(format!("account_{}", a.id));
     }
-    // `get_all_pertinent_contexts(include_contexts:)`: other contexts the user can read
-    // come last; only courses are ported
+    // Context.find_by_asset_string accepts courses (including syllabus links),
+    // groups, users and accounts. The controller already removed sections.
+    use super::ContextRef as Extra;
     let pertinent_courses = courses.len();
     let pertinent_groups = groups.len();
-    // extras in include_contexts order, as indexes into `courses` and `groups`
-    let mut extras: Vec<(bool, usize)> = Vec::new();
-    if let Some(ref inc) = include_contexts_list {
-        let mut extra_codes: Vec<(bool, i64)> = Vec::new();
-        for code in inc.iter().filter(|code| !loaded_assets.contains(*code)) {
-            let parsed = match code.split_once('_') {
-                Some(("course", id)) => id.parse::<i64>().ok().map(|id| (false, id)),
-                Some(("group", id)) => id.parse::<i64>().ok().map(|id| (true, id)),
-                _ => None,
-            };
-            match parsed {
-                Some(c) if !extra_codes.contains(&c) => extra_codes.push(c),
-                Some(_) => {}
-                None => return Err(Fallback("calendars#show extra include_contexts")),
-            }
+    let mut extras = Vec::new();
+    let mut extra_course_ids = Vec::new();
+    let mut extra_group_ids = Vec::new();
+    let mut extra_user_ids = Vec::new();
+    let mut extra_account_ids = Vec::new();
+    for code in include_contexts_list.iter().flatten() {
+        let code = code.replacen("course_syllabus_", "course_", 1);
+        let Some(ctx) = Extra::parse(&code)? else { continue };
+        if !loaded_assets.insert(ctx.asset_string()) {
+            continue;
         }
-        let course_ids: Vec<i64> = extra_codes.iter().filter(|(g, _)| !g).map(|(_, id)| *id).collect();
-        let group_ids: Vec<i64> = extra_codes.iter().filter(|(g, _)| *g).map(|(_, id)| *id).collect();
-        let course_rows = cdb::courses_by_ids(pool, &course_ids).await?;
-        let group_rows = cdb::groups_by_ids(pool, &group_ids).await?;
-        for (is_group, id) in extra_codes {
-            if is_group {
-                if let Some(row) = group_rows.iter().find(|r| r.id == id) {
-                    extras.push((true, groups.len()));
-                    groups.push(row.clone());
-                }
-            } else if let Some(row) = course_rows.iter().find(|r| r.id == id) {
-                extras.push((false, courses.len()));
-                courses.push(row.clone());
-            }
+        match ctx {
+            Extra::Course(id) => extra_course_ids.push(id),
+            Extra::Group(id) => extra_group_ids.push(id),
+            Extra::User(id) => extra_user_ids.push(id),
+            Extra::Account(id) => extra_account_ids.push(id),
+            _ => continue,
         }
+        extras.push(ctx);
     }
+    courses.extend(cdb::courses_by_ids(pool, &extra_course_ids).await?);
+    groups.extend(cdb::groups_by_ids(pool, &extra_group_ids).await?);
+    let extra_accounts = cdb::account_cals_by_ids(pool, &extra_account_ids).await?;
+    let extra_users = cdb::users_by_ids(pool, &extra_user_ids).await?;
 
     // Preferences
     let account_calendar_events_seen: Value =
@@ -391,7 +384,7 @@ async fn calendars_show_page(
         .into_iter()
         .map(|t| (t.id, t))
         .collect();
-    let all_secs = cdb::active_sections_for_courses(pool, &course_ids).await?;
+    let all_secs = cdb::active_sections_in_association_order(pool, &course_ids).await?;
     let all_sec_ids: Vec<i64> = all_secs.iter().map(|s| s.id).collect();
     let mut secs_by_course: HashMap<i64, Vec<_>> = HashMap::new();
     for s in all_secs {
@@ -414,11 +407,11 @@ async fn calendars_show_page(
     for c in &courses {
         acct_ids.push(AccountId(c.account_id));
     }
-    for a in &enabled_accts {
+    for a in enabled_accts.iter().chain(&extra_accounts) {
         acct_ids.push(AccountId(a.id));
     }
     let scope = GroupScope {
-        users: vec![UserId(me)],
+        users: std::iter::once(UserId(me)).chain(extra_users.iter().map(|u| UserId(u.id))).collect(),
         accounts: acct_ids,
         courses: course_ids.iter().copied().map(CourseId).collect(),
         course_sections: all_sec_ids,
@@ -430,7 +423,6 @@ async fn calendars_show_page(
 
     // `@contexts << context if context.grants_right?(@current_user, session, :read)`:
     // an `include_contexts` course the user can't read isn't one of `@contexts`
-    let extra_course_ids: Vec<i64> = extras.iter().filter(|(g, _)| !g).map(|&(_, i)| courses[i].id).collect();
     let unreadable: HashSet<i64> = if extra_course_ids.is_empty() {
         HashSet::new()
     } else {
@@ -517,29 +509,53 @@ async fn calendars_show_page(
             // `calendar_contexts` granting `:create_conferences` (a user never does)
             let mut conf_out: Vec<String> = Vec::new();
 
-            // 1. User context (@current_user), when it is `@context`
-            if cal_ctx == CalCtx::User {
-                let pu = &p.facts.users[&UserId(me)];
-                let u_asset = format!("user_{me}");
+            enum Entry<'e> {
+                User(&'e cdb::UserCalRow),
+                Course(&'e CourseCalRow),
+                Group(&'e cdb::GroupCalRow),
+                Account(&'e cdb::AccountCalRow),
+            }
+            // Memberships and subscriptions precede readable extras in URL order.
+            let entries = (cal_ctx == CalCtx::User).then_some(Entry::User(&user_row)).into_iter()
+                .chain(courses[..pertinent_courses].iter().map(Entry::Course))
+                .chain(groups[..pertinent_groups].iter().map(Entry::Group))
+                .chain(enabled_accts.iter().map(Entry::Account))
+                .chain(extras.iter().filter_map(|&ctx| match ctx {
+                    Extra::Course(id) if !unreadable.contains(&id) =>
+                        courses[pertinent_courses..].iter().find(|c| c.id == id).map(Entry::Course),
+                    Extra::Group(id) if p.facts.group_facts.groups.get(&id).is_some_and(|g| p.grants(g, u, "read")) =>
+                        groups[pertinent_groups..].iter().find(|g| g.id == id).map(Entry::Group),
+                    Extra::Account(id) if p.facts.accounts.get(&AccountId(id)).is_some_and(|a| p.grants(a, u, "read")) =>
+                        extra_accounts.iter().find(|a| a.id == id).map(Entry::Account),
+                    Extra::User(id) if p.facts.users.get(&UserId(id)).is_some_and(|user| p.grants(user, u, "read")) =>
+                        extra_users.iter().find(|user| user.id == id).map(Entry::User),
+                    _ => None,
+                }));
+            for entry in entries {
+              match entry {
+              Entry::User(user_row) => {
+                let uid = user_row.id;
+                let pu = &p.facts.users[&UserId(uid)];
+                let u_asset = format!("user_{uid}");
                 if p.grants(pu, u, "manage_calendar") {
                     manage_out.push(u_asset.clone());
                 }
                 let u_info = json!({
                     "name": user_row.name,
                     "asset_string": u_asset,
-                    "id": me,
+                    "id": uid,
                     "type": "user",
-                    "url": format!("{}/about/{me}", shell.base_url),
-                    "create_calendar_event_url": format!("/users/{me}/calendar_events"),
+                    "url": if uid == me { format!("{}/about/{uid}", shell.base_url) } else { format!("/users/{uid}") },
+                    "create_calendar_event_url": format!("/users/{uid}/calendar_events"),
                     "create_assignment_url": "",
                     "create_appointment_group_url": "",
-                    "new_calendar_event_url": format!("/users/{me}/calendar_events/new"),
+                    "new_calendar_event_url": format!("/users/{uid}/calendar_events/new"),
                     "new_assignment_url": "",
-                    "calendar_event_url": format!("/users/{me}/calendar_events/%7B%7B%20id%20%7D%7D"),
+                    "calendar_event_url": format!("/users/{uid}/calendar_events/%7B%7B%20id%20%7D%7D"),
                     "assignment_url": "",
                     "assignment_override_url": "",
                     "appointment_group_url": "",
-                    "can_create_calendar_events": true,
+                    "can_create_calendar_events": p.grants(pu, u, "manage_calendar"),
                     "can_create_assignments": false,
                     "assignment_groups": [],
                     "can_create_appointment_groups": false,
@@ -558,31 +574,7 @@ async fn calendars_show_page(
                     "default_allow_observer_signup": false,
                 });
                 ctxs_out.push(u_info);
-            }
-
-            // 2. Courses, groups, account calendars, then `include_contexts` extras
-            enum Entry<'e> {
-                Course(&'e CourseCalRow),
-                Group(&'e cdb::GroupCalRow),
-                Account(&'e cdb::AccountCalRow),
-            }
-            let entries = courses[..pertinent_courses]
-                .iter()
-                .map(Entry::Course)
-                .chain(groups[..pertinent_groups].iter().map(Entry::Group))
-                .chain(enabled_accts.iter().map(Entry::Account))
-                .chain(extras.iter().filter_map(|&(is_group, i)| {
-                    // `context.grants_right?(@current_user, session, :read)`
-                    if is_group {
-                        let g = &groups[i];
-                        p.facts.group_facts.groups.get(&g.id).is_some_and(|pg| p.grants(pg, u, "read")).then_some(Entry::Group(g))
-                    } else {
-                        let c = &courses[i];
-                        p.facts.courses.get(&CourseId(c.id)).is_some_and(|pc| p.grants(pc, u, "read")).then_some(Entry::Course(c))
-                    }
-                }));
-            for entry in entries {
-              match entry {
+              }
               Entry::Course(c) => {
                 let pc = &p.facts.courses[&CourseId(c.id)];
                 let c_asset = format!("course_{}", c.id);
@@ -1338,7 +1330,7 @@ pub async fn calendar_event_new_html(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    login_redirect::serve_user(app, req, move |req| calendar_event_form_page(req, headers, path, false)).await
+    login_redirect::serve_user(app, req, move |req| calendar_event_form_page(req, headers, path, false, None)).await
 }
 
 pub async fn calendar_event_edit_html(
@@ -1347,48 +1339,45 @@ pub async fn calendar_event_edit_html(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    login_redirect::serve_user(app, req, move |req| calendar_event_form_page(req, headers, path, true)).await
+    login_redirect::serve_user(app, req, move |req| calendar_event_form_page(req, headers, path, true, None)).await
 }
 
-/// `return_to_calendar`'s explicit `return_to`: Rails keeps it only when
-/// it mentions "calendar", and `clean_return_to` re-anchors its path,
-/// query and fragment on this host. `Ok(None)` is Rails ignoring it.
-/// Anything `URI.parse` might split differently falls back.
-fn calendar_return_to(raw: &str, base: &str) -> Result<Option<String>, Fallback> {
+/// Keep an explicit return URL only when it mentions the calendar.
+fn calendar_return_to(raw: &str, base: &str) -> Option<String> {
     if !raw.contains("calendar") {
-        return Ok(None);
+        return None;
     }
-    let unsure = Fallback("calendar_events form return_to");
-    let rest = match raw.strip_prefix("http://").or_else(|| raw.strip_prefix("https://")) {
-        Some(after) => {
-            let end = after.find(['/', '?', '#']).unwrap_or(after.len());
-            let (host, port) = after[..end].split_once(':').unwrap_or((&after[..end], "0"));
-            let host_ok = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
-            if !host_ok || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(unsure);
-            }
-            &after[end..]
-        }
-        None => raw,
+    crate::routes::auth::session_cookie::clean_return_to(raw, base)
+}
+
+async fn event_permissions(
+    req: &Req,
+    shell: &Shell,
+    event: &cdb::CalendarEventRow,
+) -> Result<super::events_web::EventPermissions, Fallback> {
+    let call = crate::api::Call {
+        ctx: req.ctx.clone(),
+        params: req.params.clone(),
+        origin: req.base_url(),
+        enc: crate::api::Encoding::default(),
     };
-    let b = rest.as_bytes();
-    let escapes_ok = b
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| **c == b'%')
-        .all(|(i, _)| b.len() > i + 2 && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit());
-    let chars_ok = b.iter().all(|c| c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?#%".contains(c));
-    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
-    if !rest.starts_with('/')
-        || rest.starts_with("//")
-        || rest.matches('#').count() > 1
-        || rest[..path_end].ends_with("/download")
-        || !escapes_ok
-        || !chars_ok
-    {
-        return Err(unsure);
+    super::events_web::compute_permissions(&call, event, shell.user.id).await
+}
+
+async fn edit_title(
+    req: &Req,
+    shell: &Shell,
+    id: i64,
+) -> Result<Result<Option<String>, Refused>, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let Some(event) = cdb::calendar_event_by_id(pool, id).await? else {
+        return Ok(Err(Refused::NotFound));
+    };
+    if event_permissions(req, shell, &event).await?.update_content {
+        Ok(Ok(event.title))
+    } else {
+        Ok(Err(Refused::Unauthorized))
     }
-    Ok(Some(format!("{base}{rest}")))
 }
 
 /// True when `web_conference` query/body param carries non-empty conference params.
@@ -1408,11 +1397,12 @@ fn has_nonempty_form_web_conference(params: &crate::api::Params) -> bool {
 /// `calendar_events#new` and `#edit` (both render `new.html.erb`) for a
 /// course or user context. Other contexts, conferences and unauthorized users go
 /// to Rails.
-async fn calendar_event_form_page(
+pub(super) async fn calendar_event_form_page(
     mut req: Req,
     headers: HeaderMap,
     path: HashMap<String, String>,
     edit: bool,
+    invalid: Option<&cdb::CalendarEventRow>,
 ) -> Result<Response, Fallback> {
     let event_id = match path.get("id") {
         Some(raw) if edit => Some(parse_id(raw)?),
@@ -1421,11 +1411,8 @@ async fn calendar_event_form_page(
     if has_nonempty_form_web_conference(&req.params) {
         return Err(Fallback("calendar_events form web_conference"));
     }
-    let return_to = match req.params.get("return_to") {
-        Some(raw) => calendar_return_to(raw, &req.base_url())?,
-        None if req.params.has("return_to") => return Err(Fallback("calendar_events form return_to")),
-        None => None,
-    };
+    let return_to = req.params.get("return_to")
+        .and_then(|raw| calendar_return_to(raw, &req.base_url()));
     // CalendarEventsController has no K5Mode: a K-5 user gets the classic
     // page, with only the layout's own `k5_user?` changes.
     req.ctx.localized = true;
@@ -1436,7 +1423,7 @@ async fn calendar_event_form_page(
     let new_event_title = crate::i18n::t(l, "calendar_events.new.page_title", "New Calendar Event", &[]);
     let pool = req.ctx.app.db.default_pool();
     // add_conference_types_to_js_env: BigBlueButton/Wimba plugins are rendered directly.
-    let conference_types = {
+    let conference_types = if invalid.is_some() { Vec::new() } else {
         use crate::routes::groups_collab::collab_conf_html as conf;
         let lti_conference = shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "conference_selection"))
             && conf::account_flag_enabled(&req, &shell, shell.site_admin, "conference_selection_lti_placement").await?;
@@ -1491,21 +1478,8 @@ async fn calendar_event_form_page(
             .await?;
         let title = match event_id {
             None if !can_manage_cal => Err(Refused::Unauthorized),
-            None => Ok(req.params.get("title").map(str::to_string)),
-            Some(id) => match cdb::calendar_event_by_id(pool, id).await? {
-                None => Err(Refused::NotFound),
-                Some(ev)
-                    if ev.context_type != "User"
-                        || ev.context_id != uid
-                        || ev.workflow_state != "active"
-                        || ev.parent_calendar_event_id.is_some()
-                        || ev.web_conference_id.is_some() =>
-                {
-                    return Err(Fallback("calendar_events#edit event or rights"));
-                }
-                Some(_) if !can_manage_cal => Err(Refused::Unauthorized),
-                Some(ev) => Ok(ev.title),
-            },
+            None => Ok(invalid.map_or_else(|| req.params.get("title").map(str::to_string), |ev| ev.title.clone())),
+            Some(id) => edit_title(&req, &shell, id).await?,
         };
         let mut env = Map::new();
         page::rce::insert_rce_js_env(
@@ -1553,7 +1527,12 @@ async fn calendar_event_form_page(
                 return form_refused(&req, &shell, &headers, why, event_id.is_some(), env, wrap, None).await;
             }
         };
-        env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+        if invalid.is_some() {
+            // create renders :new without the new/edit before actions.
+            env.clear();
+        } else {
+            env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+        }
         let base = &shell.base_url;
         let asset = format!("user_{uid}");
         env.insert(
@@ -1586,7 +1565,9 @@ async fn calendar_event_form_page(
                 format!("{base}/calendar?include_contexts=user_{uid}"),
             ),
         ];
-        if event_id.is_none() {
+        if invalid.is_some() {
+            crumbs.truncate(1);
+        } else if event_id.is_none() {
             crumbs.push(page::nav::Crumb::link(
                 new_event_crumb.clone(),
                 format!("/users/{uid}/calendar_events/new"),
@@ -1605,6 +1586,7 @@ async fn calendar_event_form_page(
         }
         let page = Page {
             title: Some(title.unwrap_or(new_event_title)),
+            js_env_from_view: invalid.is_some(),
             js_bundles: vec!["edit_calendar_event"],
             css_bundles: vec!["tinymce", "edit_calendar_event_full"],
             env,
@@ -1631,21 +1613,8 @@ async fn calendar_event_form_page(
         .await?;
         let title = match event_id {
             None if !ctx.can("manage_calendar") => Err(Refused::Unauthorized),
-            None => Ok(req.params.get("title").map(str::to_string)),
-            Some(id) => match cdb::calendar_event_by_id(pool, id).await? {
-                None => Err(Refused::NotFound),
-                Some(ev)
-                    if ev.context_type != "Group"
-                        || ev.context_id != gid
-                        || ev.workflow_state != "active"
-                        || ev.parent_calendar_event_id.is_some()
-                        || ev.web_conference_id.is_some() =>
-                {
-                    return Err(Fallback("calendar_events#edit event or rights"));
-                }
-                Some(_) if !ctx.can("manage_calendar") => Err(Refused::Unauthorized),
-                Some(ev) => Ok(ev.title),
-            },
+            None => Ok(invalid.map_or_else(|| req.params.get("title").map(str::to_string), |ev| ev.title.clone())),
+            Some(id) => edit_title(&req, &shell, id).await?,
         };
         let account_chain = canvas_db::page_env_store::account_chain_settings(pool, ctx.account_id).await?;
         let mut env = Map::new();
@@ -1669,7 +1638,12 @@ async fn calendar_event_form_page(
                 return form_refused(&req, &shell, &headers, why, event_id.is_some(), env, wrap, public).await;
             }
         };
-        env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+        if invalid.is_some() {
+            // create renders :new without the new/edit before actions.
+            env.clear();
+        } else {
+            env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+        }
         let base = &shell.base_url;
         env.insert(
             "CALENDAR_EVENT".into(),
@@ -1686,7 +1660,9 @@ async fn calendar_event_form_page(
             cal_events_crumb.clone(),
             format!("{base}/calendar?include_contexts=group_{gid}"),
         )];
-        if event_id.is_none() {
+        if invalid.is_some() {
+            crumbs.clear();
+        } else if event_id.is_none() {
             crumbs.push(page::nav::Crumb::link(
                 new_event_crumb.clone(),
                 format!("/groups/{gid}/calendar_events/new"),
@@ -1694,6 +1670,7 @@ async fn calendar_event_form_page(
         }
         let page = ctx.page(Page {
             title: Some(title.unwrap_or(new_event_title)),
+            js_env_from_view: invalid.is_some(),
             js_bundles: vec!["edit_calendar_event"],
             css_bundles: vec!["tinymce", "edit_calendar_event_full"],
             env,
@@ -1717,21 +1694,8 @@ async fn calendar_event_form_page(
         let manages = ctx.can("manage_account_calendar_events");
         let title = match event_id {
             None if !manages => Err(Refused::Unauthorized),
-            None => Ok(req.params.get("title").map(str::to_string)),
-            Some(id) => match cdb::calendar_event_by_id(pool, id).await? {
-                None => Err(Refused::NotFound),
-                Some(ev)
-                    if ev.context_type != "Account"
-                        || ev.context_id != aid
-                        || ev.workflow_state != "active"
-                        || ev.parent_calendar_event_id.is_some()
-                        || ev.web_conference_id.is_some() =>
-                {
-                    return Err(Fallback("calendar_events#edit event or rights"));
-                }
-                Some(_) if !manages => Err(Refused::Unauthorized),
-                Some(ev) => Ok(ev.title),
-            },
+            None => Ok(invalid.map_or_else(|| req.params.get("title").map(str::to_string), |ev| ev.title.clone())),
+            Some(id) => edit_title(&req, &shell, id).await?,
         };
         let account_chain = canvas_db::page_env_store::account_chain_settings(pool, aid).await?;
         let k5_account = Settings::parse(
@@ -1765,7 +1729,12 @@ async fn calendar_event_form_page(
                 return form_refused(&req, &shell, &headers, why, event_id.is_some(), env, wrap, None).await;
             }
         };
-        env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+        if invalid.is_some() {
+            // create renders :new without the new/edit before actions.
+            env.clear();
+        } else {
+            env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+        }
         let base = &shell.base_url;
         env.insert(
             "CALENDAR_EVENT".into(),
@@ -1782,7 +1751,9 @@ async fn calendar_event_form_page(
             cal_events_crumb.clone(),
             format!("{base}/calendar?include_contexts=account_{aid}"),
         )];
-        if event_id.is_none() {
+        if invalid.is_some() {
+            crumbs.clear();
+        } else if event_id.is_none() {
             crumbs.push(page::nav::Crumb::link(
                 new_event_crumb.clone(),
                 format!("/accounts/{aid}/calendar_events/new"),
@@ -1790,6 +1761,7 @@ async fn calendar_event_form_page(
         }
         let page = ctx.page(Page {
             title: Some(title.unwrap_or(new_event_title)),
+            js_env_from_view: invalid.is_some(),
             js_bundles: vec!["edit_calendar_event"],
             css_bundles: vec!["tinymce", "edit_calendar_event_full"],
             env,
@@ -1818,36 +1790,11 @@ async fn calendar_event_form_page(
     let title = match event_id {
         // authorized_action(@event, :create): context :manage_calendar
         None if !ctx.can("manage_calendar") => Err(Refused::Unauthorized),
-        None => Ok(req.params.get("title").map(str::to_string)),
+        None => Ok(invalid.map_or_else(|| req.params.get("title").map(str::to_string), |ev| ev.title.clone())),
         // `CalendarEvent.find`, then :update_content: not locked or deleted,
         // and the event's own context :manage_calendar. The page itself only
         // reads the URL's course.
-        Some(id) => match cdb::calendar_event_by_id(pool, id).await? {
-            None => Err(Refused::NotFound),
-            Some(ev) if ev.workflow_state != "active" || ev.web_conference_id.is_some() => {
-                return Err(Fallback("calendar_events#edit event or rights"));
-            }
-            Some(ev) => {
-                let in_course = match ev.context_type.as_str() {
-                    "Course" => ev.context_id == cid,
-                    "CourseSection" => {
-                        let sec = cdb::sections_by_ids(pool, &[ev.context_id]).await?.pop();
-                        sec.is_some_and(|s| s.course_id == cid)
-                    }
-                    // a user manages their own calendar
-                    "User" => ev.context_id == shell.user.id,
-                    _ => false,
-                };
-                if !in_course {
-                    return Err(Fallback("calendar_events#edit event or rights"));
-                }
-                if ev.context_type == "User" || ctx.can("manage_calendar") {
-                    Ok(ev.title)
-                } else {
-                    Err(Refused::Unauthorized)
-                }
-            }
-        },
+        Some(id) => edit_title(&req, &shell, id).await?,
     };
     let account_chain = canvas_db::page_env_store::account_chain_settings(pool, ctx.course.account_id).await?;
     let mut env = Map::new();
@@ -1878,7 +1825,12 @@ async fn calendar_event_form_page(
             return form_refused(&req, &shell, &headers, why, event_id.is_some(), env, wrap, public).await;
         }
     };
-    env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+    if invalid.is_some() {
+        // create renders :new without the new/edit before actions.
+        env.clear();
+    } else {
+        env.insert("conferences".into(), json!({ "conference_types": conference_types }));
+    }
     let base = &shell.base_url;
     env.insert(
         "CALENDAR_EVENT".into(),
@@ -1896,7 +1848,9 @@ async fn calendar_event_form_page(
         cal_events_crumb,
         format!("{base}/calendar?include_contexts=course_{cid}"),
     )];
-    if event_id.is_none() {
+    if invalid.is_some() {
+        crumbs.clear();
+    } else if event_id.is_none() {
         crumbs.push(page::nav::Crumb::link(
             new_event_crumb,
             format!("/courses/{cid}/calendar_events/new"),
@@ -1906,6 +1860,7 @@ async fn calendar_event_form_page(
     let k5_subject_header = ctx.elementary_subject().then(|| (cid, ctx.k5_display_name().to_string()));
     let mut page = ctx.page(Page {
         title: Some(title.unwrap_or(new_event_title)),
+        js_env_from_view: invalid.is_some(),
         js_bundles: vec!["edit_calendar_event"],
         css_bundles: vec!["tinymce", "edit_calendar_event_full"],
         env,
@@ -1984,8 +1939,9 @@ pub async fn calendar_event_show_html(
             .is_some_and(|a| a.contains("application/json"))
         || xhr;
     if wants_json {
+        let headers = req.headers().clone();
         return crate::api::serve(app, req, move |call| {
-            calendar_event_show_json(call, path, xhr)
+            calendar_event_show_json(call, path, xhr, headers)
         })
         .await;
     }
@@ -1997,9 +1953,11 @@ async fn calendar_event_show_json(
     call: crate::api::Call,
     path: HashMap<String, String>,
     xhr: bool,
+    headers: HeaderMap,
 ) -> Result<Response, Fallback> {
     let Some(login) = call.ctx.login.as_ref() else {
-        return Ok(call.error(crate::api::ApiError::Unauthorized));
+        let res = call.error(crate::api::ApiError::Unauthenticated);
+        return Ok(if xhr { res } else { login_redirect::no_cache(res) });
     };
     let viewer_id = login.user.id;
     let raw_id = path.get("id").expect("show routes capture id");
@@ -2024,22 +1982,23 @@ async fn calendar_event_show_json(
             ));
         }
     };
-    if ev.workflow_state != "active"
-        || ev.parent_calendar_event_id.is_some()
-        || ev.web_conference_id.is_some()
-    {
-        return Err(Fallback("calendar_events#show json complex event"));
+    if ev.workflow_state == "deleted" {
+        let asset = super::ContextRef::from_type_id(ctx_type, ctx_id).ok_or(Fallback::NOT_FOUND)?;
+        let location = format!("{}/calendar?include_contexts={}", call.origin, asset.asset_string());
+        return crate::routes::groups_collab::before::flash_redirect_with(
+            &call.ctx.app.cookie_key, call.ctx.clock.now().timestamp(), &headers,
+            &location, "notice", "This event has been deleted", !xhr,
+        );
     }
-    if ev.context_type != ctx_type || ev.context_id != ctx_id {
-        return Err(Fallback("calendar_events#show json cross-context"));
-    }
-    let (_data, mut perm) = super::events_api::load_render_data(&call, std::slice::from_ref(&ev), &[], Some(viewer_id), &[]).await?;
-    let can_read = perm
-        .ask(|p| super::calendar_event_grants(p, &ev, None, false, Some(UserId(viewer_id)), "read", None))
-        .await?;
-    if !can_read {
+    let perms = super::events_web::compute_permissions(&call, &ev, viewer_id).await?;
+    if !perms.read {
         let res = crate::routes::courses::unauthorized(&call);
         return Ok(if xhr { res } else { crate::routes::auth::login_redirect::no_cache(res) });
+    }
+    if call.params.get("calendar") == Some("1") {
+        let asset = perms.effective.ok_or(Fallback::NOT_FOUND)?.asset_string();
+        let res = crate::redirect::found(&format!("{}/calendar?event_id={id}&include_contexts={asset}", call.origin));
+        return Ok(if xhr { res } else { login_redirect::no_cache(res) });
     }
     let now = call.ctx.clock.now_naive();
     let mem_type = canvas_db::calendar_web_rows::context_membership_type(pool, ctx_type, ctx_id, viewer_id).await?;
@@ -2048,17 +2007,16 @@ async fn calendar_event_show_json(
         viewer_id,
         ctx_type,
         ctx_id,
-        ev.root_account_id.unwrap_or(0),
+        call.ctx.domain_root_account.id,
         &format!("calendar_event_{id}"),
         "calendar",
         "calendar",
         mem_type.as_deref(),
-        ev.title.as_deref(),
+        super::events_web::access_title(&ev, ctx_type, ctx_id),
         now,
     )
     .await;
     let (cloned_item_id, migration_id) = canvas_db::calendar_web_rows::calendar_event_extra_cols(pool, ev.id).await?;
-    let perms = super::events_web::compute_permissions(&call, &ev, viewer_id).await?;
     let res = call.json(super::events_web::cal_event_as_json(
         &ev,
         cloned_item_id,
@@ -2112,16 +2070,14 @@ pub async fn section_calendar_event_show(
             )
             .await;
         };
-        let cid = ev.context_id;
-        if ev.context_type != "Course"
-            || ev.workflow_state != "active"
-            || ev.parent_calendar_event_id.is_some()
-            || ev.effective_context_code.as_deref().is_some_and(|c| c != format!("course_{cid}"))
-        {
-            return Err(Fallback("calendar_events#show section event"));
+        if ev.workflow_state == "deleted" {
+            let location = format!("{}/calendar?include_contexts=course_section_{section}", shell.base_url);
+            return crate::routes::groups_collab::before::flash_redirect(
+                &req, &headers, &location, "notice", "This event has been deleted",
+            );
         }
-        let ctx = page::CourseShell::load_k5(&req, &shell, cid, &["read"]).await?;
-        if !ctx.can("read") {
+        let perms = event_permissions(&req, &shell, &ev).await?;
+        if !perms.read {
             let sec_asset = format!("course_section_{section}");
             return crate::routes::groups_collab::pages::render_unauthorized_page(
                 &req,
@@ -2139,7 +2095,8 @@ pub async fn section_calendar_event_show(
             )
             .await;
         }
-        let res = crate::redirect::found(&format!("{}/calendar?event_id={id}&include_contexts=course_{cid}", shell.base_url));
+        let asset = perms.effective.ok_or(Fallback::NOT_FOUND)?.asset_string();
+        let res = crate::redirect::found(&format!("{}/calendar?event_id={id}&include_contexts={asset}", shell.base_url));
         Ok(crate::routes::auth::login_redirect::no_cache(res))
     })
     .await
@@ -2196,6 +2153,12 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
             let aid = page::account_id_param(&req, raw_account).await?;
             page::AccountShell::load(&req, &shell, aid, &[]).await?;
             Some(format!("account_{aid}"))
+        } else if let Some(user) = path.get("user_id") {
+            let uid = if user == "self" { shell.user.id } else { parse_id(user)? };
+            if cdb::users_by_ids(pool, &[uid]).await?.is_empty() {
+                return Err(Fallback::NOT_FOUND);
+            }
+            Some(format!("user_{uid}"))
         } else {
             None
         };
@@ -2205,12 +2168,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
             return crate::routes::groups_collab::before::flash_redirect(&req, &headers, &location, "notice", &msg);
         }
     }
-    if ev.workflow_state != "active"
-        || ev.parent_calendar_event_id.is_some()
-        || ev.web_conference_id.is_some()
-    {
-        return Err(Fallback("calendar_events#show event state"));
-    }
+    let perms = event_permissions(&req, &shell, &ev).await?;
 
     enum ShowCtx {
         Course(page::CourseShell),
@@ -2222,16 +2180,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
     let (show_ctx, ctx_type, ctx_id, asset, url_prefix, can_manage, root_account_id) =
         if let Some(cid) = course_id {
             let ctx = page::CourseShell::load_k5(&req, &shell, cid, &["read", "manage_calendar"]).await?;
-            if ev.context_type != "Course"
-                || ev.context_id != cid
-                || ev.effective_context_code.as_deref().is_some_and(|c| c != format!("course_{cid}"))
-                || ctx.elementary_subject()
-            {
-                return Err(Fallback("calendar_events#show event or rights"));
-            }
-            // a plain course event: `:read` is the course's `:read`, or its
-            // `:manage_calendar`
-            if !ctx.can("read") && !ctx.can("manage_calendar") {
+            if !perms.read {
                 let course = cdb::courses_by_ids(pool, &[cid]).await?.pop();
                 let public = course.filter(|c| c.is_public == Some(true)).map(|c| c.name.unwrap_or_default());
                 return crate::routes::groups_collab::pages::render_unauthorized_page(
@@ -2246,19 +2195,13 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
                 )
                 .await;
             }
-            let can_m = ctx.can("manage_calendar");
+            let can_m = perms.update;
             let root = ctx.course.root_account_id;
             (ShowCtx::Course(ctx), "Course", cid, format!("course_{cid}"), format!("/courses/{cid}"), can_m, root)
         } else if let Some(raw_group) = path.get("group_id") {
             let gid = parse_id(raw_group)?;
             let ctx = page::GroupShell::load(&req, &shell, gid, &["read", "manage_calendar"]).await?;
-            if ev.context_type != "Group"
-                || ev.context_id != gid
-                || ev.effective_context_code.as_deref().is_some_and(|c| c != format!("group_{gid}"))
-            {
-                return Err(Fallback("calendar_events#show group event or rights"));
-            }
-            if !ctx.can("read") {
+            if !perms.read {
                 return crate::routes::groups_collab::pages::render_unauthorized_page(
                     &req,
                     &shell,
@@ -2270,19 +2213,13 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
                 )
                 .await;
             }
-            let can_m = ctx.can("manage_calendar");
+            let can_m = perms.update;
             let root = ctx.group.root_account_id;
             (ShowCtx::Group(ctx), "Group", gid, format!("group_{gid}"), format!("/groups/{gid}"), can_m, root)
         } else if let Some(raw_account) = path.get("account_id") {
             let aid = page::account_id_param(&req, raw_account).await?;
             let ctx = page::AccountShell::load(&req, &shell, aid, &["read", "manage_calendar"]).await?;
-            if ev.context_type != "Account"
-                || ev.context_id != aid
-                || ev.effective_context_code.as_deref().is_some_and(|c| c != format!("account_{aid}"))
-            {
-                return Err(Fallback("calendar_events#show account event or rights"));
-            }
-            if !ctx.can("read") {
+            if !perms.read {
                 return crate::routes::groups_collab::pages::render_unauthorized_page(
                     &req,
                     &shell,
@@ -2294,8 +2231,8 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
                 )
                 .await;
             }
-            let can_m = ctx.can("manage_calendar");
-            let root = ctx.account.root_account_id.unwrap_or(aid);
+            let can_m = perms.update;
+            let root = ctx.account.root_account_id.filter(|id| *id != 0).unwrap_or(aid);
             (ShowCtx::Account(ctx), "Account", aid, format!("account_{aid}"), format!("/accounts/{aid}"), can_m, root)
         } else if let Some(raw_user) = path.get("user_id") {
             let uid = if raw_user == "self" { shell.user.id } else { parse_id(raw_user)? };
@@ -2331,12 +2268,6 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
                     (p.grants(pu, me, "read"), p.grants(pu, me, "manage_calendar"))
                 })
                 .await?;
-            if ev.context_type != "User"
-                || ev.context_id != uid
-                || ev.effective_context_code.as_deref().is_some_and(|c| c != format!("user_{uid}"))
-            {
-                return Err(Fallback("calendar_events#show user event or rights"));
-            }
             let short_name = target_user
                 .short_name
                 .as_deref()
@@ -2344,7 +2275,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
                 .or(target_user.name.as_deref())
                 .unwrap_or("")
                 .to_string();
-            if !(uid == shell.user.id || can_read_user) {
+            if !perms.read {
                 return crate::routes::groups_collab::pages::render_unauthorized_in_user(
                     &req,
                     &shell,
@@ -2361,8 +2292,8 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
                 uid,
                 format!("user_{uid}"),
                 format!("/users/{uid}"),
-                can_manage_cal,
-                0,
+                perms.update,
+                shell.root.id,
             )
         } else {
             unreachable!("show routes capture a context id");
@@ -2371,20 +2302,29 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
     let base = &shell.base_url;
     let cal_url = format!("{base}/calendar?include_contexts={asset}");
     if req.params.get("calendar") == Some("1") {
-        return Ok(crate::redirect::found(&format!(
-            "{base}/calendar?event_id={id}&include_contexts={asset}"
-        )));
+        let effective = perms.effective.ok_or(Fallback::NOT_FOUND)?.asset_string();
+        let res = crate::redirect::found(&format!(
+            "{base}/calendar?event_id={id}&include_contexts={effective}"
+        ));
+        return Ok(login_redirect::no_cache(res));
     }
     // return_to_calendar(event:) for the back link; the edit link passes it on
     let return_to = req.params.get("return_to");
-    if return_to.is_none() && req.params.has("return_to") {
-        return Err(Fallback("calendar_events#show return_to"));
+    let back_url = return_to.and_then(|raw| calendar_return_to(raw, base)).unwrap_or_else(|| cal_url.clone());
+    if matches!(req.params.value("return_to"), Some(crate::api::Param::Hash(_))) {
+        // The template builds its edit URL with an unpermitted parameters hash.
+        return Err(Fallback::raised(
+            "ActionView::Template::Error",
+            "unable to convert unpermitted parameters to hash caused by unable to convert unpermitted parameters to hash".into(),
+        ));
     }
-    let back_url = match return_to {
-        Some(raw) => calendar_return_to(raw, base)?.unwrap_or_else(|| cal_url.clone()),
-        None => cal_url.clone(),
+    let edit_query = if req.params.has("return_to") {
+        let keys = req.params.tree_json();
+        let exclude: Vec<_> = keys.keys().map(String::as_str).filter(|k| *k != "return_to").collect();
+        format!("?{}", req.params.to_query(&exclude))
+    } else {
+        String::new()
     };
-    let edit_query = return_to.map(|r| format!("?return_to={}", crate::api::params::cgi_escape(r))).unwrap_or_default();
     // `user_content(calendar_event.description)` in the event's route context
     let desc_html = match ev.description.as_deref() {
         None | Some("") => "No Content".to_string(),
@@ -2420,7 +2360,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
         "calendar",
         "calendar",
         membership_type.as_deref(),
-        ev.title.as_deref(),
+        super::events_web::access_title(&ev, ctx_type, ctx_id),
         now,
     )
     .await;

@@ -18,7 +18,7 @@ use canvas_serializers::assignment::{
     AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentSubmission, AssignmentView,
 };
 use canvas_serializers::View;
-use chrono::{NaiveDateTime, Timelike};
+use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::json::{fmt_date, fmt_time, opt_str};
@@ -284,9 +284,16 @@ async fn visible_assignment_stubs(
                                     .copied()
                                     .filter(|aid| {
                                         vis_rows.assignments.get(aid).is_some_and(|a| {
-                                            student_ids
-                                                .iter()
-                                                .any(|&sid| av.assignment_visible_to_user(a, Some(sid)))
+                                            // VisibilitySqlHelper joins student enrollments,
+                                            // including concluded but not inactive students.
+                                            use canvas_policy::facts::EnrollmentType;
+                                            p.facts.enrollments.iter().any(|e| {
+                                                e.course == CourseId(a.context_id)
+                                                    && student_ids.contains(&e.user.0)
+                                                    && matches!(e.kind, EnrollmentType::Student | EnrollmentType::StudentView)
+                                                    && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+                                                    && av.assignment_visible_to_student(a, e.user.0, true)
+                                            })
                                         })
                                     })
                                     .collect()
@@ -654,6 +661,7 @@ pub(crate) async fn show_assignment_event(
     call: &Call,
     raw_id: &str,
     viewer_id: i64,
+    right: &'static str,
 ) -> Outcome {
     let rest = raw_id
         .strip_prefix("assignment_")
@@ -700,15 +708,15 @@ pub(crate) async fn show_assignment_event(
 
     let (gscope, cw_scope) = rows.policy_scopes(Some(viewer_id), domain_root);
     let mut cw_perm = CwCalPerm::load(call, &gscope, &cw_scope).await?;
-    let can_read = cw_perm
+    let allowed = cw_perm
         .ask(|p| {
             let Some(pa) = p.facts.coursework.assignments.get(&aid) else {
                 return false;
             };
-            p.grants(pa, Some(UserId(viewer_id)), "read")
+            p.grants(pa, Some(UserId(viewer_id)), right)
         })
         .await?;
-    if !can_read {
+    if !allowed {
         return Ok(unauthorized(call));
     }
 
@@ -808,19 +816,14 @@ fn expand_page_assignments(
         if let Some(uid) = target_user_id {
             if student_courses.contains(&base.context_id) {
                 // Student path: `assignment.overridden_for(user)` + `infer_all_day(Time.zone)`
-                let applied = student_overrides_for_assignment(base, &active_ovs, rows, p, uid);
+                let applied = calendar_overrides_for_user(base, &active_ovs, p, uid);
                 let mut eff = apply_overrides_to_assignment(base, &applied);
-                // `infer_all_day(Time.zone)` (AbstractAssignment#infer_all_day)
-                if eff.due_at != base.due_at {
-                    if let Some(due) = eff.due_at {
-                        let local = tz.utc_to_local(due);
-                        eff.all_day = local.hour() == 23 && local.minute() == 59;
-                        eff.all_day_date = Some(local.date());
-                    } else {
-                        eff.all_day = false;
-                        eff.all_day_date = None;
-                    }
-                }
+                (eff.all_day, eff.all_day_date) = crate::routes::assignments::all_day_interpretation(
+                    eff.due_at.map(|due| tz.utc_to_local(due)),
+                    base.due_at.map(|due| tz.utc_to_local(due)),
+                    base.all_day,
+                    base.all_day_date,
+                );
                 if !(important_dates && eff.important_dates && eff.due_at.is_none()) {
                     out.push(ExpandedAssignment {
                         base_id: base.id,
@@ -843,7 +846,7 @@ fn expand_page_assignments(
                 let mut obs_ovs: Vec<&adb::AssignmentOverride> = Vec::new();
                 let mut show_base_for_obs = false;
                 for &sid in &obs_sids {
-                    let s_ovs = student_overrides_for_assignment(base, &active_ovs, rows, p, sid);
+                    let s_ovs = calendar_overrides_for_user(base, &active_ovs, p, sid);
                     if s_ovs.is_empty() && !base.only_visible_to_overrides {
                         show_base_for_obs = true;
                     }
@@ -897,50 +900,11 @@ fn expand_page_assignments(
                 continue;
             }
             if !active_ovs.is_empty() && !admin_courses.contains(&base.context_id) {
-                // An observer following no one: `overrides_for(observer)` (adhoc, section
-                // and course overrides that reach the observer's own enrollments); with
-                // none (or no user), the base dates
-                let Some(uid) = target_user_id else {
-                    out.push(ExpandedAssignment {
-                        base_id: base.id,
-                        effective: base.clone(),
-                        applied_overrides: vec![],
-                        is_student_override: false,
-                    });
-                    continue;
-                };
-                let my_sections: HashSet<i64> = p
-                    .facts
-                    .coursework
-                    .cw_enrollments
-                    .iter()
-                    .filter(|e| {
-                        e.course_id == CourseId(base.context_id)
-                            && e.user_id == UserId(uid)
-                            && e.workflow_state != "deleted"
-                            && matches!(
-                                e.kind,
-                                canvas_policy::facts::EnrollmentType::Student
-                                    | canvas_policy::facts::EnrollmentType::StudentView
-                                    | canvas_policy::facts::EnrollmentType::Observer
-                            )
-                    })
-                    .map(|e| e.course_section_id)
-                    .collect();
-                let mut applied: Vec<&adb::AssignmentOverride> = Vec::new();
-                for o in &active_ovs {
-                    let hit = match o.set_type.as_deref() {
-                        Some("ADHOC") => rows.override_students.get(&o.id).is_some_and(|sids| sids.contains(&uid)),
-                        Some("CourseSection") => o.set_id.is_some_and(|sid| my_sections.contains(&sid)),
-                        Some("Course") => true,
-                        Some("Noop") => false,
-                        // `group_overrides` takes an unordered `.first` group; tags depend on the account
-                        _ => return Err(Fallback("observer assignment overrides in calendar")),
-                    };
-                    if hit {
-                        applied.push(o);
-                    }
-                }
+                // An observer following no one gets the overrides for
+                // their own enrollments, group category and tags.
+                let applied = target_user_id.map_or_else(Vec::new, |uid| {
+                    calendar_overrides_for_user(base, &active_ovs, p, uid)
+                });
                 if applied.is_empty() {
                     out.push(ExpandedAssignment {
                         base_id: base.id,
@@ -1096,77 +1060,27 @@ fn visible_course_users(p: &Policy, course_id: i64, uid: i64) -> Option<HashSet<
     Some(users)
 }
 
-/// Returns active overrides applying to student `uid` on `base`, in Canvas priority order:
-/// ADHOC -> Group -> CourseSection -> Course, truncated before any `unassign_item` override.
-fn student_overrides_for_assignment<'a>(
+/// The policy preload includes course group memberships even when the
+/// student has no submission, and also covers the observer's students.
+fn calendar_overrides_for_user<'a>(
     base: &adb::Assignment,
-    active_ovs: &[&'a adb::AssignmentOverride],
-    rows: &AssignmentRows,
+    active: &[&'a adb::AssignmentOverride],
     p: &Policy,
     uid: i64,
 ) -> Vec<&'a adb::AssignmentOverride> {
-    if active_ovs.is_empty() {
+    let Some(fact) = p.facts.coursework.assignments.get(&base.id) else {
         return vec![];
-    }
-    let mut ordered: Vec<&'a adb::AssignmentOverride> = Vec::new();
-
-    // 1. ADHOC
-    for &o in active_ovs {
-        if o.set_type.as_deref() == Some("ADHOC")
-            && rows
-                .override_students
-                .get(&o.id)
-                .is_some_and(|sids| sids.contains(&uid))
-        {
-            ordered.push(o);
-        }
-    }
-    // 2. Group
-    if let Some(cat_id) = base.group_category_id {
-        if let Some(&(gid, _)) = rows.user_category_groups.get(&(uid, cat_id)) {
-            for &o in active_ovs {
-                if o.set_type.as_deref() == Some("Group") && o.set_id == Some(gid) {
-                    ordered.push(o);
-                }
-            }
-        }
-    }
-    // 3. CourseSection
-    let user_sections: HashSet<i64> = p
-        .facts
-        .coursework
-        .cw_enrollments
-        .iter()
-        .filter(|e| {
-            e.course_id == CourseId(base.context_id)
-                && e.user_id == UserId(uid)
-                && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
-        })
-        .map(|e| e.course_section_id)
-        .collect();
-    for &o in active_ovs {
-        if o.set_type.as_deref() == Some("CourseSection")
-            && o.set_id.is_some_and(|sid| user_sections.contains(&sid))
-        {
-            ordered.push(o);
-        }
-    }
-    // 4. Course ("Everyone")
-    for &o in active_ovs {
-        if o.set_type.as_deref() == Some("Course") && o.set_id == Some(base.context_id) {
-            ordered.push(o);
-        }
-    }
-
-    if let Some(pos) = ordered.iter().position(|o| o.unassign_item) {
-        ordered.truncate(pos);
-    }
-    ordered
+    };
+    p.assignment_overrides_for_user(fact, Some(UserId(uid)))
+        .into_iter()
+        .filter_map(|id| active.iter().copied().find(|o| o.id == id))
+        .take_while(|o| !o.unassign_item)
+        .collect()
 }
 
 /// Matches `AssignmentOverrideApplicator.assignment_with_overrides` date merging
 /// (most lenient among equal-priority or first-priority override).
-fn apply_overrides_to_assignment(
+pub(crate) fn apply_overrides_to_assignment(
     base: &adb::Assignment,
     overrides: &[&adb::AssignmentOverride],
 ) -> adb::Assignment {
@@ -1268,7 +1182,7 @@ pub(crate) fn build_assignment_event_json(
         );
     } else {
         let mut aj = av
-            .assignment_json(&AssignmentArgs {
+            .assignment_json_for(a, &AssignmentArgs {
                 assignment: a.id,
                 include_discussion_topic: true,
                 override_dates: false,
@@ -1340,7 +1254,7 @@ pub(crate) fn build_assignment_event_json(
 
 /// `Api::V1::CalendarEvent#sub_assignment_event_json`.
 #[allow(clippy::too_many_arguments)]
-fn build_sub_assignment_event_json(
+pub(crate) fn build_sub_assignment_event_json(
     av: &AssignmentView<'_>,
     sub_a: &adb::Assignment,
     applied_overrides: &[adb::AssignmentOverride],
@@ -1389,7 +1303,7 @@ fn build_sub_assignment_event_json(
         .map_err(Fallback::from)?;
 
     let mut sub_hash = av
-        .assignment_json(&AssignmentArgs {
+        .assignment_json_for(sub_a, &AssignmentArgs {
             assignment: sub_a.id,
             include_discussion_topic: true,
             override_dates: false,
@@ -1507,9 +1421,8 @@ pub(crate) struct FeedAssignment {
     pub applied_overrides: Vec<adb::AssignmentOverride>,
     /// `include_description?(user)`: the user can see the description.
     pub include_description: bool,
-    /// `locked_for?(user)` without `check_policies`, when it's known: the
-    /// policy-checked lock for a student, who can't `read_as_admin`.
-    pub locked: Option<bool>,
+    /// Atom's `locked_for?(user)`, without `check_policies`.
+    pub locked: bool,
 }
 
 /// `public_feed`'s `assignment_scope(user[, sub_assignment: true])` capped at 1000,
@@ -1522,6 +1435,7 @@ pub(crate) async fn feed_assignments(
     end: NaiveDateTime,
     sub_assignment: bool,
     tz: &CalTz,
+    atom: bool,
 ) -> Result<Vec<FeedAssignment>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
@@ -1638,7 +1552,11 @@ pub(crate) async fn feed_assignments(
                     encryption_key: &enc_key,
                     jwt_key,
                 };
-                av.assignment_lock_info(&item.effective)
+                if atom {
+                    av.assignment_lock_info_unchecked(&item.effective)
+                } else {
+                    av.assignment_lock_info(&item.effective)
+                }
             })
             .await?
             .map_err(Fallback::from)?;
@@ -1649,8 +1567,39 @@ pub(crate) async fn feed_assignments(
             row: item.effective,
             applied_overrides: item.applied_overrides,
             include_description: lock_info.as_ref().is_none_or(|li| li.can_view_description()),
-            locked: item.is_student_override.then_some(lock_info.is_some()),
+            locked: lock_info.is_some(),
         });
     }
     Ok(out)
+}
+
+/// The public course Atom feed checks `locked_for?(nil)` without an enrollment.
+pub(super) async fn course_atom_assignments(
+    call: &Call,
+    ids: &[i64],
+) -> Result<HashMap<i64, FeedAssignment>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let need = AssignmentNeed { assignments: ids.to_vec(), ..Default::default() };
+    let rows = AssignmentRows::load(pool, &need, domain_root, call.ctx.clock.now_naive()).await?;
+    let (scope, cw) = rows.policy_scopes(None, domain_root);
+    let mut perm = CwCalPerm::load(call, &scope, &cw).await?;
+    let encryption_key = encryption_key(call)?;
+    let jwt_key = jwt_encryption_key()?;
+    let locked = perm.ask(|p| {
+        let view = View { p, rows: &rows.base, viewer: None, domain_root, origin: &call.origin };
+        let av = AssignmentView { view: &view, rows: &rows, encryption_key, jwt_key };
+        let mut locked = HashSet::new();
+        for id in ids {
+            if let Some(row) = rows.assignments.get(id) {
+                if av.assignment_lock_info_unchecked(row)?.is_some() {
+                    locked.insert(*id);
+                }
+            }
+        }
+        Ok::<_, canvas_serializers::Unported>(locked)
+    }).await??;
+    Ok(rows.assignments.into_iter().map(|(id, row)| (id, FeedAssignment {
+        row, applied_overrides: vec![], include_description: false, locked: locked.contains(&id),
+    })).collect())
 }

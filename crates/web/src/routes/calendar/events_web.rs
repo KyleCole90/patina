@@ -90,8 +90,9 @@ async fn serve_create(app: AppState, req: Request, kind: CtxKind, raw_ctx: Strin
     let json_fmt = wants_json(&req);
     let xhr = is_xhr(&req);
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        create_action(call, kind, raw_ctx, json_fmt, xhr, lang)
+    let (parts, body) = req.into_parts();
+    api::serve_json(app, Request::from_parts(parts.clone(), body), move |call| {
+        create_action(call, kind, raw_ctx, json_fmt, xhr, lang, parts)
     })
     .await
 }
@@ -106,8 +107,9 @@ async fn serve_update(
     let json_fmt = wants_json(&req);
     let xhr = is_xhr(&req);
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        update_action(call, kind, raw_ctx, raw_id, json_fmt, xhr, lang)
+    let (parts, body) = req.into_parts();
+    api::serve_json(app, Request::from_parts(parts.clone(), body), move |call| {
+        update_action(call, kind, raw_ctx, raw_id, json_fmt, xhr, lang, parts)
     })
     .await
 }
@@ -122,8 +124,15 @@ async fn serve_destroy(
     let json_fmt = wants_json(&req);
     let xhr = is_xhr(&req);
     let lang = accept_language(&req);
+    let (parts, body) = req.into_parts();
+    // Keep the submitted form for rescue_action_in_public if the
+    // appointment notification raises after the deletion commits.
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return crate::proxy::forward_parts(&app, parts, axum::body::Body::empty(), "body too large").await;
+    };
+    let req = Request::from_parts(parts.clone(), axum::body::Body::from(bytes.clone()));
     api::serve_json(app, req, move |call| {
-        destroy_action(call, kind, raw_ctx, raw_id, json_fmt, xhr, lang)
+        destroy_action(call, kind, raw_ctx, raw_id, json_fmt, xhr, lang, parts, bytes)
     })
     .await
 }
@@ -145,6 +154,10 @@ impl ResolvedCtx {
             ContextRef::User(id) => ErrorAt::new("User", id, None),
             _ => ErrorAt::default(),
         }
+    }
+
+    fn before_format(&self) -> crate::page::error_pages::ErrorAt {
+        crate::page::error_pages::ErrorAt { before_format: true, ..self.error_at() }
     }
 
     /// `CalendarEvent.find` raising inside `@context` (no tab, and no
@@ -198,7 +211,7 @@ async fn resolve_context(
             Ok(Some(ResolvedCtx {
                 ctx_ref: ContextRef::User(uid),
                 asset_string: format!("user_{uid}"),
-                root_account_id: 0,
+                root_account_id: call.ctx.domain_root_account.id,
                 deleted_course: false,
             }))
         }
@@ -235,12 +248,6 @@ fn has_complex_cal_params(ce: &indexmap::IndexMap<String, Param>) -> Option<&'st
         }
         match k.as_str() {
             "web_conference" => return Some("calendar_events web web_conference"),
-            "child_event_data" | "remove_child_events" => {
-                return Some("calendar_events web child_event_data");
-            }
-            "rrule" | "series_uuid" => return Some("calendar_events web series/rrule"),
-            "participants_per_appointment" => return Some("calendar_events web appointment"),
-            "context_code" => return Some("calendar_events web context_code override"),
             _ => {}
         }
     }
@@ -286,7 +293,7 @@ pub(super) fn cal_event_as_json(
     e: &CalendarEventRow,
     cloned_item_id: Option<i64>,
     migration_id: Option<&str>,
-    perms: Option<Value>,
+    perms: Option<EventPermissions>,
 ) -> Value {
     let mut m = Map::new();
     m.insert("id".into(), json!(e.id));
@@ -314,7 +321,12 @@ pub(super) fn cal_event_as_json(
     m.insert("time_zone_edited".into(), json!(e.time_zone_edited.as_deref().unwrap_or("")));
     m.insert("parent_calendar_event_id".into(), json!(e.parent_calendar_event_id));
     m.insert("effective_context_code".into(), json!(e.effective_context_code));
-    m.insert("participants_per_appointment".into(), json!(e.participants_per_appointment));
+    let capacity = if e.override_participants_per_appointment == Some(true) {
+        e.participants_per_appointment
+    } else {
+        perms.as_ref().and_then(|p| p.capacity)
+    };
+    m.insert("participants_per_appointment".into(), json!(capacity));
     m.insert(
         "override_participants_per_appointment".into(),
         json!(e.override_participants_per_appointment),
@@ -329,34 +341,63 @@ pub(super) fn cal_event_as_json(
     m.insert("series_head".into(), json!(e.series_head));
     m.insert("blackout_date".into(), json!(e.blackout_date));
     if let Some(p) = perms {
-        m.insert("permissions".into(), p);
+        m.insert("permissions".into(), json!(p));
     }
     json!({ "calendar_event": Value::Object(m) })
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct EventPermissions {
+    pub read: bool,
+    read_child_events: bool,
+    delete: bool,
+    manage: bool,
+    reserve: bool,
+    create: bool,
+    pub update: bool,
+    pub update_content: bool,
+    #[serde(skip)]
+    pub effective: Option<ContextRef>,
+    #[serde(skip)]
+    capacity: Option<i32>,
+}
+
+/// CalendarEventsController looks up the event independently of the URL
+/// context. Its rights come from its own context and parent appointment.
 pub(super) async fn compute_permissions(
     call: &Call,
     event: &CalendarEventRow,
     viewer_id: i64,
-) -> Result<Value, Fallback> {
-    let (_data, mut perm) = load_render_data(call, std::slice::from_ref(event), &[], Some(viewer_id), &[]).await?;
-    let u = Some(UserId(viewer_id));
-    let rights = perm
-        .ask(|p| {
-            let g = |r| calendar_event_grants(p, event, None, false, u, r, None);
-            json!({
-                "read": g("read"),
-                "read_child_events": g("read_child_events"),
-                "delete": g("delete"),
-                "manage": g("manage"),
-                "reserve": g("reserve"),
-                "create": g("create"),
-                "update": g("update"),
-                "update_content": g("update_content"),
-            })
-        })
-        .await?;
-    Ok(rights)
+) -> Result<EventPermissions, Fallback> {
+    let (data, mut perm) = load_render_data(call, std::slice::from_ref(event), &[], Some(viewer_id), &[]).await?;
+    let parent = event.parent_calendar_event_id.and_then(|id| data.parent_events.get(&id));
+    let owner = parent.unwrap_or(event);
+    let ag = (owner.context_type == "AppointmentGroup")
+        .then(|| data.ag_rights.get(&owner.context_id)).flatten();
+    let children = data.child_events.get(&event.id).is_some_and(|v| !v.is_empty());
+    let user = Some(UserId(viewer_id));
+    perm.ask(|p| {
+        let g = |r| calendar_event_grants(p, event, parent, children, user, r, ag);
+        // A reservation inherits the parent's read/delete rights. Its
+        // manage right, however, belongs to its own participant context.
+        let manages_reservation = parent.is_some() && ag.is_some()
+            && ContextRef::from_type_id(&event.context_type, event.context_id)
+                .is_some_and(|ctx| super::context_grants(p, ctx, user, "manage", None));
+        EventPermissions {
+            capacity: (event.context_type == "AppointmentGroup")
+                .then(|| data.ags.get(&event.context_id).and_then(|a| a.participants_per_appointment))
+                .flatten(),
+            read: g("read"),
+            read_child_events: g("read_child_events"),
+            delete: g("delete"),
+            manage: if parent.is_some() { manages_reservation } else { g("manage") },
+            reserve: manages_reservation || g("reserve"),
+            create: g("create"),
+            update: g("update"),
+            update_content: g("update_content"),
+            effective: data.effective_context(event),
+        }
+    }).await
 }
 
 fn finish_web(res: Response, xhr: bool) -> Response {
@@ -368,6 +409,118 @@ fn web_unauth(call: &Call, resolved: &ResolvedCtx, json_fmt: bool, xhr: bool) ->
         return Err(Fallback::unauthorized_at(resolved.error_at()));
     }
     Ok(finish_web(unauthorized(call), xhr))
+}
+
+pub(super) struct SectionEvents {
+    callbacks: super::events_api::ChildCallbacks,
+    specs: Vec<super::events_api::ChildEventSpec>,
+    sections: std::collections::HashMap<String, cdb::SectionCalRow>,
+}
+
+impl SectionEvents {
+    async fn plan(
+        call: &Call,
+        viewer: i64,
+        context: ContextRef,
+        existing: &[CalendarEventRow],
+        parent: &CalendarEventRow,
+        zone: &CalTz,
+    ) -> Result<Result<Option<Self>, Value>, Fallback> {
+        let Some(specs) = super::events_api::parse_child_event_specs(
+            &call.params, zone, call.ctx.clock.now_naive(), existing,
+        )? else { return Ok(Ok(None)) };
+        Self::from_specs(call, viewer, context, existing, parent, specs).await
+    }
+
+    pub(super) async fn from_specs(
+        call: &Call,
+        viewer: i64,
+        context: ContextRef,
+        existing: &[CalendarEventRow],
+        parent: &CalendarEventRow,
+        specs: Vec<super::events_api::ChildEventSpec>,
+    ) -> Result<Result<Option<Self>, Value>, Fallback> {
+        let pool = call.ctx.app.db.default_pool();
+        match super::events_api::validate_child_event_specs(
+            call, pool, viewer, context, existing, &specs,
+        ).await? {
+            Ok(sections) => {
+                let callbacks = super::events_api::ChildCallbacks::plan(
+                    call, viewer, &specs, &sections, existing, parent.description.as_deref(), parent.root_account_id,
+                ).await?;
+                Ok(Ok(Some(Self { specs, sections, callbacks })))
+            }
+            Err(errors) => Ok(Err(json!({ "errors": errors }))),
+        }
+    }
+
+    pub(super) async fn apply(
+        self,
+        call: &Call,
+        event: &CalendarEventRow,
+        viewer: i64,
+        zone: &CalTz,
+    ) -> Result<CalendarEventRow, Fallback> {
+        let (event, inserted, updated) = super::events_api::replace_child_events(
+            call.ctx.app.db.default_pool(), event, viewer, zone, &self.specs, &self.sections,
+            call.ctx.clock.now_naive(),
+        ).await?;
+        self.callbacks.apply(call, &inserted, &updated).await?;
+        Ok(event)
+    }
+}
+
+async fn invalid_form(
+    call: &Call,
+    parts: &axum::http::request::Parts,
+    resolved: &ResolvedCtx,
+    created: Option<&CalendarEventRow>,
+) -> Outcome {
+    let mut req = crate::page::Req::from_parts(call.ctx.clone(), parts);
+    if let Some(event) = created {
+        let key = format!("{}_id", resolved.ctx_ref.context_type().to_lowercase());
+        let path = std::collections::HashMap::from([(key, resolved.ctx_ref.id().to_string())]);
+        Box::pin(super::pages::calendar_event_form_page(
+            req, parts.headers.clone(), path, false, Some(event),
+        )).await
+    } else {
+        // update renders :edit on error, but only the :new template exists.
+        Box::pin(crate::page::error_pages::render_missing_template_at(
+            &mut req, &parts.headers, resolved.error_at(),
+        )).await
+    }
+}
+
+/// AssetUserAccess looks up the asset through the request context.
+pub(super) fn access_title<'a>(event: &'a CalendarEventRow, kind: &str, id: i64) -> Option<&'a str> {
+    if event.context_type == kind && event.context_id == id { event.title.as_deref() } else { None }
+}
+
+fn set_capacity(
+    event: &mut CalendarEventRow,
+    params: &indexmap::IndexMap<String, Param>,
+    group_limit: Option<i32>,
+    resolved: &ResolvedCtx,
+) -> Result<(), Fallback> {
+    let Some(limit) = params.get("participants_per_appointment") else { return Ok(()) };
+    if matches!(limit, Param::List(_) | Param::Hash(_)) {
+        return Ok(());
+    }
+    if event.context_type != "AppointmentGroup" {
+        // create assigns the submitted attributes before setting context.
+        crate::after_write::note_error_at(resolved.before_format());
+        let receiver = if event.id == 0 { "nil".into() } else { format!("an instance of {}", event.context_type) };
+        return Err(Fallback::raised(
+            "NoMethodError",
+            format!("undefined method 'participants_per_appointment' for {receiver}"),
+        ));
+    }
+    let parsed = limit.text().filter(|s| !s.trim().is_empty()).map(|s| s.trim().parse::<i32>().unwrap_or(0));
+    let reset = event.override_participants_per_appointment == Some(true)
+        && !matches!(limit, Param::Str(_)) && parsed == group_limit;
+    event.override_participants_per_appointment = Some(!reset);
+    event.participants_per_appointment = if reset { None } else { parsed };
+    Ok(())
 }
 
 fn web_validation_errors(title: Option<&str>, comments: Option<&str>) -> Option<Value> {
@@ -402,6 +555,7 @@ async fn create_action(
     json_fmt: bool,
     xhr: bool,
     lang: Option<String>,
+    parts: axum::http::request::Parts,
 ) -> Outcome {
     if call.ctx.login.is_none() && !xhr && !json_fmt {
         return Err(Fallback::LOGIN_REQUIRED);
@@ -436,10 +590,10 @@ async fn create_action(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    let new_event = super::events_api::plan_new_event_created(&call, resolved.ctx_ref, viewer_id).await?;
+
 
     let now = call.ctx.clock.now_naive();
-    let temp = CalendarEventRow {
+    let mut temp = CalendarEventRow {
         id: 0,
         title: cal_param_str(ce_pairs, "title").map(str::to_string),
         description: sanitize_description(cal_param_str(ce_pairs, "description").map(str::to_string))?,
@@ -467,11 +621,12 @@ async fn create_action(
         web_conference_id: None,
         root_account_id: Some(resolved.root_account_id),
         important_dates: cal_param_bool(ce_pairs, "important_dates"),
-        rrule: None,
-        series_uuid: None,
+        rrule: cal_param_str(ce_pairs, "rrule").map(str::to_owned),
+        series_uuid: cal_param_str(ce_pairs, "series_uuid").filter(|v| !v.is_empty()).map(str::to_owned),
         series_head: None,
         blackout_date: cal_param_bool(ce_pairs, "blackout_date"),
     };
+    set_capacity(&mut temp, ce_pairs, None, &resolved)?;
     let (_data, mut perm) = load_render_data(&call, std::slice::from_ref(&temp), &[], Some(viewer_id), &[]).await?;
     let can_create = perm
         .ask(|p| calendar_event_grants(p, &temp, None, false, Some(UserId(viewer_id)), "create", None))
@@ -496,7 +651,7 @@ async fn create_action(
                 xhr,
             ));
         }
-        return Err(Fallback("calendar_events web validation error"));
+        return invalid_form(&call, &parts, &resolved, Some(&temp)).await;
     }
 
     let user_row = cdb::users_by_ids(pool, &[viewer_id]).await?.pop();
@@ -523,6 +678,16 @@ async fn create_action(
         req_tz.iana.clone()
     };
 
+    let sections = match SectionEvents::plan(&call, viewer_id, resolved.ctx_ref, &[], &temp, &req_tz).await? {
+        Ok(plan) => plan,
+        Err(errors) if json_fmt => return Ok(finish_web(call.enc.render(StatusCode::BAD_REQUEST, errors), xhr)),
+        Err(_) => return invalid_form(&call, &parts, &resolved, Some(&temp)).await,
+    };
+    let new_event = if temp.series_uuid.is_some() || sections.as_ref().is_some_and(|plan| !plan.specs.is_empty()) {
+        None
+    } else {
+        super::events_api::plan_new_event_created(&call, resolved.ctx_ref, viewer_id).await?
+    };
     let created = cdb::insert_calendar_event(
         pool,
         &NewCalendarEvent {
@@ -547,8 +712,8 @@ async fn create_action(
             comments: temp.comments.as_deref(),
             root_account_id: Some(resolved.root_account_id),
             important_dates: temp.important_dates,
-            rrule: None,
-            series_uuid: None,
+            rrule: temp.rrule.as_deref(),
+            series_uuid: temp.series_uuid.as_deref(),
             series_head: None,
             blackout_date: temp.blackout_date,
             now,
@@ -556,6 +721,10 @@ async fn create_action(
     )
     .await?;
     associations.apply(&crate::user_content::Req::from(&call), created.id).await.map_err(Fallback::after_write)?;
+    let created = match sections {
+        Some(plan) => plan.apply(&call, &created, viewer_id, &req_tz).await.map_err(Fallback::after_write)?,
+        None => created,
+    };
     if let Some(b) = &new_event {
         b.send(&call, &created, now).await.map_err(Fallback::after_write)?;
     }
@@ -581,6 +750,7 @@ async fn update_action(
     json_fmt: bool,
     xhr: bool,
     lang: Option<String>,
+    parts: axum::http::request::Parts,
 ) -> Outcome {
     if call.ctx.login.is_none() && !xhr && !json_fmt {
         return Err(Fallback::LOGIN_REQUIRED);
@@ -602,27 +772,14 @@ async fn update_action(
         // Rails' rescue: the 404 page, or `render_xhr_exception`'s JSON
         return Err(resolved.event_nf());
     };
-    if event.series_uuid.is_some()
-        || event.parent_calendar_event_id.is_some()
-        || event.context_type == "AppointmentGroup"
-        || event.web_conference_id.is_some()
-        || event.blackout_date
-    {
-        return Err(Fallback("calendar_events web complex event update"));
-    }
-    if !cdb::calendar_events_by_parent_ids(pool, &[event.id]).await?.is_empty() {
-        return Err(Fallback("calendar_events web event with children"));
-    }
-
-    let old_description = event.description.clone();
-    let (_data, mut perm) = load_render_data(&call, std::slice::from_ref(&event), &[], Some(viewer_id), &[]).await?;
-    let can_update = perm
-        .ask(|p| calendar_event_grants(p, &event, None, false, Some(UserId(viewer_id)), "update", None))
-        .await?;
-    if !can_update {
+    let rights = compute_permissions(&call, &event, viewer_id).await?;
+    if !rights.update {
         return web_unauth(&call, &resolved, json_fmt, xhr);
     }
 
+    let old_description = event.description.clone();
+    let previous = event.clone();
+    let existing = cdb::calendar_events_by_parent_ids(pool, &[event.id]).await?;
     let ce_pairs = match call.params.value("calendar_event") {
         Some(Param::Hash(h)) => h,
         None | Some(Param::Null) => return Err(Fallback::parameter_missing_at(resolved.error_at())),
@@ -640,6 +797,14 @@ async fn update_action(
         root_tz.as_ref().and_then(|r| r.default_time_zone.as_deref()),
     )?;
 
+    if ce_pairs.contains_key("participants_per_appointment") {
+        let group_limit = if event.context_type == "AppointmentGroup" {
+            cdb::appointment_group_by_id(pool, event.context_id).await?.and_then(|a| a.participants_per_appointment)
+        } else {
+            None
+        };
+        set_capacity(&mut event, ce_pairs, group_limit, &resolved)?;
+    }
     if cal_param_has(ce_pairs, "title") {
         event.title = cal_param_str(ce_pairs, "title").map(str::to_string);
     }
@@ -671,7 +836,7 @@ async fn update_action(
                 xhr,
             ));
         }
-        return Err(Fallback("calendar_events web validation error"));
+        return invalid_form(&call, &parts, &resolved, None).await;
     }
 
     let dates_touched = cal_param_has(ce_pairs, "start_at")
@@ -698,10 +863,42 @@ async fn update_action(
         event.all_day_date = add;
     }
 
-    let now = call.ctx.clock.now_naive();
-    if event.context_type != "User" {
-        event.user_id = Some(viewer_id);
+    if cal_param_has(ce_pairs, "rrule") {
+        event.rrule = cal_param_str(ce_pairs, "rrule").map(str::to_owned);
     }
+    if cal_param_has(ce_pairs, "series_uuid") {
+        event.series_uuid = cal_param_str(ce_pairs, "series_uuid").filter(|v| !v.is_empty()).map(str::to_owned);
+    }
+    let context = ContextRef::from_type_id(event.context_type.as_str(), event.context_id)
+        .ok_or(Fallback::NOT_FOUND)?;
+    let sections = match SectionEvents::plan(&call, viewer_id, context, &existing, &event, &req_tz).await? {
+        Ok(plan) => plan,
+        Err(errors) if json_fmt => return Ok(finish_web(call.enc.render(StatusCode::BAD_REQUEST, errors), xhr)),
+        Err(_) => return invalid_form(&call, &parts, &resolved, None).await,
+    };
+    let parent = match event.parent_calendar_event_id {
+        Some(id) => cdb::calendar_event_by_id(pool, id).await?,
+        None => None,
+    };
+    // CalendarEvent#default_values restricts inherited fields on children
+    // and preserves the appointment group's title and locations on slots.
+    if let Some(parent) = &parent {
+        event.title.clone_from(&parent.title);
+        event.description.clone_from(&parent.description);
+        event.location_name.clone_from(&parent.location_name);
+        event.location_address.clone_from(&parent.location_address);
+        event.important_dates = parent.important_dates;
+        if event.workflow_state == "locked" {
+            event.start_at = parent.start_at;
+            event.end_at = parent.end_at;
+        }
+    } else if event.context_type == "AppointmentGroup" {
+        event.title.clone_from(&previous.title);
+        event.location_name.clone_from(&previous.location_name);
+        event.location_address.clone_from(&previous.location_address);
+    }
+    let now = call.ctx.clock.now_naive();
+    event.user_id.get_or_insert(viewer_id);
     // `LinkedAttachmentHandler`: only when the description changed
     let associations = if event.description != old_description {
         Some(
@@ -717,9 +914,36 @@ async fn update_action(
     } else {
         None
     };
-    let updated = cdb::update_calendar_event_row(pool, &event, now).await?;
+    use crate::routes::groups_collab::conf_writes;
+    // A blank web_conference hash detaches it. Otherwise a title or
+    // date change still runs CalendarEvent#sync_conference on save.
+    let detach = event.web_conference_id.is_some()
+        && matches!(ce_pairs.get("web_conference"), Some(Param::Hash(h)) if h.is_empty());
+    if event.web_conference_id.is_some() && !detach {
+        super::events_api::check_conference_update(&call, &event).await?;
+        conf_writes::event_conference_precheck(&call).await?;
+    }
+    let mut updated = cdb::update_calendar_event_row(pool, &event, now).await?;
+    if detach {
+        cdb::set_calendar_event_web_conference(pool, updated.id, None).await.map_err(Fallback::after_write)?;
+        updated.web_conference_id = None;
+    } else if let Some(id) = updated.web_conference_id {
+        let title = (updated.title != previous.title).then(|| updated.title.as_deref().unwrap_or_default());
+        let start = (updated.start_at != previous.start_at).then_some(updated.start_at);
+        conf_writes::sync_event_conference(&call, id, false, title, start).await.map_err(Fallback::after_write)?;
+    }
+    if !existing.is_empty() {
+        cdb::sync_child_events_from_parent(pool, &updated).await.map_err(Fallback::after_write)?;
+    }
     if let Some(a) = &associations {
         a.apply(&crate::user_content::Req::from(&call), updated.id).await.map_err(Fallback::after_write)?;
+    }
+    let updated = match sections {
+        Some(plan) => plan.apply(&call, &updated, viewer_id, &req_tz).await.map_err(Fallback::after_write)?,
+        None => updated,
+    };
+    if dates_touched && let Some(parent) = &parent && parent.context_type != "AppointmentGroup" {
+        cdb::cache_child_event_ranges(pool, parent.id).await.map_err(Fallback::after_write)?;
     }
     if let Some(b) = &date_changed {
         b.send(&call.ctx).await.map_err(Fallback::after_write)?;
@@ -743,7 +967,7 @@ async fn update_action(
         "calendar",
         "calendar",
         mem_type.as_deref(),
-        updated.title.as_deref(),
+        access_title(&updated, resolved.ctx_ref.context_type(), resolved.ctx_ref.id()),
         now,
     )
     .await;
@@ -772,6 +996,8 @@ async fn destroy_action(
     json_fmt: bool,
     xhr: bool,
     lang: Option<String>,
+    parts: axum::http::request::Parts,
+    body: axum::body::Bytes,
 ) -> Outcome {
     if call.ctx.login.is_none() && !xhr && !json_fmt {
         return Err(Fallback::LOGIN_REQUIRED);
@@ -793,28 +1019,33 @@ async fn destroy_action(
         // Rails' rescue: the 404 page, or `render_xhr_exception`'s JSON
         return Err(resolved.event_nf());
     };
-    if event.series_uuid.is_some()
-        || event.parent_calendar_event_id.is_some()
-        || event.context_type == "AppointmentGroup"
-        || event.web_conference_id.is_some()
-    {
-        return Err(Fallback("calendar_events web complex event destroy"));
-    }
-    if !cdb::calendar_events_by_parent_ids(pool, &[event.id]).await?.is_empty() {
-        return Err(Fallback("calendar_events web event with children"));
-    }
-
-    let (_data, mut perm) = load_render_data(&call, std::slice::from_ref(&event), &[], Some(viewer_id), &[]).await?;
-    let can_delete = perm
-        .ask(|p| calendar_event_grants(p, &event, None, false, Some(UserId(viewer_id)), "delete", None))
-        .await?;
-    if !can_delete {
+    if !compute_permissions(&call, &event, viewer_id).await?.delete {
         return web_unauth(&call, &resolved, json_fmt, xhr);
     }
+    let parent = match event.parent_calendar_event_id {
+        Some(id) => cdb::calendar_event_by_id(pool, id).await?,
+        None => None,
+    };
+    let owner = parent.as_ref().unwrap_or(&event);
+    let ag = (owner.context_type == "AppointmentGroup").then_some(owner.context_id);
+    let children = cdb::calendar_events_by_parent_ids(pool, &[event.id]).await?;
+    let (deleted, _) = super::events_api::delete_event_tree(
+        pool, &event, &children, parent.as_ref(), ag, None, call.ctx.clock.now_naive(),
+    ).await?;
 
-    let now = call.ctx.clock.now_naive();
-    let deleted = cdb::soft_delete_calendar_event(pool, event.id, now).await?;
-    let _ = cdb::touch_context(pool, &deleted.context_type, deleted.context_id, now).await;
+    // The after-commit appointment_deleted_for_user broadcast accesses
+    // @updating_user.name. Only the API controller sets that user.
+    if ag.is_some() && (parent.is_some() || !children.is_empty()) {
+        let err = crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: "undefined method 'name' for nil".into(),
+        };
+        crate::after_write::note_error(&err, &err);
+        crate::after_write::note_error_at(resolved.before_format());
+        return Ok(crate::page::error_pages::raised(
+            &call.ctx.app, parts, axum::body::Body::from(body), true,
+        ).await);
+    }
 
     if json_fmt {
         let (cloned_item_id, migration_id) = cwdb::calendar_event_extra_cols(pool, deleted.id).await?;

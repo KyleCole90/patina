@@ -4021,6 +4021,7 @@ async fn update_action_as(
         match (api_update, ap.contains_key("due_at"), ap.contains_key("assignment_overrides")) {
             (true, true, _) => RestLead::ApiDueAssigned,
             (true, false, overrides) => RestLead::Api { due_at: !overrides },
+            (false, _, _) if entry == UpdateEntry::Calendar => RestLead::Calendar,
             (false, due, overrides) => RestLead::Plain { due_at: due || !overrides },
         },
         &lti_resource_link_virtuals(ap),
@@ -4375,6 +4376,8 @@ pub(crate) enum RestLead {
     Api { due_at: bool },
     /// the API update assigned `due_at` before `only_visible_to_overrides`
     ApiDueAssigned,
+    /// CalendarEventsApiController calls Assignment#update directly.
+    Calendar,
     /// `learning_object_dates#update` with a `due_at`
     DatesDueAssigned,
 }
@@ -4458,6 +4461,15 @@ pub(super) async fn write_update_versions_in(
         UpdateCaller::Rest => {
             if virtual_change || !post.same_except_updated_at(pre) {
                 let lead: &[&str] = match rest_lead {
+                    // The direct calendar save touches due_at first,
+                    // then the validation and before_save attributes.
+                    RestLead::Calendar => &[
+                        "due_at", "workflow_state", "final_grader_id", "grader_count",
+                        "grader_names_visible_to_final_grader", "grader_comments_visible_to_graders",
+                        "graders_anonymous_to_graders", "group_category_id", "turnitin_enabled",
+                        "vericite_enabled", "anonymous_grading", "moderated_grading", "lti_context_id",
+                        "title", "peer_review_count", "peer_reviews", "context_type", "points_possible",
+                    ],
                     RestLead::Plain { due_at: true } => &["context_id", "only_visible_to_overrides", "due_at"],
                     RestLead::Plain { due_at: false } => &["context_id", "only_visible_to_overrides"],
                     RestLead::Api { due_at: true } => &["context_id", "hide_in_gradebook", "only_visible_to_overrides", "due_at"],

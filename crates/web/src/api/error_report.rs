@@ -241,10 +241,12 @@ fn hostname() -> String {
     std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
-fn mime(json: bool, js: bool, accept: Option<&str>, path_parameters: &[(&str, &str)]) -> Y {
+fn mime(path: &str, json: bool, js: bool, accept: Option<&str>, path_parameters: &[(&str, &str)]) -> Y {
     let s = |v: &str| Y::Str(v.into());
     let (symbol, synonyms, string) = if path_parameters.contains(&("format", "mp4")) {
         (Some("mp4"), vec![], "video/mp4")
+    } else if path.ends_with(".atom") || path_parameters.contains(&("format", "atom")) {
+        (Some("atom"), vec![], "application/atom+xml")
     } else if js {
         (Some("js"), vec!["application/javascript", "application/x-javascript"], "text/javascript")
     } else if accept.is_some_and(|a| a.starts_with("text/plain")) {
@@ -380,7 +382,7 @@ async fn log_for_team_fmt(
         // request came with, not the session it loads
         (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
         (s("meta_headers"), s(raised.meta_headers)),
-        (s("format"), mime(raised.json, js, header("accept").as_deref(), raised.path_parameters)),
+        (s("format"), mime(parts.uri.path(), raised.json, js, header("accept").as_deref(), raised.path_parameters)),
     ];
     push_request_env(&mut data, parts, raised.path_parameters, raised.request_parameters);
     if let Some(auth) = header("authorization")
@@ -509,7 +511,7 @@ pub async fn log_captured(
         (s("request_id"), s(request_context_id)),
         (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
         (s("meta_headers"), s(c.meta_headers)),
-        (s("format"), mime(parts.uri.path().starts_with("/api/"), false, header("accept").as_deref(), &[])),
+        (s("format"), mime(parts.uri.path(), parts.uri.path().starts_with("/api/"), false, header("accept").as_deref(), &[])),
     ];
     let path_parameters = route_path_parameters(parts);
     let path_parameters: Vec<(&str, &str)> = path_parameters.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();

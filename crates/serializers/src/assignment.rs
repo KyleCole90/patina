@@ -1108,7 +1108,13 @@ impl AssignmentView<'_> {
 
     /// `Api::V1::Assignment#assignment_json`.
     pub fn assignment_json(&self, args: &AssignmentArgs) -> Json {
-        let a = self.assignment_row(args.assignment);
+        self.assignment_json_for(self.assignment_row(args.assignment), args)
+    }
+
+    /// Serialize the row supplied by the caller. The calendar can pass
+    /// multiple copies of the same assignment with different dates, and
+    /// sets override_dates to false to keep the dates on each copy.
+    pub fn assignment_json_for(&self, a: &adb::Assignment, args: &AssignmentArgs) -> Json {
         let course_id = a.context_id;
         let now = self.view.p.now();
 

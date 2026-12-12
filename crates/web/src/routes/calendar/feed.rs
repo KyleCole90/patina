@@ -38,9 +38,10 @@ pub async fn public_feed(
         .and_then(|v| v.to_str().ok())
         .filter(|_| app.test_mode)
         .map(str::to_string);
-    let headers = req.headers().clone();
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     crate::page::feed_problem::serve(app, req, None, move |call| {
-        feed_action(call, feed_code, headers, lang, test_host)
+        feed_action(call, feed_code, parts, lang, test_host)
     })
     .await
 }
@@ -59,7 +60,7 @@ enum Feed {
 async fn feed_action(
     call: Call,
     feed_code: String,
-    headers: axum::http::HeaderMap,
+    parts: axum::http::request::Parts,
     lang: Option<String>,
     test_host: Option<String>,
 ) -> Result<Result<Response, crate::page::feed_problem::Refused>, Fallback> {
@@ -67,7 +68,7 @@ async fn feed_action(
     // `calendars/:feed_code(.:format)`; `respond_to` picks ics or atom after
     // all the work below, else raises `UnknownFormat` (406)
     let (code, path_format) = crate::api::format::split(&feed_code)?;
-    let format = crate::api::format::negotiate(&headers, path_format, &["ics", "atom"]);
+    let format = crate::api::format::negotiate(&parts.headers, path_format, &["ics", "atom"]);
     let atom = format == Some("atom");
     let pool = call.ctx.app.db.default_pool();
     let feed = if code.starts_with("group_membership") {
@@ -108,12 +109,28 @@ async fn feed_action(
         }
     };
     english(&call, lang.as_deref()).await?;
-    if format.is_none() {
-        // `respond_to` raises `UnknownFormat` after `get_options`' writes, and
-        // the 406 page renders as the feed's user (`get_feed_context` sets
-        // `@current_user`); nothing is written yet
-        return Err(Fallback("calendar feed in an unknown format"));
-    }
+    let (kind, id, uid) = match &feed {
+        Feed::Course(id) => ("Course", *id, None),
+        Feed::User(uid) => ("User", *uid, Some(*uid)),
+        Feed::GroupMembership { group_id, user_id, .. } => ("Group", *group_id, Some(*user_id)),
+    };
+    // Pre-render before get_options can log asset access or create an
+    // assignment group. A refused format still runs get_options below.
+    let refused = if format.is_none() {
+        use crate::page::error_pages::{ErrorAt, render_not_acceptable_at};
+        let mut req = crate::page::Req::from_parts(call.ctx.clone(), &parts);
+        // get_feed_context overrides @current_user for this view only.
+        if let Some(uid) = uid {
+            let user = canvas_db::users::find(pool, uid).await?.ok_or(Fallback::NOT_FOUND)?;
+            req.ctx.login = Some(crate::auth::Login {
+                user, pseudonym: None, source: crate::auth::Source::Session, real: None,
+            });
+        }
+        let at = ErrorAt { no_badge: true, allow_k5: true, ..ErrorAt::new(kind, id, None) };
+        Some(Box::pin(render_not_acceptable_at(&mut req, &parts.headers, at)).await?)
+    } else {
+        None
+    };
 
     // `set_time_zone` ran before `get_feed_context`, so it saw the session's user.
     let login_tz = match call.ctx.login.as_ref() {
@@ -126,13 +143,21 @@ async fn feed_action(
         root_tz.as_ref().and_then(|r| r.default_time_zone.as_deref()),
     )?;
 
-    let mut items = match &feed {
-        Feed::User(uid) => user_feed_items(&call, *uid, None, &tz).await?,
+    let (mut items, access) = match &feed {
+        Feed::User(uid) => user_feed_items(&call, *uid, None, &tz, atom).await?,
         Feed::GroupMembership { group_id, user_id, .. } => {
-            user_feed_items(&call, *user_id, Some(ContextRef::Group(*group_id)), &tz).await?
+            user_feed_items(&call, *user_id, Some(ContextRef::Group(*group_id)), &tz, atom).await?
         }
-        Feed::Course(cid) => course_feed_items(&call, *cid).await?,
+        Feed::Course(cid) => match &call.ctx.login {
+            Some(login) => {
+                user_feed_items(&call, login.user.id, Some(ContextRef::Course(*cid)), &tz, atom).await?
+            }
+            None => (course_feed_items(&call, *cid, atom).await?, None),
+        },
     };
+    if let Some(response) = refused {
+        return Ok(Ok(response));
+    }
     sort_items(pool, &mut items).await?;
 
     let (name, description) = match &feed {
@@ -168,7 +193,15 @@ async fn feed_action(
             Feed::Course(cid) => format!("course_{cid}"),
             Feed::GroupMembership { group_id, .. } => format!("group_{group_id}"),
         };
+        // get_feed_context changes both @context and @current_user
+        // before the Atom template can raise.
+        use crate::page::error_pages::ErrorAt;
+        crate::after_write::note_context(kind, id);
+        crate::after_write::note_error_at(ErrorAt {
+            feed_user: uid, no_badge: true, allow_k5: true, ..ErrorAt::new(kind, id, None)
+        });
         let body = atom_xml(&call, &items, &name, &ctx, &host, &tz).await?;
+        log_feed_access(&call, &feed, access).await?;
         let mut res = body.into_response();
         res.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -183,8 +216,8 @@ async fn feed_action(
         "PRODID:icalendar-ruby".to_string(),
         "CALSCALE:GREGORIAN".to_string(),
         "METHOD:PUBLISH".to_string(),
-        fold(&format!("X-WR-CALNAME:{}", text_value(&format!("{name} Calendar (Canvas)"))))?,
-        fold(&format!("X-WR-CALDESC:{}", text_value(&description)))?,
+        fold(&format!("X-WR-CALNAME:{}", text_value(&format!("{name} Calendar (Canvas)")))),
+        fold(&format!("X-WR-CALDESC:{}", text_value(&description))),
     ];
     for item in &items {
         if let Some(lines) = item_ics(&call, item, &lookups, &host, &tz).await? {
@@ -195,6 +228,7 @@ async fn feed_action(
     let mut body = cal.join("\r\n");
     body.push_str("\r\n");
 
+    log_feed_access(&call, &feed, access).await?;
     let mut res = body.into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -271,7 +305,8 @@ async fn user_feed_items(
     uid: i64,
     scoped: Option<ContextRef>,
     tz: &CalTz,
-) -> Result<Vec<Item>, Fallback> {
+    atom: bool,
+) -> Result<(Vec<Item>, Option<(i64, ContextRef)>), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let start = now - Duration::days(30);
@@ -294,7 +329,6 @@ async fn user_feed_items(
     let courses: Vec<(i64, i64)> =
         course_ids.iter().filter_map(|id| courses.iter().find(|c| c.0 == *id).copied()).collect();
     super::require_assignment_groups(pool, &courses, "en", now).await?;
-    log_feed_access(call, uid, &contexts).await?;
     let context_codes: Vec<String> = contexts.iter().map(|c| c.asset_string()).collect();
 
     let scope = GroupScope {
@@ -308,7 +342,7 @@ async fn user_feed_items(
 
     let mut items = Vec::new();
     for sub in [false, true] {
-        for a in assignments_cal::feed_assignments(call, uid, &contexts, start, end, sub, tz).await? {
+        for a in assignments_cal::feed_assignments(call, uid, &contexts, start, end, sub, tz, atom).await? {
             items.push(Item::Assignment { a, is_sub: sub });
         }
     }
@@ -402,14 +436,14 @@ async fn user_feed_items(
             items.push(Item::Event { row, appointments: appts });
         }
     }
-    Ok(items)
+    Ok((items, contexts.last().map(|&ctx| (uid, ctx))))
 }
 
 /// `log_asset_access(["calendar_feed", context], "calendar", "other", context: @context)`
 /// for each context: the last one wins (`overwrite: true`), logged once against the user.
-async fn log_feed_access(call: &Call, uid: i64, contexts: &[ContextRef]) -> Result<(), Fallback> {
+async fn log_feed_access(call: &Call, feed: &Feed, access: Option<(i64, ContextRef)>) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let Some(&ctx) = contexts.last() else {
+    let Some((uid, ctx)) = access else {
         return Ok(());
     };
     let root_account_id = match ctx {
@@ -428,6 +462,15 @@ async fn log_feed_access(call: &Call, uid: i64, contexts: &[ContextRef]) -> Resu
         _ => 0,
     };
     let code = format!("calendar_feed:{}", ctx.asset_string());
+    if let Feed::Course(cid) = feed {
+        use canvas_db::calendar_web_rows::{context_membership_type, log_asset_access_view};
+        let membership = context_membership_type(pool, "Course", *cid, uid).await?;
+        log_asset_access_view(
+            pool, uid, "Course", *cid, root_account_id, &code, "calendar", "other",
+            membership.as_deref(), None, call.ctx.clock.now_naive(),
+        ).await?;
+        return Ok(());
+    }
     fdb::log_user_asset_access(pool, uid, &code, root_account_id, call.ctx.clock.now_naive())
         .await?;
     Ok(())
@@ -435,7 +478,7 @@ async fn log_feed_access(call: &Call, uid: i64, contexts: &[ContextRef]) -> Resu
 
 /// The no-user branch: the course's active assignments (checkpointed ones replaced
 /// by their sub-assignments) and its active calendar events, undated ones included.
-async fn course_feed_items(call: &Call, course_id: i64) -> Result<Vec<Item>, Fallback> {
+async fn course_feed_items(call: &Call, course_id: i64, atom: bool) -> Result<Vec<Item>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let course = cdb::courses_by_ids(pool, &[course_id])
         .await?
@@ -467,20 +510,18 @@ async fn course_feed_items(call: &Call, course_id: i64) -> Result<Vec<Item>, Fal
     }
 
     let mut items = Vec::new();
-    let mut rows: HashMap<i64, adb::Assignment> = adb::assignments(pool, &[subs.clone(), plain.clone()].concat())
-        .await?
-        .into_iter()
-        .map(|a| (a.id, a))
-        .collect();
-    let take = |rows: &mut HashMap<i64, adb::Assignment>, id: i64| {
-        rows.remove(&id).ok_or(Fallback("calendar feed assignment row"))
+    let ids = [subs.as_slice(), plain.as_slice()].concat();
+    let mut rows = if atom && !ids.is_empty() {
+        assignments_cal::course_atom_assignments(call, &ids).await?
+    } else {
+        adb::assignments(pool, &ids).await?.into_iter().map(|row| (row.id, FeedAssignment {
+            row, applied_overrides: vec![], include_description: false, locked: false,
+        })).collect()
     };
     for id in subs {
-        let row = take(&mut rows, id)?;
-        items.push(Item::Assignment {
-            a: FeedAssignment { row, applied_overrides: vec![], include_description: false, locked: None },
-            is_sub: true,
-        });
+        if let Some(a) = rows.remove(&id) {
+            items.push(Item::Assignment { a, is_sub: true });
+        }
     }
     let codes = vec![format!("course_{course_id}")];
     for row in cdb::list_calendar_events(
@@ -499,11 +540,9 @@ async fn course_feed_items(call: &Call, course_id: i64) -> Result<Vec<Item>, Fal
         items.push(Item::Event { row, appointments: vec![] });
     }
     for id in plain {
-        let row = take(&mut rows, id)?;
-        items.push(Item::Assignment {
-            a: FeedAssignment { row, applied_overrides: vec![], include_description: false, locked: None },
-            is_sub: false,
-        });
+        if let Some(a) = rows.remove(&id) {
+            items.push(Item::Assignment { a, is_sub: false });
+        }
     }
     Ok(items)
 }
@@ -517,6 +556,7 @@ struct Lookups {
     group_courses: HashMap<i64, Option<i64>>,
     /// Groups, sections, users and appointment groups that exist.
     exists: HashSet<ContextRef>,
+    effective: HashMap<String, ContextRef>,
     /// `reply_to_entry_required_count` of each parent assignment's topic.
     required_replies: HashMap<i64, Option<i32>>,
 }
@@ -526,13 +566,21 @@ impl Lookups {
         let pool = call.ctx.app.db.default_pool();
         let mut refs: HashSet<ContextRef> = HashSet::new();
         let mut parents = Vec::new();
+        let mut codes = HashMap::new();
         for item in items {
             match item {
                 Item::Event { row, .. } => {
                     refs.insert(event_context(row)?);
                     if let Some(code) = row.effective_context_code.as_deref() {
-                        if let Some(c) = ContextRef::parse(code)? {
-                            refs.insert(c);
+                        if !codes.contains_key(code) {
+                            let mut contexts = Vec::new();
+                            for part in code.split(',') {
+                                if let Some(c) = ContextRef::parse(part)? {
+                                    refs.insert(c);
+                                    contexts.push(c);
+                                }
+                            }
+                            codes.insert(code.to_owned(), contexts);
                         }
                     }
                 }
@@ -580,6 +628,24 @@ impl Lookups {
         for (id, name, code) in fdb::course_names(pool, &course_ids).await? {
             out.exists.insert(ContextRef::Course(id));
             out.courses.insert(id, (name, code));
+        }
+        // CalendarEvent#effective_context takes the first result of
+        // find_all_by_asset_string. Multi-course appointment codes are a
+        // single unordered Course.where(id: ids), not the first listed id.
+        for (code, contexts) in codes {
+            let first = contexts.iter().copied().find(|c| out.exists.contains(c));
+            if let Some(mut context) = first {
+                if matches!(context, ContextRef::Course(_)) && contexts.len() > 1 {
+                    let ids: Vec<_> = contexts.iter().filter_map(|c| match c {
+                        ContextRef::Course(id) => Some(*id),
+                        _ => None,
+                    }).collect();
+                    if let Some(&id) = cdb::course_ids_heap_order(pool, &ids).await?.first() {
+                        context = ContextRef::Course(id);
+                    }
+                }
+                out.effective.insert(code, context);
+            }
         }
         out.required_replies =
             fdb::reply_to_entry_required_counts(pool, &parents).await?.into_iter().collect();
@@ -681,7 +747,10 @@ async fn item_ics(
         } else {
             desc.to_string()
         };
-        let text = canvas_a11y::html_text::html_to_text(&html).map_err(|e| Fallback(e.0))?;
+        let mut text = canvas_a11y::html_text::html_to_text(&html).map_err(|e| Fallback(e.0))?;
+        // Nokogiri strips control bytes from the parsed text, but the
+        // X-ALT-DESC field retains the original HTML.
+        text.retain(|c| c >= ' ' || matches!(c, '\t' | '\n' | '\r'));
         description = Some(text_new(&text));
         alt_desc = Some(text_new(&html));
     }
@@ -727,16 +796,8 @@ async fn item_ics(
 
     let (tag_and_id, uid_tag, uid_id, event_ctx) = match item {
         Item::Event { row, .. } => {
-            let eff = match row.effective_context_code.as_deref() {
-                Some(code) if code.contains(',') => {
-                    return Err(Fallback("calendar feed event with several contexts"));
-                }
-                Some(code) => match ContextRef::parse(code)? {
-                    Some(c) if lk.exists.contains(&c) => c,
-                    _ => return Err(Fallback("calendar feed effective context not found")),
-                },
-                None => event_context(row)?,
-            };
+            let eff = row.effective_context_code.as_ref()
+                .and_then(|code| lk.effective.get(code)).copied().unwrap_or(event_context(row)?);
             (
                 format!("calendar_event_{}", row.id),
                 "calendar-event",
@@ -796,7 +857,7 @@ async fn item_ics(
     if let Some(u) = updated_at {
         lines.push(format!("DTSTAMP:{}", ical_time(u)));
     }
-    lines.push(fold(&format!("UID:{}", text_value(&uid)))?);
+    lines.push(fold(&format!("UID:{}", text_value(&uid))));
     match (all_day, all_day_date) {
         (true, Some(d)) => {
             lines.push(format!("DTSTART;VALUE=DATE;VALUE=DATE:{}", d.format("%Y%m%d")));
@@ -810,16 +871,16 @@ async fn item_ics(
     }
     lines.push("CLASS:PUBLIC".to_string());
     if let Some(d) = &description {
-        lines.push(fold(&format!("DESCRIPTION:{}", text_value(d)))?);
+        lines.push(fold(&format!("DESCRIPTION:{}", text_value(d))));
     }
     if let Some(l) = &location {
-        lines.push(fold(&format!("LOCATION:{}", text_value(l)))?);
+        lines.push(fold(&format!("LOCATION:{}", text_value(l))));
     }
     lines.push("SEQUENCE:0".to_string());
-    lines.push(fold(&format!("SUMMARY:{}", text_value(&summary)))?);
-    lines.push(fold(&format!("URL;VALUE=URI:{url}"))?);
+    lines.push(fold(&format!("SUMMARY:{}", text_value(&summary))));
+    lines.push(fold(&format!("URL;VALUE=URI:{url}")));
     if let Some(h) = &alt_desc {
-        lines.push(fold(&format!("X-ALT-DESC;FMTTYPE=text/html:{}", text_value(h)))?);
+        lines.push(fold(&format!("X-ALT-DESC;FMTTYPE=text/html:{}", text_value(h))));
     }
     lines.push("END:VEVENT".to_string());
     Ok(Some(lines))
@@ -860,45 +921,24 @@ fn text_value(s: &str) -> String {
 
 /// `Icalendar::Component#ical_fold`: lines over 75 octets split between
 /// graphemes (`/\P{M}\p{M}*/`), continuation lines indented by one space.
-fn fold(line: &str) -> Result<String, Fallback> {
+fn fold(line: &str) -> String {
+    use std::sync::LazyLock;
+    static GRAPHEME: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\P{M}\p{M}*").unwrap());
     if line.len() <= 75 {
-        return Ok(line.to_string());
+        return line.to_string();
     }
-    let mut graphemes: Vec<&str> = Vec::new();
-    let mut start = 0;
-    for (i, c) in line.char_indices().skip(1) {
-        if is_mark(c)? {
-            continue;
-        }
-        graphemes.push(&line[start..i]);
-        start = i;
-    }
-    graphemes.push(&line[start..]);
     let mut out = String::with_capacity(line.len() + line.len() / 70 * 3);
     let mut bytes = 0;
-    for g in graphemes {
+    for g in GRAPHEME.find_iter(line) {
         if bytes + g.len() > 75 {
             out.push_str("\r\n ");
             bytes = 1;
         }
-        out.push_str(g);
+        out.push_str(g.as_str());
         bytes += g.len();
     }
-    Ok(out)
-}
-
-/// Unicode `\p{M}` for the combining-mark blocks; scripts whose marks this
-/// doesn't list are refused.
-fn is_mark(c: char) -> Result<bool, Fallback> {
-    let u = c as u32;
-    if matches!(u, 0x300..=0x36F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
-    {
-        return Ok(true);
-    }
-    if (0x483..0x2000).contains(&u) || (0x3099..=0x309A).contains(&u) || (0xA66F..0xABFF).contains(&u) {
-        return Err(Fallback("calendar feed folding a line with combining marks"));
-    }
-    Ok(false)
+    out
 }
 
 #[cfg(test)]
@@ -909,7 +949,7 @@ mod tests {
     fn folds_like_icalendar_ruby() {
         let line = "URL;VALUE=URI:https://localhost/calendar?include_contexts=course_16625&month=11&year=2026#calendar_event_534";
         assert_eq!(
-            fold(line).unwrap(),
+            fold(line),
             "URL;VALUE=URI:https://localhost/calendar?include_contexts=course_16625&mont\r\n h=11&year=2026#calendar_event_534"
         );
         assert_eq!(text_value("a, b; c\\d\ne"), "a\\, b\\; c\\\\d\\ne");
@@ -929,6 +969,7 @@ async fn atom_xml(
 ) -> Result<String, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
+    let lookups = Lookups::load(call, items).await?;
     let local_now = tz.utc_to_local(now);
     let link = format!("{}/calendar?include_contexts={ctx}", call.origin);
     let stamp = |t: NaiveDateTime| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -938,11 +979,26 @@ async fn atom_xml(
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n  <author>\n    <name>canvas-lms</name>\n  </author>\n",
     );
-    out.push_str(&format!("  <id>{}</id>\n", xml_text(&link)?));
-    out.push_str(&format!("  <link href=\"{}\" rel=\"self\"/>\n", xml_attr(&link)?));
-    out.push_str(&format!("  <title>{}</title>\n", xml_text(&format!("{name} Calendar Feed"))?));
+    out.push_str(&format!("  <id>{}</id>\n", xml_text(&link)));
+    out.push_str(&format!("  <link href=\"{}\" rel=\"self\"/>\n", xml_attr(&link)));
+    out.push_str(&format!("  <title>{}</title>\n", xml_text(&format!("{name} Calendar Feed"))));
     out.push_str(&format!("  <updated>{}</updated>\n", stamp(now)));
 
+    // In recovery mode libxml drops text entity references after the
+    // first invalid XML character. Attributes are parsed independently.
+    let mut recovering = false;
+    let mut entry_text = |s: &str| {
+        let mut escaped = String::new();
+        for part in s.split_inclusive(|c| !xml_char(c)) {
+            if recovering {
+                escaped.push_str(&xml_text(&part.replace(['<', '>', '&'], "")));
+            } else {
+                escaped.push_str(&xml_text(part));
+            }
+            recovering |= part.ends_with(|c| !xml_char(c));
+        }
+        escaped
+    };
     for item in items {
         let (author, content, id, href, published, title, updated) = match item {
             Item::Event { row, .. } => {
@@ -989,27 +1045,9 @@ async fn atom_xml(
                 let title = format!("Calendar Event: {}", row.title.as_deref().unwrap_or(""));
                 (ctx_name, content, id, href, row.created_at, title, row.updated_at)
             }
-            Item::Assignment { is_sub: true, .. } => {
-                return Err(Fallback("calendar Atom feed sub_assignment"));
-            }
-            Item::Assignment { a, .. } => {
+            Item::Assignment { a, is_sub } => {
                 let r = &a.row;
-                let locked = match a.locked {
-                    Some(l) => l,
-                    None => {
-                        let types = r.submission_types.as_deref().unwrap_or("");
-                        if r.could_be_locked
-                            || r.unlock_at.is_some_and(|t| t > now)
-                            || r.lock_at.is_some_and(|t| t < now)
-                            || ["online_quiz", "discussion_topic", "wiki_page", "external_tool"]
-                                .iter()
-                                .any(|t| types.split(',').any(|x| x == *t))
-                        {
-                            return Err(Fallback("calendar Atom feed lock without a student"));
-                        }
-                        false
-                    }
-                };
+                let locked = a.locked;
                 let author = fdb::course_names(pool, &[r.context_id])
                     .await?
                     .pop()
@@ -1024,26 +1062,38 @@ async fn atom_xml(
                     let d = r.description.as_deref().unwrap_or("");
                     content.push_str(&format!("<br/>{d}<br/><br/>\n        <div>\n          {d}\n        </div>\n      "));
                 }
-                let created = r.created_at.ok_or(Fallback("assignment without created_at"))?;
-                let updated = r.updated_at.ok_or(Fallback("assignment without updated_at"))?;
+                let created = r.created_at.ok_or_else(|| Fallback::nil_method("utc"))?;
+                let updated = r.updated_at.ok_or_else(|| Fallback::nil_method("utc"))?;
+                let (kind, link_id, title) = if *is_sub {
+                    let mut title = title_with_required_replies(r, &lookups);
+                    for ov in &a.applied_overrides {
+                        if ov.due_at_overridden && !ov.title.trim().is_empty() {
+                            title.push_str(&format!(" ({})", ov.title));
+                        }
+                    }
+                    ("sub_assignment", r.parent_assignment_id, title)
+                } else {
+                    ("assignment", Some(r.id), r.title.clone().unwrap_or_default())
+                };
                 let id = format!(
-                    "tag:{host},{}:/assignments/assignment_{}_{}",
+                    "tag:{host},{}:/{kind}s/{kind}_{}_{}",
                     local(created).format("%Y-%m-%d"),
                     r.id,
                     due.map_or_else(|| "none".into(), |d| d.format("%Y-%m-%d-%H-%M").to_string())
                 );
-                let href = format!("http://{host}/courses/{}/assignments/{}", r.context_id, r.id);
-                let title = format!("Assignment: {}", r.title.as_deref().unwrap_or(""));
+                let link_id = link_id.map(|v| v.to_string()).unwrap_or_default();
+                let href = format!("http://{host}/courses/{}/assignments/{link_id}", r.context_id);
+                let title = format!("Assignment: {title}");
                 (author, content, id, href, created, title, updated)
             }
         };
         out.push_str("  <entry>\n    <author>\n");
-        out.push_str(&format!("      <name>{}</name>\n    </author>\n", xml_text(&author)?));
-        out.push_str(&format!("    <content type=\"html\">{}</content>\n", xml_text(&content)?));
-        out.push_str(&format!("    <id>{}</id>\n", xml_text(&id)?));
-        out.push_str(&format!("    <link href=\"{}\"/>\n", xml_attr(&href)?));
+        out.push_str(&format!("      <name>{}</name>\n    </author>\n", entry_text(&author)));
+        out.push_str(&format!("    <content type=\"html\">{}</content>\n", entry_text(&content)));
+        out.push_str(&format!("    <id>{}</id>\n", entry_text(&id)));
+        out.push_str(&format!("    <link href=\"{}\"/>\n", xml_attr(&href)));
         out.push_str(&format!("    <published>{}</published>\n", stamp(published)));
-        out.push_str(&format!("    <title>{}</title>\n", xml_text(&title)?));
+        out.push_str(&format!("    <title>{}</title>\n", entry_text(&title)));
         out.push_str(&format!("    <updated>{}</updated>\n", stamp(updated)));
         out.push_str(&format!("    <dc:date>{}</dc:date>\n  </entry>\n", stamp(updated)));
     }
@@ -1051,14 +1101,18 @@ async fn atom_xml(
     Ok(out)
 }
 
-/// libxml's text escaping; control characters it writes as references are refused.
-fn xml_text(s: &str) -> Result<String, Fallback> {
-    if s.chars().any(|c| (c as u32) < 0x20 && c != '\n' && c != '\t') {
-        return Err(Fallback("calendar Atom feed control character"));
-    }
-    Ok(s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
+/// Nokogiri reparses the RSS maker's XML, normalizing newlines and
+/// dropping characters forbidden by XML 1.0 before serializing again.
+fn xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && !matches!(c, '\u{fffe}' | '\u{ffff}'))
 }
 
-fn xml_attr(s: &str) -> Result<String, Fallback> {
-    Ok(xml_text(s)?.replace('"', "&quot;"))
+fn xml_text(s: &str) -> String {
+    let mut text = s.replace("\r\n", "\n").replace('\r', "\n");
+    text.retain(|c| matches!(c, '\t' | '\n') || (c >= ' ' && !matches!(c, '\u{fffe}' | '\u{ffff}')));
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn xml_attr(s: &str) -> String {
+    xml_text(s).replace('"', "&quot;")
 }

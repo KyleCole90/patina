@@ -15,5 +15,5 @@ export CANVAS_RUST_BIN=${CANVAS_RUST_BIN:?set CANVAS_RUST_BIN}
 rust/scripts/rails-test-server.sh >/dev/null
 rust/scripts/rust-test-server.sh >/dev/null
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
-seed="docker exec -i -e DISABLE_SPRING=1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner - < $script_dir/$2"
+seed="docker exec -i -e DISABLE_SPRING=1 -e CALENDAR_DASH_SET=$1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner - < $script_dir/$2"
 python3 "$script_dir/../notify-c/diff.py" "$1" "http://$(ip "$CANVAS_TEST_SERVER_NAME"):3000" "http://$(ip "$CANVAS_RUST_SERVER_NAME"):3000" "$seed" "canvas_test_$SLOT" "$CANVAS_TEST_SERVER_NAME"
