@@ -161,13 +161,13 @@ pub struct UpsertControl {
     pub account_id: Option<i64>,
     pub course_id: Option<i64>,
     pub deployment_id: i64,
-    pub available: bool,
+    pub available: Option<bool>,
     pub registration_id: i64,
     pub app_id: Option<i64>,
     pub created_by_id: i64,
     pub updated_by_id: i64,
-    pub root_account_id: i64,
-    pub path: String,
+    pub root_account_id: Option<i64>,
+    pub path: Option<String>,
 }
 
 /// `Lti::ContextControl.upsert_all(rows, unique_by: [<kind>_id, :deployment_id], returning: :id)`
@@ -225,7 +225,7 @@ pub async fn insert_control_history(
     db: impl sqlx::PgExecutor<'_>,
     root_account_id: i64,
     registration_id: i64,
-    app_id: i64,
+    app_id: Option<i64>,
     created_by_id: i64,
     comment: Option<&str>,
     diff: &str,
@@ -322,7 +322,7 @@ pub async fn control_taken(
 
 /// A new `lti_context_controls` row (`save!` of a new record).
 pub struct NewControl {
-    pub available: bool,
+    pub available: Option<bool>,
     pub path: String,
     pub deployment_id: i64,
     pub registration_id: i64,
@@ -331,7 +331,7 @@ pub struct NewControl {
     pub created_by_id: Option<i64>,
     pub updated_by_id: Option<i64>,
     pub root_account_id: i64,
-    pub app_id: i64,
+    pub app_id: Option<i64>,
 }
 
 pub async fn insert_control(db: impl sqlx::PgExecutor<'_>, c: &NewControl, now: chrono::NaiveDateTime) -> Result<i64, sqlx::Error> {
@@ -359,7 +359,7 @@ pub async fn insert_control(db: impl sqlx::PgExecutor<'_>, c: &NewControl, now: 
 pub async fn restore_control(
     db: impl sqlx::PgExecutor<'_>,
     id: i64,
-    available: bool,
+    available: Option<bool>,
     updated_by_id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<u64, sqlx::Error> {
@@ -382,6 +382,31 @@ pub async fn restore_control(
 pub async fn delete_deployment_controls(db: &mut sqlx::PgConnection, deployment_id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.lti_context_controls SET workflow_state = 'deleted' WHERE deployment_id = $1")
         .bind(deployment_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub struct ToolDefaults {
+    pub url: Option<String>,
+    pub domain: Option<String>,
+    pub favorite: bool,
+    pub settings: String,
+}
+
+pub async fn write_tool_defaults(
+    db: &mut sqlx::PgConnection,
+    id: i64,
+    d: &ToolDefaults,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.context_external_tools SET url=$2, domain=$3, is_rce_favorite=$4, settings=$5, updated_at=$6 WHERE id=$1")
+        .bind(id)
+        .bind(&d.url)
+        .bind(&d.domain)
+        .bind(d.favorite)
+        .bind(&d.settings)
+        .bind(now)
         .execute(db)
         .await?;
     Ok(())
@@ -613,6 +638,25 @@ pub struct DkabRow {
     pub has_tool_configuration: bool,
 }
 
+/// DeveloperKeyAccountBinding#destroy runs set_root_account before saving.
+pub async fn delete_dkab_with_root(
+    db: &mut sqlx::PgConnection,
+    id: i64,
+    root: Option<i64>,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.developer_key_account_bindings SET workflow_state='deleted',
+        root_account_id=COALESCE(root_account_id,$2),updated_at=$3 WHERE id=$1",
+    )
+    .bind(id)
+    .bind(root)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub async fn dkab(pool: &PgPool, id: i64) -> Result<Option<DkabRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT b.id, b.account_id, b.workflow_state, b.root_account_id, b.developer_key_id, k.name AS key_name, k.account_id AS key_account_id, \
@@ -627,11 +671,31 @@ pub async fn dkab(pool: &PgPool, id: i64) -> Result<Option<DkabRow>, sqlx::Error
 /// `registration.local_copies.find_by(template_registration:, account:)`
 /// (any state): its id and state.
 pub async fn local_copy(pool: &PgPool, template_id: i64, account_id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
-    sqlx::query_as("SELECT id, workflow_state FROM public.lti_registrations WHERE template_registration_id = $1 AND account_id = $2 LIMIT 1")
-        .bind(template_id)
-        .bind(account_id)
-        .fetch_optional(pool)
-        .await
+    sqlx::query_as(
+        "SELECT id, workflow_state FROM public.lti_registrations WHERE template_registration_id = $1 AND account_id = $2 LIMIT 1",
+    )
+    .bind(template_id)
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Canvas::Errors.capture_exception with a string, outside the transaction.
+pub async fn report_missing_copy(
+    pool: &PgPool,
+    category: &str,
+    email: &str,
+    data: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO public.error_reports (category, email, data, created_at, updated_at) VALUES ($1, $2, $3, $4, $4)")
+        .bind(category)
+        .bind(email)
+        .bind(data)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// What `Lti::Registration#destroy_associations` reaches from a

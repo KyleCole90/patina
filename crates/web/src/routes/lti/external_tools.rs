@@ -815,7 +815,10 @@ async fn destroy_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome 
     }
 
     // `ContextExternalTool#destroy`, shared with the deployment destroy
-    let plan = super::deployment_writes::plan_tool_destroy(e, &existing).await?;
+    let plan = match super::deployment_writes::plan_tool_destroy(e, &existing).await? {
+        Ok(plan) => plan,
+        Err(invalid) => return Ok(invalid.render(e.call)),
+    };
     let now = e.call.ctx.clock.now_naive();
     let mut tx = e.pool.begin().await?;
     super::deployment_writes::write_tool_destroy(&mut tx, &plan, now).await?;

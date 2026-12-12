@@ -31,8 +31,17 @@ fn put(h: &mut Map<String, Value>, k: &str, v: Option<&Value>) {
 /// `Lti::IMS::Registration.to_internal_lti_configuration(hash)` (the
 /// `normalize_lti_ims_config_access` hash branch).
 fn ims_hash_internal(source: &Map<String, Value>) -> Result<Map<String, Value>, Fallback> {
-    let Some(Value::Object(config)) = source.get("lti_tool_configuration") else {
-        return Err(Fallback("lti update request lti_tool_configuration that isn't a hash"));
+    let raw = source.get("lti_tool_configuration").unwrap_or(&Value::Null);
+    let config = match raw {
+        Value::Object(config) => config,
+        Value::Array(_) | Value::Number(_) if !raw.is_f64() => {
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of String into Integer".into(),
+            ));
+        }
+        Value::String(_) => return Err(Fallback::raised("TypeError", "String does not have #dig method".into())),
+        _ => return Err(super::reg_services::no_method("[]", raw)),
     };
     let mut h = Map::new();
     put(&mut h, "title", source.get("client_name"));
@@ -66,10 +75,10 @@ pub(super) fn internal_configuration(u: &UpdateRequestRow) -> Result<Map<String,
     match jsonb(&u.lti_ims_registration)? {
         Value::Null | Value::Bool(false) => match jsonb(&u.canvas_lti_configuration)? {
             Value::Object(c) => schema::from_lti_configuration(&c).map_err(crate::api::raised::before_write),
-            _ => Err(Fallback("lti update request canvas_lti_configuration that isn't a hash")),
+            v => Err(super::reg_services::no_method("deep_symbolize_keys", &v)),
         },
         Value::Object(ims) => ims_hash_internal(&ims),
-        _ => Err(Fallback("lti update request lti_ims_registration that isn't a hash")),
+        v => Err(super::reg_services::no_method("lti_tool_configuration", &v)),
     }
 }
 

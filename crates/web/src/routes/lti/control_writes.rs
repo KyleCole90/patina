@@ -28,40 +28,39 @@ fn errors(e: &Env<'_>, errors: Value) -> Response {
     e.call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": errors }))
 }
 
-/// `value.blank?`.
-fn blank(v: Option<&Param>) -> Result<bool, Fallback> {
-    Ok(v.is_none_or(|v| v.blank() || *v == Param::Bool(false)))
+/// Strong parameters drop containers, but a key set to nil survives.
+fn permitted(v: Option<&Param>) -> Option<&Param> {
+    v.filter(|v| !matches!(v, Param::List(_) | Param::Hash(_)))
 }
 
-/// A context id AR casts the same way as `to_i`: a plain integer.
-fn int(v: &Param) -> Result<i64, Fallback> {
-    let s = match v {
-        Param::Num(s) | Param::Str(s) => s,
-        _ => return Err(Fallback("context controls bulk id that isn't an integer")),
-    };
-    if s.is_empty() || s.len() > 18 || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Fallback("context controls bulk id that isn't an integer"));
-    }
-    s.parse().map_err(|_| Fallback("context controls bulk id that isn't an integer"))
+fn available(v: Option<&Param>) -> Option<bool> {
+    permitted(v).map_or(Some(true), Param::ar_bool)
 }
 
-/// `value.to_i` of a permitted scalar.
+/// `to_i` runs on every permitted id, including explicit nil.
 fn to_i(v: &Param) -> Result<i64, Fallback> {
-    match v {
-        Param::Num(s) | Param::Str(s) => Ok(api::paginate::ruby_to_i(s)),
-        _ => Err(Fallback("context controls bulk deployment_id that isn't a number or string")),
-    }
+    let id = api::raised::param_to_i(v).map_err(api::raised::before_write)?;
+    Ok(i64::try_from(id).unwrap_or(api::find::NO_ROW))
 }
 
-/// `ActiveModel::Type::Boolean` for `available`; nil would break NOT NULL.
-fn boolean(v: &Param) -> Result<bool, Fallback> {
-    Ok(match v {
-        Param::Bool(b) => *b,
-        Param::Num(n) => n != "0",
-        Param::Str(s) if s.is_empty() => return Err(Fallback("context controls bulk available blank")),
-        Param::Str(s) => !matches!(s.as_str(), "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF"),
-        _ => return Err(Fallback("context controls bulk available that isn't a scalar")),
-    })
+/// Account.find(ids) and Course.find(ids) flatten and compact the
+/// unpermitted ids. Distinct inputs that cast to one id fail the count check.
+fn lookup_ids(items: &[&indexmap::IndexMap<String, Param>], key: &str) -> Vec<i64> {
+    fn collect<'a>(v: &'a Param, ids: &mut Vec<&'a Param>) {
+        match v {
+            Param::Null => {}
+            Param::List(vs) => vs.iter().for_each(|v| collect(v, ids)),
+            _ if !ids.contains(&v) => ids.push(v),
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    for v in items.iter().filter_map(|h| h.get(key)) {
+        collect(v, &mut ids);
+    }
+    ids.into_iter()
+        .map(|v| v.text().and_then(api::find::where_id).unwrap_or(api::find::NO_ROW))
+        .collect()
 }
 
 /// One element of `params[:_json]` after `permit`/`tap`.
@@ -70,9 +69,9 @@ struct Ctl {
     account_id: Option<i64>,
     course_id: Option<i64>,
     deployment_id: Option<i64>,
-    available: bool,
+    available: Option<bool>,
     root_account_id: Option<i64>,
-    path: String,
+    path: Option<String>,
 }
 
 fn tracked_json(t: &TrackedControl) -> Value {
@@ -209,33 +208,31 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
             other => return Err(Fallback::no_method_on("[]", other)),
         }
     }
-    let mut blanks = Vec::with_capacity(items.len());
-    for h in &items {
-        for k in h.keys() {
-            if matches!(k.as_str(), "account_id" | "course_id" | "deployment_id" | "available") && matches!(h.get(k), Some(Param::Null)) {
-                return Err(Fallback("context controls bulk key set to null"));
-            }
-        }
-        blanks.push((blank(h.get("account_id"))?, blank(h.get("course_id"))?, blank(h.get("deployment_id"))?));
+    if items
+        .iter()
+        .any(|h| !rb_blank(h.get("account_id")) && !rb_blank(h.get("course_id")))
+    {
+        return Ok(errors(
+            e,
+            json!("Either account_id or course_id must be present for each context control, but not both."),
+        ));
     }
-    if blanks.iter().any(|(a, c, _)| *a && *c) {
-        return Ok(errors(e, json!("Either account_id or course_id must be present for each context control.")));
-    }
-    if blanks.iter().any(|(a, c, _)| !*a && !*c) {
-        return Ok(errors(e, json!("Either account_id or course_id must be present for each context control, but not both.")));
-    }
+    let needs_default = items.iter().any(|h| rb_blank(h.get("deployment_id")));
     // `registration` raises 404; `root_account_deployment` only runs when
     // some deployment_id is blank
     let mut reg = None;
     let mut root_dep = None;
-    if blanks.iter().any(|(_, _, d)| *d) {
-        let Some(r) = super::deployments::registration(e, reg_raw).await?.filter(|r| r.workflow_state != "deleted") else {
+    if needs_default {
+        let Some(r) = super::deployments::registration(e, reg_raw)
+            .await?
+            .filter(|r| r.workflow_state != "deleted")
+        else {
             return e.render(ApiError::NotFound);
         };
         root_dep = rows::root_account_deployment(e.pool, r.id, templates, acc.id).await?;
         reg = Some(r);
     }
-    let no_dep = blanks.iter().any(|(_, _, d)| *d) && root_dep.is_none();
+    let no_dep = needs_default && root_dep.is_none();
     let raw_pairs: Vec<(Value, Value)> = items
         .iter()
         .map(|h| (h.get("account_id").map_or(Value::Null, Param::to_json), h.get("course_id").map_or(Value::Null, Param::to_json)))
@@ -264,36 +261,12 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
         (false, false) => {}
     }
     // `Account.find(ids)` / `Course.find(ids)`: every id must exist
-    let mut acct_ids: Vec<i64> = Vec::new();
-    let mut course_ids: Vec<i64> = Vec::new();
-    for h in &items {
-        if let Some(v) = h.get("account_id") {
-            let id = int(v)?;
-            if !acct_ids.contains(&id) {
-                acct_ids.push(id);
-            }
-        }
-        if let Some(v) = h.get("course_id") {
-            let id = int(v)?;
-            if !course_ids.contains(&id) {
-                course_ids.push(id);
-            }
-        }
-    }
-    let raw_uniq = |k: &str| {
-        let mut v: Vec<Value> = Vec::new();
-        for h in &items {
-            if let Some(x) = h.get(k) {
-                let j = x.to_json();
-                if !v.contains(&j) {
-                    v.push(j);
-                }
-            }
-        }
-        v.len()
-    };
-    if raw_uniq("account_id") != acct_ids.len() || raw_uniq("course_id") != course_ids.len() {
-        return Err(Fallback("context controls bulk with one id written two ways"));
+    let acct_ids = lookup_ids(&items, "account_id");
+    let course_ids = lookup_ids(&items, "course_id");
+    // Some installations have a reserved account zero. Bad input is
+    // still a failed ActiveRecord lookup, even if that account exists.
+    if acct_ids.contains(&api::find::NO_ROW) || course_ids.contains(&api::find::NO_ROW) {
+        return e.render(ApiError::NotFound);
     }
     let accounts = rows::accounts_roots(e.pool, &acct_ids).await?;
     let courses = rows::courses_accounts(e.pool, &course_ids).await?;
@@ -307,11 +280,11 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
             None => return e.render(ApiError::NotFound),
         },
     };
-    // `registration.local_copy_for(@account)`
-    if reg.account_id != acc.id {
-        return Err(Fallback("context controls bulk for an inherited registration"));
+    let app_id = super::reg_services::local_copy_for(e, reg.id, reg.account_id, acc.id, templates).await?;
+    // A non-scalar deployment_id is present for validation but absent after permit.
+    if root_dep.is_none() && items.iter().any(|h| permitted(h.get("deployment_id")).is_none()) {
+        root_dep = rows::root_account_deployment(e.pool, reg.id, templates, acc.id).await?;
     }
-    let app_id = reg.id;
     let user = e.user_id().expect("require_login");
     let course_account: HashMap<i64, i64> = courses.iter().map(|(id, a, _)| (*id, *a)).collect();
     let mut chain_ids = acct_ids.clone();
@@ -324,40 +297,37 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
     for (orig, id, _, _) in grows::account_chains(e.pool, &chain_ids).await? {
         chains.entry(orig).or_default().push(id);
     }
+    // Paths use the original parameter text. Root ids use the converted id.
+    let mut paths: HashMap<String, String> = chains.iter().map(|(id, chain)| (format!("a{id}"), account_path(chain))).collect();
+    for (id, account, _) in &courses {
+        let chain = chains.get(account).ok_or_else(|| Fallback::nil_method("reverse"))?;
+        paths.insert(format!("c{id}"), format!("{}c{id}.", account_path(chain)));
+    }
     let mut ctls = Vec::with_capacity(items.len());
     for h in &items {
-        let account_id = h.get("account_id").map(int).transpose()?;
-        let course_id = h.get("course_id").map(int).transpose()?;
-        let deployment_id = match h.get("deployment_id") {
-            Some(v) => Some(to_i(v)?),
-            None => root_dep,
+        let key = match h.get("account_id") {
+            Some(v) if !matches!(v, Param::Null | Param::Bool(false)) => format!("a{}", v.ruby_to_s()),
+            _ => format!("c{}", h.get("course_id").map_or_else(String::new, Param::ruby_to_s)),
         };
-        let available = h.get("available").map(boolean).transpose()?.unwrap_or(true);
-        let (root_account_id, path) = match (account_id, course_id) {
-            (Some(a), _) => {
-                let root = accounts.iter().find(|x| x.0 == a).and_then(|x| x.1).filter(|r| *r != 0);
-                (root, account_path(chains.get(&a).ok_or(Fallback("context controls bulk chain missing"))?))
-            }
-            (None, Some(c)) => {
-                let (_, ca, root) = courses.iter().find(|x| x.0 == c).copied().ok_or(Fallback("context controls bulk course missing"))?;
-                let chain = chains.get(&ca).ok_or(Fallback("context controls bulk chain missing"))?;
-                (Some(root), format!("{}c{c}.", account_path(chain)))
-            }
-            _ => unreachable!("validated above"),
+        let account_id = permitted(h.get("account_id")).map(to_i).transpose()?;
+        let course_id = permitted(h.get("course_id")).map(to_i).transpose()?;
+        let deployment_id = permitted(h.get("deployment_id")).map(to_i).transpose()?.or(root_dep);
+        let root_account_id = match account_id {
+            Some(a) => accounts.iter().find(|x| x.0 == a).and_then(|x| x.1),
+            None => courses.iter().find(|x| Some(x.0) == course_id).map(|x| x.2),
         };
-        ctls.push(Ctl { account_id, course_id, deployment_id, available, root_account_id, path });
-    }
-    if ctls.iter().any(|c| c.deployment_id.is_none()) {
-        return Err(Fallback("context controls bulk without a deployment"));
-    }
-    let mut keys = HashSet::new();
-    if !ctls.iter().all(|c| keys.insert((c.account_id, c.course_id))) {
-        return Err(Fallback("context controls bulk with one context written two ways"));
+        ctls.push(Ctl {
+            account_id,
+            course_id,
+            deployment_id,
+            root_account_id,
+            path: paths.get(&key).cloned(),
+            available: available(h.get("available")),
+        });
     }
     // the deployments' contexts
     let mut dep_ids: Vec<i64> = Vec::new();
-    for c in &ctls {
-        let d = c.deployment_id.expect("checked");
+    for d in ctls.iter().filter_map(|c| c.deployment_id) {
         if !dep_ids.contains(&d) {
             dep_ids.push(d);
         }
@@ -375,7 +345,7 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
     let invalid: Vec<Value> = ctls
         .iter()
         .filter(|c| {
-            let d = c.deployment_id.expect("checked");
+            let Some(d) = c.deployment_id else { return true };
             let ok = if let Some(cid) = dep_course.get(&d) {
                 Some(*cid) == c.course_id
             } else {
@@ -394,15 +364,24 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
             if let Some(cid) = c.course_id {
                 m.insert("course_id".into(), json!(cid));
             }
-            m.insert("deployment_id".into(), json!(c.deployment_id));
+            if let Some(d) = c.deployment_id {
+                m.insert("deployment_id".into(), json!(d));
+            }
             Value::Object(m)
         })
         .collect();
     if !invalid.is_empty() {
+        if app_id.is_none() {
+            super::reg_services::report_missing_copy(e, reg.id, acc.id).await?;
+        }
         return Ok(errors(e, Value::Array(invalid)));
     }
     // `build_anchor_controls`
-    let mut avail: HashMap<i64, bool> = rows::primary_availabilities(e.pool, &dep_ids).await?.into_iter().collect();
+    let mut avail: HashMap<_, _> = rows::primary_availabilities(e.pool, &dep_ids)
+        .await?
+        .into_iter()
+        .map(|(d, a)| (d, Some(a)))
+        .collect();
     for c in &ctls {
         let d = c.deployment_id.expect("checked");
         if c.account_id.is_some() && dep_account.get(&d).copied() == c.account_id {
@@ -425,12 +404,13 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
             continue;
         }
         let Some(account) = c.account_id.or(ca) else { continue };
-        let chain = chains.get(&account).ok_or(Fallback("context controls bulk chain missing"))?;
-        let Some(i) = da.and_then(|da| chain.iter().position(|x| *x == da)) else { continue };
-        if i == 0 {
-            return Err(Fallback("context controls bulk anchor at the chain's end"));
-        }
-        let anchor = chain[i - 1];
+        let chain = chains.get(&account).ok_or_else(|| Fallback::nil_method("index"))?;
+        let Some(i) = da.and_then(|da| chain.iter().position(|x| *x == da)) else {
+            continue;
+        };
+        // Ruby's chain[index - 1] wraps to the last element at index 0.
+        let pos = i.checked_sub(1).unwrap_or(chain.len() - 1);
+        let anchor = chain[pos];
         if c.account_id == Some(anchor) || possible.contains(&(anchor, d)) {
             continue;
         }
@@ -441,9 +421,9 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
             account_id: Some(anchor),
             course_id: None,
             deployment_id: Some(d),
-            available: avail.get(&d).copied().unwrap_or(true),
+            available: avail.get(&d).copied().unwrap_or(Some(true)),
             root_account_id: c.root_account_id,
-            path: account_path(&chain[i - 1..]),
+            path: Some(account_path(&chain[pos..])),
         });
     }
     if !anchors.is_empty() {
@@ -452,9 +432,7 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
         anchors.retain(|a| !existing.contains(&(a.account_id.expect("anchor"), a.deployment_id.expect("anchor"))));
     }
     ctls.extend(anchors);
-    if ctls.iter().any(|c| c.root_account_id.is_none()) {
-        return Err(Fallback("context controls bulk for a root account"));
-    }
+    let history_app_id = super::reg_services::resolve_app_id(e, reg.id, reg.account_id, acc.id).await?;
     super::context_controls::nav_cache_ok(e, &dep_ids).await?;
     let comment = super::context_controls::comment_param(e);
     let account_pairs: Vec<(i64, i64)> = ctls.iter().filter_map(|c| c.account_id.map(|a| (a, c.deployment_id.expect("checked")))).collect();
@@ -465,10 +443,10 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
         deployment_id: c.deployment_id.expect("checked"),
         available: c.available,
         registration_id: reg.id,
-        app_id: Some(app_id),
+        app_id,
         created_by_id: user,
         updated_by_id: user,
-        root_account_id: c.root_account_id.expect("checked"),
+        root_account_id: c.root_account_id,
         path: c.path.clone(),
     };
     let course_rows: Vec<UpsertControl> = ctls.iter().filter(|c| c.course_id.is_some()).map(upsert).collect();
@@ -476,8 +454,14 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
     let now = e.call.ctx.clock.now_naive();
     let mut tx = e.pool.begin().await?;
     let old = rows::tracked_controls(&mut *tx, &account_pairs, &course_pairs).await?;
-    let mut ids = rows::upsert_controls(&mut *tx, "course", &course_rows).await?;
-    ids.extend(rows::upsert_controls(&mut *tx, "account", &account_rows).await?);
+    let mut ids = rows::upsert_controls(&mut *tx, "course", &course_rows)
+        .await
+        .map_err(api::raised::db_err)?;
+    ids.extend(
+        rows::upsert_controls(&mut *tx, "account", &account_rows)
+            .await
+            .map_err(api::raised::db_err)?,
+    );
     let new = rows::tracked_controls(&mut *tx, &account_pairs, &course_pairs).await?;
     let diff = controls_diff(&old, &new);
     if !diff.is_empty() && super::context_controls::comment_too_long(comment.as_deref()) {
@@ -487,10 +471,24 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
     }
     if !diff.is_empty() {
         let diff = json!({ "context_controls": diff }).to_string();
-        rows::insert_control_history(&mut *tx, acc.id, reg.id, app_id, user, comment.as_deref(), &diff, &by_id(&old).to_string(), &by_id(&new).to_string(), now)
-            .await?;
+        rows::insert_control_history(
+            &mut *tx,
+            acc.id,
+            reg.id,
+            history_app_id,
+            user,
+            comment.as_deref(),
+            &diff,
+            &by_id(&old).to_string(),
+            &by_id(&new).to_string(),
+            now,
+        )
+        .await?;
     }
     tx.commit().await?;
+    if app_id.is_none() {
+        super::reg_services::report_missing_copy(e, reg.id, acc.id).await?;
+    }
     let controls = grows::controls_by_ids(e.pool, &ids).await.map_err(Fallback::after_write)?;
     let calc = controls_json::preload_calculated_attrs(e, &controls).await.map_err(Fallback::after_write)?;
     let mut tpl = Templates::new(e);
@@ -502,13 +500,9 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str, double_render: &Doub
     Ok(e.call.enc.render(StatusCode::CREATED, Value::Array(out)))
 }
 
-/// A permitted scalar id param as AR casts it for a `where`: a plain
-/// integer (`Some`), absent or nil (`None`).
-fn opt_id(v: Option<&Param>) -> Result<Option<i64>, Fallback> {
-    match v {
-        None | Some(Param::Null) => Ok(None),
-        Some(v) => int(v).map(Some),
-    }
+/// The integer attribute cast is separate from the raw id used by the anchor.
+fn opt_id(v: Option<&Param>) -> Option<i64> {
+    api::raised::ar_integer(permitted(v)?).map(|id| i64::try_from(id).unwrap_or(api::find::NO_ROW))
 }
 
 /// `Lti::ContextControlsController#create`: `params_for_control`, then
@@ -528,17 +522,17 @@ pub async fn create(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
 async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     let templates = e.account_flag(acc.id, "lti_registrations_templates").await?;
     let p = &e.call.params;
-    let account_id = opt_id(p.value("account_id"))?;
-    let course_id = opt_id(p.value("course_id"))?;
+    let account_id = opt_id(p.value("account_id"));
+    let course_id = opt_id(p.value("course_id"));
     // `registration` raises 404 inside `params_for_control`
     let Some(reg) = super::deployments::registration(e, reg_raw).await?.filter(|r| r.workflow_state != "deleted") else {
         return e.render(ApiError::NotFound);
     };
-    let deployment_id = match p.value("deployment_id") {
-        None | Some(Param::Null) => rows::root_account_deployment(e.pool, reg.id, templates, acc.id).await?,
-        Some(v) => Some(int(v)?),
+    let deployment_id = match permitted(p.value("deployment_id")) {
+        None | Some(Param::Null | Param::Bool(false)) => rows::root_account_deployment(e.pool, reg.id, templates, acc.id).await?,
+        v => opt_id(v),
     };
-    let available = p.value("available").map(boolean).transpose()?.unwrap_or(true);
+    let available = available(p.value("available"));
     let Some(deployment_id) = deployment_id else {
         return Ok(errors(e, json!("No active deployment found for the root account.")));
     };
@@ -550,9 +544,6 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
         return Ok(errors(e, json!("A context control for this deployment and context already exists.")));
     }
     let user = e.user_id().expect("require_login");
-    if reg.account_id == e.site_admin {
-        return Err(Fallback("context control create for a Site Admin registration"));
-    }
     let existing = rows::find_control(e.pool, account_id, course_id, deployment_id, reg.id).await?;
     // `build_anchor_control`: `ContextExternalTool.find` raises 404
     let Some(dep) = grows::deployments_by_ids(e.pool, &[deployment_id]).await?.pop() else {
@@ -580,9 +571,21 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     }
     // the context: `Course.find` raises 404 here too
     let (ctx_account, root_account_id) = match (account_id, course_id) {
-        (Some(a), _) => match rows::accounts_roots(e.pool, &[a]).await?.pop() {
+        (Some(a), _) => match rows::accounts_roots(e.pool, &[a]).await?.pop().filter(|_| a != api::find::NO_ROW) {
             Some((_, root)) => (a, root.filter(|r| *r != 0).unwrap_or(a)),
-            None => return Err(Fallback("context control create for a missing account")),
+            None => {
+                if let Some(Param::Str(s)) = p.value("account_id") {
+                    if api::find::find_id(s)?.is_none() {
+                        // Account.account_chain_ids interpolates an empty local id.
+                        let msg = "ERROR:  syntax error at or near \"UNION\"\nLINE 1: ... AS ( SELECT * FROM \"public\".\"accounts\" WHERE id= UNION SELE...\n                                                             ^\n";
+                        return Err(Fallback::raised(
+                            "ActiveRecord::StatementInvalid",
+                            format!("PG::SyntaxError: {msg} caused by {msg}"),
+                        ));
+                    }
+                }
+                return Err(Fallback::raised("ArgumentError", "root_account is required".into()));
+            }
         },
         (None, Some(c)) => match rows::courses_accounts(e.pool, &[c]).await?.pop() {
             Some((_, a, root)) => (a, root),
@@ -602,19 +605,14 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     let skip = !dep_int || dep.context_type == "Course" || (account_int && da == account_id) || (course_id.is_some() && da == Some(ctx_account));
     if !skip {
         if let Some(i) = da.and_then(|da| chain.iter().position(|x| *x == da)) {
-            if i == 0 {
-                return Err(Fallback("context control anchor at the chain's end"));
-            }
-            let a = chain[i - 1];
+            let pos = i.checked_sub(1).unwrap_or(chain.len() - 1);
+            let a = chain[pos];
             if !(account_int && account_id == Some(a)) {
-                let mut avail: HashMap<i64, bool> = rows::primary_availabilities(e.pool, &[deployment_id]).await?.into_iter().collect();
-                if account_int && da == account_id {
-                    avail.insert(deployment_id, available);
-                }
+                let avail: HashMap<i64, bool> = rows::primary_availabilities(e.pool, &[deployment_id]).await?.into_iter().collect();
                 let active = rows::active_account_controls(e.pool, &[(a, deployment_id)]).await?;
                 let any = rows::control_taken(e.pool, Some(a), None, deployment_id, None).await?;
                 if active.is_empty() && !any {
-                    anchor = Some((a, account_path(&chain[i - 1..]), avail.get(&deployment_id).copied().unwrap_or(true)));
+                    anchor = Some((a, account_path(&chain[pos..]), avail.get(&deployment_id).copied().unwrap_or(true)));
                 }
             }
         }
@@ -622,7 +620,7 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     // validations: `uniqueness` of the deployment per context, then
     // `context_belongs_to_deployment`
     if rows::control_taken(e.pool, account_id, course_id, deployment_id, existing.as_ref().map(|x| x.0)).await? {
-        return Err(Fallback("context control create that isn't unique"));
+        return Ok(errors(e, json!("Deployment has already been taken")));
     }
     let belongs = if dep.context_type == "Course" {
         course_id == Some(dep.context_id)
@@ -644,10 +642,36 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     if anchor.as_ref().is_some_and(|(a, _, _)| account_id == Some(*a)) {
         return Ok(errors(e, json!([])));
     }
-    let dep_reg = dep.lti_registration_id.ok_or(Fallback("context control anchor on a deployment without a registration"))?;
-    if anchor.is_some() && dep_reg != reg.id {
-        return Err(Fallback("context control anchor on another registration's deployment"));
-    }
+    let app_id = super::reg_services::resolve_app_id(e, reg.id, reg.account_id, dep.root_account_id).await?;
+    let history_id = if e.account_flag(dep.root_account_id, "lti_registrations_templates").await? {
+        app_id.ok_or_else(|| Fallback::raised("ArgumentError", "lti_registration is required".into()))?
+    } else {
+        reg.id
+    };
+    let anchor = if let Some((a, path, avail)) = anchor {
+        let Some(id) = dep.lti_registration_id else {
+            // anchor.save! fails the required registration association
+            return Ok(errors(e, json!([])));
+        };
+        let owner = grows::registration_owner_root(e.pool, id)
+            .await?
+            .ok_or(canvas_db::Error::RowNotFound)?;
+        let app = super::reg_services::resolve_app_id(e, id, owner, dep.root_account_id).await?;
+        Some(rows::NewControl {
+            available: Some(avail),
+            path,
+            deployment_id,
+            registration_id: id,
+            account_id: Some(a),
+            course_id: None,
+            created_by_id: None,
+            updated_by_id: None,
+            root_account_id,
+            app_id: app,
+        })
+    } else {
+        None
+    };
     super::context_controls::nav_cache_ok(e, &[deployment_id]).await?;
     let comment = super::context_controls::comment_param(e);
     let path = match course_id {
@@ -661,15 +685,17 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
         (None, Some(c)) => course_pairs.push((c, deployment_id)),
         _ => {}
     }
-    if let Some((a, _, _)) = &anchor {
-        account_pairs.push((*a, deployment_id));
+    if let Some(a) = anchor.as_ref().and_then(|c| c.account_id) {
+        account_pairs.push((a, deployment_id));
     }
     let now = e.call.ctx.clock.now_naive();
     let mut tx = e.pool.begin().await?;
     let old = rows::tracked_controls(&mut *tx, &account_pairs, &course_pairs).await?;
     let id = match &existing {
         Some((id, _)) => {
-            rows::restore_control(&mut *tx, *id, available, user, now).await?;
+            rows::restore_control(&mut *tx, *id, available, user, now)
+                .await
+                .map_err(api::raised::db_err)?;
             *id
         }
         None => {
@@ -683,25 +709,13 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
                 created_by_id: Some(user),
                 updated_by_id: Some(user),
                 root_account_id,
-                app_id: reg.id,
+                app_id,
             };
-            rows::insert_control(&mut *tx, &c, now).await?
+            rows::insert_control(&mut *tx, &c, now).await.map_err(api::raised::db_err)?
         }
     };
-    if let Some((a, path, avail)) = anchor {
-        let c = rows::NewControl {
-            available: avail,
-            path,
-            deployment_id,
-            registration_id: dep_reg,
-            account_id: Some(a),
-            course_id: None,
-            created_by_id: None,
-            updated_by_id: None,
-            root_account_id,
-            app_id: dep_reg,
-        };
-        rows::insert_control(&mut *tx, &c, now).await?;
+    if let Some(c) = anchor {
+        rows::insert_control(&mut *tx, &c, now).await.map_err(api::raised::db_err)?;
     }
     let new = rows::tracked_controls(&mut *tx, &account_pairs, &course_pairs).await?;
     let diff = controls_diff(&old, &new);
@@ -713,8 +727,19 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     }
     if !diff.is_empty() {
         let diff = json!({ "context_controls": diff }).to_string();
-        rows::insert_control_history(&mut *tx, root_account_id, reg.id, reg.id, user, comment.as_deref(), &diff, &by_id(&old).to_string(), &by_id(&new).to_string(), now)
-            .await?;
+        rows::insert_control_history(
+            &mut *tx,
+            root_account_id,
+            history_id,
+            app_id,
+            user,
+            comment.as_deref(),
+            &diff,
+            &by_id(&old).to_string(),
+            &by_id(&new).to_string(),
+            now,
+        )
+        .await?;
     }
     tx.commit().await?;
     let c = grows::controls_by_ids(e.pool, &[id]).await.map_err(Fallback::after_write)?.pop().ok_or(Fallback::AFTER_WRITE)?;

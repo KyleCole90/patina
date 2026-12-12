@@ -64,7 +64,7 @@ fn not_found_json(e: &Env<'_>, message: &str) -> Response {
     e.call.enc.render(StatusCode::NOT_FOUND, json!({ "errors": message }))
 }
 
-/// A registration with its `has_one` rows, each unambiguous.
+/// A registration with the first row of each `has_one` association.
 pub(crate) struct Loaded {
     pub reg: RegistrationFull,
     parts: RegistrationParts,
@@ -74,16 +74,10 @@ pub(crate) struct Loaded {
 
 pub(crate) async fn load(e: &Env<'_>, reg: RegistrationFull) -> Result<Loaded, Fallback> {
     let parts = rows::registration_parts(e.pool, reg.id).await?;
-    if parts.developer_keys.len() > 1 || parts.ims.len() > 1 || parts.manual.len() > 1 {
-        return Err(Fallback("lti registration with two has_one rows"));
-    }
     let mut developer_key = parts.developer_keys.first().copied();
     if developer_key.is_none() {
         if let Some(template) = reg.template_registration_id {
             let t = rows::registration_parts(e.pool, template).await?;
-            if t.developer_keys.len() > 1 {
-                return Err(Fallback("lti template registration with two developer keys"));
-            }
             developer_key = t.developer_keys.first().copied();
         }
     }
@@ -512,6 +506,9 @@ async fn history_controls(
     groups: &[(DeploymentRow, Vec<ControlRow>)],
     calc: &HashMap<i64, controls_json::Calc>,
 ) -> Result<Value, Fallback> {
+    if !groups.is_empty() && historical.as_array().is_some_and(|a| !a.is_empty()) {
+        return Err(super::reg_services::no_method("key?", historical));
+    }
     let Some(hist) = historical.as_object().filter(|h| !h.is_empty()) else {
         return Ok(json!([]));
     };
@@ -553,9 +550,32 @@ async fn history_controls(
     Ok(Value::Array(out))
 }
 
-// `history`: the first page, newest first (`SimpleBookmarker` pages after
-// it compare against the descending order: those fall back)
-handler!(history, Some("lti_registrations_history"), |e, acc, p| {
+pub async fn history(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
+    let json = gates::api_json(&req);
+    // Api.paginate sets the header before history serialization. The
+    // header survives rescue_action_in_api when a stored snapshot is bad.
+    let mut link = None;
+    let slot = &mut link;
+    let res = api::serve_json(app, req, move |call| async move {
+        let (e, acc) = gates::pass!(
+            gates::account_checks(
+                &call,
+                json,
+                param(&p, "account_id"),
+                Family::Registrations(Some("lti_registrations_history"))
+            )
+            .await?
+        );
+        history_page(e, acc, &p, slot).await
+    })
+    .await;
+    match link {
+        Some(link) => api::with_link(res, &link),
+        None => res,
+    }
+}
+
+async fn history_page(e: Env<'_>, acc: AccountRow, p: &[(String, String)], link: &mut Option<String>) -> Outcome {
     let Some(id) = int_id(&e, param(&p, "id"))? else {
         return e.render(ApiError::NotFound);
     };
@@ -591,21 +611,25 @@ handler!(history, Some("lti_registrations_history"), |e, acc, p| {
         let last = entries.last().expect("a full page");
         json!([bookmark::format_time(last.created_at), last.id])
     });
+    let base = format!(
+        "{}/api/v1/accounts/{}/lti_registrations/{}/history",
+        e.call.origin,
+        param(p, "account_id"),
+        param(p, "id")
+    );
+    *link = Some(bookmark::link_header(&e.call.params, &base, per_page, None, next.as_ref()));
     // `preload_context_controls_for_entries`
     let mut snaps = Vec::with_capacity(entries.len());
     let mut ids: Vec<i64> = Vec::new();
     for en in &entries {
         let (old, new) = (jsonb(&en.old_context_controls)?, jsonb(&en.new_context_controls)?);
-        for v in [&old, &new] {
+        // `[old, new].compact.flatten` before each snapshot's `keys`.
+        let mut pending = [&new, &old].into_iter().filter(|v| !v.is_null()).collect::<Vec<_>>();
+        while let Some(v) = pending.pop() {
             match v {
-                Value::Null => {}
-                Value::Object(m) => {
-                    for k in m.keys() {
-                        // `where(id:)` casts each key with `to_i`
-                        ids.push(api::paginate::ruby_to_i(k));
-                    }
-                }
-                _ => return Err(Fallback("lti history controls that aren't a hash")),
+                Value::Object(m) => ids.extend(m.keys().filter_map(|k| api::find::where_id(k))),
+                Value::Array(a) => pending.extend(a.iter().rev()),
+                _ => return Err(super::reg_services::no_method("keys", v)),
             }
         }
         snaps.push((old, new));
@@ -649,11 +673,8 @@ handler!(history, Some("lti_registrations_history"), |e, acc, p| {
         m.insert("new_controls_by_deployment".into(), history_controls(&e, new, &groups, &calc).await?);
         out.push(Value::Object(m));
     }
-    // `api_v1_lti_registration_history_url`
-    let base = format!("{}/api/v1/accounts/{}/lti_registrations/{}/history", e.call.origin, param(&p, "account_id"), param(&p, "id"));
-    let link = bookmark::link_header(&e.call.params, &base, per_page, None, next.as_ref());
-    Ok(api::with_link(e.call.json(Value::Array(out)), &link))
-});
+    Ok(e.call.json(Value::Array(out)))
+}
 
 handler!(show_by_client_id, None, |e, acc, p| {
     let reg_id = match key_registration(&e, param(&p, "client_id")).await? {

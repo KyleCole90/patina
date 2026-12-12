@@ -836,22 +836,29 @@ pub async fn update_tool_proxy_workflow_state(
     pool: &PgPool,
     id: i64,
     workflow_state: &str,
+    subscription: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_tool_proxies SET workflow_state = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE public.lti_tool_proxies SET workflow_state = $2, updated_at = CASE WHEN workflow_state IS DISTINCT FROM $2 THEN $3 ELSE updated_at END, subscription_id = $4 WHERE id = $1")
         .bind(id)
         .bind(workflow_state)
-        .bind(now)
+        .bind(now).bind(subscription)
         .execute(pool)
         .await?;
     Ok(())
 }
 
 /// `lti/tool_proxy#dismiss_update`: `update_payload = nil; save!`.
-pub async fn clear_tool_proxy_update_payload(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.lti_tool_proxies SET update_payload = NULL, updated_at = $2 WHERE id = $1")
+pub async fn clear_tool_proxy_update_payload(
+    pool: &PgPool,
+    id: i64,
+    subscription: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.lti_tool_proxies SET update_payload = NULL, updated_at = $2, subscription_id = $3 WHERE id = $1")
         .bind(id)
         .bind(now)
+        .bind(subscription)
         .execute(pool)
         .await?;
     Ok(())

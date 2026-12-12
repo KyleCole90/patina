@@ -699,8 +699,8 @@ pub async fn site_admin_forced_on(pool: &PgPool, site_admin: i64) -> Result<bool
 }
 
 /// The ids of a registration's `has_one` rows: developer keys, IMS
-/// registrations and manual configurations (two at most, so a caller can
-/// tell an ambiguous `has_one`).
+/// registrations and manual configurations. Rails reads one unordered row
+/// per association even if older data has duplicates.
 #[derive(Clone, Debug, Default)]
 pub struct RegistrationParts {
     pub developer_keys: Vec<i64>,
@@ -709,19 +709,19 @@ pub struct RegistrationParts {
 }
 
 pub async fn registration_parts(pool: &PgPool, id: i64) -> Result<RegistrationParts, sqlx::Error> {
-    let developer_keys = sqlx::query_scalar("SELECT id FROM public.developer_keys WHERE lti_registration_id = $1 LIMIT 2")
+    let developer_keys = sqlx::query_scalar("SELECT id FROM public.developer_keys WHERE lti_registration_id = $1 LIMIT 1")
         .bind(id)
         .fetch_all(pool)
         .await?;
     let ims = sqlx::query_as(
         "SELECT id, registration_url, root_account_id,
            (lti_tool_configuration -> 'https://canvas.instructure.com/lti/disable_reinstall') = 'true'::jsonb
-         FROM public.lti_ims_registrations WHERE lti_registration_id = $1 LIMIT 2",
+         FROM public.lti_ims_registrations WHERE lti_registration_id = $1 LIMIT 1",
     )
     .bind(id)
     .fetch_all(pool)
     .await?;
-    let manual = sqlx::query_scalar("SELECT id FROM public.lti_tool_configurations WHERE lti_registration_id = $1 LIMIT 2")
+    let manual = sqlx::query_scalar("SELECT id FROM public.lti_tool_configurations WHERE lti_registration_id = $1 LIMIT 1")
         .bind(id)
         .fetch_all(pool)
         .await?;

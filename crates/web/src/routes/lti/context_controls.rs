@@ -138,25 +138,29 @@ fn tracked(c: &ControlRow) -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// What a control write records, checked before the write. A Site Admin
-/// registration (`sync_app_id` looks for a local copy) falls back.
+/// Only the new history entry syncs app_id. The control's registration
+/// did not change, so the control keeps its original app_id.
 pub(crate) struct HistoryTarget {
     registration_id: i64,
+    app_id: Option<i64>,
     comment: Option<String>,
 }
 
 pub(crate) async fn history_target(e: &Env<'_>, c: &ControlRow) -> Result<HistoryTarget, Fallback> {
-    // `sync_app_id` on the control and the entry: `app_id` becomes the
-    // registration's id; only a control that already has it is modeled
-    if c.app_id != Some(c.registration_id) {
-        return Err(Fallback("context control write that would sync app_id"));
-    }
-    let owner = rows::registration_owner_root(e.pool, c.registration_id).await?.ok_or(Fallback("context control registration missing"))?;
-    if owner == e.site_admin && c.root_account_id != e.site_admin {
-        return Err(Fallback("context control write for a Site Admin registration"));
-    }
-    let comment = comment_param(e);
-    Ok(HistoryTarget { registration_id: c.registration_id, comment })
+    let registration_id = if e.account_flag(c.root_account_id, "lti_registrations_templates").await? {
+        c.app_id.ok_or(canvas_db::Error::RowNotFound)?
+    } else {
+        c.registration_id
+    };
+    let owner = rows::registration_owner_root(e.pool, registration_id)
+        .await?
+        .ok_or(canvas_db::Error::RowNotFound)?;
+    let app_id = super::reg_services::resolve_app_id(e, registration_id, owner, c.root_account_id).await?;
+    Ok(HistoryTarget {
+        registration_id,
+        app_id,
+        comment: comment_param(e),
+    })
 }
 
 /// `comment: params[:comment]`, cast to the entry's string column.
@@ -201,7 +205,7 @@ pub(super) async fn record_control_edit(
     let entry = rows::NewHistoryEntry {
         root_account_id: new.root_account_id,
         lti_registration_id: t.registration_id,
-        app_id: Some(t.registration_id),
+        app_id: t.app_id,
         created_by_id: e.user_id(),
         update_type: "control_edit",
         comment: t.comment.as_deref(),

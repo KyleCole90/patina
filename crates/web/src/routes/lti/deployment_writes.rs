@@ -8,7 +8,7 @@ use axum::response::Response;
 use canvas_db::lti_gates_rows as grows;
 use canvas_db::lti_reg_rows as rows;
 use canvas_db::lti_rows::{self as db, AccountRow};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::controls_json::{self, Templates};
 use super::deployments::{int_id, param, registration};
@@ -143,35 +143,6 @@ pub async fn destroy(State(app): State<AppState>, Path(p): Path<Vec<(String, Str
     .await
 }
 
-/// `size.to_i` in `normalize_sizes!` leaves only integers alone.
-fn sizes_settled(m: &Map<String, Value>) -> bool {
-    ["selection_width", "selection_height"].iter().all(|k| matches!(m.get(*k), None | Some(Value::Null)) || m.get(*k).is_some_and(Value::is_i64))
-}
-
-/// The placements `infer_defaults` keeps, when its `save!` changes nothing
-/// else: a placement stays when it has `enabled` or
-/// `extension_setting(type, :url)` (its `url`, the settings' `url`, the
-/// tool's `url`) is set.
-fn kept_placements(settings: &Map<String, Value>, tool_url: Option<&str>) -> Result<Vec<String>, Fallback> {
-    if !sizes_settled(settings) {
-        return Err(Fallback("deployment destroy with sizes to normalize"));
-    }
-    let set = |v: Option<&Value>| !matches!(v, None | Some(Value::Null) | Some(Value::Bool(false)));
-    let mut out = Vec::new();
-    for pl in ALL_PLACEMENTS {
-        match settings.get(*pl) {
-            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-            Some(Value::Object(m))
-                if sizes_settled(m) && (m.contains_key("enabled") || set(m.get("url")) || set(settings.get("url")) || tool_url.is_some()) =>
-            {
-                out.push((*pl).to_string())
-            }
-            Some(_) => return Err(Fallback("deployment destroy with a placement infer_defaults may change")),
-        }
-    }
-    Ok(out)
-}
-
 async fn destroy_one(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> Outcome {
     // `#deployment`: `Lti::Registration.find`, then the deployment in this
     // root account in any state
@@ -186,7 +157,10 @@ async fn destroy_one(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> O
         return e.render(ApiError::NotFound);
     }
     let tool = db::find_external_tool(e.pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
-    let plan = plan_tool_destroy(e, &tool).await?;
+    let plan = match plan_tool_destroy(e, &tool).await? {
+        Ok(plan) => plan,
+        Err(invalid) => return Ok(invalid.render(e.call)),
+    };
     let now = e.call.ctx.clock.now_naive();
     let mut tx = e.pool.begin().await?;
     write_tool_destroy(&mut tx, &plan, now).await?;
@@ -201,47 +175,102 @@ async fn destroy_one(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> O
     Ok(e.call.json(body))
 }
 
-/// `ContextExternalTool#destroy`, checked before any write: `save!`'s
-/// `infer_defaults` and validations must change and reject nothing.
+/// ContextExternalTool#destroy validates before infer_defaults and save!.
 pub(super) struct ToolDestroy {
     id: i64,
     ctx_type: String,
     ctx_id: i64,
     placements: Vec<String>,
+    normalized: Option<rows::ToolDefaults>,
     /// The recomputed identity hash input, when the state changes.
     raw_hash: Option<String>,
 }
 
-pub(super) async fn plan_tool_destroy(e: &Env<'_>, tool: &db::ExternalToolRow) -> Result<ToolDestroy, Fallback> {
-    let (Some(ctx_type), Some(ctx_id)) = (tool.context_type.clone(), tool.context_id) else {
-        return Err(Fallback("tool destroy without a context"));
+pub(super) async fn plan_tool_destroy(
+    e: &Env<'_>,
+    tool: &db::ExternalToolRow,
+) -> Result<Result<ToolDestroy, reg_services::Invalid>, Fallback> {
+    let ctx_type = tool.context_type.clone().unwrap_or_default();
+    let ctx_id = tool.context_id.unwrap_or_default();
+    let mut settings = parse_settings(tool.settings.as_deref())?;
+    let url = tool.url.as_deref().filter(|s| !s.trim().is_empty());
+    let domain = tool.domain.as_deref().filter(|s| !s.trim().is_empty());
+    let invalid = super::external_tools::validate_tool(&tool.name, &tool.consumer_key, &tool.shared_secret, url, domain, &settings);
+    let mut errors = Vec::new();
+    for (key, missing) in [
+        ("context_id", tool.context_id.is_none()),
+        ("context_type", ctx_type.trim().is_empty()),
+    ] {
+        if missing {
+            errors.push((key, "can't be blank".into(), "blank".into()));
+        }
+    }
+    for key in ["name", "consumer_key", "shared_secret", "url", "domain"] {
+        if let Some(list) = invalid.get("errors").and_then(|v| v[key].as_array()) {
+            for row in list {
+                let msg = row["message"].as_str().unwrap_or_default();
+                errors.push((key, msg.into(), if msg == "can't be blank" { "blank" } else { msg }.into()));
+            }
+        }
+    }
+    let mut validate_url = |url: &str| {
+        if !crate::ruby_uri::valid_reference(url) {
+            let msg = format!("Incorrect url for {url}");
+            errors.push(("url", msg.clone(), msg));
+        }
     };
-    let blank = |s: &Option<String>| s.as_deref().is_some_and(|s| s.trim().is_empty());
-    if blank(&tool.url) || blank(&tool.domain) || tool.is_rce_favorite {
-        return Err(Fallback("tool destroy that infer_defaults changes"));
+    if let Some(u) = &tool.url {
+        validate_url(u);
     }
-    let settings = parse_settings(tool.settings.as_deref())?;
-    let placements = kept_placements(&settings, tool.url.as_deref())?;
-    let invalid = super::external_tools::validate_tool(
-        &tool.name,
-        &tool.consumer_key,
-        &tool.shared_secret,
-        tool.url.as_deref(),
-        tool.domain.as_deref(),
-        &settings,
-    );
-    if !invalid.is_empty() {
-        return Err(Fallback("tool destroy of an invalid tool"));
+    for placement in ALL_PLACEMENTS {
+        if let Some(v) = settings.get(*placement).filter(|v| !v.is_null()) {
+            let Some(m) = v.as_object() else {
+                return Err(reg_services::no_method("with_indifferent_access", v));
+            };
+            if let Some(u) = m.get("url").or_else(|| m.get("target_link_uri")).and_then(Value::as_str) {
+                validate_url(u);
+            }
+        }
     }
+    if !errors.is_empty() {
+        return Ok(Err(reg_services::Invalid(errors)));
+    }
+    let original = settings.clone();
+    let favorite = tool.is_rce_favorite && settings.get("editor_button").is_some_and(Value::is_object);
+    reg_services::normalize_sizes_in_map(&mut settings)?;
+    let truthy = |v: &Value| !matches!(v, Value::Null | Value::Bool(false));
+    let default_url = settings.get("url").is_some_and(truthy) || url.is_some();
+    let mut placements = Vec::new();
+    for pl in ALL_PLACEMENTS {
+        if let Some(Value::Object(m)) = settings.get_mut(*pl) {
+            reg_services::normalize_sizes_in_map(m)?;
+            if m.contains_key("enabled") || m.get("url").is_some_and(truthy) || default_url {
+                placements.push((*pl).to_string());
+            } else {
+                settings.shift_remove(*pl);
+            }
+        }
+    }
+    let changed = original != settings || url != tool.url.as_deref() || domain != tool.domain.as_deref();
+    // The model serializes the normalized HashWithIndifferentAccess
+    // on save, including when the only change is the hash class.
+    let serialized = super::settings::dump_settings(&settings);
+    let retag = !settings.is_empty() && tool.settings.as_deref() != Some(serialized.as_str());
+    let normalized = (changed || retag || favorite != tool.is_rce_favorite).then(|| rows::ToolDefaults {
+        url: url.map(str::to_owned),
+        domain: domain.map(str::to_owned),
+        favorite,
+        settings: serialized,
+    });
     super::context_controls::nav_cache_ok(e, &[tool.id]).await?;
     // `add_identity_hash`: only when an identity field (the state) changed
-    let raw_hash = (tool.workflow_state != "deleted").then(|| {
+    let raw_hash = (tool.workflow_state != "deleted" || changed).then(|| {
         calculate_identity_hash(
             &tool.name,
             ctx_id,
             &ctx_type,
-            tool.domain.as_deref(),
-            tool.url.as_deref(),
+            domain,
+            url,
             &tool.consumer_key,
             &tool.shared_secret,
             tool.description.as_deref(),
@@ -249,7 +278,14 @@ pub(super) async fn plan_tool_destroy(e: &Env<'_>, tool: &db::ExternalToolRow) -
             &settings,
         )
     });
-    Ok(ToolDestroy { id: tool.id, ctx_type, ctx_id, placements, raw_hash })
+    Ok(Ok(ToolDestroy {
+        id: tool.id,
+        ctx_type,
+        ctx_id,
+        placements,
+        raw_hash,
+        normalized,
+    }))
 }
 
 /// The writes inside the destroy's transaction: every control `deleted`
@@ -257,6 +293,9 @@ pub(super) async fn plan_tool_destroy(e: &Env<'_>, tool: &db::ExternalToolRow) -
 pub(super) async fn write_tool_destroy(tx: &mut canvas_db::PgConnection, d: &ToolDestroy, now: chrono::NaiveDateTime) -> Result<(), canvas_db::Error> {
     rows::delete_deployment_controls(&mut *tx, d.id).await?;
     db::sync_tool_placements(&mut *tx, d.id, &d.placements).await?;
+    if let Some(defaults) = &d.normalized {
+        rows::write_tool_defaults(&mut *tx, d.id, defaults, now).await?;
+    }
     if let Some(raw) = &d.raw_hash {
         let hash = if db::identity_hash_exists(&mut *tx, raw).await? { "duplicate".to_string() } else { raw.clone() };
         rows::mark_tool_deleted(&mut *tx, d.id, &hash, now).await?;

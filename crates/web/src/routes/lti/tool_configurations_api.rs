@@ -19,7 +19,6 @@ use serde_json::{Map, Value, json};
 use super::deployments::{int_id, param};
 use super::gates;
 use super::reg_services::{self, CreateInput, UpdateInput};
-use super::registration_writes::param_json;
 use super::registrations::{apply_overlay_str, overlay_for};
 use super::schema;
 use super::{ContextKind, Env, Outcome, path_id};
@@ -530,9 +529,10 @@ pub async fn create(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
         let settings_url = tc_hash.get("settings_url").and_then(Param::text).filter(|s| !s.trim().is_empty());
         let raw_settings = tc_hash.get("settings").filter(|v| !v.blank());
         let mut settings: Map<String, Value> = if let (Some(url), None) = (settings_url, raw_settings) {
-            match canvas_http::get_full(url, 10, e.call.ctx.app.test_mode).await {
+            let url = crate::ruby_uri::http_url(url).map_err(|(class, message)| Fallback::raised(class, message))?;
+            match canvas_http::get_full(&url, 3, e.call.ctx.app.test_mode).await {
                 Ok(resp) => {
-                    let ct = resp.header("content-type").unwrap_or("");
+                    let ct = resp.header("content-type").ok_or_else(|| Fallback::nil_method("include?"))?;
                     if !ct.contains("application/json") {
                         return Ok(api::error::record_invalid(
                             e.call,
@@ -547,22 +547,27 @@ pub async fn create(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
                         return Ok(api::error::record_invalid(e.call, &[("configuration_url", msg, msg)]));
                     }
                     // `JSON.parse(response.body).with_indifferent_access`
-                    match serde_json::from_slice::<Value>(&resp.body) {
+                    match super::reg_services::parse_json(&resp.body) {
                         Ok(Value::Object(m)) => m,
-                        Ok(other) => return Err(Fallback::raised("NoMethodError", format!("undefined method 'with_indifferent_access' for {}", super::schema::receiver(&other)))),
-                        Err(_) => return Err(Fallback("tool_configuration settings_url invalid JSON")),
+                        Ok(other) => {
+                            return Err(Fallback::raised(
+                                "NoMethodError",
+                                format!("undefined method 'with_indifferent_access' for {}", super::schema::receiver(&other)),
+                            ));
+                        }
+                        Err(msg) => return Err(Fallback::raised("JSON::ParserError", msg)),
                     }
                 }
                 Err(HttpError::OpenTimeout | HttpError::ReadTimeout) => {
                     let msg = "Could not retrieve settings, the server response timed out.";
                     return Ok(api::error::record_invalid(e.call, &[("configuration_url", msg, msg)]));
                 }
-                Err(_) => return Err(Fallback("tool_configuration settings_url fetch error")),
+                Err(err) => return Err(super::ims_services::http_error(&err, &url)),
             }
         } else if let Some(Param::Hash(sh)) = raw_settings {
-            match param_json(&Param::Hash(sh.clone()))? {
+            match Param::Hash(sh.clone()).to_json() {
                 Value::Object(m) => m,
-                _ => unreachable!("param_json(Param::Hash) always returns Value::Object"),
+                _ => unreachable!("a hash param is an object"),
             }
         } else {
             return Ok(e.call.enc.render(StatusCode::BAD_REQUEST, json!({ "message": "Configuration must be present" })));
@@ -650,9 +655,9 @@ pub async fn update(State(app): State<AppState>, Path(p): Path<Vec<(String, Stri
         };
         let custom_fields = find_custom_fields_from_string(tc_hash.get("custom_fields").and_then(Param::text));
         let mut settings = match tc_hash.get("settings") {
-            Some(Param::Hash(sh)) => match param_json(&Param::Hash(sh.clone()))? {
+            Some(Param::Hash(sh)) => match Param::Hash(sh.clone()).to_json() {
                 Value::Object(m) => m,
-                _ => unreachable!("param_json(Param::Hash) always returns Value::Object"),
+                _ => unreachable!("a hash param is an object"),
             },
             // `[:settings]&.to_unsafe_h`, then `from_lti_configuration(nil)`
             None | Some(Param::Null) => return Err(Fallback::nil_method("deep_symbolize_keys")),

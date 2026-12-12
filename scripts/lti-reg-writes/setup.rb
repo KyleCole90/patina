@@ -13,7 +13,8 @@ person = lambda do |name|
   u
 end
 %w[lti_tool_configurations lti_registrations lti_context_controls lti_overlays lti_overlay_versions lti_registration_history_entries
-   lti_registration_account_bindings lti_ims_registrations lti_registration_update_requests].each_with_index do |t, i|
+   lti_registration_account_bindings lti_ims_registrations lti_registration_update_requests error_reports
+   developer_keys developer_key_account_bindings lti_tool_proxies lti_product_families].each_with_index do |t, i|
   # each table in its own id range, so a new row's id never equals another table's fixture id
   seq = ActiveRecord::Base.connection.select_value("SELECT pg_get_serial_sequence('public.#{t}', 'id')")
   ActiveRecord::Base.connection.execute("SELECT setval('#{seq}', GREATEST(nextval('#{seq}'), #{(i + 1) * 100_000}))")
@@ -170,9 +171,18 @@ out = { shard: Shard.default.id, sa: sa.id, sa_on: sa_regs["LRW SA on"].id, sa_a
     }
   end
   out[side] = { root: root.id, troot: troot.id, term: root.default_enrollment_term.id, tterm: troot.default_enrollment_term.id, sub: sub.id, course: course.id, admin: admin.id, teacher: teacher.id,
-                admin_tok: token.call(admin), teacher_tok: token.call(teacher),
+                sa_tok: token.call(sa_admin), admin_tok: token.call(admin), teacher_tok: token.call(teacher),
                 subsub: subsub.id, other_sub: other_sub.id, sub3: sub3.id, sub3_course: sub3_course.id, sub4: sub4.id, sub4_course: sub4_course.id, sub2: sub2.id, sub_course: sub_course.id, subsub_course: subsub_course.id,
                 tool: reg.deployments.first&.id, tool2: reg2.deployments.first&.id, ttool: treg.deployments.first&.id,
                 reg: reg.id, reg2: reg2.id, dk: reg.developer_key&.id, dkab: reg.developer_key&.developer_key_account_bindings&.first&.id, dk2: reg2.developer_key&.id, tdk: treg.developer_key&.id, ov: Lti::Overlay.find_by(registration: reg, account: root)&.id, treg: treg.id, ims_reg: ims.lti_registration_id, ims: ims.id, ims_dk: dk.id, ims_ur: ims_ur.id, manual_ur: manual_ur.id }.merge(b3_extra)
+  if ENV["IMS_CASES"] == "1"
+    family = Lti::ProductFamily.create!(vendor_code: "lrw-#{root.id}", product_code: "lrw", root_account: root, vendor_name: "LRW")
+    service = { "service" => "tcp#ToolProxy.collection", "action" => ["POST"] }
+    raw = { "@id" => "https://lrw.example.com/tool", "security_contract" => { "tool_service" => [service] } }
+    proxy = Lti::ToolProxy.create!(shared_secret: "shared_secret", guid: SecureRandom.uuid, product_version: "1", lti_version: "LTI-2p0",
+                                  workflow_state: "active", raw_data: raw, name: "LRW", context: root, product_family: family)
+    access = Lti::OAuth2::AccessToken.create_jwt(aud: ["www.example.com"], sub: proxy.guid).to_s
+    out[side].merge!(proxy: proxy.id, proxy_family: family.id, proxy_guid: proxy.guid, proxy_tok: access)
+  end
 end
 puts JSON.generate(out)

@@ -19,8 +19,13 @@ const LIMIT: i64 = 20;
 
 /// `GET`, or a `POST` that `Rack::MethodOverride` turns into one (how
 /// request specs send `get ..., as: :json`).
-pub async fn context_search(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
+pub async fn context_search(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, mut req: Request) -> Response {
     let unrouted = req.method() == Method::POST && !overridden_to_get(req.headers());
+    if unrouted && !req.headers().contains_key("x-http-method-override") {
+        // A plain POST misses the route before token authentication.
+        // ExceptionsApp renders its anonymous 404 even for a valid token.
+        req.headers_mut().remove(axum::http::header::AUTHORIZATION);
+    }
     let raw = param(&p, "account_id").to_string();
     let json = gates::api_json(&req);
     api::serve_json(app, req, move |call| async move {

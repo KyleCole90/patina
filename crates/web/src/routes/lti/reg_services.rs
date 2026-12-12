@@ -271,11 +271,51 @@ fn supported_message_type_value(placement: Option<&Value>, message_type: Option<
     Ok(supported_message_type(Some(pl), Some(mt)))
 }
 
+/// JSON.parse (Oj compatibility mode). ActionDispatch and controller
+/// parsing wrap the same syntax error in different exception classes.
+pub(super) fn parse_json(body: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice(body).map_err(|err| {
+        if body.is_empty() {
+            return "An empty string is not a valid JSON string.".into();
+        }
+        let source = String::from_utf8_lossy(body);
+        let text = source.trim_start();
+        let (kind, line, at) = if !text.starts_with(['{', '[', '"', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']) {
+            ("Empty input", 1239, "")
+        } else {
+            let path = if text.starts_with('[') {
+                "[0]"
+            } else if let Some((key, _)) = text.rsplit_once(':') {
+                key.trim_end()
+                    .strip_suffix('"')
+                    .and_then(|s| s.rsplit_once('"'))
+                    .map_or("", |(_, s)| s)
+            } else {
+                ""
+            };
+            ("unexpected character", if err.is_eof() { 863 } else { 931 }, path)
+        };
+        format!(
+            "{kind} (after {at}) at line {}, column {} [parse.c:{line}] in '{source}",
+            err.line().max(1),
+            if line == 1239 { 1 } else { err.column().max(1) }
+        )
+    })
+}
+
+pub(super) fn no_method(method: &str, v: &Value) -> Fallback {
+    Fallback::raised(
+        "NoMethodError",
+        format!("undefined method '{method}' for {}", super::schema::receiver(v)),
+    )
+}
+
 /// Ruby's `to_s` of a JSON value, as string interpolation prints it.
 pub(super) fn ruby_to_s(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
+        Value::Number(n) => crate::api::params::ruby_num_to_s(&n.to_string()),
         other => super::schema::ruby_s(other),
     }
 }
@@ -574,6 +614,9 @@ struct PreparedToolConfig {
     redirect_uris: Vec<String>,
     launch_settings: Map<String, Value>,
     placements: Vec<Value>,
+    // Values that cannot be represented by the typed columns still
+    // participate in internal_configuration schema validation.
+    invalid_shapes: Map<String, Value>,
 }
 
 impl PreparedToolConfig {
@@ -604,6 +647,7 @@ impl PreparedToolConfig {
             redirect_uris: c.redirect_uris.clone(),
             launch_settings: ls,
             placements,
+            invalid_shapes: Map::new(),
         })
     }
 
@@ -624,60 +668,67 @@ impl PreparedToolConfig {
             redirect_uris: Vec::new(),
             launch_settings: Map::new(),
             placements: Vec::new(),
+            invalid_shapes: Map::new(),
         }
     }
 
     fn apply_patch(&mut self, patch: &Map<String, Value>) -> Result<(), Fallback> {
-        // a string column casts any value (`ActiveModel::Type::String`)
-        fn opt_str(v: &Value, _field: &'static str) -> Result<Option<String>, Fallback> {
-            Ok(ar_string(v))
-        }
-        // a string array column casts each scalar element the same way
-        fn str_arr(v: &Value, field: &'static str) -> Result<Vec<String>, Fallback> {
-            match v {
-                Value::Null => Ok(Vec::new()),
-                Value::Array(a) => a
-                    .iter()
-                    .map(|x| match x {
-                        Value::String(_) | Value::Number(_) | Value::Bool(_) => Ok(ar_string(x).unwrap_or_default()),
-                        _ => Err(Fallback(field)),
-                    })
-                    .collect(),
-                _ => Err(Fallback(field)),
+        // ActiveModel casts the elements of PostgreSQL string arrays.
+        // Leave nested arrays and nil elements intact for the schema.
+        for (key, column) in [("scopes", &mut self.scopes), ("redirect_uris", &mut self.redirect_uris)] {
+            let Some(value) = patch.get(key) else { continue };
+            self.invalid_shapes.shift_remove(key);
+            match value {
+                Value::Null => column.clear(),
+                Value::Array(values) => {
+                    *column = values.iter().filter_map(ar_string).collect();
+                    if values.iter().any(|x| x.is_null() || x.is_array()) {
+                        self.invalid_shapes.insert(
+                            key.into(),
+                            Value::Array(
+                                values
+                                    .iter()
+                                    .map(|v| if v.is_array() { v.clone() } else { json!(ar_string(v)) })
+                                    .collect(),
+                            ),
+                        );
+                    }
+                }
+                other => {
+                    self.invalid_shapes.insert(key.into(), other.clone());
+                }
             }
         }
         if let Some(v) = patch.get("title") {
-            self.title = opt_str(v, "tool_config title non-string")?;
+            self.title = ar_string(v);
         }
         if let Some(v) = patch.get("description") {
-            self.description = opt_str(v, "tool_config description non-string")?;
+            self.description = ar_string(v);
         }
         if let Some(v) = patch.get("domain") {
-            self.domain = opt_str(v, "tool_config domain non-string")?;
+            self.domain = ar_string(v);
         }
         if let Some(v) = patch.get("tool_id") {
-            self.tool_id = opt_str(v, "tool_config tool_id non-string")?;
+            self.tool_id = ar_string(v);
         }
         if let Some(v) = patch.get("privacy_level") {
-            self.privacy_level = opt_str(v, "tool_config privacy_level non-string")?.unwrap_or_default();
+            self.privacy_level = ar_string(v).unwrap_or_default();
         }
         if let Some(v) = patch.get("target_link_uri") {
-            self.target_link_uri = opt_str(v, "tool_config target_link_uri non-string")?;
+            self.target_link_uri = ar_string(v);
         }
         if let Some(v) = patch.get("oidc_initiation_url") {
-            self.oidc_initiation_url = opt_str(v, "tool_config oidc_initiation_url non-string")?;
+            self.oidc_initiation_url = ar_string(v);
         }
         if let Some(v) = patch.get("oidc_initiation_urls") {
             if v.is_null() {
                 self.oidc_initiation_urls = Value::Object(Map::new());
-            } else if v.is_object() {
-                self.oidc_initiation_urls = v.clone();
             } else {
-                return Err(Fallback("tool_config oidc_initiation_urls non-object"));
+                self.oidc_initiation_urls = v.clone();
             }
         }
         if let Some(v) = patch.get("public_jwk_url") {
-            self.public_jwk_url = opt_str(v, "tool_config public_jwk_url non-string")?;
+            self.public_jwk_url = ar_string(v);
         }
         if let Some(v) = patch.get("public_jwk") {
             self.public_jwk = if v.is_null() { None } else { Some(v.clone()) };
@@ -689,24 +740,39 @@ impl PreparedToolConfig {
                 self.custom_fields = v.clone();
             }
         }
-        if let Some(v) = patch.get("scopes") {
-            self.scopes = str_arr(v, "tool_config scopes non-string")?;
-        }
-        if let Some(v) = patch.get("redirect_uris") {
-            self.redirect_uris = str_arr(v, "tool_config redirect_uris non-string")?;
-        }
         if let Some(v) = patch.get("launch_settings") {
             match v {
                 Value::Null => self.launch_settings = Map::new(),
                 Value::Object(m) => self.launch_settings = m.clone(),
-                _ => return Err(Fallback("tool_config launch_settings non-object")),
+                Value::Array(a) => {
+                    let mut kept = Vec::new();
+                    for item in a {
+                        let Some(key) = item.as_str() else {
+                            return Err(no_method("to_sym", item));
+                        };
+                        if !ALL_PLACEMENTS.contains(&key) {
+                            kept.push(item.clone());
+                        }
+                    }
+                    self.invalid_shapes.insert("launch_settings".into(), Value::Array(kept));
+                }
+                _ => return Err(no_method("delete_if", v)),
             }
         }
         if let Some(v) = patch.get("placements") {
             match v {
                 Value::Null => self.placements = Vec::new(),
                 Value::Array(a) => self.placements = a.clone(),
-                _ => return Err(Fallback("tool_config placements non-array")),
+                Value::Object(m) if m.is_empty() => {
+                    self.invalid_shapes.insert("placements".into(), v.clone());
+                }
+                Value::Object(_) => {
+                    return Err(Fallback::raised(
+                        "TypeError",
+                        "no implicit conversion of String into Integer".into(),
+                    ));
+                }
+                _ => return Err(no_method("each", v)),
             }
         }
         Ok(())
@@ -858,6 +924,7 @@ impl PreparedToolConfig {
         h.insert("redirect_uris".into(), json!(self.redirect_uris));
         h.insert("launch_settings".into(), Value::Object(self.launch_settings.clone()));
         h.insert("placements".into(), Value::Array(self.placements.clone()));
+        h.extend(self.invalid_shapes.clone());
         h
     }
 
@@ -998,8 +1065,7 @@ fn dedup_strings(list: Vec<String>) -> Vec<String> {
 fn url_any_scheme(v: &str) -> Result<Option<String>, Fallback> {
     match crate::ruby_uri::validate_url_any_scheme(v) {
         crate::ruby_uri::Checked::Valid(v) => Ok(Some(v)),
-        crate::ruby_uri::Checked::Invalid => Ok(None),
-        crate::ruby_uri::Checked::Unported(why) => Err(Fallback(why)),
+        crate::ruby_uri::Checked::Invalid | crate::ruby_uri::Checked::Unported(_) => Ok(None),
     }
 }
 
@@ -1212,14 +1278,14 @@ pub(super) struct PreparedDeployment {
     pub uses_cached_placements: bool,
 }
 
-fn normalize_sizes_in_map(m: &mut Map<String, Value>) -> Result<(), Fallback> {
+pub(super) fn normalize_sizes_in_map(m: &mut Map<String, Value>) -> Result<(), Fallback> {
     for k in ["selection_width", "selection_height"] {
         if let Some(v) = m.get(k) {
             if !matches!(v, Value::Null | Value::Bool(false)) {
                 let n = match v {
                     Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)).unwrap_or(0),
                     Value::String(s) => crate::api::paginate::ruby_to_i(s),
-                    _ => return Err(Fallback("deployment normalize_sizes non-scalar")),
+                    _ => return Err(no_method("to_i", v)),
                 };
                 m.insert(k.into(), json!(n));
             }
@@ -1273,11 +1339,11 @@ fn set_extension_setting(
             .entry("inactive_placements")
             .or_insert_with(|| Value::Object(Map::new()));
         let Value::Object(inact_map) = inact else {
-            return Err(Fallback("inactive_placements not object"));
+            return Err(no_method("[]", inact));
         };
         let entry = inact_map.entry(pl_type.to_string()).or_insert_with(|| Value::Object(Map::new()));
         let Value::Object(entry_map) = entry else {
-            return Err(Fallback("inactive_placements entry not object"));
+            return Err(no_method("merge!", entry));
         };
         for (k, v) in target {
             entry_map.insert(k, v);
@@ -1391,7 +1457,7 @@ async fn prepare_new_external_tool_with_app(
             .entry("custom_fields")
             .or_insert_with(|| Value::Object(Map::new()));
         let Value::Object(dst) = entry else {
-            return Err(Fallback("deployment settings custom_fields non-object"));
+            return Err(no_method("merge!", entry));
         };
         for (k, v) in cf {
             dst.insert(k.clone(), v.clone());
@@ -1505,6 +1571,51 @@ async fn prepare_new_external_tool_with_app(
     }))
 }
 
+/// Registration#local_copy_for includes deleted copies, unlike sync_app_id.
+pub(super) async fn local_copy_for(e: &Env<'_>, reg_id: i64, owner: i64, account: i64, templates: bool) -> Result<Option<i64>, Fallback> {
+    if owner == account {
+        return Ok(Some(reg_id));
+    }
+    let copy = reg_rows::local_copy(e.pool, reg_id, account).await?;
+    if copy.is_none() && templates {
+        return Err(Fallback::raised("Lti::LocalAppNotFound", "Lti::LocalAppNotFound".into()));
+    }
+    Ok(copy.map(|(id, _)| id))
+}
+
+/// Without templates, local_copy_for captures a string and returns nil.
+/// Defer the report until the caller has finished all pre-write checks.
+pub(super) async fn report_missing_copy(e: &Env<'_>, reg_id: i64, account: i64) -> Result<(), Fallback> {
+    use canvas_core::yaml::{self, Value as Y};
+    let ctx = &e.call.ctx;
+    let rc = ctx.request_context.as_ref();
+    let s = |v: &str| Y::Str(v.into());
+    let data = yaml::encode(&Y::Hash(vec![
+        (s("inst.team"), s("unknown")),
+        (s("type"), s("Lti::LocalAppNotFound")),
+        (s("request_id"), rc.map_or(Y::Nil, |r| Y::Str(r.id()))),
+        (s("session_id"), rc.and_then(|r| r.log_session_id()).map_or(Y::Nil, Y::Str)),
+        (s("meta_headers"), rc.map_or(Y::Nil, |r| Y::Str(r.meta()))),
+        (s("hostname"), s(std::env::var("HOSTNAME").as_deref().unwrap_or_default())),
+        (s("pid"), Y::Int(std::process::id().into())),
+    ]));
+    let global = |id| if id < IDS_PER_SHARD { e.shard * IDS_PER_SHARD + id } else { id };
+    let category = format!(
+        "No local copy found for registration {} on account {}",
+        global(reg_id),
+        global(account)
+    );
+    reg_rows::report_missing_copy(
+        e.pool,
+        &category,
+        &crate::api::error_report::unknown_email(),
+        &data,
+        ctx.clock.now_naive(),
+    )
+    .await
+    .map_err(Fallback::after_write)
+}
+
 /// `sync_app_id`: local copy id when a Site Admin registration is referenced in
 /// a non-Site-Admin root account; else `Some(reg_id)`.
 pub(super) async fn resolve_app_id(
@@ -1531,7 +1642,10 @@ pub(super) async fn install_app_id(
         }
         let templates = templates.await?;
         if templates {
-            return Err(Fallback("lti sync_app_id LocalAppNotFound"));
+            return Err(Fallback::raised(
+                "Lti::LocalAppNotFound",
+                format!("No local App/Lti::Registration found for lti_registration_id={reg_id}"),
+            ));
         }
         return Ok(None);
     }
@@ -1672,9 +1786,6 @@ pub(super) async fn prepare_registration_deployment(
     available: Option<bool>,
 ) -> Result<Result<PreparedDeployment, Map<String, Value>>, Fallback> {
     let parts = grows::registration_parts(pool, reg.id).await?;
-    if parts.developer_keys.len() > 1 || parts.ims.len() > 1 || parts.manual.len() > 1 {
-        return Err(Fallback("lti deployment create registration with two has_one rows"));
-    }
     let dk_id = match parts.developer_keys.first().copied() {
         Some(id) => Some(id),
         None => match reg.template_registration_id {
@@ -2319,9 +2430,6 @@ pub(super) async fn update_registration(
     input: UpdateInput,
 ) -> Result<Result<(), Invalid>, Fallback> {
     let parts = grows::registration_parts(e.pool, reg.id).await?;
-    if parts.developer_keys.len() > 1 || parts.ims.len() > 1 || parts.manual.len() > 1 {
-        return Err(Fallback("lti update registration with duplicate has_one"));
-    }
     let dk_id = match parts.developer_keys.first().copied() {
         Some(id) => id,
         None => match reg.template_registration_id {
@@ -2990,19 +3098,22 @@ pub(super) async fn install_template_registration(
     acc: &AccountRow,
     template: &RegistrationFull,
     user_id: i64,
-    binding_on: bool,
+    state: &str,
     create_tool: bool,
 ) -> Result<InstallOutcome, Fallback> {
-    let (binding_state, target_reg_ws) = if binding_on { ("on", "active") } else { ("off", "inactive") };
+    // update_state maps only on/off. Other values reset each workflow
+    // to its initial state (active on the copy, off on the bindings).
+    let binding_state = if state == "on" { "on" } else { "off" };
+    let target_reg_ws = if state == "off" { "inactive" } else { "active" };
 
     let parts = grows::registration_parts(e.pool, template.id).await?;
     let dk_id = *parts
         .developer_keys
         .first()
-        .ok_or(Fallback("lti template missing developer_key"))?;
+        .ok_or_else(|| Fallback::nil_method("unified_tool_id"))?;
     let dk = reg_rows::developer_key_full(e.pool, dk_id)
         .await?
-        .ok_or(Fallback("lti template missing developer_key row"))?;
+        .ok_or_else(|| Fallback::nil_method("unified_tool_id"))?;
 
     let existing_copy = reg_rows::active_local_copy_id(e.pool, template.id, acc.id).await?;
 
@@ -3028,10 +3139,10 @@ pub(super) async fn install_template_registration(
         if !errors.is_empty() {
             return Ok(InstallOutcome::Invalid(Invalid(errors)));
         }
-        let tpl_tc = reg_rows::tool_config_for_registration(e.pool, template.id)
-            .await?
-            .ok_or(Fallback("lti template missing manual_configuration"))?;
-        let tpl_base = PreparedToolConfig::from_existing(&tpl_tc)?.internal_lti_configuration();
+        let tpl_base = match reg_rows::tool_config_for_registration(e.pool, template.id).await? {
+            Some(tc) => PreparedToolConfig::from_existing(&tc)?.internal_lti_configuration(),
+            None => Map::new(),
+        };
         // `template.internal_lti_configuration(include_overlay: true)` -> overlay_for(nil) = template.account (Site Admin)
         let tpl_ov = match reg_rows::find_overlay(e.pool, template.id, template.account_id).await? {
             Some(o) => Some(parse_overlay_map(&o.data)?),
@@ -3496,11 +3607,7 @@ pub(super) async fn apply_update_request(
 // Service 5: Lti::Registration#destroy
 // ============================================================================
 
-pub(super) async fn destroy_registration(
-    e: &Env<'_>,
-    acc: &AccountRow,
-    reg: &RegistrationFull,
-) -> Result<(), Fallback> {
+pub(super) async fn destroy_registration(e: &Env<'_>, acc: &AccountRow, reg: &RegistrationFull) -> Result<Result<(), Invalid>, Fallback> {
     let templates = e.account_flag(acc.resolved_root_id(), "lti_registrations_templates").await?;
     let parts = grows::registration_parts(e.pool, reg.id).await?;
     let dk = match parts.developer_keys.first().copied() {
@@ -3517,7 +3624,10 @@ pub(super) async fn destroy_registration(
         let Some(tool) = db::find_external_tool(e.pool, *dep_id).await? else {
             continue;
         };
-        planned_destroys.push(super::deployment_writes::plan_tool_destroy(e, &tool).await?);
+        match super::deployment_writes::plan_tool_destroy(e, &tool).await? {
+            Ok(plan) => planned_destroys.push(plan),
+            Err(invalid) => return Ok(Err(invalid)),
+        }
     }
     let shard = canvas_db::default_shard_id(e.pool).await?;
     let now = e.call.ctx.clock.now_naive();
@@ -3602,7 +3712,7 @@ pub(super) async fn destroy_registration(
             acc.id == e.site_admin || reg.account_id == e.site_admin,
         );
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 // ============================================================================

@@ -162,10 +162,7 @@ pub async fn registration_token(
             Ok(v) => v,
             Err(res) => return Ok(res),
         };
-        let keys = crypto::jwt_encryption_keys();
-        let Some(signing_key) = keys.first() else {
-            return Err(Fallback("jwt_encryption_keys empty"));
-        };
+        let signing_key = crate::security_yml::signing_key()?;
         let uuid = crypto::random_uuid_v4();
         let now = e.call.ctx.clock.now();
         let initiated_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -568,15 +565,42 @@ pub async fn update_registration_overlay(
     let raw = param(&p, "account_id").to_string();
     let json = gates::api_json(&req);
     let (parts, body) = req.into_parts();
-    let raw_bytes = match to_bytes(body, 16 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => {
-            let req = Request::from_parts(parts, Body::empty());
-            return api::serve_json(app, req, |_| async { Err(Fallback("update_registration_overlay body read")) }).await;
-        }
+    let Ok(bytes) = to_bytes(body, usize::MAX).await else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
-    let req = Request::from_parts(parts, Body::from(raw_bytes.clone()));
-    api::serve_json(app, req, move |call| async move {
+    let parsed = reg_services::parse_json(&bytes);
+    let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let formatted = content_type.starts_with("application/json");
+    let parse_failure = formatted && !bytes.is_empty() && parsed.is_err();
+    if parse_failure && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
+        rc.skip_action_meta();
+    }
+    // The action reads request.body directly even for text/plain. Only
+    // formatted parameters and forms also contribute to Rails params.
+    let include_body =
+        (formatted && parsed.is_ok() && bytes.len() <= 1 << 20) || content_type.starts_with("application/x-www-form-urlencoded");
+    let req = Request::from_parts(parts, if include_body { Body::from(bytes) } else { Body::empty() });
+    let mut snapshot = super::ims_services::parts_snapshot(&req);
+    api::serve_json_any(app, req, move |call| async move {
+        if let Err(msg) = &parsed
+            && parse_failure
+        {
+            if let Some(rc) = call.ctx.request_context.clone() {
+                snapshot.extensions.insert(rc);
+            }
+            let cause = format!("Error occurred while parsing request parameters caused by {msg}");
+            let message = format!("{cause} caused by {cause}");
+            api::error_report::capture(
+                &call.ctx,
+                &snapshot,
+                "ActionDispatch::Http::Parameters::ParseError",
+                &message,
+                vec![],
+                None,
+            )
+            .await?;
+            return Ok((StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, "text/html")]).into_response());
+        }
         let (e, acc, account_ctx) = match dr_account_checks(&call, json, &raw, true).await? {
             Ok(v) => v,
             Err(res) => return Ok(res),
@@ -593,10 +617,7 @@ pub async fn update_registration_overlay(
         let Some(reg) = reg_rows::registration_full_any_state(e.pool, reg_id).await? else {
             return e.render(ApiError::NotFound);
         };
-        let reg_overlay: Value = match serde_json::from_slice(&raw_bytes) {
-            Ok(v) => v,
-            Err(_) => return Err(Fallback("update_registration_overlay invalid JSON")),
-        };
+        let reg_overlay = parsed.map_err(|msg| Fallback::raised("JSON::ParserError", msg))?;
         let errors = Schema::RegistrationOverlay.simple_validation_errors(&reg_overlay);
         if !errors.is_empty() {
             return Ok(api::error::record_invalid(e.call, &[]));

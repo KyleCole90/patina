@@ -60,33 +60,6 @@ fn present(p: Option<&Param>) -> bool {
     p.is_some_and(|v| !v.blank() && *v != Param::Bool(false))
 }
 
-/// A param as Ruby holds it once it is JSON, when serde reads its numbers
-/// the same way: integers within 64 bits, floats Ruby prints without an
-/// exponent.
-pub(super) fn param_json(p: &Param) -> Result<Value, Fallback> {
-    fn check(p: &Param) -> Result<(), Fallback> {
-        match p {
-            Param::Num(n) => {
-                if n.parse::<i64>().is_ok() || n.parse::<u64>().is_ok() {
-                    return Ok(());
-                }
-                let is_int = !n.contains(['.', 'e', 'E']);
-                let f: f64 = n.parse().map_err(|_| Fallback("lti registration param number serde can't read"))?;
-                let a = f.abs();
-                if is_int || !f.is_finite() || (a != 0.0 && !(1e-4..1e16).contains(&a)) {
-                    return Err(Fallback("lti registration param number Ruby prints differently"));
-                }
-                Ok(())
-            }
-            Param::List(l) => l.iter().try_for_each(check),
-            Param::Hash(h) => h.values().try_for_each(check),
-            _ => Ok(()),
-        }
-    }
-    check(p)?;
-    Ok(p.to_json())
-}
-
 /// `Lti::AccountBindingService.resolve_workflow_state`: `(binding,
 /// registration)`.
 pub(super) fn resolve_workflow_state(s: &str) -> Option<(&'static str, &'static str)> {
@@ -207,7 +180,7 @@ pub(super) async fn chain<'a>(
 /// `params[:configuration]` / `params[:overlay]` `.to_unsafe_h` when a hash.
 fn hash_param(e: &Env<'_>, name: &str) -> Result<Option<Map<String, Value>>, Fallback> {
     match e.call.params.value(name) {
-        Some(p @ Param::Hash(_)) => match param_json(p)? {
+        Some(p @ Param::Hash(_)) => match p.to_json() {
             Value::Object(o) => Ok(Some(o)),
             _ => unreachable!("a hash param is an object"),
         },
@@ -309,7 +282,7 @@ async fn validate_configuration(e: &Env<'_>) -> Outcome {
     }
     let config: Value = if present(conf) {
         match conf {
-            Some(p @ Param::Hash(_)) => param_json(p)?,
+            Some(p @ Param::Hash(_)) => p.to_json(),
             // `params.require(:lti_configuration).to_unsafe_h`
             Some(other) => return Err(Fallback::no_method_on("to_unsafe_h", other)),
             None => return Err(Fallback::nil_method("to_unsafe_h")),
@@ -321,10 +294,12 @@ async fn validate_configuration(e: &Env<'_>) -> Outcome {
             Some(other) => return Err(Fallback::no_method_on("strip", other)),
             None => return Err(Fallback::nil_method("strip")),
         };
-        if !canvas_http::plain_absolute_url(url) {
-            return Err(Fallback("validate url URI.parse may read differently"));
-        }
-        let res = match canvas_http::get(url, 3, e.call.ctx.app.test_mode).await {
+        let url = match crate::ruby_uri::http_url(url) {
+            Ok(url) => url,
+            Err(("CanvasHttp::RelativeUriError", _)) => return Ok(configuration_errors(e, vec!["invalid configuration url".into()])),
+            Err((class, message)) => return Err(Fallback::raised(class, message)),
+        };
+        let res = match canvas_http::get(&url, 3, e.call.ctx.app.test_mode).await {
             Ok(r) if (200..300).contains(&r.status) => r,
             _ => return Ok(configuration_errors(e, vec!["invalid configuration url".into()])),
         };
@@ -497,7 +472,9 @@ action!(destroy, Action::Destroy, |e, ctx, _p| {
             json!({"errors": "registration does not belong to account"}),
         ));
     }
-    reg_services::destroy_registration(&e, &ctx.acc, &reg).await?;
+    if let Err(invalid) = reg_services::destroy_registration(&e, &ctx.acc, &reg).await? {
+        return Ok(invalid.render(e.call));
+    }
     let deleted = reg_rows::registration_full_any_state(e.pool, reg.id)
         .await
         .map_err(Fallback::after_write)?
@@ -536,35 +513,91 @@ async fn template_error(e: &Env<'_>, template: &RegistrationFull) -> Result<Opti
     Ok(None)
 }
 
-action!(bind, Action::Bind, |e, ctx, _p| {
-    if ctx.acc.id == e.site_admin {
-        return Err(Fallback("lti registration bind in Site Admin (renders twice)"));
-    }
-    let ws = match workflow_state_param(&e)?.as_deref() {
-        Some("on") => "on",
-        Some("off") => "off",
-        _ => return Err(Fallback("lti registration bind without on or off (renders twice)")),
+/// The first render in bind does not return. A state of active or inactive
+/// still installs the template, then the second render raises.
+pub async fn bind(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
+    let json = gates::api_json(&req);
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return axum::response::IntoResponse::into_response(StatusCode::PAYLOAD_TOO_LARGE);
     };
-    let template = ctx.reg.expect("require_in_account_or_site_admin loaded it");
-    if let Some(msg) = template_error(&e, &template).await? {
-        return Ok(render_error(&e, "invalid_template", msg, StatusCode::UNPROCESSABLE_ENTITY));
-    }
-    let user_id = e.user_id().expect("require_login");
-    let res = match reg_services::install_template_registration(&e, &ctx.acc, &template, user_id, ws == "on", true).await? {
-        reg_services::InstallOutcome::Ok(r) => r,
-        reg_services::InstallOutcome::Invalid(invalid) => return Ok(invalid.render(e.call)),
-    };
-    let rab = rows::bindings_for(e.pool, template.id, ctx.acc.id, false)
-        .await
-        .map_err(|_| Fallback::AFTER_WRITE)?
-        .into_iter()
-        .find(|b| b.id == res.rab_id)
-        .ok_or(Fallback::AFTER_WRITE)?;
-    let body = super::registrations::binding_json(&e, &rab, ctx.acc.id)
-        .await
-        .map_err(Fallback::after_write)?;
-    Ok(e.call.json(body))
-});
+    let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    api::serve_json(app, req, move |call| async move {
+        let (e, ctx) = gates::pass!(chain(&call, json, &p, Action::Bind).await?);
+        let ws = workflow_state_param(&e)?;
+        let invalid = !matches!(ws.as_deref(), Some("on" | "off"));
+        let first = if ctx.acc.id == e.site_admin {
+            Some(render_error(
+                &e,
+                "invalid_context",
+                "site admin local bindings are not allowed",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ))
+        } else if invalid {
+            Some(render_error(
+                &e,
+                "invalid_workflow_state",
+                "workflow_state must be one of 'on', 'off'",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ))
+        } else {
+            None
+        };
+        let Some(ws) = ws else {
+            // params.require raises ParameterMissing after the first render.
+            return Ok(first.expect("a missing state is invalid"));
+        };
+        let template = ctx.reg.expect("require_in_account_or_site_admin loaded it");
+        let mut result = None;
+        if !(ctx.acc.id == e.site_admin && invalid) {
+            if let Some(msg) = template_error(&e, &template).await? {
+                if first.is_none() {
+                    return Ok(render_error(&e, "invalid_template", msg, StatusCode::UNPROCESSABLE_ENTITY));
+                }
+            } else {
+                let user = e.user_id().expect("require_login");
+                match reg_services::install_template_registration(&e, &ctx.acc, &template, user, &ws, true).await? {
+                    reg_services::InstallOutcome::Ok(r) => result = Some(r),
+                    reg_services::InstallOutcome::Invalid(invalid) => return Ok(first.unwrap_or_else(|| invalid.render(e.call))),
+                }
+            }
+        }
+        if let Some(response) = first {
+            let act = crate::rescue::Action {
+                controller: "lti/registrations",
+                action: "bind",
+                path_params: &[("account_id", param(&p, "account_id")), ("id", param(&p, "id"))],
+                format_json: true,
+                context: Some(("Account", ctx.acc.id)),
+            };
+            let raised = crate::rescue::Raised {
+                class: "AbstractController::DoubleRenderError",
+                message: crate::rescue::DOUBLE_RENDER,
+            };
+            crate::rescue::log_only(&call.ctx, &facts, &act, &raised)
+                .await
+                .map_err(Fallback::after_write)?;
+            if let Some(slot) = activity {
+                slot.clear();
+            }
+            return Ok(response);
+        }
+        let res = result.ok_or(Fallback::AFTER_WRITE)?;
+        let rab = rows::bindings_for(e.pool, template.id, ctx.acc.id, false)
+            .await
+            .map_err(Fallback::after_write)?
+            .into_iter()
+            .find(|b| b.id == res.rab_id)
+            .ok_or(Fallback::AFTER_WRITE)?;
+        let body = super::registrations::binding_json(&e, &rab, ctx.acc.id)
+            .await
+            .map_err(Fallback::after_write)?;
+        Ok(e.call.json(body))
+    })
+    .await
+}
 
 action!(install_from_template, Action::InstallFromTemplate, |e, ctx, p| {
     let template = match find_registration(&e, param(&p, "id")).await? {
@@ -575,7 +608,7 @@ action!(install_from_template, Action::InstallFromTemplate, |e, ctx, p| {
         return Ok(render_error(&e, "invalid_template", msg, StatusCode::UNPROCESSABLE_ENTITY));
     }
     let user_id = e.user_id().expect("require_login");
-    let res = match reg_services::install_template_registration(&e, &ctx.acc, &template, user_id, true, true).await? {
+    let res = match reg_services::install_template_registration(&e, &ctx.acc, &template, user_id, "on", true).await? {
         reg_services::InstallOutcome::Ok(r) => r,
         reg_services::InstallOutcome::Invalid(invalid) => return Ok(invalid.render(e.call)),
     };
@@ -610,7 +643,9 @@ action!(unbind, Action::Unbind, |e, ctx, _p| {
     let Some(mut rab) = found.pop() else {
         return Ok(render_error(&e, "not_found", "No binding found for this registration in this account.", StatusCode::NOT_FOUND));
     };
-    unbind_writes(&e, &ctx.acc, &reg, &rab).await?;
+    if let Err(invalid) = unbind_writes(&e, &ctx.acc, &reg, &rab).await? {
+        return Ok(invalid.render(e.call));
+    }
     rab.workflow_state = "deleted".into();
     rab.updated_at = e.call.ctx.clock.now_naive();
     let body = super::registrations::binding_json(&e, &rab, ctx.acc.id).await.map_err(Fallback::after_write)?;
@@ -619,40 +654,60 @@ action!(unbind, Action::Unbind, |e, ctx, _p| {
 
 /// `unbind`'s transaction: the binding, its developer key binding (whose
 /// `update_tools!` queues `disable_tools_on_active_shard!`) and the
-/// account's local copy of the registration, each `destroy`ed. Everything
-/// that could make a `save!` differ falls back before the first write.
-async fn unbind_writes(e: &Env<'_>, acc: &AccountRow, reg: &RegistrationFull, rab: &rows::BindingRow) -> Result<(), Fallback> {
+/// account's local copy of the registration, each `destroy`ed inside the transaction.
+async fn unbind_writes(
+    e: &Env<'_>,
+    acc: &AccountRow,
+    reg: &RegistrationFull,
+    rab: &rows::BindingRow,
+) -> Result<Result<(), reg_services::Invalid>, Fallback> {
     let dkab = match reg_rows::binding_dkab_id(e.pool, rab.id).await? {
-        Some(id) => Some(reg_rows::dkab(e.pool, id).await?.ok_or(Fallback("unbind developer key binding race"))?),
+        Some(id) => reg_rows::dkab(e.pool, id).await?,
         None => None,
     };
     let dkab = dkab.filter(|b| b.workflow_state != "deleted");
+    let mut binding_root = None;
     if let Some(b) = &dkab {
-        // `set_root_account` and `protect_default_key_binding`
-        if b.root_account_id.is_none() || b.key_name.as_deref() == Some("User-Generated") {
-            return Err(Fallback("unbind of a developer key binding its save! changes"));
+        if b.key_name.as_deref() == Some("User-Generated")
+            && canvas_db::auth_rows::default_developer_key(e.pool)
+                .await?
+                .is_some_and(|k| k.id == b.developer_key_id)
+        {
+            return Err(Fallback::raised(
+                "RuntimeError",
+                "Please don't turn off the default developer key".into(),
+            ));
+        }
+        if b.root_account_id.is_none() {
+            binding_root = canvas_db::lti_rows::find_account(e.pool, b.account_id)
+                .await?
+                .map(|a| a.resolved_root_id());
         }
     }
     // `registration.local_copy_for(@context)`
     let templates = e.account_flag(acc.id, "lti_registrations_templates").await?;
-    let Some((copy_id, copy_state)) = reg_rows::local_copy(e.pool, reg.id, acc.id).await? else {
-        return Err(Fallback(if templates {
-            "unbind without a local copy (LocalAppNotFound)"
-        } else {
-            "unbind without a local copy (capture_exception)"
-        }));
-    };
+    let copy = reg_rows::local_copy(e.pool, reg.id, acc.id).await?;
+    if copy.is_none() && templates {
+        return Err(Fallback::raised("Lti::LocalAppNotFound", "Lti::LocalAppNotFound".into()));
+    }
+    let copy_id = copy.as_ref().filter(|(_, state)| state != "deleted").map(|(id, _)| *id);
     let mut tools = Vec::new();
     let mut tool_configuration = None;
-    if copy_state != "deleted" {
+    let mut has_ims = false;
+    let mut has_bindings = false;
+    if let Some(copy_id) = copy_id {
         let a = reg_rows::associations(e.pool, copy_id, templates).await?;
-        if a.has_ims_registration || a.has_live_binding {
-            return Err(Fallback("unbind of a local copy with an ims registration or bindings"));
-        }
+        has_ims = a.has_ims_registration;
+        has_bindings = a.has_live_binding;
         tool_configuration = a.tool_configuration.filter(|(_, state)| state != "deleted").map(|(id, _)| id);
         for id in a.deployment_ids {
-            let tool = canvas_db::lti_rows::find_external_tool(e.pool, id).await?.ok_or(Fallback("unbind deployment race"))?;
-            tools.push(super::deployment_writes::plan_tool_destroy(e, &tool).await?);
+            let Some(tool) = canvas_db::lti_rows::find_external_tool(e.pool, id).await? else {
+                continue;
+            };
+            match super::deployment_writes::plan_tool_destroy(e, &tool).await? {
+                Ok(plan) => tools.push(plan),
+                Err(invalid) => return Ok(Err(invalid)),
+            }
         }
     }
     let now = e.call.ctx.clock.now_naive();
@@ -675,15 +730,21 @@ async fn unbind_writes(e: &Env<'_>, acc: &AccountRow, reg: &RegistrationFull, ra
     let mut tx = e.pool.begin().await?;
     reg_rows::mark_deleted(&mut tx, Deletable::RegistrationAccountBinding, rab.id, now).await?;
     if let Some(b) = &dkab {
-        reg_rows::mark_deleted(&mut tx, Deletable::DeveloperKeyAccountBinding, b.id, now).await?;
+        reg_rows::delete_dkab_with_root(&mut tx, b.id, binding_root, now).await?;
         if let Some((job, opts)) = &job {
             canvas_jobs::ruby::enqueue(&mut tx, job, opts, now).await.map_err(|_| Fallback::AFTER_WRITE)?;
         }
     }
-    if copy_state != "deleted" {
+    if let Some(copy_id) = copy_id {
         // `destroy_associations`, then the copy's own `save!`
         if let Some(id) = tool_configuration {
             reg_rows::mark_deleted(&mut tx, Deletable::ToolConfiguration, id, now).await?;
+        }
+        if has_ims {
+            reg_rows::soft_delete_ims_for_reg(&mut *tx, copy_id, now).await?;
+        }
+        if has_bindings {
+            reg_rows::soft_delete_reg_bindings_for_reg(&mut *tx, copy_id, now).await?;
         }
         for plan in &tools {
             super::deployment_writes::write_tool_destroy(&mut tx, plan, now).await?;
@@ -691,10 +752,13 @@ async fn unbind_writes(e: &Env<'_>, acc: &AccountRow, reg: &RegistrationFull, ra
         reg_rows::mark_deleted(&mut tx, Deletable::Registration, copy_id, now).await?;
     }
     tx.commit().await?;
+    if copy.is_none() {
+        reg_services::report_missing_copy(e, reg.id, acc.id).await?;
+    }
     for plan in &tools {
         super::deployment_writes::touch_after_tool_destroy(e, plan, now).await?;
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 action!(apply_update_request, Action::ApplyUpdateRequest, |e, ctx, p| {

@@ -1,12 +1,21 @@
 //! The ims-lti gem's `IMS::LTI::Models` for a tool proxy (`LTIModel#from_json`
 //! and `#as_json`) and the `ToolProxyValidator` checks Canvas runs on one.
 //! Values stay Ruby-typed ([`Y`]) so `as_json` keeps the symbol keys and
-//! `Time`s that `serialize :raw_data` dumps. Every shape the gem would raise
-//! on is a [`Fallback`].
+//! `Time`s that `serialize :raw_data` dumps.
 
 use canvas_core::yaml::{Time, Value as Y};
+use chrono::{Datelike, NaiveDateTime, Timelike};
+use serde_json::{Value, json};
 
-use crate::api::Fallback;
+use super::super::{
+    reg_services::{ar_string, no_method, ruby_to_s},
+    settings::yaml_to_json,
+};
+use crate::{api::Fallback, time_parse};
+
+fn missing(method: &str, v: Option<&Y>) -> Fallback {
+    no_method(method, &yaml_to_json(v.unwrap_or(&Y::Nil)))
+}
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -199,86 +208,45 @@ fn store(entries: &mut Vec<(String, Y)>, key: &str, val: Y) {
     }
 }
 
+/// JSON.parse creates ordinary Hashes. Tool settings use indifferent
+/// access, which would add a different Psych tag to the pending payload.
+pub(super) fn json_to_y(v: &serde_json::Value) -> Y {
+    match v {
+        serde_json::Value::Null => Y::Nil,
+        serde_json::Value::Bool(b) => Y::Bool(*b),
+        serde_json::Value::Number(n) => n.as_i64().map(Y::Int).unwrap_or_else(|| Y::Float(n.as_f64().unwrap())),
+        serde_json::Value::String(s) => Y::Str(s.clone()),
+        serde_json::Value::Array(a) => Y::Array(a.iter().map(json_to_y).collect()),
+        serde_json::Value::Object(m) => Y::Hash(m.iter().map(|(k, v)| (Y::Str(k.clone()), json_to_y(v))).collect()),
+    }
+}
+
 /// `JSON.parse(value.to_json)` on a deserialized `update_payload` value:
 /// symbol keys become strings and a repeated key keeps its first position
 /// with its last value.
 pub fn json_roundtrip(v: &Y) -> Result<Y, Fallback> {
-    Ok(match v {
-        Y::Nil | Y::Bool(_) | Y::Int(_) | Y::Str(_) => v.clone(),
-        Y::Float(f) if f.is_finite() => v.clone(),
-        Y::Symbol(s) => Y::Str(s.clone()),
-        Y::Array(a) => Y::Array(a.iter().map(json_roundtrip).collect::<Result<_, _>>()?),
-        Y::Hash(h) | Y::HashWithIndifferentAccess(h) => {
-            let mut out: Vec<(String, Y)> = Vec::new();
-            for (k, val) in h {
-                let key = match k {
-                    Y::Str(s) | Y::Symbol(s) => s.clone(),
-                    Y::Int(i) => i.to_string(),
-                    _ => return Err(Fallback("accept_update payload hash key type")),
-                };
-                store(&mut out, &key, json_roundtrip(val)?);
-            }
-            Y::Hash(out.into_iter().map(|(k, v)| (Y::Str(k), v)).collect())
-        }
-        _ => return Err(Fallback("accept_update payload value type")),
-    })
+    Ok(json_to_y(&crate::api::raised::yaml_as_json(v)?))
 }
 
-/// `Time.parse` of an ISO 8601 stamp with an explicit zone.
-fn parse_time(v: &Y) -> Result<Y, Fallback> {
-    let bad = Fallback("ims-lti timestamp Time.parse shape");
-    let Y::Str(s) = v else { return Err(bad) };
-    let b = s.as_bytes();
-    let num = |r: std::ops::Range<usize>| -> Option<u32> {
-        let part = s.get(r)?;
-        part.bytes().all(|c| c.is_ascii_digit()).then(|| part.parse().ok()).flatten()
+/// TimeJSONConverter uses Time.parse. Preserve the original offset for Psych.
+fn parse_time(v: &Y, now: NaiveDateTime) -> Result<Y, Fallback> {
+    let Y::Str(s) = v else {
+        return Err(Fallback::raised("TypeError", "no implicit conversion into String".into()));
     };
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
-        return Err(bad);
-    }
-    let (Some(year), Some(month), Some(day), Some(hour), Some(min), Some(sec)) =
-        (num(0..4), num(5..7), num(8..10), num(11..13), num(14..16), num(17..19))
-    else {
-        return Err(bad);
-    };
-    let mut rest = &s[19..];
-    let mut nsec = 0u32;
-    if let Some(frac) = rest.strip_prefix('.') {
-        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return Err(bad);
-        }
-        let mut padded: String = frac[..digits.min(9)].to_string();
-        while padded.len() < 9 {
-            padded.push('0');
-        }
-        nsec = padded.parse().expect("nine ASCII digits fit a u32");
-        rest = &frac[digits..];
-    }
-    let (utc, utc_offset) = if rest == "Z" {
-        (true, 0)
-    } else {
-        let rb = rest.as_bytes();
-        if rb.len() != 6 || !matches!(rb[0], b'+' | b'-') || rb[3] != b':' {
-            return Err(bad);
-        }
-        let (Some(oh), Some(om)) = (num(s.len() - 5..s.len() - 3), num(s.len() - 2..s.len())) else {
-            return Err(bad);
-        };
-        let off = (oh * 3600 + om * 60) as i32;
-        (false, if rb[0] == b'-' { -off } else { off })
-    };
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
-        return Err(bad);
-    }
+    let p = time_parse::date_parse(s)?;
+    let utc_offset = p.offset.map_or(0, |o| (o.num / o.den) as i32);
+    let utc = matches!(p.zone.as_deref(), Some("Z" | "UTC" | "UT" | "-00:00" | "-0000"));
+    let parsed = time_parse::zone_parse(&crate::routes::calendar::tz::CalTz::utc(), s, now)?
+        .and_then(|t| t.checked_add_signed(chrono::Duration::seconds(utc_offset.into())))
+        .ok_or_else(|| Fallback::raised("ArgumentError", format!("no time information in {s:?}")))?;
     Ok(Y::Time(Time {
-        year: year as i32,
-        month: month as u8,
-        day: day as u8,
-        hour: hour as u8,
-        min: min as u8,
-        sec: sec as u8,
-        nsec,
+        year: parsed.year(),
+        month: parsed.month() as u8,
+        day: parsed.day() as u8,
+        hour: parsed.hour() as u8,
+        min: parsed.minute() as u8,
+        sec: parsed.second() as u8,
+        nsec: parsed.nanosecond(),
         utc,
         utc_offset,
     }))
@@ -313,14 +281,20 @@ impl Obj {
     }
 
     /// `LTIModel#from_json` on a parsed JSON object.
-    pub fn from_json(class: &'static Class, json: &Y) -> Result<Obj, Fallback> {
+    pub fn from_json(class: &'static Class, json: &Y, now: NaiveDateTime) -> Result<Obj, Fallback> {
         let Y::Hash(pairs) = json else {
-            return Err(Fallback("ims-lti from_json on a non-object"));
+            return Err(missing(
+                if matches!(json, Y::Array(_)) {
+                    "tool_proxy_guid="
+                } else {
+                    "has_key?"
+                },
+                Some(json),
+            ));
         };
         let mut entries: Vec<(String, Y)> = Vec::with_capacity(pairs.len());
         for (k, v) in pairs {
-            let Y::Str(k) = k else { return Err(Fallback("ims-lti from_json key type")) };
-            entries.push((k.clone(), v.clone()));
+            entries.push((ruby_to_s(&yaml_to_json(k)), v.clone()));
         }
         // `change_json_keys_to_attrs!`
         for (name, kind) in class.attrs {
@@ -336,7 +310,7 @@ impl Obj {
         for (name, kind) in class.attrs {
             if let Kind::Time = kind {
                 if let Some((_, v)) = entries.iter().find(|(k, _)| k == name).filter(|(_, v)| truthy(v)) {
-                    times.push((*name, parse_time(v)?));
+                    times.push((*name, parse_time(v, now)?));
                 }
             }
         }
@@ -348,9 +322,8 @@ impl Obj {
                     let (_, v) = entries.remove(pos);
                     if truthy(&v) {
                         obj.vals[i] = Some(match &v {
-                            Y::Hash(_) => Val::One(Box::new(Obj::from_json(rc, &v)?)),
-                            Y::Array(items) => Val::Many(items.iter().map(|it| Obj::from_json(rc, it)).collect::<Result<_, _>>()?),
-                            _ => return Err(Fallback("ims-lti relation on a scalar")),
+                            Y::Array(items) => Val::Many(items.iter().map(|it| Obj::from_json(rc, it, now)).collect::<Result<_, _>>()?),
+                            _ => Val::One(Box::new(Obj::from_json(rc, &v, now)?)),
                         });
                     }
                 }
@@ -410,21 +383,17 @@ impl Obj {
         }
     }
 
-    /// A plain attribute that has to be a String (or nil).
-    pub fn string(&self, name: &str) -> Result<Option<&str>, Fallback> {
-        match self.raw(name) {
-            None => Ok(None),
-            Some(Y::Str(s)) => Ok(Some(s)),
-            Some(_) => Err(Fallback("ims-lti attribute not a String")),
-        }
+    /// Assign a plain attribute to an ActiveRecord string column.
+    pub fn string(&self, name: &str) -> Option<String> {
+        self.raw(name).and_then(|v| ar_string(&yaml_to_json(v)))
     }
 
     /// A relation called as a single model.
-    pub fn one(&self, name: &str) -> Result<Option<&Obj>, Fallback> {
+    pub fn one(&self, name: &str, method: &str) -> Result<Option<&Obj>, Fallback> {
         match self.get(name) {
             None => Ok(None),
             Some(Val::One(o)) => Ok(Some(o)),
-            Some(_) => Err(Fallback("ims-lti relation is an Array")),
+            Some(_) => Err(no_method(method, &json!([]))),
         }
     }
 
@@ -438,25 +407,24 @@ impl Obj {
     }
 
     /// `[*attribute]` for a plain attribute.
-    pub fn splat(&self, name: &str) -> Result<Vec<&Y>, Fallback> {
-        Ok(match self.raw(name) {
+    pub fn splat(&self, name: &str) -> Vec<Y> {
+        match self.raw(name) {
             None => Vec::new(),
-            Some(Y::Array(a)) => a.iter().collect(),
-            Some(Y::Hash(_) | Y::HashWithIndifferentAccess(_)) => return Err(Fallback("ims-lti splat of a Hash")),
-            Some(other) => vec![other],
-        })
+            Some(Y::Array(a)) => a.clone(),
+            Some(Y::Hash(h) | Y::HashWithIndifferentAccess(h)) => h.iter().map(|(k, v)| Y::Array(vec![k.clone(), v.clone()])).collect(),
+            Some(other) => vec![other.clone()],
+        }
     }
 
-    /// A required single-model relation (`nil.foo` raises).
-    pub fn need(&self, name: &str) -> Result<&Obj, Fallback> {
-        self.one(name)?.ok_or(Fallback("ims-lti missing relation"))
+    pub fn need(&self, name: &str, method: &str) -> Result<&Obj, Fallback> {
+        self.one(name, method)?.ok_or_else(|| missing(method, None))
     }
 
     /// `x.default_value` of a LocalizedName/Text relation (`x && ...`).
-    pub fn localized(&self, name: &str) -> Result<Option<&str>, Fallback> {
-        match self.one(name)? {
+    pub fn localized(&self, name: &str) -> Result<Option<String>, Fallback> {
+        match self.one(name, "default_value")? {
             None => Ok(None),
-            Some(o) => o.string("default_value"),
+            Some(o) => Ok(o.string("default_value")),
         }
     }
 }
@@ -473,23 +441,7 @@ pub fn val_json(v: &Val) -> Y {
 /// `create_json(obj)` / ActiveSupport `as_json` of an `as_json` result:
 /// symbols become strings.
 pub fn support_json(v: &Y) -> Result<Y, Fallback> {
-    Ok(match v {
-        Y::Symbol(s) => Y::Str(s.clone()),
-        Y::Array(a) => Y::Array(a.iter().map(support_json).collect::<Result<_, _>>()?),
-        Y::Hash(h) => {
-            let mut out: Vec<(String, Y)> = Vec::new();
-            for (k, val) in h {
-                let key = match k {
-                    Y::Str(s) | Y::Symbol(s) => s.clone(),
-                    _ => return Err(Fallback("as_json hash key type")),
-                };
-                store(&mut out, &key, support_json(val)?);
-            }
-            Y::Hash(out.into_iter().map(|(k, v)| (Y::Str(k), v)).collect())
-        }
-        Y::Nil | Y::Bool(_) | Y::Int(_) | Y::Float(_) | Y::Str(_) => v.clone(),
-        _ => return Err(Fallback("as_json value type")),
-    })
+    json_roundtrip(v)
 }
 
 /// Ruby `String#strip`.
@@ -508,7 +460,7 @@ pub fn present(v: Option<&Y>) -> bool {
     }
 }
 
-fn has_str(list: &[&Y], s: &str) -> bool {
+fn has_str(list: &[Y], s: &str) -> bool {
     list.iter().any(|v| matches!(v, Y::Str(x) if x == s))
 }
 
@@ -519,7 +471,7 @@ fn filled(v: Option<&Y>) -> Result<bool, Fallback> {
         Some(Y::Str(s)) => !s.is_empty(),
         Some(Y::Array(a)) => !a.is_empty(),
         Some(Y::Hash(h)) => !h.is_empty(),
-        Some(_) => return Err(Fallback("ims-lti secret without empty?")),
+        Some(_) => return Err(missing("empty?", v)),
     })
 }
 
@@ -531,105 +483,196 @@ const TCP_SECURITY_PROFILES: [(&str, &[&str]); 4] = [
     ("lti_jwt_message_security", &["HS256"]),
 ];
 
-/// Whether `Lti::ToolProxyValidator#validate!` raises
-/// `InvalidToolProxyError`. `capabilities` and `services` (service id and
-/// actions) are what the consumer profile offers.
-pub fn invalid_tool_proxy(tp: &Obj, capabilities: &[String], services: &[(String, Vec<String>)]) -> Result<bool, Fallback> {
+/// IMS::LTI::Services::ToolProxyValidator#errors. Re-registration renders this
+/// whole object. Canvas's installation validator selects only some of its keys.
+pub fn validation_errors(tp: &Obj, capabilities: &[String], services: &[(String, Vec<String>)]) -> Result<Value, Fallback> {
     let offered = |v: &Y| matches!(v, Y::Str(s) if capabilities.contains(s));
-    let enabled = tp.splat("enabled_capability")?;
-    let contract = tp.need("security_contract")?;
-    let profile = tp.need("tool_profile")?;
-    let mut invalid = false;
-
-    // `invalid_security_contract`
-    let split = has_str(&enabled, "Security.splitSecret");
+    let bad_caps = |model: &Obj| {
+        model
+            .splat("enabled_capability")
+            .iter()
+            .filter(|c| !offered(c))
+            .map(yaml_to_json)
+            .collect::<Vec<_>>()
+    };
+    let attr = |obj: &Obj, name: &str| yaml_to_json(obj.raw(name).unwrap_or(&Y::Nil));
+    let mut errors = json!({});
+    let contract = tp.need("security_contract", "shared_secret")?;
+    let split = has_str(&tp.splat("enabled_capability"), "Security.splitSecret");
     let shared = filled(contract.raw("shared_secret"))?;
     let half = filled(contract.raw("tp_half_shared_secret"))?;
-    invalid |= if split { !half || shared } else { !shared || half };
+    if !(if split { half } else { shared }) {
+        errors["invalid_security_contract"]["missing_secret"] = json!(if split { "tp_half_shared_secret" } else { "shared_secret" });
+    }
+    if if split { shared } else { half } {
+        errors["invalid_security_contract"]["invalid_secret_type"] = json!(if split { "shared_secret" } else { "tp_half_shared_secret" });
+    }
+    let caps = bad_caps(tp);
+    if !caps.is_empty() {
+        errors["invalid_capabilities"] = json!(caps);
+    }
 
-    // `invalid_capabilities`
-    invalid |= enabled.iter().any(|c| !offered(c));
-
-    // `invalid_message_handlers`; the Canvas wrapper raises NoMethodError
-    // on a report without resource handler messages
-    let bad_handlers = |handlers: &[&Obj]| -> Result<(bool, bool), Fallback> {
-        let mut bad_types = false;
-        let mut bad_mhs = false;
-        for mh in handlers {
-            bad_types |= !mh.raw("message_type").is_some_and(offered);
-            bad_mhs |= mh.splat("enabled_capability")?.iter().any(|c| !offered(c));
+    let profile = tp.need("tool_profile", "resource_handlers")?;
+    let messages = |handler: &Obj| {
+        let mut types = Vec::new();
+        let mut messages = Vec::new();
+        for mh in handler.many("message") {
+            let mt = attr(mh, "message_type");
+            if !mh.raw("message_type").is_some_and(offered) {
+                types.push(mt.clone());
+            }
+            let caps = bad_caps(mh);
+            let mut params = Vec::new();
             for p in mh.many("parameter") {
                 let fixed = match p.raw("fixed") {
                     None => false,
                     Some(Y::Str(s)) => !strip(s).is_empty(),
                     Some(_) => true,
                 };
-                bad_mhs |= !fixed && !p.raw("variable").is_some_and(offered);
+                if !fixed && !p.raw("variable").is_some_and(offered) {
+                    params.push(json!({"name":attr(p,"name"), "variable":attr(p,"variable")}));
+                }
+            }
+            if !caps.is_empty() || !params.is_empty() {
+                let mut msg = json!({"message_type":mt});
+                if !caps.is_empty() {
+                    msg["invalid_capabilities"] = json!(caps);
+                }
+                if !params.is_empty() {
+                    msg["invalid_parameters"] = json!(params);
+                }
+                messages.push(msg);
             }
         }
-        Ok((bad_types, bad_mhs))
+        let mut result = serde_json::Map::new();
+        if !messages.is_empty() {
+            result.insert("messages".into(), json!(messages));
+        }
+        if !types.is_empty() {
+            result.insert("invalid_message_types".into(), json!(types));
+        }
+        result
     };
-    let mut rh_report = false;
+    let mut resources = Vec::new();
     for rh in profile.many("resource_handler") {
-        let (types, mhs) = bad_handlers(&rh.many("message"))?;
-        if types || mhs {
-            rh.need("resource_type")?;
-            if !mhs {
-                return Err(Fallback("Lti::ToolProxyValidator resource handler without messages"));
-            }
-            rh_report = true;
+        let msgs = messages(rh);
+        if !msgs.is_empty() {
+            let mut entry = serde_json::Map::new();
+            entry.insert("code".into(), attr(rh.need("resource_type", "code")?, "code"));
+            entry.extend(msgs);
+            resources.push(Value::Object(entry));
         }
     }
-    let (types, mhs) = bad_handlers(&profile.many("message"))?;
-    if (types || mhs) && !rh_report {
-        return Err(Fallback("Lti::ToolProxyValidator singleton message handler errors"));
+    if !resources.is_empty() {
+        errors["invalid_message_handlers"]["resource_handlers"] = json!(resources);
     }
-    invalid |= rh_report;
+    let single = messages(profile);
+    if !single.is_empty() {
+        errors["invalid_message_handlers"]["singleton_message_handlers"] = Value::Object(single);
+    }
 
-    // `invalid_services`
-    let mut used: Vec<(String, Vec<&Y>)> = Vec::new();
+    let mut used = serde_json::Map::new();
     for s in contract.many("tool_service").into_iter().chain(contract.many("end_user_service")) {
-        let service = s.string("service")?.ok_or(Fallback("ims-lti service nil"))?;
-        let mut parts: Vec<&str> = service.split('#').collect();
-        while parts.last() == Some(&"") {
-            parts.pop();
-        }
-        let id = strip(parts.last().ok_or(Fallback("ims-lti blank service"))?).to_string();
-        let actions = s.splat("action")?;
-        match used.iter_mut().find(|(k, _)| *k == id) {
-            Some(slot) => slot.1 = actions,
-            None => used.push((id, actions)),
-        }
+        let Some(Y::Str(service)) = s.raw("service") else {
+            return Err(missing("split", s.raw("service")));
+        };
+        let id = service.rsplit('#').find(|v| !v.is_empty()).ok_or_else(|| missing("strip", None))?;
+        used.insert(strip(id).to_string(), yaml_to_json(&Y::Array(s.splat("action"))));
     }
-    for (id, actions) in &used {
-        let Some((_, offered_actions)) = services.iter().find(|(sid, _)| sid == id) else {
-            invalid = true;
+    for (id, actions) in used {
+        let Some((_, allowed)) = services.iter().find(|(sid, _)| *sid == id) else {
+            errors["invalid_services"][&id] = actions;
             continue;
         };
-        if actions.is_empty() {
-            return Err(Fallback("ims-lti normalize_strings with no actions"));
+        let Some((first, rest)) = actions.as_array().and_then(|a| a.split_first()) else {
+            return Err(Fallback::raised(
+                "ArgumentError",
+                "wrong number of arguments (given 0, expected 1+)".into(),
+            ));
+        };
+        // normalize_strings(string, *strings) pushes the first argument last.
+        let mut bad = Vec::new();
+        for action in rest.iter().chain(std::iter::once(first)) {
+            let a = action.as_str().ok_or_else(|| no_method("upcase", action))?;
+            let normalized = strip(a).to_uppercase();
+            if !allowed.iter().any(|s| strip(s).to_uppercase() == normalized) {
+                bad.push(normalized);
+            }
         }
-        let norm_offered: Vec<String> = offered_actions.iter().map(|a| strip(&a.to_uppercase()).to_string()).collect();
-        for a in actions {
-            let Y::Str(a) = a else { return Err(Fallback("ims-lti non-string action")) };
-            invalid |= !norm_offered.contains(&strip(&a.to_uppercase()).to_string());
+        if !bad.is_empty() {
+            errors["invalid_services"][&id] = json!(bad);
         }
     }
 
-    // `invalid_security_profiles` and `restricted_security_profile_errors`
-    let mut restricted = false;
+    let mut profiles = Vec::new();
     for sp in profile.many("security_profile") {
-        let name = sp.raw("security_profile_name");
-        restricted |= matches!(name, Some(Y::Str(n)) if n == "oauth2_access_token_ws_security" || n == "lti_jwt_ws_security");
-        match TCP_SECURITY_PROFILES.iter().find(|(n, _)| matches!(name, Some(Y::Str(x)) if x == n)) {
-            None => invalid = true,
+        let name = attr(sp, "security_profile_name");
+        match TCP_SECURITY_PROFILES.iter().find(|(n, _)| name == *n) {
+            None => profiles.push(json!({"name":name})),
             Some((_, algs)) => {
-                invalid |= sp.splat("digest_algorithm")?.iter().any(|a| !matches!(a, Y::Str(x) if algs.contains(&x.as_str())));
+                let bad = sp
+                    .splat("digest_algorithm")
+                    .iter()
+                    .filter(|a| !matches!(a, Y::Str(x) if algs.contains(&x.as_str())))
+                    .map(yaml_to_json)
+                    .collect::<Vec<_>>();
+                if !bad.is_empty() {
+                    profiles.push(json!({"name":name,"algorithms":bad}));
+                }
             }
         }
     }
-    invalid |= restricted && !split;
-    Ok(invalid)
+    if !profiles.is_empty() {
+        errors["invalid_security_profiles"] = json!(profiles);
+    }
+    Ok(errors)
+}
+
+/// Lti::ToolProxyValidator#validate! only checks capabilities on messages.
+pub fn install_error(tp: &Obj, errors: &Value) -> Result<Option<Value>, Fallback> {
+    let mut messages = Vec::new();
+    let mut details = json!({});
+    if let Some(handlers) = errors.get("invalid_message_handlers") {
+        let mut invalid = Vec::new();
+        for rh in handlers["resource_handlers"].as_array().ok_or_else(|| missing("map", None))? {
+            for msg in rh["messages"].as_array().ok_or_else(|| missing("map", None))? {
+                if let Some(caps) = msg["invalid_capabilities"].as_array() {
+                    invalid.extend(caps.iter().cloned());
+                } else if let Some(params) = msg["invalid_parameters"].as_array() {
+                    invalid.extend(params.iter().map(|v| v["variable"].clone()));
+                }
+            }
+        }
+        details["invalid_capabilities"] = json!(invalid);
+        messages.push("Invalid Capabilities");
+    }
+    if let Some(map) = errors["invalid_services"].as_object() {
+        details["invalid_services"] = Value::Array(map.iter().map(|(id, acts)| json!({"id":id,"actions":acts})).collect());
+        messages.push("Invalid Services");
+    }
+    if let Some(map) = errors["invalid_security_contract"].as_object() {
+        details["invalid_security_contract"] = Value::Array(map.values().cloned().collect());
+        messages.push("Invalid SecurityContract");
+    }
+    if let Some(profiles) = errors.get("invalid_security_profiles") {
+        details["invalid_security_profiles"] = profiles.clone();
+        messages.push("Invalid SecurityProfiles");
+    }
+    if tp.need("tool_profile","security_profiles")?.many("security_profile").iter().any(|sp|
+        matches!(sp.raw("security_profile_name"), Some(Y::Str(n)) if n == "oauth2_access_token_ws_security" || n == "lti_jwt_ws_security"))
+        && !has_str(&tp.splat("enabled_capability"), "Security.splitSecret") {
+        details["restricted_security_profiles"]=json!(["Security.splitSecret is required"]);
+        messages.push("Restricted SecurityProfiles");
+    }
+    if messages.is_empty() || deprecated_split_secret(tp)? {
+        return Ok(None);
+    }
+    // The Ruby method pops the last item but discards the result of String#+.
+    if messages.len() > 1 {
+        messages.pop();
+    }
+    details["error"] = json!(messages.join(", "));
+    Ok(Some(details))
 }
 
 /// `ToolProxyService#deprecated_split_secret?`
@@ -641,9 +684,10 @@ pub fn deprecated_split_secret(tp: &Obj) -> Result<bool, Fallback> {
     let includes = match caps {
         Some(Y::Array(a)) => a.iter().any(|v| matches!(v, Y::Str(s) if s == "OAuth.splitSecret")),
         Some(Y::Str(s)) => s.contains("OAuth.splitSecret"),
-        _ => return Err(Fallback("deprecated_split_secret? include? shape")),
+        Some(Y::Hash(h)) => h.iter().any(|(k, _)| matches!(k, Y::Str(s) if s=="OAuth.splitSecret")),
+        _ => return Err(missing("include?", caps)),
     };
-    Ok(includes && present(tp.need("security_contract")?.raw("tp_half_shared_secret")))
+    Ok(includes && present(tp.need("security_contract", "tp_half_shared_secret")?.raw("tp_half_shared_secret")))
 }
 
 /// `ToolProfile#base_message_url`
@@ -651,27 +695,34 @@ pub fn base_message_url(profile: &Obj) -> Result<String, Fallback> {
     let choices = match profile.get("base_url_choice") {
         None => return Ok(String::new()),
         Some(Val::Many(os)) => os,
-        Some(_) => return Err(Fallback("base_url_choice not an Array")),
+        Some(_) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'find' for an instance of IMS::LTI::Models::BaseURLChoice".into(),
+            ));
+        }
     };
     for choice in choices {
-        let applies = match choice.one("selector")? {
+        let applies = match choice.one("selector", "applies_to")? {
             None => true,
             Some(sel) => match sel.raw("applies_to") {
                 None => false,
                 Some(Y::Array(a)) => a.iter().any(|v| matches!(v, Y::Str(s) if s == "MessageHandler")),
                 Some(Y::Str(s)) => s.contains("MessageHandler"),
-                Some(_) => return Err(Fallback("applies_to shape")),
+                Some(Y::Bool(false)) => false,
+                Some(Y::Hash(h)) => h.iter().any(|(k, _)| matches!(k, Y::Str(s) if s=="MessageHandler")),
+                Some(v) => return Err(missing("include?", Some(v))),
             },
         };
         if !applies {
             continue;
         }
-        let url = match (choice.raw("secure_base_url"), choice.raw("default_base_url")) {
-            (Some(Y::Bool(false)) | None, Some(Y::Bool(false)) | None) => String::new(),
-            (Some(Y::Str(s)), _) => s.clone(),
-            (Some(Y::Bool(false)) | None, Some(Y::Str(s))) => s.clone(),
-            _ => return Err(Fallback("base url not a String")),
-        };
+        let url = ["secure_base_url", "default_base_url"]
+            .iter()
+            .filter_map(|key| choice.raw(key))
+            .find(|v| truthy(v))
+            .map(|v| ruby_to_s(&yaml_to_json(v)))
+            .unwrap_or_default();
         if !url.is_empty() {
             return Ok(url);
         }
@@ -683,21 +734,10 @@ pub fn base_message_url(profile: &Obj) -> Result<String, Fallback> {
 mod tests {
     use super::*;
 
-    fn json_to_y(v: &serde_json::Value) -> Y {
-        match v {
-            serde_json::Value::Null => Y::Nil,
-            serde_json::Value::Bool(b) => Y::Bool(*b),
-            serde_json::Value::Number(n) => n.as_i64().map(Y::Int).unwrap_or_else(|| Y::Float(n.as_f64().unwrap())),
-            serde_json::Value::String(s) => Y::Str(s.clone()),
-            serde_json::Value::Array(a) => Y::Array(a.iter().map(json_to_y).collect()),
-            serde_json::Value::Object(m) => Y::Hash(m.iter().map(|(k, v)| (Y::Str(k.clone()), json_to_y(v))).collect()),
-        }
-    }
-
     fn fixture() -> Obj {
         let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../spec/fixtures/lti/tool_proxy.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        Obj::from_json(&TOOL_PROXY, &json_to_y(&v)).unwrap()
+        Obj::from_json(&TOOL_PROXY, &json_to_y(&v), NaiveDateTime::default()).unwrap()
     }
 
     fn keys(v: &Y) -> Vec<String> {
@@ -750,7 +790,7 @@ mod tests {
             (Y::Str("zzz".into()), Y::Int(1)),
             (Y::Str("ext_a".into()), Y::Nil),
         ]);
-        let o = Obj::from_json(&RESOURCE_TYPE, &input).unwrap();
+        let o = Obj::from_json(&RESOURCE_TYPE, &input, NaiveDateTime::default()).unwrap();
         assert_eq!(keys(&o.as_json()), [":ext_a", ":zzz", "code"]);
     }
 
@@ -768,13 +808,62 @@ mod tests {
     }
 
     #[test]
+    fn validation_distinguishes_install_from_reregistration() {
+        let mut tp = fixture();
+        tp.set_raw("enabled_capability", Y::Array(vec![Y::Str("unknown".into())]));
+        let caps = super::super::default_tcp_capabilities();
+        let services = super::super::offered_actions("https://canvas.test/tcp");
+        let errors = validation_errors(&tp, &caps, &services).unwrap();
+        assert_eq!(errors, json!({"invalid_capabilities":["unknown"]}));
+        assert_eq!(install_error(&tp, &errors).unwrap(), None);
+    }
+
+    #[test]
+    fn invalid_service_actions_and_profiles_are_grouped() {
+        let data = json!({
+            "security_contract":{"shared_secret":"abc","tool_service":[
+                {"service":"tcp#example","action":["get"," put ","posts"]},
+                {"service":"tcp#unknown","action":"GET"}
+            ]},
+            "tool_profile":{"security_profile":[
+                {"security_profile_name":"lti_jwt_message_security","digest_algorithm":["HS256","MD5"]},
+                {"security_profile_name":"unknown"}
+            ]}
+        });
+        let tp = Obj::from_json(&TOOL_PROXY, &json_to_y(&data), NaiveDateTime::default()).unwrap();
+        let errors = validation_errors(&tp, &[], &[("example".into(), vec!["GET".into()])]).unwrap();
+        assert_eq!(errors["invalid_services"], json!({"example":["PUT","POSTS"],"unknown":["GET"]}));
+        assert_eq!(
+            errors["invalid_security_profiles"],
+            json!([
+                {"name":"lti_jwt_message_security","algorithms":["MD5"]},{"name":"unknown"}
+            ])
+        );
+        assert_eq!(install_error(&tp, &errors).unwrap().unwrap()["error"], "Invalid Services");
+    }
+
+    #[test]
+    fn timestamp_preserves_fraction_and_original_offset() {
+        let v = parse_time(&Y::Str("2012-04-05T09:08:16.123456789-04:00".into()), NaiveDateTime::default()).unwrap();
+        let Y::Time(t) = v else { panic!("expected Time") };
+        assert_eq!((t.hour, t.min, t.sec, t.nsec, t.utc_offset), (9, 8, 16, 123456789, -14400));
+        assert!(!t.utc);
+    }
+
+    #[test]
     fn fixture_validates_against_default_profile() {
         let tp = fixture();
         let caps: Vec<String> = ["basic-lti-launch-request"].iter().map(|s| s.to_string()).collect();
-        let services = vec![("ToolProxy.collection".to_string(), vec!["POST".to_string()]), ("ToolProxy.item".to_string(), vec!["GET".to_string()])];
-        assert!(!invalid_tool_proxy(&tp, &caps, &services).unwrap());
-        assert_eq!(base_message_url(tp.need("tool_profile").unwrap()).unwrap(), "https://acme.example.com/");
+        let services = vec![
+            ("ToolProxy.collection".to_string(), vec!["POST".to_string()]),
+            ("ToolProxy.item".to_string(), vec!["GET".to_string()]),
+        ];
+        assert!(validation_errors(&tp, &caps, &services).unwrap().as_object().unwrap().is_empty());
+        assert_eq!(
+            base_message_url(tp.need("tool_profile", "resource_handlers").unwrap()).unwrap(),
+            "https://acme.example.com/"
+        );
         let missing = vec![("ToolProxy.collection".to_string(), vec!["POST".to_string()])];
-        assert!(invalid_tool_proxy(&tp, &caps, &missing).unwrap());
+        assert!(validation_errors(&tp, &caps, &missing).unwrap().get("invalid_services").is_some());
     }
 }

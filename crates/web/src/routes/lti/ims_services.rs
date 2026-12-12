@@ -31,15 +31,13 @@ use super::crypto::{
     verify_jwt_hmac, verify_oauth_request,
 };
 use super::settings::yaml_to_json;
-use super::{ContextKind, Env, Outcome, path_id, require_user};
+use super::{ContextKind, Env, Outcome, gates::require_login, path_id};
 use crate::api::{self, ApiError, Encoding, Fallback, Page, Params};
 use crate::ctx::Clock;
 use crate::{AppState, canvas_http, proxy};
 use canvas_db::tool_proxy_update as tpu;
 
 mod ims_model;
-
-const MAX_BODY: usize = 1 << 20;
 
 /// Request context for LTI service routes (`skip_before_action :load_user, :require_user, :verify_authenticity_token`).
 #[allow(dead_code)]
@@ -57,6 +55,7 @@ pub struct ServiceCall {
     pub origin: String,
     pub full_url: String,
     pub authorization: Option<String>,
+    pub confirm_url: Option<String>,
     pub content_type: Option<String>,
     pub raw_body: Vec<u8>,
     pub params: Params,
@@ -103,11 +102,8 @@ impl ServiceCall {
     }
 
     pub fn local_id(&self, raw: &str, shard: i64) -> Result<i64, Fallback> {
-        let id = GlobalId::parse(raw).ok_or(Fallback("lti service non-numeric id"))?;
-        if id.shard() != 0 && id.shard() != shard {
-            return Err(Fallback("lti service cross-shard id"));
-        }
-        Ok(id.local())
+        let id = GlobalId(crate::api::find::find_id(raw)?.unwrap_or_default());
+        Ok(if id.shard() == 0 || id.shard() == shard { id.local() } else { id.0 })
     }
 }
 
@@ -144,20 +140,20 @@ where
     Fut: Future<Output = Outcome>,
 {
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
-        return proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
+    // LTI signed requests use the original bytes, including large JSON
+    // documents. A failed body read cannot be retried with an empty body.
+    let Ok(bytes) = to_bytes(body, usize::MAX).await else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
-    let call = match build_service_call(&app, &parts, bytes.to_vec()) {
-        Ok(c) => c,
-        Err(Fallback(why)) => return proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
-    };
+    let call = build_service_call(&app, &parts, bytes.to_vec());
     if let Some(rc) = &call.request_context {
         rc.store_request_meta(parts.method.as_str(), parts.uri.path());
     }
     let (domain_root, now) = (call.domain_root_account_id, call.clock.now().naive_utc());
     match handler(call).await {
         Ok(res) => res,
-        Err(Fallback(why)) => {
+        Err(err) => {
+            let why = err.0;
             // a token isn't `@current_user`: the ErrorReport names only the domain root account
             if why == Fallback::RAISED.0 {
                 let root = match domain_root {
@@ -173,7 +169,7 @@ where
     }
 }
 
-fn build_service_call(app: &AppState, parts: &Parts, raw_body: Vec<u8>) -> Result<ServiceCall, Fallback> {
+fn build_service_call(app: &AppState, parts: &Parts, raw_body: Vec<u8>) -> ServiceCall {
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     let clock = if app.test_mode {
         match h("x-canvas-test-now").and_then(|v| DateTime::parse_from_rfc3339(v).ok()) {
@@ -227,7 +223,7 @@ fn build_service_call(app: &AppState, parts: &Parts, raw_body: Vec<u8>) -> Resul
         }
     }
 
-    Ok(ServiceCall {
+    ServiceCall {
         pool: app.db.default_pool().clone(),
         app: app.clone(),
         clock,
@@ -240,6 +236,7 @@ fn build_service_call(app: &AppState, parts: &Parts, raw_body: Vec<u8>) -> Resul
         host,
         origin,
         full_url,
+        confirm_url: h("vnd-ims-confirm-url").map(str::to_string),
         authorization: h("authorization").map(str::to_string),
         content_type,
         raw_body,
@@ -247,7 +244,7 @@ fn build_service_call(app: &AppState, parts: &Parts, raw_body: Vec<u8>) -> Resul
         domain_root_account_id,
         request_id: parts.extensions.get::<crate::page_view::Slot>().map(|s| s.request_id()),
         request_context: parts.extensions.get::<crate::request_context::RequestContext>().cloned(),
-    })
+    }
 }
 
 // ============================================================================
@@ -307,12 +304,10 @@ pub async fn validate_lti2_bearer(
 /// Parse `ToolProxy#raw_data` (Psych YAML or JSON) into `serde_json::Value`.
 pub fn parse_raw_data(raw: &str) -> Result<Value, Fallback> {
     let trimmed = raw.trim();
-    if trimmed.starts_with('{') {
-        serde_json::from_str(trimmed).map_err(|_| Fallback("unparseable tool_proxy JSON raw_data"))
-    } else {
-        let val = crate::api::raised::yaml(trimmed)?;
-        Ok(yaml_to_json(&val))
+    if let Ok(v) = serde_json::from_str(trimmed) {
+        return Ok(v);
     }
+    crate::api::raised::yaml_as_json(&crate::api::raised::yaml(trimmed)?)
 }
 
 /// `Lti::IMS::AccessTokenHelper#validate_services!`.
@@ -383,6 +378,52 @@ pub async fn ims_authorize(
     req: Request,
 ) -> Response {
     serve_lti_service(app, req, move |call| ims_authorize_action(call, account_id)).await
+}
+
+struct RegistrationRequest {
+    password: String,
+    url: Option<String>,
+}
+
+fn registration_request(call: &ServiceCall, shard: i64, account: i64, key: &str) -> Option<RegistrationRequest> {
+    if call.app.test_mode {
+        return None;
+    } // Rails.cache is a NullStore.
+    let gid = if account >= IDS_PER_SHARD {
+        account
+    } else {
+        shard * IDS_PER_SHARD + account
+    };
+    let key = format!("rails80:lti_registration_request/Account/{gid}/{key}");
+    let entry = RedisClient::connect()?.get_bytes(&key)?;
+    decode_registration_request(&entry, call.now().timestamp())
+}
+
+/// RedisCacheStore format 7.0 is a compression marker and a Marshal
+/// [value, expires_at] pair. Registration requests have a one-hour TTL.
+/// Decode the Hash with the shared Marshal reader (which has no Float type).
+fn decode_registration_request(entry: &[u8], now: i64) -> Option<RegistrationRequest> {
+    use canvas_core::marshal::{self, Value as M};
+    let body = entry.strip_prefix(b"\x00\x04\x08[\x07")?;
+    let expiry = body.iter().rposition(|&c| c == b'f')?;
+    let length = body.get(expiry + 1)?.checked_sub(5)? as usize;
+    let timestamp = body.get(expiry + 2..)?;
+    if length != timestamp.len() || std::str::from_utf8(timestamp).ok()?.parse::<f64>().ok()? <= now as f64 {
+        return None;
+    }
+    let M::Hash(data) = marshal::decode(&[b"\x04\x08".as_slice(), &body[..expiry]].concat()).ok()? else {
+        return None;
+    };
+    let field = |name: &str| {
+        data.entries.iter().find_map(|(key, value)| match (key, value) {
+            (M::Symbol(k), M::Str(v)) if k == name => String::from_utf8(v.bytes.clone()).ok(),
+            _ => None,
+        })
+    };
+    Some(RegistrationRequest {
+        password: field("reg_password")?,
+        url: field("registration_url"),
+    })
 }
 
 async fn ims_authorize_action(call: ServiceCall, raw_account_id: String) -> Outcome {
@@ -487,12 +528,9 @@ async fn ims_authorize_action(call: ServiceCall, raw_account_id: String) -> Outc
     }
 
     if secret.is_none() {
-        // `RegistrationRequestService.retrieve_registration_password` reads
-        // `Rails.cache`, a `:null_store` in the test environment, so no reg
-        // password is ever found: `SecretNotFound`.
-        if !call.app.test_mode {
-            return Err(Fallback("ims/authorize reg_key cache lookup"));
-        }
+        secret = registration_request(&call, shard, acc_id, &raw_sub).map(|request| request.password);
+    }
+    if secret.is_none() {
         return invalid_grant(
             "Lti::OAuth2::AuthorizationValidator::SecretNotFound",
             "either the tool proxy or developer key were not found",
@@ -670,7 +708,21 @@ async fn plagiarism_assignment_show_action(call: ServiceCall, raw_id: String) ->
         // `AssignmentOverrideApplicator.assignment_overridden_for(assignment, user)`
         if db::assignment_has_overrides(&call.pool, assignment.id).await? {
             match db::adhoc_overridden_due_at(&call.pool, assignment.id, u.id).await? {
-                Err(()) => return Err(Fallback("plagiarism assignment overrides")),
+                Err(()) => {
+                    // Section, group and module overrides need the whole
+                    // EffectiveDueDates precedence calculation.
+                    let site = crate::site_admin::account_at(&call.app, call.now_naive()).await?;
+                    let deprioritize = service_flag(&call, site.id, "deprioritize_section_overrides_for_nonactive_enrollments").await?;
+                    let rows = canvas_db::modules_rows::effective_due_date_rows(
+                        &call.pool,
+                        assignment.context_id,
+                        &[assignment.id],
+                        &[u.id],
+                        deprioritize,
+                    )
+                    .await?;
+                    overridden_due_at = rows.first().map(|row| row.due_at);
+                }
                 Ok(Some(due)) => overridden_due_at = Some(due),
                 Ok(None) => {}
             }
@@ -947,6 +999,21 @@ async fn tcp_show_action(
     tcp_render(call, shard, "accounts", account.id, root_account, tcp_id_param).await
 }
 
+async fn service_flag(call: &ServiceCall, root: i64, flag: &str) -> Result<bool, Fallback> {
+    let site_admin = canvas_db::accounts::special(&call.pool, "site_admin").await?.map(|a| a.id);
+    let flag_env = FlagEnv {
+        pool: &call.pool,
+        registry: &call.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: call.domain_root_account_id.or(Some(root)),
+        local: call.app.test_mode,
+    };
+    let Ok(target) = Target::account(&flag_env, root).await else {
+        return Ok(false);
+    };
+    Ok(flag_env.feature_enabled(&target, flag).await.unwrap_or(false))
+}
+
 async fn tcp_render(
     call: ServiceCall,
     shard: i64,
@@ -1042,20 +1109,8 @@ async fn tcp_render(
         }
     }
 
-    let site_admin = canvas_db::accounts::special(&call.pool, "site_admin")
-        .await?
-        .map(|a| a.id);
-    let flag_env = FlagEnv {
-        pool: &call.pool,
-        registry: &call.app.flags,
-        site_admin_id: site_admin,
-        domain_root_account_id: call.domain_root_account_id.or(Some(root_account.id)),
-        local: call.app.test_mode,
-    };
-    if let Ok(target) = Target::account(&flag_env, root_account.id).await {
-        if flag_env.feature_enabled(&target, "lti2_rereg").await.unwrap_or(false) {
-            capabilities.push("ToolProxyUpdateRequest".into());
-        }
+    if service_flag(&call, root_account.id, "lti2_rereg").await? {
+        capabilities.push("ToolProxyUpdateRequest".into());
     }
 
     let profile_guid = matched_tcp
@@ -1464,24 +1519,23 @@ async fn ims_tool_proxy_re_reg_action(call: ServiceCall, raw_account_id: String)
         },
         raw => call.local_id(raw, shard)?,
     };
-    if db::find_account(&call.pool, acc_id)
+    let Some(account) = db::find_account(&call.pool, acc_id)
         .await?
         .filter(|a| a.workflow_state != "deleted")
-        .is_none()
-    {
+    else {
         return Ok(call.error(ApiError::NotFound));
-    }
+    };
 
-    // Authenticate via Bearer OAuth2 or OAuth 1.0a; refuse unauthorized requests directly in Rust!
+    // Both authentication schemes resolve the existing proxy by guid.
     let Some(auth_hdr) = call.authorization.as_deref() else {
         return Ok(call.json(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })));
     };
-    if auth_hdr.starts_with("Bearer ") {
+    let Some(url) = call.confirm_url.as_ref() else {
+        return create_tool_proxy(&call, account, shard, auth_hdr).await;
+    };
+    let tp = if auth_hdr.starts_with("Bearer ") {
         match validate_lti2_bearer(&call, &["ToolProxy.collection", "ToolProxy.item"]).await? {
-            Ok(a) if a.tool_proxy.is_some() => {
-                // Valid authenticated re_reg payload processing uses IMS::LTI::Services::ToolProxyValidator
-                return Err(Fallback("ims/tool_proxy authenticated re_reg"));
-            }
+            Ok(Lti2Auth { tool_proxy: Some(tp), .. }) => tp,
             _ => {
                 return Ok(call.json(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })));
             }
@@ -1503,7 +1557,7 @@ async fn ims_tool_proxy_re_reg_action(call: ServiceCall, raw_account_id: String)
             call.now().timestamp(),
             true,
         ) {
-            Ok(_) => return Err(Fallback("ims/tool_proxy authenticated re_reg")),
+            Ok(_) => tp,
             Err(OAuthVerifyError::InvalidHeader)
             | Err(OAuthVerifyError::UnsupportedMethod)
             | Err(OAuthVerifyError::InvalidBodyHash)
@@ -1515,6 +1569,256 @@ async fn ims_tool_proxy_re_reg_action(call: ServiceCall, raw_account_id: String)
         }
     } else {
         return Ok(call.json(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })));
+    };
+    let body = String::from_utf8_lossy(&call.raw_body);
+    let payload = match serde_json::from_str::<Value>(&body) {
+        Ok(v) => v,
+        Err(_) => match canvas_core::cookie::rack_unescape(&body.replace('+', "%2B")).and_then(|s| serde_json::from_str(&s).ok()) {
+            Some(v) => v,
+            None => return Ok(call.json(StatusCode::BAD_REQUEST, json!({"error":"Invalid request"}))),
+        },
+    };
+    let data = ims_model::json_to_y(&payload);
+    let model = ims_model::Obj::from_json(&ims_model::TOOL_PROXY, &data, call.now_naive())?;
+    let tcp_url = format!("{}/api/lti/accounts/{acc_id}/tool_consumer_profile", call.origin);
+    if !matches!(model.raw("tool_consumer_profile"), Some(yaml::Value::Str(s)) if s == &tcp_url) {
+        let mut response = (StatusCode::BAD_REQUEST, "Tool Consumer Profile @id doesn't match the Tool Proxy").into_response();
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        return Ok(response);
+    }
+    let mut capabilities = default_tcp_capabilities();
+    if service_flag(&call, account.resolved_root_id(), "lti2_rereg").await? {
+        capabilities.push("ToolProxyUpdateRequest".into());
+    }
+    let mut errors = ims_model::validation_errors(&model, &capabilities, &offered_actions(&tcp_url))?;
+    if errors.as_object().is_some_and(|obj| !obj.is_empty()) {
+        errors["error"] = json!("Invalid Tool Proxy");
+        return Ok(call.json(StatusCode::BAD_REQUEST, errors));
+    }
+    use yaml::Value as Y;
+    let raw = parse_raw_data(&tp.raw_data)?;
+    let mut response = json!({"@context":"http://purl.imsglobal.org/ctx/lti/v2/ToolProxyId","@type":"ToolProxy","@id":raw["@id"],"tool_proxy_guid":tp.guid});
+    // The gem tries URI-unescaping when parsing a model. The controller
+    // parses the original bytes again for the pending update.
+    if serde_json::from_str::<Value>(&body).is_err() {
+        return Ok(call.json(StatusCode::BAD_REQUEST, json!({"error":"Invalid request"})));
+    }
+    let mut pending = vec![
+        (Y::Symbol("acknowledgement_url".into()), Y::Str(url.clone())),
+        (Y::Symbol("payload".into()), data),
+    ];
+    if let Some(half) = split_secret(&model, None)?.map(|(tc, _)| tc) {
+        response["tc_half_shared_secret"] = json!(half);
+        pending.push((Y::Symbol("tc_half_shared_secret".into()), Y::Str(half)));
+    }
+    let subscription = manage_subscription(
+        &call.pool,
+        call.app.test_mode,
+        &tp,
+        &tp.workflow_state,
+        &raw,
+        call.now().timestamp(),
+    )
+    .await?
+    .map_err(subscription_error)?;
+    tpu::save_pending_update(
+        &call.pool,
+        tp.id,
+        &yaml::encode(&Y::Hash(pending)),
+        subscription.as_deref(),
+        call.now_naive(),
+    )
+    .await
+    .map_err(crate::api::raised::db_err)?;
+    Ok(call.json_ct(
+        StatusCode::CREATED,
+        response,
+        "application/vnd.ims.lti.v2.toolproxy.id+json; charset=utf-8",
+    ))
+}
+
+/// Without VND-IMS-CONFIRM-URL this same POST installs a new, disabled
+/// proxy. Both auth schemes require a live RegistrationRequestService entry.
+async fn create_tool_proxy(call: &ServiceCall, account: db::AccountRow, shard: i64, auth: &str) -> Outcome {
+    let unauthorized = || call.json(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
+    let (guid, registration, dk) = if auth.starts_with("Bearer ") {
+        let Ok(validated) = validate_lti2_bearer(call, &["ToolProxy.collection", "ToolProxy.item"]).await? else {
+            return Ok(unauthorized());
+        };
+        let Some(guid) = validated.token.reg_key else {
+            return Ok(unauthorized());
+        };
+        let Some(registration) = registration_request(call, shard, account.id, &guid) else {
+            return Ok(unauthorized());
+        };
+        (guid, registration, validated.dev_key.map(|k| k.id))
+    } else {
+        let Some(parsed) = crypto::parse_oauth_header(auth) else {
+            return Ok(unauthorized());
+        };
+        let Some(registration) = registration_request(call, shard, account.id, &parsed.consumer_key) else {
+            return Ok(unauthorized());
+        };
+        if verify_oauth_request(
+            &call.method,
+            &call.full_url,
+            auth,
+            call.content_type.as_deref(),
+            &call.raw_body,
+            &registration.password,
+            call.now().timestamp(),
+            true,
+        )
+        .is_err()
+        {
+            return Ok(unauthorized());
+        }
+        (parsed.consumer_key, registration, None)
+    };
+    let body = super::reg_services::parse_json(&call.raw_body).map_err(|msg| Fallback::raised("JSON::ParserError", msg))?;
+    let mut model = ims_model::Obj::from_json(&ims_model::TOOL_PROXY, &ims_model::json_to_y(&body), call.now_naive())?;
+    model.set_raw("tool_proxy_guid", yaml::Value::Str(guid.clone()));
+    let mut caps = default_tcp_capabilities();
+    if service_flag(call, account.resolved_root_id(), "lti2_rereg").await? {
+        caps.push("ToolProxyUpdateRequest".into());
+    }
+    if let Some(details) = install_error(&model, &caps)? {
+        return Ok(call.json(StatusCode::BAD_REQUEST, details));
+    }
+    let ctx = ContextKind::Account(account);
+    let mut response =
+        json!({"@context":"http://purl.imsglobal.org/ctx/lti/v2/ToolProxyId","@type":"ToolProxy","@id":null,"tool_proxy_guid":guid});
+    let half = split_secret(&model, None)?.map(|(tc, _)| {
+        response["tc_half_shared_secret"] = json!(tc);
+        yaml::Value::Str(tc)
+    });
+    let target = tpu::Installation::New {
+        guid: guid.clone(),
+        registration_url: registration.url,
+    };
+    let Some(update) = tool_proxy_update_plan(&call.pool, call.now_naive(), &model, target, dk, &ctx, half.as_ref()).await? else {
+        return Ok(call.json(StatusCode::BAD_REQUEST, json!({"error":"Developer key mismatch"})));
+    };
+    if tpu::guid_taken(&call.pool, &guid, 0).await? {
+        return Ok(call.json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"errors":[{"field":"guid","message":"has already been taken","error_code":"taken"}]}),
+        ));
+    }
+    let mut tx = tpu::ToolProxyUpdateTx::begin(&call.pool).await?;
+    let id = match tx.apply(&update).await.map_err(api::raised::db_err)? {
+        Ok(id) => id,
+        Err(blank) => {
+            tx.rollback().await?;
+            return Ok(call.json(StatusCode::UNPROCESSABLE_ENTITY, blank_fields(blank)));
+        }
+    };
+    save_custom(&mut tx, id, &model, update.now).await?;
+    tx.commit().await.map_err(Fallback::after_write)?;
+    Ok(call.json_ct(
+        StatusCode::CREATED,
+        response,
+        "application/vnd.ims.lti.v2.toolproxy.id+json; charset=utf-8",
+    ))
+}
+
+fn blank_fields(fields: Vec<&'static str>) -> Value {
+    super::reg_services::Invalid(fields.into_iter().map(|k| (k, "can't be blank".into(), "blank".into())).collect()).to_hash()
+}
+
+fn install_error(model: &ims_model::Obj, capabilities: &[String]) -> Result<Option<Value>, Fallback> {
+    let tcp_url = match model.raw("tool_consumer_profile") {
+        None => {
+            return Err(Fallback::raised(
+                "URI::InvalidURIError",
+                "bad URI (is not URI?): nil caused by undefined method 'to_str' for nil".into(),
+            ));
+        }
+        Some(yaml::Value::Str(s)) if crate::ruby_uri::valid_reference(s) => s,
+        Some(yaml::Value::Str(s)) => return Err(Fallback::raised("URI::InvalidURIError", format!("bad URI (is not URI?): {s:?}"))),
+        Some(v) => return Err(super::reg_services::no_method("match", &yaml_to_json(v))),
+    };
+    let errors = ims_model::validation_errors(model, capabilities, &offered_actions(tcp_url))?;
+    ims_model::install_error(model, &errors)
+}
+
+async fn save_custom(tx: &mut tpu::ToolProxyUpdateTx, id: i64, model: &ims_model::Obj, now: NaiveDateTime) -> Result<(), Fallback> {
+    if let Some(custom) = model.raw("custom").filter(|c| ims_model::present(Some(c))) {
+        let found = tx.first_tool_setting(id).await?;
+        let merged = merged_custom(found.as_ref().and_then(|f| f.1.as_deref()), custom)?;
+        match (found, merged) {
+            (None, Some(text)) => tx.create_tool_setting(id, &text, now).await?,
+            (Some((setting_id, _)), Some(text)) => tx.update_tool_setting_custom(setting_id, &text, now).await?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn offered_actions(tcp_url: &str) -> Vec<(String, Vec<String>)> {
+    default_tcp_services(tcp_url, "", "accounts", 0)
+        .iter()
+        .map(|s| {
+            let id = s["@id"]
+                .as_str()
+                .unwrap_or_default()
+                .rsplit('#')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let actions = s["action"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            (id, actions)
+        })
+        .collect()
+}
+
+/// ToolProxyService#create_secret generates the consumer half once, when the
+/// pending update is created. Acceptance reuses the saved half.
+fn split_secret(model: &ims_model::Obj, tc_half: Option<&yaml::Value>) -> Result<Option<(String, String)>, Fallback> {
+    use yaml::Value as Y;
+    let tp_half = model
+        .need("security_contract", "tp_half_shared_secret")?
+        .raw("tp_half_shared_secret");
+    let split = model
+        .splat("enabled_capability")
+        .iter()
+        .any(|c| matches!(c,Y::Str(s) if s=="OAuth.splitSecret" || s=="Security.splitSecret"));
+    if !split || !ims_model::present(tp_half) {
+        return Ok(None);
+    }
+    let tc = match tc_half {
+        None | Some(Y::Nil | Y::Bool(false)) => crypto::random_hex(64),
+        Some(Y::Str(s)) => s.clone(),
+        Some(v) => return Err(super::reg_services::no_method("+", &yaml_to_json(v))),
+    };
+    let Some(Y::Str(half)) = tp_half else {
+        return Err(Fallback::raised(
+            "TypeError",
+            format!("no implicit conversion of {} into String", ruby_class(tp_half)),
+        ));
+    };
+    Ok(Some((tc, half.clone())))
+}
+
+fn ruby_class(v: Option<&yaml::Value>) -> &'static str {
+    match v {
+        Some(yaml::Value::Bool(true)) => "TrueClass",
+        Some(yaml::Value::Bool(false)) => "FalseClass",
+        Some(yaml::Value::Int(_)) => "Integer",
+        Some(yaml::Value::Float(_)) => "Float",
+        Some(yaml::Value::Array(_)) => "Array",
+        Some(yaml::Value::Hash(_)) => "Hash",
+        Some(yaml::Value::Str(_)) => "String",
+        _ => "NilClass",
     }
 }
 
@@ -1528,7 +1832,7 @@ pub async fn account_tool_proxy_update(
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_login(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
@@ -1548,7 +1852,7 @@ pub async fn course_tool_proxy_update(
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_login(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
@@ -1572,7 +1876,7 @@ pub async fn account_tool_proxy_destroy(
     req: Request,
 ) -> Response {
     api::serve(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_login(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
@@ -1591,7 +1895,7 @@ pub async fn course_tool_proxy_destroy(
     req: Request,
 ) -> Response {
     api::serve(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_login(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
@@ -1620,48 +1924,195 @@ async fn tool_proxy_set_state(
     if !e.grants_context(&ctx, "update").await? {
         return e.render(ApiError::Unauthorized);
     }
-    // Plagiarism live-event subscriptions make external HTTP calls; fall back when present.
     let raw = parse_raw_data(&tp.raw_data)?;
-    let is_plagiarism = raw
-        .get("enabled_capability")
-        .and_then(Value::as_array)
-        .is_some_and(|a| {
-            a.iter()
-                .any(|v| v.as_str() == Some("Canvas.placements.similarityDetection"))
-        });
-    if tp.subscription_id.is_some() || (workflow_state == "active" && is_plagiarism) {
-        return Err(Fallback("tool_proxy plagiarism subscription HTTP"));
+    let nav = if !e.call.ctx.app.test_mode && db::tool_proxy_has_nav_placements(e.pool, tp.id).await? {
+        let root = e.call.ctx.domain_root_account.id;
+        canvas_db::lti_reg_rows::account_updated_at(e.pool, root)
+            .await?
+            .map(|ts| (root, ts))
+    } else {
+        None
+    };
+    let subscription = match manage_subscription(
+        e.pool,
+        e.call.ctx.app.test_mode,
+        &tp,
+        workflow_state,
+        &raw,
+        e.call.ctx.clock.now().timestamp(),
+    )
+    .await?
+    {
+        Ok(id) => id,
+        Err(message) => {
+            return Ok(e.call.enc.render(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"status":"error","errors":[{"message":message}]}),
+            ));
+        }
+    };
+    db::update_tool_proxy_workflow_state(e.pool, tp.id, workflow_state, subscription.as_deref(), e.call.ctx.clock.now_naive())
+        .await
+        .map_err(Fallback::after_write)?;
+    if let Some((root, ts)) = nav {
+        super::reg_services::invalidate_navigation_cache(false, e.shard, root, ts);
     }
-    // `Lti::NavigationCache#invalidate_cache_key` deletes a `Rails.cache` key:
-    // a no-op under the test environment's `:null_store`.
-    if !e.call.ctx.app.test_mode && db::tool_proxy_has_nav_placements(e.pool, tp.id).await? {
-        return Err(Fallback("tool_proxy navigation cache invalidation"));
-    }
-    db::update_tool_proxy_workflow_state(e.pool, tp.id, workflow_state, e.call.ctx.clock.now_naive())
-        .await?;
     Ok(e.call.json(json!({ "status": "success" })))
+}
+
+/// ToolProxy#manage_subscription. A service-level rejection is rescued only
+/// by #update. Transport and signing failures propagate to the API reporter.
+async fn manage_subscription(
+    pool: &PgPool,
+    test_mode: bool,
+    tp: &ToolProxyRow,
+    state: &str,
+    raw: &Value,
+    now: i64,
+) -> Result<Result<Option<String>, &'static str>, Fallback> {
+    let subscription = tp.subscription_id.as_deref().filter(|s| !s.trim().is_empty());
+    let unchanged = || Ok(Ok(tp.subscription_id.clone()));
+    if subscription.is_some() == (state == "active") {
+        return unchanged();
+    }
+    let service = crate::dynamic_settings::find(Some("live-events-subscription-service"));
+    if subscription.is_none() {
+        let key = "Canvas.placements.similarityDetection";
+        let required = match &raw["enabled_capability"] {
+            Value::Null => false,
+            Value::Array(a) => a.iter().any(|v| v == key),
+            Value::Object(h) => h.contains_key(key),
+            Value::String(s) => s.contains(key),
+            v => return Err(super::reg_services::no_method("include?", v)),
+        };
+        if !required {
+            return unchanged();
+        }
+        if service
+            .get_failsafe(Some(pool), test_mode, "disabled")
+            .await
+            .is_some_and(|s| s == "true")
+        {
+            return Ok(Ok(None));
+        }
+    }
+    let Some(host) = service
+        .get_failsafe(Some(pool), test_mode, "app-host")
+        .await
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(if subscription.is_some() {
+            Ok(None)
+        } else {
+            Err("Live events subscriptions service is not configured")
+        });
+    };
+    // The subscription JWT identifies the owning developer key and root.
+    let developer_key = tp.developer_key_id.ok_or_else(|| Fallback::nil_method("global_id"))?;
+    let root = if tp.context_type == "Course" {
+        db::find_course(pool, tp.context_id).await?.map(|c| c.root_account_id)
+    } else {
+        db::find_account(pool, tp.context_id).await?.map(|a| a.resolved_root_id())
+    }
+    .ok_or_else(|| Fallback::nil_method("global_root_account_id"))?;
+    let uuid = db::account_uuid(pool, root).await?.ok_or_else(|| Fallback::nil_method("uuid"))?;
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let global = |id: i64| if id >= IDS_PER_SHARD { id } else { shard * IDS_PER_SHARD + id };
+    let claims = json!({
+        "iss":"Canvas","aud":["Instructure"],"exp":now+3600,"nbf":now-30,"iat":now,"jti":crypto::random_uuid_v4(),
+        "sub":format!("ltiToolProxy:{}",tp.guid),"DeveloperKey":global(developer_key).to_string(),
+        "RootAccountId":global(root).to_string(),"RootAccountUUID":uuid,
+    });
+    let jwk = crate::dynamic_settings::find(Some("services-jwt"))
+        .tree("store")
+        .get_failsafe(Some(pool), test_mode, "jwk-present.json")
+        .await;
+    let token = match jwk.filter(|s| !s.trim().is_empty()) {
+        None => crypto::sign_jwt_hs256(&claims, crate::security_yml::signing_key()?),
+        Some(text) => {
+            let key = super::reg_services::parse_json(text.as_bytes()).map_err(|s| Fallback::raised("JSON::ParserError", s))?;
+            key.as_object()
+                .and_then(|k| crypto::sign_jwt_rs256_jwk(&claims, k))
+                .ok_or_else(|| Fallback::raised("JSON::JWS::UnexpectedAlgorithm", "Unexpected algorithm".into()))?
+        }
+    };
+    let auth = format!("Bearer {token}");
+    let mut headers = vec![("Authorization", auth.as_str())];
+    let base = format!("{host}/api/subscriptions");
+    let endpoint = submission_endpoint(raw);
+    let (method, url, body) = if let Some(id) = subscription {
+        ("DELETE", format!("{base}/{id}"), Vec::new())
+    } else {
+        headers.push(("Content-Type", "application/json"));
+        let body = subscription_body(&uuid, &tp.guid, endpoint);
+        ("POST", base, body.to_string().into_bytes())
+    };
+    let request = canvas_http::send_with_headers(method, &url, &headers, &body, std::time::Duration::from_secs(10));
+    let response = canvas_http::timeout_protection(pool, "live-events-subscription-service-session", test_mode, request)
+        .await?
+        .ok_or_else(|| Fallback::raised("Timeout::Error", "execution expired".into()))?
+        .map_err(|err| http_error(&err, &url))?;
+    if subscription.is_some() {
+        return Ok(Ok(None));
+    }
+    if response.status != 200 {
+        return Ok(Err(match endpoint {
+            None => "Plagiarism review tool is missing submission event service",
+            Some(v) if v.as_str().is_none_or(|s| s.trim().is_empty()) => {
+                "Plagiarism review tool submission event service is missing endpoint"
+            }
+            _ => "Plagiarism review tool live event subscription error",
+        }));
+    }
+    let value = super::reg_services::parse_json(&response.body).map_err(|msg| Fallback::raised("JSON::ParserError", msg))?;
+    Ok(Ok(super::reg_services::ar_string(&value["Id"])))
+}
+
+fn submission_endpoint(raw: &Value) -> Option<&Value> {
+    let services = raw["tool_profile"]["service_offered"].as_array()?;
+    services
+        .iter()
+        .find(|s| {
+            s["@id"].as_str().is_some_and(|id| id.contains("vnd.Canvas.SubmissionEvent"))
+                && match &s["action"] {
+                    Value::String(a) => a.contains("POST"),
+                    Value::Array(a) => a.iter().any(|v| v == "POST"),
+                    _ => false,
+                }
+        })
+        .map(|s| &s["endpoint"])
+}
+
+fn subscription_body(uuid: &str, guid: &str, endpoint: Option<&Value>) -> Value {
+    const EVENTS: [&str; 5] = [
+        "submission_created",
+        "plagiarism_resubmit",
+        "submission_updated",
+        "assignment_updated",
+        "assignment_created",
+    ];
+    json!({"SystemEventTypes":EVENTS,"UserEventTypes":EVENTS,"ContextType":"root_account","ContextId":uuid,
+           "Format":"live-event","TransportType":"https","TransportMetadata":{"Url":endpoint},"AssociatedIntegrationId":guid})
+}
+
+fn subscription_error(message: &'static str) -> Fallback {
+    Fallback::raised("Lti::PlagiarismSubscriptionsHelper::PlagiarismSubscriptionError", message.into())
 }
 
 /// Check and store a nonce in Redis byte-compatibly with Rails' `Lti::Security.check_and_store_nonce`.
 /// Uses Rails' `ActiveSupport::Cache::RedisCacheStore` key (`rails80:{cache_key}` on the default shard)
 /// and Marshal 4.8 entry value so Rails and Rust share the exact same nonce store.
-/// If Redis is unavailable or errors, fails closed via `Err(Fallback)` rather than accepting.
-pub fn check_and_store_nonce_redis(
-    cache_key: &str,
-    timestamp: i64,
-    nonce_age: i64,
-    now_secs: i64,
-) -> Result<bool, Fallback> {
+/// If Redis is unavailable or errors, the cache write did not succeed.
+pub fn check_and_store_nonce_redis(cache_key: &str, timestamp: i64, nonce_age: i64, now_secs: i64) -> Result<bool, Fallback> {
     let allowed_future_skew = 60;
     if timestamp <= now_secs - nonce_age || timestamp > now_secs + allowed_future_skew {
         return Ok(false);
     }
-    let mut r = RedisClient::connect().ok_or(Fallback("redis unavailable for lti nonce"))?;
+    let Some(mut r) = RedisClient::connect() else { return Ok(false) };
     let key = format!("rails80:{cache_key}");
     let ttl = (nonce_age + allowed_future_skew).max(1);
     let val = crypto::encode_rails_cache_ok_entry((now_secs + ttl) as f64);
-    r.set_nx_ex(&key, &val, ttl)
-        .ok_or(Fallback("redis error storing lti nonce"))
+    Ok(r.set_nx_ex(&key, &val, ttl).unwrap_or(false))
 }
 
 /// `PUT /api/v1/accounts/:account_id/tool_proxies/:tool_proxy_id/update`
@@ -1671,9 +2122,8 @@ pub async fn account_tool_proxy_accept_update(
     Path((account_id, tool_proxy_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let snap = parts_snapshot(&req);
     api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_login(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
@@ -1681,7 +2131,7 @@ pub async fn account_tool_proxy_accept_update(
         let Some(acc) = e.find_account(path_id(&account_id)?).await? else {
             return e.render(ApiError::NotFound);
         };
-        accept_update(&e, &snap, ContextKind::Account(acc), tpid).await
+        accept_update(&e, ContextKind::Account(acc), tpid).await
     })
     .await
 }
@@ -1692,9 +2142,8 @@ pub async fn course_tool_proxy_accept_update(
     Path((course_id, tool_proxy_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let snap = parts_snapshot(&req);
     api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_login(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
@@ -1706,7 +2155,7 @@ pub async fn course_tool_proxy_accept_update(
         if c.workflow_state == "deleted" {
             return e.render(ApiError::NotFound);
         }
-        accept_update(&e, &snap, ContextKind::Course(c), tpid).await
+        accept_update(&e, ContextKind::Course(c), tpid).await
     })
     .await
 }
@@ -1724,7 +2173,7 @@ pub(crate) fn parts_snapshot(req: &Request) -> Parts {
     parts
 }
 
-async fn accept_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64) -> Outcome {
+async fn accept_update(e: &Env<'_>, ctx: ContextKind, tpid: i64) -> Outcome {
     let Some(tp) = db::find_tool_proxy_by_id(e.pool, tpid).await? else {
         return e.render(ApiError::NotFound);
     };
@@ -1741,143 +2190,146 @@ async fn accept_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64) 
         None => return Ok(raw(StatusCode::FAILED_DEPENDENCY, r#"{"status": "Failed"}"#)),
         Some(text) => crate::api::raised::yaml(text)?,
     };
-    if payload.as_hash().is_none_or(|h| h.is_empty()) {
+    if !ims_model::present(Some(&payload)) {
         return Ok(raw(StatusCode::FAILED_DEPENDENCY, r#"{"status": "Failed"}"#));
     }
-    // `update_payload[:payload]`: a symbol key on a plain Hash
-    let json = match &payload {
-        yaml::Value::Hash(h) => h.iter().find_map(|(key, val)| matches!(key, yaml::Value::Symbol(s) if s == "payload").then_some(val)),
-        _ => None,
-    };
-    let Some(json) = json else {
-        return Err(Fallback("accept_update payload key"));
-    };
-    // `ToolProxy.new.from_json(json)`, then `tp.tool_proxy_guid = guid`
-    if !matches!(json, yaml::Value::Hash(_) | yaml::Value::HashWithIndifferentAccess(_)) {
-        return Err(Fallback("accept_update non-hash payload"));
-    }
-    let mut model = ims_model::Obj::from_json(&ims_model::TOOL_PROXY, &ims_model::json_roundtrip(json)?)?;
+    let json = pending_field(&payload, "payload")?.unwrap_or(&yaml::Value::Nil);
+    let mut model = ims_model::Obj::from_json(
+        &ims_model::TOOL_PROXY,
+        &ims_model::json_roundtrip(json)?,
+        e.call.ctx.clock.now_naive(),
+    )?;
     model.set_raw("tool_proxy_guid", yaml::Value::Str(tp.guid.clone()));
-    // a payload without a `tool_consumer_profile` URL reaches
-    // `URI.parse(nil)` in `ToolConsumerProfileCreator.new`, before any write
-    let tcp_url = match model.raw("tool_consumer_profile") {
-        None => {
-            // `Canvas::Errors` appends the cause
-            return tool_proxy_raise(
-                e,
-                parts,
-                &ctx,
-                "accept_update",
-                "URI::InvalidURIError",
-                "bad URI (is not URI?): nil caused by undefined method 'to_str' for nil",
-            )
-            .await;
-        }
-        Some(yaml::Value::Str(s)) if uri_parses(s) => s.clone(),
-        Some(_) => return Err(Fallback("accept_update tool_consumer_profile URI.parse shape")),
-    };
-    let sym = |name: &str| match &payload {
-        yaml::Value::Hash(h) => h.iter().find_map(|(k, v)| matches!(k, yaml::Value::Symbol(s) if s == name).then_some(v)),
-        _ => None,
-    };
-    let test_mode = e.call.ctx.app.test_mode;
-    // `CanvasHttp.put(ack_url)` must not raise before it sends
-    let ack_url = match sym("acknowledgement_url") {
-        Some(yaml::Value::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => return Err(Fallback("accept_update acknowledgement_url shape")),
-    };
-    if !canvas_http::plain_absolute_url(&ack_url) || canvas_http::circuit_tripped(&ack_url, test_mode) {
-        return Err(Fallback("accept_update acknowledgement_url URI.parse shape or tripped breaker"));
-    }
-
-    // `Lti::ToolConsumerProfileCreator#create` + `Lti::ToolProxyValidator#validate!`
     let mut capabilities = default_tcp_capabilities();
     if e.account_flag(ctx.root_account_id(), "lti2_rereg").await? {
         capabilities.push("ToolProxyUpdateRequest".into());
     }
-    let services: Vec<(String, Vec<String>)> = default_tcp_services(&tcp_url, "", "accounts", 0)
-        .iter()
-        .map(|s| {
-            let id = s["@id"].as_str().unwrap_or_default();
-            let id = id.rsplit('#').next().unwrap_or_default().trim().to_string();
-            let actions = s["action"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-            (id, actions)
-        })
-        .collect();
-    if ims_model::invalid_tool_proxy(&model, &capabilities, &services)? && !ims_model::deprecated_split_secret(&model)? {
-        return Err(Fallback("accept_update Lti::Errors::InvalidToolProxyError"));
+    if let Some(details) = install_error(&model, &capabilities)? {
+        return Err(Fallback::raised(
+            "Lti::Errors::InvalidToolProxyError",
+            details["error"].as_str().unwrap_or_default().to_string(),
+        ));
     }
+    let ack = pending_field(&payload, "acknowledgement_url")?;
+    let Some(update) = tool_proxy_update_plan(
+        e.pool,
+        e.call.ctx.clock.now_naive(),
+        &model,
+        tpu::Installation::Existing(tp.id),
+        None,
+        &ctx,
+        pending_field(&payload, "tc_half_shared_secret")?,
+    )
+    .await?
+    else {
+        return Err(Fallback::raised(
+            "Lti::Errors::InvalidToolProxyError",
+            "Developer key mismatch".into(),
+        ));
+    };
+    let mut tx = tpu::ToolProxyUpdateTx::begin(e.pool).await?;
+    let result: Result<(bool, Response), Fallback> = async {
+        if let Err(blank) = tx.apply(&update).await.map_err(api::raised::db_err)? {
+            return Ok((
+                false,
+                e.call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, blank_fields(blank))),
+            ));
+        }
+        let mut installed = tp.clone();
+        installed.developer_key_id = None;
+        installed.context_id = ctx.id();
+        installed.context_type = ctx.db_type().to_string();
+        let subscription = manage_subscription(
+            e.pool,
+            e.call.ctx.app.test_mode,
+            &installed,
+            &installed.workflow_state,
+            &yaml_to_json(&model.as_json()),
+            e.call.ctx.clock.now().timestamp(),
+        )
+        .await?
+        .map_err(subscription_error)?;
+        if subscription != tp.subscription_id {
+            tx.set_subscription(tp.id, subscription.as_deref())
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+        save_custom(&mut tx, tp.id, &model, update.now).await?;
+        let status = acknowledge("PUT", ack, e.call.ctx.app.test_mode)
+            .await
+            .map_err(api::raised::before_write)?;
+        if status == 200 {
+            Ok((true, raw(StatusCode::OK, r#"{"status": "Success"}"#)))
+        } else {
+            Ok((false, raw(StatusCode::FAILED_DEPENDENCY, r#"{"status": "Failed"}"#)))
+        }
+    }
+    .await;
+    match result {
+        Ok((true, response)) => {
+            tx.commit().await?;
+            Ok(response)
+        }
+        other => {
+            tx.rollback().await?;
+            other.map(|(_, response)| response)
+        }
+    }
+}
 
-    let update = tool_proxy_update_plan(e, &model, &tp, &ctx, sym("tc_half_shared_secret")).await?;
-    // `create_or_update_tool_settings`
-    let custom = model.raw("custom").filter(|c| ims_model::present(Some(c)));
-    let setting = match custom {
-        None => None,
-        Some(custom) => {
-            let found = tpu::first_tool_setting(e.pool, tp.id).await?;
-            let merged = merged_custom(found.as_ref().and_then(|f| f.1.as_deref()), custom)?;
-            Some((found, merged))
+fn pending_field<'a>(payload: &'a yaml::Value, name: &str) -> Result<Option<&'a yaml::Value>, Fallback> {
+    use yaml::Value as Y;
+    match payload {
+        Y::Hash(h) => Ok(h.iter().find_map(|(k, v)| matches!(k,Y::Symbol(s) if s==name).then_some(v))),
+        Y::HashWithIndifferentAccess(h) => Ok(h.iter().find_map(|(k, v)| matches!(k,Y::Str(s) if s==name).then_some(v))),
+        Y::Int(_) | Y::Str(_) | Y::Array(_) => Err(Fallback::raised(
+            "TypeError",
+            "no implicit conversion of Symbol into Integer".into(),
+        )),
+        v => Err(super::reg_services::no_method("[]", &yaml_to_json(v))),
+    }
+}
+
+async fn acknowledge(method: &'static str, ack: Option<&yaml::Value>, test_mode: bool) -> Result<u16, crate::after_write::RubyError> {
+    use crate::after_write::RubyError;
+    let value = match ack {
+        None | Some(yaml::Value::Nil) => "",
+        Some(yaml::Value::Str(s)) => s,
+        Some(v) => {
+            return Err(RubyError {
+                class: "NoMethodError",
+                message: format!("undefined method 'strip' for {}", super::schema::receiver(&yaml_to_json(v))),
+            });
         }
     };
-
-    let mut tx = tpu::ToolProxyUpdateTx::begin(e.pool).await?;
-    tx.apply(&update).await?;
-    if let Some((found, merged)) = &setting {
-        if tx.first_tool_setting(tp.id).await? != *found {
-            return Err(Fallback("accept_update tool setting changed mid-request"));
-        }
-        match (found, merged) {
-            (None, Some(text)) => tx.create_tool_setting(tp.id, text, update.now).await?,
-            (Some((id, _)), Some(text)) => tx.update_tool_setting_custom(*id, text, update.now).await?,
-            _ => {}
-        }
-    }
-    match canvas_http::request("PUT", &ack_url, 3, test_mode).await {
-        Ok(res) if res.status == 200 => {
-            tx.commit().await?;
-            Ok(raw(StatusCode::OK, r#"{"status": "Success"}"#))
-        }
-        Ok(_) => {
-            tx.rollback().await?;
-            Ok(raw(StatusCode::FAILED_DEPENDENCY, r#"{"status": "Failed"}"#))
-        }
-        Err(err) => {
-            tx.rollback().await?;
-            let host = canvas_http::host(&ack_url).unwrap_or_default();
-            let (class, message) = ruby_http_error(&err, &host, &ack_url);
-            tool_proxy_raise(e, parts, &ctx, "accept_update", class, &message).await
-        }
-    }
+    let url = crate::ruby_uri::http_url(value).map_err(|(class, message)| RubyError { class, message })?;
+    canvas_http::request(method, &url, 3, test_mode)
+        .await
+        .map(|r| r.status)
+        .map_err(|err| {
+            let (class, message) = ruby_http_error(&err, &canvas_http::host(&url).unwrap_or_default(), &url);
+            RubyError { class, message }
+        })
 }
 
-/// Whether `URI.parse` takes `url` (RFC 3986 characters, valid escapes, one fragment).
-fn uri_parses(url: &str) -> bool {
-    let b = url.as_bytes();
-    b.iter().all(|c| c.is_ascii_alphanumeric() || b"-._~:/?#@!$&'()*+,;=%".contains(c))
-        && b.iter().filter(|c| **c == b'#').count() <= 1
-        && b.iter().enumerate().all(|(i, c)| *c != b'%' || (b.len() > i + 2 && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit()))
-}
-
-/// A `varchar(255)` value `save!` accepts: present (when required) and short enough.
-fn column(v: Option<&str>, required: bool) -> Result<Option<String>, Fallback> {
-    match v {
-        Some(s) if s.chars().count() > 255 => Err(Fallback("accept_update value over 255 characters")),
-        Some(s) if required && s.trim().is_empty() => Err(Fallback("accept_update blank required value")),
-        None if required => Err(Fallback("accept_update missing required value")),
-        _ => Ok(v.map(str::to_string)),
-    }
+pub(super) fn http_error(err: &canvas_http::HttpError, url: &str) -> Fallback {
+    let host = canvas_http::host(url).unwrap_or_default();
+    let (class, message) = ruby_http_error(err, &host, url);
+    Fallback::raised(class, message)
 }
 
 /// `ToolSetting#custom.merge(tp.custom)` as YAML; `None` when unchanged.
 fn merged_custom(existing: Option<&str>, custom: &yaml::Value) -> Result<Option<String>, Fallback> {
-    let yaml::Value::Hash(add) = custom else {
-        return Err(Fallback("accept_update custom not a Hash"));
+    let old = match existing.map(crate::api::raised::yaml).transpose()? {
+        None | Some(yaml::Value::Nil | yaml::Value::Bool(false)) => yaml::Value::Hash(Vec::new()),
+        Some(v @ yaml::Value::Hash(_)) => v,
+        Some(v) => return Err(super::reg_services::no_method("merge", &yaml_to_json(&v))),
     };
-    let old = match existing.map(yaml::decode) {
-        None => yaml::Value::Hash(Vec::new()),
-        Some(Ok(yaml::Value::Nil)) => yaml::Value::Hash(Vec::new()),
-        Some(Ok(v @ yaml::Value::Hash(_))) => v,
-        Some(_) => return Err(Fallback("accept_update tool setting custom shape")),
+    let yaml::Value::Hash(add) = custom else {
+        return Err(Fallback::raised(
+            "TypeError",
+            format!("no implicit conversion of {} into Hash", ruby_class(Some(custom))),
+        ));
     };
     let yaml::Value::Hash(mut merged) = old.clone() else { unreachable!() };
     for (k, v) in add {
@@ -1893,31 +2345,33 @@ fn merged_custom(existing: Option<&str>, custom: &yaml::Value) -> Result<Option<
 /// `create_product_family`, `create_tool_proxy` and `process_resources` as
 /// the rows they write, checked against every validation that would raise.
 async fn tool_proxy_update_plan(
-    e: &Env<'_>,
+    pool: &PgPool,
+    now: NaiveDateTime,
     model: &ims_model::Obj,
-    tp: &ToolProxyRow,
+    installation: tpu::Installation,
+    developer_key_id: Option<i64>,
     ctx: &ContextKind,
     tc_half: Option<&yaml::Value>,
-) -> Result<tpu::ToolProxyUpdate, Fallback> {
-    use ims_model::present;
+) -> Result<Option<tpu::ToolProxyUpdate>, Fallback> {
     use yaml::Value as Y;
-    let profile = model.need("tool_profile")?;
-    let info = profile.need("product_instance")?.need("product_info")?;
-    let pf = info.need("product_family")?;
-    let vendor = pf.need("vendor")?;
-    let vendor_code = column(vendor.string("code")?, true)?.unwrap_or_default();
-    let product_code = column(pf.string("code")?, true)?.unwrap_or_default();
-    // `developer_key_mismatch?` with no developer key
-    if tpu::vendor_has_developer_keys(e.pool, &vendor_code).await? {
-        return Err(Fallback("accept_update Developer key mismatch"));
+    let profile = model.need("tool_profile", "resource_handlers")?;
+    let info = profile
+        .need("product_instance", "product_info")?
+        .need("product_info", "product_family")?;
+    let pf = info.need("product_family", "vendor")?;
+    let vendor = pf.need("vendor", "code")?;
+    let vendor_code = vendor.string("code").unwrap_or_default();
+    let product_code = pf.string("code").unwrap_or_default();
+    if !vendor_code.trim().is_empty() && !tpu::vendor_matches(pool, &vendor_code, developer_key_id).await? {
+        return Ok(None);
     }
-    let existing_family = tpu::find_product_family(e.pool, &vendor_code, &product_code).await?;
     let family = tpu::FamilySpec {
-        vendor_name: column(vendor.localized("vendor_name")?, existing_family.is_none())?,
-        vendor_description: vendor.localized("description")?.map(str::to_string),
-        website: column(vendor.string("website")?, false)?,
-        vendor_email: match vendor.one("contact")? {
-            Some(c) => column(c.string("email")?, false)?,
+        developer_key_id,
+        vendor_name: vendor.localized("vendor_name")?,
+        vendor_description: vendor.localized("description")?,
+        website: vendor.string("website"),
+        vendor_email: match vendor.one("contact", "email")? {
+            Some(c) => c.string("email"),
             None => None,
         },
         vendor_code,
@@ -1925,50 +2379,21 @@ async fn tool_proxy_update_plan(
         root_account_id: ctx.root_account_id(),
     };
 
-    // `create_secret`
-    let contract = model.need("security_contract")?;
-    let enabled = model.splat("enabled_capability")?;
-    let split = enabled.iter().any(|c| matches!(c, Y::Str(s) if s == "OAuth.splitSecret" || s == "Security.splitSecret"));
-    let tp_half = contract.raw("tp_half_shared_secret");
-    let shared_secret = if split && present(tp_half) {
-        let Some(Y::Str(half)) = tp_half else {
-            return Err(Fallback("accept_update tp_half_shared_secret not a String"));
-        };
-        let tc = match tc_half {
-            None | Some(Y::Nil | Y::Bool(false)) => crypto::random_hex(64),
-            Some(Y::Str(s)) => s.clone(),
-            Some(_) => return Err(Fallback("accept_update tc_half_shared_secret not a String")),
-        };
-        format!("{tc}{half}")
-    } else {
-        match contract.raw("shared_secret") {
-            Some(Y::Str(s)) if present(Some(&Y::Str(s.clone()))) => s.clone(),
-            _ => return Err(Fallback("accept_update shared_secret presence")),
-        }
+    let shared_secret = match split_secret(model, tc_half)? {
+        Some((consumer, provider)) => format!("{consumer}{provider}"),
+        None => model
+            .need("security_contract", "shared_secret")?
+            .string("shared_secret")
+            .unwrap_or_default(),
     };
-
-    if !tp.guid.is_empty() && tpu::guid_taken(e.pool, &tp.guid, tp.id).await? {
-        return Err(Fallback("accept_update guid uniqueness"));
-    }
     let raw_data = model.as_json();
-    // `after_save :manage_subscription`
-    let plagiarism = match raw_data.get("enabled_capability") {
-        Some(Y::Array(a)) => a.iter().any(|v| matches!(v, Y::Str(s) if s == "Canvas.placements.similarityDetection")),
-        Some(Y::Str(s)) => s.contains("Canvas.placements.similarityDetection"),
-        None | Some(Y::Nil) => false,
-        Some(_) => return Err(Fallback("accept_update enabled_capability include? shape")),
-    };
-    let subscribed = tp.subscription_id.as_deref().is_some_and(|s| !s.trim().is_empty());
-    if (!subscribed && tp.workflow_state == "active" && plagiarism) || (subscribed && tp.workflow_state != "active") {
-        return Err(Fallback("tool_proxy plagiarism subscription HTTP"));
-    }
     let proxy = tpu::ProxySpec {
-        id: tp.id,
+        installation,
         shared_secret,
-        product_version: column(info.string("product_version")?, true)?.unwrap_or_default(),
-        lti_version: column(profile.string("lti_version")?, true)?.unwrap_or_default(),
-        name: column(info.localized("product_name")?, false)?,
-        description: info.localized("description")?.map(str::to_string),
+        product_version: info.string("product_version").unwrap_or_default(),
+        lti_version: profile.string("lti_version").unwrap_or_default(),
+        name: info.localized("product_name")?,
+        description: info.localized("description")?,
         raw_data: yaml::encode(&raw_data),
     };
 
@@ -1985,7 +2410,7 @@ async fn tool_proxy_update_plan(
             (Y::Str("resource_type".into()), Y::Hash(vec![(Y::Str("code".into()), Y::Str("instructure.com:default".into()))])),
             (Y::Str("resource_name".into()), name),
         ]);
-        let mut r = ims_model::Obj::from_json(&ims_model::RESOURCE_HANDLER, &json)?;
+        let mut r = ims_model::Obj::from_json(&ims_model::RESOURCE_HANDLER, &json, now)?;
         r.set("message", ims_model::Val::Many(messages.into_iter().cloned().collect()));
         handlers.push(r);
     }
@@ -1995,11 +2420,10 @@ async fn tool_proxy_update_plan(
     for rh in &handlers {
         let mut msgs = Vec::new();
         for mh in rh.many("message") {
-            let path = match mh.raw("path") {
-                None => String::new(),
-                Some(Y::Str(s)) => s.clone(),
-                Some(_) => return Err(Fallback("accept_update message path not a String")),
-            };
+            let path = mh
+                .raw("path")
+                .map(|v| super::reg_services::ruby_to_s(&yaml_to_json(v)))
+                .unwrap_or_default();
             let lookup = |c: &Y| match c {
                 Y::Str(s) => match s.as_str() {
                     "Canvas.placements.accountNavigation" => Some("account_navigation"),
@@ -2015,9 +2439,12 @@ async fn tool_proxy_update_plan(
                 _ => None,
             };
             const LEGACY: [&str; 2] = ["assignment_selection", "link_selection"];
-            let placements = if mh.splat("enabled_capability")?.iter().any(|c| lookup(c).is_some()) {
+            let placements = if mh.splat("enabled_capability").iter().any(|c| lookup(c).is_some()) {
                 let Some(Y::Array(caps)) = mh.raw("enabled_capability") else {
-                    return Err(Fallback("accept_update enabled_capability.map on a String"));
+                    return Err(super::reg_services::no_method(
+                        "map",
+                        &yaml_to_json(mh.raw("enabled_capability").unwrap_or(&Y::Nil)),
+                    ));
                 };
                 let mut create: Vec<String> = Vec::new();
                 for p in caps.iter().filter_map(lookup) {
@@ -2032,63 +2459,29 @@ async fn tool_proxy_update_plan(
                 tpu::PlacementSpec { keep: legacy.clone(), create: legacy }
             };
             msgs.push(tpu::MessageSpec {
-                message_type: column(mh.string("message_type")?, true)?.unwrap_or_default(),
-                launch_path: column(Some(format!("{base}{path}").as_str()), true)?.unwrap_or_default(),
+                message_type: mh.string("message_type").unwrap_or_default(),
+                launch_path: format!("{base}{path}"),
                 capabilities: encode_opt(mh.raw("enabled_capability").map(ims_model::support_json).transpose()?),
                 parameters: encode_opt(mh.get("parameter").map(|v| ims_model::support_json(&ims_model::val_json(v))).transpose()?),
                 placements,
             });
         }
         resources.push(tpu::ResourceSpec {
-            code: column(rh.need("resource_type")?.string("code")?, true)?.unwrap_or_default(),
-            name: column(rh.localized("resource_name")?, true)?.unwrap_or_default(),
-            description: rh.localized("description")?.map(str::to_string),
+            code: rh.need("resource_type", "code")?.string("code").unwrap_or_default(),
+            name: rh.localized("resource_name")?.unwrap_or_default(),
+            description: rh.localized("description")?,
             icon_info: encode_opt(rh.get("icon_info").map(ims_model::val_json)),
             messages: msgs,
         });
     }
-    Ok(tpu::ToolProxyUpdate {
+    Ok(Some(tpu::ToolProxyUpdate {
         family,
         proxy,
         resources,
         context_id: ctx.id(),
         context_type: ctx.db_type(),
-        now: e.call.ctx.clock.now_naive(),
-    })
-}
-
-/// An exception raised in a `lti/tool_proxy` action: Rails' ErrorReport
-/// row and the API 500.
-async fn tool_proxy_raise(e: &Env<'_>, parts: &Parts, ctx: &ContextKind, action: &str, class: &str, message: &str) -> Outcome {
-    // `request.path_parameters`, the path's raw segments
-    let segs: Vec<&str> = parts.uri.path().split('/').collect();
-    let (ctx_key, ctx_type, ctx_id) = match ctx {
-        ContextKind::Course(c) => ("course_id", "Course", c.id),
-        _ => ("account_id", "Account", ctx.id()),
-    };
-    let path_params = [
-        ("format", "json"),
-        ("controller", "lti/tool_proxy"),
-        ("action", action),
-        (ctx_key, segs.get(4).copied().unwrap_or_default()),
-        ("tool_proxy_id", segs.get(6).copied().unwrap_or_default()),
-    ];
-    let meta_headers = format!("o=lti/tool_proxy;n={action};t={ctx_type};i={ctx_id};");
-    let request_parameters = api::error_report::inspect_form(&[]);
-    let raised = api::error_report::Raised {
-        class,
-        message,
-        response_code: 500,
-        meta_headers: &meta_headers,
-        path_parameters: &path_params,
-        request_parameters: &request_parameters,
-        json: true,
-    };
-    let id = api::error_report::log(&e.call.ctx, parts, &raised, &api::error_report::request_context_id()).await?;
-    Ok(e.call.enc.render(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        json!({ "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }], "error_report_id": id }),
-    ))
+        now,
+    }))
 }
 
 /// `DELETE /api/v1/accounts/:account_id/tool_proxies/:tool_proxy_id/update`
@@ -2098,9 +2491,8 @@ pub async fn account_tool_proxy_dismiss_update(
     Path((account_id, tool_proxy_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let snap = parts_snapshot(&req);
     api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_login(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
@@ -2108,7 +2500,7 @@ pub async fn account_tool_proxy_dismiss_update(
         let Some(acc) = e.find_account(path_id(&account_id)?).await? else {
             return e.render(ApiError::NotFound);
         };
-        dismiss_update(&e, &snap, ContextKind::Account(acc), tpid).await
+        dismiss_update(&e, ContextKind::Account(acc), tpid).await
     })
     .await
 }
@@ -2119,9 +2511,8 @@ pub async fn course_tool_proxy_dismiss_update(
     Path((course_id, tool_proxy_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let snap = parts_snapshot(&req);
     api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_login(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
@@ -2133,7 +2524,7 @@ pub async fn course_tool_proxy_dismiss_update(
         if c.workflow_state == "deleted" {
             return e.render(ApiError::NotFound);
         }
-        dismiss_update(&e, &snap, ContextKind::Course(c), tpid).await
+        dismiss_update(&e, ContextKind::Course(c), tpid).await
     })
     .await
 }
@@ -2142,7 +2533,7 @@ pub async fn course_tool_proxy_dismiss_update(
 /// acknowledgement URL and renders success whatever the tool answers. A
 /// raise in the call comes after the save, so Rust saves too, makes the
 /// same call, and writes the ErrorReport Rails writes for that raise.
-async fn dismiss_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64) -> Outcome {
+async fn dismiss_update(e: &Env<'_>, ctx: ContextKind, tpid: i64) -> Outcome {
     let Some(tp) = db::find_tool_proxy_by_id(e.pool, tpid).await? else {
         return e.render(ApiError::NotFound);
     };
@@ -2150,58 +2541,29 @@ async fn dismiss_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64)
         return e.render(ApiError::Unauthorized);
     }
     let test_mode = e.call.ctx.app.test_mode;
-    // `@tool_proxy.update_payload[:acknowledgement_url]`
-    let payload = match tp.update_payload.as_deref() {
-        None => return tool_proxy_raise(e, parts, &ctx, "dismiss_update", "NoMethodError", "undefined method '[]' for nil").await,
-        Some(text) if text.starts_with("---") => crate::api::raised::yaml(text)?,
-        Some(_) => return Err(Fallback("dismiss_update non-YAML update_payload")),
-    };
-    // a plain Hash answers the symbol key, an indifferent one the string key
-    let ack_url = match &payload {
-        yaml::Value::Hash(h) => h.iter().find_map(|(k, v)| matches!(k, yaml::Value::Symbol(s) if s == "acknowledgement_url").then_some(v)),
-        yaml::Value::HashWithIndifferentAccess(h) => {
-            h.iter().find_map(|(k, v)| matches!(k, yaml::Value::Str(s) if s == "acknowledgement_url").then_some(v))
-        }
-        _ => return Err(Fallback("dismiss_update non-hash update_payload")),
-    };
-    // `CanvasHttp.validate_url`: `value&.strip`, blank raises ArgumentError
-    let url = match ack_url {
-        None | Some(yaml::Value::Nil) => None,
-        Some(yaml::Value::Str(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
-        Some(_) => return Err(Fallback("dismiss_update non-string acknowledgement_url")),
-    };
-    if let Some(url) = &url {
-        if !canvas_http::plain_absolute_url(url) {
-            return Err(Fallback("dismiss_update acknowledgement_url URI.parse shape"));
-        }
-        // a tripped breaker is rescued as an expected error, not a 500
-        if canvas_http::circuit_tripped(url, test_mode) {
-            return Err(Fallback("dismiss_update circuit breaker tripped"));
-        }
-    }
-    // Lti::ToolProxy#manage_subscription runs after the save
-    let raw = parse_raw_data(&tp.raw_data)?;
-    let is_plagiarism = raw
-        .get("enabled_capability")
-        .and_then(Value::as_array)
-        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("Canvas.placements.similarityDetection")));
-    if (tp.subscription_id.is_none() && tp.workflow_state == "active" && is_plagiarism)
-        || (tp.subscription_id.is_some() && tp.workflow_state != "active")
-    {
-        return Err(Fallback("tool_proxy plagiarism subscription HTTP"));
-    }
-    db::clear_tool_proxy_update_payload(e.pool, tp.id, e.call.ctx.clock.now_naive()).await?;
-    let Some(url) = url else {
-        return tool_proxy_raise(e, parts, &ctx, "dismiss_update", "ArgumentError", "ArgumentError").await;
-    };
-    match canvas_http::request("DELETE", &url, 3, test_mode).await {
-        Ok(_) => Ok(e.call.json(json!({ "status": "success" }))),
-        Err(err) => {
-            let host = canvas_http::host(&url).unwrap_or_default();
-            let (class, message) = ruby_http_error(&err, &host, &url);
-            tool_proxy_raise(e, parts, &ctx, "dismiss_update", class, &message).await
-        }
-    }
+    let payload = tp
+        .update_payload
+        .as_deref()
+        .map(crate::api::raised::yaml)
+        .transpose()?
+        .unwrap_or(yaml::Value::Nil);
+    let ack = pending_field(&payload, "acknowledgement_url")?;
+    let subscription = manage_subscription(
+        e.pool,
+        test_mode,
+        &tp,
+        &tp.workflow_state,
+        &parse_raw_data(&tp.raw_data)?,
+        e.call.ctx.clock.now().timestamp(),
+    )
+    .await?
+    .map_err(subscription_error)?;
+    db::clear_tool_proxy_update_payload(e.pool, tp.id, subscription.as_deref(), e.call.ctx.clock.now_naive())
+        .await
+        .map_err(Fallback::after_write)?;
+    // Dismissal saves before the DELETE, even when the acknowledgement fails.
+    acknowledge("DELETE", ack, test_mode).await.map_err(Fallback::after_write)?;
+    Ok(e.call.json(json!({"status":"success"})))
 }
 
 /// The exception class and message `CanvasHttp.request` raises for `err`.
@@ -2228,5 +2590,35 @@ fn ruby_http_error(err: &canvas_http::HttpError, host: &str, url: &str) -> (&'st
         ),
         H::Io(m) if m.contains("Connection reset") => ("Errno::ECONNRESET", "Connection reset by peer".into()),
         H::Io(m) => ("SystemCallError", m.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_registration_has_the_rails_expiry() {
+        // RedisCacheStore's uncompressed marker and Ruby Marshal.dump of
+        // [{reg_password: "pending", registration_url: "https://tool.test/install"}, 2e9].
+        let entry = b"\x00\x04\x08[\x07{\x07:\x11reg_passwordI\"\x0cpending\x06:\x06ET:\x15registration_urlI\"\x1ehttps://tool.test/install\x06;\x06Tf\x082e9";
+        let request = decode_registration_request(entry, 1_999_999_999).unwrap();
+        assert_eq!(request.password, "pending");
+        assert_eq!(request.url.as_deref(), Some("https://tool.test/install"));
+        assert!(decode_registration_request(entry, 2_000_000_000).is_none());
+        assert!(decode_registration_request(&entry[..entry.len() - 1], 0).is_none());
+    }
+
+    #[test]
+    fn live_events_uses_only_the_post_subscription_endpoint() {
+        let raw = json!({"tool_profile":{"service_offered":[
+            {"@id":"tcp#vnd.Canvas.SubmissionEvent","action":["GET"],"endpoint":"https://events.test/show"},
+            {"@id":"tcp#vnd.Canvas.SubmissionEvent","action":["POST"],"endpoint":"https://events.test/receive"}
+        ]}});
+        let body = subscription_body("root", "proxy", submission_endpoint(&raw));
+        assert_eq!(body["TransportMetadata"]["Url"], "https://events.test/receive");
+        assert_eq!(body["SystemEventTypes"], body["UserEventTypes"]);
+        assert_eq!(body["AssociatedIntegrationId"], "proxy");
+        assert!(submission_endpoint(&json!({})).is_none());
     }
 }
