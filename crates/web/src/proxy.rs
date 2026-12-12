@@ -88,7 +88,16 @@ fn public_file(path: &str) -> bool {
 /// Forwards a request a ported handler gave back (`api::Fallback`).
 /// Never for [`crate::api::Fallback::AFTER_WRITE`]: that answers 500 here.
 // write-safety: its only writes are the error report of the answer it gives itself; it never forwards after one
-pub async fn forward_parts(app: &AppState, parts: Parts, body: Body, why: &str) -> Response {
+pub fn forward_parts<'a>(
+    app: &'a AppState,
+    parts: Parts,
+    body: Body,
+    why: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + 'a>> {
+    Box::pin(forward_parts_inner(app, parts, body, why))
+}
+
+async fn forward_parts_inner(app: &AppState, parts: Parts, body: Body, why: &str) -> Response {
     if why == crate::api::Fallback::AFTER_WRITE.0 {
         return crate::after_write::respond(app, &parts, body).await;
     }

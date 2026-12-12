@@ -63,7 +63,15 @@ fn error_form_in(locale: &str, category: &str, url: &str, roles: Option<&str>, e
 }
 
 /// The `AUT` answer for `parts` (a request whose CSRF token didn't match).
-pub async fn invalid_authenticity(app: AppState, parts: Parts, body: Bytes) -> Response {
+pub fn invalid_authenticity(
+    app: AppState,
+    parts: Parts,
+    body: Bytes,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
+    Box::pin(invalid_authenticity_inner(app, parts, body))
+}
+
+async fn invalid_authenticity_inner(app: AppState, parts: Parts, body: Bytes) -> Response {
     let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
     let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
     let accept = h("accept").unwrap_or_default();

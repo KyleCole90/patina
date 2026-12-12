@@ -280,7 +280,15 @@ impl Ctx {
         Ctx::build_with_params(app, parts, None).await
     }
 
-    pub async fn build_with_params(
+    pub fn build_with_params<'a>(
+        app: &'a AppState,
+        parts: &'a Parts,
+        params: Option<&'a crate::api::Params>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Ctx, CtxError>> + Send + 'a>> {
+        Box::pin(Self::build_with_params_inner(app, parts, params))
+    }
+
+    async fn build_with_params_inner(
         app: &AppState,
         parts: &Parts,
         params: Option<&crate::api::Params>,

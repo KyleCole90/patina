@@ -28,6 +28,7 @@ publish = false
 [profile.gate]
 inherits = "dev"
 opt-level = 1
+lto = "off"
 debug = 0
 incremental = true
 codegen-units = 4096
