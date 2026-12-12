@@ -987,8 +987,12 @@ impl RedisClient {
     }
 
     pub fn get(&mut self, key: &str) -> Option<String> {
+        String::from_utf8(self.get_bytes(key)?).ok()
+    }
+
+    pub fn get_bytes(&mut self, key: &str) -> Option<Vec<u8>> {
         match self.cmd(&["GET", key])? {
-            RespValue::Bulk(b) => String::from_utf8(b).ok(),
+            RespValue::Bulk(b) => Some(b),
             _ => None,
         }
     }

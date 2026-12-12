@@ -37,34 +37,68 @@ pub fn validated_host(raw: &str) -> Option<String> {
     }
 }
 
-fn check(raw: &str, http_only: bool) -> Checked {
-    let allowed = |scheme: &str, host: Option<&str>| {
-        (!http_only || matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https"))
-            && host.is_some_and(|h| !ruby_strip(h).is_empty())
-    };
+/// CanvasHttp.validate_url with the exception details needed by HTTP callers.
+/// Validations which add a model error can use validate_url instead.
+pub fn http_url(raw: &str) -> Result<String, (&'static str, String)> {
+    normalized_url(raw, true)
+}
+
+fn normalized_url(raw: &str, http_only: bool) -> Result<String, (&'static str, String)> {
+    let invalid = |s: &str| ("URI::InvalidURIError", format!("bad URI (is not URI?): {s:?}"));
     let value = ruby_strip(raw);
     if value.is_empty() {
-        return Checked::Invalid;
+        return Err(("ArgumentError", "ArgumentError".into()));
     }
-    if !value.is_ascii() {
-        // `URI.parse` raises "URI must be ascii only"; Canvas re-encodes
-        return Checked::Unported("validate_url non-ascii url");
-    }
-    let Some(uri) = split(value) else {
-        return Checked::Invalid;
+    // Canvas retries ASCII-only URI.parse after Addressable.normalized_encode.
+    let encoded;
+    let value = if value.is_ascii() {
+        value
+    } else {
+        // Addressable preserves the hostname. A Unicode host therefore
+        // still fails Ruby's second URI.parse.
+        if let Some((_, rest)) = value.split_once("//")
+            && !rest.split(['/', '?', '#']).next().unwrap_or_default().is_ascii()
+        {
+            let escaped: String = value
+                .chars()
+                .map(|c| match c {
+                    c if c.is_ascii() => c.to_string(),
+                    c if (c as u32) <= 65535 => format!("\\u{:04X}", c as u32),
+                    c => format!("\\u{{{:X}}}", c as u32),
+                })
+                .collect();
+            let cause = format!("URI must be ascii only \"{escaped}\"");
+            return Err(("URI::InvalidURIError", format!("{cause} caused by {cause}")));
+        }
+        let mut out = String::new();
+        for c in value.bytes() {
+            if c.is_ascii() && !c.is_ascii_whitespace() && !c.is_ascii_control() {
+                out.push(c as char);
+            } else {
+                out.push_str(&format!("%{c:02X}"));
+            }
+        }
+        encoded = out;
+        encoded.strip_suffix('/').unwrap_or(&encoded)
     };
+    let uri = split(value).ok_or_else(|| invalid(value))?;
     let value = match (uri.scheme, uri.host) {
         (Some(_), _) => value.to_string(),
-        // `uri.scheme = "http"; value = uri.to_s`
         (None, Some(_)) => format!("http:{}", uri.to_s_without_scheme()),
-        // `value = "http://#{value}"`, parsed again
         (None, None) => format!("http://{value}"),
     };
-    let ok = match (uri.scheme, uri.host) {
-        (None, None) => split(&value).is_some_and(|u| allowed(u.scheme.unwrap_or(""), u.host)),
-        (scheme, host) => allowed(scheme.unwrap_or("http"), host),
-    };
-    if ok { Checked::Valid(value) } else { Checked::Invalid }
+    let uri = split(&value).ok_or_else(|| invalid(&value))?;
+    if http_only && !matches!(uri.scheme.unwrap_or("").to_ascii_lowercase().as_str(), "http" | "https") {
+        return Err(("ArgumentError", "ArgumentError".into()));
+    }
+    if uri.host.is_none_or(|h| ruby_strip(h).is_empty()) {
+        return Err(("CanvasHttp::RelativeUriError", "CanvasHttp::RelativeUriError".into()));
+    }
+    Ok(value)
+}
+
+fn check(raw: &str, http_only: bool) -> Checked {
+    normalized_url(raw, http_only).map_or(Checked::Invalid, Checked::Valid)
 }
 
 /// `String#strip`: leading ASCII whitespace, trailing whitespace and NUL.
@@ -298,6 +332,15 @@ fn run_pct(b: &[u8], ok: impl Fn(u8) -> bool) -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn http_errors_and_unicode_paths() {
+        assert_eq!(http_url("/relative").unwrap_err().0, "CanvasHttp::RelativeUriError");
+        assert_eq!(http_url("ftp://example.org").unwrap_err().0, "ArgumentError");
+        assert_eq!(http_url("not a url").unwrap_err().0, "URI::InvalidURIError");
+        assert_eq!(http_url("http://example.org/é/").unwrap(), "http://example.org/%C3%A9");
+        assert_eq!(http_url("https://münich.invalid").unwrap_err().0, "URI::InvalidURIError");
+    }
+
     /// Captured from `CanvasHttp.validate_url` on the Rails test server
     /// (rust/scripts/helpers-misc/url_corpus.rb).
     const RUBY: &str = include_str!("../../../scripts/helpers-misc/url_expected.json");
@@ -309,7 +352,6 @@ mod tests {
         for (raw, status, value) in cases {
             let got = validate_url(&raw);
             match status.as_str() {
-                "ok" if !raw.is_ascii() => assert!(matches!(got, Checked::Unported(_)), "{raw:?}"),
                 "ok" => assert_eq!(got, Checked::Valid(value), "{raw:?}"),
                 _ => assert_eq!(got, Checked::Invalid, "{raw:?}"),
             }

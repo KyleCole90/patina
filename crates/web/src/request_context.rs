@@ -25,6 +25,8 @@ pub struct RequestContext(Arc<Mutex<Inner>>);
 struct Inner {
     id: String,
     meta: String,
+    /// Incoming log_session_id, before a new session can be created.
+    log_session_id: Option<String>,
     /// `env["rack.session.options"][:id]`, once the session was loaded.
     session_id: Option<String>,
     /// `store_request_meta` ran (the controller and action).
@@ -58,6 +60,15 @@ impl RequestContext {
             i.meta.push_str(&v);
             i.meta.push(';');
         });
+    }
+
+    pub(crate) fn log_session_id(&self) -> Option<String> {
+        self.with(|i| i.log_session_id.clone())
+    }
+
+    /// Parameter parsing can raise before controller callbacks run.
+    pub(crate) fn skip_action_meta(&self) {
+        self.with(|i| i.request_meta = true);
     }
 
     /// `store_request_meta`: the route's controller and action, once.
@@ -99,6 +110,7 @@ impl RequestContext {
 pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
     let rc = RequestContext(Arc::new(Mutex::new(Inner {
         id: crate::page::uuid_v4(),
+        log_session_id: crate::api::error_report::log_session_id(req.headers()),
         meta: String::new(),
         session_id: None,
         request_meta: false,
@@ -166,7 +178,13 @@ mod tests {
 
     #[test]
     fn meta_skips_blank_values() {
-        let rc = RequestContext(Arc::new(Mutex::new(Inner { id: "x".into(), meta: String::new(), session_id: None, request_meta: false })));
+        let rc = RequestContext(Arc::new(Mutex::new(Inner {
+            id: "x".into(),
+            log_session_id: None,
+            meta: String::new(),
+            session_id: None,
+            request_meta: false,
+        })));
         rc.add_meta("a", 1);
         rc.add_meta("b", "");
         rc.add_meta("c", "t");

@@ -352,27 +352,41 @@ pub async fn faraday_post_form(url: &str, form: &[(&str, &str)]) -> Result<HttpR
 
 /// An HTTP/HTTPS POST with caller-supplied headers (such as AWS SigV4) and raw
 /// body, returning status, response headers, and body.
-pub async fn post_with_headers(
+pub async fn post_with_headers(url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<HttpFullResponse, HttpError> {
+    send_with_headers("POST", url, headers, body, Duration::from_secs(60)).await
+}
+
+/// HTTP request to a configured service with explicit timeouts and headers.
+pub(crate) async fn send_with_headers(
+    method: &'static str,
     url: &str,
     headers: &[(&str, &str)],
     body: &[u8],
+    timeout: Duration,
 ) -> Result<HttpFullResponse, HttpError> {
-    const TIMEOUT: Duration = Duration::from_secs(60);
     let u = parse(url, None).ok_or(HttpError::Url)?;
     let addrs: Vec<std::net::SocketAddr> =
         tokio::net::lookup_host((u.host.as_str(), u.port)).await.map_err(|_| HttpError::Unresolvable)?.collect();
     if addrs.is_empty() {
         return Err(HttpError::Unresolvable);
     }
-    let mut head = format!("POST {} HTTP/1.1\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\n", u.path, body.len());
+    let mut head = format!(
+        "{method} {} HTTP/1.1\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\n",
+        u.path,
+        body.len()
+    );
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("content-length") {
             continue;
         }
         head.push_str(&format!("{k}: {v}\r\n"));
     }
-    let (status, _, resp_headers, resp_body) = send(&u, &addrs, head, body, TIMEOUT, TIMEOUT).await?;
-    Ok(HttpFullResponse { status, headers: resp_headers, body: resp_body })
+    let (status, _, resp_headers, resp_body) = send(&u, &addrs, head, body, timeout, timeout).await?;
+    Ok(HttpFullResponse {
+        status,
+        headers: resp_headers,
+        body: resp_body,
+    })
 }
 
 /// An HTTP/HTTPS GET with caller-supplied headers, returning status, response

@@ -23,6 +23,15 @@ pub fn jwt_encryption_keys_or_none() -> &'static [String] {
     configured().as_deref().unwrap_or(&[])
 }
 
+/// A controller that is about to sign a token always reaches the
+/// CanvasSecurity configuration checks and raises on a missing or bad key.
+pub fn signing_key() -> Result<&'static str, Fallback> {
+    configured()
+        .as_ref()
+        .map(|keys| keys[0].as_str())
+        .map_err(|message| Fallback::raised("RuntimeError", (*message).into()))
+}
+
 fn configured() -> &'static Result<Vec<String>, &'static str> {
     static KEYS: OnceLock<Result<Vec<String>, &'static str>> = OnceLock::new();
     KEYS.get_or_init(|| jwt_keys_from(&yml_text(), &rails_env()))

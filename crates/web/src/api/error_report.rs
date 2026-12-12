@@ -353,7 +353,7 @@ pub(crate) fn oauth_fields(h: &str) -> Option<indexmap::IndexMap<String, String>
 }
 
 /// `cookie_jar[:log_session_id]`, unescaped as Rack does.
-fn log_session_id(headers: &axum::http::HeaderMap) -> Option<String> {
+pub(crate) fn log_session_id(headers: &axum::http::HeaderMap) -> Option<String> {
     let raw = crate::routes::auth::session_cookie::cookie_raw(headers, "log_session_id")?;
     let raw = raw.replace('&', "%26");
     form_urlencoded::parse(format!("v={raw}").as_bytes()).next().map(|(_, v)| v.into_owned())
