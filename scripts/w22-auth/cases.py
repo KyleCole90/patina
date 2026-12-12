@@ -181,6 +181,10 @@ def remember_me(s):
              accept=JSON, form={"token[purpose]": "x"}, headers=HTTPS),
         Case("tokens show missing by remember-me", "/api/v1/users/self/tokens/999999", pre=pre, write=True, accept=JSON, headers=HTTPS),
         Case("tokens list by session", "/api/v1/users/self/user_generated_tokens", pre=[rem], write=True, accept=JSON, headers=HTTPS),
+        Case("tokens create, string token", "/api/v1/users/self/tokens", method="POST", pre=[rem], write=True,
+             accept=JSON, form={"token": "abc"}, headers=HTTPS),
+        Case("tokens create, array token", "/api/v1/users/self/tokens", method="POST", pre=[rem], write=True,
+             accept=JSON, form={"token[]": "abc"}, headers=HTTPS),
         Case("/login after tokens redirect", "/login", write=True, headers=HTTPS,
              pre=pre + [Case("t", "/api/v1/users/self/user_generated_tokens", accept=JSON, headers=HTTPS)]),
     ]
@@ -226,6 +230,24 @@ def logout_pages(s):
     ]
 
 
+
+def comm_channels(s):
+    me = login("plain.user@example.com")
+    ban = login("ban.user@example.com", root="ban")
+    csrf = {**XHR, "X-CSRF-Token": "@jar"}
+    url = "/api/v1/users/self/communication_channels"
+    cc = lambda addr: {"communication_channel[type]": "email", "communication_channel[address]": addr}
+    return [
+        Case("cc create invalid address", url, method="POST", pre=[me], write=True, accept=JSON, headers=csrf, form=cc("not an email")),
+        Case("cc create two @", url, method="POST", pre=[me], write=True, accept=JSON, headers=csrf, form=cc("a@b@c.example")),
+        Case("cc create valid", url, method="POST", pre=[me], write=True, accept=JSON, headers=csrf, form=cc("new.cc@example.com")),
+        Case("cc create without the param", url, method="POST", pre=[me], write=True, accept=JSON, headers=csrf, form={"x": "1"}),
+        Case("cc create banned domain", url, method="POST", root="ban", pre=[ban], write=True, accept=JSON, headers=csrf,
+             form=cc("x@banned.example")),
+        Case("cc create in a banning root, other domain", url, method="POST", root="ban", pre=[ban], write=True, accept=JSON,
+             headers=csrf, form=cc("x@fine.example")),
+    ]
+
 SETS = {
     "ms_office": ms_office,
     "files_domain": files_domain,
@@ -237,9 +259,11 @@ SETS = {
     "otp": otp,
     "remember_me": remember_me,
     "pseudonyms": pseudonyms,
+    "comm_channels": comm_channels,
     "logout_pages": logout_pages,
 }
 SETS["gate4"] = lambda s: ms_office(s) + remember_me(s)
 SETS["gate4b"] = lambda s: delegated(s) + logout_pages(s)
 SETS["gate4c"] = lambda s: ms_office(s) + delegated(s)
-SETS["all"] = lambda s: [c for k in list(SETS) if k not in ("all", "gate4", "gate4b", "gate4c") for c in SETS[k](s)]
+SETS["gate4d"] = lambda s: comm_channels(s) + remember_me(s)
+SETS["all"] = lambda s: [c for k in list(SETS) if k not in ("all", "gate4", "gate4b", "gate4c", "gate4d") for c in SETS[k](s)]

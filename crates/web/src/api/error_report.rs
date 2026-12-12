@@ -424,9 +424,13 @@ async fn log_for_team_fmt(
 fn push_request_env(data: &mut Vec<(Y, Y)>, parts: &Parts, path_parameters: &[(&str, &str)], request_parameters: &str) {
     let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
     let host = header("host").unwrap_or_else(|| "localhost".into());
+    // Puma's `default_server_port`: 443 behind an https proxy
+    let https = header("x-forwarded-proto").is_some_and(|p| p.starts_with("https"))
+        || header("x-forwarded-scheme").as_deref() == Some("https")
+        || header("x-forwarded-ssl").as_deref() == Some("on");
     let (server_name, server_port) = match host.rsplit_once(':') {
         Some((n, p)) => (n.to_string(), p.to_string()),
-        None => (host.clone(), "80".into()),
+        None => (host.clone(), if https { "443" } else { "80" }.into()),
     };
     let path = parts.uri.path();
     let query = parts.uri.query().unwrap_or("");

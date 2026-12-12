@@ -238,24 +238,30 @@ async fn create_action(
         None => actor_id,
     };
 
-    let Some(Param::Hash(cc_param)) = call.params.value("communication_channel") else {
-        return Err(Fallback("missing communication_channel param"));
+    // `params[:communication_channel][:type]` on a missing one raises
+    let cc_opt = match call.params.value("communication_channel") {
+        Some(Param::Hash(h)) => Some(h),
+        None | Some(Param::Null) => None,
+        Some(_) => return Err(Fallback("non-hash communication_channel param")),
     };
-    let path_type = cc_param
-        .get("type")
-        .and_then(Param::text)
-        .unwrap_or("")
-        .to_string();
-    let mut address = cc_param
-        .get("address")
-        .and_then(Param::text)
-        .unwrap_or("")
-        .to_string();
+    let nil_cc = || {
+        // the controller never runs `get_context`
+        crate::after_write::note_no_context();
+        Fallback::raised("NoMethodError", "undefined method '[]' for nil".into())
+    };
+    let text = |k: &str| cc_opt.and_then(|h| h.get(k)).and_then(Param::text).unwrap_or("").to_string();
+    let path_type = text("type");
+    let mut address = text("address");
 
     let edit_own = can_edit_own_comm_channels(&call.ctx, target_user_id, actor_id).await?;
     let manage_details = can_manage_user_details(&call.ctx, target_user_id, actor_id).await?;
-    if !edit_own && !manage_details && path_type != "push" {
-        return Ok(call.error(ApiError::Unauthorized));
+    if !edit_own && !manage_details {
+        if cc_opt.is_none() {
+            return Err(nil_cc());
+        }
+        if path_type != "push" {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
     }
 
     // Check `user_can_have_more_channels?`
@@ -276,6 +282,10 @@ async fn create_action(
             )));
         }
     }
+
+    let Some(cc_param) = cc_opt else {
+        return Err(nil_cc());
+    };
 
     // Handle push channels
     if path_type == "push" {
@@ -361,15 +371,34 @@ async fn create_action(
 
     // Validate email for new record
     if existing.is_none() && (path_type == "email" || path_type == "personal_email") {
-        if !is_valid_simple_email(&address) {
-            return Err(Fallback("email validation error"));
-        }
         // Check MAX_CCS_PER_USER
         let total = db::count_comm_channels_for_user(pool, target_user_id)
             .await
             .map_err(crate::api::raised::db_err)?;
         if total > MAX_CCS_PER_USER {
             return Err(Fallback("user communication_channels limit exceeded"));
+        }
+        // `validate_email`: `EmailAddressValidator`, then the associated
+        // root accounts' `banned_email_domains`
+        match crate::routes::users::email_address_valid(&address) {
+            None => return Err(Fallback("email validation by Mail")),
+            Some(false) => {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": { "email": [{ "attribute": "email", "message": "is invalid", "type": "invalid" }] } }),
+                )));
+            }
+            Some(true) => {
+                for root in db::user_associated_root_account_ids(pool, target_user_id)
+                    .await
+                    .map_err(crate::api::raised::db_err)?
+                {
+                    let settings = db::find_account(pool, root).await.map_err(crate::api::raised::db_err)?.and_then(|a| a.settings);
+                    if settings.is_some_and(|s| s.contains("banned_email_domains")) {
+                        return Err(Fallback("banned_email_domains"));
+                    }
+                }
+            }
         }
     }
 
@@ -379,7 +408,8 @@ async fn create_action(
         "unconfirmed"
     };
     let now = call.ctx.clock.now_naive();
-    let root_account_ids = db::user_associated_root_account_ids(pool, target_user_id)
+    // `set_root_account_ids`: the user's own `root_account_ids` column
+    let root_account_ids = canvas_db::feature_flag_writes::user_root_account_ids(pool, target_user_id)
         .await
         .map_err(crate::api::raised::db_err)?;
     let conf_code = random_hex(20);
@@ -675,16 +705,6 @@ fn account_setting_i64(settings_yaml: Option<&str>, key: &str) -> Option<i64> {
         }
     }
     None
-}
-
-fn is_valid_simple_email(s: &str) -> bool {
-    if !s.is_ascii() || s.contains(char::is_whitespace) {
-        return false;
-    }
-    let Some((local, domain)) = s.split_once('@') else {
-        return false;
-    };
-    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
 }
 
 /// The push branch past the `sns_arn` check: `NotificationEndpoint.create!`

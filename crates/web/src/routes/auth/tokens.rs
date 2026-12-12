@@ -347,7 +347,7 @@ async fn create_action(call: Call, rq: Rq, raw_user_id: String) -> Outcome {
 
     let token_param = match call.params.require("token") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash token param")),
+        Ok(other) => return Err(permit_on(&other, target_user_id)),
         Err(e) => return Ok(call.error(e)),
     };
     let Some(purpose_param) = token_param.get("purpose") else {
@@ -500,7 +500,7 @@ async fn update_action(call: Call, rq: Rq, raw_user_id: String, raw_id: String) 
 
     let token_param = match call.params.require("token") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash token param")),
+        Ok(other) => return Err(permit_on(&other, target_user_id)),
         Err(e) => return Ok(call.error(e)),
     };
     let default_key = ensure_default_developer_key(&call).await?;
@@ -865,4 +865,16 @@ pub fn dev_key_permanent_expiration(
         return Some((now + Duration::seconds(secs)).naive_utc());
     }
     None
+}
+
+/// `params.require(:token).permit(...)` on a token that isn't a hash.
+/// `@context` is the token's user (`get_context`).
+fn permit_on(p: &Param, user_id: i64) -> Fallback {
+    let class = match p {
+        Param::Str(_) => "String",
+        Param::List(_) => "Array",
+        _ => return Fallback("non-hash token param"),
+    };
+    crate::after_write::note_context("User", user_id);
+    Fallback::raised("NoMethodError", format!("undefined method 'permit' for an instance of {class}"))
 }
