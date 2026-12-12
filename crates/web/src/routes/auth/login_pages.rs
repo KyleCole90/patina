@@ -633,7 +633,8 @@ fn extract_flash_notices(flash: &SessionVal) -> Option<(Vec<Value>, bool)> {
             "info" => info = Some(session_val_to_json(v)?),
             "html_notice" => html_notice = Some(session_val_to_json(v)?),
             "notice" => notice = Some(session_val_to_json(v)?),
-            _ => return None,
+            // `flash_notices` reads only these; the render discards the rest
+            _ => {}
         }
     }
     let mut notices = Vec::new();
@@ -1489,11 +1490,11 @@ async fn render_classic_login_content(
             let msg = html_escape(&crate::i18n::t_inferred(locale, "Login with %{provider}", &[("provider", auth_type_display_name(t))]));
             let svg = auth_type_svg(t).unwrap_or("");
             out.push_str(&format!(
-                "                <li class=\"ic-Login__sso-list__item\">\n                  <a href=\"{href}\" class=\"Button Button--primary {has_text_cls}ic-Login__sso-button ic-Login__sso-button--{t}\">\n                    <span class=\"ic-Login_icon-sso ic-Login_icon-sso--icon-only\" role=\"presentation\">{svg}</span>\n"
+                "                <li class=\"ic-Login__sso-list__item\">\n                  <a href=\"{href}\" class=\"Button Button--primary {has_text_cls}ic-Login__sso-button ic-Login__sso-button--{t}\">\n                    <span class=\"ic-Login_icon-sso ic-Login_icon-sso--icon-only\" role=\"presentation\">\n  {svg}\n</span>\n"
             ));
             if only_one {
                 out.push_str(&format!(
-                    "                    <span class=\"ic-Login__sso-button__title ic-Login__sso-button__title--{t}\">{msg}</span>\n"
+                    "                    <span class=\"ic-Login__sso-button__title ic-Login__sso-button__title--{t}\">\n    {msg}\n  </span>\n"
                 ));
             } else {
                 out.push_str(&format!(

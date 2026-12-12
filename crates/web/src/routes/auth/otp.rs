@@ -247,14 +247,22 @@ pub(crate) async fn pending_otp(ctx: &crate::ctx::Ctx, parts: &axum::http::reque
         res.extensions_mut().insert(crate::session_sync::Filters::Halted);
         return Ok(res);
     }
-    // the flash sweep needs the action's after_actions
-    if ctx.session.as_ref().is_some_and(|s| s.flash.is_some()) {
-        return Err(Fallback("check_pending_otp with a flash"));
+    let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    // an XHR's 403 discards a loaded flash, which needs a session rewrite
+    let has_flash = SessionHash::from_headers_with_expiry(
+        &ctx.app.cookie_key,
+        &parts.headers,
+        ctx.clock.now().timestamp(),
+        ctx.session_expire_after,
+    )
+    .get("flash")
+    .is_some();
+    if xhr && has_flash {
+        return Err(Fallback("check_pending_otp xhr with a flash"));
     }
     if let Some(pv) = &ctx.page_view {
         pv.disable();
     }
-    let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
     let mut res = if xhr {
         let locale = crate::api::locale::infer(ctx, crate::api::locale::Context::None).await?;
         let msg = crate::i18n::t_inferred(&locale, "Please finish logging in", &[]);
@@ -275,6 +283,13 @@ pub(crate) async fn pending_otp(ctx: &crate::ctx::Ctx, parts: &axum::http::reque
         let mut session = SessionHash::default();
         let sid = session.ensure_session_id();
         let now = ctx.clock.now().timestamp();
+        // `redirect_to` keeps the loaded flash, and `commit_flash` stores it
+        // in the new session
+        let mut old = SessionHash::from_headers_with_expiry(&ctx.app.cookie_key, &parts.headers, now, ctx.session_expire_after);
+        old.flash_keep();
+        if let Some(flash) = old.get("flash").cloned() {
+            session.set("flash", flash);
+        }
         res.headers_mut().append(header::SET_COOKIE, session.to_set_cookie(&ctx.app.cookie_key, now));
         if let Some(c) = clear_remember {
             res.headers_mut().append(header::SET_COOKIE, c);

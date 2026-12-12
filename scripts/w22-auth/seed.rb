@@ -60,6 +60,7 @@ doidc = AuthenticationProvider::OpenIDConnect.create!(account: disco, client_id:
                                                        token_url: "https://idp.example.com/token")
 disco.settings[:auth_discovery_url] = "https://discover.example.com/pick?x=1"
 disco.save!
+disco_user, = make_user(disco, "Disco User")
 disco2 = Account.create!(name: "Discovery Root 2")
 disco2.authentication_providers.create!(auth_type: "canvas")
 AuthenticationProvider::OpenIDConnect.create!(account: disco2, client_id: "oidc-client", client_secret: "s",
@@ -95,10 +96,11 @@ otp_cookie_other_ip = otp_user.otp_secret_key_remember_me_cookie(Time.now.utc, n
 root.authentication_providers.create!(auth_type: "canvas") unless root.authentication_providers.active.where(auth_type: "canvas").exists?
 user, user_p = make_user(root, "Plain User")
 
+nonce_state = Canvas::Security.create_jwt({ aac_id: oidc.global_id, nonce: "seed-nonce", host: "www.example.com" }, 1.year.from_now)
 puts({
   root: root.id, user_p: user_p.id,
   sso: sso.id, sso_p: sso_p.id, cas: cas.id, oidc: oidc.id, google: google.id, microsoft: microsoft.id, clever: clever.id,
   flagged: flagged.id, fl_p: fl_p.id, fcas: fcas.id, foidc: foidc.id,
   disco: disco.id, doidc: doidc.id, disco2: disco2.id,
-  mfa: mfa.id, otp_cookie:, otp_cookie_other_ip:, gw_ip:, sa_admin_p: sa_admin_p.id,
+  mfa: mfa.id, otp_cookie:, otp_cookie_other_ip:, gw_ip:, sa_admin_p: sa_admin_p.id, nonce_state:,
 }.to_json)

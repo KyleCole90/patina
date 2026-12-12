@@ -235,12 +235,30 @@ pub async fn create_web(
     req: Request,
 ) -> Response {
     let path = req.uri().path().to_string();
+    let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve_json(app, req, move |call| async move {
-        // `format.html` redirects to the profile; only the JSON answer is here.
-        if !super::login::wants_json(&headers, &path) {
-            return Err(Fallback("pseudonyms#create HTML format"));
-        }
+        let html = !super::login::wants_json(&headers, &path);
         let mut res = create_login(&call, None, Some(user_id)).await?;
+        if html {
+            // `format.html { render :new }`: no such template, so
+            // `MissingTemplate`'s 500 page in `@context` (the user), whose
+            // course flags the shared error page leaves null
+            if res.status() != StatusCode::OK {
+                // write-safety: create_login's only answer after its insert is the 200
+                return Err(Fallback("pseudonyms#create HTML error page"));
+            }
+            // `format.html { redirect_to user_profile_url(@current_user) }`
+            let me = call.ctx.login.as_ref().map_or(0, |l| l.user.id);
+            let mut redirect = crate::redirect::found(&format!("{}/about/{me}", call.origin));
+            crate::routes::accounts::reports_misc::add_flash_cookie(
+                &call,
+                &headers,
+                &mut redirect,
+                "notice",
+                "Account registered!",
+            );
+            return Ok(super::login_redirect::cache_buster(xhr, redirect));
+        }
         if res.status() == StatusCode::OK
             && matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Session))
         {

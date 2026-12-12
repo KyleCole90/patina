@@ -319,6 +319,8 @@ where
     let parts_for_fallback = parts.clone();
     match handler(ctx, parts, params, origin).await {
         Ok(res) => res,
+        // `InvalidAuthenticityToken` from the handler's own check: the `AUT` answer
+        Err(Fallback("CSRF token")) => crate::page::error_pages::invalid_authenticity(app, parts_for_fallback, bytes).await,
         Err(Fallback(why)) => {
             proxy::forward_parts(&app, parts_for_fallback, Body::from(bytes), why).await
         }
@@ -1591,7 +1593,7 @@ async fn logout_destroy_action(
             header_str(&parts.headers, "x-csrf-token"),
         ];
         if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-            return Err(Fallback("CSRF token on logout"));
+            return Err(Fallback("CSRF token"));
         }
     }
     if ctx.login.is_none() {
@@ -1686,20 +1688,12 @@ async fn logout_destroy_action(
     // `SessionPersistenceToken` and clear the browser cookie
     let clear_remember = destroy_remember_me_cookie(pool, &parts.headers, ctx.session_writes.as_ref()).await;
 
-    // Reset session + set flash[:logged_out] = true iff redirect.nil?
+    // `reset_session` in `logout_current_user`: a fresh session. The
+    // `flash[:logged_out]` set before it goes too (Rails 8's
+    // `reset_session` sets `flash = nil`).
     let mut out_sess = SessionHash::default();
     if just_logged_out {
         out_sess.set("just_logged_out", SessionVal::time_utc(ctx.clock.now()));
-    }
-    if redirect_url.is_none() {
-        let flash = marshal_hash(vec![
-            ("discard", SessionVal::Array(Vec::new())),
-            (
-                "flashes",
-                marshal_hash(vec![("logged_out", SessionVal::Bool(true))]),
-            ),
-        ]);
-        out_sess.set("flash", flash);
     }
     let sess_cookie = out_sess.to_set_cookie(cookie_key, now_ts);
     let (_, csrf_cookie) = fresh_csrf_cookie();
@@ -1833,9 +1827,18 @@ async fn logout_landing_action(
             .is_some_and(|v| !matches!(v, SessionVal::Nil | SessionVal::Bool(false)))
     };
     if has_flash_logged_out {
+        // unreachable from a logout: `reset_session` drops the flash
         return Err(Fallback("logout_landing HTML page"));
     }
-    Ok(redirect::found(&format!("{origin}/login")))
+    if ctx.session_cookie.is_none() {
+        if let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
+            rc.forget_session_id();
+        }
+    }
+    let xhr = header_str(&parts.headers, "x-requested-with")
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let res = redirect::found(&format!("{origin}/login"));
+    Ok(super::login_redirect::cache_buster(xhr, res))
 }
 
 /// `rescue_action_in_public` for a `RecordNotFound` in an HTML request:
@@ -1916,10 +1919,11 @@ pub(super) async fn not_found_page(ctx: Ctx, parts: &axum::http::request::Parts)
 
 /// `login#logout_landing` for a logged-in user: `render :logout_confirm`.
 async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
-    // the layout renders and sweeps a flash, which this handler can't
-    if ctx.session.as_ref().is_some_and(|s| s.flash.is_some() || s.page_state_besides_flash || s.require_terms) {
+    // the layout renders the flash's notices; other page state isn't ported
+    if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
         return Err(Fallback("logout_confirm with session state"));
     }
+    let had_flash = ctx.session.as_ref().is_some_and(|s| s.flash.is_some());
     let accept = header_str(&parts.headers, "accept").unwrap_or("*/*");
     if !(accept.contains("text/html") || accept.starts_with("*/*")) {
         return Err(Fallback("logout_confirm non-HTML format"));
@@ -1990,7 +1994,16 @@ async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Ou
         js_env_from_view: true,
         ..Default::default()
     };
-    crate::page::render(&req, &shell, page).await
+    let mut res = crate::page::render(&req, &shell, page).await?;
+    if had_flash {
+        // the render discards the loaded flash
+        let key = &req.ctx.app.cookie_key;
+        let now_ts = req.ctx.clock.now().timestamp();
+        let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now_ts, req.ctx.session_expire_after);
+        sess.delete("flash");
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    }
+    Ok(res)
 }
 
 // ============================================================================

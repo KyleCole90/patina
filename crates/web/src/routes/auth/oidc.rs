@@ -540,7 +540,7 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
     };
     // `pop_nonce`; a miss raises `InvalidAuthenticityToken`
     let mut nonces: Vec<String> = match sess.get("oauth2_nonce") {
-        None | Some(SessionVal::Nil) => return Err(Fallback("oidc nonce mismatch")),
+        None | Some(SessionVal::Nil) => return Err(Fallback("CSRF token")),
         Some(SessionVal::Array(items)) => {
             let mut out = Vec::new();
             for v in items {
@@ -551,7 +551,11 @@ pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: Str
         Some(v) => vec![v.as_str().ok_or(Fallback("oidc stored nonce shape"))?],
     };
     let Some(found) = nonces.iter().position(|n| n == nonce) else {
-        return Err(Fallback("oidc nonce mismatch"));
+        // an empty list is deleted before the raise: a session write
+        if nonces.is_empty() {
+            return Err(Fallback("oidc nonce mismatch"));
+        }
+        return Err(Fallback("CSRF token"));
     };
     nonces.remove(found);
     if nonces.is_empty() {

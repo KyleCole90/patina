@@ -98,6 +98,10 @@ def delegated(s):
         Case("discovery after delegated error (query)", "/login", root="disco", pre=[err("disco")]),
         Case("discovery after delegated error (no query)", "/login", root="disco2", pre=[err("disco2")]),
         Case("discovery plain", "/login", root="disco"),
+        Case("callback nonce without a session", lambda s: f"/login/oauth2/callback?code=c&state={s['nonce_state']}", root="sso", write=True),
+        Case("callback nonce mismatch", lambda s: f"/login/oauth2/callback?code=c&state={s['nonce_state']}", root="sso", write=True,
+             pre=[Case("n", "/login/openid_connect", root="sso")]),
+        Case("callback bad state jwt", "/login/oauth2/callback?code=c&state=garbage", root="sso", write=True),
     ]
 
 
@@ -128,6 +132,12 @@ def mfa(s):
         login("mfa.admin@example.com", root="mfa"),
         login("mfa.plain@example.com", root="mfa"),
         Case("/login/otp after mfa.admin login", "/login/otp", root="mfa", pre=[login("mfa.admin@example.com", root="mfa")], write=True),
+        Case("/courses pending otp after a bad code", "/courses", root="mfa", write=True,
+             pre=[login("mfa.admin@example.com", root="mfa"), Case("otp", "/login/otp", root="mfa"),
+                  Case("bad code", "/login/otp", root="mfa", method="POST", form={"otp_login[verification_code]": "000000"})]),
+        Case("xhr pending otp after a bad code", "/courses", root="mfa", write=True, headers=XHR,
+             pre=[login("mfa.admin@example.com", root="mfa"), Case("otp", "/login/otp", root="mfa"),
+                  Case("bad code", "/login/otp", root="mfa", method="POST", form={"otp_login[verification_code]": "000000"})]),
     ]
 
 
@@ -177,9 +187,30 @@ def pseudonyms(s):
              pre=[adm, Case("sweep", "/profile/settings")], accept=JSON, form={"x": "1"}, headers=dict(XHR)),
         Case("pseudonym update with a flash", lambda s: f"/users/self/pseudonyms/{s['sa_admin_p']}", method="PUT", pre=[adm],
              write=True, accept=JSON, headers=XHR, form={"pseudonym[sis_user_id]": "sis9"}),
+        Case("pseudonym create HTML duplicate", "/users/self/pseudonyms", method="POST", pre=[adm], write=True,
+             form={"pseudonym[unique_id]": "sa.admin@example.com"}),
+        Case("pseudonym create HTML taken", "/users/self/pseudonyms", method="POST", pre=[adm], write=True,
+             form={"pseudonym[unique_id]": "plain.user@example.com"}),
         Case("pseudonym create, browser-like Accept", "/users/self/pseudonyms", method="POST", pre=[adm], write=True,
              accept=JSON, form={"pseudonym[unique_id]": "new5@example.com"}),
         Case("/courses after pseudonym create", "/courses", pre=[adm, mk("c", {"pseudonym[unique_id]": "new4@example.com"})], write=True),
+    ]
+
+
+def logout_pages(s):
+    dlogin = login("disco.user@example.com", root="disco")
+    dout = Case("logout", "/logout", method="DELETE", root="disco")
+    plogin = login("plain.user@example.com")
+    forgery = {"X-Canvas-Test-Forgery": "1"}
+    return [
+        Case("logout_landing after logout", "/logout", root="disco", pre=[dlogin, dout], write=True),
+        Case("logout_landing twice", "/logout", root="disco", pre=[dlogin, dout, Case("l", "/logout", root="disco")], write=True),
+        Case("logout_landing logged out, no flash", "/logout", root="disco"),
+        Case("logout_confirm", "/logout", pre=[plogin], write=True),
+        Case("logout_confirm with a flash", "/logout", pre=[login("sa.admin@example.com")], write=True),
+        Case("logout without a CSRF token", "/logout", method="DELETE", pre=[plogin], write=True, headers=forgery),
+        Case("logout with a CSRF header", "/logout", method="DELETE", pre=[plogin], write=True,
+             headers={**forgery, "X-CSRF-Token": "@jar"}),
     ]
 
 
@@ -194,6 +225,8 @@ SETS = {
     "otp": otp,
     "remember_me": remember_me,
     "pseudonyms": pseudonyms,
+    "logout_pages": logout_pages,
 }
 SETS["gate4"] = lambda s: ms_office(s) + remember_me(s)
-SETS["all"] = lambda s: [c for k in list(SETS) if k not in ("all", "gate4") for c in SETS[k](s)]
+SETS["gate4b"] = lambda s: delegated(s) + logout_pages(s)
+SETS["all"] = lambda s: [c for k in list(SETS) if k not in ("all", "gate4", "gate4b") for c in SETS[k](s)]

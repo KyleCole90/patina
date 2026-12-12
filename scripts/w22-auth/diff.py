@@ -107,6 +107,9 @@ def one(base, s, c, jar):
     if jar:
         h["Cookie"] = "; ".join(f"{k}={v}" for k, v in jar.items())
     h.update(c.headers)
+    # "@jar": the masked token the `_csrf_token` cookie holds
+    if h.get("X-CSRF-Token") == "@jar":
+        h["X-CSRF-Token"] = urllib.parse.unquote(jar.get("_csrf_token", ""))
     data = None
     if c.json_body is not None:
         data = json.dumps(c.json_body).encode()
