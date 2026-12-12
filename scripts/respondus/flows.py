@@ -11,44 +11,25 @@ sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.dirname(_HERE))
 import cases as C
 from soap import envelope
-try:
-    from served import served_by
-except Exception:
-    served_by = None
+import gate_db
+from served import served_by
 
 RAILS, RUST, SEED_CMD, DB = sys.argv[1:5]
 NOW = os.environ.get("TEST_NOW", "2026-12-05T12:00:00.000000Z")
 HEADERS = ["content-type", "etag", "cache-control", "pragma", "allow", "content-length"]
-PG = "canvas-lms-postgres-1"
 
 
 def seed():
-    out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=subprocess.DEVNULL)
+    seeded = subprocess.run(SEED_CMD, shell=True, text=True, capture_output=True)
+    if seeded.returncode:
+        sys.stderr.write(seeded.stderr)
+        seeded.check_returncode()
+    out = seeded.stdout
     return json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
 
 
 def redis_db():
     return str(int(re.search(r'(\d+)$', DB).group(1)) + 1)
-
-
-def snapshot_db():
-    raw = subprocess.check_output(["docker", "exec", PG, "pg_dump", "-U", "postgres", "-d", DB, "--data-only", "--schema=public",
-                                   "--exclude-table=public.schema_migrations", "--exclude-table=public.ar_internal_metadata",
-                                   "--exclude-table=public.switchman_shards"], text=True, stderr=subprocess.DEVNULL)
-    return re.sub(r'COPY public\.\S+ \([^)]+\) FROM stdin;\n\\\.\n\n?', '', raw)
-
-
-def restore_db(snap):
-    trunc = ("SET session_replication_role = 'replica';\n"
-             "DO $$ DECLARE r record; has_rows boolean; BEGIN "
-             "FOR r IN SELECT schemaname, tablename FROM pg_tables WHERE schemaname = 'public' "
-             "AND tablename NOT IN ('schema_migrations','ar_internal_metadata','switchman_shards') LOOP "
-             "EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I LIMIT 1)', r.schemaname, r.tablename) INTO has_rows; "
-             "IF has_rows THEN EXECUTE format('DELETE FROM %I.%I', r.schemaname, r.tablename); END IF; "
-             "END LOOP; END $$;\n")
-    subprocess.run(["docker", "exec", "-i", PG, "psql", "-U", "postgres", "-d", DB, "-q", "-v", "ON_ERROR_STOP=1"],
-                   input=trunc + snap + "\nSET session_replication_role = 'origin';\n", text=True, stdout=subprocess.DEVNULL, check=True)
-    subprocess.run(["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", redis_db(), "FLUSHDB"], stdout=subprocess.DEVNULL, check=True)
 
 
 def redis_dump():
@@ -63,15 +44,7 @@ def redis_dump():
     return out
 
 
-def dump_tables(raw=None):
-    raw = raw if raw is not None else snapshot_db()
-    out = {}
-    for m in re.finditer(r'COPY public\.(\S+) \(([^)]+)\) FROM stdin;\n(.*?)\\\.\n', raw, re.S):
-        out[m.group(1)] = (m.group(2), sorted(m.group(3).splitlines()))
-    return out
-
-
-MASK = {"uuid", "request_context_id"}
+MASK = {"uuid", "request_context_id", "backtrace"}
 
 
 def masked(cols, lines):
@@ -83,6 +56,30 @@ def masked(cols, lines):
         for i in idx:
             if i < len(f):
                 f[i] = "M"
+        # New salts are random. Keep the cost and algorithm visible, so
+        # an unchanged legacy hash or a different upgrade still fails.
+        if "crypted_password" in names and "password_salt" in names:
+            i = names.index("crypted_password")
+            if re.fullmatch(r"\d+\$\d+\$\d+\$[a-f0-9]{64}\$[a-f0-9]{64}", f[i]):
+                f[i] = f[i].rsplit("$", 2)[0] + "$salt$hash"
+                f[names.index("password_salt")] = "M"
+                for col, pattern in (("persistence_token", r"[a-f0-9]{128}"), ("perishable_token", r"[a-zA-Z0-9_-]{20}")):
+                    j = names.index(col)
+                    if re.fullmatch(pattern, f[j]):
+                        f[j] = "M"
+        if "request_context_id" in names and "data" in names:
+            i = names.index("data")
+            # The Ruby process hashes Mime::Type with a random seed. The
+            # containers also have distinct hostnames and process IDs.
+            f[i] = re.sub(r"  hash: -?\d+", "  hash: H", f[i])
+            f[i] = re.sub(r"hostname: '?[0-9a-f]+'?", "hostname: M", f[i])
+            f[i] = re.sub(r"pid: \d+", "pid: P", f[i])
+            # SOAPException embeds the Ruby backtrace in the fault text.
+            # The frame count changes where the 1024-char truncation falls.
+            for col in ("message", "data"):
+                j = names.index(col)
+                f[j] = re.sub(r'(<backtrace n1:arrayType="xsd:anyType)\[\d+\].*?\.\.\.<truncated>',
+                              r'\1[frames]...<truncated>', f[j])
         # error_reports.data carries the request's random id, and the proxy
         # adds X-Forwarded-For to the env it records
         line = re.sub(r"request_id: [0-9a-f-]{36}", "request_id: M", "\t".join(f))
@@ -98,7 +95,8 @@ def full_diff(ta, tb, la="R", lb="S"):
         if xa != xb and len(xa) == len(xb) == 1:
             names = [c.strip().strip('"') for c in cols.split(",")]
             fa, fb = xa[0].split("\t"), xb[0].split("\t")
-            cs = [f"{n}: {a[next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y),0)-80:][:300]!r} vs {b[next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y),0)-80:][:300]!r}" for n, a, b in zip(names, fa, fb) if a != b]
+            at = lambda a, b: max(0, next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))) - 80)
+            cs = [f"{n}: {a[at(a, b):][:300]!r} vs {b[at(a, b):][:300]!r}" for n, a, b in zip(names, fa, fb) if a != b]
             probs.append(f"table {t} row differs in " + "\n        ".join(cs))
         elif xa != xb:
             probs.append(f"table {t} ({cols[:300]}):\n      {la}: {[l for l in xa if l not in xb][:3]}\n      {lb}: {[l for l in xb if l not in xa][:3]}")
@@ -139,17 +137,27 @@ def compare(a, b):
     if a[0] != b[0]:
         probs.append(f"status {a[0]} vs {b[0]}")
     for h in HEADERS + ["set-cookie-names"]:
+        if h == "content-length" and a[0] >= 500 and b[0] >= 500:
+            # The two HTML layouts indent differently. Validate each
+            # declared length against the actual body before comparing DOM text.
+            for status, headers, body in (a, b):
+                if headers.get(h) != str(len(body.encode())):
+                    probs.append(f"incorrect {h} for {status}")
+            continue
         if a[1].get(h) != b[1].get(h):
             probs.append(f"{h}: {a[1].get(h)!r} vs {b[1].get(h)!r}")
     x, y = a[2], b[2]
     if a[0] >= 500 and b[0] >= 500:
         # error pages carry request ids; compare their text only
-        x = re.sub(r'[0-9a-f-]{36}|\d{5,}', 'N', re.sub(r'\s+', ' ', x))
-        y = re.sub(r'[0-9a-f-]{36}|\d{5,}', 'N', re.sub(r'\s+', ' ', y))
+        x = re.sub(r'[0-9a-f-]{36}|\d{5,}', 'N', re.sub(r'\s+', ' ', x)).strip()
+        y = re.sub(r'[0-9a-f-]{36}|\d{5,}', 'N', re.sub(r'\s+', ' ', y)).strip()
     if x != y:
         i = next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))
         probs.append(f"body\n      R: {x[max(0, i - 200):i + 300]!r}\n      S: {y[max(0, i - 200):i + 300]!r}")
-    who = f" ({served_by(b[1])})" if served_by else ""
+    server = served_by(b[1])
+    if os.environ.get("REQUIRE_RUST") and server != "rust":
+        probs.append(f"served by {server}")
+    who = f" ({server})"
     return probs, who
 
 
@@ -163,17 +171,25 @@ except urllib.error.HTTPError:
 flows = C.flows(s)
 if os.environ.get("ONLY"):
     flows = [f for f in flows if re.search(os.environ["ONLY"], f[0])]
-snap = snapshot_db()
-base_tables = dump_tables(snap)
+snap = gate_db.snapshot(DB)
+base_tables = gate_db.tables(snap)
 ok = 0
 for name, flow in flows:
     runs = {}
     sides = (("rails", RAILS),) if RUST == "-" else (("rails", RAILS), ("rust", RUST))
     for side, base in sides:
-        restore_db(snap)
+        gate_db.restore(DB, snap, redis_db())
+        # Folder.assert_path and the special accounts may have been cached
+        # during a previous flow, before these rows were restored.
+        urllib.request.urlopen(urllib.request.Request(
+            RAILS + "/health_check", headers={"X-Canvas-Test-Reset": "1"}), timeout=120).close()
         sd = Side(base, s)
         flow(sd)
-        runs[side] = (sd.log, dump_tables(), redis_dump())
+        runs[side] = (sd.log, gate_db.tables(gate_db.snapshot(DB)), redis_dump())
+        if os.environ.get("DUMP"):
+            safe = name.replace("/", "_")
+            with open(f"{os.environ['DUMP']}.{safe}.{side}", "w") as f:
+                json.dump([sd.log, runs[side][1].get("error_reports")], f)
     if RUST == "-":
         print("RAILS " + name + "  " + " ".join(str(r[0]) for _, r in runs["rails"][0]))
         for st, r in runs["rails"][0]:

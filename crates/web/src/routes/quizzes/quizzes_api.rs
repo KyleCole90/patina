@@ -26,7 +26,7 @@ use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 
 /// Render ActiveModel/Canvas API errors matching `Api::Errors::Reporter.to_json`.
-fn render_quiz_errors(
+pub(super) fn render_quiz_errors(
     call: &Call,
     status: StatusCode,
     errs: &[(&str, &str, &str)],
@@ -854,6 +854,12 @@ async fn create_action(
     } else {
         None
     };
+    let local_due_at = if let Some(d) = due_at.filter(|_| should_build_assignment) {
+        let tz = canvas_db::assignments_store::course_write_meta(pool, course.id).await?.time_zone;
+        Some(crate::time_parse::course_zone(pool, tz.as_deref(), course.root_account_id).await?.utc_to_local(d))
+    } else {
+        None
+    };
     let created_asg_id = if should_build_assignment {
         let ag_id = match assignment_group_id {
             Some(id) => id,
@@ -863,12 +869,12 @@ async fn create_action(
                 def
             }
         };
-        let asg_ws = if publish_requested == Some(true) {
+        let asg_ws = if !explicit_graded && publish_requested == Some(true) {
             "published"
         } else {
             "unpublished"
         };
-        let aid = qdb::insert_quiz_linked_assignment(
+        let aid = qdb::insert_quiz_linked_assignment_in_zone(
             pool,
             course.id,
             course.root_account_id,
@@ -884,6 +890,7 @@ async fn create_action(
             // `build_assignment` and `update_assignment` never set it
             None,
             now,
+            local_due_at,
         )
         .await?;
         Some(aid)
@@ -948,6 +955,9 @@ async fn create_action(
         if publish_requested == Some(true) {
             quiz.workflow_state = "available".to_string();
             quiz.published_at = Some(now);
+            if quiz_type == "assignment" {
+                quiz.points_possible = Some(0.0);
+            }
             quiz.quiz_data = Some("--- []\n".to_string());
         }
         quiz.require_lockdown_browser = require_lockdown_browser;
@@ -993,14 +1003,28 @@ async fn create_action(
             now,
         )
         .await?;
-        // `update_api_quiz` saves again only for `published`
-        if publish_requested.is_some() {
-            canvas_db::quiz_versions::after_save(pool, Some(&first), quiz.id, now).await?;
-        }
     }
 
     if let (Some(save), Some(aid)) = (&asg_save, created_asg_id) {
-        save.after_create(&call, course.id, course.root_account_id, aid, me, "rust:quizzes/quizzes_api#create", now).await?;
+        let publish = publish_requested == Some(true);
+        if explicit_graded && publish {
+            // Quiz#build_assignment saved a draft. Quiz#publish! syncs the
+            // assignment a second time, after summing the question points.
+            qdb::sync_quiz_linked_assignment(
+                pool, aid, quiz.title.as_deref(), quiz.description.as_deref(), quiz.due_at,
+                quiz.lock_at, quiz.unlock_at, quiz.points_possible, assignment_group_id,
+                "published", quiz.only_visible_to_overrides, None, now,
+            ).await?;
+            crate::routes::assignments::refresh_participation_counts(pool, course.id, 1, now).await?;
+        }
+        save.after_create_with_state(
+            &call.ctx.app, course.id, course.root_account_id, aid, me, "rust:quizzes/quizzes_api#create", now,
+            !explicit_graded && publish,
+        ).await?;
+    }
+    // `update_api_quiz` saves again only for `published`
+    if publish_requested.is_some() {
+        canvas_db::quiz_versions::after_save(pool, Some(&first), quiz.id, now).await?;
     }
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     let active_sections_count = qdb::course_active_section_count(pool, course.id).await?;
@@ -1295,10 +1319,6 @@ async fn update_action(
                             &[("invalid_quiz_type", "invalid_quiz_type", "Quiz type is not valid")],
                         ));
                     }
-                    let will_be_graded = matches!(s, "assignment" | "graded_survey");
-                    if will_be_graded != was_graded {
-                        return Err(Fallback("quizzes_api update graded transition"));
-                    }
                     quiz.quiz_type = Some(s.to_string());
                 }
             }
@@ -1575,10 +1595,6 @@ async fn update_action(
                 if want_pub && !quiz.is_published() {
                     let has_entries = qdb::count_active_quiz_questions(pool, quiz.id).await? > 0
                         || !qdb::list_quiz_groups(pool, quiz.id).await?.is_empty();
-                    if has_entries && qdb::quiz_has_student_submissions(pool, quiz.id).await? {
-                        // `generate_quiz_data` then runs `check_if_submissions_need_review`
-                        return Err(Fallback("quizzes_api update publish with questions"));
-                    }
                     quiz.workflow_state = "available".to_string();
                     quiz.published_at = Some(now);
                     if qdb::course_is_horizon(pool, course.id).await? {
@@ -1676,6 +1692,12 @@ async fn update_action(
         }
 
         let before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
+        let graded = quiz.is_graded();
+        let assignment_change = if was_graded != graded {
+            super::common::AssignmentChange::prepare(&call, &course, &mut quiz, graded, now).await?
+        } else {
+            super::common::AssignmentChange::Unchanged
+        };
         qdb::update_quiz_full_fields(
             pool,
             quiz.id,
@@ -1724,19 +1746,6 @@ async fn update_action(
             quiz.question_count = Some(qcount);
             quiz.unpublished_question_count = Some(qcount);
         }
-        canvas_db::quiz_versions::after_save(pool, Some(&before), quiz.id, now).await?;
-        crate::master_courses::mark_downstream_if_child(
-            pool,
-            "Quizzes::Quiz",
-            quiz.id,
-            orig_quiz.migration_id.as_deref(),
-            canvas_db::master_courses::RestrictedModel::Quiz,
-            &mc_changed,
-            false,
-            now,
-        )
-        .await?;
-
         if let Some(aid) = quiz.assignment_id {
             let asg_ws = if quiz.is_published() {
                 "published"
@@ -1755,11 +1764,34 @@ async fn update_action(
                 quiz.assignment_group_id,
                 asg_ws,
                 quiz.only_visible_to_overrides,
-                quiz.allowed_attempts,
+                None,
                 now,
             )
             .await?;
         }
+        assignment_change.refresh_students(&call, &course, now).await.map_err(Fallback::after_write)?;
+        let changed_title = (orig_quiz.title != quiz.title).then_some(quiz.title.as_deref()).flatten();
+        assignment_change.update_assignment(&call, &course, quiz.id, changed_title, now).await.map_err(Fallback::after_write)?;
+        canvas_db::quiz_versions::after_save_leading(
+            pool, Some(&before), quiz.id, now, assignment_change.version_order(),
+        ).await?;
+        if new_quiz_data.is_some() {
+            super::common::review_after_publish(pool, course.id, quiz.id, now)
+                .await.map_err(Fallback::after_write)?;
+        }
+        crate::master_courses::mark_downstream_if_child(
+            pool,
+            "Quizzes::Quiz",
+            quiz.id,
+            orig_quiz.migration_id.as_deref(),
+            canvas_db::master_courses::RestrictedModel::Quiz,
+            &mc_changed,
+            false,
+            now,
+        )
+        .await?;
+
+        assignment_change.finish(&call, &course, quiz.id, now).await.map_err(Fallback::after_write)?;
     }
 
     if jsonapi {
@@ -1867,9 +1899,7 @@ async fn destroy_action(
             .await?
             .map(|a| (a.id, a.assignment_group_id));
     }
-    if let Some((aid, _)) = live_asg {
-        super::common::guard_quiz_assignment_destroy(pool, aid, quiz.id).await?;
-    }
+    let assignment = super::common::plan_assignment_destroy(&call, course.id, quiz.id, live_asg).await?;
     let tags = super::common::QuizTagsDestroy::plan(&call, course.id, quiz.id).await?;
 
     let now = call.ctx.clock.now_naive();
@@ -1886,9 +1916,9 @@ async fn destroy_action(
         now,
     )
     .await?;
-    if let Some((aid, group_id)) = live_asg {
+    if let Some(plan) = assignment {
         // `Quizzes::Quiz#destroy` -> `assignment.destroy`
-        super::common::destroy_quiz_assignment(&call, course.id, course.root_account_id, aid, group_id, now).await?;
+        super::common::destroy_quiz_assignment(&call, course.id, course.root_account_id, plan, now).await?;
     }
     quiz.workflow_state = "deleted".into();
     quiz.deleted_at = Some(now);

@@ -8,7 +8,7 @@ use base64::Engine;
 use canvas_core::marshal::{self, Encoding, RHash, RString, Value};
 
 use super::soap::RStr;
-use crate::api::Fallback;
+use chrono::{DateTime, NaiveDateTime};
 
 /// A Ruby String in the session, with its encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,24 +51,29 @@ impl SVal {
 
 /// The session hash, in Ruby's insertion order.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Session(Vec<(SStr, SVal)>);
+pub(super) struct Session {
+    entries: Vec<(SStr, SVal)>,
+    // Keep the original object graph for opaque fields and Marshal links.
+    // Marshal values contain Rc, so carry bytes across await points instead.
+    original: Option<Vec<u8>>,
+}
 
 impl Session {
     pub fn get(&self, key: &str) -> Option<&SVal> {
         let k = SStr::utf8(key);
-        self.0.iter().find(|(x, _)| x.same_key(&k)).map(|(_, v)| v)
+        self.entries.iter().find(|(x, _)| x.same_key(&k)).map(|(_, v)| v)
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut SVal> {
         let k = SStr::utf8(key);
-        self.0.iter_mut().find(|(x, _)| x.same_key(&k)).map(|(_, v)| v)
+        self.entries.iter_mut().find(|(x, _)| x.same_key(&k)).map(|(_, v)| v)
     }
 
     /// `session[key] = value`: an existing key keeps its place.
     pub fn set(&mut self, key: &str, value: SVal) {
         match self.get_mut(key) {
             Some(v) => *v = value,
-            None => self.0.push((SStr::utf8(key), value)),
+            None => self.entries.push((SStr::utf8(key), value)),
         }
     }
 }
@@ -78,43 +83,76 @@ pub(super) enum Loaded {
     Session(Session),
     /// `ActiveSupport::MessageVerifier::InvalidSignature`.
     Invalid,
+    /// A valid signature with data that cannot be deserialized as a session.
+    BadData,
 }
 
 const SEPARATOR: &str = "--";
 const DIGEST_HEX: usize = 40;
 
 /// `@verifier.verify(context)` (Rails 8 `MessageVerifier#verify`).
-pub(super) fn verify(context: &RStr, key: &str) -> Result<Loaded, Fallback> {
+pub(super) fn verify(context: &RStr, key: &str, now: NaiveDateTime) -> Loaded {
     // only an ASCII message can carry the hex digest Rails compares; a
     // non-ASCII one fails `digest_matches_data?` whatever its bytes
-    let Some(signed) = context.text().filter(|s| s.is_ascii()) else { return Ok(Loaded::Invalid) };
-    let Some(idx) = signed.len().checked_sub(DIGEST_HEX + SEPARATOR.len()) else { return Ok(Loaded::Invalid) };
+    let Some(signed) = context.text().filter(|s| s.is_ascii()) else { return Loaded::Invalid };
+    let Some(idx) = signed.len().checked_sub(DIGEST_HEX + SEPARATOR.len()) else { return Loaded::Invalid };
     if &signed[idx..idx + 2] != SEPARATOR {
-        return Ok(Loaded::Invalid);
+        return Loaded::Invalid;
     }
     let (encoded, digest) = (&signed[..idx], &signed[idx + 2..]);
     // `data.present? && digest.present?`
     if encoded.chars().all(|c| c.is_ascii_whitespace()) || digest.chars().all(|c| c.is_ascii_whitespace()) {
-        return Ok(Loaded::Invalid);
+        return Loaded::Invalid;
     }
     let expected = canvas_core::token::hashed(encoded, key);
     if !constant_eq(digest.as_bytes(), expected.as_bytes()) {
-        return Ok(Loaded::Invalid);
+        return Loaded::Invalid;
     }
-    // a signed message is one this API generated: strict Base64 of a Marshal hash
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| Fallback("respondus context not strict base64"))?;
-    let value = marshal::decode(&raw).map_err(|_| Fallback("respondus context Marshal shape"))?;
-    let session = to_session(&value).ok_or(Fallback("respondus context Marshal shape"))?;
-    // object links (`@`) would re-dump as links; a rebuilt tree has none
-    if marshal::encode(&from_session(&session)) != raw {
-        return Err(Fallback("respondus context Marshal links"));
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    let Ok(mut raw) = STANDARD.decode(encoded).or_else(|_| URL_SAFE_NO_PAD.decode(encoded)) else {
+        return Loaded::Invalid;
+    };
+    // ActiveSupport::Messages::Metadata supports both the legacy JSON
+    // envelope and metadata serialized alongside the data. verify is called
+    // without a purpose, so a purpose-bound message must never be accepted.
+    if raw.starts_with(br#"{"_rails":{"message":"#) {
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&raw) else { return Loaded::Invalid };
+        let meta = &json["_rails"];
+        if !valid_metadata(&meta["pur"], &meta["exp"], now) {
+            return Loaded::Invalid;
+        }
+        let Some(inner) = meta["message"].as_str().and_then(|s| STANDARD.decode(s).ok()) else {
+            return Loaded::Invalid;
+        };
+        raw = inner;
     }
-    if session.get("_rails").is_some() {
-        return Err(Fallback("respondus context metadata envelope"));
+    let Ok(mut value) = marshal::decode(&raw) else { return Loaded::BadData };
+    if let Some(meta) = hash_field(&value, "_rails") {
+        if !matches!(meta, Value::Hash(_)) { return Loaded::BadData; }
+        let field = |name| match hash_field(meta, name) {
+            Some(Value::Str(s)) => serde_json::Value::String(String::from_utf8_lossy(&s.bytes).into_owned()),
+            None | Some(Value::Nil) => serde_json::Value::Null,
+            _ => serde_json::Value::Bool(false),
+        };
+        if !valid_metadata(&field("pur"), &field("exp"), now) { return Loaded::Invalid; }
+        let Some(data) = hash_field(meta, "data") else { return Loaded::BadData };
+        value = data.clone();
     }
-    Ok(Loaded::Session(session))
+    match to_session(&value) {
+        Some(session) => Loaded::Session(session),
+        None => Loaded::BadData,
+    }
+}
+
+fn hash_field<'a>(data: &'a Value, key: &str) -> Option<&'a Value> {
+    let Value::Hash(h) = data else { return None };
+    h.entries.iter().find_map(|(k, v)| matches!(k, Value::Str(s) if s.bytes == key.as_bytes()).then_some(v))
+}
+
+fn valid_metadata(purpose: &serde_json::Value, expiry: &serde_json::Value, now: NaiveDateTime) -> bool {
+    (purpose.is_null() || purpose.as_str() == Some(""))
+        && (expiry.is_null() || expiry.as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|t| now < t.naive_utc()))
 }
 
 /// `@verifier.generate(session)`.
@@ -130,15 +168,20 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn to_session(v: &Value) -> Option<Session> {
     let Value::Hash(h) = v else { return None };
-    if h.default.is_some() {
-        return None;
-    }
-    let mut out = Vec::new();
+    let mut session = Session::default();
     for (k, v) in &h.entries {
-        let Value::Str(k) = k else { return None };
-        out.push((SStr { bytes: k.bytes.clone(), enc: k.encoding }, to_sval(v)?));
+        let Value::Str(k) = k else { continue };
+        if let Some(val) = to_sval(v) {
+            session.entries.push((SStr { bytes: k.bytes.clone(), enc: k.encoding }, val));
+        } else if matches!(k.bytes.as_slice(), b"user_id" | b"selection_state" | b"pending_migration_id" | b"pending_migration_itemType") {
+            return None;
+        }
     }
-    Some(Session(out))
+    let original = marshal::encode(v);
+    if marshal::encode(&from_session(&session)) != original {
+        session.original = Some(original);
+    }
+    Some(session)
 }
 
 fn to_sval(v: &Value) -> Option<SVal> {
@@ -167,10 +210,23 @@ fn from_sval(v: &SVal) -> Value {
 }
 
 fn from_session(s: &Session) -> Value {
-    Value::Hash(Rc::new(RHash {
-        entries: s.0.iter().map(|(k, v)| (str_value(k), from_sval(v))).collect(),
-        default: None,
-    }))
+    let mut hash = match s.original.as_deref().and_then(|bytes| marshal::decode(bytes).ok()) {
+        Some(Value::Hash(h)) => (*h).clone(),
+        _ => RHash { entries: Vec::new(), default: None },
+    };
+    for (key, val) in &s.entries {
+        let existing = hash.entries.iter_mut().find(|(k, _)| {
+            matches!(k, Value::Str(name) if name.bytes == key.bytes && (name.bytes.is_ascii() || name.encoding == key.enc))
+        });
+        if let Some((_, existing)) = existing {
+            if to_sval(existing).as_ref() != Some(val) {
+                *existing = from_sval(val);
+            }
+        } else {
+            hash.entries.push((str_value(key), from_sval(val)));
+        }
+    }
+    Value::Hash(Rc::new(hash))
 }
 
 #[cfg(test)]
@@ -191,7 +247,7 @@ mod tests {
             "BAh7B0kiDHVzZXJfaWQGOgZFVGkCMHVJIhRzZWxlY3Rpb25fc3RhdGUGOwBUWwZJIgYxBjsAVA==--5d7323774b09968b576beb1b5d6159b95da52afd"
         );
         let rstr = RStr { bytes: ctx.into_bytes(), binary: false };
-        let Loaded::Session(back) = verify(&rstr, KEY).unwrap() else { panic!("invalid") };
+        let Loaded::Session(back) = verify(&rstr, KEY, NaiveDateTime::default()) else { panic!("invalid") };
         assert_eq!(back, s);
         // {"user_id" => 10000000000001, "x" => [nil, true, false, -5, "a".b]}
         let mut s = Session::default();
@@ -209,7 +265,7 @@ mod tests {
         let last = bad.len() - 1;
         bad[last] = if bad[last] == b'0' { b'1' } else { b'0' };
         for b in [bad, b"abc".to_vec(), b"BAh7AA==".to_vec()] {
-            assert!(matches!(verify(&RStr { bytes: b, binary: false }, KEY), Ok(Loaded::Invalid)));
+            assert!(matches!(verify(&RStr { bytes: b, binary: false }, KEY, NaiveDateTime::default()), Loaded::Invalid));
         }
     }
 }

@@ -108,7 +108,9 @@ pub(super) async fn rewrite_question_display_html(
                 obj.insert(raw_key.to_string(), Value::String(raw.clone()));
                 if !raw.is_empty() {
                     let rewritten = crate::user_content::rewrite_html(ureq, &raw, &uc).await?;
-                    obj.insert(key.to_string(), Value::String(rewritten));
+                    let html = canvas_a11y::user_content::quiz_equation_accessibility(&rewritten)
+                        .unwrap_or(rewritten);
+                    obj.insert(key.to_string(), Value::String(html));
                 }
             }
         }
@@ -200,14 +202,6 @@ async fn quizzes_edit_inner(
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
     crate::api::format::segment(&raw_quiz)?;
-    // `@quiz.title = params[:title]` and `@quiz.due_at = params[:due_at]` render
-    // unsaved; a real due date or group id still goes to Rails
-    if req.params.get("fixup_quiz_math_questions") == Some("1")
-        || req.params.get("due_at").is_some_and(|d| !d.is_empty())
-        || req.params.get("assignment_group_id").is_some()
-    {
-        return Err(Fallback("quizzes#edit query override params"));
-    }
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#edit non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Edit)).await;
     };
@@ -225,13 +219,6 @@ async fn quizzes_edit_inner(
         return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Edit)).await;
     };
     let quiz_id = quiz.id;
-    if let Some(t) = req.params.get("title") {
-        quiz.title = Some(t.to_string());
-    }
-    if req.params.get("due_at").is_some() {
-        quiz.due_at = None;
-    }
-
     let course_env = penv::course_env(pool, course_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
@@ -294,6 +281,18 @@ async fn quizzes_edit_inner(
         .await;
     }
 
+    let crumb = quiz.title.clone().unwrap_or_default();
+    if let Some(t) = req.params.get("title") {
+        quiz.title = Some(t.to_string());
+    }
+    if let Some(due) = req.params.get("due_at") {
+        let zone = crate::time_parse::request_zone(&req.ctx).await?;
+        quiz.due_at = crate::time_parse::ar_cast(&zone, due, req.ctx.clock.now_naive());
+    }
+    if let Some(id) = req.params.get("assignment_group_id") {
+        quiz.assignment_group_id = (!id.trim().is_empty()).then(|| crate::api::paginate::ruby_to_i(id));
+    }
+
     let master_course_data =
         super::common::quiz_master_course_data(pool, course_id, &quiz, ctx.can("read_as_admin")).await?;
     // Restricted child content renders locked fields in the edit form.
@@ -306,14 +305,8 @@ async fn quizzes_edit_inner(
     if locks.content && quiz.description.is_none() {
         return Err(Fallback::nil_method("html_safe"));
     }
-    if has_gp {
-        return Err(Fallback("quizzes#edit grading periods"));
-    }
     let has_student_submissions = qdb::quiz_has_student_submissions(pool, quiz.id).await?;
-    // `current_quiz_question_regrades` feed `ENV.REGRADE_OPTIONS`
-    if has_student_submissions && qdb::quiz_has_regrades(pool, quiz.id).await? {
-        return Err(Fallback("quizzes#edit has student submissions"));
-    }
+
 
     let ureq = crate::user_content::Req {
         ctx: &req.ctx,
@@ -338,8 +331,15 @@ async fn quizzes_edit_inner(
     let teasers = questions.len() > QUIZ_QUESTIONS_DETAIL_LIMIT;
 
     // Decode questions and validate they are supported by our direct renderer.
+    let mut math_changes = Vec::new();
     let mut decoded_questions: Vec<(QuizQuestionRow, Value)> = Vec::with_capacity(questions.len());
-    for q in questions {
+    for mut q in questions {
+        if req.params.get("fixup_quiz_math_questions") == Some("1")
+            && let Some(yaml) = super::math::fix(q.question_data.as_deref(), Some((q.id, q.assessment_question_id)))
+        {
+            math_changes.push((q.id, yaml.clone()));
+            q.question_data = Some(yaml);
+        }
         let mut qd = decode_yaml_json(q.question_data.as_deref())?.unwrap_or_else(|| json!({}));
         let qtype = qd
             .get("question_type")
@@ -347,7 +347,7 @@ async fn quizzes_edit_inner(
             .unwrap_or("");
         // a calculated question renders its variables and solutions when editing
         if qtype == "calculated_question" && !(teasers && q.quiz_group_id.is_none()) && calculated_holders(Some(&qd)).is_none() {
-            return Err(Fallback("quizzes#edit calculated question values"));
+            return Err(Fallback::raised("ActionView::Template::Error", "invalid calculated question variables".into()));
         }
         let loc = format!("quiz_question_{}", q.id);
         rewrite_question_display_html(&ureq, "Course", course_id, Some(me), cp.course_is_public, &loc, &mut qd).await?;
@@ -356,17 +356,6 @@ async fn quizzes_edit_inner(
 
     // Load active assignment groups; create the default group below after all fallbacks pass.
     let mut asg_groups = qdb::list_course_assignment_groups(pool, course_id).await?;
-
-    // Validate overrides for `ENV.ASSIGNMENT_OVERRIDES`.
-    for ov in &all_ovs {
-        if !matches!(
-            ov.set_type.as_str(),
-            "CourseSection" | "ADHOC" | "Course" | "Group" | "Noop"
-        ) || ov.context_module_id.is_some()
-        {
-            return Err(Fallback("quizzes#edit non-standard override"));
-        }
-    }
 
     let fenv = FlagEnv {
         pool,
@@ -419,9 +408,12 @@ async fn quizzes_edit_inner(
 
     let suppress_assignments =
         account_inherited_bool(&account_chain, "suppress_assignments", false);
-    if suppress_assignments {
-        return Err(Fallback("quizzes#edit suppress_assignments enabled"));
-    }
+    let suppress_assignment = if suppress_assignments {
+        Some(match quiz.assignment_id {
+            Some(id) => qdb::find_assignment_ar(pool, id).await?.is_some_and(|a| a.suppress_assignment),
+            None => false,
+        })
+    } else { None };
 
     let assign_to_tags =
         account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
@@ -496,6 +488,9 @@ async fn quizzes_edit_inner(
     let groups_meta = qdb::groups_override_meta(pool, &group_ids).await?;
 
     // Build `ASSIGNMENT_OVERRIDES` JSON matching `Api::V1::AssignmentOverride#assignment_overrides_json`.
+    let module_ids = all_ovs.iter().filter_map(|ov| ov.context_module_id).collect::<Vec<_>>();
+    let module_names = canvas_db::assignments_store::context_module_names_by_ids(pool, &module_ids)
+        .await?.into_iter().collect::<std::collections::HashMap<_, _>>();
     let mut ovs_json = Vec::new();
     for ov in &all_ovs {
         let mut o = Map::new();
@@ -505,6 +500,10 @@ async fn quizzes_edit_inner(
             json!(ov.title.as_deref().unwrap_or("")),
         );
         o.insert("unassign_item".into(), json!(ov.unassign_item));
+        if let Some(id) = ov.context_module_id {
+            o.insert("context_module_id".into(), json!(id));
+            o.insert("context_module_name".into(), json!(module_names.get(&id)));
+        }
         if let Some(aid) = ov.assignment_id {
             o.insert("assignment_id".into(), json!(aid));
         }
@@ -579,11 +578,12 @@ async fn quizzes_edit_inner(
     let active_sections_count = sections.len() as i64;
     let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
     let subs_asg_ids = qdb::assignment_ids_with_submissions(pool, &aids).await?;
-    let can_unpublish = quiz
+    let can_unpublish = qdb::quiz_ids_with_student_submissions(pool, &[quiz.id]).await?.is_empty() && quiz
         .assignment_id
         .is_none_or(|aid| !subs_asg_ids.contains(&aid));
     let now = req.ctx.clock.now_naive();
     let mut quiz_json_val = serialize_quiz_json_parts(
+        &req.ctx,
         &shell.base_url,
         Some(me),
         now,
@@ -662,14 +662,16 @@ async fn quizzes_edit_inner(
         )),
     );
     env.insert("CONTEXT_ACTION_SOURCE".into(), json!("quizzes"));
-    env.insert("REGRADE_OPTIONS".into(), json!({}));
+    let regrades = qdb::current_regrade_options(pool, quiz.id, ver).await?
+        .into_iter().map(|(id, option)| (id.to_string(), Value::String(option))).collect();
+    env.insert("REGRADE_OPTIONS".into(), Value::Object(regrades));
     env.insert(
         "quiz_max_combination_count".into(),
         json!(QUIZ_MAX_COMBINATION_COUNT),
     );
     env.insert("SHOW_QUIZ_ALT_TEXT_WARNING".into(), json!(true));
     env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
-    env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(has_gp));
     env.insert(
         "MAX_NAME_LENGTH_REQUIRED_FOR_ACCOUNT".into(),
         json!(max_name_length_required),
@@ -680,6 +682,14 @@ async fn quizzes_edit_inner(
         "context_rubric_associations_url".into(),
         json!(format!("/courses/{course_id}/rubric_associations")),
     );
+    if has_gp {
+        let term = canvas_db::discussions_store::course_enrollment_term_id(pool, course_id).await?;
+        let (group, rows) = canvas_db::gradebook_rows::course_grading_periods(pool, course_id, term.unwrap_or(0)).await?;
+        let (periods, _) = crate::routes::gradebook::build_grading_periods_json(
+            pool, &fenv, &shell, &ctx, group.as_ref(), &rows, now,
+        ).await?;
+        env.insert("active_grading_periods".into(), Value::Array(periods));
+    }
     if let Some(mc) = master_course_data {
         env.insert("MASTER_COURSE_DATA".into(), mc);
     }
@@ -762,6 +772,7 @@ async fn quizzes_edit_inner(
         cancel_url: &cancel_url,
         has_student_submissions,
         post_to_sis,
+        suppress_assignment,
         locks,
         banks: &banks,
     });
@@ -794,14 +805,16 @@ async fn quizzes_edit_inner(
         // `named_context_url` crumbs render as paths
         crumbs: vec![
             Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes")),
-            Crumb::link(display_title, format!("/courses/{course_id}/quizzes/{quiz_id}")),
+            Crumb::link(crumb, format!("/courses/{course_id}/quizzes/{quiz_id}")),
         ],
         active_tab: Some("quizzes".into()),
         context_in_env: true,
         content,
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    let response = page::render(&req, &shell, page).await?;
+    super::math::save(pool, math_changes, qdb::MathTarget::Quiz(quiz_id), now).await;
+    Ok(response)
 }
 
 /// Blueprint child content locks (`MASTER_COURSE_DATA` restrictions):
@@ -838,6 +851,7 @@ struct EditContentArgs<'a> {
     has_student_submissions: bool,
     /// The "Sync to SIS" option: whether it's checked, and the SIS name.
     post_to_sis: Option<(bool, String)>,
+    suppress_assignment: Option<bool>,
     locks: Locks,
     /// `@banks_hash`: `(id, title, context_type, context_id, active question count)`
     banks: &'a [(i64, Option<String>, String, i64, i64)],
@@ -1148,7 +1162,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
         let sel = if a.current_group_id == Some(*gid) {
             " selected"
         } else {
-            ""
+            " "
         };
         let _ = write!(
             out,
@@ -1176,12 +1190,17 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
                  </div>\n\
                </div>\n\
              </div>\n\
-             <div class=\"control-group\">\n\
-               <div class=\"controls\">\n\
-                 <p class=\"option-caption\"><strong>Options</strong></p>\n\
 ",
         html_escape(&pts_display)
     );
+    if let Some(checked) = a.suppress_assignment {
+        out.push_str("<div class=\"controls\">\n<p class=\"option-caption\"><strong>Grading Visibility</strong></p>\n\
+                      <label class=\"checkbox\" id=suppress_assignment_option>\n");
+        render_checkbox(out, "quiz[suppress_assignment]", "quiz_suppress_assignment", checked);
+        out.push_str("\n Hide from gradebook view and student grades view\n</label>\n</div>\n");
+    }
+    out.push_str("<div class=\"control-group\">\n<div class=\"controls\">\n\
+                  <p class=\"option-caption\"><strong>Options</strong></p>\n");
     if let Some((checked, name)) = &a.post_to_sis {
         out.push_str("<label class=\"checkbox\" id=post_to_sis_option>\n");
         render_checkbox(out, "quiz[post_to_sis]", "quiz_post_to_sis", *checked);
@@ -2064,31 +2083,34 @@ pub(super) fn render_display_question(
 /// `<%= value %>`: Ruby's `to_s` of a question data value, escaped. `None`
 /// where a Float would print in scientific notation.
 fn ruby_to_s(v: Option<&Value>) -> Option<String> {
-    Some(match v {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::Bool(b)) => b.to_string(),
-        Some(Value::String(s)) => html_escape(s),
-        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
-        Some(Value::Number(n)) => {
-            let f = n.as_f64()?;
-            if f != 0.0 && !(1e-4..1e16).contains(&f.abs()) {
-                return None;
-            }
-            let s = format!("{f:?}");
-            if s.contains('e') { return None; }
-            s
-        }
-        Some(_) => return None,
-    })
+    Some(html_escape(&super::take_page::interpolate(v)))
 }
 
-/// `render_number(num)` (`I18n.n(round_if_whole(num))`) for a small number.
+/// QuizzesHelper#render_number retains percentage suffixes and uses
+/// `%g` when a value has a scientific representation.
 fn render_number_value(v: Option<&Value>) -> Option<String> {
-    let f = v?.as_f64()?;
-    if f.abs() >= 1000.0 || (f != 0.0 && f.abs() < 1e-4) {
-        return None;
+    let raw = super::take_page::interpolate(v);
+    let percent = raw.contains('%');
+    let n = raw.replace('%', "").trim().parse::<f64>().unwrap_or_default();
+    if raw.contains('e') || (n != 0.0 && !(1e-4..1e16).contains(&n.abs())) {
+        let scientific = format!("{n:.5e}");
+        let (digits, exponent) = scientific.split_once('e')?;
+        let exponent: i32 = exponent.parse().ok()?;
+        if !(-4..6).contains(&exponent) {
+            let digits = digits.trim_end_matches('0').trim_end_matches('.');
+            return Some(format!("{digits}e{exponent:+03}"));
+        }
+        return Some(format!("{n:.precision$}", precision = (5 - exponent) as usize)
+            .trim_end_matches('0').trim_end_matches('.').to_string());
     }
-    Some(if f.fract() == 0.0 { format!("{}", f as i64) } else { format!("{f:?}") })
+    let mut output = crate::i18n::delimited("en", n.trunc() as i64);
+    if let Some((_, rest)) = n.to_string().split_once('.') {
+        if n < 0.0 && n > -1.0 { output.insert(0, '-'); }
+        output.push('.');
+        output.push_str(rest);
+    }
+    if percent { output.push('%'); }
+    Some(output)
 }
 
 /// The calculated question's variables, formulas and possible solutions
@@ -2221,6 +2243,7 @@ pub(super) fn render_display_question_for_bank(
     let aq_id = question
         .map(|(id, _)| id.to_string())
         .unwrap_or_else(|| "&nbsp;".to_string());
+    let regrade_opt = if is_some { "false" } else { "" };
     let holder_id = if is_some { "" } else { "question_template" };
     let holder_style = if is_some { "" } else { "display: none;" };
     let pts_hide = if entry_type == "none" {
@@ -2264,7 +2287,7 @@ pub(super) fn render_display_question_for_bank(
                <a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><i class=\"icon-end standalone-icon\"><span class=\"screenreader-only\">Delete this Question</span></i></a>\n\
              </div>\n\
              <div style=\"display: none;\">\n\
-               <span class=\"regrade_option\"></span>\n\
+               <span class=\"regrade_option\">{regrade_opt}</span>\n\
                <span class=\"regrade_disabled\">0</span>\n\
                <span class=\"question_type\">{qtype}</span>\n\
                <span class=\"answer_selection_type\"></span>\n\

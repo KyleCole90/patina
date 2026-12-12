@@ -132,7 +132,7 @@ pub(super) async fn course_rce_env(req: &Req, shell: &Shell, ctx: &CourseShell) 
             pool: req.ctx.app.db.default_pool(),
             test_mode: req.ctx.app.test_mode,
             domain: &shell.host,
-            has_user: true,
+            has_user: !shell.anonymous,
             context: RceContext::Course {
                 account_id: ctx.course.account_id,
                 can_upload_files: ctx.can("manage_files_add"),

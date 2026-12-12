@@ -323,7 +323,7 @@ pub async fn submission_html(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |r| submission_html_inner(r, course_id, quiz_id, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| submission_html_inner(r, course_id, quiz_id, headers)).await
 }
 
 async fn submission_html_inner(
@@ -334,9 +334,6 @@ async fn submission_html_inner(
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
     crate::api::format::segment(&raw_quiz)?;
-    if req.params.get("preview").is_some() {
-        return Err(Fallback("quizzes#submission_html preview"));
-    }
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#submission_html non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
@@ -353,7 +350,14 @@ async fn submission_html_inner(
     };
 
     let me = shell.user.id;
-    let sub = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?;
+    // Quiz#set_policy grants :preview to editors and course admins.
+    let preview = req.params.get("preview").is_some()
+        && (ctx.can("manage_assignments_edit") || ctx.can("read_as_admin"));
+    let mut session = crate::routes::auth::session_cookie::SessionHash::from_ctx(&req.ctx);
+    let sub = super::show_page::get_submission(&req, quiz.id, Some(me), preview, &mut session).await?;
+    let finish = |res| {
+        if preview { super::show_page::commit_session(&req, session, res) } else { res }
+    };
     let completed = sub.as_ref().is_some_and(|s| {
         matches!(s.workflow_state.as_str(), "complete" | "pending_review")
     });
@@ -365,7 +369,7 @@ async fn submission_html_inner(
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
         h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return Ok(res);
+        return Ok(finish(res));
     }
 
     let sub = sub.unwrap();
@@ -440,7 +444,7 @@ async fn submission_html_inner(
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(res)
+    Ok(finish(res))
 }
 
 // ---------------------------------------------------------------------------
@@ -452,27 +456,44 @@ pub async fn quiz_submissions_index(
     Path((course_id, quiz_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let headers = req.headers().clone();
-    page::serve(app, req, move |r| quiz_submissions_index_inner(r, course_id, quiz_id, headers)).await
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    let headers = parts.headers.clone();
+    let xhr = crate::page::error_pages::is_xhr(&headers);
+    if super::classic_writes::wants_json(headers.get(header::ACCEPT).and_then(|a| a.to_str().ok()), xhr) {
+        let req = Request::from_parts(parts.clone(), body);
+        return crate::api::serve_json(app, req, move |call| async move {
+            if let Some(response) = crate::routes::courses::require_user(&call)? {
+                let response = crate::routes::courses::non_api_json(Ok(response))?;
+                return Ok(crate::routes::auth::login_redirect::halted_before_cache_buster(response));
+            }
+            let req = Req::from_parts(call.ctx, &parts);
+            quiz_submissions_index_inner(req, facts, course_id, quiz_id, headers).await
+        }).await;
+    }
+    let req = Request::from_parts(parts, body);
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| {
+        quiz_submissions_index_inner(r, facts, course_id, quiz_id, headers)
+    }).await
 }
 
 async fn quiz_submissions_index_inner(
     req: Req,
+    facts: crate::rescue::RequestFacts,
     raw_course: String,
     raw_quiz: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
     crate::api::format::segment(&raw_quiz)?;
-    if req.params.get("zip").is_some_and(|v| !v.is_empty()) {
-        return Err(Fallback("quiz_submissions#index zip download"));
-    }
     let Some(course_id) = find_active_course(&req, &raw_course, "quiz_submissions#index non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
     let quiz_id = crate::api::find::find_id(&raw_quiz)?;
     let shell = Shell::load(&req).await?;
-    let _ctx = CourseShell::load_any_root(&req, &shell, course_id, &["read"]).await?;
+    let ctx = CourseShell::load_any_root(
+        &req, &shell, course_id, &["read", "manage_grades", "view_all_grades"],
+    ).await?;
     let pool = req.ctx.app.db.default_pool();
     let quiz = match quiz_id {
         Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
@@ -481,6 +502,49 @@ async fn quiz_submissions_index_inner(
     let Some(quiz) = quiz else {
         return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::NoTab)).await;
     };
+
+    if req.params.get("zip").is_some() {
+        let xhr = crate::page::error_pages::is_xhr(&headers);
+        let json = super::classic_writes::wants_json(headers.get(header::ACCEPT).and_then(|a| a.to_str().ok()), xhr);
+        if !ctx.can("manage_grades") && !ctx.can("view_all_grades") {
+            let public = penv::course_env(pool, course_id).await?.filter(|c| c.is_public.unwrap_or(false))
+                .and_then(|c| c.name);
+            // The failed authorized_action already rendered. The else
+            // branch tries to redirect, raising DoubleRenderError.
+            let response = if json {
+                crate::api::ApiError::Unauthorized.render(crate::api::Encoding::from_headers(&headers))
+            } else {
+                let res = super::not_found::quiz_unauthorized_on(
+                    &req, &shell, ctx, &headers, public, Map::new(), None,
+                ).await?;
+                crate::routes::auth::login_redirect::halted_before_cache_buster(res)
+            };
+            let act = crate::rescue::Action {
+                controller: "quizzes/quiz_submissions",
+                action: "index",
+                path_params: &[("course_id", &raw_course), ("quiz_id", &raw_quiz), ("format", crate::api::error_report::NIL)],
+                format_json: false,
+                context: Some(("Course", course_id)),
+            };
+            let raised = crate::rescue::Raised {
+                class: "AbstractController::DoubleRenderError",
+                message: crate::rescue::DOUBLE_RENDER,
+            };
+            crate::rescue::log_only(&req.ctx, &facts, &act, &raised).await?;
+            return Ok(response);
+        }
+        use crate::routes::submissions::{ZipSource, submission_zip};
+        let call = crate::api::Call {
+            ctx: req.ctx.clone(),
+            params: req.params.clone(),
+            origin: req.base_url(),
+            enc: crate::api::Encoding::default(),
+        };
+        let response = submission_zip(
+            &call, course_id, ctx.course.root_account_id, ZipSource::Quiz(quiz.id, quiz.assignment_id), json,
+        ).await?;
+        return Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, response));
+    }
 
     let loc = format!("{}/courses/{course_id}/quizzes/{}", shell.base_url, quiz.id);
     let mut res = crate::redirect::found(&loc);

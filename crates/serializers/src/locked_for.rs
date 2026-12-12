@@ -107,13 +107,25 @@ pub fn locked_json(
     origin: &str,
     now: NaiveDateTime,
 ) -> Result<(), Unported> {
+    insert_lock_fields(hash, lock_info, item_type, course_id, origin, now);
+    Ok(())
+}
+
+/// Infallible form for serializers that also implement LockedSerializer.
+pub fn insert_lock_fields(
+    hash: &mut Map<String, Value>,
+    lock_info: Option<&LockInfo>,
+    item_type: &str,
+    course_id: Option<i64>,
+    origin: &str,
+    now: NaiveDateTime,
+) {
     hash.insert("locked_for_user".into(), lock_info.is_some().into());
     if let Some(info) = lock_info {
         hash.insert("lock_info".into(), Value::Object(info.to_json()));
-        let explanation = lock_explanation(info, item_type, course_id, origin, now)?;
+        let explanation = explanation(info, item_type, course_id, origin, now);
         hash.insert("lock_explanation".into(), Value::String(explanation));
     }
-    Ok(())
 }
 
 /// `Canvas::LockExplanation#lock_explanation` in English, its times in the
@@ -125,27 +137,37 @@ pub fn lock_explanation(
     origin: &str,
     now: NaiveDateTime,
 ) -> Result<String, Unported> {
+    Ok(explanation(info, item_type, course_id, origin, now))
+}
+
+fn explanation(
+    info: &LockInfo,
+    item_type: &str,
+    course_id: Option<i64>,
+    origin: &str,
+    now: NaiveDateTime,
+) -> String {
     if let Some(lock_at) = info.lock_at {
         let at = datetime_string_event(lock_at, now);
-        return Ok(match item_type {
+        return match item_type {
             "quiz" => format!("This quiz was locked {at}."),
             "assignment" => format!("This assignment was locked {at}."),
             "topic" => format!("This topic was locked {at}."),
             "file" => format!("This file was locked {at}."),
             "page" => format!("This page was locked {at}."),
             _ => format!("This content was locked {at}."),
-        });
+        };
     }
     if let Some(unlock_at) = info.unlock_at {
         let date = datetime_string_event(unlock_at, now);
-        return Ok(match item_type {
+        return match item_type {
             "quiz" => format!("This quiz is locked until {date}."),
             "assignment" => format!("This assignment is locked until {date}."),
             "topic" => format!("This topic is locked until {date}."),
             "file" => format!("This file is locked until {date}."),
             "page" => format!("This page is locked until {date}."),
             _ => format!("This content is locked until {date}."),
-        });
+        };
     }
     if let Some(cm) = &info.context_module {
         let name = cm.name.as_deref().unwrap_or("");
@@ -197,9 +219,9 @@ pub fn lock_explanation(
                 ));
             }
         }
-        return Ok(html);
+        return html;
     }
-    Ok(match item_type {
+    match item_type {
         "quiz" => "This quiz is currently locked.",
         "assignment" => "This assignment is currently locked.",
         "topic" => "This topic is closed for comments.",
@@ -207,7 +229,7 @@ pub fn lock_explanation(
         "page" => "This page is currently locked.",
         _ => "This quiz is currently locked.",
     }
-    .to_string())
+    .to_string()
 }
 
 /// `TextHelper#datetime_string(dt, :event)` in English, in the [`in_zone`]

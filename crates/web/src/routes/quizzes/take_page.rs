@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 
 use axum::extract::{Path, Request, State};
 use axum::http::header;
-use crate::routes::auth::session_cookie::SessionHash;
+use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
 use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found};
 use super::common::{session_access_code, store_session_access_code};
 use axum::response::{IntoResponse, Response};
@@ -28,7 +28,7 @@ use chrono::{NaiveDateTime, TimeDelta};
 use serde_json::{Map, Value, json};
 
 use super::super::courses::{
-    Outcome, accept_language, english, english_context, find_course, require_user,
+    Outcome, accept_language, english, english_context, find_course,
 };
 use super::common::{
     QuizJsonOpts, decode_yaml_json, eval_course_perms, eval_quiz_rights, json_to_yaml,
@@ -123,6 +123,7 @@ pub async fn quizzes_take_post(
                 id.clone(),
                 lang,
                 given.clone().or(session_code),
+                &mut sess,
                 remote,
             )
             .await?;
@@ -131,6 +132,9 @@ pub async fn quizzes_take_post(
             (given, parse_id(&id).ok().flatten())
         {
             store_session_access_code(&mut sess, qid, &code);
+        }
+        if resp.status().is_redirection() && !resp.headers().contains_key(header::SET_COOKIE) {
+            sess.flash_keep();
             resp.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
         }
         Ok(resp)
@@ -253,65 +257,109 @@ pub(crate) fn quiz_is_date_locked(
     false
 }
 
-/// Build `submission.quiz_data` array from `quiz.quiz_data` (or active questions if unpublished),
-/// matching `Quizzes::QuizQuestionBuilder#build_submission_questions`.
-/// Falls back for question-bank groups or question types needing dynamic HTML generation.
-pub fn build_submission_questions_json(
-    quiz: &QuizRow,
-) -> Result<Vec<Value>, Fallback> {
-    // `quiz_data || []`
-    let entries = match quiz.quiz_data.as_deref() {
-        None => Vec::new(),
-        Some(raw) => match decode_yaml_json(Some(raw))? {
-            Some(Value::Array(entries)) => entries,
-            None => Vec::new(),
-            Some(_) => return Err(Fallback("generate_submission invalid quiz_data")),
-        },
-    };
-
-    let mut result: Vec<Value> = Vec::new();
-    let mut pos: i64 = 0;
-
-    for entry in entries {
-        let is_group = entry.get("entry_type").and_then(Value::as_str) == Some("quiz_group");
-        if is_group {
-            if entry
-                .get("assessment_question_bank_id")
-                .is_some_and(|v| !v.is_null())
-            {
-                return Err(Fallback("generate_submission question bank group"));
-            }
-            let pick_count = entry
-                .get("pick_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let group_pts = entry.get("question_points").cloned();
-            let mut gqs = entry
-                .get("questions")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            shuffle_slice(&mut gqs);
-            gqs.truncate(pick_count);
-            for mut q in gqs {
-                if let Value::Object(ref mut m) = q {
-                    if let Some(ref pts) = group_pts {
-                        m.insert("points_possible".into(), pts.clone());
-                    }
-                }
-                decorate_submission_question(&mut q, &mut pos, quiz.shuffle_answers)?;
-                result.push(q);
-            }
-        } else {
-            let mut q = entry;
-            decorate_submission_question(&mut q, &mut pos, quiz.shuffle_answers)?;
-            result.push(q);
-        }
-    }
-    Ok(result)
+/// Each entry is a local question or an index into a bank draw. Building
+/// this plan is read-only so all eligibility checks can finish first.
+#[derive(Default)]
+pub(super) struct QuestionDraw {
+    questions: Vec<(Value, Option<usize>)>,
+    picks: Vec<qdb::BankPick>,
+    copy_files: bool,
 }
 
-fn decorate_submission_question(
+impl QuestionDraw {
+    async fn materialize(self, call: &Call, quiz: &QuizRow) -> Result<Vec<Value>, Fallback> {
+        let generated = if self.picks.is_empty() {
+            Vec::new()
+        } else {
+            qdb::materialize_bank_questions(
+                call.ctx.app.db.default_pool(), quiz.id, quiz.root_account_id, &self.picks,
+                self.copy_files, call.ctx.clock.now_naive(),
+            ).await?
+        };
+        let mut result = Vec::with_capacity(self.questions.len());
+        let mut pos = 0;
+        for (mut question, source) in self.questions {
+            if let Some(index) = source {
+                let row = &generated[index];
+                let mut fields = super::classic_writes::quiz_question_data_value(row)
+                    .map_err(Fallback::after_write)?;
+                fields.shift_remove("position");
+                fields.insert("points_possible".into(), question["question_points"].clone());
+                fields.insert("published_at".into(), question["published_at"].clone());
+                question = Value::Object(fields);
+            }
+            let decorated = decorate_submission_question(&mut question, &mut pos, quiz.shuffle_answers);
+            if generated.is_empty() { decorated?; } else { decorated.map_err(Fallback::after_write)?; }
+            result.push(question);
+        }
+        Ok(result)
+    }
+}
+
+/// QuizQuestionBuilder#build_submission_questions. The first draw excludes
+/// questions already in the quiz. Each extra draw permits repeats with a
+/// distinct duplicate_index, as BankPool#draw does for undersized banks.
+pub(super) async fn build_submission_questions(
+    call: &Call, quiz: &QuizRow,
+) -> Result<QuestionDraw, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let entries = match decode_yaml_json(quiz.quiz_data.as_deref())? {
+        Some(Value::Array(entries)) => entries,
+        None | Some(Value::Null | Value::Bool(false)) => Vec::new(),
+        Some(_) => return Err(Fallback::raised("NoMethodError", "invalid stored quiz questions".into())),
+    };
+    let mut picked: std::collections::HashSet<_> = entries.iter()
+        .filter(|entry| entry["entry_type"] != "quiz_group")
+        .filter_map(|q| q["assessment_question_id"].as_i64()).collect();
+    let mut draw = QuestionDraw::default();
+    for entry in entries {
+        if entry["entry_type"] != "quiz_group" {
+            draw.questions.push((entry, None));
+            continue;
+        }
+        let mut count = entry["pick_count"].as_u64().unwrap_or_default() as usize;
+        if let Some(bank_id) = entry["assessment_question_bank_id"].as_i64() {
+            if qdb::find_assessment_question_bank(pool, bank_id).await?.is_none() {
+                return Err(Fallback::nil_method("each"));
+            }
+            let group_id = entry["id"].as_i64().ok_or_else(|| Fallback::nil_method("id"))?;
+            let bank = qdb::list_active_assessment_questions(pool, bank_id).await?;
+            let mut duplicate = 0;
+            while count > 0 && !bank.is_empty() {
+                let mut rows: Vec<_> = bank.iter().filter(|q| duplicate != 0 || !picked.contains(&q.id)).collect();
+                shuffle_slice(&mut rows);
+                rows.truncate(count);
+                rows.sort_by_key(|q| q.id);
+                let start = draw.picks.len();
+                count -= rows.len();
+                for row in rows {
+                    picked.insert(row.id);
+                    draw.picks.push(qdb::BankPick { group_id, duplicate, source: row.clone() });
+                }
+                let mut indices: Vec<_> = (start..draw.picks.len()).collect();
+                shuffle_slice(&mut indices);
+                draw.questions.extend(indices.into_iter().map(|i| (entry.clone(), Some(i))));
+                duplicate += 1;
+            }
+        } else {
+            let mut group = entry["questions"].as_array().cloned().unwrap_or_default();
+            shuffle_slice(&mut group);
+            for mut q in group.into_iter().take(count) {
+                if let Some(id) = q["assessment_question_id"].as_i64() { picked.insert(id); }
+                if let Some(pts) = entry.get("question_points") && let Some(obj) = q.as_object_mut() {
+                    obj.insert("points_possible".into(), pts.clone());
+                }
+                draw.questions.push((q, None));
+            }
+        }
+    }
+    if !draw.picks.is_empty() {
+        draw.copy_files = crate::user_content::association_creation_enabled(&call.ctx).await?;
+    }
+    Ok(draw)
+}
+
+pub(super) fn decorate_submission_question(
     q: &mut Value,
     pos: &mut i64,
     shuffle_answers: bool,
@@ -361,18 +409,19 @@ fn decorate_submission_question(
 /// `Regexp.new("\\[#{variable}\\]")` for a blank or variable name: a name
 /// with regex syntax would be read by Onigmo, not escaped.
 fn blank_regex(variable: &str) -> Result<regex::Regex, Fallback> {
-    if variable.chars().any(|c| "\\^$.|?*+()[]{}".contains(c)) {
-        return Err(Fallback("generate_submission blank name with regex syntax"));
-    }
-    Ok(regex::Regex::new(&format!(r"\[{}\]", regex::escape(variable))).expect("escaped name"))
+    // Rails inserts the variable verbatim, so dots and capture groups
+    // in imported blank names are part of the pattern.
+    regex::Regex::new(&format!(r"\[{variable}\]"))
+        .map_err(|_| Fallback("quiz blank name requires Onigmo regexp syntax"))
 }
 
 /// Ruby `String#sub(re, replacement)` / `gsub`: the replacement's `\0`-`\9`,
-/// `\&`, `` \` ``, `\'` and `\\` escapes (the pattern has no groups).
+/// `\&`, `` \` ``, `\'` and `\\` escapes.
 fn ruby_sub(text: &str, re: &regex::Regex, replacement: &str, global: bool) -> String {
     let mut out = String::new();
     let mut last = 0;
-    for m in re.find_iter(text) {
+    for caps in re.captures_iter(text) {
+        let m = caps.get(0).expect("whole match");
         out.push_str(&text[last..m.start()]);
         let mut chars = replacement.chars().peekable();
         while let Some(c) = chars.next() {
@@ -385,8 +434,11 @@ fn ruby_sub(text: &str, re: &regex::Regex, replacement: &str, global: bool) -> S
                     chars.next();
                     out.push_str(m.as_str());
                 }
-                Some('1'..='9') => {
+                Some(n @ '1'..='9') => {
                     chars.next();
+                    if let Some(group) = caps.get((n as u8 - b'0') as usize) {
+                        out.push_str(group.as_str());
+                    }
                 }
                 Some('`') => {
                     chars.next();
@@ -412,33 +464,35 @@ fn ruby_sub(text: &str, re: &regex::Regex, replacement: &str, global: bool) -> S
     out
 }
 
-/// Question data Canvas writes but Rust doesn't model here: an id or a name
-/// that isn't a scalar, an option `String#inspect` would escape as `\u`.
-const UNMODELED: Fallback = Fallback("generate_submission question data shape");
-
-/// `"#{v}"` for a scalar from the question data (`nil` is `""`).
-fn scalar_s(v: Option<&Value>) -> Result<String, Fallback> {
-    match v {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(s)) => Ok(s.clone()),
-        Some(Value::Bool(b)) => Ok(b.to_string()),
-        Some(v @ Value::Number(_)) => Ok(v.to_string()),
-        Some(_) => Err(UNMODELED),
+/// QuizQuestionBuilder interpolates identifiers and variable names with
+/// String#to_s. Preserve nils in arrays (this data has not gone through Rack).
+pub(super) fn interpolate(value: Option<&Value>) -> String {
+    fn as_param(v: &Value) -> api::Param {
+        use api::Param;
+        match v {
+            Value::Null => Param::Null,
+            Value::String(s) => Param::Str(s.clone()),
+            Value::Number(n) => Param::Num(n.to_string()),
+            Value::Bool(b) => Param::Bool(*b),
+            Value::Array(items) => Param::List(items.iter().map(as_param).collect()),
+            Value::Object(fields) => Param::Hash(fields.iter().map(|(k, v)| (k.clone(), as_param(v))).collect()),
+        }
     }
+    value.map(|v| as_param(v).ruby_to_s()).unwrap_or_default()
 }
 
 /// The `question_text` a `fill_in_multiple_blanks_question` (an `<input>` per
 /// blank) or `multiple_dropdowns_question` (a `<select>`) shows, each blank's
 /// first `[name]` replaced; the original goes to `original_question_text`.
 fn decorate_blanks(obj: &mut Map<String, Value>, dropdowns: bool) -> Result<(), Fallback> {
-    let qid = scalar_s(obj.get("id"))?;
+    let qid = interpolate(obj.get("id"));
     let Some(Value::Array(answers)) = obj.get("answers") else {
         return Err(Fallback::nil_method("pluck"));
     };
     let blank_of = |a: &Value| -> Result<Option<String>, Fallback> {
         match a.get("blank_id") {
             None | Some(Value::Null) => Ok(None),
-            b => scalar_s(b).map(Some),
+            b => Ok(Some(interpolate(b))),
         }
     };
     let mut variables: Vec<Option<String>> = Vec::new();
@@ -465,11 +519,11 @@ fn decorate_blanks(obj: &mut Map<String, Value>, dropdowns: bool) -> Result<(), 
                     Some(Value::String(t)) => t.clone(),
                     _ => return Err(Fallback::raised("TypeError", "no implicit conversion of nil into String".into())),
                 };
-                let id = scalar_s(a.get("id"))?;
+                let id = interpolate(a.get("id"));
                 let option = format!("<option value='{id}'>{}</option>", super::show_page::html_escape(&answer_text));
                 // `#{options}` interpolates the Array: `Array#inspect`
                 options.push(
-                    crate::routes::graphql::ruby_inspect(&option).ok_or(UNMODELED)?,
+                    api::params::ruby_str_inspect(&option),
                 );
             }
             format!(
@@ -508,7 +562,7 @@ fn decorate_calculated(obj: &mut Map<String, Value>) -> Result<(), Fallback> {
             return Err(Fallback::nil_method("each"));
         };
         for variable in variables {
-            let name = scalar_s(variable.get("name"))?;
+            let name = interpolate(variable.get("name"));
             // `TextHelper.round_if_whole(value).to_s`
             let value = match variable.get("value") {
                 Some(Value::Number(n)) if n.is_f64() => {
@@ -519,7 +573,7 @@ fn decorate_calculated(obj: &mut Map<String, Value>) -> Result<(), Fallback> {
                         crate::throttle::ruby_float(f)
                     }
                 }
-                v => scalar_s(v)?,
+                v => interpolate(v),
             };
             let Some(t) = text.as_deref() else {
                 return Err(Fallback::nil_method("gsub"));
@@ -603,7 +657,9 @@ pub(super) fn submission_quiz_data_yaml(
             });
             for (k, v) in kv.iter_mut() {
                 if matches!(k, Y::Str(x) if x == "published_at") {
-                    if let Some(orig) = id.and_then(|id| originals.iter().find(|o| o.0 == id)) {
+                    if let Some(orig) = id.and_then(|id| originals.iter().find(|o| o.0 == id))
+                        .or_else(|| originals.iter().find(|o| super::common::yaml_to_json(&o.1) == super::common::yaml_to_json(v)))
+                    {
                         *v = orig.1.clone();
                     } else if let Some(t) = now {
                         // the preview's regenerated questions share one `Time.zone.now`
@@ -718,14 +774,6 @@ async fn render_show_from_post(
     raw_quiz_id: String,
     mode: super::show_page::ShowMode,
 ) -> Outcome {
-    if call
-        .ctx
-        .session
-        .as_ref()
-        .is_some_and(|s| s.flash.is_some() || s.require_terms)
-    {
-        return Err(Fallback("quizzes#take POST page with session state"));
-    }
     let (mut parts, ()) = axum::http::Request::post(uri)
         .body(())
         .expect("a parsed Uri builds a request")
@@ -734,6 +782,9 @@ async fn render_show_from_post(
     let params = call.params;
     let mut req = Req::from_parts(call.ctx, &parts);
     req.params = params;
+    if req.ctx.session.as_ref().is_some_and(|s| s.require_terms) {
+        return crate::session::terms_required(req).await;
+    }
     super::show_page::quizzes_show_inner(req, headers, raw_course_id, raw_quiz_id, mode).await
 }
 
@@ -745,11 +796,9 @@ async fn quizzes_take_post_action(
     raw_quiz_id: String,
     lang: Option<String>,
     access_code: Option<String>,
+    session: &mut SessionHash,
     remote_ip: Option<std::net::IpAddr>,
 ) -> Outcome {
-    if let Some(resp) = require_user(&call)? {
-        return Ok(resp);
-    }
     english(&call, lang.as_deref()).await?;
 
     let preview_param = call.params.get("preview").map(str::to_string);
@@ -777,10 +826,11 @@ async fn quizzes_take_post_action(
         .await;
     };
 
-    let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
+    let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+    let me = viewer.unwrap_or_default();
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let mut cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
-    super::common::load_observer_context(pool, course.id, Some(me), &mut cp).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, viewer).await?;
+    super::common::load_observer_context(pool, course.id, viewer, &mut cp).await?;
 
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
@@ -788,12 +838,12 @@ async fn quizzes_take_post_action(
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
-    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, viewer, &q_ovs, &ov_students, &student_secs).await?;
     let now = call.ctx.clock.now_naive();
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, now).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, viewer, visible, has_gp, now).await?;
 
-    if !rights.read || !visible {
+    if !rights.read || !visible || (viewer.is_none() && call.params.boolean("force_user")) {
         return render_show_from_post(
             call,
             uri,
@@ -809,7 +859,7 @@ async fn quizzes_take_post_action(
     if let Some(preview) = preview_param.clone() {
         if rights.preview && quiz.workflow_state != "deleted" {
             let module_tags =
-                super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
+                super::module_action::load_tags(pool, quiz.id, quiz.assignment_id).await?;
             super::module_action::run(
                 &call.ctx, &module_tags, course.id, quiz.assignment_id, me,
                 super::module_action::Action::Read, None, now,
@@ -831,7 +881,11 @@ async fn quizzes_take_post_action(
         .await;
     }
 
-    let mut existing = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?;
+    let code = viewer.is_none().then(|| super::common::ensure_temporary_user_code(session).0);
+    let mut existing = match code.as_deref() {
+        Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, code).await?,
+        None => qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?,
+    };
     let timer_autosubmit_disabled = quiz.disable_timer_autosubmission
         && super::common::feature_enabled(
             &call,
@@ -855,7 +909,7 @@ async fn quizzes_take_post_action(
             let qsid = sub.id;
             let to_grade = existing.take().unwrap();
             // write-safety: grades; Rails' rerun finds it graded
-            super::submit::grade_outstanding(&call.ctx, &course, &quiz, to_grade, now).await?;
+            super::submit::grade_outstanding(&call.ctx, &call.origin, &course, &quiz, to_grade, now).await?;
             existing = qdb::find_quiz_submission(pool, Some(quiz.id), qsid, false).await?;
         }
     }
@@ -885,7 +939,7 @@ async fn quizzes_take_post_action(
     let (_, eff_unlock_at, eff_lock_at) =
         effective_dates_for_user(&quiz, &q_ovs, &ov_students, &student_secs, me);
     if quiz_is_date_locked(eff_unlock_at, eff_lock_at, existing.as_ref(), in_paced, now)
-        || (!cp.read_as_admin && qdb::user_all_enrollments_inactive(pool, course.id, me).await?)
+        || (viewer.is_some() && !cp.read_as_admin && qdb::user_all_enrollments_inactive(pool, course.id, me).await?)
     {
         return render_show_from_post(
             call,
@@ -927,16 +981,28 @@ async fn quizzes_take_post_action(
         }
     }
 
-    // `quiz.context_module_action(@current_user, :read)` (modules that can't lock it only)
-    let module_tags =
-        super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
+    let module_tags = if let Some(uid) = viewer.filter(|_| !rights.update && !existing.as_ref().is_some_and(|s| s.manually_unlocked == Some(true))) {
+        let (tags, lock) = super::module_action::load_with_lock(
+            &call.ctx, course.id, quiz.id, quiz.assignment_id, uid, now, true,
+        ).await?;
+        if lock.is_some() {
+            return render_show_from_post(
+                call, uri, headers, raw_course_id, raw_quiz_id, super::show_page::ShowMode::Show,
+            ).await;
+        }
+        tags
+    } else {
+        super::module_action::load_tags(pool, quiz.id, quiz.assignment_id).await?
+    };
     let needs_new = existing.as_ref().is_none_or(|s| !s.is_untaken());
-    let sub_questions = if needs_new { build_submission_questions_json(&quiz)? } else { Vec::new() };
-    super::module_action::run(
-        &call.ctx, &module_tags, course.id, quiz.assignment_id, me,
-        super::module_action::Action::Read, None, now,
-    )
-    .await?;
+    let sub_questions = if needs_new { build_submission_questions(&call, &quiz).await? } else { QuestionDraw::default() };
+    if viewer.is_some() {
+        super::module_action::run(
+            &call.ctx, &module_tags, course.id, quiz.assignment_id, me,
+            super::module_action::Action::Read, None, now,
+        )
+        .await?;
+    }
     if let Some(ref sub) = existing {
         if sub.is_untaken() {
             // Already active untaken submission -> redirect directly to GET /take!
@@ -945,7 +1011,46 @@ async fn quizzes_take_post_action(
         }
     }
 
-    // Generate first attempt submission!
+    start_attempt(&call, &course, &quiz, viewer, code.as_deref(), Some(false), existing.as_ref(),
+        sub_questions, eff_lock_at, in_paced).await?;
+    if let Some(me) = viewer {
+        let _ = qdb::log_asset_user_access_level(
+            pool,
+            me,
+            "Course",
+            course.id,
+            course.root_account_id,
+            &format!("quizzes:quiz_{}", quiz.id),
+            "quizzes",
+            "quizzes",
+            quiz.title.as_deref(),
+            true,
+            now,
+        )
+        .await;
+
+    }
+    let take_url = format!("{}/courses/{}/quizzes/{}/take", call.origin, course.id, quiz.id);
+    Ok(redirect::found(&take_url).into_response())
+}
+
+/// Quiz#generate_submission for an attempt on the published questions.
+/// Direct turn-in can create an attempt without visiting the take page.
+pub(super) async fn start_attempt(
+    call: &Call,
+    course: &canvas_db::serializer_rows::Course,
+    quiz: &QuizRow,
+    viewer: Option<i64>,
+    code: Option<&str>,
+    was_preview: Option<bool>,
+    existing: Option<&QuizSubmissionRow>,
+    draw: QuestionDraw,
+    eff_lock_at: Option<NaiveDateTime>,
+    in_paced: bool,
+) -> Result<i64, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let sub_questions = draw.materialize(call, quiz).await?;
     let quiz_data_yaml = submission_quiz_data_yaml(&sub_questions, quiz.quiz_data.as_deref(), None);
     let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
     let extra_time = existing.as_ref().and_then(|s| s.extra_time).unwrap_or(0);
@@ -953,7 +1058,7 @@ async fn quizzes_take_post_action(
         .as_ref()
         .is_some_and(|s| s.manually_unlocked.unwrap_or(false));
     let end_at = compute_submission_end_at(
-        &quiz,
+        quiz,
         extra_time,
         manually_unlocked,
         eff_lock_at,
@@ -964,8 +1069,8 @@ async fn quizzes_take_post_action(
 
     // `update_assignment_submission`: a quiz for an online_quiz assignment
     // links the user's submission when it saves
-    let link_submission = match quiz.assignment_id {
-        Some(aid) => match canvas_db::media_services_rows::quiz_assignment_submission(pool, aid, me).await? {
+    let link_submission = match quiz.assignment_id.zip(viewer) {
+        Some((aid, me)) => match canvas_db::media_services_rows::quiz_assignment_submission(pool, aid, me).await? {
             Some((types, Some(sub))) if types.as_deref() == Some("online_quiz") => Some(sub),
             Some((types, None)) if types.as_deref() == Some("online_quiz") => Some(
                 canvas_db::submissions_rows::find_or_create_submission_minimal(
@@ -987,7 +1092,9 @@ async fn quizzes_take_post_action(
         pool,
         existing.as_ref().map(|s| s.id),
         quiz.id,
-        me,
+        viewer,
+        code,
+        was_preview,
         quiz.points_possible,
         quiz.root_account_id.or(Some(course.root_account_id)),
         ver as i32,
@@ -1025,23 +1132,7 @@ async fn quizzes_take_post_action(
     )
     .await;
 
-    let _ = qdb::log_asset_user_access_level(
-        pool,
-        me,
-        "Course",
-        course.id,
-        course.root_account_id,
-        &format!("quizzes:quiz_{}", quiz.id),
-        "quizzes",
-        "quizzes",
-        quiz.title.as_deref(),
-        true,
-        now,
-    )
-    .await;
-
-    let take_url = format!("{}/courses/{}/quizzes/{}/take", call.origin, course.id, quiz.id);
-    Ok(redirect::found(&take_url).into_response())
+    Ok(qs_id)
 }
 
 // ============================================================================
@@ -1064,14 +1155,6 @@ async fn quizzes_take_get_inner(
         None => None,
     };
     let preview_param = req.params.get("preview").is_some();
-    if req.params.get("force_user").is_some()
-        || req.params.get("persist_headless").is_some()
-        || req.params.get("fixup_quiz_math_questions") == Some("1")
-        || req.params.get("headless").is_some()
-    {
-        return Err(Fallback("quizzes#take special query param"));
-    }
-
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#take non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
@@ -1079,8 +1162,12 @@ async fn quizzes_take_get_inner(
     // `submission.question(params[:question_id])`: `q[:id].to_i == id.to_i`
     let req_question_id = raw_question_id.as_deref().map(api::paginate::ruby_to_i);
 
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, TAKE_RIGHTS).await?;
+    let shell = if req.ctx.login.is_some() {
+        Shell::load(&req).await?
+    } else {
+        Shell::load_anonymous(&req).await?
+    };
+    let ctx = CourseShell::load_any_root(&req, &shell, course_id, TAKE_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
 
     let quiz = match quiz_id {
@@ -1111,15 +1198,20 @@ async fn quizzes_take_get_inner(
 
     let me = shell.user.id;
     let course_is_public = course_env.is_public.unwrap_or(false);
-    let cp = course_perms_from_shell(pool, &ctx, course_id, course_is_public, me).await?;
+    let viewer = (!shell.anonymous).then_some(me);
+    let cp = if let Some(uid) = viewer {
+        course_perms_from_shell(pool, &ctx, course_id, course_is_public, uid).await?
+    } else {
+        super::common::CoursePerms { read: ctx.can("read"), course_is_public, ..Default::default() }
+    };
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
     let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
-    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
-    if !visible {
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, viewer, &q_ovs, &ov_students, &student_secs).await?;
+    if !visible || (shell.anonymous && (req.params.boolean("force_user") || !cp.read)) {
         return super::show_page::quizzes_show_inner(
             req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show,
         )
@@ -1128,7 +1220,7 @@ async fn quizzes_take_get_inner(
 
     let now = req.ctx.clock.now_naive();
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
-    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, now).await?;
+    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, viewer, visible, has_gp, now).await?;
     if !rights.read {
         let public = course_is_public.then(|| course_env.name.clone().unwrap_or_default());
         // `take` is `quizzes#show`: `rce_js_env` and `set_download_submission_dialog_title` ran first
@@ -1184,19 +1276,11 @@ async fn quizzes_take_get_inner(
         }
     }
 
-    let module_tags = super::module_action::load_unlockable(
-        pool,
-        quiz.id,
-        quiz.assignment_id,
-        now,
-    )
-    .await?;
-
-    let found = if previewing {
+    let found = if previewing || shell.anonymous {
         match sess.as_ref().and_then(super::common::temporary_user_code) {
             Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, &code)
                 .await?
-                .filter(QuizSubmissionRow::is_preview),
+                .filter(|s| !previewing || s.is_preview()),
             None => None,
         }
     } else {
@@ -1206,7 +1290,7 @@ async fn quizzes_take_get_inner(
         Some(s) if s.is_untaken() || s.is_preview() => s,
         _ => {
             return super::show_page::quizzes_show_inner(
-                req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show,
+                req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Implicit,
             )
             .await;
         }
@@ -1221,6 +1305,20 @@ async fn quizzes_take_get_inner(
         )
         .await;
     }
+
+    let module_tags = if let Some(uid) = viewer.filter(|_| !rights.update && sub.manually_unlocked != Some(true)) {
+        let (tags, lock) = super::module_action::load_with_lock(
+            &req.ctx, course_id, quiz.id, quiz.assignment_id, uid, now, true,
+        ).await?;
+        if lock.is_some() {
+            return super::show_page::quizzes_show_inner(
+                req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show,
+            ).await;
+        }
+        tags
+    } else {
+        super::module_action::load_tags(pool, quiz.id, quiz.assignment_id).await?
+    };
 
     // Check `needs_grading?(strict: true)` -> grade overdue submission then render show
     let fenv = FlagEnv {
@@ -1250,7 +1348,7 @@ async fn quizzes_take_get_inner(
         .await?
     {
         // write-safety: grades; Rails' rerun finds it graded
-        super::submit::grade_outstanding(&req.ctx, &course_row, &quiz, sub, now).await?;
+        super::submit::grade_outstanding(&req.ctx, &req.base_url(), &course_row, &quiz, sub, now).await?;
         return super::show_page::quizzes_show_inner(
             req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show,
         )
@@ -1277,7 +1375,7 @@ async fn quizzes_take_get_inner(
         ctx_id: course_id,
         media_ctx: None,
         location: Some(&location),
-        viewer: Some(me),
+        viewer,
         is_public: course_is_public,
     };
     let description_html = match quiz.description.as_deref() {
@@ -1333,19 +1431,20 @@ async fn quizzes_take_get_inner(
         (0..all_questions.len()).collect()
     };
 
-    // Check if any current question uses a complex type we leave to Rails
+    let mut math_changes = Vec::new();
+    if req.params.get("fixup_quiz_math_questions") == Some("1")
+        && let Some(yaml) = super::math::fix(sub.quiz_data.as_deref(), None)
+        && let Some(Value::Array(questions)) = decode_yaml_json(Some(&yaml))?
+    {
+        all_questions = questions.into_iter().filter(|q| !q.is_null()).collect();
+        math_changes.push((sub.id, yaml));
+    }
+
+    let mut originals = Vec::with_capacity(current_indices.len());
     for &idx in &current_indices {
         let q = &mut all_questions[idx];
-        let qtype = q.get("question_type").and_then(Value::as_str).unwrap_or("");
-        if matches!(
-            qtype,
-            "fill_in_multiple_blanks_question"
-                | "multiple_dropdowns_question"
-                | "missing_word_question"
-                | "file_upload_question"
-        ) {
-            return Err(Fallback("quizzes#take complex question type"));
-        }
+        originals.push(q.clone());
+        rewrite_field(&ureq, &uc, q, "text_after_answers").await?;
         rewrite_field(&ureq, &uc, q, "question_text").await?;
         if let Some(Value::Array(arr)) = q.get_mut("answers") {
             for a in arr {
@@ -1384,8 +1483,9 @@ async fn quizzes_take_get_inner(
         .is_none_or(|aid| !subs_asg_ids.contains(&aid));
 
     let quiz_json_val = serialize_quiz_json_parts(
+        &req.ctx,
         &shell.base_url,
-        Some(me),
+        viewer,
         now,
         timer_autosubmit_flag,
         pool,
@@ -1413,7 +1513,7 @@ async fn quizzes_take_get_inner(
             pool,
             test_mode: req.ctx.app.test_mode,
             domain: &shell.host,
-            has_user: true,
+            has_user: viewer.is_some(),
             context: RceContext::Course {
                 account_id: course_env.account_id,
                 can_upload_files: ctx.can("manage_files_add"),
@@ -1435,6 +1535,9 @@ async fn quizzes_take_get_inner(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/self/files"
         )),
     );
+    env.insert("SUBMISSION_VERSIONS_URL".into(), json!(format!(
+        "{}/courses/{course_id}/quizzes/{quiz_id}/submission_versions", shell.base_url
+    )));
     if !sub.is_preview() {
         env.insert(
             "QUIZ_SUBMISSION_EVENTS_URL".into(),
@@ -1444,7 +1547,10 @@ async fn quizzes_take_get_inner(
             )),
         );
     }
-    env.insert("ATTACHMENTS".into(), json!({}));
+    let attachments: Map<String, Value> = qdb::quiz_submission_attachments(pool, sub.id).await?
+        .into_iter().map(|(id, name)| (id.to_string(), json!({ "id": id, "display_name": name }))).collect();
+    env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
+    env.insert("ATTACHMENTS".into(), Value::Object(attachments.clone()));
     env.insert("CONTEXT_ACTION_SOURCE".into(), json!("quizzes"));
     env.insert("COURSE_ID".into(), json!(course_id));
     env.insert("LOCKDOWN_BROWSER".into(), json!(false));
@@ -1479,13 +1585,25 @@ async fn quizzes_take_get_inner(
         "PERMISSIONS".into(),
         json!({ "manage_rubrics": quiz.assignment_id.is_some() && rights.update }),
     );
-    env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
     if sub.is_preview() {
         env.insert("IS_PREVIEW".into(), json!(true));
     }
 
     let answered_qids = resolve_answered_question_ids(&stored_params);
-    let csrf = masked_csrf_token(&req);
+    let csrf = super::history_page::csrf_input(&req, &masked_csrf_token(&req));
+    let mut session = SessionHash::from_ctx(&req.ctx);
+    let persist = req.params.boolean("persist_headless");
+    if persist {
+        session.set("headless_quiz", SessionVal::Bool(true));
+    }
+    let no_headers = req.params.get("headless").is_some()
+        || matches!(session.get("headless_quiz"), Some(SessionVal::Bool(true)));
+    let meta_tags = if req.params.get("persist_headless").is_some() {
+        env.insert("MOBILE_UI".into(), json!(true));
+        r#"<meta name="viewport" id="vp" content="initial-scale=1.0,user-scalable=yes,width=device-width">"#.into()
+    } else {
+        String::new()
+    };
 
     let first_cur_idx = current_indices.first().copied().unwrap_or(0);
     let next_q = if quiz.one_question_at_a_time && first_cur_idx + 1 < all_questions.len() {
@@ -1500,11 +1618,14 @@ async fn quizzes_take_get_inner(
     };
 
     let preview_q = if preview_param { "?preview=true" } else { "" };
-    let submit_action = format!("/courses/{course_id}/quizzes/{quiz_id}/submissions?user_id={me}");
+    let user_query = viewer.map(|id| format!("user_id={id}")).unwrap_or_default();
+    let submit_action = format!("/courses/{course_id}/quizzes/{quiz_id}/submissions{}{}",
+        if viewer.is_some() { "?" } else { "" }, user_query);
+    let extra = if viewer.is_some() { format!("&{user_query}") } else { String::new() };
     let next_action = next_q.and_then(|q| q.get("id").and_then(Value::as_i64)).map(|nqid| {
         let next_path = format!("/courses/{course_id}/quizzes/{quiz_id}/take/questions/{nqid}{preview_q}");
         format!(
-            "/courses/{course_id}/quizzes/{quiz_id}/submissions/{}/record_answer?next_question_path={}&user_id={me}",
+            "/courses/{course_id}/quizzes/{quiz_id}/submissions/{}/record_answer?next_question_path={}{extra}",
             sub.id,
             url_encode_path(&next_path)
         )
@@ -1512,7 +1633,7 @@ async fn quizzes_take_get_inner(
     let prev_action = prev_q.and_then(|q| q.get("id").and_then(Value::as_i64)).map(|pqid| {
         let prev_path = format!("/courses/{course_id}/quizzes/{quiz_id}/take/questions/{pqid}{preview_q}");
         format!(
-            "/courses/{course_id}/quizzes/{quiz_id}/submissions/{}/record_answer?next_question_path={}&user_id={me}",
+            "/courses/{course_id}/quizzes/{quiz_id}/submissions/{}/record_answer?next_question_path={}{extra}",
             sub.id,
             url_encode_path(&prev_path)
         )
@@ -1542,7 +1663,7 @@ async fn quizzes_take_get_inner(
         description_html: &description_html,
         sub: &sub,
         display_title: &display_title,
-        me,
+        me: viewer,
         now,
         eff_due_at,
         eff_lock_at,
@@ -1550,6 +1671,8 @@ async fn quizzes_take_get_inner(
         all_questions: &all_questions,
         current_indices: &current_indices,
         stored_params: &stored_params,
+        originals: &originals,
+        attachments: &attachments,
         csrf: &csrf,
         form_action,
         form_class: &form_classes.join(" "),
@@ -1576,16 +1699,18 @@ async fn quizzes_take_get_inner(
     );
 
     // `quiz.context_module_action(@current_user, :read)` from `show`
-    super::module_action::run(
-        &req.ctx, &module_tags, course_id, quiz.assignment_id, me,
-        super::module_action::Action::Read, None, now,
-    )
-    .await?;
+    if viewer.is_some() {
+        super::module_action::run(
+            &req.ctx, &module_tags, course_id, quiz.assignment_id, me,
+            super::module_action::Action::Read, None, now,
+        )
+        .await?;
+    }
 
     let readable = quiz_readable_type(&quiz);
     let page_title = format!("{readable}: {display_title}");
 
-    let page = ctx.page(Page {
+    let mut page = ctx.page(Page {
         flash_now: if short_time_notice {
             vec![(
                 "notice",
@@ -1596,19 +1721,15 @@ async fn quizzes_take_get_inner(
             Vec::new()
         },
         title: Some(page_title),
-        js_bundles: vec!["take_quiz"],
+        deferred_js_bundles: vec!["take_quiz"],
+        no_headers,
+        meta_tags,
         css_bundles: vec!["quizzes", "tinymce"],
         env,
         body_classes: vec!["assessing"],
         crumbs: vec![
-            Crumb::link(
-                "Quizzes",
-                format!("{}/courses/{course_id}/quizzes", shell.base_url),
-            ),
-            Crumb::link(
-                display_title,
-                format!("{}/courses/{course_id}/quizzes/{quiz_id}", shell.base_url),
-            ),
+            Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes")),
+            Crumb::link(display_title, format!("/courses/{course_id}/quizzes/{quiz_id}")),
         ],
         active_tab: Some("quizzes".into()),
         context_in_env: true,
@@ -1616,7 +1737,16 @@ async fn quizzes_take_get_inner(
         right_side: Some(right_side),
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    if no_headers {
+        page.tabs = None;
+    }
+    let response = page::render(&req, &shell, page).await?;
+    super::math::save(pool, math_changes, qdb::MathTarget::Submission, now).await;
+    Ok(if persist {
+        super::show_page::commit_session(&req, session, response)
+    } else {
+        response
+    })
 }
 
 fn value_is_present(v: Option<&Value>) -> bool {
@@ -1682,7 +1812,7 @@ struct TakeContentArgs<'a> {
     description_html: &'a str,
     sub: &'a QuizSubmissionRow,
     display_title: &'a str,
-    me: i64,
+    me: Option<i64>,
     now: NaiveDateTime,
     eff_due_at: Option<NaiveDateTime>,
     eff_lock_at: Option<NaiveDateTime>,
@@ -1690,6 +1820,8 @@ struct TakeContentArgs<'a> {
     all_questions: &'a [Value],
     current_indices: &'a [usize],
     stored_params: &'a Map<String, Value>,
+    originals: &'a [Value],
+    attachments: &'a Map<String, Value>,
     csrf: &'a str,
     form_action: &'a str,
     form_class: &'a str,
@@ -1775,12 +1907,12 @@ fn render_take_content(a: TakeContentArgs<'_>) -> String {
         out,
         "  </header>\n\
            <form id=\"submit_quiz_form\" class=\"{}\" action=\"{}\" accept-charset=\"UTF-8\" method=\"post\">\n\
-           <input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />\n\
+           <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{}\n\
            <div id=\"questions\" class=\"assessing\">\n\
              <input type=\"hidden\" name=\"attempt\" value=\"{attempt}\"/>\n",
         a.form_class,
         html_escape(a.form_action),
-        html_escape(a.csrf),
+        a.csrf,
     );
     if let Some(tok) = a.sub.validation_token.as_deref().filter(|s| !s.is_empty()) {
         let _ = write!(
@@ -1805,7 +1937,7 @@ fn render_take_content(a: TakeContentArgs<'_>) -> String {
                <span class=\"timer_autosubmit_disabled\">{}</span>\n\
                <span class=\"time_left\">{time_left}</span>\n\
              </div>\n",
-        a.me,
+        a.me.map(|id| id.to_string()).unwrap_or_default(),
         if a.sub.is_preview() { "&amp;preview=1" } else { "" },
         fmt_iso8601_opt(a.sub.started_at),
         fmt_iso8601_opt(Some(a.now)),
@@ -1816,12 +1948,14 @@ fn render_take_content(a: TakeContentArgs<'_>) -> String {
     );
 
     let can_go_back = !a.quiz.cant_go_back;
-    for &idx in a.current_indices {
+    for (&idx, original) in a.current_indices.iter().zip(a.originals) {
         render_assessing_question(
             &mut out,
             cid,
             qid,
             &a.all_questions[idx],
+            original,
+            a.attachments,
             a.stored_params,
             can_go_back,
         );
@@ -1865,13 +1999,13 @@ fn render_take_content(a: TakeContentArgs<'_>) -> String {
         "    </div>\n\
            </div>\n\
            <div style=\"font-size: 1.2em; display: none;\" id=\"times_up_dialog\">\n\
-             Time's Up!  Submitting results in:\n\
+             Time&#39;s Up!  Submitting results in:\n\
              <div style=\"text-align: center; font-size: 1.2em; margin: 10px;\" class=\"countdown_seconds\"></div>\n\
              <div class=\"button-container\">\n\
                <button type=\"submit\" class=\"submit_quiz_button btn quiz_submit\">Ok, fine</button>\n\
              </div>\n\
            </div>\n\
-           <div class=\"form-actions\">\n\
+           <div class=form-actions>\n\
              <span id=\"last_saved_indicator\">Not saved</span>\n\
              <button type=\"submit\" class=\"btn submit_button quiz_submit btn-secondary\" id=\"submit_quiz_button\" data-action=\"{}\">Submit Quiz</button>\n\
            </div>\n\
@@ -1894,11 +2028,81 @@ fn stored_str(stored: &Map<String, Value>, key: &str) -> String {
     }
 }
 
+/// QuizzesHelper#fill_in_multiple_blanks_question operates on the serialized
+/// user_content fragment. Graded answers are keyed by blank, temporary ones
+/// by the entire input name. Only the first placeholder per stored key changes.
+pub(super) fn fill_in_blanks_text(
+    html: &str,
+    q: &Value,
+    stored: &Map<String, Value>,
+    graded: bool,
+) -> String {
+    use std::sync::LazyLock;
+    use regex::{Captures, Regex};
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?s)<input.*?name=\\?['"](question_.*?)\\?['"].*?>"#).unwrap()
+    });
+    static PLACEHOLDER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\{\{(question_[^}]+)\}\}").unwrap());
+    let mut blanks = HashMap::new();
+    if graded {
+        for a in q.get("answers").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(name) = a.get("blank_id").and_then(Value::as_str) {
+                let answer = stored_str(stored, &format!("answer_for_{name}"));
+                blanks.insert(super::grader::variable_id(name), html_escape(&answer));
+            }
+        }
+    }
+    let labelled = FIELD.replace_all(html, |caps: &Captures<'_>| {
+        let tag = caps[0].trim_end_matches('>').trim_end_matches('/');
+        let label = "aria-label='Fill in the blank, read surrounding text' />";
+        if blanks.is_empty() {
+            return format!("{tag}{label}");
+        }
+        let id = caps[1].rsplit('_').next().unwrap_or_default().replace('\\', "");
+        let value = blanks.get(&id).map(String::as_str).unwrap_or_default();
+        let tag = PLACEHOLDER.replace(tag, regex::NoExpand(value));
+        format!("{tag}readonly=\"readonly\" {label}")
+    });
+    if !blanks.is_empty() {
+        return labelled.into_owned();
+    }
+    let prefix = format!("question_{}", q.get("id").and_then(Value::as_i64).unwrap_or_default());
+    let mut used = HashSet::new();
+    PLACEHOLDER.replace_all(&labelled, |caps: &Captures<'_>| {
+        if caps[1].starts_with(&prefix) && used.insert(caps[1].to_string()) {
+            html_escape(&stored_str(stored, &caps[1]))
+        } else {
+            String::new()
+        }
+    }).into_owned()
+}
+
+pub(super) fn missing_word_text(q: &Value, text: &str, after: &str, selected_id: &str) -> String {
+    let qid = q.get("id").and_then(Value::as_i64).unwrap_or_default();
+    let mut html = format!(
+        r#"<span class="text_before_answers">{text}</span>
+        <select class="answer_select question_input" name="question_{qid}">
+        <option value="">[ Choose ]</option>"#
+    );
+    for ans in q.get("answers").and_then(Value::as_array).into_iter().flatten() {
+        let id = ans.as_object().map(|a| stored_str(a, "id")).unwrap_or_default();
+        let selected = if id == selected_id { "selected" } else { "" };
+        let label = ans.get("text").and_then(Value::as_str).unwrap_or_default();
+        let _ = write!(html, r#"<option value="{}" {selected}>{}</option>"#, html_escape(&id), html_escape(label));
+    }
+    let _ = write!(html, r#"</select><span class="text_after_answers">{after}</span>"#);
+    html
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_assessing_question(
     out: &mut String,
     cid: i64,
     quiz_id: i64,
     q: &Value,
+    original: &Value,
+    attachments: &Map<String, Value>,
     stored: &Map<String, Value>,
     can_go_back: bool,
 ) {
@@ -1918,6 +2122,7 @@ fn render_assessing_question(
         "short_answer_question" => ("text_box", "single"),
         "numerical_question" | "calculated_question" => ("numerical_text_box", "single"),
         "essay_question" => ("textarea", "single"),
+        "file_upload_question" => ("file_upload", "single"),
         "text_only_question" => ("none", "none"),
         _ => ("", "none"),
     };
@@ -1927,41 +2132,73 @@ fn render_assessing_question(
         ""
     };
 
+    let after = q.get("text_after_answers").and_then(Value::as_str).unwrap_or_default();
+    let regrade = q.as_object().map(|m| stored_str(m, "regrade_option")).unwrap_or_default();
+    let assessment = q.get("assessment_question_id").and_then(Value::as_i64)
+        .map(|id| id.to_string()).unwrap_or_else(|| "&nbsp;".into());
+    let key = format!("question_{qid}");
+    let attachment = stored.get(&key).and_then(Value::as_array).and_then(|ids| ids.first())
+        .and_then(|id| id.as_i64().or_else(|| id.as_str()?.parse().ok()))
+        .filter(|id| attachments.contains_key(&id.to_string()));
+    let unanswered = if matches!(qtype, "file_upload_question" | "essay_question") { "unanswered" } else { "" };
+    let text = match qtype {
+        "fill_in_multiple_blanks_question" => fill_in_blanks_text(qtext, q, stored, false),
+        "multiple_dropdowns_question" => canvas_a11y::user_content::quiz_dropdowns(
+            qtext, true, |name| stored_str(stored, name),
+        ),
+        "missing_word_question" => missing_word_text(q, qtext, after, &stored_str(stored, &key)),
+        _ => qtext.to_string(),
+    };
+
     let _ = write!(
         out,
-        "<div role=\"region\" aria-label=\"Question\" class=\"quiz_sortable question_holder \" id=\"\" style=\"\" data-group-id=\"\">\n\
-           <div style=\"display: block; height: 1px; overflow: hidden;\">&nbsp;</div>\n\
-           <a name=\"question_{qid}\"></a>\n\
-           <div class=\"display_question question {qtype} {marked_cls}\" id=\"question_{qid}\">\n"
+        r#"<div role="region" aria-label="Question" class="quiz_sortable question_holder " id="" style="" data-group-id="">
+           <div style="display: block; height: 1px; overflow: hidden;">&nbsp;</div>
+           <a name="question_{qid}"></a>
+           <div class="display_question question {qtype} {marked_cls}   {unanswered} " id="question_{qid}">"#
     );
+    super::edit_page::render_move_handle(out);
     if can_go_back {
-        let checked = if marked { "true" } else { "false" };
         let _ = write!(
             out,
-            "    <a href=\"#\" class=\"flag_question\" role=\"checkbox\" aria-checked=\"{checked}\">\n\
-                   <span class=\"screenreader-only\">Flag question: {}</span>\n\
-                 </a>\n",
+            r##"<a href="#" class="flag_question" role="checkbox" aria-checked="{marked}">
+                   <span class="screenreader-only">Flag question: {}</span>
+                 </a>"##,
             html_escape(qname)
         );
     }
+    let style = if entry_type == "none" { "display: none;" } else { "" };
     let _ = write!(
         out,
-        "    <div class=\"header\"{none_hide}>\n\
-               <span class=\"name question_name\" role=\"heading\" aria-level=\"2\">{}</span>\n\
-               <span class=\"question_points_holder\"{none_hide}>\n\
-                 <span class=\"points question_points\">{pts_str}</span> pts\n\
-               </span>\n\
-             </div>\n\
-             <div style=\"display: none;\">\n\
-               <span class=\"question_type\">{qtype}</span>\n\
-               <a href=\"/courses/{cid}/quizzes/{quiz_id}/questions/{qid}\" class=\"update_question_url\">&nbsp;</a>\n\
-             </div>\n\
-             <div class=\"text\">\n\
-               <div id=\"question_{qid}_question_text\" class=\"question_text user_content\">{qtext}</div>\n\
-               <div class=\"answers\">\n",
-        html_escape(qname)
+        r##"<div class="header" {none_hide}>
+               <span class="name question_name" role="heading" aria-level="2">{}</span>
+               <span class="question_points_holder" style="{style}">
+                 <span class="points question_points">{pts_str}</span> pts
+               </span>
+             </div>
+             <div class="links" style="display: none;">
+               <a href="#" class="edit_question_link no-hover" title="Edit this Question"><i class="icon-edit standalone-icon"><span class="screenreader-only">Edit this Question</span></i></a>
+               <a href="#" class="delete_question_link no-hover" title="Delete this Question"><i class="icon-end standalone-icon"><span class="screenreader-only">Delete this Question</span></i></a>
+             </div>
+             <div style="display: none;">
+               <span class="regrade_option">{}</span>
+               <span class="regrade_disabled">{}</span>
+               <span class="question_type">{qtype}</span>
+               <span class="answer_selection_type"></span>
+               <a href="/courses/{cid}/quizzes/{quiz_id}/questions/{qid}" class="update_question_url">&nbsp;</a>
+               <span class="assessment_question_id">{assessment}</span>
+             </div>
+             <div class="text">
+               <div class="original_question_text" style="display: none;">
+                 <textarea disabled style="display: none;" name="text_after_answers" class="textarea_text_after_answers">{}</textarea>
+                 <textarea disabled style="display: none;" name="question_text" class="textarea_question_text">{}</textarea>
+               </div>
+               <div id="question_{qid}_question_text" class="question_text user_content">{text}</div>
+               <div class="answers">"##,
+        html_escape(qname), html_escape(&regrade), u8::from(regrade == "disabled"),
+        html_escape(original.get("text_after_answers").and_then(Value::as_str).unwrap_or_default()),
+        html_escape(original.get("question_text").and_then(Value::as_str).unwrap_or_default()),
     );
-
     if display_answers == "multiple" {
         out.push_str(
             "        <fieldset>\n\
@@ -2089,6 +2326,7 @@ fn render_assessing_question(
             "text_box" => "text-box-question-holder",
             "numerical_text_box" => "numerical-question-holder",
             "textarea" => "textarea-question-holder",
+            "file_upload" => "file-upload-question-holder",
             _ => "",
         };
         let _ = write!(out, "        <div class=\"form-control {holder_cls}\">\n");
@@ -2123,6 +2361,21 @@ fn render_assessing_question(
                                  <span id=\"numerical_input_message\" class=\"input-message__text\"></span>\n\
                                </div>\n",
                     html_escape(&val)
+                );
+            }
+            "file_upload" => {
+                let _ = write!(
+                    out,
+                    r#"<div class="control-group">
+                         <div class=controls>
+                           <label class="control-label upload-label" for=file>Upload</label>
+                           <div class="content-box border border-trbl file-upload-box"></div>
+                         </div>
+                       </div>
+                       <input type="file" name="" value="" class="question_input file-upload hidden" />
+                       <input type="hidden" class="attachment-id question_input" name="question_{qid}[]" value="{}"/>
+                       <input type="hidden" id="fileupload_in_progress" value="false"/>"#,
+                    attachment.map(|id| id.to_string()).unwrap_or_default()
                 );
             }
             "textarea" => {
@@ -2200,7 +2453,7 @@ fn render_take_right_side(
         let ans_txt = if answered {
             "Answered"
         } else {
-            "Haven't Answered Yet"
+            "Haven&#39;t Answered Yet"
         };
         let marked_txt = if marked {
             "You marked this question to come back to later"
@@ -2284,36 +2537,7 @@ pub(super) async fn generate_preview_submission(
     let mut sess = SessionHash::from_headers(key, headers, ts);
     let (code, generated) = super::common::ensure_temporary_user_code(&mut sess);
 
-    let (quiz_data, _, _) = super::classic_writes::build_quiz_data_for_publish(pool, quiz, now).await?;
-    let mut live = quiz.clone();
-    live.quiz_data = Some(quiz_data);
-    let sub_questions = build_submission_questions_json(&live)?;
-    let quiz_data_yaml = submission_quiz_data_yaml(&sub_questions, None, Some(now));
-    let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
-    let in_paced = qdb::course_enable_paces(pool, course.id).await?;
-    let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
-    let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
-    let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
-    let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
-    let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
-    let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
-    let (_, _, eff_lock_at) = effective_dates_for_user(quiz, &q_ovs, &ov_students, &student_secs, me);
-    let existing = qdb::find_preview_quiz_submission(pool, quiz.id, &code).await?;
-    let end_at = compute_submission_end_at(quiz, 0, false, eff_lock_at, in_paced, now);
-    let qs_id = qdb::start_preview_quiz_submission(
-        pool,
-        existing.as_ref(),
-        quiz.id,
-        &code,
-        quiz.points_possible,
-        quiz.root_account_id.or(Some(course.root_account_id)),
-        ver as i32,
-        &quiz_data_yaml,
-        &random_hex_token(),
-        end_at,
-        now,
-    )
-    .await?;
+    let qs_id = start_preview_attempt(call, course, quiz, me, &code).await?;
     let _ = qdb::log_asset_user_access_level(
         pool,
         me,
@@ -2353,4 +2577,48 @@ async fn start_preview(
         resp.headers_mut().append(header::SET_COOKIE, c);
     }
     Ok(resp)
+}
+
+
+pub(super) async fn start_preview_attempt(
+    call: &Call,
+    course: &canvas_db::serializer_rows::Course,
+    quiz: &QuizRow,
+    me: i64,
+    code: &str,
+) -> Result<i64, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let (quiz_data, _, _) = super::classic_writes::build_quiz_data_for_publish(pool, quiz, now).await?;
+    let mut live = quiz.clone();
+    live.quiz_data = Some(quiz_data);
+    let draw = build_submission_questions(call, &live).await?;
+    let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
+    let in_paced = qdb::course_enable_paces(pool, course.id).await?;
+    let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
+    let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
+    let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
+    let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
+    let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
+    let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
+    let (_, _, eff_lock_at) = effective_dates_for_user(quiz, &q_ovs, &ov_students, &student_secs, me);
+    let existing = qdb::find_preview_quiz_submission(pool, quiz.id, code).await?;
+    let end_at = compute_submission_end_at(quiz, 0, false, eff_lock_at, in_paced, now);
+    let sub_questions = draw.materialize(call, &live).await?;
+    let quiz_data_yaml = submission_quiz_data_yaml(&sub_questions, None, Some(now));
+    let qs_id = qdb::start_preview_quiz_submission(
+        pool,
+        existing.as_ref(),
+        quiz.id,
+        code,
+        quiz.points_possible,
+        quiz.root_account_id.or(Some(course.root_account_id)),
+        ver as i32,
+        &quiz_data_yaml,
+        &random_hex_token(),
+        end_at,
+        now,
+    )
+    .await?;
+    Ok(qs_id)
 }

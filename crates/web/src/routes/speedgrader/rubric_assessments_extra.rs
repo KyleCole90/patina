@@ -472,7 +472,7 @@ async fn destroy_action(
     Ok(call.json(json!({ "rubric_assessment": rubric_assessment_full_json(&ra) })))
 }
 
-pub(super) async fn enqueue_student_outcome_rollup(
+pub(crate) async fn enqueue_student_outcome_rollup(
     pool: &canvas_db::PgPool,
     course_id: i64,
     student_id: i64,

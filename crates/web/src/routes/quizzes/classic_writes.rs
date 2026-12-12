@@ -36,7 +36,7 @@ use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::redirect;
 
-fn wants_json(accept: Option<&str>, is_xhr: bool) -> bool {
+pub(super) fn wants_json(accept: Option<&str>, is_xhr: bool) -> bool {
     if let Some(a) = accept.filter(|a| is_xhr || !crate::api::format::browser_like_accept(a)) {
         let lower = a.to_ascii_lowercase();
         if lower.contains("application/json") || lower.contains("+json") {
@@ -387,11 +387,7 @@ async fn serialize_quiz_ar_json(
                 None => None,
             };
             m.insert("assignment".into(), serialize_assignment_ar(&asg, ag.as_ref())?);
-        } else {
-            m.insert("assignment".into(), Value::Null);
         }
-    } else {
-        m.insert("assignment".into(), Value::Null);
     }
 
     Ok(json!({ "quiz": Value::Object(m) }))
@@ -597,7 +593,7 @@ pub(super) fn serialize_qs_extension_json(
 // Quiz `generate_quiz_data` helper (matches `Quizzes::Quiz#generate_quiz_data`)
 // ============================================================================
 
-fn quiz_question_data_value(qq: &QuizQuestionRow) -> Result<Map<String, Value>, Fallback> {
+pub(super) fn quiz_question_data_value(qq: &QuizQuestionRow) -> Result<Map<String, Value>, Fallback> {
     let mut obj = match decode_yaml_json(qq.question_data.as_deref())? {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
@@ -783,13 +779,6 @@ async fn classic_quizzes_create_action(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    if qdb::course_has_grading_periods(pool, course.id).await? {
-        return Err(Fallback("classic quizzes#create grading periods"));
-    }
-    if !is_empty_overrides_param(call.params.value("assignment_overrides")) {
-        return Err(Fallback("classic quizzes#create assignment_overrides"));
-    }
-
     let now = call.ctx.clock.now_naive();
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let qhash = match call.params.value("quiz") {
@@ -804,10 +793,6 @@ async fn classic_quizzes_create_action(
             return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({})));
         }
     };
-    if !is_empty_overrides_param(qhash.get("assignment_overrides")) {
-        return Err(Fallback("classic quizzes#create nested assignment_overrides"));
-    }
-
     let mut title = match param_str_opt(qhash, "title") {
         Some(t) if t == "undefined" || t.is_empty() => "New Quiz".to_string(),
         Some(t) => t,
@@ -917,10 +902,41 @@ async fn classic_quizzes_create_action(
     };
 
     let is_graded = matches!(quiz_type.as_str(), "assignment" | "graded_survey");
+    // The create batch has no existing overrides or module items. Bind
+    // the new quiz's real id when applying the prepared changes.
+    let batch = match qhash.get("assignment_overrides") {
+        Some(raw) if !is_empty_overrides_param(Some(raw)) => Some(
+            crate::routes::assignments::prepare_quiz_override_batch(&call, course.id, 0, None, Some(raw)).await?
+        ),
+        _ => None,
+    };
+    if !cp.account_membership_allows && qdb::course_has_grading_periods(pool, course.id).await? {
+        let periods = qdb::course_grading_periods(pool, course.id).await?;
+        let error = if is_graded && !param_truthy(qhash.get("only_visible_to_overrides"))
+            && super::common::date_in_closed_grading_period(due_at, &periods, now)
+        {
+            Some("Cannot set the due date to a date within a closed grading period")
+        } else if let Some(batch) = &batch {
+            batch.closed_grading_period_error(pool, &periods, now).await?
+        } else { None };
+        if let Some(message) = error {
+            return Ok(crate::routes::auth::login_redirect::cache_buster(is_xhr, super::quizzes_api::render_quiz_errors(
+                &call, StatusCode::FORBIDDEN, &[("due_at", "due_at", message)],
+            )));
+        }
+    }
+    let create_plan = if is_graded {
+        let save = crate::routes::assignments::NewAssignmentSave::plan(
+            &call, course.id, "quizzes#create",
+        ).await?;
+        let tz = canvas_db::assignments_store::course_write_meta(pool, course.id).await?.time_zone;
+        let zone = crate::time_parse::course_zone(pool, tz.as_deref(), course.root_account_id).await?;
+        Some((save, zone))
+    } else { None };
     let mut assignment_group_id: Option<i64> = None;
     let mut assignment_id: Option<i64> = None;
 
-    if is_graded {
+    if let Some((save, zone)) = create_plan {
         let req_ag = param_str_opt(qhash, "assignment_group_id")
             .and_then(|s| s.trim().parse::<i64>().ok());
         let resolved_ag = match req_ag {
@@ -941,7 +957,7 @@ async fn classic_quizzes_create_action(
                 ag_id,
                 &title,
                 description.as_deref(),
-                due_at.or(lock_at),
+                lock_at,
                 lock_at,
                 unlock_at,
                 points_possible,
@@ -951,6 +967,17 @@ async fn classic_quizzes_create_action(
                 now,
             )
             .await?;
+            qdb::sync_quiz_linked_assignment(
+                pool, aid, Some(&title), description.as_deref(), due_at, lock_at, unlock_at,
+                points_possible, Some(ag_id), "unpublished", only_visible_to_overrides, None, now,
+            ).await?;
+            if let Some(due) = due_at {
+                let local = zone.utc_to_local(due);
+                qdb::set_assignment_all_day(pool, aid, local.hour() == 23 && local.minute() == 59, Some(local.date())).await?;
+            }
+            // Run the student submission refresh against the final due date.
+            save.after_create(&call, course.id, course.root_account_id, aid, me, "rust:quizzes/quizzes#create", now)
+                .await.map_err(Fallback::after_write)?;
             if title.is_empty() {
                 title = "Unnamed Assignment".to_string();
             }
@@ -965,6 +992,7 @@ async fn classic_quizzes_create_action(
                     aid,
                     post_to_sis,
                     important_dates,
+                    None,
                     now,
                 )
                 .await?;
@@ -1023,7 +1051,15 @@ async fn classic_quizzes_create_action(
         }
     }
     canvas_db::quiz_versions::insert_first(pool, &first, now).await?;
+    if let Some(batch) = &batch {
+        crate::routes::assignments::apply_quiz_override_batch(
+            pool, course.id, course.root_account_id, quiz.id, batch, now,
+        ).await.map_err(Fallback::after_write)?;
+    }
     // Rails `@quiz.did_edit if @quiz.created?` transitions `created` -> `edited`.
+    if !explicit_graded && quiz_type != "survey" {
+        quiz.points_possible = Some(0.0);
+    }
     quiz.workflow_state = "edited".to_string();
     quiz.assignment_id = assignment_id;
     quiz.last_edited_at = Some(now);
@@ -1071,6 +1107,7 @@ async fn classic_quizzes_create_action(
     canvas_db::quiz_versions::after_save(pool, Some(&first), quiz.id, now).await?;
     qdb::update_quiz_counts_and_last_edited(pool, quiz.id, 0, 0, None, None).await?;
 
+    canvas_db::assignments_store::touch_course(pool, course.id, now).await?;
     let fresh = qdb::find_course_quiz(pool, course.id, quiz.id)
         .await?
         .unwrap_or(quiz);
@@ -1163,17 +1200,31 @@ async fn classic_quizzes_publish_action(
 
     let now = call.ctx.clock.now_naive();
     let mut targets: Vec<QuizRow> = Vec::new();
+    let mut refresh_counts = Vec::new();
     for qid in &quiz_ids {
         if let Some(q) = qdb::find_course_quiz(pool, course.id, *qid).await? {
-            if !q.is_deleted() {
-                if qdb::quiz_has_student_submissions(pool, q.id).await? {
-                    return Err(Fallback("quizzes bulk publish/unpublish with submissions"));
-                }
+            if !q.is_deleted() && publish != q.is_published() {
                 targets.push(q);
+            } else if publish && q.is_published() {
+                // Saving an already-available quiz refreshes the draft
+                // count, without replacing its published questions.
+                let (_, _, count) = build_quiz_data_for_publish(pool, &q, now).await?;
+                refresh_counts.push((q.id, count));
             }
         }
     }
 
+    if !publish {
+        let assignments: Vec<_> = targets.iter().filter_map(|q| q.assignment_id).collect();
+        if !qdb::quiz_ids_with_student_submissions(pool, &quiz_ids).await?.is_empty()
+            || !qdb::assignment_ids_with_submissions(pool, &assignments).await?.is_empty()
+        {
+            crate::after_write::note_error_at(crate::page::error_pages::ErrorAt::new(
+                "Course", course.id, Some("quizzes"),
+            ));
+            return Err(Fallback::RECORD_INVALID);
+        }
+    }
     for q in &targets {
         let target_ws = if publish { "available" } else { "unpublished" };
         if q.workflow_state != target_ws {
@@ -1342,13 +1393,22 @@ async fn classic_quizzes_publish_action(
             .await?;
         }
         canvas_db::quiz_versions::after_save(pool, Some(before), q.id, now).await?;
+        if publish {
+            super::common::review_after_publish(pool, course.id, q.id, now).await.map_err(Fallback::after_write)?;
+        }
     }
 
+    for (id, count) in refresh_counts {
+        qdb::set_unpublished_question_count(pool, id, count).await?;
+    }
+    if !quiz_ids.is_empty() {
+        canvas_db::assignments_store::touch_course(pool, course.id, now).await?;
+    }
     if wants_json(accept.as_deref(), is_xhr) {
         Ok(add_web_no_store(call.json(json!({})), is_xhr))
     } else {
         let loc = format!("{}/courses/{}/quizzes", call.origin, course.id);
-        Ok(redirect::found(&loc))
+        Ok(crate::routes::auth::login_redirect::cache_buster(is_xhr, redirect::found(&loc)))
     }
 }
 
@@ -1421,7 +1481,7 @@ pub async fn classic_quizzes_put_item(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
     let headers = req.headers().clone();
-    api::serve(app, req, move |call| {
+    api::serve_json(app, req, move |call| {
         classic_quizzes_update_action(call, course_id, id, lang, accept, is_xhr, headers)
     })
     .await
@@ -1470,6 +1530,62 @@ fn update_failed_json(call: &Call, headers: &axum::http::HeaderMap, body: Value,
     res
 }
 
+/// ActiveRecord serializes attributes in the order in which they were
+/// read. Grading period checks precede assign_attributes, infer_times,
+/// generate_quiz_data and the model validations on the HTML update path.
+fn web_update_order(
+    quiz: &QuizRow,
+    params: &indexmap::IndexMap<String, Param>,
+    linked: bool,
+    new_type: Option<&str>,
+    periods: bool,
+) -> Vec<&'static str> {
+    let mut order = vec!["context_id"];
+    if periods && params.contains_key("due_at") {
+        order.extend(["due_at", "only_visible_to_overrides"]);
+    } else if linked {
+        order.extend(["only_visible_to_overrides", "due_at", "workflow_state"]);
+    } else {
+        order.extend(["due_at", "workflow_state", "only_visible_to_overrides"]);
+    }
+    for field in [
+        "access_code", "allowed_attempts", "anonymous_submissions", "cant_go_back",
+        "description", "hide_correct_answers_at", "ip_filter", "lock_at",
+        "lockdown_browser_monitor_data", "one_question_at_a_time", "one_time_results",
+        "points_possible", "quiz_type", "require_lockdown_browser",
+        "require_lockdown_browser_for_results", "require_lockdown_browser_monitor",
+        "scoring_policy", "show_correct_answers", "show_correct_answers_at",
+        "show_correct_answers_last_attempt", "shuffle_answers", "time_limit",
+        "disable_timer_autosubmission", "title", "unlock_at", "hide_results",
+    ] {
+        let assigned = match field {
+            "points_possible" => new_type == Some("survey")
+                || (new_type == Some("graded_survey") && params.contains_key(field)),
+            _ => params.contains_key(field),
+        };
+        if assigned { order.push(field); }
+    }
+    if !params.contains_key("time_limit") { order.push("disable_timer_autosubmission"); }
+    if matches!(new_type, Some("assignment" | "graded_survey")) {
+        order.push("assignment_group_id");
+    }
+    order.extend([
+        "lock_at", "quiz_data", "points_possible", "workflow_state", "published_at",
+        "quiz_type", "ip_filter", "time_limit", "hide_results", "show_correct_answers_at",
+        "hide_correct_answers_at", "context_type", "title", "description",
+    ]);
+    if !linked && quiz.assignment_id.is_some() { order.push("assignment_id"); }
+    order.push("cant_go_back");
+    if !quiz.show_correct_answers || quiz.allowed_attempts.unwrap_or(1) <= 1 {
+        order.push("show_correct_answers_last_attempt");
+    }
+    order.push("assignment_id");
+    if linked { order.push("last_assignment_id"); }
+    order.extend(["require_lockdown_browser_for_results", "question_count"]);
+    if !periods || !params.contains_key("due_at") { order.push("unlock_at"); }
+    order
+}
+
 async fn classic_quizzes_update_action(
     call: Call,
     raw_course_id: String,
@@ -1479,9 +1595,7 @@ async fn classic_quizzes_update_action(
     is_xhr: bool,
     headers: axum::http::HeaderMap,
 ) -> Outcome {
-    if let Some(resp) = require_user(&call)? {
-        return Ok(resp);
-    }
+
     english(&call, lang.as_deref()).await?;
     let course = match find_course(&call, &raw_course_id).await? {
         Ok(c) => c,
@@ -1505,16 +1619,9 @@ async fn classic_quizzes_update_action(
     let now = call.ctx.clock.now_naive();
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, now).await?;
     if !rights.update {
-        return Ok(unauthorized(&call));
-    }
-
-    if has_gp {
-        return Err(Fallback("classic quizzes#update grading periods"));
-    }
-    if !is_empty_overrides_param(call.params.value("assignment_overrides"))
-        || call.params.get("suppress_assignment").is_some_and(|s| s == "1")
-    {
-        return Err(Fallback("classic quizzes#update overrides or suppress_assignment"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(
+            "Course", course.id, Some("quizzes"),
+        )));
     }
 
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
@@ -1537,9 +1644,6 @@ async fn classic_quizzes_update_action(
             );
         }
     };
-    if qhash.contains_key("all_dates") {
-        return Err(Fallback("classic quizzes#update all_dates"));
-    }
     let notify_of_update = param_bool_opt(qhash, "notify_of_update") == Some(true);
     let new_post_to_sis = call.params.get("post_to_sis") == Some("1");
     // `delete_override_params` + `prepare_assignment_overrides_for_batch_update`,
@@ -1585,20 +1689,7 @@ async fn classic_quizzes_update_action(
     }
     let ov_batch = ov_batch.map(|(b, _)| b);
     let overrides_affected = ov_batch.as_ref().map_or(0, |b| b.affected_count());
-    if overrides_affected > 0
-        && quiz.assignment_id.is_some()
-        && canvas_db::assignments_store::course_has_graded_submissions(pool, course.id).await?
-    {
-        return Err(Fallback("classic quizzes#update overrides with graded submissions"));
-    }
-
-    // If student submissions already exist, updating a published quiz or time_limit can trigger
-    // `check_if_submissions_need_review`, `update_quiz_submission_end_at_times`, or gradebook recompute.
-    let has_subs = qdb::quiz_has_student_submissions(pool, quiz.id).await?;
     let want_publish = param_truthy(call.params.value("publish"));
-    if has_subs && (quiz.is_published() || want_publish || qhash.contains_key("time_limit")) {
-        return Err(Fallback("classic quizzes#update with student submissions"));
-    }
 
     // Parse all fields
     let new_title = match param_str_opt(qhash, "title") {
@@ -1639,18 +1730,12 @@ async fn classic_quizzes_update_action(
         _ => quiz.quiz_type.clone(),
     };
 
-    // Changing between graded and ungraded creates/destroys linked assignment and triggers
-    // SubmissionLifecycleManager recompute; handle same-class changes directly and fall back on transitions.
     let old_graded = quiz.is_graded();
     let new_graded = matches!(
         new_quiz_type.as_deref(),
         Some("assignment" | "graded_survey")
     );
-    if old_graded != new_graded {
-        return Err(Fallback("classic quizzes#update graded type transition"));
-    }
-
-    let new_ag_id = if new_graded {
+    let mut new_ag_id = if new_graded {
         match param_str_opt(qhash, "assignment_group_id")
             .and_then(|s| s.trim().parse::<i64>().ok())
         {
@@ -1666,10 +1751,59 @@ async fn classic_quizzes_update_action(
         quiz.assignment_group_id
     };
 
-    let new_due_at = match qhash.get("due_at") {
-        Some(p) => parse_quiz_due_or_lock_at(p, &zone, now)?.0,
+    // Quiz#infer_times runs again after assignment, including dates
+    // already on the model when the request omitted the attribute.
+    let infer = |date: Option<NaiveDateTime>| date.map(|d| {
+        let local = zone.utc_to_local(d);
+        if local.time() == chrono::NaiveTime::MIN {
+            zone.local_to_utc(crate::routes::assignments::fancy_midnight_mem(local))
+        } else {
+            d
+        }
+    });
+    let new_due_at = infer(match qhash.get("due_at") {
+        Some(p) => parse_quiz_datetime_in(p, &zone, now),
         None => quiz.due_at,
-    };
+    });
+    let new_only_overrides = param_bool_opt(qhash, "only_visible_to_overrides")
+        .unwrap_or(quiz.only_visible_to_overrides);
+
+    if has_gp && !cp.account_membership_allows {
+        use super::common::date_in_closed_grading_period as closed;
+        let periods = qdb::course_grading_periods(pool, course.id).await?;
+        let timestamp = |date: Option<NaiveDateTime>| date.map(|d| d.and_utc().timestamp());
+        let changed = timestamp(new_due_at) != timestamp(quiz.due_at);
+        let mut error = None;
+        if old_graded && (changed || new_only_overrides != quiz.only_visible_to_overrides) {
+            if !quiz.only_visible_to_overrides && closed(quiz.due_at, &periods, now) {
+                error = Some(if changed {
+                    ("due_at", "Cannot change the due date when due in a closed grading period")
+                } else {
+                    ("only_visible_to_overrides", "Cannot set only visible to overrides when due in a closed grading period")
+                });
+            } else if !(new_only_overrides && quiz.only_visible_to_overrides) && closed(new_due_at, &periods, now) {
+                error = Some(("due_at", "Cannot change the due date to a date within a closed grading period"));
+            }
+        }
+        if error.is_none() && let Some(batch) = &ov_batch {
+            error = batch.closed_grading_period_error(pool, &periods, now).await?.map(|msg| ("due_at", msg));
+        }
+        if let Some((attribute, message)) = error {
+            if wants_json(accept.as_deref(), is_xhr) {
+                return Ok(super::quizzes_api::render_quiz_errors(
+                    &call, StatusCode::FORBIDDEN, &[(attribute, attribute, message)],
+                ));
+            }
+            let url = format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id);
+            let response = super::submit::redirect_with_flash(
+                &call, crate::routes::auth::session_cookie::SessionHash::from_ctx(&call.ctx), &url, &[("error", message)],
+            )?;
+            return Ok(crate::routes::auth::login_redirect::cache_buster(is_xhr, response));
+        }
+    }
+    let chain = canvas_db::page_env_store::account_chain_settings(pool, course.root_account_id).await?;
+    let suppress = crate::page::env_helpers::account_inherited_bool(&chain, "suppress_assignments", false)
+        .then(|| call.params.get("suppress_assignment") == Some("1"));
     let new_unlock_at = match qhash.get("unlock_at") {
         Some(p) => parse_quiz_datetime_in(p, &zone, now),
         None => quiz.unlock_at,
@@ -1677,10 +1811,10 @@ async fn classic_quizzes_update_action(
     let new_lock_at = if param_str_opt(qhash, "do_lock_at").as_deref() == Some("false") {
         None
     } else {
-        match qhash.get("lock_at") {
-            Some(p) => parse_quiz_due_or_lock_at(p, &zone, now)?.0,
+        infer(match qhash.get("lock_at") {
+            Some(p) => parse_quiz_datetime_in(p, &zone, now),
             None => quiz.lock_at,
-        }
+        })
     };
     // `Assignment#due_date_ok?` (skipped while the assignment has overrides),
     // run when the quiz save saves its assignment: a failed `save!` rolls back
@@ -1857,9 +1991,6 @@ async fn classic_quizzes_update_action(
         .unwrap_or(quiz.require_lockdown_browser_monitor);
     let new_ldb_mon_data = param_str_opt(qhash, "lockdown_browser_monitor_data")
         .or_else(|| quiz.lockdown_browser_monitor_data.clone());
-    let new_only_overrides = param_bool_opt(qhash, "only_visible_to_overrides")
-        .unwrap_or(quiz.only_visible_to_overrides);
-
     // Points possible
     let mut new_points = quiz.points_possible;
     if new_quiz_type.as_deref() == Some("survey") {
@@ -1897,15 +2028,14 @@ async fn classic_quizzes_update_action(
         Some(aid) => canvas_db::assignments_store::find_active_assignment_meta(pool, course.id, aid).await?,
         None => None,
     };
-    let deprioritize_nonactive = if cached_due_dates_changed && call.ctx.app.test_mode {
+    let (deprioritize_nonactive, checkpoints) = if cached_due_dates_changed && call.ctx.app.test_mode {
         let aid = quiz.assignment_id.unwrap_or_default();
-        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[aid]).await? {
-            return Err(Fallback("classic quizzes#update test_mode sync SLM edge case"));
-        }
-        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
-            .await?
+        let deprioritize = perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?;
+        let checkpoints = crate::routes::assignments::slm_checkpoints(&call, course.id, &[aid]).await?;
+        (deprioritize, checkpoints)
     } else {
-        false
+        (false, false)
     };
 
     let mut mc_changed: Vec<&'static str> = Vec::new();
@@ -2016,6 +2146,20 @@ async fn classic_quizzes_update_action(
     };
     // `with_versioning(enabled: auto_publish) { @quiz.save! }`
     let before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
+    let assignment_change = if old_graded != new_graded {
+        let mut changed = quiz.clone();
+        changed.title = new_title.clone();
+        changed.assignment_group_id = new_ag_id;
+        changed.due_at = new_due_at;
+        changed.only_visible_to_overrides = new_only_overrides;
+        changed.workflow_state = new_ws.to_owned();
+        let change = super::common::AssignmentChange::prepare(&call, &course, &mut changed, new_graded, now).await?;
+        quiz.assignment_id = changed.assignment_id;
+        new_ag_id = changed.assignment_group_id;
+        change
+    } else {
+        super::common::AssignmentChange::Unchanged
+    };
     qdb::update_quiz_full_fields(
         pool,
         quiz.id,
@@ -2060,23 +2204,7 @@ async fn classic_quizzes_update_action(
         qdb::update_quiz_counts_and_last_edited(pool, quiz.id, qcount, qcount, None, None)
             .await?;
     }
-    if auto_publish {
-        canvas_db::quiz_versions::after_save(pool, Some(&before), quiz.id, now).await?;
-    } else {
-        canvas_db::quiz_versions::set_last_assignment_id(pool, &before).await?;
-    }
-    crate::master_courses::mark_downstream_if_child(
-        pool,
-        "Quizzes::Quiz",
-        quiz.id,
-        quiz.migration_id.as_deref(),
-        canvas_db::master_courses::RestrictedModel::Quiz,
-        &mc_changed,
-        false,
-        now,
-    )
-    .await?;
-
+    let changed_title = (quiz.title != new_title).then_some(new_title.as_deref()).flatten();
     if let Some(aid) = quiz.assignment_id {
         let asg_ws = if new_ws == "available" {
             "published"
@@ -2099,6 +2227,9 @@ async fn classic_quizzes_update_action(
             now,
         )
         .await?;
+        if overrides_affected > 0 || due_changed || changed_title.is_some() || new_ag_id != quiz.assignment_group_id {
+            canvas_db::assignments_store::touch_assignment_group_of(pool, aid, now).await?;
+        }
         // `Assignment#due_at=`: `all_day_interpretation` against the dates it had
         if due_changed {
             if let Some(a) = &asg_before {
@@ -2122,9 +2253,47 @@ async fn classic_quizzes_update_action(
             aid,
             Some(new_post_to_sis),
             Some(param_truthy(call.params.value("important_dates"))),
+            suppress,
             now,
         )
         .await?;
+    }
+    assignment_change.update_assignment(&call, &course, quiz.id, changed_title, now).await.map_err(Fallback::after_write)?;
+    if auto_publish {
+        let order = web_update_order(&quiz, qhash, asg_before.is_some(), new_quiz_type.as_deref(), has_gp);
+        canvas_db::quiz_versions::after_save_in_zone(pool, Some(&before), quiz.id, now, &order, |attrs| {
+            // PostgreSQL stores microseconds. The in-memory end_of_day
+            // is still nanosecond-precise when SimplyVersioned runs.
+            for (field, date) in [("due_at", new_due_at), ("lock_at", new_lock_at)] {
+                if let Some(d) = date {
+                    attrs.set(field, canvas_db::assignment_versions::yaml_time(d));
+                }
+            }
+            attrs.in_zone(&zone.iana, |d| zone.utc_to_local(d));
+        }).await?;
+    } else {
+        canvas_db::quiz_versions::set_last_assignment_id(pool, &before).await?;
+    }
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "Quizzes::Quiz",
+        quiz.id,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Quiz,
+        &mc_changed,
+        false,
+        now,
+    )
+    .await?;
+
+    assignment_change.finish(&call, &course, quiz.id, now).await.map_err(Fallback::after_write)?;
+    // The web controller suspends due-date caching through the quiz save.
+    assignment_change.refresh_students(&call, &course, now).await.map_err(Fallback::after_write)?;
+    if auto_publish {
+        super::common::review_after_publish(pool, course.id, quiz.id, now).await.map_err(Fallback::after_write)?;
+    }
+    if let Some(minutes) = new_time_limit.filter(|_| qhash.contains_key("time_limit")) {
+        qdb::extend_quiz_attempts(pool, quiz.id, minutes).await.map_err(Fallback::after_write)?;
     }
     if let Some(batch) = &ov_batch {
         crate::routes::assignments::apply_quiz_override_batch(
@@ -2155,27 +2324,24 @@ async fn classic_quizzes_update_action(
             }
             if call.ctx.app.test_mode {
                 // `delay_if_production` runs the recompute inline
-                canvas_db::modules_rows::recompute_slm_for_module_assignments(
-                    pool, course.id, course.root_account_id, &[aid], deprioritize_nonactive, now,
-                )
-                .await?;
+                canvas_db::assignment_slm::recompute(
+                    pool,
+                    &canvas_db::assignment_slm::SlmRun {
+                        course_id: course.id,
+                        root_account_id: course.root_account_id,
+                        assignment_ids: &[aid],
+                        update_grades: true,
+                        deprioritize_nonactive,
+                        checkpoints,
+                        executing_user: me,
+                        late_policy: true,
+                    },
+                    now,
+                ).await.map_err(Fallback::after_write)?;
             } else {
-                let default_shard = canvas_db::default_shard_id(pool).await?;
-                let (job, opts) = canvas_jobs::ruby::submission_lifecycle_manager_recompute_course(
-                    course.id,
-                    course.id,
-                    vec![aid],
-                    Vec::new(),
-                    true,
-                    me,
-                    "rust:quizzes#update",
-                    true,
-                    canvas_jobs::ruby::shard_id_from_default(default_shard),
-                );
-                let mut conn = pool.acquire().await?;
-                canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
-                    .await
-                    .map_err(Fallback::after_write)?;
+                crate::routes::assignments::enqueue_slm_recompute(
+                    pool, course.id, vec![aid], true, me, "rust:quizzes#update", now,
+                ).await.map_err(Fallback::after_write)?;
             }
         }
     }
@@ -2188,7 +2354,7 @@ async fn classic_quizzes_update_action(
         Ok(add_web_no_store(call.json(body), is_xhr))
     } else {
         let loc = format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id);
-        Ok(redirect::found(&loc))
+        Ok(crate::routes::auth::login_redirect::cache_buster(is_xhr, redirect::found(&loc)))
     }
 }
 
@@ -2366,7 +2532,7 @@ async fn classic_extensions_create_action(
             "{}/courses/{}/quizzes/{}/history?user_id={student_id}",
             call.origin, course.id, quiz.id
         );
-        Ok(redirect::found(&loc))
+        Ok(crate::routes::auth::login_redirect::cache_buster(is_xhr, redirect::found(&loc)))
     }
 }
 

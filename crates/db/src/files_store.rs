@@ -626,6 +626,7 @@ pub async fn touch_context(pool: &PgPool, context_type: &str, context_id: i64, n
         "Group" => "groups",
         "Account" => "accounts",
         "Assignment" => "assignments",
+        "Quizzes::Quiz" => "quizzes",
         _ => return Ok(()),
     };
     sqlx::query(&format!("UPDATE public.{table} SET updated_at = $2 WHERE id = $1"))
@@ -3456,4 +3457,49 @@ pub async fn assessment_question_quizzes(
     .bind(viewer)
     .fetch_all(pool)
     .await
+}
+
+/// Attachment#make_childless picks one surviving copy to own the content.
+pub async fn first_attachment_child(pool: &PgPool, id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.attachments WHERE root_attachment_id=$1 ORDER BY id LIMIT 1")
+        .bind(id).fetch_optional(pool).await
+}
+
+/// Hard deletion of generated files. Preserve the children and remove the
+/// dependent media tracks, estimated duration and asset reports in one save.
+pub async fn purge_generated_attachment(
+    pool: &PgPool, id: i64, broken: bool, promote: Option<i64>,
+    instfs: Option<&str>, filename: Option<&str>, now: NaiveDateTime,
+) -> Result<Option<(i64, Option<String>, Option<i64>, bool)>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let mut promoted = None;
+    if broken {
+        sqlx::query("UPDATE public.attachments SET root_attachment_id=NULL,file_state='broken'
+                     WHERE root_attachment_id=$1").bind(id).execute(&mut *tx).await?;
+    } else if let Some(child) = promote {
+        promoted = Some(sqlx::query_as("UPDATE public.attachments a
+            SET root_attachment_id=NULL, filename=COALESCE($5,src.filename,a.filename),
+                size=src.size,md5=src.md5,content_type=COALESCE(a.content_type,src.content_type),
+                instfs_uuid=$3,workflow_state='processed',updated_at=$4
+            FROM public.attachments src WHERE src.id=$1 AND a.id=$2 AND a.root_attachment_id=src.id
+            RETURNING a.id,a.context_type,a.context_id,COALESCE(a.encoding IS NULL AND a.content_type LIKE '%text%'
+              AND a.context_type<>'SisBatch',false)")
+            .bind(id).bind(child).bind(instfs).bind(now).bind(filename).fetch_one(&mut *tx).await?);
+        sqlx::query("UPDATE public.attachments SET root_attachment_id=$2 WHERE root_attachment_id=$1")
+            .bind(id).bind(child).execute(&mut *tx).await?;
+    }
+    for sql in [
+        "UPDATE public.attachments a SET position=a.position-1 FROM public.attachments removed
+         WHERE removed.id=$1 AND a.folder_id IS NOT DISTINCT FROM removed.folder_id AND a.position>removed.position",
+        "DELETE FROM public.media_tracks WHERE attachment_id=$1",
+        "DELETE FROM public.estimated_durations WHERE attachment_id=$1",
+        "DELETE FROM public.lti_asset_reports WHERE lti_asset_id IN
+           (SELECT id FROM public.lti_assets WHERE attachment_id=$1)",
+        "DELETE FROM public.lti_assets WHERE attachment_id=$1",
+        "DELETE FROM public.attachments WHERE id=$1",
+    ] {
+        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(promoted)
 }

@@ -198,6 +198,21 @@ impl LocalStore {
     }
 }
 
+/// AttachmentFu#uploaded_data= gives replacement content a fresh name,
+/// stripping the previous timestamp and random suffix before adding its own.
+pub(crate) fn replacement_filename(name: &str, now: NaiveDateTime) -> String {
+    let tail = name.split_once("__").and_then(|(prefix, tail)| {
+        let (time, number) = prefix.split_once('_')?;
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        (digits(time) && digits(number)).then_some(tail)
+    }).unwrap_or(name);
+    let mut r = [0u8; 2];
+    let _ = getrandom::fill(&mut r);
+    let suffix = u16::from_le_bytes(r) % 999;
+    truncate_filename(&format!("{}_{suffix}__{tail}", now.and_utc().timestamp()), 255)
+}
+
+
 /// Resolves the storage `(path_id, filename)` for an attachment, following `root_attachment_id`.
 pub async fn resolve_storage_location(
     pool: &canvas_db::PgPool,
@@ -972,11 +987,7 @@ async fn receive_upload_inner(
         })
         .unwrap_or_else(|| mimetype(&fname).to_string());
 
-    // Match `attachment_fu.rb:373`: prefix stored filename with `"{unix_sec}_{rand(999)}__{filename}"`.
-    let mut r = [0u8; 2];
-    let _ = getrandom::fill(&mut r);
-    let rand_suffix = u16::from_le_bytes(r) % 999;
-    let stored_fname = format!("{}_{}__{fname}", now.and_utc().timestamp(), rand_suffix);
+    let stored_fname = replacement_filename(&fname, now);
     let stored = store
         .write(att.id, &stored_fname, &uploaded.bytes)
         .map_err(|_| Fallback("local file write error"))?;

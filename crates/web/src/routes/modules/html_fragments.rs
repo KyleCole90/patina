@@ -757,7 +757,7 @@ fn append_url_params(base_url: &str, key: &str, val: &str) -> String {
     format!("{path}?{}", q.join("&"))
 }
 
-fn render_external_tools_menu_items(
+pub(in crate::routes) fn render_external_tools_menu_items(
     out: &mut String,
     tools: &[Value],
     link_class: &str,

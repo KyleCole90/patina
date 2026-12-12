@@ -56,10 +56,14 @@ pub async fn forward(State(app): State<AppState>, req: Request) -> Response {
 /// `text/plain` Accept gets `render_xhr_exception`'s JSON there.
 pub async fn unmatched(State(app): State<AppState>, req: Request) -> Response {
     let path = req.uri().path();
+    // RespondusSoapEndpoint::Middleware matches a prefix even if the
+    // remainder is not a Rails route.
+    if path.starts_with("/api/respondus/soap") {
+        return crate::routes::respondus::soap_endpoint(State(app), req).await;
+    }
     let text = req.headers().get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.starts_with("text/plain"));
     if req.method() == axum::http::Method::GET
         && !text
-        && !path.starts_with("/api/respondus/soap")
         && !crate::route_actions::rails_routes_any(path)
         && !public_file(path)
     {

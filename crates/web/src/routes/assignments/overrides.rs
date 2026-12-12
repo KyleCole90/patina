@@ -3423,7 +3423,7 @@ async fn override_attrs(pool: &canvas_db::PgPool, id: i64) -> Result<av::RowAttr
 /// create) and what the save assigned first. [`write_override_versions`]
 /// versions it once the caller's own writes to it are done.
 pub(super) struct OverrideSave {
-    id: i64,
+    pub(super) id: i64,
     before: Option<(av::RowAttrs, &'static [&'static str])>,
     zone: CalTz,
     precise: Vec<(&'static str, canvas_core::yaml::Value)>,
@@ -3468,7 +3468,7 @@ const DATES_LEAD: [&str; 10] = [
 
 /// `AssignmentOverride`'s `simply_versioned keep: 10`: a version on create,
 /// and on a save that changed more than `updated_at`.
-async fn version_override(
+pub(crate) async fn version_override(
     pool: &canvas_db::PgPool,
     id: i64,
     before: Option<(&av::RowAttrs, &[&str])>,

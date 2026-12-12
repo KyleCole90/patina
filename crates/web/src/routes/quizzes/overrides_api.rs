@@ -105,13 +105,7 @@ async fn overrides_action(
         return Ok(unauthorized(&call));
     }
 
-    // `differentiation_tag_overrides` when `context.account.allow_assign_to_differentiation_tags?`
-    if let Some(uid) = me {
-        let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
-        let allowed = crate::page::env_helpers::account_inherited_bool(&chain, "allow_assign_to_differentiation_tags", false);
-        cp.diff_tag_group_ids =
-            Some(if allowed { qdb::user_differentiation_tag_ids(pool, uid).await? } else { Vec::new() });
-    }
+    super::common::load_date_groups(pool, course.account_id, me, &mut cp).await?;
     let can_manage = cp.read_as_admin || cp.may_manage_assignments();
     let filter_ids = extract_quiz_ids(&call)?;
     let student_secs = if let Some(uid) = me {
@@ -226,10 +220,11 @@ async fn overrides_action(
         for a in &asgs {
             let a_ovs = ovs_by_asg.get(&a.id).cloned().unwrap_or_default();
             if !cp.is_teacher_or_admin_for_da() {
-                if a_ovs.iter().any(|o| o.context_module_id.is_some()) {
-                    return Err(Fallback("new quiz module overrides visibility"));
-                }
-                if a.only_visible_to_overrides {
+                if a_ovs.iter().any(|o| o.context_module_id.is_some() || o.set_type == "Group") {
+                    if !super::common::module_override_visible(
+                        pool, &cp, me, &a_ovs, a.only_visible_to_overrides, ("Assignment", a.id), course.id,
+                    ).await? { continue; }
+                } else if a.only_visible_to_overrides {
                     let Some(uid) = me else { continue };
                     let ok = a_ovs.iter().any(|o| {
                         !o.unassign_item

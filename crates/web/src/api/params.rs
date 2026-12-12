@@ -336,7 +336,7 @@ fn segments(name: &str) -> Option<Vec<&str>> {
 const MULTIPART_PART_LIMIT: usize = 128;
 
 /// The text fields of a `multipart/form-data` body, in order.
-fn multipart_fields(content_type: &str, body: &[u8]) -> Option<Vec<(String, String)>> {
+pub(super) fn multipart_fields(content_type: &str, body: &[u8]) -> Option<Vec<(String, String)>> {
     let boundary = content_type.split(';').skip(1).find_map(|p| {
         let (k, v) = p.trim().split_once('=')?;
         k.trim().eq_ignore_ascii_case("boundary").then(|| v.trim().trim_matches('"').to_string())
@@ -360,6 +360,14 @@ fn multipart_fields(content_type: &str, body: &[u8]) -> Option<Vec<(String, Stri
         let mut name = None;
         for line in head.split("\r\n") {
             let (h, v) = line.split_once(':')?;
+            // Rack also exposes each multipart/related part as a field
+            // named by Content-ID to the exception reporter.
+            if content_type.starts_with("multipart/related") {
+                if h.trim().eq_ignore_ascii_case("content-id") {
+                    name = Some(v.trim().to_string());
+                }
+                continue;
+            }
             if !h.trim().eq_ignore_ascii_case("content-disposition") {
                 return None;
             }

@@ -285,7 +285,7 @@ pub async fn quizzes_moderate(
         .await
     } else {
         let headers = req.headers().clone();
-        page::serve(app, req, move |req| {
+        crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
             quizzes_moderate_html_inner(req, course_id, quiz_id, headers)
         })
         .await
@@ -463,12 +463,22 @@ async fn quizzes_moderate_html_inner(
             .collect();
         uids.retain(|id| keep.contains(id));
     }
-    if uids.len() > 50 {
-        return Err(Fallback("quizzes#moderate paginated html"));
-    }
+    let pg = api::paginate::Page::from_params(&req.params, uids.len())
+        .map(|p| api::paginate::Page { per_page: 50, ..p })
+        .filter(|p| p.current <= p.last())
+        .ok_or_else(|| Fallback::not_found_at(page::error_pages::ErrorAt::new("Course", course_id, Some("quizzes"))))?;
+    let offset = pg.range().start;
+    let uids = pg.slice(&uids);
+    let defaults = [("context_id", course_id.to_string()), ("context_type", "Course".to_string())];
+    let pagination = page::will_paginate::render(
+        pg.current as i64,
+        pg.last() as i64,
+        |p| page::will_paginate::href(&req.path, &req.params, &defaults, p),
+        None,
+    );
     let users_by_id: HashMap<i64, &canvas_db::serializer_rows::User> =
         user_rows_all.iter().map(|u| (u.id, u)).collect();
-    let mut subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &uids).await?;
+    let mut subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, uids).await?;
     let now = req.ctx.clock.now_naive();
     if let Some(raw) = req
         .params
@@ -483,13 +493,19 @@ async fn quizzes_moderate_html_inner(
     }
     let subs_by_uid: HashMap<i64, &qdb::QuizSubmissionRow> =
         subs.iter().filter_map(|s| s.user_id.map(|u| (u, s))).collect();
-    let origin = &shell.base_url;
     let qid = quiz.id;
     let title = quiz.title.as_deref().unwrap_or("Unnamed Quiz");
     let allowed = quiz.allowed_attempts.unwrap_or(1);
     let can_add_cls = if allowed < 0 { "can_add_attempts" } else { "" };
     let att_left_hide = if allowed < 0 { "display: none;" } else { "" };
-    let csrf = html_escape(&masked_csrf_token(&req));
+    let search_value = req.params.get("search_term")
+        .map(|term| format!(r#" value="{}""#, html_escape(term))).unwrap_or_default();
+    let csrf = if req.ctx.csrf.protect {
+        format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#,
+            html_escape(&masked_csrf_token(&req)))
+    } else {
+        String::new()
+    };
 
     let mut body = String::with_capacity(8192);
     let _ = write!(
@@ -501,10 +517,10 @@ async fn quizzes_moderate_html_inner(
          <div class=\"moderate_header\">\n\
            <h1>Moderate Quiz</h1>\n\
          </div>\n\
-         <form action=\"{origin}/courses/{course_id}/quizzes/{qid}/moderate\" accept-charset=\"UTF-8\" method=\"get\">\n\
+         <form action=\"/courses/{course_id}/quizzes/{qid}/moderate\" accept-charset=\"UTF-8\" method=\"get\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\n\
            <div class=\"ic-Form-control\">\n\
              <div class=\"ic-Input-group\">\n\
-               <input type=\"text\" name=\"search_term\" id=\"search_term\" class=\"ic-Input\" placeholder=\"Search People\" aria-label=\"Search people. As you type in this field, the list of people will be automatically filtered to only include those whose names match your input.\" />\n\
+               <input type=\"text\" name=\"search_term\" id=\"search_term\"{search_value} class=\"ic-Input\" placeholder=\"Search People\" aria_label=\"Search people. As you type in this field, the list of people will be automatically filtered to only include those whose names match your input.\" />\n\
                <input type=\"submit\" name=\"commit\" value=\"Filter\" class=\"Button\" data-disable-with=\"Filter\" />\n\
              </div>\n\
            </div>\n\
@@ -531,7 +547,7 @@ async fn quizzes_moderate_html_inner(
         let sub = subs_by_uid.get(&stu_id).copied();
         let stu_user = users_by_id.get(&stu_id).copied();
         let stu_name = if anon {
-            format!("Student {}", idx + 1)
+            format!("Student {}", offset + idx + 1)
         } else {
             stu_user
                 .and_then(|u| u.sortable_name.as_deref().filter(|s| !s.is_empty()).or(u.name.as_deref()))
@@ -564,7 +580,7 @@ async fn quizzes_moderate_html_inner(
         };
         let name_html = if let Some(s) = sub {
             format!(
-                "<a class=\"student_name\" href=\"{origin}/courses/{course_id}/quizzes/{qid}/history?quiz_submission_id={}\">{stu_esc}</a>",
+                "<a class=\"student_name\" href=\"/courses/{course_id}/quizzes/{qid}/history?quiz_submission_id={}\">{stu_esc}</a>",
                 s.id
             )
         } else {
@@ -639,8 +655,10 @@ async fn quizzes_moderate_html_inner(
     );
     }
 
+    body.push_str("  </tbody>\n</table>\n");
+    body.push_str(&pagination);
     body.push_str(
-        "  </tbody>\n</table>\n\
+        "\
          <a href=\"#\" class=\"icon-edit moderate_multiple_link\" role=\"button\" style=\"display: none;\">Change Extensions for <span id=\"checked_count\">X</span> Selected Students</a>\n\
          <div id=\"extend_time_dialog\" class=\"student_extension_dialog\" style=\"display: none;\">\n\
            <p>You can give this student extra time on their current quiz attempt. How much time would you like to give them?</p>\n\
@@ -663,7 +681,7 @@ async fn quizzes_moderate_html_inner(
     let _ = write!(
         body,
         "  <form id=\"moderate_student_form\" action=\"\" accept-charset=\"UTF-8\" method=\"post\">\n\
-             <input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf}\" autocomplete=\"off\" />\n"
+             <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf}\n"
     );
     if allowed > 0 {
         let _ = write!(
@@ -699,6 +717,9 @@ async fn quizzes_moderate_html_inner(
         .max()
         .map(|t| (t - chrono::TimeDelta::minutes(5)).format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_default();
+    let update_page = req.params.get("page")
+        .map(|p| format!("&amp;page={}", canvas_core::cookie::rack_escape(p)))
+        .unwrap_or_default();
     let now_str = now.format("%Y-%m-%d %H:%M:%S UTC").to_string();
     let _ = write!(
         body,
@@ -714,7 +735,7 @@ async fn quizzes_moderate_html_inner(
            </form>\n\
          </div>\n\
          <div class=\"student-extension-dialog\" id=\"autosubmit_form\" tabindex=\"0\" style=\"display: none;\">\n\
-           <div id=\"autosubmit_content_description_things_to_do\" style=\"display: none\">These quiz submissions are outstanding, likely because a student left the quiz page prior to submission.  If you would like to grade them, please press 'Submit' below. </div>\n\
+           <div id=\"autosubmit_content_description_things_to_do\" style=\"display: none\">These quiz submissions are outstanding, likely because a student left the quiz page prior to submission.  If you would like to grade them, please press &#39;Submit&#39; below. </div>\n\
            <div id=\"autosubmit_content\" class=\"autosubmit_form_dialog_content with-scrolling-right-side\"><div class='child_container'><dl class=\"outstanding_submissions_list\"><dt class=\"example_autosubmit_row autosubmit_data_row\" style=\"display: none;\"><input type=\"checkbox\" name=\"quiz_submission_ids[]\" class=\"autosubmit_selection_checkbox\" value=\"\"/><label for=\"student_selection\">student_name</label></dt></dl></div></div>\n\
            <div class=\"button-container autosubmit_form_controls\">\n\
              <button type=\"button\" id=\"autosubmit_form_cancel_btn\" class=\"btn dialog_closer cancel_button\">Cancel</button>\n\
@@ -723,11 +744,11 @@ async fn quizzes_moderate_html_inner(
          </div>\n\
          <div style=\"display: none;\">\n\
            <span class=\"now\">{now_str}</span>\n\
-           <a href=\"{origin}/courses/{course_id}/quizzes/{qid}/moderate?last_updated_at=%7B%7B%20update%20%7D%7D\" class=\"update_url\">&nbsp;</a>\n\
+           <a href=\"/courses/{course_id}/quizzes/{qid}/moderate?last_updated_at=%7B%7B+update+%7D%7D{update_page}\" class=\"update_url\">&nbsp;</span>\n\
            <span class=\"last_updated_at\">{last_upd}</span>\n\
-           <a href=\"{origin}/courses/{course_id}/quizzes/{qid}/extensions/%7B%7B%20user_id%20%7D%7D\" class=\"extension_url\">&nbsp;</a>\n\
-           <a href=\"{origin}/api/v1/courses/{course_id}/quizzes/{qid}/outstanding_quiz_submissions\" class=\"outstanding_index_url\">&nbsp;</a>\n\
-           <a href=\"{origin}/api/v1/courses/{course_id}/quizzes/{qid}/outstanding_quiz_submissions/grade\" class=\"outstanding_grade_url\">&nbsp;</a>\n\
+           <a href=\"/courses/{course_id}/quizzes/{qid}/extensions/%7B%7B%20user_id%20%7D%7D\" class=\"extension_url\">&nbsp;</a>\n\
+           <a href=\"/api/v1/courses/{course_id}/quizzes/{qid}/outstanding_quiz_submissions\" class=\"outstanding_index_url\">&nbsp;</a>\n\
+           <a href=\"/api/v1/courses/{course_id}/quizzes/{qid}/outstanding_quiz_submissions\" class=\"outstanding_grade_url\">&nbsp;</a>\n\
          </div>\n"
     );
 
@@ -743,6 +764,7 @@ async fn quizzes_moderate_html_inner(
         ],
         active_tab: Some("quizzes".into()),
         context_in_env: true,
+        js_env_from_view: true,
         content: body,
         ..Page::default()
     });

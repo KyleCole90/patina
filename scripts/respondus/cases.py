@@ -38,6 +38,40 @@ def flows(s):
     def ssi(d, t, i, c="", clear="", u=U, p=P):
         return d.call("SelectServerItem", creds(u, p, c) + [("itemType", t), ("itemID", i), ("clearState", clear)])
 
+    def wire(d):
+        from soap import envelope
+        xml = envelope("ValidateAuth", creds("", "", "") + [("institution", "test")])
+        style = 'env:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"'
+        for body in (
+            "\ufeff" + xml, xml.replace("utf-8", "ISO-8859-1"),
+            xml.replace(style, ""), xml.replace(style, "").replace("<env:Body", "<env:Body " + style),
+            xml.replace("<env:Body>", "<env:Header><x>test</x></env:Header><env:Body>"),
+            xml.replace("env:Envelope ", 'env:Envelope id="e" ').replace("<env:Body>", '<env:Body id="b">'),
+            xml.replace("ValidateAuth env:", 'ValidateAuth foo="bar" env:').replace("institution xsi:", 'institution foo="bar" xsi:'),
+            xml.replace("test", "<![CDATA[test]]>").replace("<userName ", "<!-- ignore --><userName "),
+            xml.replace('institution xsi:type="xsd:string">test', "institution><entry>test</entry>"),
+            xml.replace('institution xsi:type="xsd:string">test', 'institution xsi:nil="1">'),
+            xml.replace('institution xsi:type="xsd:string">test', 'institution xsi:type="xsd:hexBinary">4142'),
+            xml.replace('institution xsi:type="xsd:string">test', 'institution xsi:type="custom">test'),
+            envelope("ValidateAuth", creds("", "", "") + [("institution", ("href", "x"))],
+                     [("reference", "x", "a"), ("reference", "x", "b"), ("other", "y", "c")]),
+        ):
+            d.raw(body)
+        d.raw(xml, ct="text/xml; charset=iso-8859-1")
+        d.raw("--boundary\r\nContent-Type: text/xml; charset=utf-8\r\nContent-ID: <root>\r\n\r\n" +
+              xml + "\r\n--boundary--\r\n", ct='multipart/related; boundary="boundary"; start="<root>"')
+
+    add("wire forms", wire)
+
+    def faults(d):
+        from soap import envelope
+        xml = envelope("IdentifyServer", creds("", "", ""))
+        for body in ("<bad>", "<root/>", xml.replace("IdentifyServer", "Unknown"),
+                     envelope("IdentifyServer", creds("", "", ("href", "missing"))),
+                     envelope("IdentifyServer", [("userName", "")])):
+            d.raw(body)
+
+    add("wire faults", faults)
     # identify
     # `identifyServer` reads the servant's last loaded user, so each flow
     # loads one first
@@ -54,6 +88,13 @@ def flows(s):
     add("identify no-dashes context", lambda d: (va(d), d.call("IdentifyServer", creds("", "", "BAh7AA=="))))
     add("identify blank-space context", lambda d: (va(d), d.call("IdentifyServer", creds("", "", "  \n "))))
     # validate
+    import os
+    if os.environ.get("RESPONDUS_ACCOUNT_TESTS"):
+        add("legacy credentials", lambda d: va(d, u="legacy@example.com", p="original1"))
+        add("legacy enrollments", lambda d: gsi(d, "course", u="legacy@example.com", p="original1"))
+    add("binary login", lambda d: va(d, u=("xsd:base64Binary", "/w==")))
+    add("binary password", lambda d: va(d, p=("xsd:base64Binary", "/w==")))
+    add("binary token", lambda d: va(d, u=OA, p=("xsd:base64Binary", "/w==")))
     add("validate good", lambda d: va(d))
     add("validate bad password", lambda d: va(d, p="hax0r"))
     add("validate unknown user", lambda d: va(d, u="nobody-else@example.com"))
@@ -147,6 +188,8 @@ def flows(s):
     add("oauth nil token", lambda d: d.call("ValidateAuth", creds(OA, None, "") + [("i", "")]))
     # contexts the seed signed
     X = s["contexts"]
+    for kind in ("linked", "purpose", "expired", "expiring"):
+        add("context " + kind, lambda d, k=kind: va(d, c=X[k]))
     add("context big user id", lambda d: va(d, c=X["big_uid"]))
     add("context string user id", lambda d: va(d, c=X["str_uid"]))
     add("context nil selection", lambda d: (gsi(d, "course", X["nil_sel"]), ssi(d, "course", c1, c=X["nil_sel"])))
@@ -160,6 +203,7 @@ def flows(s):
     for k in ["poll_done", "poll_done_qdb", "poll_pending", "poll_failed", "poll_int", "poll_missing", "poll_other_type", "poll_no_sel"]:
         add(f"publish {k}", lambda d, k=k: pub(d, X[k]))
     add("replace poll_done", lambda d: pub(d, X["poll_done"], op="ReplaceServerItem", second=("itemID", str(s["quiz"]))))
+    add("replace missing assignment", lambda d: pub(d, X["poll_done"], op="ReplaceServerItem", second=("itemID", str(s["orphan"]))))
     add("replace missing item", lambda d: pub(d, X["poll_done"], op="ReplaceServerItem", second=("itemID", "999")))
     add("replace course type", lambda d: pub(d, X["poll_done"], ty="course", op="ReplaceServerItem", second=("itemID", "1")))
     add("replace no selection", lambda d: pub(d, "", op="ReplaceServerItem", second=("itemID", "1")))

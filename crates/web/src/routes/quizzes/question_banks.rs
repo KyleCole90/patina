@@ -391,49 +391,19 @@ fn serialize_aq_as_question_json(aq: &AssessmentQuestionRow) -> Result<Value, Fa
     Ok(Value::Object(m))
 }
 
-fn build_aq_version_yaml(aq: &AssessmentQuestionRow) -> String {
-    use canvas_core::yaml::Value as Y;
-    let opt_str = |s: &Option<String>| match s {
-        Some(v) => Y::Str(v.clone()),
-        None => Y::Nil,
-    };
-    let opt_i64 = |n: Option<i64>| match n {
-        Some(v) => Y::Int(v),
-        None => Y::Nil,
-    };
-    let opt_i32 = |n: Option<i32>| match n {
-        Some(v) => Y::Int(v as i64),
-        None => Y::Nil,
-    };
-    let opt_dt = |d: Option<chrono::NaiveDateTime>| match d {
-        Some(dt) => Y::Str(dt.format("%Y-%m-%d %H:%M:%S%.6f Z").to_string()),
-        None => Y::Nil,
-    };
-    let qdata_yaml = aq
-        .question_data
-        .as_deref()
-        .and_then(|s| decode_yaml_json(Some(s)).ok().flatten())
-        .map(|v| json_to_yaml(&v))
-        .unwrap_or(Y::Nil);
-    let entries = vec![
-        (Y::Str("id".into()), Y::Int(aq.id)),
-        (Y::Str("name".into()), opt_str(&aq.name)),
-        (Y::Str("question_data".into()), qdata_yaml),
-        (Y::Str("context_id".into()), opt_i64(aq.context_id)),
-        (Y::Str("context_type".into()), opt_str(&aq.context_type)),
-        (Y::Str("workflow_state".into()), opt_str(&aq.workflow_state)),
-        (Y::Str("created_at".into()), opt_dt(aq.created_at)),
-        (Y::Str("updated_at".into()), opt_dt(aq.updated_at)),
-        (
-            Y::Str("assessment_question_bank_id".into()),
-            opt_i64(aq.assessment_question_bank_id),
-        ),
-        (Y::Str("deleted_at".into()), opt_dt(aq.deleted_at)),
-        (Y::Str("migration_id".into()), opt_str(&aq.migration_id)),
-        (Y::Str("position".into()), opt_i32(aq.position)),
-        (Y::Str("root_account_id".into()), opt_i64(aq.root_account_id)),
-    ];
-    yaml::encode(&Y::Hash(entries))
+async fn version_assessment_question(
+    pool: &canvas_db::PgPool, aq: &AssessmentQuestionRow, new: bool,
+    leading: &[&str], now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let mut attrs = canvas_db::assignment_versions::load_table_attrs(
+        pool, "assessment_questions", aq.id,
+    ).await.map_err(Fallback::after_write)?;
+    if let Some(data) = &aq.question_data {
+        attrs.set("question_data", crate::api::raised::yaml(data).map_err(Fallback::after_write)?);
+    }
+    let body = if new { attrs.new_record_version_yaml() } else { attrs.version_yaml(leading) };
+    qdb::insert_assessment_question_version(pool, aq.id, &body, now).await?;
+    Ok(())
 }
 
 // ============================================================================
@@ -453,7 +423,7 @@ pub async fn course_banks_index(
         .await
     } else {
         let headers = req.headers().clone();
-        page::serve(app, req, move |req| {
+        crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
             banks_index_html_inner(req, headers, BankCtxKind::Course, course_id)
         })
         .await
@@ -473,7 +443,7 @@ pub async fn account_banks_index(
         .await
     } else {
         let headers = req.headers().clone();
-        page::serve(app, req, move |req| {
+        crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
             banks_index_html_inner(req, headers, BankCtxKind::Account, account_id)
         })
         .await
@@ -493,40 +463,29 @@ pub async fn user_banks_index(
         .await
     } else {
         let headers = req.headers().clone();
-        page::serve(app, req, move |req| {
+        crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
             banks_index_html_inner(req, headers, BankCtxKind::User, user_id)
         })
         .await
     }
 }
 
-async fn banks_index_json_action(
-    call: Call,
+/// QuestionBanksController#index shares its bank selection and policy checks across formats.
+/// A bookmark grants read access but may point to a context the viewer cannot manage.
+async fn index_banks(
+    call: &Call,
     kind: BankCtxKind,
-    raw_id: String,
-    lang: Option<String>,
-) -> Outcome {
-    // the router's 404 comes before `require_user`
-    crate::api::format::segment(&raw_id)?;
-    if let Some(resp) = require_user(&call)? {
-        return Ok(resp);
-    }
-    english(&call, lang.as_deref()).await?;
-    let ctx = match resolve_bank_ctx(&call, kind, &raw_id).await? {
-        Ok(c) => c,
-        Err(resp) => return Ok(resp),
-    };
-    if kind != BankCtxKind::User && !ctx.read_question_banks {
-        return Ok(unauthorized(&call));
-    }
-
+    id: i64,
+    root_id: i64,
+    can_update: bool,
+) -> Result<Vec<AssessmentQuestionBankRow>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap_or(0);
 
     let mut banks = if kind == BankCtxKind::User {
         qdb::list_bookmarked_banks_for_user(pool, me).await?
     } else {
-        qdb::list_active_banks_for_context(pool, ctx.ctx_type, ctx.ctx_id).await?
+        qdb::list_active_banks_for_context(pool, kind.db_type(), id).await?
     };
 
     if call.params.get("include_bookmarked") == Some("1") && kind != BankCtxKind::User {
@@ -535,22 +494,22 @@ async fn banks_index_json_action(
     }
     if call.params.get("inherited") == Some("1") && kind != BankCtxKind::User {
         let acct_id = if kind == BankCtxKind::Account {
-            ctx.ctx_id
+            id
         } else {
             // Course's direct account id
-            let crows = canvas_db::serializer_rows::courses(pool, &[ctx.ctx_id]).await?;
-            crows.first().map(|c| c.account_id).unwrap_or(ctx.root_account_id)
+            let crows = canvas_db::serializer_rows::courses(pool, &[id]).await?;
+            crows.first().map(|c| c.account_id).unwrap_or(root_id)
         };
         let chain = qdb::account_chain_for_ip_filters(pool, acct_id).await?;
         let acct_ids: Vec<i64> = chain
             .into_iter()
             .map(|a| a.id)
-            .filter(|&id| !(kind == BankCtxKind::Account && id == ctx.ctx_id))
+            .filter(|&ancestor| !(kind == BankCtxKind::Account && ancestor == id))
             .collect();
-        if !acct_ids.is_empty() {
-            let inh = qdb::list_active_banks_for_accounts(pool, &acct_ids).await?;
-            banks.extend(inh);
-        }
+        // Account#inherited_assessment_question_banks passes an empty
+        // predicate to where when the root has no ancestors.
+        let inherited = qdb::list_inherited_banks(pool, &acct_ids).await?;
+        banks.extend(inherited);
     }
 
     // Deduplicate by id
@@ -560,7 +519,7 @@ async fn banks_index_json_action(
     if call.params.get("managed") == Some("1") {
         // Filter to banks the user can manage (`read_question_banks && manage_assignments_edit`)
         let mut cache: std::collections::HashMap<(String, i64), bool> = std::collections::HashMap::new();
-        cache.insert((ctx.ctx_type.to_string(), ctx.ctx_id), ctx.can_update_bank());
+        cache.insert((kind.db_type().to_string(), id), can_update);
         let mut kept = Vec::with_capacity(banks.len());
         for b in banks {
             let can = match (b.context_type.as_deref(), b.context_id) {
@@ -575,7 +534,7 @@ async fn banks_index_json_action(
                             _ => None,
                         };
                         let v = match k {
-                            Some(bk) => match resolve_bank_ctx(&call, bk, &cid.to_string()).await? {
+                            Some(bk) => match resolve_bank_ctx(call, bk, &cid.to_string()).await? {
                                 Ok(bc) => bc.can_update_bank(),
                                 Err(_) => false,
                             },
@@ -600,6 +559,40 @@ async fn banks_index_json_action(
         ta.cmp(&tb).then_with(|| a.id.cmp(&b.id))
     });
 
+    Ok(banks)
+}
+
+fn bank_page_call(req: &Req) -> Call {
+    Call {
+        ctx: req.ctx.clone(),
+        params: req.params.clone(),
+        origin: req.base_url(),
+        enc: api::Encoding::default(),
+    }
+}
+
+async fn banks_index_json_action(
+    call: Call,
+    kind: BankCtxKind,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    // the router's 404 comes before `require_user`
+    crate::api::format::segment(&raw_id)?;
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_bank_ctx(&call, kind, &raw_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    if kind != BankCtxKind::User && !ctx.read_question_banks {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let banks = index_banks(&call, kind, ctx.ctx_id, ctx.root_account_id, ctx.can_update_bank()).await?;
     let bank_ids: Vec<i64> = banks.iter().map(|b| b.id).collect();
     let counts = qdb::count_active_questions_by_bank_ids(pool, &bank_ids).await?;
     let course_ids: Vec<i64> = banks
@@ -740,7 +733,7 @@ fn render_bank_item_html(
 /// `question_banks#index` with the user as `@context`: their bookmarked banks,
 /// each linking into its own context, with no add-bank form and an empty
 /// right side.
-async fn user_banks_index_html(req: Req, raw_id: &str) -> Result<Response, Fallback> {
+async fn user_banks_index_html(req: Req, raw_id: &str, headers: &axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
     let me = shell.user.id;
     let pool = req.ctx.app.db.default_pool();
@@ -752,24 +745,25 @@ async fn user_banks_index_html(req: Req, raw_id: &str) -> Result<Response, Fallb
             }));
         };
         if uid != me {
-            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
-                legacy_math: true,
-                ..crate::page::error_pages::ErrorAt::new("User", uid, Some("question_banks"))
-            }));
+            let user = canvas_db::users::profile(pool, uid).await?.ok_or(Fallback::NOT_FOUND)?;
+            let scope = canvas_policy::enrollment_facts::GroupScope {
+                users: vec![UserId(me), UserId(uid)], ..Default::default()
+            };
+            let call = bank_page_call(&req);
+            let mut perm = crate::routes::users::Perm::load(&call, &scope).await?;
+            let visible = perm.ask(|policy| {
+                let target = &policy.facts.users[&UserId(uid)];
+                policy.grants(target, Some(UserId(me)), "read")
+                    || policy.grants(target, Some(UserId(me)), "read_as_admin")
+            }).await?;
+            let name = user.name.as_deref().filter(|_| visible);
+            return crate::routes::groups_collab::pages::render_unauthorized_in_user_with_math(
+                &req, &shell, headers, uid, name, None, true,
+            ).await;
         }
     }
-    if req.params.get("managed") == Some("1") {
-        return Err(Fallback("question_banks#index filtered html"));
-    }
     shell.utc_only()?;
-    let mut banks = qdb::list_bookmarked_banks_for_user(pool, me).await?;
-    let mut seen = HashSet::new();
-    banks.retain(|b| seen.insert(b.id));
-    banks.sort_by(|a, b| {
-        let ta = a.title.as_deref().unwrap_or("\u{ffff}").to_lowercase();
-        let tb = b.title.as_deref().unwrap_or("\u{ffff}").to_lowercase();
-        ta.cmp(&tb).then_with(|| a.id.cmp(&b.id))
-    });
+    let banks = index_banks(&bank_page_call(&req), BankCtxKind::User, me, shell.root.id, false).await?;
     let bank_ids: Vec<i64> = banks.iter().map(|b| b.id).collect();
     let counts = qdb::count_active_questions_by_bank_ids(pool, &bank_ids).await?;
     let origin = &shell.base_url;
@@ -807,6 +801,7 @@ async fn user_banks_index_html(req: Req, raw_id: &str) -> Result<Response, Fallb
     let page = Page {
         legacy_math: true,
         title: Some("Question Banks".into()),
+        js_env_from_view: true,
         js_bundles: vec!["question_banks"],
         css_bundles: vec!["quizzes"],
         crumbs: vec![
@@ -847,7 +842,7 @@ async fn banks_index_html_inner(
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_id)?;
     if kind == BankCtxKind::User {
-        return user_banks_index_html(req, &raw_id).await;
+        return user_banks_index_html(req, &raw_id, &headers).await;
     }
     let ctx_id = bank_context_id(&req, kind, &raw_id).await?.ok_or_else(|| {
         Fallback::not_found_at(crate::page::error_pages::ErrorAt {
@@ -855,9 +850,6 @@ async fn banks_index_html_inner(
             ..Default::default()
         })
     })?;
-    if req.params.get("managed") == Some("1") {
-        return Err(Fallback("question_banks#index filtered html"));
-    }
 
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -909,50 +901,13 @@ async fn banks_index_html_inner(
         shell.utc_only()?;
     }
 
-    let mut banks = qdb::list_active_banks_for_context(pool, kind.db_type(), ctx_id).await?;
-    if req.params.get("include_bookmarked") == Some("1") {
-        let bm = qdb::list_bookmarked_banks_for_user(pool, me).await?;
-        banks.extend(bm);
-    }
-    if req.params.get("inherited") == Some("1") {
-        let acct_ids = match kind {
-            BankCtxKind::Course => {
-                let c_row = canvas_db::serializer_rows::courses(pool, &[ctx_id]).await?;
-                match c_row.first() {
-                    Some(c) => qdb::account_chain_for_ip_filters(pool, c.account_id)
-                        .await?
-                        .into_iter()
-                        .map(|a| a.id)
-                        .collect(),
-                    None => Vec::new(),
-                }
-            }
-            BankCtxKind::Account => qdb::account_chain_for_ip_filters(pool, ctx_id)
-                .await?
-                .into_iter()
-                .filter(|a| a.id != ctx_id)
-                .map(|a| a.id)
-                .collect(),
-            BankCtxKind::User => Vec::new(),
-        };
-        if !acct_ids.is_empty() {
-            let inh = qdb::list_active_banks_for_accounts(pool, &acct_ids).await?;
-            banks.extend(inh);
-        }
-    }
-    let mut seen_ids = HashSet::new();
-    banks.retain(|b| seen_ids.insert(b.id));
-    banks.sort_by(|a, b| {
-        let ta = a.title.as_deref().unwrap_or("\u{ffff}").to_lowercase();
-        let tb = b.title.as_deref().unwrap_or("\u{ffff}").to_lowercase();
-        ta.cmp(&tb).then_with(|| a.id.cmp(&b.id))
-    });
+    let banks = index_banks(&bank_page_call(&req), kind, ctx_id, shell.root.id, can_update).await?;
     let bank_ids: Vec<i64> = banks.iter().map(|b| b.id).collect();
     let counts = qdb::count_active_questions_by_bank_ids(pool, &bank_ids).await?;
     let bookmarked_ids = qdb::user_bookmarked_bank_ids(pool, me, &bank_ids).await?;
 
     let prefix = kind.url_prefix(ctx_id);
-    let origin = &shell.base_url;
+    let origin = "";
     let can_manage_any = can_update || can_delete;
 
     let mut right = String::new();
@@ -1074,7 +1029,7 @@ pub async fn course_bank_show(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
         bank_show_html_inner(req, headers, BankCtxKind::Course, course_id, bank_id)
     })
     .await
@@ -1086,7 +1041,7 @@ pub async fn account_bank_show(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
         bank_show_html_inner(req, headers, BankCtxKind::Account, account_id, bank_id)
     })
     .await
@@ -1316,9 +1271,6 @@ async fn bank_show_html_inner(
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_ctx_id)?;
     let raw_bank_id = crate::api::format::html_id(&raw_bank_id, "question_banks#show non-html format suffix")?.to_string();
-    if req.params.get("fixup_quiz_math_questions") == Some("1") {
-        return Err(Fallback("question_banks#show fixup_quiz_math_questions"));
-    }
     let ctx_id = bank_context_id(&req, kind, &raw_ctx_id).await?.ok_or_else(|| {
         Fallback::not_found_at(crate::page::error_pages::ErrorAt {
             legacy_math: true,
@@ -1539,7 +1491,16 @@ async fn bank_show_html_inner(
         .await;
     }
 
-    let all_aqs = qdb::list_active_assessment_questions(pool, bank.id).await?;
+    let mut all_aqs = qdb::list_active_assessment_questions(pool, bank.id).await?;
+    let mut math_changes = Vec::new();
+    if can_edit && req.params.get("fixup_quiz_math_questions") == Some("1") {
+        for aq in &mut all_aqs {
+            if let Some(yaml) = super::math::fix(aq.question_data.as_deref(), None) {
+                math_changes.push((aq.id, yaml.clone()));
+                aq.question_data = Some(yaml);
+            }
+        }
+    }
     let total_pages = if all_aqs.is_empty() {
         1
     } else {
@@ -1803,7 +1764,9 @@ async fn bank_show_html_inner(
     } else {
         unreachable!("kind is a Course or an Account, so one shell is set");
     };
-    page::render(&req, &shell, page).await
+    let response = page::render(&req, &shell, page).await?;
+    super::math::save(pool, math_changes, qdb::MathTarget::Bank(bank.id), req.ctx.clock.now_naive()).await;
+    Ok(response)
 }
 
 // ============================================================================
@@ -2010,7 +1973,8 @@ pub async fn account_banks_create(
     .await
 }
 
-fn parse_bank_alignments(
+async fn parse_bank_alignments(
+    pool: &canvas_db::PgPool, ctx: &BankCtxPerms,
     h: &indexmap::IndexMap<String, Param>,
 ) -> Result<Option<Vec<(i64, Option<Option<f64>>)>>, Fallback> {
     match h.get("alignments") {
@@ -2018,9 +1982,14 @@ fn parse_bank_alignments(
         Some(Param::Str(s)) if s.is_empty() => Ok(Some(Vec::new())),
         Some(Param::List(a)) if a.is_empty() => Ok(Some(Vec::new())),
         Some(Param::Hash(m)) => {
-            let mut out = Vec::with_capacity(m.len());
+            let keys: Vec<_> = m.keys().map(|k| api::paginate::ruby_to_i(k)).collect();
+            let linked = qdb::linked_outcome_ids(pool, ctx.ctx_type, ctx.ctx_id, &keys).await?;
+            let mut out = Vec::with_capacity(linked.len());
             for (k, v) in m {
                 let oid = api::paginate::ruby_to_i(k);
+                if !linked.contains(&oid) {
+                    continue;
+                }
                 let score = match v {
                     Param::Str(s) | Param::Num(s) if s.trim().is_empty() => Some(None),
                     Param::Str(s) | Param::Num(s) => {
@@ -2028,7 +1997,14 @@ fn parse_bank_alignments(
                     }
                     Param::Bool(true) => Some(Some(1.0)),
                     Param::Null | Param::Bool(false) => None,
-                    _ => return Err(Fallback("question_banks#update complex mastery score")),
+                    Param::List(a) if a.is_empty() => Some(None),
+                    Param::Hash(h) if h.is_empty() => Some(None),
+                    Param::List(_) | Param::Hash(_) => {
+                        let class = if matches!(v, Param::List(_)) { "Array" } else { "ActiveSupport::HashWithIndifferentAccess" };
+                        let message = format!("undefined method 'to_f' for an instance of {class}");
+                        crate::after_write::note_page(Page { legacy_math: true, ..Page::default() });
+                        return Err(Fallback::raised("NoMethodError", format!("{message} caused by {message}")));
+                    }
                 };
                 out.push((oid, score));
             }
@@ -2065,7 +2041,7 @@ async fn banks_create_action(
         Some(Param::Str(s)) if s.is_empty() => return Err(Fallback::PARAMETER_MISSING),
         Some(other) => return Err(Fallback::no_method_on("permit", other)),
     };
-    let alignments = parse_bank_alignments(h)?;
+    let alignments = parse_bank_alignments(call.ctx.app.db.default_pool(), &ctx, h).await?;
     let raw_title = h.get("title").and_then(|p| match p {
         Param::Str(s) | Param::Num(s) => Some(s.clone()),
         _ => None,
@@ -2109,25 +2085,10 @@ async fn banks_create_action(
     )
     .await?;
     if let Some(aligns) = &alignments {
-        if !aligns.is_empty() {
-            let keys: Vec<i64> = aligns.iter().map(|(o, _)| *o).collect();
-            let linked = qdb::linked_outcome_ids(pool, ctx.ctx_type, ctx.ctx_id, &keys).await?;
-            for (oid, score) in aligns {
-                if linked.contains(oid) {
-                    qdb::align_outcome_to_bank(
-                        pool,
-                        bank.id,
-                        &title,
-                        ctx.ctx_type,
-                        ctx.ctx_id,
-                        bank.root_account_id,
-                        *oid,
-                        *score,
-                        now,
-                    )
-                    .await?;
-                }
-            }
+        for (oid, score) in aligns {
+            qdb::align_outcome_to_bank(
+                pool, bank.id, &title, ctx.ctx_type, ctx.ctx_id, bank.root_account_id, *oid, *score, now,
+            ).await?;
         }
     }
     qdb::bookmark_bank_for_user(pool, bank.id, me, now).await?;
@@ -2286,21 +2247,17 @@ async fn bank_update_action(
         Some(_) => format!("No Name - {}", ctx.ctx_name),
         None => bank.title.clone().unwrap_or_else(|| format!("No Name - {}", ctx.ctx_name)),
     };
-    let alignments = parse_bank_alignments(h)?;
+    let alignments = parse_bank_alignments(call.ctx.app.db.default_pool(), &ctx, h).await?;
 
     let now = call.ctx.clock.now_naive();
     if let Some(aligns) = &alignments {
         // `alignments=` runs when `update` assigns it, before the save
-        let keys: Vec<i64> = aligns.iter().map(|(o, _)| *o).collect();
-        let linked = qdb::linked_outcome_ids(pool, ctx.ctx_type, ctx.ctx_id, &keys).await?;
+        let linked: Vec<i64> = aligns.iter().map(|(o, _)| *o).collect();
         qdb::delete_bank_alignments_except(pool, bank.id, &linked).await?;
         for (oid, score) in aligns {
-            if linked.contains(oid) {
-                qdb::align_outcome_to_bank(
-                    pool, bank.id, &new_title, ctx.ctx_type, ctx.ctx_id, bank.root_account_id, *oid, *score, now,
-                )
-                .await?;
-            }
+            qdb::align_outcome_to_bank(
+                pool, bank.id, &new_title, ctx.ctx_type, ctx.ctx_id, bank.root_account_id, *oid, *score, now,
+            ).await?;
         }
     }
     if new_title.chars().count() > 255 {
@@ -2903,13 +2860,16 @@ async fn aq_create_action(
     }
 
     let incoming = extract_aq_form_data(&call)?;
-    let qdata = build_question_data_pub(&incoming, None, None)?;
+    let mut qdata = build_question_data_pub(&incoming, None, None)?;
     let aq_name = qdata
         .get("question_name")
         .and_then(Value::as_str)
         .unwrap_or("Question")
         .to_string();
-    let aq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata)));
+    let files = super::questions_crud::QuestionFiles::plan(
+        &call, ctx.ctx_type, ctx.ctx_id, ctx.root_account_id, &qdata,
+    ).await?;
+    let aq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
     let now = call.ctx.clock.now_naive();
     let aq = qdb::insert_assessment_question(
         pool,
@@ -2922,8 +2882,7 @@ async fn aq_create_action(
         now,
     )
     .await?;
-    let ver_yaml = build_aq_version_yaml(&aq);
-    qdb::insert_assessment_question_version(pool, aq.id, &ver_yaml, now).await?;
+    version_assessment_question(pool, &aq, true, &[], now).await?;
     qdb::touch_assessment_question_banks(pool, &[bank.id], now).await?;
     crate::master_courses::mark_collection_downstream_if_child(
         pool,
@@ -2936,7 +2895,16 @@ async fn aq_create_action(
         now,
     )
     .await?;
-    Ok(add_web_no_store(call.json(serialize_aq_as_question_json(&aq).map_err(Fallback::after_write)?)))
+    let mut aq = aq;
+    if let Some(files) = files {
+        files.apply(pool, &mut aq, ctx.root_account_id, &mut qdata, now).await.map_err(Fallback::after_write)?;
+        version_assessment_question(pool, &aq, false, &[], now).await?;
+    }
+    let mut response = serialize_aq_as_question_json(&aq).map_err(Fallback::after_write)?;
+    super::common::rewrite_question_html_in(
+        &call, &mut response, ctx.ctx_type, ctx.ctx_id, &format!("assessment_question_{}", aq.id),
+    ).await.map_err(Fallback::after_write)?;
+    Ok(add_web_no_store(call.json(response)))
 }
 
 async fn aq_update_action(
@@ -2984,13 +2952,16 @@ async fn aq_update_action(
     let incoming = extract_aq_form_data(&call)?;
     let prev_val = decode_yaml_json(existing.question_data.as_deref())?;
     let prev_map = prev_val.as_ref().and_then(Value::as_object);
-    let qdata = build_question_data_pub(&incoming, prev_map, Some(existing.id))?;
+    let mut qdata = build_question_data_pub(&incoming, prev_map, Some(existing.id))?;
     let aq_name = qdata
         .get("question_name")
         .and_then(Value::as_str)
         .unwrap_or("Question")
         .to_string();
-    let aq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata)));
+    let files = super::questions_crud::QuestionFiles::plan(
+        &call, ctx.ctx_type, ctx.ctx_id, ctx.root_account_id, &qdata,
+    ).await?;
+    let aq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
     let bank_mid = canvas_db::master_courses::content_migration_id(
         pool,
         "AssessmentQuestionBank",
@@ -3022,8 +2993,7 @@ async fn aq_update_action(
         now,
     )
     .await?;
-    let ver_yaml = build_aq_version_yaml(&updated);
-    qdb::insert_assessment_question_version(pool, updated.id, &ver_yaml, now).await?;
+    version_assessment_question(pool, &updated, false, &["assessment_question_bank_id", "workflow_state", "question_data", "name"], now).await?;
     qdb::touch_assessment_question_banks(pool, &[bank.id], now).await?;
     crate::master_courses::mark_collection_downstream_if_child(
         pool,
@@ -3036,7 +3006,16 @@ async fn aq_update_action(
         now,
     )
     .await?;
-    Ok(add_web_no_store(call.json(serialize_aq_as_question_json(&updated).map_err(Fallback::after_write)?)))
+    let mut updated = updated;
+    if let Some(files) = files {
+        files.apply(pool, &mut updated, ctx.root_account_id, &mut qdata, now).await.map_err(Fallback::after_write)?;
+        version_assessment_question(pool, &updated, false, &["assessment_question_bank_id", "workflow_state", "question_data", "name"], now).await?;
+    }
+    let mut response = serialize_aq_as_question_json(&updated).map_err(Fallback::after_write)?;
+    super::common::rewrite_question_html_in(
+        &call, &mut response, ctx.ctx_type, ctx.ctx_id, &format!("assessment_question_{}", updated.id),
+    ).await.map_err(Fallback::after_write)?;
+    Ok(add_web_no_store(call.json(response)))
 }
 
 async fn aq_destroy_action(

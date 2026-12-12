@@ -2213,6 +2213,115 @@ pub async fn account_assoc_destroy(
     api::serve_json(app, req, move |call| assoc_destroy(call, ScopeKind::Account, aid, id)).await
 }
 
+/// Shared callbacks for an explicit rubric removal and the implicit removal
+/// inside Assignment#destroy. Resolve all policy-dependent work before saving.
+pub(crate) struct AssociationDestroy {
+    assoc_id: i64,
+    rubric_id: i64,
+    context_type: String,
+    context_id: i64,
+    assignment: Option<writes::RaDestroyAssignment>,
+}
+
+impl AssociationDestroy {
+    pub(crate) async fn prepare(
+        pool: &canvas_db::PgPool,
+        assoc: &writes::RubricAssociationFullRow,
+        rubric: &writes::RubricFullRow,
+    ) -> Result<Self, Fallback> {
+        let asgn = if assoc.association_type == "Assignment" {
+            writes::ra_destroy_assignment(pool, assoc.association_id).await?
+        } else {
+            None
+        };
+        if let Some(a) = &asgn {
+            // `update_assignment_points` saves the assignment
+            if assoc.use_for_grading == Some(true)
+                && rubric.points_possible.is_some()
+                && a.points_possible != rubric.points_possible
+            {
+                return Err(Fallback("rubric_association destroy updates assignment points"));
+            }
+        }
+        if assoc.purpose == "grading"
+            && !writes::other_grading_rubric_associations(pool, &assoc.association_type, assoc.association_id, Some(assoc.id))
+                .await?
+                .is_empty()
+        {
+            return Err(Fallback("rubric_association destroy assert_uniqueness"));
+        }
+        Ok(Self {
+            assoc_id: assoc.id, rubric_id: rubric.id,
+            context_type: assoc.context_type.clone(), context_id: assoc.context_id,
+            assignment: asgn,
+        })
+    }
+
+    pub(crate) async fn apply(self, call: &Call, root: i64) -> Result<(), Fallback> {
+        let pool = call.ctx.app.db.default_pool();
+        let now = call.ctx.clock.now_naive();
+        let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
+        let Self { assoc_id, rubric_id, context_type, context_id: cid, assignment: asgn } = self;
+        let ct = context_type.as_str();
+        // Auditable assignment deletion audit event (`before_destroy :record_deletion_audit_event`)
+        // plus `before_save :record_save_audit_event` inside `SoftDeletable#destroy`'s `save!`.
+        let is_auditable = asgn
+            .as_ref()
+            .is_some_and(|a| a.anonymous_grading == Some(true) || a.moderated_grading == Some(true));
+        if let (true, Some(a), Some(uid)) = (is_auditable, &asgn, me_id) {
+            let existing_rid = writes::assignment_active_grading_rubric_id(pool, a.id).await?;
+            writes::insert_rubric_audit_event(
+                pool,
+                a.id,
+                uid,
+                "rubric_deleted",
+                &json!({ "id": rubric_id }).to_string(),
+                now,
+            )
+            .await?;
+            let (save_ev, save_payload) = match existing_rid {
+                Some(old_rid) => ("rubric_updated", json!({ "id": [old_rid, rubric_id] })),
+                None => ("rubric_created", json!({ "id": rubric_id })),
+            };
+            writes::insert_rubric_audit_event(pool, a.id, uid, save_ev, &save_payload.to_string(), now).await?;
+        }
+        writes::ra_soft_delete(pool, assoc_id, now).await?;
+        if let Some(a) = &asgn {
+            // `update_alignments` (deleted: no outcomes) and `touch_association`
+            writes::sync_content_outcome_alignments(pool, "Assignment", a.id, ct, cid, root, &[], now).await?;
+            writes::update_assignment_points_and_touch(pool, a.id, None, now).await?;
+        }
+        writes::update_rubric_association_count(pool, rubric_id, now).await?;
+        let count = writes::ra_active_grading_count_in_context(pool, rubric_id, ct, cid).await?;
+        if !writes::ra_active_bookmark_exists(pool, rubric_id).await? && count == 0 {
+            if let Some(uid) = me_id {
+                let extra_auditable =
+                    writes::rubric_auditable_assignment_ids_in_context(pool, rubric_id, ct, cid).await?;
+                for extra_aid in extra_auditable {
+                    let existing_rid = writes::assignment_active_grading_rubric_id(pool, extra_aid).await?;
+                    writes::insert_rubric_audit_event(
+                        pool,
+                        extra_aid,
+                        uid,
+                        "rubric_deleted",
+                        &json!({ "id": rubric_id }).to_string(),
+                        now,
+                    )
+                    .await?;
+                    let (save_ev, save_payload) = match existing_rid {
+                        Some(old_rid) => ("rubric_updated", json!({ "id": [old_rid, rubric_id] })),
+                        None => ("rubric_created", json!({ "id": rubric_id })),
+                    };
+                    writes::insert_rubric_audit_event(pool, extra_aid, uid, save_ev, &save_payload.to_string(), now)
+                        .await?;
+                }
+            }
+            writes::destroy_rubric_for_context(pool, rubric_id, ct, cid, now).await?;
+        }
+        Ok(())
+    }
+}
+
 async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id: String) -> Outcome {
     require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx_id)).await? {
@@ -2222,7 +2331,6 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
     let (ct, cid) = ctx.context_pair().unwrap();
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
-    let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
     // `@context.rubric_associations.find(params[:id])`
     // (`rubric_associations` is the context's active ones)
     let not_found = |_: &Call| Err(not_found_in(&ctx, None));
@@ -2242,84 +2350,9 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
     if !perm.context_grants(&ctx, me, "manage_rubrics").await? {
         return Err(unauthorized_in(&ctx, None));
     }
-    let asgn = if assoc.association_type == "Assignment" {
-        writes::ra_destroy_assignment(pool, assoc.association_id).await?
-    } else {
-        None
-    };
-    if let Some(a) = &asgn {
-        // `update_assignment_points` saves the assignment
-        if assoc.use_for_grading == Some(true)
-            && rubric.points_possible.is_some()
-            && a.points_possible != rubric.points_possible
-        {
-            return Err(Fallback("rubric_association destroy updates assignment points"));
-        }
-    }
-    if assoc.purpose == "grading"
-        && !writes::other_grading_rubric_associations(pool, &assoc.association_type, assoc.association_id, Some(assoc.id))
-            .await?
-            .is_empty()
-    {
-        return Err(Fallback("rubric_association destroy assert_uniqueness"));
-    }
-    let now = call.ctx.clock.now_naive();
-    // Auditable assignment deletion audit event (`before_destroy :record_deletion_audit_event`)
-    // plus `before_save :record_save_audit_event` inside `SoftDeletable#destroy`'s `save!`.
-    let is_auditable = asgn
-        .as_ref()
-        .is_some_and(|a| a.anonymous_grading == Some(true) || a.moderated_grading == Some(true));
-    if let (true, Some(a), Some(uid)) = (is_auditable, &asgn, me_id) {
-        let existing_rid = writes::assignment_active_grading_rubric_id(pool, a.id).await?;
-        writes::insert_rubric_audit_event(
-            pool,
-            a.id,
-            uid,
-            "rubric_deleted",
-            &json!({ "id": rubric.id }).to_string(),
-            now,
-        )
-        .await?;
-        let (save_ev, save_payload) = match existing_rid {
-            Some(old_rid) => ("rubric_updated", json!({ "id": [old_rid, rubric.id] })),
-            None => ("rubric_created", json!({ "id": rubric.id })),
-        };
-        writes::insert_rubric_audit_event(pool, a.id, uid, save_ev, &save_payload.to_string(), now).await?;
-    }
-    writes::ra_soft_delete(pool, assoc.id, now).await?;
-    if let Some(a) = &asgn {
-        // `update_alignments` (deleted: no outcomes) and `touch_association`
-        let root = ctx.root_account_id(call.ctx.domain_root_account.id);
-        writes::sync_content_outcome_alignments(pool, "Assignment", a.id, ct, cid, root, &[], now).await?;
-        writes::update_assignment_points_and_touch(pool, a.id, None, now).await?;
-    }
-    writes::update_rubric_association_count(pool, rubric.id, now).await?;
-    let count = writes::ra_active_grading_count_in_context(pool, rubric.id, ct, cid).await?;
-    if !writes::ra_active_bookmark_exists(pool, rubric.id).await? && count == 0 {
-        if let Some(uid) = me_id {
-            let extra_auditable =
-                writes::rubric_auditable_assignment_ids_in_context(pool, rubric.id, ct, cid).await?;
-            for extra_aid in extra_auditable {
-                let existing_rid = writes::assignment_active_grading_rubric_id(pool, extra_aid).await?;
-                writes::insert_rubric_audit_event(
-                    pool,
-                    extra_aid,
-                    uid,
-                    "rubric_deleted",
-                    &json!({ "id": rubric.id }).to_string(),
-                    now,
-                )
-                .await?;
-                let (save_ev, save_payload) = match existing_rid {
-                    Some(old_rid) => ("rubric_updated", json!({ "id": [old_rid, rubric.id] })),
-                    None => ("rubric_created", json!({ "id": rubric.id })),
-                };
-                writes::insert_rubric_audit_event(pool, extra_aid, uid, save_ev, &save_payload.to_string(), now)
-                    .await?;
-            }
-        }
-        writes::destroy_rubric_for_context(pool, rubric.id, ct, cid, now).await?;
-    }
+    let plan = AssociationDestroy::prepare(pool, &assoc, &rubric).await?;
+    let root = ctx.root_account_id(call.ctx.domain_root_account.id);
+    plan.apply(&call, root).await?;
     let row = writes::find_rubric_association_in_context(pool, ct, cid, assoc.id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;

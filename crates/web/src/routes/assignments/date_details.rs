@@ -140,6 +140,16 @@ pub(crate) async fn check_new_topic_overrides(
 pub(crate) struct QuizOverrideBatch(super::overrides::PreparedOverrideSync);
 
 impl QuizOverrideBatch {
+    pub(crate) async fn closed_grading_period_error(
+        &self,
+        pool: &canvas_db::PgPool,
+        periods: &[canvas_db::quizzes_store::GradingPeriodRow],
+        now: NaiveDateTime,
+    ) -> Result<Option<&'static str>, Fallback> {
+        self.0.closed_grading_period_error(pool, periods, now).await
+    }
+
+
     /// `@overrides_affected`
     pub(crate) fn affected_count(&self) -> usize {
         self.0.affected_count()
@@ -218,6 +228,17 @@ pub(crate) async fn apply_quiz_override_batch(
     )
     .await?;
     super::overrides::write_override_versions(pool, &saves, now).await?;
+    if let Some(asg) = asg.filter(|_| !saves.is_empty()) {
+        let overrides = canvas_db::quizzes_store::active_overrides_for_quizzes(pool, &[quiz_id], &[asg.id]).await?;
+        for save in saves {
+            let due = overrides.iter().find(|ov| ov.id == save.id).and_then(|ov| ov.due_at);
+            if let Some(d) = due.filter(|d| *d > now && asg.workflow_state == "published") {
+                canvas_db::checkpoint_writes::upsert_override_smart_alert(pool, save.id, d, root_account_id, now).await?;
+            } else {
+                canvas_db::checkpoint_writes::delete_override_smart_alert(pool, save.id).await?;
+            }
+        }
+    }
     Ok(applied)
 }
 

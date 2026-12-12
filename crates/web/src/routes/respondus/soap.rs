@@ -1,18 +1,11 @@
 //! The SOAP 1.1 rpc/encoded messages soap4r reads and writes for the
-//! Respondus API (`soap4r-middleware`, `SOAP::RPC::Router`). Anything
-//! outside the shapes soap4r is known to read the same way falls back.
-
-use crate::api::Fallback;
+//! Respondus API (`soap4r-middleware`, `SOAP::RPC::Router`).
 
 const ENV_NS: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const ENC_NS: &str = "http://schemas.xmlsoap.org/soap/encoding/";
 const XSD_NS: &str = "http://www.w3.org/2001/XMLSchema";
 const XSI_NS: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const API_NS: &str = "urn:RespondusAPI";
-/// Stands in for NUL while parsing: REXML reads a raw NUL in a value (the
-/// spec's polling `fileData`), roxmltree refuses it.
-const NUL_STAND_IN: char = '\u{E000}';
-
 /// One `RespondusAPIPort::Methods` entry: its `in` count and `out` names
 /// (after the `errorStatus` retval).
 pub(super) struct Op {
@@ -72,189 +65,231 @@ pub(super) struct Call {
     pub args: Vec<Arg>,
 }
 
-/// `parse_media_type`: the request's charset when its Content-Type is
-/// `text/xml`, else none; the response's Content-Type echoes it. Only UTF-8
-/// is read the same way.
-pub(super) fn charset(content_type: Option<&str>) -> Result<Option<String>, Fallback> {
-    let Some(ct) = content_type else { return Ok(None) };
-    if ct.contains('\n') {
-        return Err(Fallback("respondus multi-line Content-Type"));
-    }
-    let lower = ct.to_ascii_lowercase();
-    if lower.starts_with("multipart/") {
-        return Err(Fallback("respondus MIME SOAP request"));
-    }
-    let Some(rest) = lower.strip_prefix("text/xml") else { return Ok(None) };
-    if rest.is_empty() {
-        return Ok(Some("utf-8".into()));
-    }
-    // `\s*;\s*charset=([^"]+|"[^"]+")`
-    let rest = rest.trim_start_matches(char::is_whitespace);
-    let Some(rest) = rest.strip_prefix(';') else { return Ok(None) };
-    let rest = rest.trim_start_matches(char::is_whitespace);
-    let Some(value) = rest.strip_prefix("charset=") else { return Ok(None) };
-    let start = ct.len() - value.len();
-    let raw = &ct[start..];
-    let ok = (raw.starts_with('"') && raw.len() > 2 && raw.ends_with('"') && !raw[1..raw.len() - 1].contains('"'))
-        || (!raw.is_empty() && !raw.contains('"'));
-    if !ok {
-        return Ok(None);
-    }
-    let charset = raw.replace('"', "");
-    if !charset.eq_ignore_ascii_case("utf-8") {
-        return Err(Fallback("respondus non-UTF-8 charset"));
-    }
-    Ok(Some(charset))
+/// An exception escaping the SOAP middleware. This endpoint runs before
+/// controller dispatch, so faults go to the HTML exception page even under /api.
+#[derive(Debug)]
+pub(super) struct Fault(pub &'static str, pub String);
+
+fn encoding_error(message: impl Into<String>) -> Fault {
+    Fault("SOAP::EncodingStyle::Handler::EncodingStyleError", message.into())
 }
 
-pub(super) fn parse(body: &[u8]) -> Result<Call, Fallback> {
-    let text = std::str::from_utf8(body).map_err(|_| Fallback("respondus non-UTF-8 body"))?;
-    if text.contains(NUL_STAND_IN) || text.starts_with('\u{feff}') {
-        return Err(Fallback("respondus body shape"));
+/// StreamHandler.parse_media_type echoes the original case of the charset.
+fn charset(content_type: Option<&str>) -> Option<String> {
+    let ct = content_type?;
+    let lower = ct.to_ascii_lowercase();
+    let rest = lower.strip_prefix("text/xml")?;
+    if rest.is_empty() {
+        return Some("utf-8".into());
     }
-    if let Some(decl) = text.strip_prefix("<?xml").and_then(|r| r.split_once("?>")).map(|(d, _)| d) {
-        let lower = decl.to_ascii_lowercase();
-        if let Some(i) = lower.find("encoding") {
-            let v = lower[i + 8..].trim_start().trim_start_matches('=').trim_start();
-            let v = v.trim_start_matches(['"', '\'']);
-            if !v.starts_with("utf-8") || !matches!(v.as_bytes().get(5), Some(b'"' | b'\'')) {
-                return Err(Fallback("respondus non-UTF-8 XML"));
+    let value = rest.trim_start().strip_prefix(';')?.trim_start().strip_prefix("charset=")?;
+    let raw = &ct[ct.len() - value.len()..];
+    let value = raw.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(raw);
+    (!value.is_empty() && !value.contains('"')).then(|| value.to_string())
+}
+
+fn header_param<'a>(ct: &'a str, name: &str) -> Option<&'a str> {
+    ct.split(';').skip(1).find_map(|param| {
+        let (key, value) = param.trim().split_once('=')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim().trim_matches('"'))
+    })
+}
+
+/// MIMEMessage.parse uses the part named by start, defaulting to the first.
+/// An attachment maps to a SOAP object, not a String, in make_call.
+fn mime_root<'a>(ct: &str, body: &'a [u8]) -> Result<(&'a str, &'a [u8]), Fault> {
+    let invalid = || Fault("SOAP::MIMEMessage::MIMEMessageError", "This message contains no valid parts!".into());
+    let boundary = header_param(ct, "boundary").filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+    // Rack has read multipart bodies with a recognized boundary by
+    // the time Soap4r::Middleware calls rack.input.read without rewinding.
+    if body.starts_with(format!("--{boundary}\r\n").as_bytes()) {
+        return Err(invalid());
+    }
+    let marker = format!("--{boundary}");
+    let start = header_param(ct, "start").map(|s| s.trim_matches(['<', '>']));
+    let mut part = None;
+    let mut offset = 0;
+    for line in body.split_inclusive(|b| *b == b'\n') {
+        let line_start = offset;
+        offset += line.len();
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.strip_suffix(b"--").unwrap_or(line) != marker.as_bytes() {
+            continue;
+        }
+        if let Some(begin) = part.replace(offset) {
+            let data = &body[begin..line_start];
+            let (header, content) = data.windows(4).position(|w| w == b"\r\n\r\n").map(|i| (&data[..i], &data[i+4..]))
+                .or_else(|| data.windows(2).position(|w| w == b"\n\n").map(|i| (&data[..i], &data[i+2..])))
+                .ok_or_else(invalid)?;
+            let header = std::str::from_utf8(header).map_err(|_| invalid())?;
+            let field = |key: &str| header.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case(key).then(|| value.trim())
+            });
+            if start.is_none() || start == field("content-id").map(|s| s.trim_matches(['<', '>'])) {
+                return Ok((field("content-type").ok_or_else(invalid)?, content));
             }
         }
     }
-    if text.contains("<!") {
-        // DOCTYPE, CDATA or comments: REXML's reading isn't proven the same
-        return Err(Fallback("respondus XML markup"));
-    }
-    let owned = text.replace('\0', &NUL_STAND_IN.to_string());
-    let doc = roxmltree::Document::parse(&owned).map_err(|_| Fallback("respondus malformed XML"))?;
-    let env = doc.root_element();
-    if !is(env, ENV_NS, "Envelope") || has_attrs(env) {
-        return Err(Fallback("respondus envelope shape"));
-    }
-    let body_el = match elements(env)?.as_slice() {
-        [b] if is(*b, ENV_NS, "Body") => *b,
-        [h, b] if is(*h, ENV_NS, "Header") && is(*b, ENV_NS, "Body") && elements(*h)?.is_empty() && !has_attrs(*h) => *b,
-        _ => return Err(Fallback("respondus envelope shape")),
-    };
-    if has_attrs(body_el) {
-        return Err(Fallback("respondus body attributes"));
-    }
-    // soap4r writes an object passed twice (a frozen "" literal) once, as a
-    // multi-ref element after the operation that each use points to by href
-    let Some((&op_el, targets)) = elements(body_el)?.split_first().map(|(o, t)| (o, t.to_vec())) else {
-        return Err(Fallback("respondus body shape"));
-    };
-    let mut refs = Vec::new();
-    for t in targets {
-        let id = t.attribute("id").ok_or(Fallback("respondus body shape"))?;
-        if t.attribute((ENV_NS, "encodingStyle")) != Some(ENC_NS) || refs.iter().any(|(i, _, _)| *i == id) {
-            return Err(Fallback("respondus multi-ref shape"));
+    Err(invalid())
+}
+
+pub(super) fn request(ct: Option<&str>, body: &[u8]) -> Result<(Option<String>, Call), Fault> {
+    let (ct, body) = match ct {
+        Some(ct) if ct.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("multipart/related") => {
+            let (inner, data) = mime_root(ct, body)?;
+            (Some(inner), data)
         }
-        refs.push((id, t, false));
+        _ => (ct, body),
+    };
+    let charset = charset(ct);
+    let converted;
+    let xml = match charset.as_deref().unwrap_or_default().to_ascii_lowercase().as_str() {
+        "iso-8859-1" | "iso8859-1" => {
+            converted = body.iter().copied().map(char::from).collect::<String>();
+            converted.as_bytes()
+        }
+        "utf-8" | "utf8" | "us-ascii" | "ascii" | "" => body,
+        _ => return Err(Fault("XSD::Charset::CharsetConversionError", "Converter not found: X_UNKNOWN -> UTF8".into())),
+    };
+    let parsed = parse(xml)?;
+    Ok((charset, parsed))
+}
+
+fn parse(body: &[u8]) -> Result<Call, Fault> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| Fault("ArgumentError", "invalid byte sequence in UTF-8".into()))?
+        .trim_start_matches('\u{feff}');
+    // REXML accepts the driver's literal NUL sentinel. Avoid confusing an
+    // actual private-use character in the XML with the polling sentinel.
+    let stand_in = if text.contains('\0') {
+        ('\u{E000}'..='\u{F8FF}').find(|&c| !text.contains(c))
+    } else {
+        None
+    };
+    let replaced;
+    let xml = if let Some(c) = stand_in {
+        replaced = text.replace('\0', &c.to_string());
+        &replaced
+    } else {
+        text
+    };
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| {
+            // REXML has consumed the start tag's name, and expects
+            // attributes or a closing '>' when the stream ends.
+            let unfinished_tag = xml.rsplit_once('<').is_some_and(|(_, name)| {
+                name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '.' | '-'))
+            });
+            let message = if unfinished_tag {
+                format!("Invalid attribute name: <>\nLine: {}\nPosition: {}\nLast 80 unconsumed characters:\n",
+                    xml.lines().count(), xml.len())
+            } else if matches!(e, roxmltree::Error::UnclosedRootNode) {
+                let mut stack = Vec::new();
+                for tag in xml.split('<').skip(1).filter_map(|s| s.split_once('>').map(|t| t.0.trim())) {
+                    if tag.starts_with('/') {
+                        stack.pop();
+                    } else if !tag.starts_with(['?', '!']) && !tag.ends_with('/') &&
+                        let Some(name) = tag.split_whitespace().next()
+                    {
+                        stack.push(name);
+                    }
+                }
+                format!("Missing end tag for '/{}'\nLine: {}\nPosition: {}\nLast 80 unconsumed characters:\n",
+                    stack.join("/"), xml.lines().count(), xml.len())
+            } else {
+                e.to_string()
+            };
+            Fault("REXML::ParseException", message)
+        })?;
+    let env = doc.root_element();
+    let missing = || Fault("NoMethodError", "undefined method 'body' for an instance of SOAP::SOAPStruct".into());
+    if !env.has_tag_name((ENV_NS, "Envelope")) {
+        return Err(missing());
     }
-    if op_el.tag_name().namespace() != Some(API_NS) {
-        return Err(Fallback("respondus unknown operation"));
-    }
-    let op = OPS
-        .iter()
-        .find(|o| o.name == op_el.tag_name().name())
-        .ok_or(Fallback("respondus unknown operation"))?;
-    if op_el.attributes().any(|a| !(a.namespace() == Some(ENV_NS) && a.name() == "encodingStyle")) {
-        return Err(Fallback("respondus operation attributes"));
-    }
-    let style = op_el
-        .ancestors()
-        .find_map(|n| n.attribute((ENV_NS, "encodingStyle")));
-    if style != Some(ENC_NS) {
-        return Err(Fallback("respondus non-encoded request"));
+    let body = env.children().find(|n| n.has_tag_name((ENV_NS, "Body"))).ok_or_else(missing)?;
+    let operation = body.children().find(|n| n.is_element())
+        .ok_or_else(|| Fault("ArgumentError", "illegal SOAP marshal format".into()))?;
+    let tag = operation.tag_name();
+    let op = OPS.iter().find(|op| tag.namespace() == Some(API_NS) && op.name == tag.name())
+        .ok_or_else(|| Fault("SOAP::RPCRoutingError", format!(
+            "operation: {{{}}}{} not supported", tag.namespace().unwrap_or_default(), tag.name()
+        )))?;
+    let mut refs = std::collections::HashMap::new();
+    for node in body.descendants().filter(|n| n.is_element()) {
+        if let Some(id) = node.attribute("id") {
+            refs.entry(id).or_insert(node);
+        }
     }
     let mut args = Vec::new();
-    for p in elements(op_el)? {
-        let href = p.attribute("href").filter(|_| p.attributes().len() == 1 && p.children().next().is_none());
-        let a = match href {
-            Some(h) => {
-                let id = h.strip_prefix('#').ok_or(Fallback("respondus multi-ref shape"))?;
-                let r = refs.iter_mut().find(|(i, _, _)| *i == id).ok_or(Fallback("respondus multi-ref shape"))?;
-                r.2 = true;
-                arg(r.1, true)?
+    for mut param in operation.children().filter(|n| n.is_element()) {
+        let mut visited = std::collections::HashSet::new();
+        while let Some(href) = param.attribute("href") {
+            if href.starts_with("cid:") {
+                break;
             }
-            None => arg(p, false)?,
-        };
-        args.push(a);
-    }
-    if refs.iter().any(|r| !r.2) {
-        return Err(Fallback("respondus multi-ref shape"));
+            let id = href.strip_prefix('#')
+                .ok_or_else(|| Fault("ArgumentError", format!("illegal refid {href}")))?;
+            if !visited.insert(id) {
+                return Err(encoding_error(format!("unresolved reference: {id}")));
+            }
+            param = *refs.get(id).ok_or_else(|| encoding_error(format!("unresolved reference: {id}")))?;
+        }
+        args.push(arg(param, stand_in)?);
     }
     Ok(Call { op, args })
 }
 
-fn is(n: roxmltree::Node, ns: &str, name: &str) -> bool {
-    n.tag_name().namespace() == Some(ns) && n.tag_name().name() == name
-}
-
-fn has_attrs(n: roxmltree::Node) -> bool {
-    n.attributes().len() > 0
-}
-
-/// The element children, refusing non-blank text and other node kinds.
-fn elements<'a, 'i>(n: roxmltree::Node<'a, 'i>) -> Result<Vec<roxmltree::Node<'a, 'i>>, Fallback> {
-    let mut out = Vec::new();
-    for c in n.children() {
-        if c.is_element() {
-            out.push(c);
-        } else if !(c.is_text() && c.text().is_some_and(|t| t.chars().all(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r')))) {
-            return Err(Fallback("respondus mixed content"));
-        }
-    }
-    Ok(out)
-}
-
-/// One parameter; a multi-ref `target` also carries its id and encodingStyle.
-fn arg(p: roxmltree::Node, target: bool) -> Result<Arg, Fallback> {
-    let mut ty = None;
-    let mut nil = false;
-    for a in p.attributes() {
-        match (a.namespace(), a.name()) {
-            (Some(XSI_NS), "type") => ty = Some(a.value()),
-            (Some(XSI_NS), "nil") if a.value() == "true" => nil = true,
-            (None, "id") | (Some(ENV_NS), "encodingStyle") if target => {}
-            _ => return Err(Fallback("respondus parameter attributes")),
-        }
-    }
-    let mut text = String::new();
-    for c in p.children() {
-        match c.text() {
-            Some(t) if c.is_text() => text.push_str(t),
-            _ => return Err(Fallback("respondus structured parameter")),
-        }
-    }
-    let text = text.replace(NUL_STAND_IN, "\0");
-    if nil {
+fn arg(p: roxmltree::Node, stand_in: Option<char>) -> Result<Arg, Fault> {
+    if matches!(p.attribute((XSI_NS, "nil")), Some("true" | "1")) || p.attribute("href").is_some() {
         return Ok(None);
     }
-    let kind = match ty {
-        None => "string",
-        Some(t) => {
-            let (prefix, local) = t.split_once(':').ok_or(Fallback("respondus parameter type"))?;
-            match (p.lookup_namespace_uri(Some(prefix)), local) {
-                (Some(XSD_NS), "string") | (Some(ENC_NS), "string") => "string",
-                (Some(XSD_NS), "base64Binary") | (Some(ENC_NS), "base64") => "base64",
-                (
-                    Some(XSD_NS | ENC_NS),
-                    "int" | "integer" | "long" | "short" | "byte" | "unsignedInt" | "unsignedLong"
-                    | "unsignedShort" | "unsignedByte" | "boolean" | "float" | "double" | "decimal"
-                    | "dateTime" | "date" | "time",
-                ) => return Ok(None),
-                _ => return Err(Fallback("respondus parameter type")),
-            }
-        }
-    };
-    if kind == "string" {
-        return Ok(Some(RStr { bytes: text.into_bytes(), binary: false }));
+    let ty = p.attribute((XSI_NS, "type"));
+    let mut text: String = p.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect();
+    if let Some(c) = stand_in {
+        text = text.replace(c, "\0");
     }
-    Ok(Some(RStr { bytes: decode_ruby_base64(text.as_bytes()), binary: true }))
+    if p.children().any(|c| c.is_element()) {
+        return if ty.is_some() && !text.trim().is_empty() {
+            Err(encoding_error("illegal parent: "))
+        } else {
+            Ok(None)
+        };
+    }
+    if ty.is_none() && text.is_empty() {
+        return Ok(None);
+    }
+    let kind = ty.and_then(|t| t.split_once(':')).and_then(|(prefix, local)| {
+        matches!(p.lookup_namespace_uri(Some(prefix)), Some(XSD_NS | ENC_NS)).then_some(local)
+    });
+    match kind {
+        Some("base64Binary" | "base64") => Ok(Some(RStr { bytes: decode_ruby_base64(text.as_bytes()), binary: true })),
+        Some("hexBinary") => {
+            let mut bytes = Vec::new();
+            let mut digits = text.chars().filter(|ch| !ch.is_ascii_whitespace());
+            while let Some(hi) = digits.next() {
+                let lo = digits.next().unwrap_or('0');
+                let Some(byte) = hi.to_digit(16).zip(lo.to_digit(16)) else {
+                    return Err(Fault("XSD::ValueSpaceError", format!("{{{XSD_NS}}}hexBinary: cannot accept '{text}'")));
+                };
+                bytes.push((byte.0 * 16 + byte.1) as u8);
+            }
+            Ok(Some(RStr { bytes, binary: true }))
+        }
+        Some(t @ ("int" | "integer" | "long" | "short" | "byte" | "unsignedInt" | "unsignedLong" |
+                  "unsignedShort" | "unsignedByte")) => {
+            if text.trim().parse::<i128>().is_err() {
+                return Err(Fault("XSD::ValueSpaceError", format!("{{{XSD_NS}}}{t}: cannot accept '{text}'")));
+            }
+            Ok(None)
+        }
+        Some("boolean" | "float" | "double" | "dateTime" | "date" | "time" | "anyURI" | "QName") => Ok(None),
+        _ => Ok(Some(RStr { bytes: text.into_bytes(), binary: false })),
+    }
 }
+
 
 /// Ruby `Base64.decode64` (`String#unpack1("m")`): ignores non-base64 bytes,
 /// stops at `=`, and decodes 2- or 3-char trailing groups without padding.
@@ -325,15 +360,49 @@ fn string_el(buf: &mut String, indent: &str, name: &str, v: Option<&str>) {
     }
 }
 
-/// The response envelope: `result[0]` is `errorStatus`, then one value per
-/// `out` parameter; a missing one is nil.
-pub(super) fn response(op: &Op, result: &[Option<Out>]) -> String {
-    let mut buf = String::from(
+fn envelope() -> String {
+    String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n\
          <env:Envelope xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n    \
          xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\"\n    \
          xmlns:env=\"http://schemas.xmlsoap.org/soap/envelope/\">\n  <env:Body>",
-    );
+    )
+}
+
+/// Soap4r::Middleware#setup_response raises the serialized SOAP fault.
+pub(super) fn server_fault(message: &str) -> Fault {
+    let mut buf = envelope();
+    buf.push_str(&format!("\n    <env:Fault xmlns:n1=\"{ENC_NS}\"\n        env:encodingStyle=\"{ENC_NS}\">"));
+    buf.push_str("\n      <faultcode>env:Server</faultcode>");
+    string_el(&mut buf, "      ", "faultstring", Some(message));
+    string_el(&mut buf, "      ", "faultactor", Some("Class"));
+    if message == "NotImplementedError" {
+        // This ScriptError serializes its cause, unlike an ArgumentError.
+        // The Rust service has no Ruby backtrace to attach.
+        buf.push_str(r#"
+      <detail xmlns:n2="http://www.ruby-lang.org/xmlns/ruby/type/custom"
+          xsi:type="n2:SOAPException">
+        <excn_type_name xsi:type="xsd:string">NotImplementedError</excn_type_name>
+        <cause xmlns:n3="http://www.ruby-lang.org/xmlns/ruby/type/1.6"
+            xsi:type="n3:NotImplementedError">
+          <message xsi:type="xsd:string">NotImplementedError</message>
+          <backtrace n1:arrayType="xsd:anyType[0]"
+              xsi:type="n1:Array"></backtrace>
+        </cause>
+      </detail>"#);
+    } else {
+        string_el(&mut buf, "      ", "detail", Some(
+            "failed to serialize detail object: Cannot map SOAP::Mapping::SOAPException to SOAP/OM."
+        ));
+    }
+    buf.push_str("\n    </env:Fault>\n  </env:Body>\n</env:Envelope>");
+    Fault("RuntimeError", buf)
+}
+
+/// The response envelope: `result[0]` is `errorStatus`, then one value per
+/// `out` parameter; a missing one is nil.
+pub(super) fn response(op: &Op, result: &[Option<Out>]) -> String {
+    let mut buf = envelope();
     buf.push_str(&format!(
         "\n    <n1:{}Response env:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"\n        \
          xmlns:n1=\"urn:RespondusAPI\">",
@@ -370,12 +439,12 @@ mod tests {
 
     #[test]
     fn charsets_like_parse_media_type() {
-        assert_eq!(charset(None).ok(), Some(None));
-        assert_eq!(charset(Some("application/soap+xml")).ok(), Some(None));
-        assert_eq!(charset(Some("text/xml")).ok(), Some(Some("utf-8".into())));
-        assert_eq!(charset(Some("text/xml; charset=\"UTF-8\"")).ok(), Some(Some("UTF-8".into())));
-        assert_eq!(charset(Some("text/xml;charset=utf-8")).ok(), Some(Some("utf-8".into())));
-        assert!(charset(Some("text/xml; charset=iso-8859-1")).is_err());
+        assert_eq!(charset(None), None);
+        assert_eq!(charset(Some("application/soap+xml")), None);
+        assert_eq!(charset(Some("text/xml")), Some("utf-8".into()));
+        assert_eq!(charset(Some("text/xml; charset=\"UTF-8\"")), Some("UTF-8".into()));
+        assert_eq!(charset(Some("text/xml;charset=utf-8")), Some("utf-8".into()));
+        assert_eq!(charset(Some("text/xml; charset=iso-8859-1")).as_deref(), Some("iso-8859-1"));
     }
 
     #[test]
@@ -398,7 +467,7 @@ mod tests {
         assert!(call.args.iter().all(|a| a.as_ref().unwrap().bytes.is_empty()));
         assert!(parse(body.replace("#id13984\"></context>", "#nope\"></context>").as_bytes()).is_err());
         assert!(parse(body.replace(" href=\"#id13984\"></context>", "></context>").as_bytes()).is_ok());
-        assert!(parse(body.replace("href=\"#id13984\"", "xsi:type=\"xsd:string\"").as_bytes()).is_err());
+        assert!(parse(body.replace("href=\"#id13984\"", "xsi:type=\"xsd:string\"").as_bytes()).is_ok());
     }
 
     #[test]

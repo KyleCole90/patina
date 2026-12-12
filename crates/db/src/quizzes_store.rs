@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, Timelike};
 use sqlx::{FromRow, PgPool};
 
 /// Full row from `public.quizzes`.
@@ -200,6 +200,22 @@ pub async fn mark_quiz_edited(
     Ok(())
 }
 
+/// The version a submission was taken against, for the pending-review warning.
+pub async fn quiz_version_yaml(
+    pool: &PgPool,
+    quiz_id: i64,
+    number: i32,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT yaml FROM public.versions WHERE versionable_type = 'Quizzes::Quiz' \
+         AND versionable_id = $1 AND number = $2 LIMIT 1",
+    )
+    .bind(quiz_id)
+    .bind(number)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn insert_quiz_version(
     pool: &PgPool,
     quiz_id: i64,
@@ -255,22 +271,22 @@ pub async fn soft_delete_quiz(
     Ok(())
 }
 
-/// `ContentTag.delete_for(quiz)`'s rows: those whose content or context is
-/// the quiz, as `(id, context side, workflow_state, tag_type)`, by id.
+/// ContentTag.delete_for on a quiz or its linked assignment.
 pub async fn quiz_delete_for_tags(
     pool: &PgPool,
-    quiz_id: i64,
-) -> Result<Vec<(i64, bool, String, Option<String>)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT id, NOT (content_type = 'Quizzes::Quiz' AND content_id = $1), workflow_state, tag_type \
-         FROM public.content_tags \
-         WHERE (content_type = 'Quizzes::Quiz' AND content_id = $1) \
-            OR (context_type = 'Quizzes::Quiz' AND context_id = $1) \
-         ORDER BY id",
-    )
-    .bind(quiz_id)
-    .fetch_all(pool)
-    .await
+    kind: &str, id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    // ContentTag.delete_for enumerates the content side before the context
+    // side. UNION ALL keeps both callbacks if a tag is on both sides.
+    sqlx::query_scalar(
+        "SELECT id FROM (
+           SELECT 1 AS side, id FROM public.content_tags
+           WHERE content_type=$2 AND content_id=$1
+           UNION ALL
+           SELECT 2, id FROM public.content_tags
+           WHERE context_type=$2 AND context_id=$1
+         ) t ORDER BY side, id",
+    ).bind(id).bind(kind).fetch_all(pool).await
 }
 
 /// Row from `public.quiz_groups`.
@@ -2462,7 +2478,9 @@ pub async fn create_or_start_first_quiz_submission(
     pool: &PgPool,
     existing_settings_only_id: Option<i64>,
     quiz_id: i64,
-    user_id: i64,
+    user_id: Option<i64>,
+    temporary_user_code: Option<&str>,
+    was_preview: Option<bool>,
     quiz_points_possible: Option<f64>,
     root_account_id: Option<i64>,
     quiz_version: i32,
@@ -2483,7 +2501,7 @@ pub async fn create_or_start_first_quiz_submission(
                  validation_token = COALESCE(validation_token, $5), \
                  started_at = $6, end_at = $7, finished_at = NULL, \
                  score = NULL, fudge_points = NULL, score_before_regrade = NULL, \
-                 submission_data = $8, was_preview = false, \
+                 submission_data = $8, was_preview = $9, \
                  question_references_fixed = true, updated_at = $6 \
              WHERE id = $1",
         )
@@ -2495,20 +2513,21 @@ pub async fn create_or_start_first_quiz_submission(
         .bind(now)
         .bind(end_at)
         .bind(empty_sub_data)
+        .bind(was_preview)
         .execute(pool)
         .await?;
         return Ok(id);
     }
     sqlx::query_scalar(
         "INSERT INTO public.quiz_submissions ( \
-           quiz_id, user_id, workflow_state, attempt, quiz_version, \
+           quiz_id, user_id, temporary_user_code, workflow_state, attempt, quiz_version, \
            quiz_data, submission_data, quiz_points_possible, validation_token, \
            started_at, end_at, fudge_points, was_preview, \
            question_references_fixed, root_account_id, created_at, updated_at \
          ) VALUES ( \
-           $1, $2, 'untaken', 1, $3, \
+           $1, $2, $11, 'untaken', 1, $3, \
            $4, $10, $5, $6, \
-           $7, $8, NULL, false, \
+           $7, $8, NULL, $12, \
            true, $9, $7, $7 \
          ) RETURNING id",
     )
@@ -2522,6 +2541,8 @@ pub async fn create_or_start_first_quiz_submission(
     .bind(end_at)
     .bind(root_account_id)
     .bind(empty_sub_data)
+    .bind(temporary_user_code)
+    .bind(was_preview)
     .fetch_one(pool)
     .await
 }
@@ -2529,7 +2550,7 @@ pub async fn create_or_start_first_quiz_submission(
 pub async fn insert_quiz_submission_snapshot(
     pool: &PgPool,
     quiz_submission_id: i64,
-    attempt: i32,
+    attempt: impl Into<Option<i32>>,
     data_yaml: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
@@ -2539,7 +2560,7 @@ pub async fn insert_quiz_submission_snapshot(
          VALUES ($1, $2, $3, $4, $4)",
     )
     .bind(quiz_submission_id)
-    .bind(attempt)
+    .bind(attempt.into())
     .bind(data_yaml)
     .bind(now)
     .execute(pool)
@@ -2985,7 +3006,9 @@ pub async fn sync_quiz_linked_assignment(
            assignment_group_id = COALESCE($8, assignment_group_id), \
            workflow_state = $9, only_visible_to_overrides = $10, \
            allowed_attempts = $11, updated_at = $12 \
-         WHERE id = $1",
+         WHERE id = $1 AND (title, description, due_at, lock_at, unlock_at, points_possible, \
+           assignment_group_id, workflow_state, only_visible_to_overrides, allowed_attempts) \
+           IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, COALESCE($8, assignment_group_id), $9, $10, $11)",
     )
     .bind(assignment_id)
     .bind(title)
@@ -3021,6 +3044,31 @@ pub async fn insert_quiz_linked_assignment(
     only_visible_to_overrides: bool,
     allowed_attempts: Option<i32>,
     now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    insert_quiz_linked_assignment_in_zone(
+        pool, course_id, root_account_id, assignment_group_id, title, description, due_at,
+        lock_at, unlock_at, points_possible, workflow_state, only_visible_to_overrides,
+        allowed_attempts, now, due_at,
+    ).await
+}
+
+/// Assignment#due_at= records all_day_date in the course time zone.
+pub async fn insert_quiz_linked_assignment_in_zone(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_group_id: i64,
+    title: &str,
+    description: Option<&str>,
+    due_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<NaiveDateTime>,
+    points_possible: Option<f64>,
+    workflow_state: &str,
+    only_visible_to_overrides: bool,
+    allowed_attempts: Option<i32>,
+    now: NaiveDateTime,
+    local_due_at: Option<NaiveDateTime>,
 ) -> Result<i64, sqlx::Error> {
     let pos: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(position), 0) + 1 FROM public.assignments \
@@ -3061,6 +3109,9 @@ pub async fn insert_quiz_linked_assignment(
     .bind(now)
     .fetch_one(pool)
     .await?;
+    if let Some(local) = local_due_at {
+        set_assignment_all_day(pool, id, local.hour() == 23 && local.minute() == 59, Some(local.date())).await?;
+    }
     // `Quiz#build_assignment`'s save versions it (title, due date, group,
     // workflow), before the quiz's `update_assignment` syncs the rest unversioned
     let mut attrs = crate::assignment_versions::load_attrs(pool, id).await.map_err(|e| match e {
@@ -3413,24 +3464,31 @@ pub async fn insert_quiz_question(
         .await
 }
 
-/// `Quiz#did_edit` on a `created` quiz. Its save runs `set_defaults`
-/// (`points_possible` from the questions, `last_assignment_id`) and
-/// `update_assignment` (the unpublished question count, the assignment's
-/// points), and versions the quiz as loaded (`before`), so
-/// `mark_quiz_edited`'s `update_all` isn't in the version.
-/// Whether building a quiz's assignment has to carry over state Rust doesn't
-/// port: the quiz's overrides (`link_assignment_overrides`) or module items.
-pub async fn quiz_assignment_build_blockers(pool: &PgPool, quiz_id: i64) -> Result<bool, sqlx::Error> {
+/// Quiz#link_assignment_overrides updates even deleted overrides. Only
+/// active membership rows follow the assignment link.
+pub async fn linked_override_ids(pool: &PgPool, quiz: i64, assignment: Option<i64>) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.assignment_overrides \
-                         WHERE quiz_id = $1 AND workflow_state = 'active') \
-             OR EXISTS (SELECT 1 FROM public.content_tags \
-                         WHERE content_type = 'Quizzes::Quiz' AND content_id = $1 \
-                           AND workflow_state <> 'deleted')",
-    )
-    .bind(quiz_id)
-    .fetch_one(pool)
-    .await
+        "SELECT id FROM public.assignment_overrides WHERE quiz_id = $1 OR assignment_id = $2 ORDER BY id",
+    ).bind(quiz).bind(assignment).fetch_all(pool).await
+}
+
+pub async fn link_quiz_overrides(
+    pool: &PgPool, quiz: i64, assignment: Option<i64>, quiz_version: i32, assignment_version: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE public.assignment_overrides
+             SET quiz_id = $1, assignment_id = $2, quiz_version = $3, assignment_version = $4, updated_at = $5
+           WHERE (quiz_id = $1 OR assignment_id = $2)
+             AND (quiz_id, assignment_id, quiz_version, assignment_version) IS DISTINCT FROM ($1, $2, $3, $4)",
+    ).bind(quiz).bind(assignment).bind(quiz_version).bind(assignment_version).bind(now)
+        .execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE public.assignment_override_students SET quiz_id = $1, assignment_id = $2
+          WHERE workflow_state = 'active' AND (quiz_id = $1 OR assignment_id = $2)",
+    ).bind(quiz).bind(assignment).execute(&mut *tx).await?;
+    tx.commit().await
 }
 
 /// Links a newly built assignment to its quiz, before `did_edit`'s save.
@@ -3630,6 +3688,16 @@ pub async fn list_active_banks_for_context(
         .bind(context_id)
         .fetch_all(pool)
         .await
+}
+
+pub async fn list_inherited_banks(
+    pool: &PgPool, parents: &[i64],
+) -> Result<Vec<AssessmentQuestionBankRow>, sqlx::Error> {
+    if !parents.is_empty() {
+        return list_active_banks_for_accounts(pool, parents).await;
+    }
+    let sql = format!("SELECT {AQB_COLS} FROM public.assessment_question_banks WHERE workflow_state <> 'deleted'");
+    sqlx::query_as(&sql).fetch_all(pool).await
 }
 
 pub async fn list_active_banks_for_accounts(
@@ -4251,19 +4319,23 @@ pub async fn update_assignment_post_sis_and_important_dates(
     assignment_id: i64,
     post_to_sis: Option<bool>,
     important_dates: Option<bool>,
+    suppress_assignment: Option<bool>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE public.assignments \
          SET post_to_sis = COALESCE($2, post_to_sis), \
              important_dates = COALESCE($3, important_dates), \
+             suppress_assignment = COALESCE($5, suppress_assignment), \
              updated_at = $4 \
-         WHERE id = $1",
+         WHERE id = $1 AND (post_to_sis, important_dates, suppress_assignment) IS DISTINCT FROM \
+           (COALESCE($2, post_to_sis), COALESCE($3, important_dates), COALESCE($5, suppress_assignment))",
     )
     .bind(assignment_id)
     .bind(post_to_sis)
     .bind(important_dates)
     .bind(now)
+    .bind(suppress_assignment)
     .execute(pool)
     .await?;
     Ok(())
@@ -4481,30 +4553,235 @@ pub async fn quiz_in_any_module(
     .await
 }
 
-pub async fn quiz_has_regrades(pool: &PgPool, quiz_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.quiz_regrades WHERE quiz_id = $1)")
-        .bind(quiz_id)
-        .fetch_one(pool)
-        .await
+/// Quiz#current_quiz_question_regrades uses the first regrade for this
+/// version with a non-disabled option and eagerly loads just those options.
+pub async fn current_regrade_options(
+    pool: &PgPool, quiz_id: i64, version: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT o.quiz_question_id, o.regrade_option
+           FROM public.quiz_question_regrades o
+          WHERE o.regrade_option != 'disabled' AND o.quiz_regrade_id = (
+                SELECT qr.id FROM public.quiz_regrades qr
+                  JOIN public.quiz_question_regrades q ON q.quiz_regrade_id = qr.id
+                 WHERE qr.quiz_id = $1 AND qr.quiz_version = $2 AND q.regrade_option != 'disabled'
+                 ORDER BY qr.id LIMIT 1)
+          ORDER BY o.id",
+    ).bind(quiz_id).bind(version).fetch_all(pool).await
 }
 
-/// Whether any bank behind the submission's questions is aligned to an outcome
-/// (`SubmissionGrader#track_outcomes` would queue outcome results).
-pub async fn quiz_submission_questions_aligned(
-    pool: &PgPool,
-    qs_id: i64,
-) -> Result<bool, sqlx::Error> {
+pub async fn current_regrade_run(
+    pool: &PgPool, quiz_id: i64, version: i64,
+) -> Result<Option<(i64, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT qr.id, NOT EXISTS(SELECT 1 FROM public.quiz_regrade_runs r WHERE r.quiz_regrade_id = qr.id)
+           FROM public.quiz_regrades qr
+           JOIN public.quiz_question_regrades q ON q.quiz_regrade_id = qr.id
+          WHERE qr.quiz_id = $1 AND qr.quiz_version = $2 AND q.regrade_option != 'disabled'
+          ORDER BY qr.id LIMIT 1",
+    ).bind(quiz_id).bind(version).fetch_optional(pool).await
+}
+
+pub async fn regrade_teacher_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.content_tags ct \
-           JOIN public.assessment_questions aq ON aq.assessment_question_bank_id = ct.content_id \
-           JOIN public.quiz_questions qq ON qq.assessment_question_id = aq.id \
-           JOIN public.quiz_submissions qs ON qs.quiz_id = qq.quiz_id \
-          WHERE qs.id = $1 AND ct.content_type = 'AssessmentQuestionBank' \
-            AND ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted')",
-    )
-    .bind(qs_id)
-    .fetch_one(pool)
-    .await
+        "SELECT DISTINCT user_id FROM public.enrollments
+          WHERE course_id = $1 AND type = 'TeacherEnrollment' AND workflow_state IN ('active', 'invited')
+          ORDER BY user_id",
+    ).bind(course_id).fetch_all(pool).await
+}
+
+pub async fn start_regrade_run(pool: &PgPool, regrade_id: i64, now: NaiveDateTime) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.quiz_regrade_runs (quiz_regrade_id, started_at, created_at, updated_at)
+         VALUES ($1, $2, $2, $2) RETURNING id",
+    ).bind(regrade_id).bind(now).fetch_one(pool).await
+}
+
+pub async fn finish_regrade_run(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.quiz_regrade_runs SET finished_at = $2, updated_at = $2 WHERE id = $1")
+        .bind(id).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn save_regraded_attempt(
+    pool: &PgPool, id: i64, data: &str, questions: &str, score: f64, kept: f64, now: NaiveDateTime,
+) -> Result<QuizSubmissionRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.quiz_submissions SET score_before_regrade = COALESCE(score_before_regrade, score),
+             score = $2, kept_score = $3, submission_data = $4, quiz_data = $5, updated_at = $6
+         WHERE id = $1 RETURNING {QS_COLS}"
+    );
+    sqlx::query_as(&sql).bind(id).bind(score).bind(kept).bind(data).bind(questions).bind(now)
+        .fetch_one(pool).await
+}
+
+/// SubmissionGrader#questions_and_alignments uses the submitted assessment
+/// question IDs, including generated questions in a random group.
+#[derive(FromRow)]
+pub struct QuizAlignment {
+    pub tag_id: i64,
+    pub outcome_id: i64,
+    pub mastery_score: Option<f64>,
+    pub outcome_data: Option<String>,
+    pub questions: Vec<i64>,
+}
+
+pub async fn quiz_alignments(pool: &PgPool, ids: &[i64]) -> Result<Vec<QuizAlignment>, sqlx::Error> {
+    if ids.is_empty() { return Ok(Vec::new()); }
+    sqlx::query_as(
+        "SELECT ct.id AS tag_id, ct.learning_outcome_id AS outcome_id, ct.mastery_score,
+                lo.data AS outcome_data, array_agg(aq.id ORDER BY aq.id) AS questions
+           FROM public.assessment_questions aq
+           JOIN public.content_tags ct ON ct.content_id = aq.assessment_question_bank_id
+           JOIN public.learning_outcomes lo ON lo.id = ct.learning_outcome_id
+          WHERE aq.id = ANY($1) AND ct.content_type = 'AssessmentQuestionBank'
+            AND ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted'
+          GROUP BY ct.id, lo.id ORDER BY ct.id",
+    ).bind(ids).fetch_all(pool).await
+}
+
+pub struct QuizOutcomeScore {
+    pub title: String,
+    pub score: f64,
+    pub possible: f64,
+    pub percent: Option<f64>,
+    pub mastery: Option<bool>,
+}
+
+pub struct QuizOutcomeAttempt {
+    pub submission: i64,
+    pub quiz: i64,
+    pub course: i64,
+    pub root_account: i64,
+    pub user: i64,
+    pub attempt: i32,
+    pub finished: Option<NaiveDateTime>,
+}
+
+pub async fn save_quiz_result(
+    pool: &PgPool, attempt: &QuizOutcomeAttempt, key: &QuizAlignment,
+    grade: &QuizOutcomeScore, now: NaiveDateTime,
+) -> Result<Option<(i64, bool, bool)>, sqlx::Error> {
+    let existing: Option<(i64, Option<i32>)> = sqlx::query_as(
+        "SELECT id, attempt FROM public.learning_outcome_results
+          WHERE content_tag_id = $1 AND user_id = $2 AND association_type = 'Quizzes::Quiz'
+            AND association_id = $3 AND associated_asset_type = 'Quizzes::Quiz' AND associated_asset_id = $3
+          ORDER BY id LIMIT 1",
+    ).bind(key.tag_id).bind(attempt.user).bind(attempt.quiz).fetch_optional(pool).await?;
+    if let Some((id, Some(last))) = existing && last > attempt.attempt {
+        return Ok(Some((id, false, true)));
+    }
+    if grade.possible == 0.0 {
+        if let Some((id, _)) = existing {
+            let mut tx = pool.begin().await?;
+            sqlx::query("DELETE FROM public.learning_outcome_question_results WHERE learning_outcome_result_id = $1")
+                .bind(id).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM public.learning_outcome_results WHERE id = $1")
+                .bind(id).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
+        return Ok(None);
+    }
+    let id = if let Some((id, _)) = existing {
+        sqlx::query(
+            "UPDATE public.learning_outcome_results
+                SET workflow_state = 'active', title = $2, score = $3, possible = $4, percent = $5,
+                    mastery = $6, attempt = $7, submitted_at = $8, assessed_at = $9, updated_at = $9,
+                    original_mastery = COALESCE(original_mastery, $6), artifact_id = $10,
+                    artifact_type = 'Quizzes::QuizSubmission'
+              WHERE id = $1",
+        ).bind(id).bind(&grade.title).bind(grade.score).bind(grade.possible).bind(grade.percent)
+            .bind(grade.mastery).bind(attempt.attempt).bind(attempt.finished).bind(now).bind(attempt.submission)
+            .execute(pool).await?;
+        id
+    } else {
+        sqlx::query_scalar(
+            "INSERT INTO public.learning_outcome_results
+             (content_tag_id, learning_outcome_id, user_id, user_uuid, title, context_type, context_id,
+              context_code, association_type, association_id, associated_asset_type, associated_asset_id,
+              artifact_type, artifact_id, score, possible, percent, mastery, attempt, original_score,
+              original_possible, original_mastery, submitted_at, assessed_at, created_at, updated_at,
+              workflow_state, root_account_id, hide_points, hidden)
+             SELECT $1, $2, users.id, users.uuid, $4, 'Course', $5, $6, 'Quizzes::Quiz', $7,
+                    'Quizzes::Quiz', $7, 'Quizzes::QuizSubmission', $8, $9, $10, $11, $12, $13, $9,
+                    $10, $12, $14, $15, $15, $15, 'active', $16, false, false
+               FROM public.users WHERE users.id = $3 RETURNING id",
+        ).bind(key.tag_id).bind(key.outcome_id).bind(attempt.user).bind(&grade.title)
+            .bind(attempt.course).bind(format!("course_{}", attempt.course)).bind(attempt.quiz)
+            .bind(attempt.submission).bind(grade.score).bind(grade.possible).bind(grade.percent)
+            .bind(grade.mastery).bind(attempt.attempt).bind(attempt.finished).bind(now).bind(attempt.root_account)
+            .fetch_one(pool).await?
+    };
+    Ok(Some((id, existing.is_none(), false)))
+}
+
+pub async fn save_question_result(
+    pool: &PgPool, attempt: &QuizOutcomeAttempt, result: i64, outcome: i64, question: i64,
+    grade: &QuizOutcomeScore, now: NaiveDateTime,
+) -> Result<Option<(i64, bool)>, sqlx::Error> {
+    let existing: Option<(i64, Option<i32>)> = sqlx::query_as(
+        "SELECT id, attempt FROM public.learning_outcome_question_results
+          WHERE learning_outcome_result_id = $1 AND associated_asset_type = 'AssessmentQuestion'
+            AND associated_asset_id = $2 ORDER BY id LIMIT 1",
+    ).bind(result).bind(question).fetch_optional(pool).await?;
+    if let Some((id, last)) = existing {
+        if grade.possible == 0.0 {
+            sqlx::query("DELETE FROM public.learning_outcome_question_results WHERE id = $1")
+                .bind(id).execute(pool).await?;
+            return Ok(None);
+        }
+        if last.is_some_and(|a| a > attempt.attempt) {
+            // LearningOutcomeQuestionResult#update_version_data changes
+            // earlier versions in place without changing the current row.
+            use canvas_core::yaml::{self, Value as Y};
+            let versions: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT id, yaml FROM public.versions
+                  WHERE versionable_type = 'LearningOutcomeQuestionResult' AND versionable_id = $1",
+            ).bind(id).fetch_all(pool).await?;
+            for (vid, raw) in versions {
+                let mut v = yaml::decode(&raw).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+                if v.get("attempt").and_then(Y::as_i64) != Some(i64::from(attempt.attempt)) {
+                    continue;
+                }
+                if let Y::Hash(attrs) = &mut v {
+                    for (key, value) in attrs {
+                        match key.as_str() {
+                            Some("score") => *value = Y::Float(grade.score),
+                            Some("mastery") => *value = grade.mastery.map_or(Y::Nil, Y::Bool),
+                            Some("possible") => *value = Y::Float(grade.possible),
+                            Some("title") => *value = Y::Str(grade.title.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+                sqlx::query("UPDATE public.versions SET yaml = $2 WHERE id = $1")
+                    .bind(vid).bind(yaml::encode(&v)).execute(pool).await?;
+            }
+            return Ok(None);
+        }
+        let saved = sqlx::query(
+            "UPDATE public.learning_outcome_question_results
+                SET title = $2, score = $3, possible = $4, percent = $5, mastery = $6, attempt = $7,
+                    original_mastery = COALESCE(original_mastery, $6), submitted_at = $8,
+                    assessed_at = $9, updated_at = $9 WHERE id = $1
+                  AND (title, score, possible, percent, mastery, attempt, submitted_at, assessed_at)
+                      IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9)",
+        ).bind(id).bind(&grade.title).bind(grade.score).bind(grade.possible).bind(grade.percent)
+            .bind(grade.mastery).bind(attempt.attempt).bind(attempt.finished).bind(now).execute(pool).await?;
+        return Ok((saved.rows_affected() != 0).then_some((id, false)));
+    }
+    if grade.possible == 0.0 { return Ok(None); }
+    let id = sqlx::query_scalar(
+        "INSERT INTO public.learning_outcome_question_results
+         (learning_outcome_result_id, learning_outcome_id, associated_asset_type, associated_asset_id,
+          score, possible, mastery, percent, attempt, title, original_score, original_possible, original_mastery,
+          submitted_at, assessed_at, created_at, updated_at, root_account_id)
+         VALUES ($1, $2, 'AssessmentQuestion', $3, $4, $5, $6, $7, $8, $9, $4, $5, $6, $10, $11, $11, $11, $12)
+         RETURNING id",
+    ).bind(result).bind(outcome).bind(question).bind(grade.score).bind(grade.possible)
+        .bind(grade.mastery).bind(grade.percent).bind(attempt.attempt).bind(&grade.title)
+        .bind(attempt.finished).bind(now).bind(attempt.root_account).fetch_one(pool).await?;
+    Ok(Some((id, true)))
 }
 
 /// `Quiz#for_assignment?` (the assignment's `submission_types == "online_quiz"`).
@@ -5106,6 +5383,18 @@ pub async fn quiz_group_banks(
     .await
 }
 
+async fn regrade_for_quiz_version(
+    pool: &PgPool, quiz_id: i64, quiz_version: i32,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.quiz_regrades WHERE quiz_id = $1 AND quiz_version = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(quiz_id)
+    .bind(quiz_version)
+    .fetch_optional(pool)
+    .await
+}
+
 /// `QuizQuestion#update_question_regrade`: the regrade for `quiz_version`
 /// (created by `user_id` when new), then the question's option on it.
 pub async fn record_question_regrade(
@@ -5117,13 +5406,7 @@ pub async fn record_question_regrade(
     option: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.quiz_regrades WHERE quiz_id = $1 AND quiz_version = $2 ORDER BY id LIMIT 1",
-    )
-    .bind(quiz_id)
-    .bind(quiz_version)
-    .fetch_optional(pool)
-    .await?;
+    let existing = regrade_for_quiz_version(pool, quiz_id, quiz_version).await?;
     let regrade_id = match existing {
         Some(id) => id,
         None => {
@@ -5331,39 +5614,6 @@ pub async fn user_differentiation_tag_ids(pool: &PgPool, user_id: i64) -> Result
     .await
 }
 
-/// What `Attachment#destroy_permanently_plus` reads for a quiz report CSV:
-/// `(root_attachment_id, filename, instfs_uuid, children, lti_assets)`.
-pub async fn report_attachment_for_destroy(
-    pool: &PgPool,
-    id: i64,
-) -> Result<Option<(Option<i64>, Option<String>, Option<String>, i64, i64)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT a.root_attachment_id, a.filename, a.instfs_uuid, \
-           (SELECT count(*) FROM public.attachments c WHERE c.root_attachment_id = a.id), \
-           (SELECT count(*) FROM public.lti_assets l WHERE l.attachment_id = a.id) \
-         FROM public.attachments a WHERE a.id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-}
-
-/// `destroy_permanently!` (ActiveRecord `destroy`) of an attachment with no
-/// children: its `dependent: :destroy` media tracks and estimated duration,
-/// then the row.
-pub async fn destroy_attachment_row(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    for sql in [
-        "DELETE FROM public.media_tracks WHERE attachment_id = $1",
-        "DELETE FROM public.estimated_durations WHERE attachment_id = $1",
-        "DELETE FROM public.attachments WHERE id = $1",
-    ] {
-        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
 /// `statistics.progress&.destroy`: the stats' progresses (`has_one`: at most one is expected).
 pub async fn quiz_statistics_progress_ids(pool: &PgPool, stats_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
@@ -5406,18 +5656,19 @@ pub async fn quizzes2_source(pool: &PgPool, course_id: i64, quiz_id: i64) -> Res
     .await
 }
 
-/// Whether `translate_links` can copy this attachment as ported: an
-/// available file of the course, not replaced, not in inst-fs.
-pub async fn attachment_clonable_from_course(pool: &PgPool, attachment_id: i64, course_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.attachments \
-           WHERE id = $1 AND context_type = 'Course' AND context_id = $2 \
-             AND file_state <> 'deleted' AND replacement_attachment_id IS NULL AND instfs_uuid IS NULL)",
+/// Folder.find_attachment_in_context_with_path searches active folders
+/// (including duplicate paths), preferring the display name in each folder.
+pub async fn visible_files_in_folder(
+    pool: &PgPool, kind: &str, context: i64, folder: &str,
+) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.display_name, a.filename FROM public.folders f
+           JOIN public.attachments a ON a.folder_id = f.id
+          WHERE f.context_type = $1 AND f.context_id = $2 AND f.full_name = $3
+            AND f.workflow_state <> 'deleted' AND a.file_state IN ('available', 'public')
+          ORDER BY f.id, a.id",
     )
-    .bind(attachment_id)
-    .bind(course_id)
-    .fetch_one(pool)
-    .await
+    .bind(kind).bind(context).bind(folder).fetch_all(pool).await
 }
 
 /// `translate_links`' `save!` of the rewritten question data (no version:
@@ -5441,17 +5692,21 @@ pub async fn update_assessment_question_data(
 /// files: drop the submission's associations, then
 /// `clone_quiz_attachment_associations` (the active questions of `quiz_data`
 /// and the quiz itself, by id; none when no question is active).
-pub async fn rebuild_quiz_submission_attachment_associations(
+pub async fn clear_quiz_submission_associations(pool: &PgPool, quiz_submission_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM attachment_associations WHERE context_type = 'Quizzes::QuizSubmission' AND context_id = $1")
+        .bind(quiz_submission_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn clone_quiz_submission_attachment_associations(
     pool: &PgPool,
     quiz_submission_id: i64,
     quiz_id: i64,
     quiz_data_ids: &[i64],
     root_account_id: Option<i64>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM attachment_associations WHERE context_type = 'Quizzes::QuizSubmission' AND context_id = $1")
-        .bind(quiz_submission_id)
-        .execute(pool)
-        .await?;
     let question_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM quiz_questions WHERE quiz_id = $1 AND id = ANY($2) AND workflow_state = 'active'",
     )
@@ -5546,4 +5801,287 @@ pub async fn user_visible_in_course(
         }
     };
     Ok(exists)
+}
+
+
+#[derive(Clone, Copy)]
+pub enum MathTarget {
+    Quiz(i64),
+    Bank(i64),
+    Submission,
+}
+
+pub async fn save_quiz_math(
+    pool: &PgPool,
+    target: MathTarget,
+    id: i64,
+    data: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    match target {
+        MathTarget::Quiz(quiz_id) => {
+            sqlx::query("UPDATE public.quiz_questions SET question_data = $2, updated_at = $3 WHERE id = $1")
+                .bind(id).bind(data).bind(now).execute(pool).await?;
+            mark_quiz_edited(pool, quiz_id, now).await?;
+        }
+        MathTarget::Bank(bank_id) => {
+            update_assessment_question_data(pool, id, data, now).await?;
+            touch_assessment_question_banks(pool, &[bank_id], now).await?;
+        }
+        MathTarget::Submission => {
+            sqlx::query("UPDATE public.quiz_submissions SET quiz_data = $2, updated_at = $3 WHERE id = $1")
+                .bind(id).bind(data).bind(now).execute(pool).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Quiz#check_if_submissions_need_review runs after versioning.
+pub async fn completed_attempt_versions(
+    pool: &PgPool, quiz_id: i64, current: i64,
+) -> Result<Vec<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT quiz_version FROM public.quiz_submissions
+         WHERE quiz_id = $1 AND workflow_state = 'complete' AND quiz_version < $2"
+    ).bind(quiz_id).bind(current).fetch_all(pool).await
+}
+
+pub async fn mark_quiz_attempts_pending_review(
+    pool: &PgPool, quiz_id: i64, versions: &[i32], now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quiz_submissions SET workflow_state = 'pending_review', updated_at = $3
+         WHERE quiz_id = $1 AND workflow_state = 'complete' AND quiz_version = ANY($2)"
+    ).bind(quiz_id).bind(versions).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+/// Increasing the limit only affects unfinished attempts that gain time.
+pub async fn extend_quiz_attempts(
+    pool: &PgPool, quiz_id: i64, minutes: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quiz_submissions SET end_at = started_at + make_interval(mins => $2)
+         WHERE quiz_id = $1 AND started_at IS NOT NULL AND finished_at IS NULL
+           AND started_at + make_interval(mins => $2) > end_at"
+    ).bind(quiz_id).bind(minutes).execute(pool).await?;
+    Ok(())
+}
+
+/// One draw by AssessmentQuestionBank#select_for_submission.
+pub struct BankPick {
+    pub group_id: i64,
+    pub duplicate: i32,
+    pub source: AssessmentQuestionRow,
+}
+
+/// AssessmentQuestion.find_or_create_quiz_questions. Process a draw in id
+/// order under the parent row lock so simultaneous submissions reuse rows.
+pub async fn materialize_bank_questions(
+    pool: &PgPool, quiz_id: i64, root: Option<i64>, picks: &[BankPick],
+    copy_files: bool, now: NaiveDateTime,
+) -> Result<Vec<QuizQuestionRow>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM public.quizzes WHERE id = $1 FOR UPDATE")
+        .bind(quiz_id).execute(&mut *tx).await?;
+    let mut result = Vec::with_capacity(picks.len());
+    for pick in picks {
+        let source = &pick.source;
+        let version: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(max(number), 0)::bigint FROM public.versions
+             WHERE versionable_type = 'AssessmentQuestion' AND versionable_id = $1"
+        ).bind(source.id).fetch_one(&mut *tx).await?;
+        let sql = format!(
+            "SELECT {QUESTION_COLS} FROM public.quiz_questions
+             WHERE quiz_id = $1 AND workflow_state = 'generated'
+               AND assessment_question_id = $2 AND (quiz_group_id IS NULL OR quiz_group_id = $3)
+               AND (duplicate_index IS NULL OR duplicate_index = $4)
+             ORDER BY id, quiz_group_id NULLS LAST LIMIT 1 FOR UPDATE"
+        );
+        let found: Option<QuizQuestionRow> = sqlx::query_as(&sql)
+            .bind(quiz_id).bind(source.id).bind(pick.group_id).bind(pick.duplicate)
+            .fetch_optional(&mut *tx).await?;
+        let row = if let Some(row) = found {
+            let refresh = row.assessment_question_version.is_none_or(|v| i64::from(v) < version);
+            if !refresh && row.quiz_group_id == Some(pick.group_id) && row.duplicate_index == Some(pick.duplicate) {
+                result.push(row);
+                continue;
+            }
+            let sql = format!(
+                "UPDATE public.quiz_questions SET quiz_group_id = $2, duplicate_index = $3,
+                    assessment_question_version = $4, question_data = $5, updated_at = $6,
+                    position = COALESCE(position, (SELECT COALESCE(max(position), 0) + 1
+                        FROM public.quiz_questions WHERE quiz_group_id = $2 AND workflow_state = 'active'))
+                 WHERE id = $1 RETURNING {QUESTION_COLS}"
+            );
+            let updated = sqlx::query_as(&sql)
+                .bind(row.id).bind(pick.group_id).bind(pick.duplicate)
+                .bind(if refresh { Some(version as i32) } else { row.assessment_question_version })
+                .bind(if refresh { &source.question_data } else { &row.question_data })
+                .bind(now).fetch_one(&mut *tx).await?;
+            sqlx::query("UPDATE public.quizzes SET last_edited_at = $2, updated_at = $2 WHERE id = $1")
+                .bind(quiz_id).bind(now).execute(&mut *tx).await?;
+            updated
+        } else {
+            let sql = format!(
+                "INSERT INTO public.quiz_questions
+                 (quiz_id, quiz_group_id, duplicate_index, assessment_question_id, assessment_question_version,
+                  question_data, workflow_state, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'generated', $7, $8, $8) RETURNING {QUESTION_COLS}"
+            );
+            let created: QuizQuestionRow = sqlx::query_as(&sql)
+                .bind(quiz_id).bind(pick.group_id).bind(pick.duplicate).bind(source.id)
+                .bind(version as i32).bind(&source.question_data).bind(root).bind(now)
+                .fetch_one(&mut *tx).await?;
+            if copy_files {
+                sqlx::query(
+                    "INSERT INTO public.attachment_associations
+                     (context_type, context_id, attachment_id, user_id, context_concern, root_account_id, created_at, updated_at)
+                     SELECT 'Quizzes::QuizQuestion', $1, attachment_id, user_id, context_concern, $2, now(), now()
+                     FROM public.attachment_associations
+                     WHERE context_type = 'AssessmentQuestion' AND context_id = $3 ORDER BY id"
+                ).bind(created.id).bind(root).bind(source.id).execute(&mut *tx).await?;
+            }
+            created
+        };
+        result.push(row);
+    }
+    tx.commit().await?;
+    Ok(result)
+}
+
+pub async fn save_quiz_kept_score(
+    pool: &PgPool, id: i64, score: f64, now: NaiveDateTime,
+) -> Result<QuizSubmissionRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.quiz_submissions SET kept_score = $2,
+           updated_at = CASE WHEN kept_score IS DISTINCT FROM $2 THEN $3 ELSE updated_at END
+         WHERE id = $1 RETURNING {QS_COLS}"
+    );
+    sqlx::query_as(&sql).bind(id).bind(score).bind(now).fetch_one(pool).await
+}
+
+/// LearningOutcome.ensure_presence_in_context after adding bank questions.
+/// A preexisting link in any subgroup counts. Only missing active outcomes
+/// require creating the root group and touching the context.
+pub async fn ensure_bank_outcomes(
+    pool: &PgPool,
+    bank_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    use crate::{outcomes_rubrics_rows as rows, outcomes_rubrics_writes as writes};
+    let alignments = list_bank_outcome_alignments(pool, bank_id).await?;
+    if alignments.is_empty() {
+        return Ok(());
+    }
+    let linked = rows::context_outcome_links(pool, "Course", course_id).await?;
+    let ids = alignments.into_iter().map(|a| a.learning_outcome_id)
+        .filter(|id| !linked.iter().any(|l| l.content_id == Some(*id)))
+        .collect::<Vec<_>>();
+    let outcomes = rows::outcomes_by_ids(pool, &ids).await?;
+    let mut active = outcomes.into_iter()
+        .filter(|o| !matches!(o.workflow_state.as_str(), "deleted" | "archived")).peekable();
+    if active.peek().is_none() {
+        return Ok(());
+    }
+    let context = Some(("Course", course_id));
+    let group = match rows::find_root_outcome_group(pool, context).await? {
+        Some(group) => group,
+        None => {
+            let name = crate::submissions_rows::course_name(pool, course_id).await?;
+            writes::create_outcome_group(pool, context, None, name.as_deref().unwrap_or("ROOT"),
+                                         None, None, root_account_id, now).await?
+        }
+    };
+    let code = format!("course_{course_id}");
+    for outcome in active {
+        writes::create_outcome_link(pool, group.id, outcome.id, &outcome.short_description,
+                                    "Course", course_id, &code, root_account_id, now).await?;
+    }
+    writes::touch_outcome_group_chain(pool, group.id, now).await?;
+    crate::assignments_store::touch_course(pool, course_id, now).await
+}
+
+/// Quiz#update_existing_submissions saves even incomplete attempts, linking
+/// them to an unsubmitted gradebook row without posting a grade.
+pub async fn submissions_to_relink(pool: &PgPool, quiz_id: i64) -> Result<Vec<QuizSubmissionRow>, sqlx::Error> {
+    let sql = format!("SELECT {QS_COLS} FROM public.quiz_submissions
+                       WHERE quiz_id=$1 AND user_id IS NOT NULL AND NOT COALESCE(manually_scored,false)
+                       ORDER BY id");
+    sqlx::query_as(&sql).bind(quiz_id).fetch_all(pool).await
+}
+
+/// Quiz#destroy_related_submissions. Return the submissions whose comment
+/// read states changed, including peers sharing a group comment.
+pub async fn destroy_related_submissions(
+    pool: &PgPool, quiz_id: i64, assignment_id: i64, now: NaiveDateTime,
+) -> Result<Vec<(i64, i64, bool, bool)>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT q.submission_id FROM public.quiz_submissions q
+        JOIN public.submissions s ON s.id=q.submission_id AND s.assignment_id=$2
+        WHERE q.quiz_id=$1 ORDER BY q.id FOR UPDATE OF q,s")
+        .bind(quiz_id).bind(assignment_id).fetch_all(&mut *tx).await?;
+    sqlx::query("UPDATE public.quiz_submissions SET submission_id=NULL, updated_at=$2,
+                 quiz_points_possible=(SELECT points_possible FROM public.quizzes WHERE id=$1)
+                 WHERE quiz_id=$1 AND submission_id IS NOT NULL")
+        .bind(quiz_id).bind(now).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM public.stream_item_instances WHERE stream_item_id IN
+                (SELECT id FROM public.stream_items WHERE asset_type='Submission' AND asset_id=ANY($1))")
+        .bind(&ids).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM public.stream_items WHERE asset_type='Submission' AND asset_id=ANY($1)")
+        .bind(&ids).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM public.versions WHERE versionable_type='Submission' AND versionable_id=ANY($1)")
+        .bind(&ids).execute(&mut *tx).await?;
+    // all_submission_comments includes drafts and provisional comments.
+    let comments: Vec<i64> = sqlx::query_scalar(
+        "SELECT c.id FROM public.submission_comments c JOIN public.submissions s ON s.id=c.submission_id
+         WHERE s.assignment_id=$1 AND (s.id=ANY($2) OR c.group_comment_id IN
+           (SELECT group_comment_id FROM public.submission_comments WHERE submission_id=ANY($2)))
+         ORDER BY c.created_at,c.id")
+        .bind(assignment_id).bind(&ids).fetch_all(&mut *tx).await?;
+    let affected = sqlx::query_as(
+        "SELECT s.id,s.user_id,s.posted_at IS NOT NULL,s.id=ANY($2)
+         FROM public.submissions s WHERE s.id IN
+           (SELECT submission_id FROM public.submission_comments WHERE id=ANY($1)) ORDER BY s.id")
+        .bind(&comments).bind(&ids).fetch_all(&mut *tx).await?;
+    for sql in [
+        "DELETE FROM public.messages WHERE context_type='SubmissionComment' AND context_id=ANY($1)",
+        "DELETE FROM public.viewed_submission_comments WHERE submission_comment_id=ANY($1)",
+        "DELETE FROM public.submission_comments WHERE id=ANY($1)",
+    ] {
+        sqlx::query(sql).bind(&comments).execute(&mut *tx).await?;
+    }
+    for sql in [
+        "UPDATE public.lti_assets SET submission_id=NULL WHERE submission_id=ANY($1)",
+        "DELETE FROM public.observer_alerts WHERE context_type='Submission' AND context_id=ANY($1)",
+        "DELETE FROM public.submission_draft_attachments WHERE submission_draft_id IN
+           (SELECT id FROM public.submission_drafts WHERE submission_id=ANY($1))",
+    ] {
+        sqlx::query(sql).bind(&ids).execute(&mut *tx).await?;
+    }
+    for table in ["auditor_grade_change_records", "submission_texts", "auto_grade_results",
+        "lti_results", "submission_drafts", "canvadocs_annotation_contexts", "canvadocs_submissions"] {
+        sqlx::query(&format!("DELETE FROM public.{table} WHERE submission_id=ANY($1)"))
+            .bind(&ids).execute(&mut *tx).await?;
+    }
+    sqlx::query("DELETE FROM public.submissions WHERE assignment_id=$1 AND id=ANY($2)")
+        .bind(assignment_id).bind(&ids).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(affected)
+}
+
+pub async fn touch_linked_quiz_submission(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.quiz_submissions SET updated_at=$2,
+        quiz_points_possible=(SELECT points_possible FROM public.quizzes WHERE id=quiz_submissions.quiz_id) WHERE id=$1")
+        .bind(id).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+/// Quiz#set_unpublished_question_count uses update_all, without touching updated_at.
+pub async fn set_unpublished_question_count(pool: &PgPool, id: i64, count: i32) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.quizzes SET unpublished_question_count = $2 WHERE id = $1")
+        .bind(id).bind(count).execute(pool).await?;
+    Ok(())
 }

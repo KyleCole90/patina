@@ -305,6 +305,10 @@ async fn safe_files_jti(call: &Call) -> Result<bool, Fallback> {
 /// `Canvas::Security.create_jwt(claims, nil, key, :HS512)`, the body as
 /// ActiveSupport encodes it (`<`, `>`, `&` escaped).
 fn hs512(claims: &Value, key: &str) -> String {
+    sign_hs512(claims, key.as_bytes())
+}
+
+pub(super) fn sign_hs512(claims: &Value, key: &[u8]) -> String {
     let body = claims
         .to_string()
         .replace('<', "\\u003c")
@@ -317,7 +321,7 @@ fn hs512(claims: &Value, key: &str) -> String {
         URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS512"}"#),
         URL_SAFE_NO_PAD.encode(body)
     );
-    let mut mac = Hmac::<Sha512>::new_from_slice(key.as_bytes()).expect("any key length");
+    let mut mac = Hmac::<Sha512>::new_from_slice(key).expect("any key length");
     mac.update(signing.as_bytes());
     format!("{signing}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
 }

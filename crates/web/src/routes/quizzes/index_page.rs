@@ -271,6 +271,7 @@ async fn quizzes_index_inner(
         let rights = eval_quiz_rights(pool, &course_row, q, &cp, viewer, true, has_gp, req.ctx.clock.now_naive()).await?;
         let ver = ver_map.get(&q.id).copied().unwrap_or(0);
         let obj = serialize_quiz_json_parts(
+        &req.ctx,
             &shell.base_url,
             viewer,
             now,
@@ -761,12 +762,10 @@ pub async fn quizzes_web_destroy(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    let wants_json = req
-        .headers()
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| a.contains("application/json"));
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = req.uri().path().ends_with(".json") || super::classic_writes::wants_json(
+        req.headers().get("accept").and_then(|v| v.to_str().ok()), xhr,
+    );
     let res = api::serve_json(app, req, move |call| {
         quizzes_web_destroy_action(call, course_id, quiz_id, lang, wants_json)
     })
@@ -831,9 +830,7 @@ pub(super) async fn quizzes_web_destroy_action(
             .await?
             .map(|a| (a.id, a.assignment_group_id));
     }
-    if let Some((aid, _)) = live_asg {
-        super::common::guard_quiz_assignment_destroy(pool, aid, quiz.id).await?;
-    }
+    let assignment = super::common::plan_assignment_destroy(&call, course.id, quiz.id, live_asg).await?;
     let tags = super::common::QuizTagsDestroy::plan(&call, course.id, quiz.id).await?;
 
     let now = call.ctx.clock.now_naive();
@@ -850,9 +847,9 @@ pub(super) async fn quizzes_web_destroy_action(
         now,
     )
     .await?;
-    if let Some((aid, group_id)) = live_asg {
+    if let Some(plan) = assignment {
         // `Quizzes::Quiz#destroy` -> `assignment.destroy`
-        super::common::destroy_quiz_assignment(&call, course.id, course.root_account_id, aid, group_id, now).await?;
+        super::common::destroy_quiz_assignment(&call, course.id, course.root_account_id, plan, now).await?;
     }
     if wants_json {
         // `render json: @quiz`: the destroy's writes lead, then the columns

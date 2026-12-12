@@ -24,7 +24,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use canvas_core::yaml::{self, Value as Yaml};
+use canvas_core::yaml::Value as Yaml;
 use canvas_db::assignment_versions::RowAttrs;
 use canvas_db::auth_rows::{self as adb, AuthAccountRow, AuthPseudonymRow};
 use canvas_db::respondus_rows as rdb;
@@ -56,11 +56,17 @@ pub fn routes() -> Router<AppState> {
     )
 }
 
-async fn soap_endpoint(State(app): State<AppState>, req: Request) -> Response {
+pub(crate) async fn soap_endpoint(State(app): State<AppState>, req: Request) -> Response {
     // `Middleware#call`: with the plugin off the request goes on to Rails'
     // router, which has no route for it
     match plugin_enabled(app.db.default_pool()).await {
         Ok(true) => {}
+        Ok(false) if crate::page::error_pages::is_xhr(req.headers()) => {
+            let mut response = super::chrome::api_session_not_found(State(app), req).await;
+            response.headers_mut().remove(axum::http::header::CACHE_CONTROL);
+            response.extensions_mut().insert(crate::conditional::OutsideEtag);
+            return response;
+        }
         Ok(false) => return super::chrome::routing_not_found_route(State(app), req).await,
         Err(f) => {
             let (parts, body) = req.into_parts();
@@ -85,16 +91,37 @@ async fn plugin_enabled(pool: &canvas_db::PgPool) -> Result<bool, Fallback> {
     if disabled.unwrap_or(false) {
         return Ok(false);
     }
-    let entries = match yaml::decode(&raw).map_err(|_| Fallback("respondus plugin settings YAML"))? {
+    let entries = match crate::api::raised::yaml(&raw)? {
         Yaml::Hash(e) => e.into_iter().filter(|(k, _)| matches!(k, Yaml::Symbol(s) if s == "enabled")).collect::<Vec<_>>(),
         Yaml::HashWithIndifferentAccess(e) => e
             .into_iter()
             .filter(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "enabled"))
             .collect(),
-        Yaml::Nil => return Ok(false),
-        _ => return Err(Fallback("respondus plugin settings shape")),
+        _ => return Ok(false),
     };
     Ok(matches!(entries.last(), Some((_, Yaml::Str(v))) if v == "true"))
+}
+
+async fn soap_exception(
+    app: &AppState,
+    parts: &axum::http::request::Parts,
+    body: &[u8],
+    error: soap::Fault,
+) -> Response {
+    // ActionDispatch::ShowExceptions dispatches a GET outside the
+    // session middleware. The request path survives in the error report.
+    let mut dispatch = parts.clone();
+    dispatch.extensions.insert(crate::api::error_report::OriginalRequestPath(parts.uri.path().into()));
+    dispatch.method = Method::GET;
+    dispatch.uri = parts.uri.query().and_then(|q| format!("/500?{q}").parse().ok())
+        .unwrap_or_else(|| axum::http::Uri::from_static("/500"));
+    let mut response = crate::page::error_pages::exception_page(
+        app.clone(), dispatch, axum::body::Bytes::copy_from_slice(body),
+        error.0, error.1, "", &[],
+    ).await;
+    response.headers_mut().remove(header::SET_COOKIE);
+    response.extensions_mut().insert(crate::proxy::RoutingError);
+    response
 }
 
 async fn serve(app: &AppState, parts: &axum::http::request::Parts, body: &[u8]) -> Result<Response, Fallback> {
@@ -110,23 +137,51 @@ async fn serve(app: &AppState, parts: &axum::http::request::Parts, body: &[u8]) 
         return Ok(res);
     }
     let ct = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
-    let charset = soap::charset(ct)?;
-    let call = soap::parse(body)?;
-    let root_row = adb::find_account(pool, root.id).await.map_err(db_err)?.ok_or(Fallback("respondus root account row"))?;
-    let api = Api { app, root: root_row, now: clock.now_naive(), key: app.encryption_keys.current().as_str() };
-    let result = api.make_call(&call).await?;
+    let (charset, call) = match soap::request(ct, body) {
+        Ok(request) => request,
+        Err(error) => return Ok(soap_exception(app, parts, body, error).await),
+    };
+    if call.args.len() < 3 {
+        // The wrapper has three required arguments before make_call's rescue.
+        let msg = format!("wrong number of arguments (given {}, expected 3+)", call.args.len());
+        return Ok(soap_exception(app, parts, body, soap::server_fault(&msg)).await);
+    }
+    let root_row = adb::find_account(pool, root.id).await.map_err(db_err)?
+        .ok_or(Fallback::NOT_FOUND)?;
+    let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    let remote_ip = crate::remote_ip::remote_ip(&parts.headers, peer).map(|ip| ip.to_string());
+    let api = Api { app, remote_ip, root: root_row, now: clock.now_naive(), key: app.encryption_keys.current().as_str() };
+    let result = match api.make_call(&call).await? {
+        Reply::Values(result) => result,
+        Reply::NotImplemented => {
+            return Ok(soap_exception(app, parts, body, soap::server_fault("NotImplementedError")).await);
+        }
+    };
     let xml = soap::response(call.op, &result);
     let mut res = (StatusCode::OK, xml).into_response();
     let ctype = format!("text/xml; charset=\"{}\"", charset.unwrap_or_default());
-    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_str(&ctype).expect("ASCII utf-8 charset"));
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_str(&ctype).expect("validated XML charset"));
     Ok(res)
 }
 
 struct Api<'a> {
     app: &'a AppState,
     root: AuthAccountRow,
+    remote_ip: Option<String>,
     now: NaiveDateTime,
     key: &'a str,
+}
+
+struct EnrollmentRefresh {
+    enrollment: i64,
+    user: i64,
+    root: i64,
+    state: String,
+    start: Option<NaiveDateTime>,
+    until: Option<NaiveDateTime>,
+    restricted: bool,
+    touch: bool,
+    missing: bool,
 }
 
 /// How `load_user` ends, decided before anything is written.
@@ -145,6 +200,8 @@ enum Auth {
         user_unavailable: bool,
         user_missing: bool,
         needs_persistence_token: bool,
+        rehash: Option<(String, String)>,
+        provider: Option<i64>,
     },
     /// Blank fields or no such login: no writes; delegated accounts ask
     /// for a token.
@@ -156,6 +213,11 @@ enum Auth {
 }
 
 type Result_ = Vec<Option<Out>>;
+
+enum Reply {
+    Values(Result_),
+    NotImplemented,
+}
 
 fn status(s: &str) -> Result_ {
     vec![Some(Out::Str(s.into()))]
@@ -171,6 +233,7 @@ const ATTACHMENT_FOLDER_NAME: &str = "imported qti files";
 
 /// What `with_session` decided.
 enum Step {
+    NotImplemented,
     Done(Result_),
     /// A QTI import whose writes wait for the login's.
     Import(Box<PendingImport>),
@@ -178,6 +241,7 @@ enum Step {
 
 /// `make_call`'s outcome before the login writes.
 enum Outcome {
+    NotImplemented,
     Done(Result_),
     Import(Box<PendingImport>, Session),
 }
@@ -207,6 +271,7 @@ struct PendingImport {
     replace_item: Option<i64>,
     quiz_has_subs: bool,
     quiz_before: Option<RowAttrs>,
+    assignment: Option<(canvas_db::quizzes_store::QuizRow, super::assignments::NewAssignmentSave)>,
     data: Option<ImportData>,
     qti: super::migrations::MigrationPluginDef,
     root_settings: Option<String>,
@@ -329,15 +394,11 @@ impl Api<'_> {
     }
 
     /// `RespondusAPIPort#make_call`.
-    async fn make_call(&self, call: &Call) -> Result<Result_, Fallback> {
-        if call.args.len() < 3 {
-            // the wrapper itself raises ArgumentError: a SOAP fault, a 500
-            return Err(Fallback("respondus fewer than three parameters"));
-        }
+    async fn make_call(&self, call: &Call) -> Result<Reply, Fallback> {
         let (user_name, password, ctx_arg) = (arg_str(&call.args, 0), arg_str(&call.args, 1), arg_str(&call.args, 2));
         // `load_session`'s verify, read up front (it raises only after `load_user`)
         let loaded = match ctx_arg {
-            Some(c) if !c.blank() => context::verify(c, self.key)?,
+            Some(c) if !c.blank() => context::verify(c, self.key, self.now),
             _ => Loaded::Session(Session::default()),
         };
         let auth = self.authenticate(call.op.name, user_name, password).await?;
@@ -348,11 +409,14 @@ impl Api<'_> {
             Auth::Password { .. } | Auth::Refused | Auth::TokenRefused { .. } | Auth::Raised => None,
         };
         // the method itself, as if the login holds; only reads
+        let mut refreshes = Vec::new();
         let outcome = match (&auth, loaded) {
             (Auth::Raised, _) => None,
             (Auth::Password { pw_ok: false, .. } | Auth::Password { user_missing: true, .. } | Auth::Refused | Auth::TokenRefused { .. }, _) => None,
+            (_, Loaded::BadData) => Some(Outcome::Done(status("Server failure"))),
             (_, Loaded::Invalid) => Some(Outcome::Done(status("Invalid context"))),
-            (_, Loaded::Session(mut session)) => match self.with_session(call, user, &mut session).await {
+            (_, Loaded::Session(mut session)) => match self.with_session(call, user, &mut session, &mut refreshes).await {
+                Ok(Step::NotImplemented) => Some(Outcome::NotImplemented),
                 Ok(Step::Done(r)) => Some(Outcome::Done(r)),
                 Ok(Step::Import(p)) => Some(Outcome::Import(p, session)),
                 Err(f) => {
@@ -368,14 +432,14 @@ impl Api<'_> {
         // `load_user`'s writes, and whether the login held
         let held = match auth {
             Auth::Skipped => true,
-            Auth::Raised => return Ok(status("Server failure")),
+            Auth::Raised => return Ok(Reply::Values(status("Server failure"))),
             Auth::TokenRefused { rehash } => {
                 if let Some((tid, hash)) = rehash {
                     rdb::rehash_access_token(self.pool(), tid, &hash, self.now)
                         .await
                         .map_err(Fallback::after_write)?;
                 }
-                return Ok(status("Invalid credentials"));
+                return Ok(Reply::Values(status("Invalid credentials")));
             }
             Auth::Token { token, user_id, rehash_to } => {
                 if let Some(hash) = rehash_to {
@@ -407,7 +471,23 @@ impl Api<'_> {
                 user_unavailable,
                 user_missing,
                 needs_persistence_token,
+                rehash,
+                provider,
             } => {
+                // Authlogic's password migration saves the pseudonym
+                // through its successful login callbacks, rotating tokens.
+                if let Some((hash, salt)) = &rehash {
+                    let token = crate::routes::auth::crypto::authlogic_hex_token();
+                    adb::record_pseudonym_successful_login(
+                        self.pool(), &ps, self.remote_ip.as_deref(), Some(&token), Some((hash, salt)), self.now,
+                    ).await.map_err(Fallback::after_write)?;
+                }
+                if rehash.is_some() || provider.is_some() {
+                    let perishable = rehash.as_ref().map(|_| crate::routes::auth::crypto::friendly_token(20));
+                    rdb::save_validated_credentials(
+                        self.pool(), ps.id, provider, perishable.as_deref(), self.now,
+                    ).await.map_err(Fallback::after_write)?;
+                }
                 let error: Option<LoginError> =
                     audit_login_registry(self.pool(), self.app.test_mode, &ps, Some(&self.root), pw_ok, self.now).await;
                 if !pw_ok {
@@ -417,14 +497,14 @@ impl Api<'_> {
                 }
                 let held = pw_ok && error.is_none();
                 if held {
-                    if needs_persistence_token {
+                    if needs_persistence_token && rehash.is_none() {
                         let tok = generate_persistence_token();
                         rdb::set_pseudonym_persistence_token(self.pool(), ps.id, &tok, self.now)
                             .await
                             .map_err(Fallback::after_write)?;
                     }
                     if user_missing {
-                        return Ok(status("Server failure"));
+                        return Ok(Reply::Values(status("Server failure")));
                     }
                     if user_unavailable {
                         remember(None);
@@ -472,17 +552,37 @@ impl Api<'_> {
             Auth::Refused => false,
         };
         if !held {
-            return Ok(status(if self.delegated().await.map_err(Fallback::after_write)? {
+            return Ok(Reply::Values(status(if self.delegated().await.map_err(Fallback::after_write)? {
                 "Access token required"
             } else {
                 "Invalid credentials"
-            }));
+            })));
+        }
+        if !refreshes.is_empty() {
+            let mut tx = self.pool().begin().await.map_err(Fallback::after_write)?;
+            for r in refreshes {
+                use canvas_db::enrollments_store as es;
+                if r.missing {
+                    // Enrollment#enrollment_state first creates the empty cache
+                    // row. The subsequent ensure_current_state increments its lock.
+                    es::upsert_enrollment_state(&mut tx, r.enrollment, r.root, &r.state, r.start, r.until,
+                                                r.restricted, self.now).await.map_err(Fallback::after_write)?;
+                }
+                canvas_db::courses_rows::save_recalculated_enrollment_state(
+                    &mut tx, r.enrollment, &r.state, r.start, r.until, r.restricted, true, self.now,
+                ).await.map_err(Fallback::after_write)?;
+                if r.touch {
+                    es::touch_user(&mut tx, r.user, self.now).await.map_err(Fallback::after_write)?;
+                }
+            }
+            tx.commit().await.map_err(Fallback::after_write)?;
         }
         match outcome.ok_or(Fallback::AFTER_WRITE)? {
-            Outcome::Done(r) => Ok(r),
+            Outcome::NotImplemented => Ok(Reply::NotImplemented),
+            Outcome::Done(r) => Ok(Reply::Values(r)),
             Outcome::Import(p, mut session) => {
                 let done = self.write_import(user, p, &mut session).await.map_err(Fallback::after_write)?;
-                Ok(self.finish(done, &session))
+                Ok(Reply::Values(self.finish(done, &session)))
             }
         }
     }
@@ -501,9 +601,12 @@ impl Api<'_> {
         let (Some(user_name), Some(password)) = (user_name.filter(|u| !u.blank()), password.filter(|p| !p.blank())) else {
             return Ok(Auth::Refused);
         };
-        let (Some(login), Some(plain)) = (user_name.text(), password.text()) else {
-            return Err(Fallback("respondus non-UTF-8 credentials"));
+        let Some(login) = user_name.text() else {
+            return Ok(Auth::Raised);
         };
+        // Base64Binary allows invalid UTF-8. It cannot match a Canvas
+        // password, but is still a failed attempt for this pseudonym.
+        let plain = password.text().unwrap_or_default();
         let normalized = normalize_unique_id_ascii(login).ok_or(Fallback("respondus non-ASCII login"))?;
         let Some(ps) = adb::find_pseudonym_for_canvas_login(pool, self.root.id, &normalized).await.map_err(db_err)? else {
             return Ok(Auth::Refused);
@@ -542,17 +645,28 @@ impl Api<'_> {
                 user_unavailable: false,
                 user_missing: false,
                 needs_persistence_token: false,
+                provider: None,
+                rehash: None,
             });
         }
-        if needs_rehash {
-            return Err(Fallback("respondus password rehash"));
-        }
-        // `infer_auth_provider` persists only behind this flag
-        if ps.authentication_provider_id.is_none()
-            && canvas_ap.is_some()
-            && rdb::inferred_provider_flag_rows(pool).await.map_err(db_err)? > 0
-        {
-            return Err(Fallback("respondus persist_inferred_authentication_providers"));
+        let rehash = needs_rehash.then(|| {
+            use crate::routes::auth::crypto::{friendly_token, scrypt_encrypt};
+            let salt = friendly_token(20);
+            (scrypt_encrypt(plain, &salt), salt)
+        });
+        let mut provider = None;
+        if ps.authentication_provider_id.is_none() && let Some(ap) = canvas_ap {
+            let env = canvas_flags::Env {
+                pool, registry: &self.app.flags,
+                site_admin_id: Some(crate::site_admin::id_at(self.app, self.now).await?),
+                domain_root_account_id: Some(self.root.id), local: self.app.test_mode,
+            };
+            let account = canvas_db::feature_flags::ContextRef::Account(ps.account_id);
+            if let Some(target) = canvas_flags::Target::load(&env, account).await?
+                && env.feature_enabled(&target, "persist_inferred_authentication_providers").await?
+            {
+                provider = Some(ap.id);
+            }
         }
         // `login_assertions_for_user`
         let needs_persistence_token = ps.persistence_token.is_empty();
@@ -564,6 +678,8 @@ impl Api<'_> {
                 register_user: false,
                 user_unavailable: false,
                 user_missing: true,
+                rehash,
+                provider,
                 needs_persistence_token,
             });
         };
@@ -577,14 +693,16 @@ impl Api<'_> {
             register_user,
             user_unavailable,
             user_missing: false,
+            rehash,
+            provider,
             needs_persistence_token,
         })
     }
 
     /// `AccessToken.authenticate(token)` and `token.try(:user)`.
     async fn token_auth(&self, token: &RStr) -> Result<Auth, Fallback> {
-        let plain = token.text().ok_or(Fallback("respondus non-UTF-8 token"))?;
-        let hashes: Vec<String> = self.app.encryption_keys.iter().map(|k| canvas_core::token::hashed(plain, k)).collect();
+        let hashes: Vec<String> = self.app.encryption_keys.iter()
+            .map(|k| canvas_core::token::hashed_bytes(&token.bytes, k)).collect();
         let Some(t) = rdb::token_by_crypted(self.pool(), &hashes).await.map_err(db_err)? else {
             return Ok(Auth::TokenRefused { rehash: None });
         };
@@ -625,7 +743,7 @@ impl Api<'_> {
     }
 
     /// `load_session`'s user check, the method, and `dump_session`.
-    async fn with_session(&self, call: &Call, user: Option<i64>, session: &mut Session) -> Result<Step, Fallback> {
+    async fn with_session(&self, call: &Call, user: Option<i64>, session: &mut Session, refreshes: &mut Vec<EnrollmentRefresh>) -> Result<Step, Fallback> {
         if let Some(uid) = user {
             match session.get("user_id") {
                 Some(v) if v.truthy() => {
@@ -644,11 +762,11 @@ impl Api<'_> {
         let done = match call.op.name {
             "IdentifyServer" => Done::Ok(vec![Some(Out::Str(IDENTIFICATION.into()))]),
             "ValidateAuth" => Done::Ok(vec![]),
-            "GetServerItems" => match self.server_items(user, session, arg_str(args, 3)).await? {
+            "GetServerItems" => match self.server_items(user, session, arg_str(args, 3), refreshes).await? {
                 Ok(list) => Done::Ok(vec![Some(Out::List(list))]),
                 Err(e) => Done::Err(e),
             },
-            "SelectServerItem" => self.select(user, session, args).await?,
+            "SelectServerItem" => self.select(user, session, args, refreshes).await?,
             "PublishServerItem" => match self.import(session, None, args, 5).await? {
                 Imported::Done(d) => d,
                 Imported::Pending(p) => return Ok(Step::Import(p)),
@@ -672,7 +790,7 @@ impl Api<'_> {
                 }
             }
             // `raise NotImplementedError` is a ScriptError: soap4r answers a fault
-            _ => return Err(Fallback("respondus method not implemented")),
+            _ => return Ok(Step::NotImplemented),
         };
         Ok(Step::Done(self.finish(done, session)))
     }
@@ -699,6 +817,7 @@ impl Api<'_> {
         user: Option<i64>,
         session: &Session,
         item_type: Option<&RStr>,
+        refreshes: &mut Vec<EnrollmentRefresh>,
     ) -> Result<Result<Vec<(Option<String>, String)>, Result_>, Fallback> {
         let selection = match selection_state(session) {
             Ok(s) => s,
@@ -714,7 +833,7 @@ impl Api<'_> {
                 let Some(uid) = user else {
                     return Ok(Err(status("Server failure")));
                 };
-                self.admin_courses(uid).await?
+                self.admin_courses(uid, refreshes).await?
             }
             "quiz" | "qdb" => match self.scope(session, item_type).await? {
                 Err(e) => return Ok(Err(e)),
@@ -730,12 +849,10 @@ impl Api<'_> {
 
     /// `@user.cached_currentish_enrollments(preload_courses: true)
     /// .select(&:participating_admin?).map(&:course).uniq`.
-    async fn admin_courses(&self, user_id: i64) -> Result<Vec<(Option<String>, String)>, Fallback> {
+    async fn admin_courses(&self, user_id: i64, refreshes: &mut Vec<EnrollmentRefresh>) -> Result<Vec<(Option<String>, String)>, Fallback> {
         let pool = self.pool();
-        if rdb::has_temporary_invitations(pool, user_id).await.map_err(db_err)? {
-            return Err(Fallback("respondus temporary invitations"));
-        }
-        let enrollments = rdb::currentish_enrollments(pool, user_id).await.map_err(db_err)?;
+        let mut enrollments = rdb::currentish_enrollments(pool, user_id).await.map_err(db_err)?;
+        enrollments.extend(rdb::temporary_invitations(pool, user_id).await.map_err(db_err)?);
         let admin: Vec<&rdb::CurrentishEnrollment> = enrollments
             .iter()
             .filter(|e| matches!(e.kind.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"))
@@ -748,12 +865,34 @@ impl Api<'_> {
             if !matches!(e.workflow_state.as_str(), "invited" | "active" | "completed") {
                 continue;
             }
-            let s = states.iter().find(|s| s.enrollment_id == e.id).ok_or(Fallback("respondus enrollment without a state row"))?;
-            // `ensure_current_state` would recalculate and save
-            if !s.state_is_current || !s.access_is_current || s.state_valid_until.is_some_and(|t| t < self.now) {
-                return Err(Fallback("respondus enrollment state recalculation"));
-            }
-            if !s.restricted_access && s.state.as_deref() == Some("active") && !course_ids.contains(&e.course_id) {
+            let cached = states.iter().find(|s| s.enrollment_id == e.id);
+            let stale = cached.is_none_or(|s| !s.state_is_current || s.state_valid_until.is_some_and(|t| t < self.now));
+            let active = if stale || cached.is_none_or(|s| !s.access_is_current) {
+                use canvas_db::enrollments_store as es;
+                let course = es::course_by_id(pool, e.course_id).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
+                let (state, start, until) = if let Some(s) = cached.filter(|_| !stale) {
+                    (s.state.clone().unwrap_or_default(), s.state_started_at, s.state_valid_until)
+                } else {
+                    let sec = es::section_by_id(pool, e.course_section_id).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
+                    let term = es::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await.map_err(db_err)?;
+                    let overrides = es::term_overrides(pool, &[course.enrollment_term_id]).await.map_err(db_err)?;
+                    crate::routes::enrollments::compute_enrollment_state(
+                        &e.workflow_state, &e.kind, e.start_at, e.end_at, &course, &sec, term.as_ref(), &overrides, self.now,
+                    )
+                };
+                // Only Student and Observer enrollments are view-restrictable.
+                let restricted = cached.is_some_and(|s| s.access_is_current && s.restricted_access);
+                let active = !restricted && state == "active";
+                let touch = cached.and_then(|s| s.state.as_deref()) != Some(state.as_str());
+                refreshes.push(EnrollmentRefresh {
+                    enrollment: e.id, user: e.user_id, root: course.root_account_id, state, start, until,
+                    restricted, touch, missing: cached.is_none(),
+                });
+                active
+            } else {
+                cached.is_some_and(|s| !s.restricted_access && s.state.as_deref() == Some("active"))
+            };
+            if active && !course_ids.contains(&e.course_id) {
                 course_ids.push(e.course_id);
             }
         }
@@ -798,7 +937,7 @@ impl Api<'_> {
     }
 
     /// `selectServerItem`.
-    async fn select(&self, user: Option<i64>, session: &mut Session, args: &[Arg]) -> Result<Done, Fallback> {
+    async fn select(&self, user: Option<i64>, session: &mut Session, args: &[Arg], refreshes: &mut Vec<EnrollmentRefresh>) -> Result<Done, Fallback> {
         // `session["selection_state"] ||= []`, then `clear` when asked
         let clear = arg_is(args, 5, "true");
         match session.get_mut("selection_state") {
@@ -830,7 +969,7 @@ impl Api<'_> {
         if arg_is(args, 3, "none") {
             return Ok(Done::Ok(vec![]));
         }
-        let list = match self.server_items(user, session, arg_str(args, 3)).await? {
+        let list = match self.server_items(user, session, arg_str(args, 3), refreshes).await? {
             Ok(list) => list,
             Err(e) => return Ok(Done::Err(e)),
         };
@@ -874,17 +1013,32 @@ impl Api<'_> {
         };
         let pool = self.pool();
         let qdb = arg_is(args, 3, "qdb");
+        let mut assignment = None;
         let (quiz_has_subs, quiz_before) = match (item, qdb) {
             (Some(qid), false) => {
                 let has_subs = rdb::quiz_has_student_submissions(pool, qid).await.map_err(db_err)?;
                 let before = if has_subs {
                     None
                 } else {
-                    if let Some((None, Some(qt))) = rdb::quiz_assignment_and_type(pool, qid).await.map_err(db_err)?
-                        && matches!(qt.as_str(), "assignment" | "graded_survey")
+                    if let Some(quiz) = canvas_db::quizzes_store::find_quiz_by_id(pool, qid).await.map_err(db_err)?
+                        && quiz.assignment_id.is_none() && quiz.is_graded() && !quiz.is_deleted()
                     {
-                        // `before_save :build_assignment` creates an Assignment + Submissions
-                        return Err(Fallback("respondus replace quiz build_assignment"));
+                        // Quiz#build_assignment runs before saving the cleared quiz.
+                        let save = super::assignments::NewAssignmentSave::plan_for(
+                            self.app, course, "respondus assignment late policy", async {
+                                let site = crate::site_admin::id_at(self.app, self.now).await?;
+                                let env = canvas_flags::Env {
+                                    pool, registry: &self.app.flags, site_admin_id: Some(site),
+                                    domain_root_account_id: Some(self.root.id), local: self.app.test_mode,
+                                };
+                                let account = canvas_db::feature_flags::ContextRef::Account(site);
+                                let Some(target) = canvas_flags::Target::load(&env, account).await? else {
+                                    return Ok(false);
+                                };
+                                Ok(env.feature_enabled(&target, "deprioritize_section_overrides_for_nonactive_enrollments").await?)
+                            },
+                        ).await?;
+                        assignment = Some((quiz, save));
                     }
                     Some(canvas_db::quiz_versions::snapshot(pool, qid).await.map_err(db_err)?)
                 };
@@ -929,6 +1083,7 @@ impl Api<'_> {
             replace_item: item,
             quiz_has_subs,
             quiz_before,
+            assignment,
             data,
             qti,
             root_settings,
@@ -963,6 +1118,24 @@ impl Api<'_> {
                     return Ok(Done::Err(status("Item cannot be replaced")));
                 }
                 let before = p.quiz_before.as_ref().expect("quiz snapshot taken for replacement");
+                if let Some((quiz, save)) = &p.assignment {
+                    use canvas_db::quizzes_store as db;
+                    let group = match quiz.assignment_group_id {
+                        Some(id) => id,
+                        None => db::ensure_default_assignment_group_id(pool, p.course, p.root).await.map_err(db_err)?,
+                    };
+                    let aid = db::insert_quiz_linked_assignment(
+                        pool, p.course, p.root, group, quiz.title.as_deref().unwrap_or_default(),
+                        quiz.description.as_deref(), quiz.due_at, quiz.lock_at, quiz.unlock_at, quiz.points_possible,
+                        if quiz.is_published() { "published" } else { "unpublished" },
+                        quiz.only_visible_to_overrides, None, now,
+                    ).await.map_err(db_err)?;
+                    db::set_quiz_assignment(pool, quiz.id, aid, group).await.map_err(db_err)?;
+                    super::quizzes::common::finish_assignment_link(pool, p.course, quiz.id, Some(aid), now)
+                        .await.map_err(Fallback::after_write)?;
+                    save.after_create_for(self.app, p.course, p.root, aid, None, "rust:respondus#replace", now)
+                        .await.map_err(Fallback::after_write)?;
+                }
                 rdb::clear_quiz_for_replacement(pool, item_id, before, now, self.app.test_mode)
                     .await
                     .map_err(db_err)?;
@@ -1046,7 +1219,10 @@ impl Api<'_> {
             _ => None,
         };
         let item = match (asset_type, settings) {
-            (Some(ty), Some(raw)) => imported_asset(&raw, ty)?,
+            (Some(ty), Some(raw)) => match imported_asset(&raw, ty) {
+                Ok(value) => value,
+                Err(()) => return Ok(Done::Err(status("Server failure"))),
+            },
             _ => None,
         };
         Ok(match item {
@@ -1083,14 +1259,13 @@ fn cast_id(s: &str) -> Option<i64> {
 }
 
 /// `migration_settings[:imported_assets].fetch(asset_type, nil)`.
-fn imported_asset(raw: &str, asset_type: &str) -> Result<Option<Out>, Fallback> {
-    let shape = || Fallback("respondus migration settings shape");
+fn imported_asset(raw: &str, asset_type: &str) -> Result<Option<Out>, ()> {
     // `[:imported_assets]`: a plain Hash matches the symbol only
-    let (entries, indifferent) = match yaml::decode(raw).map_err(|_| shape())? {
+    let (entries, indifferent) = match crate::api::raised::yaml(raw).map_err(|_| ())? {
         Yaml::Hash(e) => (e, false),
         Yaml::HashWithIndifferentAccess(e) => (e, true),
         Yaml::Nil => return Ok(None),
-        _ => return Err(shape()),
+        _ => return Err(()),
     };
     let assets = entries.into_iter().rev().find_map(|(k, v)| match k {
         Yaml::Symbol(s) if s == "imported_assets" => Some(v),
@@ -1098,9 +1273,9 @@ fn imported_asset(raw: &str, asset_type: &str) -> Result<Option<Out>, Fallback> 
         _ => None,
     });
     let assets = match assets {
-        None | Some(Yaml::Nil) => return Ok(None),
+        None | Some(Yaml::Nil | Yaml::Bool(false)) => return Ok(None),
         Some(Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e)) => e,
-        Some(_) => return Err(shape()),
+        Some(_) => return Err(()),
     };
     // `fetch(asset_type, nil)` with a String key
     let found = assets.into_iter().rev().find_map(|(k, v)| match k {
@@ -1108,10 +1283,10 @@ fn imported_asset(raw: &str, asset_type: &str) -> Result<Option<Out>, Fallback> 
         _ => None,
     });
     Ok(match found {
-        None | Some(Yaml::Nil) => None,
+        None | Some(Yaml::Nil | Yaml::Bool(false)) => None,
         Some(Yaml::Str(s)) => Some(Out::Str(s)),
         Some(Yaml::Int(n)) => Some(Out::Int(n)),
-        Some(_) => return Err(shape()),
+        Some(_) => return Err(()),
     })
 }
 

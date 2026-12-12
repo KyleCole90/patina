@@ -2,10 +2,6 @@
 //! its assignment) runs `ContextModule#update_for`, which evaluates the
 //! user's progression and records the completion requirement the action meets
 //! (`ContextModuleProgression#update_requirement_met!`).
-//!
-//! Only modules that can't lock the quiz are handled here (no prerequisites,
-//! no future `unlock_at`, no sequential progress, published); callers fall
-//! back to Rails for the rest before writing anything.
 
 use canvas_db::modules_rows::{self as mdb, RequirementMet};
 use canvas_policy::enrollment_facts::GroupScope;
@@ -69,21 +65,14 @@ impl QuizModuleTags {
     }
 }
 
-/// Loads the quiz's module items, or falls back when a module could lock it.
-pub(super) async fn load_unlockable(
+/// Loading the items for a progression update does not decide whether
+/// a user can start an attempt. Eligibility uses `load_with_lock`.
+pub(super) async fn load_tags(
     pool: &canvas_db::PgPool,
     quiz_id: i64,
     assignment_id: Option<i64>,
-    now: NaiveDateTime,
 ) -> Result<QuizModuleTags, Fallback> {
     let tags = canvas_db::quizzes_store::quiz_module_tags(pool, quiz_id, assignment_id).await?;
-    if tags.is_empty() {
-        return Ok(QuizModuleTags { tags });
-    }
-    let module_ids: Vec<i64> = mdb::uniq_i64(tags.iter().map(|t| t.1).collect::<Vec<i64>>());
-    if canvas_db::quizzes_store::modules_can_lock(pool, &module_ids, now).await? {
-        return Err(Fallback("quiz module item with module locks"));
-    }
     Ok(QuizModuleTags { tags })
 }
 
@@ -196,8 +185,7 @@ pub(super) async fn run(
 
 /// The quiz's module items and, for a module that could lock it, the
 /// `locked_for?` module lock (`context_module_tags.all? { locked_for? }`),
-/// evaluating the user's progressions as Rails does. Unpublished modules and
-/// ones waiting on `unlock_at` still go to Rails.
+/// evaluating the user's progressions as Rails does.
 pub(super) async fn load_with_lock(
     ctx: &Ctx,
     course_id: i64,

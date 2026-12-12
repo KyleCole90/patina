@@ -3391,13 +3391,14 @@ pub(crate) const ZIP_ATT_COLS: &str = "id, context_id, context_type, size, folde
 
 pub async fn find_submission_zip_attachments(
     pool: &PgPool,
-    assignment_id: i64,
+    context_type: &str,
+    context_id: i64,
     user_id: i64,
 ) -> Result<Vec<SubmissionZipAttachmentRow>, sqlx::Error> {
     let sql = format!(
         "SELECT {ZIP_ATT_COLS}
          FROM public.attachments
-         WHERE context_type = 'Assignment'
+         WHERE context_type = $3
            AND context_id = $1
            AND display_name = 'submissions.zip'
            AND workflow_state IN ('to_be_zipped', 'zipping', 'zipped', 'errored', 'unattached')
@@ -3405,8 +3406,9 @@ pub async fn find_submission_zip_attachments(
          ORDER BY created_at ASC, id ASC"
     );
     sqlx::query_as(&sql)
-        .bind(assignment_id)
+        .bind(context_id)
         .bind(user_id)
+        .bind(context_type)
         .fetch_all(pool)
         .await
 }
@@ -3453,7 +3455,8 @@ pub async fn course_user_max_enrollment_updated_at(
 
 pub async fn create_submission_zip_attachment(
     pool: &PgPool,
-    assignment_id: i64,
+    context_type: &str,
+    context_id: i64,
     user_id: i64,
     root_account_id: i64,
     locked: bool,
@@ -3468,7 +3471,7 @@ pub async fn create_submission_zip_attachment(
              user_id, locked, namespace, root_account_id, category,
              visibility_level, only_visible_to_overrides
          ) VALUES (
-             $1, 'Assignment', 'unknown/unknown', 'submissions.zip', $2,
+             $1, $8, 'unknown/unknown', 'submissions.zip', $2,
              $3, $3, $3, 'to_be_zipped', '0',
              $4, $5, $6, $7, 'uncategorized',
              'inherit', FALSE
@@ -3476,13 +3479,14 @@ pub async fn create_submission_zip_attachment(
          RETURNING {ZIP_ATT_COLS}"
     );
     sqlx::query_as(&sql)
-        .bind(assignment_id)
+        .bind(context_id)
         .bind(uuid)
         .bind(now)
         .bind(user_id)
         .bind(locked)
         .bind(&namespace)
         .bind(root_account_id)
+        .bind(context_type)
         .fetch_one(pool)
         .await
 }
@@ -4739,4 +4743,11 @@ pub async fn observers_for_student_in_course(
     .bind(student_id)
     .fetch_all(pool)
     .await
+}
+
+pub async fn quiz_max_finished_at(pool: &PgPool, quiz_id: i64) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    sqlx::query_scalar("SELECT MAX(finished_at) FROM public.quiz_submissions WHERE quiz_id = $1")
+        .bind(quiz_id)
+        .fetch_one(pool)
+        .await
 }

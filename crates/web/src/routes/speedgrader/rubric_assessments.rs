@@ -977,27 +977,7 @@ impl OutcomeTracker {
             .account_flag(course.root_account_id, "account_level_mastery_scales")
             .await?
         {
-            use canvas_db::outcomes_rubrics_rows as or_db;
-            let mut ratings = None;
-            if let Some(p) = or_db::find_outcome_proficiency(pool, "Course", course.id, true).await? {
-                ratings = Some(or_db::proficiency_ratings(pool, p.id).await?);
-            } else {
-                let chain = or_db::account_chain_ids(pool, course.account_id).await?;
-                for &aid in &chain {
-                    if let Some(p) = or_db::find_outcome_proficiency(pool, "Account", aid, true).await? {
-                        ratings = Some(or_db::proficiency_ratings(pool, p.id).await?);
-                        break;
-                    }
-                }
-            }
-            if let Some(rs) = ratings {
-                if let (Some(pp), Some(mp)) = (
-                    rs.first().map(|r| r.points),
-                    rs.iter().find(|r| r.mastery).map(|r| r.points),
-                ) {
-                    t.proficiency_scoring = Some((pp, mp));
-                }
-            }
+            t.proficiency_scoring = proficiency_scoring(pool, course.id, course.account_id).await?;
         }
         t.alignments = db::assignment_outcome_alignments(pool, assignment_id, outcome_ids).await?;
         for al in &t.alignments {
@@ -1141,6 +1121,34 @@ impl OutcomeTracker {
     }
 }
 
+/// Maximum and mastery points from the nearest course or account scale.
+pub(crate) async fn proficiency_scoring(
+    pool: &canvas_db::PgPool, course_id: i64, account_id: i64,
+) -> Result<Option<(f64, f64)>, Fallback> {
+    use canvas_db::outcomes_rubrics_rows as or_db;
+    let mut ratings = None;
+    if let Some(p) = or_db::find_outcome_proficiency(pool, "Course", course_id, true).await? {
+        ratings = Some(or_db::proficiency_ratings(pool, p.id).await?);
+    } else {
+        let chain = or_db::account_chain_ids(pool, account_id).await?;
+        for &aid in &chain {
+            if let Some(p) = or_db::find_outcome_proficiency(pool, "Account", aid, true).await? {
+                ratings = Some(or_db::proficiency_ratings(pool, p.id).await?);
+                break;
+            }
+        }
+    }
+    if let Some(rs) = ratings {
+        if let (Some(pp), Some(mp)) = (
+            rs.first().map(|r| r.points),
+            rs.iter().find(|r| r.mastery).map(|r| r.points),
+        ) {
+            return Ok(Some((pp, mp)));
+        }
+    }
+    Ok(None)
+}
+
 /// `LearningOutcomeResult`'s `simply_versioned` (no `keep`): the save in
 /// `save_to_version` writes a version of the row as saved.
 async fn version_outcome_result(
@@ -1149,16 +1157,9 @@ async fn version_outcome_result(
     new_record: bool,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
-    use canvas_db::assignment_versions as versions;
-    let attrs = versions::load_table_attrs(pool, "learning_outcome_results", id)
-        .await
-        .map_err(Fallback::after_write)?;
-    // A loaded record lists the attributes `create_outcome_result` touched
-    // first, in that order (ActiveModel's lazy attribute set).
-    let yaml = if new_record {
-        attrs.new_record_version_yaml()
-    } else {
-        attrs.version_yaml(&[
+    // The attributes RubricAssessment#create_outcome_result touched first.
+    write_result_version(pool, "learning_outcome_results", "LearningOutcomeResult", id, new_record,
+        &[
             "content_tag_id",
             "workflow_state",
             "user_uuid",
@@ -1175,10 +1176,24 @@ async fn version_outcome_result(
             "hide_points",
             "hidden",
             "assessed_at",
-        ])
+        ], now).await
+}
+
+pub(crate) async fn write_result_version(
+    pool: &canvas_db::PgPool, table: &'static str, model: &'static str, id: i64,
+    new_record: bool, leading: &[&str], now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::assignment_versions as versions;
+    let attrs = versions::load_table_attrs(pool, table, id)
+        .await
+        .map_err(Fallback::after_write)?;
+    let yaml = if new_record {
+        attrs.new_record_version_yaml()
+    } else {
+        attrs.version_yaml(leading)
     };
     let mut tx = pool.begin().await.map_err(canvas_db::Error::from)?;
-    versions::insert_typed_version(&mut tx, "LearningOutcomeResult", id, &yaml, i32::MAX, now)
+    versions::insert_typed_version(&mut tx, model, id, &yaml, i32::MAX, now)
         .await
         .map_err(canvas_db::Error::from)?;
     tx.commit().await.map_err(canvas_db::Error::from)?;
@@ -1600,7 +1615,7 @@ fn extract_outcome_ids_from_yaml(raw: &str) -> Vec<i64> {
     )
 }
 
-fn parse_outcome_scoring(raw: Option<&str>) -> (Option<f64>, Option<f64>) {
+pub(crate) fn parse_outcome_scoring(raw: Option<&str>) -> (Option<f64>, Option<f64>) {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return (None, None);
     };
@@ -1620,7 +1635,7 @@ fn parse_outcome_scoring(raw: Option<&str>) -> (Option<f64>, Option<f64>) {
     (pp, mp)
 }
 
-fn calculate_outcome_percent(
+pub(crate) fn calculate_outcome_percent(
     score: Option<f64>,
     possible: Option<f64>,
     alignment_mastery: Option<f64>,

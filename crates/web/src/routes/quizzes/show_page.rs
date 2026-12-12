@@ -21,11 +21,12 @@ use serde_json::{Map, Value, json};
 
 use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized};
 use super::common::{
-    BaseDates, CoursePerms, QuizJsonOpts, ResolvedDate, eval_quiz_rights, fmt_time, parse_id,
+    BaseDates, CoursePerms, QuizJsonOpts, ResolvedDate, eval_quiz_rights, fmt_time,
     quiz_visible_to_user, resolve_dates_visible_to, serialize_quiz_json_parts,
 };
 use crate::AppState;
 use crate::api::Fallback;
+use crate::routes::auth::{login_redirect, session_cookie::{SessionHash, SessionVal}};
 use crate::page::env_helpers::{
     ConditionalReleaseOpts, account_inherited_bool, course_date_range_json, course_inherited_bool,
     insert_conditional_release_js_env, section_list_json,
@@ -471,50 +472,45 @@ pub async fn quizzes_show(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| async move {
-        if req.ctx.login.is_none() {
-            return anon_quizzes_show(&req, cookie.as_deref(), &course, &id).await;
-        }
-        quizzes_show_inner(req, headers, course, id, ShowMode::Show).await
+    page::serve(app, req, move |req| {
+        quizzes_show_inner(req, headers, course, id, ShowMode::Show)
     })
     .await
 }
 
-/// `quizzes#show` with nobody logged in: `require_context`, `require_quiz`
-/// and the deleted-quiz redirect come first, then `authorized_action(@quiz,
-/// nil, :read)`, which needs the course readable anonymously.
-async fn anon_quizzes_show(req: &Req, cookie: Option<&str>, raw_course: &str, raw_quiz: &str) -> Result<Response, Fallback> {
-    let (Some(course_id), Some(quiz_id)) = (
-        parse_id(raw_course).ok().flatten().filter(|_| !raw_course.contains('.')),
-        parse_id(raw_quiz).ok().flatten().filter(|_| !raw_quiz.contains('.')),
-    ) else {
-        return Err(Fallback("page without a login"));
-    };
-    if req.fullpath.contains('?') {
-        return Err(Fallback("page without a login"));
-    }
+/// `QuizzesController#get_submission`. A guest or an authorized preview
+/// uses only the submission keyed by this browser's temporary user code.
+pub(super) async fn get_submission(
+    req: &Req,
+    quiz_id: i64,
+    viewer: Option<i64>,
+    preview: bool,
+    session: &mut SessionHash,
+) -> Result<Option<QuizSubmissionRow>, Fallback> {
     let pool = req.ctx.app.db.default_pool();
-    let Some(course_env) = penv::course_env(pool, course_id).await? else {
-        return Err(Fallback::NOT_FOUND);
-    };
-    if super::ams_page::enabled(req, course_id, course_env.root_account_id).await? {
-        return super::ams_page::render(req, course_id, true).await;
+    if let Some(uid) = viewer.filter(|_| !preview) {
+        return Ok(qdb::find_quiz_submission_for_user(pool, quiz_id, uid, false).await?);
     }
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(
-            "Course",
-            course_id,
-            Some("quizzes"),
-        )));
-    };
-    if quiz.is_deleted() {
-        let loc = format!("{}://{}/courses/{course_id}/quizzes", req.scheme, req.host);
-        return Ok(crate::routes::auth::login_redirect::no_cache(crate::redirect::found(&loc)));
+    let (code, generated) = super::common::ensure_temporary_user_code(session);
+    if generated {
+        return Ok(None);
     }
-    // `authorized_action` refuses through `render_unauthorized_action`
-    crate::routes::auth::login_redirect::anon_course_page(req, cookie, course_id).await.map(crate::routes::auth::login_redirect::no_cache)
+    Ok(qdb::find_preview_quiz_submission(pool, quiz_id, &code).await?)
+}
+
+/// Keep the quiz session changes and consume the flash on a rendered page.
+/// The cookie store suppresses a write when the entries haven't changed.
+pub(super) fn commit_session(req: &Req, mut session: SessionHash, mut res: Response) -> Response {
+    if res.status().is_redirection() {
+        session.flash_keep();
+    } else {
+        session.delete("flash");
+    }
+    res.headers_mut().append(header::SET_COOKIE,
+        session.to_set_cookie(&req.ctx.app.cookie_key, req.ctx.clock.now().timestamp()));
+    res.extensions_mut().insert(page::FlashSwept);
+    res
 }
 
 /// What `quizzes#show` renders: the quiz page, or (`take` with a missing or
@@ -522,6 +518,8 @@ async fn anon_quizzes_show(req: &Req, cookie: Option<&str>, raw_course: &str, ra
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShowMode {
     Show,
+    /// take_quiz returned before render because the submission was inactive.
+    Implicit,
     AccessCode,
     /// `render :invalid_ip` from the take POST
     InvalidIp,
@@ -541,13 +539,11 @@ pub(super) async fn quizzes_show_inner(
     };
     let quiz_id = crate::api::find::find_id(&raw_quiz)?;
 
-    // Query params that mutate session or render special views -> fallback.
-    // `viewing` and `refresh_ldb` act only when a lockdown browser is required
-    if req.params.get("persist_headless").is_some() {
-        return Err(Fallback("quizzes#show special query param"));
-    }
-
-    let shell = Shell::load(&req).await?;
+    let shell = if req.ctx.login.is_some() {
+        Shell::load(&req).await?
+    } else {
+        Shell::load_anonymous(&req).await?
+    };
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
     let pool = req.ctx.app.db.default_pool();
@@ -581,7 +577,8 @@ pub(super) async fn quizzes_show_inner(
     let quiz_id = quiz.id;
     if quiz.is_deleted() {
         let loc = format!("{}/courses/{course_id}/quizzes", shell.base_url);
-        return redirect_with_flash_error(&req, &headers, &loc, "That quiz has been deleted");
+        let res = redirect_with_flash_error(&req, &headers, &loc, "That quiz has been deleted")?;
+        return Ok(crate::routes::auth::login_redirect::cache_buster(page::error_pages::is_xhr(&headers), res));
     }
 
     let course_row = canvas_db::serializer_rows::courses(pool, &[course_id])
@@ -591,31 +588,49 @@ pub(super) async fn quizzes_show_inner(
         .ok_or(Fallback::NOT_FOUND)?;
 
     let me = shell.user.id;
+    let viewer = (!shell.anonymous).then_some(me);
     let course_is_public = course_env.is_public.unwrap_or(false);
-    let cp = course_perms_from_shell(pool, &ctx, course_id, course_is_public, me).await?;
+    let mut cp = if let Some(uid) = viewer {
+        course_perms_from_shell(pool, &ctx, course_id, course_is_public, uid).await?
+    } else {
+        CoursePerms { read: ctx.can("read"), course_is_public, ..CoursePerms::default() }
+    };
 
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
     let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
-    let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
+    let student_secs = match viewer {
+        Some(uid) => qdb::user_student_section_ids(pool, course_id, uid).await?,
+        None => Vec::new(),
+    };
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
 
-    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
-    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, req.ctx.clock.now_naive()).await?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, viewer, &q_ovs, &ov_students, &student_secs).await?;
+    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, viewer, visible, has_gp, req.ctx.clock.now_naive()).await?;
 
     // Authorization check BEFORE any fast path or data exposure.
     if !rights.read {
+        if shell.anonymous {
+            let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+            return login_redirect::unauthorized_to_login(&req, cookie).map(login_redirect::no_cache);
+        }
         // `rce_js_env` and `set_download_submission_dialog_title` ran first
         let mut env = Box::pin(super::not_found::course_rce_env(&req, &shell, &ctx)).await?;
         env.insert("SUBMISSION_DOWNLOAD_DIALOG_TITLE".into(), json!("Download All Quiz File Upload Submissions"));
         let public = course_is_public.then(|| course_env.name.clone().unwrap_or_default());
         return quiz_unauthorized(&req, &shell, ctx, &headers, public, env).await;
     }
+    let mut session = SessionHash::from_ctx(&req.ctx);
+    if shell.anonymous && req.params.boolean("force_user") {
+        session.set_str("return_to", &format!("/courses/{course_id}/quizzes/{quiz_id}"));
+        let res = crate::redirect::found(&format!("{}/login", shell.base_url));
+        return Ok(commit_session(&req, session, login_redirect::no_cache(res)));
+    }
     // `flash[:notice]`: the layout shows it here and consumes it
-    let not_counting_notice = !visible && qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?.is_some();
-    if !visible && !not_counting_notice {
+    let not_counting_notice = viewer.is_some() && !visible && qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?.is_some();
+    if viewer.is_some() && !visible && !not_counting_notice {
         // `flash[:error]` and redirect to the course's quizzes
         return redirect_with_flash_error(
             &req,
@@ -644,7 +659,7 @@ pub(super) async fn quizzes_show_inner(
 
     // Students viewing a quiz in a module run `context_module_action(:read)`;
     // modules that could lock the quiz go to Rails.
-    let (module_tags, module_lock) = if in_module && !rights.update {
+    let (module_tags, module_lock) = if viewer.is_some() && in_module && !rights.update {
         let (tags, lock) = super::module_action::load_with_lock(
             &req.ctx,
             course_id,
@@ -659,18 +674,20 @@ pub(super) async fn quizzes_show_inner(
     } else {
         (None, None)
     };
-    // `context_module_overrides` join the dates table (`dates_hash_visible_to`);
-    // a viewer who sees every override is the only one ported
+    // `context_module_overrides` join the dates table (`dates_hash_visible_to`).
     let module_ovs = if in_module {
         qdb::quiz_module_overrides(pool, course_id, quiz.id).await?
     } else {
         Vec::new()
     };
-    if !module_ovs.is_empty()
-        && (!(cp.user_has_been_admin || (!cp.user_has_been_student && !cp.user_is_observer))
-            || cp.has_limited_section_visibility)
+    if all_ovs.iter().chain(&module_ovs).any(|o| o.set_type == "Group") {
+        super::common::load_date_groups(pool, course_row.account_id, viewer, &mut cp).await?;
+    }
+    if all_ovs.iter().chain(&module_ovs).any(|o| o.set_type == "ADHOC")
+        && let Some(sections) = super::stats_reports_api::caller_limited_sections(pool, course_id, &cp, viewer).await?
     {
-        return Err(Fallback("quizzes#show module overrides"));
+        cp.has_limited_section_visibility = true;
+        cp.visible_section_ids = sections;
     }
 
     let timer_autosubmit_flag = fenv
@@ -678,26 +695,18 @@ pub(super) async fn quizzes_show_inner(
         .await?;
     let timer_autosubmit_disabled = quiz.disable_timer_autosubmission && timer_autosubmit_flag;
 
-    // `get_submission`: `params[:preview] && can_preview?` looks the session's
-    // preview submission up by `temporary_user_code`; the templates test the bare param
-    let preview = req.params.get("preview").is_some() && rights.preview;
-    let mut submission = if preview {
-        let key = &req.ctx.app.cookie_key;
-        let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(key, &headers, req.ctx.clock.now().timestamp());
-        match super::common::temporary_user_code(&sess) {
-            Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, &code).await?,
-            None => None,
-        }
-    } else {
-        qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?
-    };
-    if preview && !submission.as_ref().is_some_and(QuizSubmissionRow::is_completed) {
-        return Err(Fallback("quizzes#show preview without a completed preview submission"));
+    let persist_headless = req.params.boolean("persist_headless");
+    if persist_headless {
+        session.set("headless_quiz", SessionVal::Bool(true));
     }
+    let clear_quiz = session.get_i64("quiz_id") == Some(quiz_id) && !page::error_pages::is_xhr(&headers);
+    if clear_quiz {
+        session.delete("quiz_id");
+    }
+    let preview = req.params.get("preview").is_some();
+    let use_code = preview && rights.preview;
+    let mut submission = get_submission(&req, quiz_id, viewer, use_code, &mut session).await?;
     if let Some(ref sub) = submission {
-        if sub.is_preview() {
-            return Err(Fallback("quizzes#show preview submission"));
-        }
         if super::common::submission_needs_grading_full(
             pool,
             course_id,
@@ -712,8 +721,15 @@ pub(super) async fn quizzes_show_inner(
         {
             let qsid = sub.id;
             let to_grade = submission.take().unwrap();
+            // The show before-actions have populated the layout when
+            // SubmissionGrader raises for previously graded answers.
+            if matches!(super::common::decode_yaml_json(to_grade.submission_data.as_deref())?, Some(Value::Array(_))) {
+                let mut env = Box::pin(super::not_found::course_rce_env(&req, &shell, &ctx)).await?;
+                env.insert("SUBMISSION_DOWNLOAD_DIALOG_TITLE".into(), json!("Download All Quiz File Upload Submissions"));
+                crate::after_write::note_page(Page { env, active_tab: Some("quizzes".into()), ..Page::default() });
+            }
             // write-safety: grades; Rails' rerun finds it graded
-            super::submit::grade_outstanding(&req.ctx, &course_row, &quiz, to_grade, now).await?;
+            super::submit::grade_outstanding(&req.ctx, &req.base_url(), &course_row, &quiz, to_grade, now).await?;
             submission = qdb::find_quiz_submission(pool, Some(quiz.id), qsid, false).await?;
         }
     }
@@ -736,14 +752,14 @@ pub(super) async fn quizzes_show_inner(
                 ctx_id: course_id,
                 media_ctx: None,
                 location: Some(&location),
-                viewer: Some(me),
+                viewer,
                 is_public: cp.course_is_public,
             };
             Some(crate::user_content::rewrite_html(&ureq, d, &c).await?)
         }
         None => None,
     };
-    let api_description = super::common::api_description(&ureq, &quiz, course_id, Some(me), cp.course_is_public).await?;
+    let api_description = super::common::api_description(&ureq, &quiz, course_id, viewer, cp.course_is_public).await?;
 
     let has_any_date = quiz.due_at.is_some()
         || quiz.unlock_at.is_some()
@@ -783,22 +799,28 @@ pub(super) async fn quizzes_show_inner(
     // with module overrides, ADHOC sets count the enrollments the viewer sees
     // (`overrides_for_assignment_and_user` for an admin: `all_assignment_overrides`,
     // the sets first and then the ADHOC ones with a visible student)
-    let (date_ovs, date_students) = if module_ovs.is_empty() {
+    let (date_ovs, date_students) = if module_ovs.is_empty() && !cp.has_limited_section_visibility {
         (q_ovs.clone(), ov_students.clone())
     } else {
         let mut all: Vec<&QuizOverrideRow> = q_ovs.iter().copied().chain(module_ovs.iter()).collect();
         all.sort_by_key(|o| o.id);
         let ids: Vec<i64> = all.iter().filter(|o| o.set_type == "ADHOC").map(|o| o.id).collect();
-        let studs = qdb::override_current_student_ids(pool, course_id, &ids).await?;
+        let mut studs = qdb::override_current_student_ids(pool, course_id, &ids).await?;
+        if cp.has_limited_section_visibility {
+            let users = studs.values().flatten().copied().collect::<Vec<_>>();
+            let sections = qdb::user_student_section_ids_multi(pool, course_id, &users).await?;
+            studs.retain(|_, users| {
+                users.retain(|id| sections.get(id).is_some_and(|s|
+                    s.iter().any(|sid| cp.visible_section_ids.contains(sid))));
+                !users.is_empty()
+            });
+        }
         let (mut sets, adhoc): (Vec<&QuizOverrideRow>, Vec<&QuizOverrideRow>) =
             all.into_iter().partition(|o| o.set_type != "ADHOC");
-        if sets.iter().any(|o| o.set_type == "Noop") {
-            return Err(Fallback("quizzes#show module overrides with Noop overrides"));
-        }
         sets.extend(adhoc.into_iter().filter(|o| studs.contains_key(&o.id)));
         (sets, studs)
     };
-    let module_dates = (!module_ovs.is_empty()).then(|| {
+    let module_dates = (!module_ovs.is_empty() || cp.has_limited_section_visibility).then(|| {
         let mut all: Vec<QuizOverrideRow> = all_ovs.iter().chain(module_ovs.iter()).cloned().collect();
         all.sort_by_key(|o| o.id);
         std::sync::Arc::new(super::common::ModuleDates {
@@ -813,7 +835,7 @@ pub(super) async fn quizzes_show_inner(
         &date_ovs,
         &date_students,
         &cp,
-        Some(me),
+        viewer,
         &student_secs,
         active_sections_count,
         false,
@@ -878,6 +900,9 @@ pub(super) async fn quizzes_show_inner(
         true
     } else if !rights.submit || locked {
         false
+    } else if shell.anonymous {
+        // QuizEligibility uses User.new, exempt from inactive_enrollment?.
+        course_is_public
     } else {
         let user_ws = qdb::user_workflow_state(pool, me).await?;
         let user_active = user_ws.as_deref().is_some_and(|s| !s.is_empty() && s != "deleted");
@@ -991,9 +1016,6 @@ pub(super) async fn quizzes_show_inner(
         can_right,
     )
     .await?;
-    if !quiz_menu_tools.is_empty() {
-        return Err(Fallback("quizzes#show quiz_menu_tools"));
-    }
 
     // Build `ENV`
     let mut env = Map::new();
@@ -1005,7 +1027,7 @@ pub(super) async fn quizzes_show_inner(
             pool,
             test_mode: req.ctx.app.test_mode,
             domain: &shell.host,
-            has_user: true,
+            has_user: viewer.is_some(),
             context: RceContext::Course {
                 account_id: course_env.account_id,
                 can_upload_files: ctx.can("manage_files_add"),
@@ -1062,8 +1084,9 @@ pub(super) async fn quizzes_show_inner(
     }
 
     let quiz_json_val = serialize_quiz_json_parts(
+        &req.ctx,
         &shell.base_url,
-        Some(me),
+        viewer,
         now,
         timer_autosubmit_flag,
         pool,
@@ -1115,12 +1138,6 @@ pub(super) async fn quizzes_show_inner(
         && cp.read_as_admin
         && !date_ovs.is_empty()
     {
-        if cp.has_limited_section_visibility && date_ovs.iter().any(|o| o.set_type == "ADHOC") {
-            return Err(Fallback("quizzes#show admin adhoc overrides, limited visibility"));
-        }
-        if date_ovs.iter().any(|o| o.set_type == "Noop") {
-            return Err(Fallback("quizzes#show admin noop/module override dates"));
-        }
         let adhoc_ids: Vec<i64> = date_ovs.iter().filter(|o| o.set_type == "ADHOC").map(|o| o.id).collect();
         let counts = qdb::override_current_student_counts(pool, course_id, &adhoc_ids).await?;
         let ovs: Vec<&QuizOverrideRow> = date_ovs
@@ -1128,7 +1145,19 @@ pub(super) async fn quizzes_show_inner(
             .copied()
             .filter(|o| o.set_type != "ADHOC" || counts.get(&o.id).is_some_and(|n| *n > 0))
             .collect();
-        let (due, unlock, lock) = admin_overridden_dates(&quiz, &ovs, now);
+        let (mut due, unlock, lock) = admin_overridden_dates(&quiz, &ovs, now);
+        // AssignmentOverrideApplicator also compares the base date for
+        // managers when the overrides leave any section uncovered.
+        if cp.may_manage_assignments() {
+            let mut covered: Vec<_> = ovs.iter().filter(|o| o.set_type == "CourseSection").filter_map(|o| o.set_id).collect();
+            let mut active: Vec<_> = sections.iter().map(|section| section.id).collect();
+            covered.sort_unstable();
+            active.sort_unstable();
+            if covered != active {
+                let base = ovs.iter().find(|o| o.set_type == "Course").and_then(|o| o.due_at).or(quiz.due_at);
+                due = base.zip(due).map(|(base, due)| base.max(due));
+            }
+        }
         if let Value::Object(m) = &mut quiz_json_val {
             m.insert("due_at".into(), fmt_time(due));
             m.insert("unlock_at".into(), fmt_time(unlock));
@@ -1169,25 +1198,31 @@ pub(super) async fn quizzes_show_inner(
         "conditional_release",
         false,
     );
+    let mut triggers_mastery_paths = false;
     if crs_enabled {
-        // `conditional_release_js_env(@quiz.assignment, includes: [:rule])`
-        if let Some(aid) = quiz.assignment_id {
-            if qdb::quiz_conditional_release_triggers_mastery(pool, aid).await? {
-                return Err(Fallback("quizzes#show conditional_release rule"));
+        let assignment = match quiz.assignment_id.filter(|_| viewer.is_some()) {
+            Some(aid) => canvas_db::serializer_assignment_rows::assignments(pool, &[aid]).await?.into_iter().next(),
+            None => None,
+        };
+        if let Some(assignment) = assignment {
+            let standard = canvas_db::assignments_store::course_index_meta(pool, course_id)
+                .await?.and_then(|m| m.grading_standard_id);
+            triggers_mastery_paths = crate::routes::assignments::insert_show_conditional_release_env(
+                &mut env, pool, &course_env, &account_chain, &account_ids, standard,
+                &assignment, assignment.id, !locked, now,
+            ).await?;
+        } else {
+            insert_conditional_release_js_env(
+                &mut env, pool, &course_env, &account_chain, viewer.is_some(),
+                &ConditionalReleaseOpts {
+                    active_rules_at: None,
+                    can_read_or_manage_assignments,
+                },
+            ).await?;
+            if let Some(Value::Object(cyoe)) = env.get_mut("CONDITIONAL_RELEASE_ENV") {
+                cyoe.insert("rule".into(), Value::Null);
             }
         }
-        insert_conditional_release_js_env(
-            &mut env,
-            pool,
-            &course_env,
-            &account_chain,
-            true,
-            &ConditionalReleaseOpts {
-                active_rules_at: None,
-                can_read_or_manage_assignments,
-            },
-        )
-        .await?;
     }
 
     if enhanced_rubrics {
@@ -1198,7 +1233,7 @@ pub(super) async fn quizzes_show_inner(
     }
 
     // `show.html.erb:19`
-    if mode == ShowMode::Show {
+    if matches!(mode, ShowMode::Show | ShowMode::Implicit) {
         env.insert(
             "context_rubric_associations_url".into(),
             json!(format!("/courses/{course_id}/rubric_associations")),
@@ -1208,34 +1243,22 @@ pub(super) async fn quizzes_show_inner(
         env.insert("MASTER_COURSE_DATA".into(), mc);
     }
 
-    let headers = req.params.get("headless").is_none();
+    let headers = req.params.get("headless").is_none()
+        && !matches!(session.get("headless_quiz"), Some(SessionVal::Bool(true)));
     let csrf = masked_csrf_token(&req);
 
     // Completed submission results (`_quiz_submission_results` + `_quiz_right_side`)
     let mut completed_results_html: Option<String> = None;
     let mut completed_right_side_html: Option<String> = None;
-    let mut js_bundles = vec!["quiz_show"];
+    let mut js_bundles = if mode == ShowMode::Implicit { vec![] } else { vec!["quiz_show"] };
     if has_file_upload_download {
         js_bundles.push("submission_download");
     }
     let mut lock_results_sub_id: Option<i64> = None;
     if let Some(ref sub) = submission {
-        if sub.is_completed() {
-            if sub.finished_at.is_some() {
-                ctx.utc_only(&shell)?;
-            }
-            let results_visible =
-                super::history_page::results_visible_for_user(&quiz, sub, rights.review_grades);
-            let show_correct = super::history_page::show_correct_answers_for_user(
-                &quiz,
-                sub,
-                rights.grade,
-                Some(me),
-                now,
-            );
+        if sub.is_completed() || preview {
             let sub_ver =
                 qdb::version_number(pool, "Quizzes::QuizSubmission", sub.id).await? as i32;
-            let qs_attachments = qdb::quiz_submission_attachments(pool, sub.id).await?;
             // `@submission.points_possible_at_submission_time` under `params[:preview]`
             let preview_points = if preview {
                 let qd = match super::common::decode_yaml_json(sub.quiz_data.as_deref())? {
@@ -1254,39 +1277,61 @@ pub(super) async fn quizzes_show_inner(
             } else {
                 None
             };
-            let results_html = super::history_page::render_quiz_submission_results_html(
-                &ureq,
-                Some(me),
-                cp.course_is_public,
-                &shell.base_url,
-                course_id,
-                &quiz,
-                sub,
-                ver,
-                sub_ver,
-                sub_is_posted,
-                results_visible,
-                show_correct,
-                rights.grade,
-                rights.update,
-                false,
-                headers,
-                "",
-                &qs_attachments,
-                false,
-                now,
-                preview_points,
-            )
-            .await?;
-            if sub_is_posted || sub.was_preview.unwrap_or(false) {
-                if mode == ShowMode::Show {
-                    env.insert("IS_SURVEY".into(), json!(quiz.is_survey()));
+            if sub.is_completed() {
+                if sub.finished_at.is_some() {
+                    ctx.utc_only(&shell)?;
                 }
-                if results_visible {
-                    js_bundles.push("quiz_submission");
+                let results_visible =
+                    super::history_page::results_visible_for_user(&quiz, sub, rights.review_grades);
+                let show_correct = super::history_page::show_correct_answers_for_user(
+                    &quiz,
+                    sub,
+                    rights.grade,
+                    viewer,
+                    now,
+                );
+                let qs_attachments = qdb::quiz_submission_attachments(pool, sub.id).await?;
+                let results_html = super::history_page::render_quiz_submission_results_html(
+                    &ureq,
+                    viewer,
+                    cp.course_is_public,
+                    &shell.base_url,
+                    course_id,
+                    &quiz,
+                    sub,
+                    ver,
+                    sub_ver,
+                    sub_is_posted,
+                    results_visible,
+                    show_correct,
+                    rights.grade,
+                    rights.update,
+                    false,
+                    headers,
+                    "",
+                    &qs_attachments,
+                    false,
+                    now,
+                    preview_points,
+                )
+                .await?;
+                if sub_is_posted || sub.was_preview.unwrap_or(false) {
+                    if matches!(mode, ShowMode::Show | ShowMode::Implicit) {
+                        env.insert("IS_SURVEY".into(), json!(quiz.is_survey()));
+                    }
+                    if results_visible {
+                        js_bundles.push("quiz_submission");
+                    }
+                }
+                completed_results_html = Some(results_html);
+                if quiz.one_time_results
+                    && !rights.preview
+                    && results_visible
+                    && !sub.has_seen_results.unwrap_or(false)
+                {
+                    lock_results_sub_id = Some(sub.id);
                 }
             }
-            completed_results_html = Some(results_html);
             // `context_url` is `only_path`: the partial's links are relative
             let side = super::history_page::render_quiz_right_side_html(
                 "",
@@ -1299,7 +1344,7 @@ pub(super) async fn quizzes_show_inner(
                 rights.update,
                 rights.submit,
                 locked,
-                me,
+                viewer,
                 preview_points,
             );
             completed_right_side_html = Some(if preview {
@@ -1311,13 +1356,6 @@ pub(super) async fn quizzes_show_inner(
             } else {
                 side
             });
-            if quiz.one_time_results
-                && !rights.preview
-                && results_visible
-                && !sub.has_seen_results.unwrap_or(false)
-            {
-                lock_results_sub_id = Some(sub.id);
-            }
         }
     }
 
@@ -1331,6 +1369,7 @@ pub(super) async fn quizzes_show_inner(
             submitted_student_count.unwrap_or(0),
             can_view_speed_grader,
             has_file_upload_download,
+            triggers_mastery_paths && cp.view_all_grades,
         );
         if let Some(sub_rs) = completed_right_side_html {
             rs.push_str(&sub_rs);
@@ -1364,12 +1403,14 @@ pub(super) async fn quizzes_show_inner(
                     first_of_last = Some((att, *created));
                 }
             }
-            let Some((_, since)) = first_of_last else {
-                return Err(Fallback("quizzes#show regraded submission without attempt versions"));
-            };
-            match qdb::questions_regraded_since(pool, quiz.id, since).await? {
-                1 => "This quiz has been regraded; your score was affected.".to_string(),
-                n => format!("This quiz has been regraded; your new score reflects {n} questions that were affected."),
+            if let Some((_, since)) = first_of_last {
+                match qdb::questions_regraded_since(pool, quiz.id, since).await? {
+                    1 => "This quiz has been regraded; your score was affected.".to_string(),
+                    n => format!("This quiz has been regraded; your new score reflects {n} questions that were affected."),
+                }
+            } else {
+                // The translation helper returns the pluralization hash for a nil count.
+                html_escape(r#"{one: "This quiz has been regraded; your score was affected.", other: "This quiz has been regraded; your new score reflects %{count} questions that were affected."}"#)
             }
         } else {
             "This quiz has been regraded; your score was not affected.".to_string()
@@ -1433,6 +1474,7 @@ pub(super) async fn quizzes_show_inner(
         asg_group_name: asg_group_name.as_deref(),
         rights: &rights,
         cp: &cp,
+        quiz_menu_tools: &quiz_menu_tools,
         can_direct_share: ctx.can("direct_share"),
         can_send_messages: ctx.can("send_messages"),
         can_unpublish,
@@ -1457,13 +1499,13 @@ pub(super) async fn quizzes_show_inner(
         locked,
         lock_info: lock_info.as_ref(),
         description_html: description_html.as_deref(),
-        me,
+        me: viewer,
         now,
         csrf: &csrf,
         enhanced_rubrics,
     })
     };
-    let right_side = if mode == ShowMode::Show { right_side } else { None };
+    let right_side = if matches!(mode, ShowMode::Show | ShowMode::Implicit) { right_side } else { None };
 
     let course_name = course_env.name.as_deref().unwrap_or("");
     let title = if course_name.is_empty() {
@@ -1491,45 +1533,52 @@ pub(super) async fn quizzes_show_inner(
         Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes")),
         Crumb::link(quiz.title.as_deref().unwrap_or(&display_title).to_string(), quiz_url.clone()),
     ];
-    if mode != ShowMode::Show {
+    if matches!(mode, ShowMode::AccessCode | ShowMode::InvalidIp) {
         // `access_code.html.erb` / `invalid_ip.html.erb` add `add_crumb(@quiz.quiz_title, ...)` again
         crumbs.push(Crumb::link(display_title.clone(), quiz_url));
     }
     const NOT_COUNTING: &str = "This quiz will no longer count towards your grade.";
-    let page = ctx.page(Page {
+    let mut page = ctx.page(Page {
         flash_now: if not_counting_notice { vec![("notice", NOT_COUNTING.to_string())] } else { Vec::new() },
         title: Some(title),
         js_bundles,
-        css_bundles: vec!["quizzes", "learning_outcomes"],
+        css_bundles: if mode == ShowMode::Implicit { vec![] } else { vec!["quizzes", "learning_outcomes"] },
         env,
         crumbs,
         active_tab: Some("quizzes".into()),
         context_in_env: true,
         content,
         right_side,
-        // `@padless = true` runs after `render`, too late for an unstreamed layout
-        padless: false,
+        // The implicit template renders after the controller sets @padless.
+        padless: mode == ShowMode::Implicit,
         no_headers: !headers,
         student_view_button,
         ..Page::default()
     });
+    if !headers {
+        page.tabs = None;
+    }
     let resp = page::render(&req, &shell, page).await?;
-    // Log asset access (`log_asset_access(@quiz, "quizzes", "quizzes")`), once no Fallback can follow.
-    let _ = qdb::log_asset_user_access(
-        pool,
-        me,
-        "Course",
-        course_id,
-        course_env.root_account_id,
-        &format!("quizzes:quiz_{}", quiz.id),
-        "quizzes",
-        "quizzes",
-        Some(&display_title),
-        now,
-    )
-    .await;
+    if let Some(uid) = viewer.filter(|_| mode != ShowMode::Implicit) {
+        let _ = qdb::log_asset_user_access(
+            pool,
+            uid,
+            "Course",
+            course_id,
+            course_env.root_account_id,
+            &format!("quizzes:quiz_{}", quiz.id),
+            "quizzes",
+            "quizzes",
+            Some(&display_title),
+            now,
+        )
+        .await;
+    }
     if let Some(sub_id) = lock_results_sub_id {
         let _ = qdb::mark_quiz_submission_results_seen(pool, sub_id).await;
+    }
+    if shell.anonymous || use_code || persist_headless || clear_quiz {
+        return Ok(commit_session(&req, session, resp));
     }
     Ok(resp)
 }
@@ -1541,6 +1590,7 @@ fn render_show_right_side(
     submitted_student_count: i64,
     can_view_speed_grader: bool,
     has_file_upload_download: bool,
+    show_graphs: bool,
 ) -> String {
     let qos_stats = if quiz.is_survey() {
         "Survey Statistics"
@@ -1609,19 +1659,24 @@ fn render_show_right_side(
     }
 
     if has_file_upload_download {
+        let loader = image_url("ajax-loader-small.gif");
         let _ = write!(
             out,
-            "<li>\n<div id=\"download_submissions_dialog\" style=\"display: none;\">\n\
+            "<div id=\"download_submissions_dialog\" style=\"display: none;\">\n\
              <i class=\"icon-download\" aria-hidden=\"true\"></i> <strong>Your student submissions are being gathered</strong> and compressed into a zip file. This may take some time, depending on the size and number of submission files.\n\
              <div class=\"progress\" style=\"margin: 10px 5px;\">\n</div>\n\
              <div class=\"status_box\" style=\"text-align: center;\">\n\
-             <img style=\"visibility: hidden;\" class=\"status_loader\" alt=\"Loading\" src=\"/images/ajax-loader-small.gif\" />&nbsp;<span class=\"status\">Gathering Files...</span>\n\
+             <img style=\"visibility: hidden;\" class=\"status_loader\" alt=\"Loading\" src=\"{loader}\" />&nbsp;<span class=\"status\">Gathering Files...</span>\n\
              </div>\n</div>\n\
-             <a href=\"/courses/{course_id}/quizzes/{qid}/submissions?zip=1\" id=\"download_submission_button\" class=\"download_submissions_link icon-download\">Download All Files</a>\n</li>\n"
+             <a href=\"/courses/{course_id}/quizzes/{qid}/submissions?zip=1\" id=\"download_submission_button\" class=\"download_submissions_link icon-download\" >Download All Files</a>\n"
         );
     }
 
-    out.push_str("</ul>\n</div>\n");
+    out.push_str("</ul>\n");
+    if show_graphs {
+        out.push_str("<div id=\"crs-graphs\"></div>\n");
+    }
+    out.push_str("</div>\n");
     out
 }
 
@@ -1639,6 +1694,7 @@ struct ShowContentArgs<'a> {
     asg_group_name: Option<&'a str>,
     rights: &'a super::common::QuizRights,
     cp: &'a CoursePerms,
+    quiz_menu_tools: &'a [Value],
     can_direct_share: bool,
     can_send_messages: bool,
     can_unpublish: bool,
@@ -1664,11 +1720,21 @@ struct ShowContentArgs<'a> {
     lock_info: Option<&'a LockInfo>,
     /// `user_content(@quiz.description, location:)`, when the description isn't empty.
     description_html: Option<&'a str>,
-    me: i64,
+    me: Option<i64>,
     now: NaiveDateTime,
     csrf: &'a str,
     /// `Rubric.enhanced_rubrics_assignments_enabled?(@context)`
     enhanced_rubrics: bool,
+}
+
+fn take_url(course_id: i64, quiz_id: i64, preview: bool, viewer: Option<i64>) -> String {
+    let mut url = format!("/courses/{course_id}/quizzes/{quiz_id}/take");
+    if preview {
+        url.push_str("?preview=1");
+    } else if let Some(uid) = viewer {
+        let _ = write!(url, "?user_id={uid}");
+    }
+    url
 }
 
 pub(super) fn link_to_take_quiz(
@@ -1678,7 +1744,7 @@ pub(super) fn link_to_take_quiz(
     class: &str,
     id: Option<&str>,
     preview: bool,
-    me: i64,
+    me: Option<i64>,
 ) -> String {
     let mut classes: Vec<&str> = class.split_whitespace().collect();
     if quiz.cant_go_back {
@@ -1686,15 +1752,9 @@ pub(super) fn link_to_take_quiz(
     }
     let class_str = classes.join(" ");
     let is_btn = classes.contains(&"btn");
-    let href = if preview {
-        format!("/courses/{course_id}/quizzes/{}/take?preview=1", quiz.id)
-    } else {
-        format!("/courses/{course_id}/quizzes/{}/take?user_id={me}", quiz.id)
-    };
+    let href = take_url(course_id, quiz.id, preview, me);
     let mut attrs = String::new();
-    if !class_str.is_empty() {
-        let _ = write!(attrs, " class=\"{}\"", html_escape(&class_str));
-    }
+    let _ = write!(attrs, " class=\"{}\"", html_escape(&class_str));
     if let Some(id_val) = id {
         let _ = write!(attrs, " id=\"{}\"", html_escape(id_val));
     }
@@ -1941,6 +2001,9 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                      <i aria-hidden=\"true\" class=\"icon-duplicate\"></i>Copy To...\n</a>\n</li>\n",
                 );
             }
+            crate::routes::modules::render_external_tools_menu_items(
+                &mut out, a.quiz_menu_tools, "menu_tool_link", "quiz_menu", Some(("quizzes", &qid.to_string())),
+            );
             out.push_str("</ul>\n</div>\n</div>\n");
         }
         out.push_str("</div>\n</div>\n");
@@ -2077,6 +2140,8 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                 ));
                 out.push_str("\n</div>\n");
             }
+        } else if a.me.is_none() && q.is_graded() {
+            out.push_str(r#"<div class="lock_explanation">Only registered, enrolled users can take graded quizzes</div>"#);
         } else if a.locked && !a.rights.update {
             if let Some(li) = a.lock_info {
                 if let Ok(expl) = lock_explanation(li, "quiz", Some(cid), a.base_url, a.now) {
@@ -2110,14 +2175,10 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
     }
 
     if q.cant_go_back {
-        let warn_href = if preview_mode {
-            format!("/courses/{cid}/quizzes/{qid}/take?preview=1")
-        } else {
-            format!("/courses/{cid}/quizzes/{qid}/take?user_id={}", a.me)
-        };
+        let warn_href = take_url(cid, qid, preview_mode, a.me);
         let _ = write!(
             out,
-            "<div id=\"js-sequential-warning-dialogue\" data-turn-into-dialog='{{\"width\": 400, \"modal\":true}}' title=\"Attention!\" style=\"display: none;\">\n\
+            "<div id=\"js-sequential-warning-dialogue\" data-turn-into-dialog='{{\"width\": 400, \"modal\":true}}' title=\"Attention!\" style=\"display: none;\" >\n\
              <p style=\"font-size: 14px; padding: 10px 10px 10px 10px;\">\
              Once you have submitted an answer, you will not be able to change it later.\n\
              You will not be able to view the previous question.\
@@ -2390,10 +2451,7 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
     } else {
         ""
     };
-    let pts_val = match q.points_possible {
-        Some(p) => render_score(Some(p)),
-        None => "0".to_string(),
-    };
+    let pts_val = render_score(q.points_possible);
     let _ = write!(
         out,
         "<li style=\"{pts_style}\">\n<span class=\"title\">Points</span>\n<span class=\"value\">{pts_val}</span>\n</li>\n"
@@ -2521,7 +2579,7 @@ pub async fn submission_versions(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| {
+    login_redirect::serve_user(app, req, move |req| {
         submission_versions_inner(req, course, id, headers)
     })
     .await
@@ -2535,9 +2593,6 @@ async fn submission_versions_inner(
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
     crate::api::format::segment(&raw_quiz)?;
-    if req.params.get("preview").is_some() {
-        return Err(Fallback("submission_versions preview"));
-    }
     let Some(course_id) = find_active_course(&req, &raw_course, "submission_versions non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
@@ -2582,8 +2637,16 @@ async fn submission_versions_inner(
         return quiz_unauthorized(&req, &shell, ctx, &headers, public, Map::new()).await;
     }
 
-    let Some(sub) = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await? else {
-        return Ok((StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "").into_response());
+    let preview = req.params.get("preview").is_some() && rights.preview;
+    let mut session = SessionHash::from_ctx(&req.ctx);
+    let sub = get_submission(&req, quiz.id, Some(me), preview, &mut session).await?;
+    let finish = |res| {
+        let res = login_redirect::cache_buster(page::error_pages::is_xhr(&headers), res);
+        if preview { commit_session(&req, session, res) } else { res }
+    };
+    let empty = || (StatusCode::OK, [(header::CONTENT_TYPE, "text/html")], "").into_response();
+    let Some(sub) = sub else {
+        return Ok(finish(empty()));
     };
     let is_posted = if !quiz.is_graded() {
         true
@@ -2593,7 +2656,7 @@ async fn submission_versions_inner(
         false
     };
     if !is_posted || sub.is_settings_only() {
-        return Ok((StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "").into_response());
+        return Ok(finish(empty()));
     }
 
     let raw_versions = qdb::quiz_submission_versions_raw(pool, sub.id).await?;
@@ -2640,7 +2703,7 @@ async fn submission_versions_inner(
     let mut versions: Vec<AttemptVersion> = by_attempt.into_values().collect();
     versions.sort_by_key(|v| v.attempt);
     if versions.is_empty() {
-        return Ok((StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "").into_response());
+        return Ok(finish(empty()));
     }
 
     let has_regrade = sub.score_before_regrade.is_some();
@@ -2736,7 +2799,7 @@ async fn submission_versions_inner(
         out.push_str("<p class=\"submission-pending-review\"><em>*</em> Some questions not yet graded</p>\n");
     }
 
-    Ok((StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], out).into_response())
+    Ok(finish((StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], out).into_response()))
 }
 
 // ============================================================================

@@ -24,6 +24,7 @@ mod pages;
 pub(crate) use pages::syllabus_view;
 mod relock;
 mod slm;
+pub(crate) use slm::checkpoints as slm_checkpoints;
 mod peer_assign;
 mod peer_review_crud;
 mod resource_links;
@@ -35,12 +36,13 @@ mod web_actions;
 pub(crate) use api_crud::{create_bare_for_rest_topic, create_for_topic, destroy_assignment_saves, publish_for_rest_topic, update_for_rest_topic, update_for_topic};
 pub(crate) use duplicate::{duplicate_assignment, duplicate_assignment_in};
 pub(crate) use pages::course_inherited_string;
+pub(super) use pages::{insert_show_conditional_release_env, native_assignment_allowed, native_return_url};
 pub(crate) use date_details::{
     apply_quiz_override_batch, check_new_topic_overrides, prepare_quiz_override_batch,
     update_discussion_overrides,
 };
 pub(crate) use overrides::{
-    PreparedOverrideSync, ZoneNow, apply_sync_assignment_overrides, prepare_sync_assignment_overrides,
+    PreparedOverrideSync, ZoneNow, apply_sync_assignment_overrides, prepare_sync_assignment_overrides, version_override,
 };
 
 use std::collections::HashMap;
@@ -1094,8 +1096,7 @@ pub(crate) async fn enqueue_slm_recompute(
 
 /// A new assignment's save callbacks. Its `SubmissionLifecycleManager` runs
 /// inline in test mode (`delay_if_production`) and is queued otherwise;
-/// [`NewAssignmentSave::plan`] runs before any write, so the inline cases Rust
-/// hasn't ported go to Rails first.
+/// [`NewAssignmentSave::plan`] resolves the SLM feature flag before any write.
 pub(crate) struct NewAssignmentSave {
     has_students: bool,
     deprioritize_nonactive: bool,
@@ -1103,20 +1104,25 @@ pub(crate) struct NewAssignmentSave {
 
 impl NewAssignmentSave {
     pub(crate) async fn plan(call: &Call, course_id: i64, caller: &'static str) -> Result<Self, Fallback> {
-        let pool = call.ctx.app.db.default_pool();
-        let has_students = canvas_db::assignments_store::course_has_student_enrollments(pool, course_id).await?;
-        let mut deprioritize_nonactive = false;
-        if has_students && call.ctx.app.test_mode {
-            // the inline recompute's `LatePolicyApplicator` on a new record isn't ported
-            if canvas_db::assignment_slm::late_policy_enabled(pool, course_id).await? {
-                return Err(Fallback(caller));
-            }
+        Self::plan_for(&call.ctx.app, course_id, caller, async {
             let scope = GroupScope { courses: vec![CourseId(course_id)], ..GroupScope::default() };
             let mut perm = CwPerm::load(call, &scope, &CourseworkScope::default()).await?;
-            deprioritize_nonactive = perm
+            perm
                 .ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
-                .await?;
-        }
+                .await
+        }).await
+    }
+
+    /// Middleware imports run outside a controller and supply their own
+    /// feature-flag environment. Read it lazily on the inline SLM path.
+    pub(crate) async fn plan_for(
+        app: &AppState, course_id: i64, _caller: &'static str,
+        deprioritize: impl std::future::Future<Output = Result<bool, Fallback>>,
+    ) -> Result<Self, Fallback> {
+        let pool = app.db.default_pool();
+        let has_students = canvas_db::assignments_store::course_has_student_enrollments(pool, course_id).await?;
+        // recompute runs LatePolicyApplicator for the new assignment too.
+        let deprioritize_nonactive = has_students && app.test_mode && deprioritize.await?;
         Ok(Self { has_students, deprioritize_nonactive })
     }
 
@@ -1132,11 +1138,27 @@ impl NewAssignmentSave {
         caller: &str,
         now: NaiveDateTime,
     ) -> Result<(), Fallback> {
-        let pool = call.ctx.app.db.default_pool();
+        self.after_create_for(&call.ctx.app, course_id, root_account_id, assignment_id, executing_user_id, caller, now).await
+    }
+
+    pub(crate) async fn after_create_for(
+        &self, app: &AppState, course_id: i64, root_account_id: i64, assignment_id: i64,
+        executing_user_id: Option<i64>, caller: &str, now: NaiveDateTime,
+    ) -> Result<(), Fallback> {
+        self.after_create_with_state(app, course_id, root_account_id, assignment_id, executing_user_id, caller, now, false).await
+    }
+
+    /// A published assignment starts at the column default, so Rails skips
+    /// workflow_change_refresh_content_partication_counts on the first save.
+    pub(crate) async fn after_create_with_state(
+        &self, app: &AppState, course_id: i64, root_account_id: i64, assignment_id: i64,
+        executing_user_id: Option<i64>, caller: &str, now: NaiveDateTime, published: bool,
+    ) -> Result<(), Fallback> {
+        let pool = app.db.default_pool();
         canvas_db::assignments_store::touch_assignment_group_of(pool, assignment_id, now).await?;
         canvas_db::assignments_store::touch_course(pool, course_id, now).await?;
         canvas_db::assignments_store::create_default_post_policy(pool, course_id, assignment_id, root_account_id, now).await?;
-        self.refresh_students(call, course_id, root_account_id, assignment_id, executing_user_id, caller, now).await
+        self.refresh_students_for(app, course_id, root_account_id, assignment_id, executing_user_id, caller, now, !published).await
     }
 
     /// Creation and restore both refresh participation and student submissions.
@@ -1150,12 +1172,21 @@ impl NewAssignmentSave {
         caller: &str,
         now: NaiveDateTime,
     ) -> Result<(), Fallback> {
-        let pool = call.ctx.app.db.default_pool();
-        refresh_participation_counts(pool, course_id, 1, now).await?;
+        self.refresh_students_for(&call.ctx.app, course_id, root_account_id, assignment_id, executing_user_id, caller, now, true).await
+    }
+
+    async fn refresh_students_for(
+        &self, app: &AppState, course_id: i64, root_account_id: i64, assignment_id: i64,
+        executing_user_id: Option<i64>, caller: &str, now: NaiveDateTime, workflow_changed: bool,
+    ) -> Result<(), Fallback> {
+        let pool = app.db.default_pool();
+        if workflow_changed {
+            refresh_participation_counts(pool, course_id, 1, now).await?;
+        }
         if !self.has_students {
             return Ok(());
         }
-        if call.ctx.app.test_mode {
+        if app.test_mode {
             // `update_cached_due_dates`: `SubmissionLifecycleManager.recompute(self, update_grades: true)`
             slm::recompute(
                 pool,
@@ -1176,6 +1207,35 @@ impl NewAssignmentSave {
         }
         enqueue_slm_recompute(pool, course_id, vec![assignment_id], false, executing_user_id, caller, now).await
     }
+}
+
+/// `AbstractAssignment#update_submissions_later` on a new online quiz.
+/// When unmuting the assignment saved the points change, the just-graded
+/// attempts also ran `update_student_submissions` on a separate instance.
+pub(crate) async fn sync_new_quiz_points(
+    call: &Call, course_id: i64, assignment_id: i64, now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::submissions_grading as sg;
+    let pool = call.ctx.app.db.default_pool();
+    if !call.ctx.app.test_mode {
+        api_crud::enqueue_update_submissions(pool, "Assignment", assignment_id, now).await?;
+        return recompute_student_scores(false, pool, course_id, RecomputeFrom::AfterSave, now).await;
+    }
+    let post_manually = canvas_db::assignments_store::assignment_post_manually(pool, course_id, assignment_id).await?;
+    let ids = canvas_db::assignments_store::assignment_submission_ids(pool, assignment_id).await?;
+    for id in &ids {
+        if let Some(row) = sg::load_submission_by_id(pool, *id).await?.filter(|s| s.graded()) {
+            // The assignment's new points don't change the points grade.
+            // Its explicit version is the one written by the outer save.
+            canvas_db::submission_callbacks::send_to_stream(pool, &row, &["score", "grade"], now).await?;
+        }
+    }
+    recompute_student_scores(true, pool, course_id, RecomputeFrom::AfterSave, now).await?;
+    for id in ids {
+        sg::resave_submission(pool, id, post_manually, false, &call.ctx.request_id(), now)
+            .await.map_err(Fallback::after_write)?;
+    }
+    Ok(())
 }
 
 /// The assignment ids `params[:grading_period_id]` keeps, or `None` when Rails

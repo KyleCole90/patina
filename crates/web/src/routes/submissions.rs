@@ -33,7 +33,7 @@ pub(crate) use previews::assignment_attributes_json;
 pub(crate) use reads::{render_submissions_batch, render_submissions_batch_as};
 mod updates;
 pub(crate) use updates::ensure_provisional_grade;
-pub(crate) use files_and_comments::zip_attachment_json;
+pub(crate) use files_and_comments::{ZipSource, submission_zip, zip_attachment_json};
 
 pub(crate) use pending::{Pending, PendingContext, create_pending_intent};
 pub(crate) use updates::enqueue_submission_save_jobs;

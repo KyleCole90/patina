@@ -3239,7 +3239,7 @@ pub async fn soft_delete_content_tag(
 ) -> Result<ContentTagRow, sqlx::Error> {
     sqlx::query_as(
         "UPDATE public.content_tags \
-         SET workflow_state = 'deleted', updated_at = $2 \
+         SET workflow_state = 'deleted', updated_at = CASE WHEN workflow_state = 'deleted' THEN updated_at ELSE $2 END \
          WHERE id = $1 \
          RETURNING id, content_id, content_type, context_id, context_type, title, tag, url, \
                    created_at, updated_at, comments, tag_type, context_module_id, position, indent, \

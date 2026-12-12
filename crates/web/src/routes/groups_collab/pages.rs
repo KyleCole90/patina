@@ -1500,15 +1500,34 @@ pub(crate) async fn render_unauthorized_in_user(
     short_name: &str,
     active_tab: Option<&'static str>,
 ) -> Result<Response, Fallback> {
-    let current_context = (uid == shell.user.id).then(|| {
+    render_unauthorized_in_user_with_math(req, shell, headers, uid, (uid == shell.user.id).then_some(short_name), active_tab, false).await
+}
+
+pub(crate) async fn render_unauthorized_in_user_with_math(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    uid: i64,
+    context_name: Option<&str>,
+    active_tab: Option<&'static str>,
+    legacy_math: bool,
+) -> Result<Response, Fallback> {
+    let current_context = context_name.map(|name| {
         serde_json::json!({
             "id": uid.to_string(),
-            "name": short_name,
+            "name": name,
             "type": "User",
-            "url": format!("{}://{}/about/{uid}", req.scheme, req.host),
+            // `ApplicationController#user_url`: the profile URL only for
+            // the current user
+            "url": if uid == shell.user.id {
+                format!("{}://{}/about/{uid}", req.scheme, req.host)
+            } else {
+                format!("{}://{}/users/{uid}", req.scheme, req.host)
+            },
         })
     });
     let wrap = Box::new(move |mut p: Page| {
+        p.legacy_math |= legacy_math;
         p.user_current_context = current_context;
         p.context_features = Some([false, false]);
         p.context_asset = Some(format!("user_{uid}"));

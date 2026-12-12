@@ -193,6 +193,8 @@ async fn log_exception(
     };
     if is_js {
         crate::api::error_report::log_js(ctx, &f.parts, &r, request_context_id).await
+    } else if act.controller.starts_with("quizzes/") {
+        crate::api::error_report::log_team(ctx, &f.parts, &r, request_context_id, "quizzes").await
     } else {
         crate::api::error_report::log(ctx, &f.parts, &r, request_context_id).await
     }

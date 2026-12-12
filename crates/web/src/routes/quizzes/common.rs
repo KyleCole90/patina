@@ -18,7 +18,7 @@ use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Env, Target};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use canvas_serializers::locked_for::{LockInfo, locked_json};
+use canvas_serializers::locked_for::{LockInfo, insert_lock_fields};
 use chrono::{NaiveDateTime, Timelike};
 use serde_json::{Map, Number, Value, json};
 
@@ -125,32 +125,28 @@ pub async fn feature_enabled(
     ctx: ContextRef,
     flag: &str,
 ) -> Result<bool, Fallback> {
-    let app = &call.ctx.app;
+    flag_enabled(&call.ctx, ctx, flag).await
+}
+
+pub(super) async fn flag_enabled(
+    request: &crate::ctx::Ctx, ctx: ContextRef, flag: &str,
+) -> Result<bool, Fallback> {
+    let app = &request.app;
     let pool = app.db.default_pool();
-    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .map(|a| a.id);
+    let site_admin_id = Some(crate::site_admin::id_at(app, request.clock.now_naive()).await?);
     let env = Env {
-        pool,
-        registry: &app.flags,
-        site_admin_id,
-        domain_root_account_id: Some(call.ctx.domain_root_account.id),
-        local: app.test_mode,
+        pool, registry: &app.flags, site_admin_id,
+        domain_root_account_id: Some(request.domain_root_account.id), local: app.test_mode,
     };
     let Some(target) = Target::load(&env, ctx).await? else {
         return Ok(false);
     };
-    env.feature_enabled(&target, flag)
-        .await
-        .map_err(crate::api::raised::db_err)
+    env.feature_enabled(&target, flag).await.map_err(crate::api::raised::db_err)
 }
 
 pub async fn site_admin_feature_enabled(call: &Call, flag: &str) -> Result<bool, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    let Some(sa) = canvas_db::accounts::special(pool, "site_admin").await? else {
-        return Ok(false);
-    };
-    feature_enabled(call, ContextRef::Account(sa.id), flag).await
+    let id = crate::site_admin::id_at(&call.ctx.app, call.ctx.clock.now_naive()).await?;
+    feature_enabled(call, ContextRef::Account(id), flag).await
 }
 
 /// Check if the `quizzes` navigation tab is enabled for this course and user.
@@ -314,6 +310,7 @@ pub struct CoursePerms {
     /// `user.differentiation_tags` group ids when the account lets quizzes be
     /// assigned to them (`Some([])` when it doesn't); `None`: not loaded, so a
     /// student's Group overrides go to Rails.
+    pub observed_groups: HashMap<i64, Vec<i64>>,
     pub diff_tag_group_ids: Option<Vec<i64>>,
 }
 
@@ -397,6 +394,7 @@ pub async fn eval_course_perms(
                 observed_student_ids: Vec::new(),
                 observed_active_student_ids: Vec::new(),
                 observed_student_sections: HashMap::new(),
+                observed_groups: HashMap::new(),
                 diff_tag_group_ids: None,
             };
 
@@ -488,9 +486,8 @@ pub fn overrides_grant_visibility_to_user(
                     }
                 }
             }
-            "Group" | "GroupCategory" => {
-                return Err(Fallback("quiz group override visibility"));
-            }
+            // Group membership and module overrides are handled by
+            // the visibility service before evaluating the simple sets.
             "Noop" => {}
             _ => {}
         }
@@ -503,7 +500,7 @@ pub fn overrides_grant_visibility_to_user(
 /// `visible_to_user?` when the item's modules carry overrides: `visible_to_everyone`
 /// (`course_overrides? || (!only_visible_to_overrides && modules_without_overrides?)`),
 /// else `DifferentiableAssignment.filter` over the visibility service's SQL.
-async fn module_override_visible(
+pub(super) async fn module_override_visible(
     pool: &canvas_db::PgPool,
     cp: &CoursePerms,
     me: Option<i64>,
@@ -550,7 +547,7 @@ pub async fn quiz_visible_to_user(
     if cp.is_teacher_or_admin_for_da() {
         return Ok(true);
     }
-    if overrides.iter().any(|o| o.context_module_id.is_some()) {
+    if overrides.iter().any(|o| o.context_module_id.is_some() || o.set_type == "Group") {
         let item = ("Quizzes::Quiz", quiz.id);
         return module_override_visible(pool, cp, me, overrides, quiz.only_visible_to_overrides, item, quiz.context_id)
             .await;
@@ -601,7 +598,7 @@ pub async fn new_quiz_visible_to_user(
     if cp.is_teacher_or_admin_for_da() {
         return Ok(true);
     }
-    if overrides.iter().any(|o| o.context_module_id.is_some()) {
+    if overrides.iter().any(|o| o.context_module_id.is_some() || o.set_type == "Group") {
         let item = ("Assignment", asg.id);
         return module_override_visible(pool, cp, me, overrides, asg.only_visible_to_overrides, item, asg.context_id)
             .await;
@@ -907,15 +904,32 @@ impl ResolvedDate {
         }
         if let Some(st) = &self.set_type {
             m.insert("set_type".into(), Value::String(st.clone()));
-        }
-        if let Some(sid) = self.set_id {
-            m.insert("set_id".into(), Value::Number(sid.into()));
+            m.insert("set_id".into(), json!(self.set_id));
         }
         Value::Object(m)
     }
 }
 
 /// Port of `DatesOverridable#dates_hash_visible_to(user, include_all_dates:)`.
+/// Group overrides on a quiz target non-collaborative groups. Resolve
+/// memberships for the viewer and any active observed students separately.
+pub(super) async fn load_date_groups(
+    pool: &canvas_db::PgPool, account_id: i64, me: Option<i64>, cp: &mut CoursePerms,
+) -> Result<(), Fallback> {
+    if cp.diff_tag_group_ids.is_some() { return Ok(()); }
+    let Some(uid) = me else { return Ok(()) };
+    let chain = canvas_db::page_env_store::account_chain_settings(pool, account_id).await?;
+    if crate::page::env_helpers::account_inherited_bool(&chain, "allow_assign_to_differentiation_tags", false) {
+        cp.diff_tag_group_ids = Some(qdb::user_differentiation_tag_ids(pool, uid).await?);
+        for &student in &cp.observed_active_student_ids {
+            cp.observed_groups.insert(student, qdb::user_differentiation_tag_ids(pool, student).await?);
+        }
+    } else {
+        cp.diff_tag_group_ids = Some(Vec::new());
+    }
+    Ok(())
+}
+
 pub fn resolve_dates_visible_to(
     base: &BaseDates,
     all_ovs: &[&QuizOverrideRow],
@@ -930,23 +944,7 @@ pub fn resolve_dates_visible_to(
         || me.is_none()
         || cp.user_has_been_admin
         || (!cp.user_has_been_student && !cp.user_is_observer);
-    // module overrides only on the every-override path, whose ADHOC student
-    // lists the caller limited to the viewer's visible enrollments
     let module_ovs = all_ovs.iter().any(|o| o.context_module_id.is_some());
-    if module_ovs && (!is_admin || cp.user_is_observer || cp.has_limited_section_visibility) {
-        return Err(Fallback("dates_hash_visible_to with module overrides"));
-    }
-
-    // (a student's Group overrides are differentiation tags: quizzes have no group category)
-    if !is_admin
-        && all_ovs.iter().any(|o| match o.set_type.as_str() {
-            "CourseSection" | "ADHOC" | "Course" | "Noop" => false,
-            "Group" => cp.diff_tag_group_ids.is_none(),
-            _ => true,
-        })
-    {
-        return Err(Fallback("dates_hash_visible_to with group/noop overrides"));
-    }
 
     // Observer with active observed students (not admin): union of each observed student's dates.
     if !include_all_dates && cp.user_is_observer && !cp.user_has_been_admin {
@@ -965,6 +963,7 @@ pub fn resolve_dates_visible_to(
                     ..CoursePerms::default()
                 };
                 stu_cp.observer_loaded = true;
+                stu_cp.diff_tag_group_ids = cp.observed_groups.get(&stu_id).cloned();
                 let dates = resolve_dates_visible_to(
                     base,
                     all_ovs,
@@ -1227,18 +1226,8 @@ pub async fn serialize_quiz_json(
     } else {
         false
     };
-    // `locked_for?`'s module lock, when the caller didn't evaluate it
-    let with_lock;
-    let opts = match me {
-        Some(uid) if opts.module_lock.is_none() && in_module && !cp.read_as_admin => {
-            let (_, lock) =
-                super::module_action::load_with_lock(&call.ctx, course.id, quiz.id, quiz.assignment_id, uid, now, false).await?;
-            with_lock = QuizJsonOpts { module_lock: Some(lock), ..opts.clone() };
-            &with_lock
-        }
-        _ => opts,
-    };
     let mut v = serialize_quiz_json_parts(
+        &call.ctx,
         origin,
         me,
         now,
@@ -1300,6 +1289,7 @@ pub fn set_api_description(v: &mut Value, rendered: String) {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn serialize_quiz_json_parts(
+    ctx: &crate::ctx::Ctx,
     origin: &str,
     me: Option<i64>,
     now: NaiveDateTime,
@@ -1322,6 +1312,17 @@ pub async fn serialize_quiz_json_parts(
 ) -> Result<Value, Fallback> {
 
 
+    // `locked_for?`'s module lock, when the caller didn't evaluate it
+    let with_lock;
+    let opts = match me {
+        Some(uid) if !opts.skip_lock_tests && opts.module_lock.is_none() && in_module && !cp.read_as_admin => {
+            let (_, lock) =
+                super::module_action::load_with_lock(ctx, course.id, quiz.id, quiz.assignment_id, uid, now, false).await?;
+            with_lock = QuizJsonOpts { module_lock: Some(lock), ..opts.clone() };
+            &with_lock
+        }
+        _ => opts,
+    };
     let md = opts.module_dates.as_deref();
     let visible_to_everyone = md.map_or(!quiz.only_visible_to_overrides, |m| m.visible_to_everyone);
     let base_dates = BaseDates {
@@ -1333,6 +1334,14 @@ pub async fn serialize_quiz_json_parts(
     let md_visible: Option<Vec<&QuizOverrideRow>> = md.map(|m| m.visible.iter().collect());
     let md_all: Option<Vec<&QuizOverrideRow>> = md.map(|m| m.all.iter().collect());
     let date_students = md.map_or(override_students, |m| &m.students);
+    let mut group_cp;
+    let cp = if cp.diff_tag_group_ids.is_none() && md_visible.as_deref().unwrap_or(overrides)
+        .iter().any(|o| o.set_type == "Group")
+    {
+        group_cp = cp.clone();
+        load_date_groups(pool, course.account_id, me, &mut group_cp).await?;
+        &group_cp
+    } else { cp };
     let due_dates = if opts.skip_date_overrides {
         Vec::new()
     } else {
@@ -1408,9 +1417,6 @@ pub async fn serialize_quiz_json_parts(
         } else if let Some(lock) = opts.module_lock.clone().flatten().filter(|_| in_module && !cp.read_as_admin) {
             Some(lock)
         } else if in_module && !cp.read_as_admin {
-            if opts.module_lock.is_none() && qdb::quiz_modules_have_locks(pool, course.id, quiz.id, now).await? {
-                return Err(Fallback("quiz locked_for module check"));
-            }
             if !cp.course_is_public && !cp.participate_as_student && !cp.user_is_observer {
                 Some(LockInfo {
                     asset_string: format!("quizzes:quiz_{}", quiz.id),
@@ -1525,8 +1531,7 @@ pub async fn serialize_quiz_json_parts(
         m.insert("unpublishable".into(), Value::Bool(can_unpublish));
     }
     if !opts.skip_lock_tests {
-        locked_json(&mut m, lock_info.as_ref(), "quiz", Some(course.id), origin, now)
-            .map_err(|e| Fallback(e.0))?;
+        insert_lock_fields(&mut m, lock_info.as_ref(), "quiz", Some(course.id), origin, now);
         // `LockedSerializer#lock_explanation` passes `include_js: false`
         if let Some(Value::String(e)) = m.get_mut("lock_explanation") {
             *e = e.replace(
@@ -2432,6 +2437,32 @@ fn yaml_opt_encoded(v: Option<&YamlValue>) -> Option<String> {
     }
 }
 
+/// Quiz#changed_significantly_since? ignores wording changes and rounding
+/// noise. IDs must still match in order, including any question groups.
+pub(super) async fn quiz_changed_since(
+    pool: &canvas_db::PgPool,
+    quiz: &QuizRow,
+    number: i32,
+) -> Result<bool, Fallback> {
+    let raw = qdb::quiz_version_yaml(pool, quiz.id, number).await?.ok_or_else(|| {
+        Fallback::raised("NoMethodError", "undefined method 'model' for nil".into())
+    })?;
+    let old = crate::api::raised::yaml(&raw)?;
+    let points = yaml_opt_f64(old.get("points_possible"));
+    if points.is_some() != quiz.points_possible.is_some()
+        || (points.unwrap_or_default() - quiz.points_possible.unwrap_or_default()).abs() > 0.0001
+    {
+        return Ok(true);
+    }
+    let before = decode_yaml_json(yaml_opt_encoded(old.get("quiz_data")).as_deref())?;
+    let after = decode_yaml_json(quiz.quiz_data.as_deref())?;
+    let ids = |data: Option<Value>| {
+        data.as_ref().and_then(Value::as_array).into_iter().flatten()
+            .map(|q| q.get("id").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>()
+    };
+    Ok(ids(before) != ids(after))
+}
+
 /// Parse a `versions.yaml` snapshot of a `Quizzes::QuizSubmission` into a `QuizSubmissionRow`.
 fn parse_version_quiz_submission(
     base: &QuizSubmissionRow,
@@ -2735,7 +2766,7 @@ pub fn time_with_zone_in(zone: &crate::routes::calendar::tz::CalTz, dt: NaiveDat
 }
 
 /// `Quizzes::Quiz#destroy`'s `ContentTag.delete_for(self)`, checked before
-/// any write: the quiz's active module items, each destroyed like
+/// any write: both sides of the quiz's tags, each destroyed like
 /// `ContentTag#destroy` (`destroy_tag_db`).
 pub(super) struct QuizTagsDestroy {
     course: canvas_db::modules_rows::CourseRow,
@@ -2744,25 +2775,23 @@ pub(super) struct QuizTagsDestroy {
 
 impl QuizTagsDestroy {
     pub(super) async fn plan(call: &Call, course_id: i64, quiz_id: i64) -> Result<QuizTagsDestroy, Fallback> {
+        Self::plan_for(call, course_id, "Quizzes::Quiz", quiz_id).await
+    }
+
+    async fn plan_for(call: &Call, course_id: i64, kind: &str, id: i64) -> Result<Self, Fallback> {
         use canvas_db::modules_rows as mdb;
         let pool = call.ctx.app.db.default_pool();
-        let rows = canvas_db::quizzes_store::quiz_delete_for_tags(pool, quiz_id).await?;
-        // a deleted tag's destroy reruns its `after_save`s without an update;
-        // a tag whose context is the quiz isn't a module item
-        if rows.iter().any(|(_, ctx_side, ws, tt)| *ctx_side || ws == "deleted" || tt.as_deref() != Some("context_module")) {
-            return Err(Fallback("quiz destroy tags besides active module items"));
-        }
+        let ids = qdb::quiz_delete_for_tags(pool, kind, id).await?;
         let course = mdb::find_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
-        let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
-        let mut tags = mdb::content_tags_by_ids(pool, &ids).await?;
-        tags.sort_by_key(|t| t.id);
+        let rows = mdb::content_tags_by_ids(pool, &ids).await?;
+        let tags: Vec<_> = ids.iter().filter_map(|id| rows.iter().find(|t| t.id == *id).cloned()).collect();
         if !ids.is_empty() {
             if crate::routes::modules::deletes_need_rails(pool, &course, &ids).await? {
                 return Err(Fallback("content_tag destroy paced assignment overrides"));
             }
             let cm_ids: Vec<i64> = tags.iter().filter_map(|t| t.context_module_id).collect();
             let mods = mdb::context_modules_by_ids(pool, &cm_ids).await?;
-            for t in &tags {
+            for t in tags.iter().filter(|t| t.context_module_id.is_some()) {
                 let cm = t.context_module_id.and_then(|id| mods.iter().find(|m| m.id == id)).ok_or(Fallback::NOT_FOUND)?;
                 mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
                     .map_err(crate::api::raised::stored_yaml)?;
@@ -2774,7 +2803,20 @@ impl QuizTagsDestroy {
     pub(super) async fn run(&self, call: &Call, now: NaiveDateTime) -> Result<(), Fallback> {
         let me = call.ctx.login.as_ref().map(|l| l.user.id);
         for (i, tag) in self.tags.iter().enumerate() {
-            let cm_id = tag.context_module_id.ok_or(Fallback::AFTER_WRITE)?;
+            let Some(cm_id) = tag.context_module_id else {
+                if tag.workflow_state != "deleted" {
+                    let pool = call.ctx.app.db.default_pool();
+                    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+                    canvas_db::modules_rows::soft_delete_content_tag(&mut conn, tag.id, now)
+                        .await.map_err(Fallback::after_write)?;
+                    drop(conn);
+                    if tag.tag_type.as_deref() == Some("learning_outcome") && tag.context_type == "Course" {
+                        canvas_db::assignments_store::touch_course(pool, tag.context_id, now)
+                            .await.map_err(Fallback::after_write)?;
+                    }
+                }
+                continue;
+            };
             crate::routes::modules::destroy_tag_db(call, &self.course, cm_id, tag, me, now)
                 .await
                 .map_err(|f| if i == 0 { f } else { Fallback::after_write(f) })?;
@@ -2783,21 +2825,36 @@ impl QuizTagsDestroy {
     }
 }
 
-/// `assignment.destroy` from `Quizzes::Quiz#destroy`, checked before any
-/// write: links besides the quiz (`each_submission_type`, `ContentTag.delete_for`)
-/// and an active grading rubric association still go to Rails.
-pub(super) async fn guard_quiz_assignment_destroy(pool: &canvas_db::PgPool, aid: i64, quiz_id: i64) -> Result<(), Fallback> {
-    use canvas_db::assignments_store as adb;
-    if adb::assignment_has_links_besides_quiz(pool, aid, quiz_id).await?
-        || adb::assignment_grading_rubric_association_active(pool, aid).await?
-    {
-        return Err(Fallback("quiz destroy assignment links or rubric association"));
+pub(super) struct AssignmentDestroy {
+    id: i64,
+    group: Option<i64>,
+    tags: QuizTagsDestroy,
+    rubric: Option<crate::routes::outcomes_rubrics::rubrics_writes::AssociationDestroy>,
+}
+
+/// Assignment#destroy calls the rubric and module callbacks after the quiz
+/// has been saved. Check their prerequisites before deleting either record.
+pub(super) async fn plan_assignment_destroy(
+    call: &Call, course: i64, quiz_id: i64, assignment: Option<(i64, Option<i64>)>,
+) -> Result<Option<AssignmentDestroy>, Fallback> {
+    use canvas_db::outcomes_rubrics_writes as writes;
+    use crate::routes::outcomes_rubrics::rubrics_writes::AssociationDestroy;
+    let Some((id, group)) = assignment else {return Ok(None)};
+    let pool = call.ctx.app.db.default_pool();
+    if canvas_db::assignments_store::assignment_has_other_links(pool, id, quiz_id, false).await? {
+        return Err(Fallback("quiz assignment owns other submission types"));
     }
-    // its version yaml, before the quiz's save writes anything
-    canvas_db::assignment_versions::load_attrs(pool, aid)
-        .await
-        .map_err(|_| Fallback("assignment destroy version yaml"))?;
-    Ok(())
+    let tags = QuizTagsDestroy::plan_for(call,course,"Assignment",id).await?;
+    let mut rubric = None;
+    if let Some(link) = canvas_db::rubric_assessments_extra::assignment_grading_rubric_association(pool,id)
+        .await?.filter(|r| r.workflow_state == "active") {
+        let assoc = writes::find_rubric_association_in_context(pool,&link.context_type,link.context_id,link.id)
+            .await?.ok_or(Fallback::NOT_FOUND)?;
+        let row = writes::find_rubric_full(pool,assoc.rubric_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        rubric = Some(AssociationDestroy::prepare(pool,&assoc,&row).await?);
+    }
+    canvas_db::assignment_versions::load_attrs(pool, id).await?;
+    Ok(Some(AssignmentDestroy { id, group, tags, rubric }))
 }
 
 /// `Quizzes::Quiz#destroy`'s `assignment.destroy`, after the quiz's save.
@@ -2807,12 +2864,16 @@ pub(super) async fn destroy_quiz_assignment(
     call: &Call,
     course_id: i64,
     root_account_id: i64,
-    aid: i64,
-    group_id: Option<i64>,
+    plan: AssignmentDestroy,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     use canvas_db::assignments_store as adb;
     let pool = call.ctx.app.db.default_pool();
+    let AssignmentDestroy { id: aid, group: group_id, tags, rubric } = plan;
+    tags.run(call,now).await.map_err(Fallback::after_write)?;
+    if let Some(rubric) = rubric {
+        rubric.apply(call,root_account_id).await.map_err(Fallback::after_write)?;
+    }
     adb::destroy_assignment_conditional_release(pool, aid, now).await.map_err(Fallback::after_write)?;
     adb::destroy_assignment_extra_cascades(pool, aid, now).await.map_err(Fallback::after_write)?;
     crate::routes::assignments::api_crud::destroy_assignment_saves(
@@ -2828,6 +2889,233 @@ pub(super) async fn destroy_quiz_assignment(
     .map_err(Fallback::after_write)?;
     if call.ctx.app.test_mode && adb::course_has_student_enrollments(pool, course_id).await.map_err(Fallback::after_write)? {
         canvas_db::score_statistics::update(pool, course_id, now).await.map_err(Fallback::after_write)?;
+    }
+    Ok(())
+}
+
+
+/// Quiz#check_if_submissions_need_review compares the published quiz with
+/// each distinct completed attempt version, once per version.
+pub(super) async fn review_after_publish(
+    pool: &canvas_db::PgPool, course_id: i64, quiz_id: i64, now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else { return Ok(()) };
+    if quiz.is_survey() { return Ok(()); }
+    let current = qdb::version_number(pool, "Quizzes::Quiz", quiz_id).await?;
+    let mut changed = Vec::new();
+    for version in qdb::completed_attempt_versions(pool, quiz_id, current).await? {
+        if quiz_changed_since(pool, &quiz, version).await? { changed.push(version); }
+    }
+    if !changed.is_empty() {
+        qdb::mark_quiz_attempts_pending_review(pool, quiz_id, &changed, now).await?;
+    }
+    Ok(())
+}
+
+/// Quiz#build_assignment and the ungraded branch of Quiz#update_assignment.
+/// The controllers have already validated the incoming quiz and snapshotted
+/// its old assignment id. A new assignment must exist before saving the quiz,
+/// but its students' submissions must see the final quiz dates and points.
+pub(super) enum AssignmentChange {
+    Unchanged,
+    Add(i64, crate::routes::assignments::NewAssignmentSave, bool),
+    Remove(i64),
+}
+
+impl AssignmentChange {
+    pub(super) async fn prepare(
+        call: &Call, course: &Course, quiz: &mut QuizRow, graded: bool, now: NaiveDateTime,
+    ) -> Result<Self, Fallback> {
+        let pool = call.ctx.app.db.default_pool();
+        if graded == quiz.assignment_id.is_some() || quiz.is_deleted() {
+            return Ok(Self::Unchanged);
+        }
+        if let Some(id) = quiz.assignment_id {
+            quiz.assignment_id = None;
+            quiz.last_assignment_id = Some(id);
+            return Ok(Self::Remove(id));
+        }
+        let save = crate::routes::assignments::NewAssignmentSave::plan(
+            call, course.id, "quiz assignment creation with late policy",
+        ).await?;
+        let group = match quiz.assignment_group_id {
+            Some(id) => id,
+            None => qdb::ensure_default_assignment_group_id(pool, course.id, course.root_account_id).await?,
+        };
+        let id = qdb::insert_quiz_linked_assignment(
+            pool, course.id, course.root_account_id, group,
+            quiz.title.as_deref().unwrap_or_default(), None, quiz.due_at, None, None, None,
+            if quiz.is_published() { "published" } else { "unpublished" },
+            quiz.only_visible_to_overrides, None, now,
+        ).await?;
+        quiz.assignment_id = Some(id);
+        quiz.assignment_group_id = Some(group);
+        Ok(Self::Add(id, save, quiz.is_published()))
+    }
+
+    pub(super) async fn refresh_students(&self, call: &Call, course: &Course, now: NaiveDateTime) -> Result<(), Fallback> {
+        let Self::Add(id, save, published) = self else { return Ok(()); };
+        save.after_create_with_state(
+            &call.ctx.app, course.id, course.root_account_id, *id,
+            call.ctx.login.as_ref().map(|l| l.user.id), "rust:quizzes#update", now, *published,
+        ).await
+    }
+
+    pub(super) fn version_order(&self) -> &'static [&'static str] {
+        match self {
+            Self::Unchanged => &[],
+            Self::Add(..) => &[
+                "context_id", "points_possible", "quiz_type", "title", "workflow_state", "ip_filter",
+                "time_limit", "hide_results", "show_correct_answers_at", "hide_correct_answers_at",
+                "context_type", "description", "assignment_id", "cant_go_back",
+                "show_correct_answers_last_attempt", "require_lockdown_browser_for_results",
+                "assignment_group_id", "question_count", "due_at", "lock_at", "unlock_at",
+            ],
+            Self::Remove(_) => &[
+                "context_id", "only_visible_to_overrides", "due_at", "points_possible", "quiz_type",
+                "title", "workflow_state", "ip_filter", "time_limit", "hide_results",
+                "show_correct_answers_at", "hide_correct_answers_at", "context_type", "description",
+                "cant_go_back", "show_correct_answers_last_attempt", "assignment_id", "last_assignment_id",
+                "require_lockdown_browser_for_results", "question_count", "lock_at", "unlock_at",
+            ],
+        }
+    }
+
+    // Quiz#update_assignment saves existing attempts before versioning the
+    // quiz and relinking its overrides. Both the version IDs and dates depend
+    // on that order.
+    pub(super) async fn update_assignment(
+        &self, call: &Call, course: &Course, quiz_id: i64, title: Option<&str>, now: NaiveDateTime,
+    ) -> Result<(), Fallback> {
+        use crate::routes::assignments::{self, RecomputeFrom, recompute_student_scores};
+        let pool = call.ctx.app.db.default_pool();
+        canvas_db::assignments_store::touch_course(pool, course.id, now).await?;
+        if let Some(title) = title {
+            let modules = canvas_db::modules_rows::sync_content_tags_title(pool, "Quizzes::Quiz", quiz_id, title, now).await?;
+            canvas_db::modules_rows::touch_context_modules(pool, &modules, now).await?;
+        }
+        match *self {
+            Self::Unchanged => Ok(()),
+            Self::Add(id, ..) => {
+                update_linked_submissions(call, course, quiz_id, id, false, now).await?;
+                if qdb::find_course_quiz(pool, course.id, quiz_id).await?.is_some_and(|q| q.points_possible.is_some()) {
+                    assignments::sync_new_quiz_points(call, course.id, id, now).await?;
+                }
+                Ok(())
+            },
+            Self::Remove(id) => {
+                let pool = call.ctx.app.db.default_pool();
+                if qdb::assignment_is_online_quiz(pool, id).await? {
+                    qdb::soft_delete_assignment(pool, id, now).await?;
+                }
+                recompute_student_scores(call.ctx.app.test_mode, pool, course.id, RecomputeFrom::AfterSave, now).await?;
+                update_linked_submissions(call, course, quiz_id, id, true, now).await?;
+                canvas_db::assignments_store::destroy_assignment_content_tags(pool, id, now).await?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) async fn finish(
+        &self, call: &Call, course: &Course, quiz_id: i64, now: NaiveDateTime,
+    ) -> Result<(), Fallback> {
+        let assignment = match self {
+            Self::Unchanged => return Ok(()),
+            Self::Add(id, ..) => Some(*id),
+            Self::Remove(_) => None,
+        };
+        finish_assignment_link(call.ctx.app.db.default_pool(), course.id, quiz_id, assignment, now).await
+    }
+}
+
+/// The two Quiz#after_save callbacks that follow a change to assignment_id.
+/// Run after the quiz has a version, so overrides reference that version.
+pub(crate) async fn finish_assignment_link(
+    pool: &canvas_db::PgPool, course_id: i64, quiz_id: i64, assignment: Option<i64>, now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::assignment_versions as av;
+    use crate::routes::{assignments, modules};
+    let tags = qdb::quiz_module_tags(pool, quiz_id, None).await?;
+    if !tags.is_empty() {
+        let course = canvas_db::modules_rows::find_course(pool, course_id).await?.ok_or(Fallback::AFTER_WRITE)?;
+        let saved = tags.into_iter().map(|(id, _)| modules::SavedTag {
+            id, deleted: false, position_changed: false,
+        }).collect::<Vec<_>>();
+        modules::after_tag_saves(pool, &course, &saved, now).await?;
+    }
+    let ids = qdb::linked_override_ids(pool, quiz_id, assignment).await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut before = Vec::with_capacity(ids.len());
+    for id in ids {
+        before.push(av::load_override_attrs(pool, id).await.map_err(Fallback::after_write)?);
+    }
+    let quiz_version = av::max_version_number(pool, "Quizzes::Quiz", quiz_id).await?;
+    let assignment_version = match assignment {
+        Some(id) => Some(av::max_version_number(pool, "Assignment", id).await?),
+        None => None,
+    };
+    qdb::link_quiz_overrides(pool, quiz_id, assignment, quiz_version, assignment_version, now).await?;
+    let zone = crate::routes::calendar::tz::CalTz::utc();
+    let lead = &["quiz_id", "assignment_version", "assignment_id", "quiz_version", "workflow_state"];
+    for old in before {
+        assignments::version_override(pool, old.id, Some((&old, lead)), &zone, &[], now).await?;
+    }
+    if let Some(id) = assignment {
+        canvas_db::assignments_store::touch_assignment(pool, id, now).await?;
+    }
+    Ok(())
+}
+
+async fn update_linked_submissions(
+    call: &Call, course: &Course, quiz_id: i64, assignment_id: i64, remove: bool, now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions};
+    let pool = call.ctx.app.db.default_pool();
+    if !call.ctx.app.test_mode {
+        let mut opts = RubyOptions::default();
+        let method = if remove {
+            opts.priority = canvas_jobs::queue::priority::HIGH;
+            "destroy_related_submissions"
+        } else {
+            "update_existing_submissions"
+        };
+        let job = PerformableMethod::on_record("Quizzes::Quiz", quiz_id, method);
+        let mut conn = pool.acquire().await?;
+        canvas_jobs::ruby::enqueue(&mut conn, &RubyJob::PerformableMethod(job), &opts, now)
+            .await.map_err(Fallback::after_write)?;
+    } else if remove {
+        use canvas_db::submissions_rows as sdb;
+        let manual = canvas_db::assignments_store::assignment_post_manually(pool, course.id, assignment_id).await?;
+        let affected = qdb::destroy_related_submissions(pool, quiz_id, assignment_id, now).await?;
+        for (id, user, posted, destroyed) in affected {
+            if !destroyed {
+                sdb::refresh_submission_comments_count(pool, id).await?;
+            }
+            let unread = !destroyed && sdb::submission_has_unread_comments(pool, id, user).await?;
+            sdb::participate_submission(
+                pool, id, course.id, user, course.root_account_id, "comment",
+                if unread { "unread" } else { "read" }, !manual || posted, now,
+            ).await?;
+        }
+    } else {
+        let quiz = qdb::find_course_quiz(pool, course.id, quiz_id).await?.ok_or(Fallback::AFTER_WRITE)?;
+        for row in qdb::submissions_to_relink(pool, quiz_id).await? {
+            let Some(user) = row.user_id else { continue };
+            let new_link = row.submission_id.is_none().then_some(row.id);
+            if matches!(row.workflow_state.as_str(), "complete" | "pending_review") {
+                super::submit::save_assignment_grade(&call.ctx, course, &quiz, row, false, now).await?;
+            } else if row.submission_id.is_none() {
+                let sub = canvas_db::submissions_grading::find_or_create_submission_full(
+                    pool, course.id, assignment_id, user, course.root_account_id, now,
+                ).await?;
+                qdb::set_quiz_submission_submission_id(pool, row.id, sub.id).await?;
+            }
+            if let Some(id) = new_link {
+                qdb::touch_linked_quiz_submission(pool, id, now).await?;
+            }
+        }
     }
     Ok(())
 }

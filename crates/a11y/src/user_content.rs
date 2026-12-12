@@ -1031,6 +1031,241 @@ fn apply_user_content_attributes(frag: &mut Frag, sign: Option<&dyn Fn(&str) -> 
     Ok(())
 }
 
+/// Legacy quiz images use Ritex when MathMan is off. Parse arithmetic and
+/// common TeX commands into the same MathML elements. For an unknown
+/// command, preserve the original accessible image instead of emitting a
+/// partial expression. Only numbers, letters and known symbols reach HTML.
+struct Equation<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Equation<'a> {
+    fn mathml(input: &'a str) -> Option<String> {
+        let mut parser = Self { rest: input };
+        let math = parser.sequence(0)?;
+        (parser.rest.is_empty() && !math.is_empty()).then_some(math)
+    }
+
+    fn peek(&mut self) -> Option<char> {
+        self.rest = self.rest.trim_start();
+        self.rest.chars().next()
+    }
+
+    fn sequence(&mut self, depth: usize) -> Option<String> {
+        let mut result = String::new();
+        while let Some(c) = self.peek() {
+            if c == '}' {
+                break;
+            }
+            let base = self.atom(depth, result.is_empty())?;
+            let mut sub = None;
+            let mut sup = None;
+            while let Some(op @ ('^' | '_')) = self.peek() {
+                self.rest = &self.rest[1..];
+                let slot = if op == '_' { &mut sub } else { &mut sup };
+                if slot.replace(self.atom(depth, false)?).is_some() {
+                    return None;
+                }
+            }
+            match (sub, sup) {
+                (Some(s), Some(t)) => result.push_str(&format!("<msubsup>{base}{s}{t}</msubsup>")),
+                (Some(s), _) => result.push_str(&format!("<msub>{base}{s}</msub>")),
+                (_, Some(t)) => result.push_str(&format!("<msup>{base}{t}</msup>")),
+                _ => result.push_str(&base),
+            }
+        }
+        Some(result)
+    }
+
+    fn atom(&mut self, depth: usize, first: bool) -> Option<String> {
+        if depth > 32 {
+            return None;
+        }
+        let c = self.peek()?;
+        let input = self.rest;
+        self.rest = &input[c.len_utf8()..];
+        Some(match c {
+            '{' => {
+                let row = self.sequence(depth + 1)?;
+                self.rest = self.rest.strip_prefix('}')?;
+                format!("<mrow>{row}</mrow>")
+            }
+            '0'..='9' => {
+                let digits = input.bytes().take_while(u8::is_ascii_digit).count();
+                let (n, tail) = input.split_at(digits);
+                self.rest = tail;
+                format!("<mn>{n}</mn>")
+            }
+            'a'..='z' | 'A'..='Z' => format!("<mi>{c}</mi>"),
+            '(' | ')' | '[' | ']' => format!(r#"<mo stretchy="false">{c}</mo>"#),
+            '+' | '=' | '/' | '*' | '.' | ',' | '!' => format!("<mo>{c}</mo>"),
+            '-' if first => r#"<mo lspace="verythinmathspace" rspace="0em">−</mo>"#.into(),
+            '-' => "<mo>−</mo>".into(),
+            '\\' => {
+                let n = self.rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+                let (name, tail) = self.rest.split_at(n);
+                self.rest = tail;
+                match name {
+                    "frac" => {
+                        let top = self.atom(depth + 1, true)?;
+                        let bottom = self.atom(depth + 1, true)?;
+                        format!("<mfrac>{top}{bottom}</mfrac>")
+                    }
+                    "sqrt" => format!("<msqrt>{}</msqrt>", self.atom(depth + 1, true)?),
+                    "sin" | "cos" | "tan" | "log" | "ln" | "exp" => format!("<mi>{name}</mi>"),
+                    "alpha" | "beta" | "gamma" | "delta" | "epsilon" | "eta" | "theta" | "lambda"
+                    | "mu" | "pi" | "rho" | "sigma" | "tau" | "phi" | "omega" =>
+                        format!("<mi>&{name};</mi>"),
+                    "times" | "div" | "leq" | "geq" | "le" | "ge" | "pm" | "ne" | "approx" =>
+                        format!("<mo>&{name};</mo>"),
+                    "cdot" => "<mo>⋅</mo>".into(),
+                    "infty" => "<mn>∞</mn>".into(),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+pub fn quiz_equation_accessibility(html: &str) -> Result<String, Unsupported> {
+    if !html.contains("equation_image") {
+        return Ok(html.to_owned());
+    }
+    let mut frag = Frag::parse(html)?;
+    for p in 0..frag.nodes.len() {
+        for i in (0..frag.nodes[p].children.len()).rev() {
+            let id = frag.nodes[p].children[i];
+            let FKind::Element { name, attrs, .. } = &frag.nodes[id].kind else { continue };
+            if name != "img" || !has_class(attrs, "equation_image") {
+                continue;
+            }
+            let Some(math) = get_attr(attrs, "data-equation-content")
+                .or_else(|| get_attr(attrs, "alt")).and_then(Equation::mathml) else { continue };
+            let mut spoken = Frag::parse(&format!(
+                r#"<span class="hidden-readable"><math xmlns="http://www.w3.org/1998/Math/MathML" display="inline">{math}</math></span>"#
+            ))?;
+            let offset = frag.nodes.len();
+            let root = spoken.nodes[spoken.root].children[0];
+            for node in &mut spoken.nodes {
+                for child in &mut node.children { *child += offset; }
+            }
+            frag.nodes.append(&mut spoken.nodes);
+            frag.nodes[p].children.insert(i + 1, root + offset);
+        }
+    }
+    Ok(frag.to_html())
+}
+
+/// QuizMathDataFixup#fixup_html. Canvas removes MathJax's generated spans
+/// and rebuilds the equation image from the original, readable TeX.
+pub fn quiz_math(html: &str) -> Result<String, Unsupported> {
+    let mut frag = Frag::parse(html)?;
+    let nodes = descendants(&frag, frag.root);
+    if let [id] = nodes.as_slice()
+        && let FKind::Text(text) = &frag.nodes[*id].kind
+    {
+        // The plain-text branch rescues the question if the conversion
+        // returned a String (which has no Nokogiri #search method).
+        if text.contains("equation_images/") || (text.contains("\\(") && text.contains("\\)")) {
+            return Err(Unsupported("plain-text equation"));
+        }
+        return Ok(frag.to_html());
+    }
+    let mut latex = Vec::new();
+    let mut generated = Vec::new();
+    let mut readable = Vec::new();
+    let mut mathml = None;
+    for id in nodes {
+        if let FKind::Element { name, attrs, .. } = &frag.nodes[id].kind {
+            if has_class(attrs, "math_equation_latex") { latex.push(id); }
+            if get_attr(attrs, "class").is_some_and(|c| c.starts_with("MathJax")) {
+                generated.push(id);
+                if mathml.is_none() { mathml = get_attr(attrs, "data-mathml").map(str::to_owned); }
+            }
+            if get_attr(attrs, "id").is_some_and(|s| s.starts_with("MathJax"))
+                || (name == "span" && has_class(attrs, "hidden-readable"))
+            {
+                readable.push(id);
+            }
+        }
+    }
+    if !latex.is_empty() {
+        for node in &mut frag.nodes {
+            node.children.retain(|child| !generated.contains(child));
+        }
+    }
+    for id in latex {
+        let code: String = descendants(&frag, id).into_iter().filter_map(|i| match &frag.nodes[i].kind {
+            FKind::Text(text) => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        if code.is_empty() {
+            if let Some(mml) = mathml.take() {
+                // Parse MathML as a fragment before serializing it.
+                let mut replacement = Frag::parse(&format!(
+                    "<span class='math_equation_mml'><math xmlns='http://www.w3.org/1998/Math/MathML'>{mml}</math></span>"
+                ))?;
+                let offset = frag.nodes.len();
+                let root = replacement.nodes[replacement.root].children[0];
+                for node in &mut replacement.nodes {
+                    for child in &mut node.children { *child += offset; }
+                }
+                frag.nodes.append(&mut replacement.nodes);
+                frag.nodes.swap(id, root + offset);
+            }
+            continue;
+        }
+        if !code.starts_with("$$") && !code.contains(['\\', '+', '-', '^', '=', '<', '>'])
+            && !(code.contains('{') && code.contains('}'))
+        {
+            if let FKind::Element { attrs, .. } = &mut frag.nodes[id].kind {
+                let class = get_attr(attrs, "class").unwrap_or("").replacen("math_equation_latex", "", 1);
+                set_attr(attrs, "class", class.trim().to_owned());
+            }
+            continue;
+        }
+        let code = code.strip_prefix("\\(").unwrap_or(&code);
+        let code = code.strip_suffix("\\)").unwrap_or(code);
+        let mut escaped = String::new();
+        for b in code.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.!~*'();/?:@&=+$,[]".contains(&b) {
+                escaped.push(b as char);
+            } else {
+                escaped.push_str(&format!("%25{b:02X}"));
+            }
+        }
+        frag.nodes[id] = FNode {
+            kind: FKind::Element {
+                name: "img".into(), html: true,
+                attrs: vec![
+                    ("class".into(), "equation_image".into()),
+                    ("src".into(), format!("/equation_images/{escaped}")),
+                    ("alt".into(), format!("LaTeX: {code}")),
+                    ("title".into(), code.to_owned()),
+                    ("data-equation-content".into(), code.to_owned()),
+                ],
+            },
+            children: vec![],
+        };
+    }
+    for node in &mut frag.nodes {
+        node.children.retain(|child| !readable.contains(child));
+    }
+    let keep = descendants(&frag, frag.root).into_iter().any(|i| match &frag.nodes[i].kind {
+        FKind::Text(text) => !text.is_empty(),
+        FKind::Element { name, attrs, .. } => name == "img" && has_class(attrs, "equation_image"),
+        _ => false,
+    });
+    Ok(if keep { frag.to_html() } else { html.to_owned() })
+}
+
+#[test]
+fn restores_quiz_equation() {
+    let input = r#"<p><span class="MathJax">junk</span><span class="math_equation_latex">\(x + y\)</span><span class="hidden-readable">spoken</span></p>"#;
+    assert_eq!(quiz_math(input).unwrap(), r#"<p><img class="equation_image" src="/equation_images/x%2520+%2520y" alt="LaTeX: x + y" title="x + y" data-equation-content="x + y"></p>"#);
+}
+
 fn descendants(frag: &Frag, idx: usize) -> Vec<usize> {
     let mut out = Vec::new();
     let mut stack: Vec<usize> = frag.nodes[idx].children.iter().rev().copied().collect();
@@ -1754,9 +1989,59 @@ where
     frag.to_html()
 }
 
+/// QuizzesHelper#multiple_dropdowns_question. Read select names in document
+/// order. Taking a quiz uses the name, while graded answers use the index.
+pub fn quiz_dropdowns(
+    html: &str,
+    editable: bool,
+    mut answer: impl FnMut(&str) -> String,
+) -> String {
+    let mut frag = parse_fragment_lenient(html);
+    let mut stack = vec![frag.root];
+    while let Some(id) = stack.pop() {
+        stack.extend(frag.nodes[id].children.iter().rev().copied());
+        let FKind::Element { attrs, .. } = &mut frag.nodes[id].kind else { continue };
+        if !has_class(attrs, "question_input") {
+            continue;
+        }
+        let value = answer(get_attr(attrs, "name").unwrap_or_default());
+        set_attr(attrs, "aria-label", "Multiple dropdowns, read surrounding text".into());
+        let mut options = frag.nodes[id].children.clone();
+        options.reverse();
+        while let Some(opt) = options.pop() {
+            options.extend(frag.nodes[opt].children.iter().rev().copied());
+            let FKind::Element { name, attrs, .. } = &mut frag.nodes[opt].kind else { continue };
+            if name != "option" || get_attr(attrs, "value") != Some(value.as_str()) {
+                continue;
+            }
+            if editable {
+                set_attr(attrs, "selected", "selected".into());
+            } else {
+                frag.nodes[id].kind = FKind::Element { name: "span".into(), attrs: vec![], html: true };
+                frag.nodes[id].children = frag.nodes[opt].children.clone();
+            }
+            break;
+        }
+    }
+    frag.to_html()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropdown_values_are_data_and_results_keep_option_entities() {
+        let html = r#"<select class="question_input" name="first"><option value=""></option><option value="a'b">A &amp; B</option></select>"#;
+        let taken = quiz_dropdowns(html, true, |name| {
+            assert_eq!(name, "first");
+            "a'b".into()
+        });
+        assert!(taken.contains(r#"value="a'b" selected="selected""#));
+        assert!(taken.contains(r#"aria-label="Multiple dropdowns, read surrounding text""#));
+        assert_eq!(quiz_dropdowns(html, false, |_| "a'b".into()), "<span>A &amp; B</span>");
+        assert_eq!(quiz_dropdowns(html, false, |_| String::new()), "<span></span>");
+    }
 
     #[test]
     fn attribute_values_match_nokogiri_search() {

@@ -34,12 +34,13 @@ pub async fn create_web(
     Path((course_id, quiz_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let uri = req.uri().clone();
     let lang = accept_language(&req);
     let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
     let xhr = crate::routes::inbox::is_xhr(&req);
     let headers = req.headers().clone();
     api::serve(app, req, move |call| async move {
-        let res = create_action(call, headers, course_id, quiz_id, lang, remote_ip).await?;
+        let res = create_action(call, headers, course_id, quiz_id, lang, remote_ip, uri).await?;
         Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
     })
     .await
@@ -130,6 +131,7 @@ async fn create_action(
     raw_quiz_id: String,
     lang: Option<String>,
     remote_ip: Option<std::net::IpAddr>,
+    uri: axum::http::Uri,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let course = match find_course(&call, &raw_course_id).await? {
@@ -147,21 +149,18 @@ async fn create_action(
     };
     let key = &call.ctx.app.cookie_key;
     let mut sess = SessionHash::from_headers(key, &headers, call.ctx.clock.now().timestamp());
-    if sess.get("lockdown_browser_popup").is_some() {
-        return Err(Fallback("quiz submit lockdown browser popup"));
-    }
+    let popup = matches!(sess.get("lockdown_browser_popup"), Some(v) if !matches!(v, SessionVal::Nil | SessionVal::Bool(false)));
     if quiz.access_code.as_deref().is_some_and(|c| !c.is_empty()) {
         // write-safety: the session, not the database
         super::common::delete_session_access_code(&mut sess, quiz.id);
     }
     let mut quiz_url = format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id);
 
-    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
-        return Err(Fallback("quiz submit anonymous"));
-    };
+    let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+    let me = viewer.unwrap_or_default();
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let mut cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
-    load_observer_context(pool, course.id, Some(me), &mut cp).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, viewer).await?;
+    load_observer_context(pool, course.id, viewer, &mut cp).await?;
     let now = call.ctx.clock.now_naive();
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
@@ -170,8 +169,8 @@ async fn create_action(
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
-    let visible = quiz_visible_to_user(pool, &quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, now).await?;
+    let visible = quiz_visible_to_user(pool, &quiz, &cp, viewer, &q_ovs, &ov_students, &student_secs).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, viewer, visible, has_gp, now).await?;
 
     // `is_previewing?` decides `previewing_params` on every redirect below
     let previewing = call.params.get("preview").is_some() && rights.preview;
@@ -181,14 +180,21 @@ async fn create_action(
     if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         let ip = super::common::quiz_client_ip(&call, &headers, remote_ip).await?;
         if super::common::ip_denied(quiz.ip_filter.as_deref(), ip)? {
+            if popup {
+                return close_popup(call, headers, uri, sess, course.id, quiz.id, true).await;
+            }
             return redirect_with_flash(&call, sess, &quiz_url, &[("error", PROTECTED), ("notice", SUBMITTED)]);
         }
     }
     if !rights.submit {
+        if popup {
+            return close_popup(call, headers, uri, sess, course.id, quiz.id, false).await;
+        }
         return redirect_with_flash(&call, sess, &quiz_url, &[("notice", SUBMITTED)]);
     }
 
-    let found = if previewing {
+    let temporary = previewing || viewer.is_none();
+    let found = if temporary {
         match super::common::temporary_user_code(&sess) {
             Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, &code).await?,
             None => None,
@@ -196,13 +202,35 @@ async fn create_action(
     } else {
         qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?
     };
-    let Some(qs) = found else {
-        return Err(Fallback("quiz submit generate_submission"));
+    let generated = found.is_none();
+    let qs = if let Some(qs) = found {
+        qs
+    } else {
+        let code = super::common::temporary_user_code(&sess);
+        let id = if previewing {
+            let code = code.unwrap_or_else(|| format!("user_{me}"));
+            super::take_page::start_preview_attempt(&call, &course, &quiz, me, &code).await?
+        } else {
+            let (_, _, lock_at) = super::take_page::effective_dates_for_user(
+                &quiz, &q_ovs, &ov_students, &student_secs, me,
+            );
+            let in_paced = qdb::course_enable_paces(pool, course.id).await?;
+            let questions = super::take_page::build_submission_questions(&call, &quiz).await?;
+            // SubmissionManager keys a non-User on user.to_s (nil.to_s is "").
+            let guest = viewer.is_none().then(|| code.unwrap_or_default());
+            let prior = if guest.as_deref() == Some("") {
+                qdb::find_preview_quiz_submission(pool, quiz.id, "").await?
+            } else { None };
+            super::take_page::start_attempt(
+                &call, &course, &quiz, viewer, guest.as_deref(),
+                call.params.get("preview").map(|_| false), prior.as_ref(), questions, lock_at, in_paced,
+            ).await?
+        };
+        qdb::find_quiz_submission(pool, Some(quiz.id), id, false).await
+            .map_err(Fallback::after_write)?
+            .ok_or_else(|| Fallback::after_write("missing generated quiz submission"))?
     };
-    if qs.is_settings_only() || (qs.is_preview() && !previewing) {
-        return Err(Fallback("quiz submit preview or settings_only submission"));
-    }
-    let token_ok = previewing
+    let token_ok = temporary
         || match qs.validation_token.as_deref() {
             None | Some("") => true,
             Some(t) => call.params.get("validation_token") == Some(t),
@@ -219,6 +247,57 @@ async fn create_action(
         );
     }
 
+    let result = record_turn_in(&call, &course, &quiz, qs, generated, raw_course_id, raw_quiz_id, now).await;
+    if generated { result.map_err(Fallback::after_write)?; } else { result?; }
+    if popup {
+        return close_popup(call, headers, uri, sess, course.id, quiz.id, false).await.map_err(Fallback::after_write);
+    }
+    redirect_with_flash(&call, sess, &quiz_url, &[("notice", SUBMITTED)]).map_err(Fallback::after_write)
+}
+
+/// The popup flag is consumed after grading. An invalid submission token
+/// returns earlier, leaving the popup open for the form to retry.
+async fn close_popup(
+    call: Call, headers: HeaderMap, uri: axum::http::Uri, mut session: SessionHash,
+    course_id: i64, quiz_id: i64, protected: bool,
+) -> Outcome {
+    use crate::page::{self, CourseShell, Page, Req, Shell};
+    session.delete("lockdown_browser_popup");
+    let (mut parts, ()) = axum::http::Request::post(uri)
+        .body(()).expect("parsed URI").into_parts();
+    parts.headers = headers;
+    let mut req = Req::from_parts(call.ctx, &parts);
+    req.params = call.params;
+    let shell = if req.ctx.login.is_some() {
+        Shell::load(&req).await?
+    } else {
+        Shell::load_anonymous(&req).await?
+    };
+    let course = CourseShell::load_any_root(&req, &shell, course_id, &["read"]).await?;
+    let url = format!("{}/courses/{course_id}/quizzes/{quiz_id}", req.base_url());
+    let target = serde_json::Value::String(url);
+    let page = course.page(Page {
+        content: format!(
+            "\n<script type=\"text/javascript\">\n  setTimeout(function() {{\n    window.opener.location = {target};\n    window.close();\n  }}, 10);\n</script>\n"
+        ),
+        flash_now: if protected { vec![("error", PROTECTED.to_string())] } else { Vec::new() },
+        ..Page::default()
+    });
+    let res = page::render(&req, &shell, page).await?;
+    Ok(super::show_page::commit_session(&req, session, res))
+}
+
+async fn record_turn_in(
+    call: &Call,
+    course: &canvas_db::serializer_rows::Course,
+    quiz: &QuizRow,
+    qs: QuizSubmissionRow,
+    generated: bool,
+    raw_course_id: String,
+    raw_quiz_id: String,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
     // `params.to_unsafe_h`: body, then query, then path parameters.
     let mut body = call.params.tree_json();
     for (k, v) in [
@@ -260,38 +339,18 @@ async fn create_action(
     let req_attempt = sanitized.get("attempt").and_then(Value::as_str).map(ruby_to_i).unwrap_or(0);
     let completes = qs.is_preview() || (qs.is_untaken() && i64::from(attempt) == req_attempt);
     let module_tags = if completes {
-        Some(guard_completion(pool, &quiz, &qs, now).await?)
+        Some(super::module_action::load_tags(pool, quiz.id, quiz.assignment_id).await?)
     } else {
         None
     };
 
     if let Some(tags) = module_tags {
-        complete(&call.ctx, &course, &quiz, qs, stored_map, sanitized, &tags, Completion::Web, now).await?;
+        complete(&call.ctx, &call.origin, course, quiz, qs, stored_map, sanitized, &tags, Completion::Web { generated }, now).await?;
     } else {
         let snap = yaml::encode(&params_yaml(&sanitized));
-        qdb::insert_quiz_submission_snapshot(pool, qs.id, attempt, &snap, now).await?;
+        qdb::insert_quiz_submission_snapshot(pool, qs.id, qs.attempt, &snap, now).await?;
     }
-    redirect_with_flash(&call, sess, &quiz_url, &[("notice", SUBMITTED)]).map_err(Fallback::after_write)
-}
-
-/// Everything the completion would do that isn't ported goes to Rails before
-/// any write.
-async fn guard_completion(
-    pool: &canvas_db::PgPool,
-    quiz: &QuizRow,
-    qs: &QuizSubmissionRow,
-    now: NaiveDateTime,
-) -> Result<super::module_action::QuizModuleTags, Fallback> {
-    let tags = super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
-    if qdb::quiz_has_regrades(pool, quiz.id).await? {
-        return Err(Fallback("quiz submit regrade"));
-    }
-    if quiz.quiz_type.as_deref() == Some("assignment")
-        && qdb::quiz_submission_questions_aligned(pool, qs.id).await?
-    {
-        return Err(Fallback("quiz submit outcome alignments"));
-    }
-    Ok(tags)
+    Ok(())
 }
 
 fn deep_merge(dst: &mut Map<String, Value>, src: Map<String, Value>) {
@@ -325,14 +384,15 @@ pub(super) async fn complete_api(
         }
         _ => Map::new(),
     };
-    let tags = guard_completion(pool, quiz, &qs, now).await?;
-    complete(&call.ctx, course, quiz, qs, stored, params, &tags, Completion::Api, now).await
+    let tags = super::module_action::load_tags(pool, quiz.id, quiz.assignment_id).await?;
+    complete(&call.ctx, &call.origin, course, quiz, qs, stored, params, &tags, Completion::Api, now).await
 }
 
 /// `Quizzes::SubmissionGrader.new(qs).grade_submission(finished_at: qs.finished_at_fallback)`
 /// for an outstanding (overdue, unsubmitted) quiz submission.
 pub(super) async fn grade_outstanding(
     ctx: &crate::ctx::Ctx,
+    origin: &str,
     course: &canvas_db::serializer_rows::Course,
     quiz: &QuizRow,
     qs: QuizSubmissionRow,
@@ -350,19 +410,13 @@ pub(super) async fn grade_outstanding(
         }
         _ => Map::new(),
     };
-    let tags = super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
-    if qdb::quiz_has_regrades(pool, quiz.id).await? {
-        return Err(Fallback("outstanding grade regrade"));
-    }
-    if quiz.quiz_type.as_deref() == Some("assignment") && qdb::quiz_submission_questions_aligned(pool, qs.id).await? {
-        return Err(Fallback("outstanding grade outcome alignments"));
-    }
+    let tags = super::module_action::load_tags(pool, quiz.id, quiz.assignment_id).await?;
     let mode = if qs.is_completed() {
         Completion::OutstandingCompleted
     } else {
         Completion::Outstanding
     };
-    complete(ctx, course, quiz, qs, stored, Map::new(), &tags, mode, now).await
+    complete(ctx, origin, course, quiz, qs, stored, Map::new(), &tags, mode, now).await
 }
 
 /// Which `SubmissionGrader#grade_submission` caller runs: the web form's
@@ -371,7 +425,7 @@ pub(super) async fn grade_outstanding(
 /// answers with no snapshot, `mark_completed` or `question_answered` event).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Completion {
-    Web,
+    Web { generated: bool },
     Api,
     Outstanding,
     /// `needs_grading?` checked `completed? && !graded?`, reading `submission_data` first.
@@ -381,6 +435,7 @@ pub(super) enum Completion {
 #[allow(clippy::too_many_arguments)]
 async fn complete(
     ctx: &crate::ctx::Ctx,
+    origin: &str,
     course: &canvas_db::serializer_rows::Course,
     quiz: &QuizRow,
     qs: QuizSubmissionRow,
@@ -403,7 +458,7 @@ async fn complete(
 
     // `submission_data[:attempt] == attempt` (backups store it as an Integer)
     let same_attempt = stored.get("attempt").and_then(Value::as_i64) == Some(i64::from(attempt));
-    let overdue = matches!(mode, Completion::Web)
+    let overdue = matches!(mode, Completion::Web { .. })
         && qs.end_at.is_some_and(|e| {
             let cutoff = now - chrono::TimeDelta::minutes(5);
             e < cutoff && !quiz.disable_timer_autosubmission
@@ -417,7 +472,7 @@ async fn complete(
             let plain = Yaml::Hash(stored.iter().map(|(k, v)| (Yaml::Str(k.clone()), super::common::json_to_yaml(v))).collect());
             (Some(yaml::encode(&plain)), stored, None)
         }
-        Completion::Web => {
+        Completion::Web { .. } => {
             let snap = yaml::encode(&params_yaml(&sanitized));
             let mut merged = if same_attempt { stored.clone() } else { Map::new() };
             deep_merge(&mut merged, sanitized);
@@ -441,7 +496,6 @@ async fn complete(
     let user_id = qs.user_id.unwrap_or(0);
     let for_assignment = for_assignment && qs.user_id.is_some();
     let kept = kept_score(pool, quiz, &qs, grade.score).await?;
-    let pending = grade.workflow_state == "pending_review";
     // `finished_at ||= opts[:finished_at] || Time.zone.now` (grade_by_ids passes
     // `finished_at_fallback`: `[end_at, now].min`)
     let finished_at = match mode {
@@ -465,14 +519,41 @@ async fn complete(
 
     // `update_attachment_associations`: the save changes `submission_data`
     let associations = crate::user_content::association_creation_enabled(ctx).await?;
-    let answer_links = |a: &grader::GradedAnswer| {
-        a.details.get("text").and_then(Value::as_str).is_some_and(|t| {
-            canvas_a11y::user_content::associable_links(t).map_or(true, |links| !links.is_empty())
-        })
+    let req = crate::user_content::Req { ctx, origin, no_verifiers: false };
+    let answer_plan = if associations {
+        let html = grade.answers.iter().filter_map(|answer| {
+            answer.details.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty())
+        }).collect::<Vec<_>>().join("\n");
+        // Only the web form sets updating_user. The callback clears the
+        // existing associations before scanning the final answers.
+        let user = ctx.login.as_ref().filter(|_| matches!(mode, Completion::Web { .. })).map(|l| l.user.id);
+        if user.is_none() {
+            if ctx.app.test_mode && canvas_a11y::user_content::associable_links(&html)
+                .is_ok_and(|ids| !ids.is_empty())
+            {
+                return Err(Fallback::raised("RuntimeError", format!(
+                    "User is required to update attachment links for Quizzes::QuizSubmission:{}", qs.id
+                )));
+            }
+            None
+        } else {
+            let owner = crate::user_content::Owner {
+                class: "Quizzes::QuizSubmission", id: None,
+                context: Some(("Course", course.id)), root_account_id: qs.root_account_id, concern: None,
+            };
+            Some(crate::user_content::plan_associations(&req, Some(&html), &owner, user).await?)
+        }
+    } else {
+        None
     };
-    if associations && grade.answers.iter().any(answer_links) {
-        return Err(Fallback("quiz submission answer links files"));
-    }
+    let sub_yaml = Yaml::Array(grade.answers.iter().map(grader::GradedAnswer::to_yaml).collect());
+    // The quiz submission's UPDATE lands before the assignment submission's
+    // save (`grade_submission!` is an `after_update`), which reads its state.
+    let outcomes = super::outcomes::Outcomes::plan(ctx, course, quiz, &qs, &quiz_data_yaml,
+        &sub_yaml, attempt, Some(finished_at), grade.workflow_state, None, kept).await?;
+    let regrade = super::regrade::Run::plan(pool, quiz, &qs, super::regrade::Attempt {
+        answers: sub_yaml.clone(), questions: quiz_data_yaml.clone(), score: grade.score,
+    }, origin).await?;
     let quiz_data_ids: Vec<i64> = questions.iter().filter_map(|q| q.get("id").and_then(Value::as_i64)).collect();
 
     // Writes start here.
@@ -484,9 +565,6 @@ async fn complete(
         insert_answered_event(pool, &qs, attempt, answers, now).await?;
     }
 
-    let sub_yaml = Yaml::Array(grade.answers.iter().map(grader::GradedAnswer::to_yaml).collect());
-    // The quiz submission's UPDATE lands before the assignment submission's
-    // save (`grade_submission!` is an `after_update`), which reads its state.
     let mut row = qdb::complete_quiz_submission_row(
         pool,
         qs.id,
@@ -500,45 +578,10 @@ async fn complete(
         now,
     )
     .await?;
-    let mut submission_id = qs.submission_id;
     if for_assignment {
-        let aid = quiz.assignment_id.unwrap_or(0);
-        let post_manually =
-            canvas_db::speedgrader_rows::assignment_post_manually(pool, course.id, aid).await?;
-        let request_id = ctx.request_id();
-        let fields = QuizGradeFields {
-            quiz_id: quiz.id,
-            quiz_submission_id: qs.id,
-            qs_score: Some(grade.score),
-            kept_score: Some(kept),
-            finished_at: Some(finished_at),
-            pending_review: pending,
-            attempt,
-            post_manually,
-            request_id: &request_id,
-            grader_id: None,
-            just_completed: true,
-            instance: sg::QuizSubmissionInstance::Found,
-        };
-        let before_state = qdb::submission_workflow_state(pool, aid, user_id).await?;
-        // `update_final_score`'s `multiple_module_actions`, inline outside production
-        let sub = crate::routes::modules::module_action::with_module_actions(
-            ctx,
-            sg::save_quiz_submission_grade(pool, aid, user_id, &fields, now),
-        )
-        .await?
-        .map_err(grade_fallback)
-        .map_err(Fallback::after_write)?;
-        submission_id = Some(sub.id);
-        if row.submission_id != submission_id {
-            row = qdb::set_quiz_submission_submission_id(pool, qs.id, sub.id).await?;
-        }
-        enqueue_submission_save_jobs(pool, course.id, sub.id, now).await?;
-        // `Submission#update_planner_override`
-        if sub.workflow_state == "graded" && before_state.as_deref() == Some("unsubmitted") {
-            qdb::complete_existing_planner_override(pool, quiz.id, aid, user_id, now).await?;
-        }
+        row = save_assignment_grade(ctx, course, quiz, row, true, now).await.map_err(Fallback::after_write)?;
     }
+    let submission_id = row.submission_id;
 
     // `QuizSubmission#update_planner_override`
     if qs.user_id.is_some() {
@@ -548,12 +591,19 @@ async fn complete(
         qdb::delete_quiz_submitting_ignores(pool, quiz.id, user_id).await?;
     }
     if associations {
-        qdb::rebuild_quiz_submission_attachment_associations(pool, qs.id, quiz.id, &quiz_data_ids, row.root_account_id)
+        qdb::clear_quiz_submission_associations(pool, qs.id).await?;
+        if let Some(plan) = answer_plan {
+            plan.apply(&req, qs.id).await.map_err(Fallback::after_write)?;
+        }
+        qdb::clone_quiz_submission_attachment_associations(pool, qs.id, quiz.id, &quiz_data_ids, row.root_account_id)
             .await?;
     }
     let version = version_yaml(&qs, &row, sub_yaml, quiz_data_yaml, now);
     let version = loaded_version_yaml(version, mode, for_assignment, finished_is_end_at);
     qdb::insert_quiz_submission_version(pool, qs.id, &version, now).await?;
+    if let Some(outcomes) = outcomes {
+        outcomes.save(pool, now).await.map_err(Fallback::after_write)?;
+    }
     // `QuizSubmission#context_module_action` (after save, then again from
     // `SubmissionGrader#grade_submission`)
     if let Some(uid) = qs.user_id {
@@ -564,7 +614,87 @@ async fn complete(
                 .await?;
         }
     }
+    if let Some(run) = regrade {
+        let run_id = run.start(pool, qs.id, now).await.map_err(Fallback::after_write)?;
+        if let Some(current) = &run.current {
+            let score = current.score;
+            let kept = kept_score(pool, quiz, &row, score).await.map_err(Fallback::after_write)?;
+            // The newest version of this attempt is rescored in place
+            // before save_with_versioning! appends the next version.
+            let number = qdb::version_number(pool, "Quizzes::QuizSubmission", row.id).await?;
+            let mut rescored = row.clone();
+            rescored.score_before_regrade = row.score;
+            rescored.score = Some(score);
+            let attrs = version_yaml(&qs, &rescored, current.answers.clone(), current.questions.clone(), now);
+            let Yaml::Hash(entries) = attrs else { unreachable!("version_yaml builds a Hash") };
+            let raw = version_in_order(entries, None);
+            qdb::update_quiz_submission_version_yaml(pool, row.id, number, &raw).await?;
+            row = qdb::save_regraded_attempt(pool, row.id, &yaml::encode(&current.answers),
+                &yaml::encode(&current.questions), score, kept, now).await?;
+            if for_assignment {
+                row = save_assignment_grade(ctx, course, quiz, row, false, now).await.map_err(Fallback::after_write)?;
+            }
+            let attrs = version_yaml(&qs, &row, current.answers.clone(), current.questions.clone(), now);
+            let raw = loaded_version_yaml(attrs, mode, for_assignment, finished_is_end_at);
+            qdb::insert_quiz_submission_version(pool, row.id, &raw, now).await?;
+            if let Some(uid) = qs.user_id {
+                use super::module_action::{Action, run};
+                run(ctx, module_tags, course.id, quiz.assignment_id, uid, Action::Scored, Some(kept), now).await?;
+                run(ctx, module_tags, course.id, quiz.assignment_id, uid, Action::Submitted, Some(kept), now).await?;
+            }
+        }
+        run.finish(pool, run_id, course.root_account_id, now).await.map_err(Fallback::after_write)?;
+    }
     Ok(())
+}
+
+pub(super) async fn save_assignment_grade(
+    ctx: &crate::ctx::Ctx, course: &canvas_db::serializer_rows::Course, quiz: &QuizRow,
+    mut row: QuizSubmissionRow, just_completed: bool, now: NaiveDateTime,
+) -> Result<QuizSubmissionRow, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let user_id = row.user_id.unwrap_or_default();
+    let aid = quiz.assignment_id.unwrap_or(0);
+    let post_manually =
+        canvas_db::speedgrader_rows::assignment_post_manually(pool, course.id, aid).await?;
+    let request_id = ctx.request_id();
+    let before_state = qdb::submission_workflow_state(pool, aid, user_id).await?;
+    let fields = QuizGradeFields {
+        quiz_id: quiz.id,
+        quiz_submission_id: row.id,
+        qs_score: row.score,
+        kept_score: row.kept_score,
+        finished_at: row.finished_at,
+        pending_review: row.workflow_state == "pending_review",
+        attempt: row.attempt.unwrap_or(0),
+        post_manually,
+        request_id: &request_id,
+        grader_id: None,
+        just_completed,
+        instance: if !just_completed && row.submission_id.is_none() {
+            sg::QuizSubmissionInstance::Relink { created: before_state.is_none() }
+        } else {
+            sg::QuizSubmissionInstance::Found
+        },
+    };
+    // `update_final_score`'s `multiple_module_actions`, inline outside production
+    let sub = crate::routes::modules::module_action::with_module_actions(
+        ctx,
+        sg::save_quiz_submission_grade(pool, aid, user_id, &fields, now),
+    )
+    .await?
+    .map_err(grade_fallback)
+    .map_err(Fallback::after_write)?;
+    let submission_id = Some(sub.id);
+    if row.submission_id != submission_id {
+        row = qdb::set_quiz_submission_submission_id(pool, row.id, sub.id).await?;
+    }
+    enqueue_submission_save_jobs(pool, course.id, sub.id, now).await?;
+    // `Submission#update_planner_override`
+    if sub.workflow_state == "graded" && before_state.as_deref() == Some("unsubmitted") {
+        qdb::complete_existing_planner_override(pool, quiz.id, aid, user_id, now).await?;
+    }
+    Ok(row)
 }
 
 /// `score_to_keep` for the attempt being graded (no version written yet).
@@ -574,11 +704,17 @@ pub(super) async fn kept_score(
     qs: &QuizSubmissionRow,
     score: f64,
 ) -> Result<f64, Fallback> {
+    score_to_keep(pool, quiz, qs, Some(score)).await
+}
+
+pub(super) async fn score_to_keep(
+    pool: &canvas_db::PgPool,
+    quiz: &QuizRow,
+    qs: &QuizSubmissionRow,
+    score: Option<f64>,
+) -> Result<f64, Fallback> {
     let policy = quiz.scoring_policy.as_deref().unwrap_or("keep_highest");
-    if policy != "keep_highest" && policy != "keep_average" {
-        return Ok(score);
-    }
-    let mut scores: Vec<(i64, f64)> = vec![(i64::from(qs.attempt.unwrap_or(0)), score)];
+    let mut scores: Vec<(i64, f64)> = score.into_iter().map(|s| (i64::from(qs.attempt.unwrap_or(0)), s)).collect();
     let mut versions = qdb::quiz_submission_versions_raw(pool, qs.id).await?;
     versions.reverse();
     for (_, raw) in versions {
@@ -591,6 +727,9 @@ pub(super) async fn kept_score(
             continue;
         }
         scores.push((att, m.get("score").and_then(Value::as_f64).unwrap_or(0.0)));
+    }
+    if scores.is_empty() || !matches!(policy, "keep_highest" | "keep_average") {
+        return Ok(scores.first().map_or(0.0, |s| s.1));
     }
     Ok(if policy == "keep_highest" {
         scores.iter().map(|(_, s)| *s).fold(f64::MIN, f64::max)
@@ -815,7 +954,7 @@ const GRADED_TAIL: &[&str] = &[
 /// loads by ids and never reads `id` before the save.
 fn graded_leading(mode: Completion) -> &'static [&'static str] {
     match mode {
-        Completion::Web => &["quiz_id", "id", "submission_data", "manually_scored", "score"],
+        Completion::Web { .. } => &["quiz_id", "id", "submission_data", "manually_scored", "score"],
         Completion::Api => &["quiz_id", "id", "manually_scored", "score", "submission_data"],
         Completion::Outstanding => &["quiz_id", "manually_scored", "score", "submission_data"],
         Completion::OutstandingCompleted => &["quiz_id", "submission_data", "manually_scored", "score"],
@@ -827,6 +966,11 @@ fn graded_leading(mode: Completion) -> &'static [&'static str] {
 /// `ActiveSupport::TimeWithZone`s.
 fn loaded_version_yaml(version: Yaml, mode: Completion, for_assignment: bool, finished_is_end_at: bool) -> String {
     let Yaml::Hash(mut entries) = version else { unreachable!("version_yaml builds a Hash") };
+    // A direct turn-in grades the instance just returned by generate_submission.
+    // Its attributes still follow the database column order.
+    if matches!(mode, Completion::Web { generated: true }) {
+        return version_in_order(entries, None);
+    }
     let mut ordered = Vec::with_capacity(entries.len());
     for name in graded_leading(mode).iter().chain(GRADED_TAIL) {
         if *name == "submission_id" && !for_assignment {
@@ -837,6 +981,11 @@ fn loaded_version_yaml(version: Yaml, mode: Completion, for_assignment: bool, fi
         }
     }
     ordered.extend(entries);
+    // finished_at_fallback can reuse the very same Time object as end_at.
+    version_in_order(ordered, finished_is_end_at.then_some(("finished_at", "end_at")))
+}
+
+fn version_in_order(ordered: Vec<(Yaml, Yaml)>, shared: Option<(&str, &str)>) -> String {
     let utc = || Yaml::Object {
         class: "ActiveSupport::TimeZone".into(),
         ivars: vec![(Yaml::Str("name".into()), Yaml::Str("Etc/UTC".into()))],
@@ -858,9 +1007,7 @@ fn loaded_version_yaml(version: Yaml, mode: Completion, for_assignment: bool, fi
             v => (k, v),
         })
         .collect();
-    // `finished_at_fallback` (`[end_at, now].min`) can be `end_at` itself:
-    // finished_at, dumped first, anchors their shared `Time`
-    encode_version_sharing(ordered, finished_is_end_at.then_some(("finished_at", "end_at")))
+    encode_version_sharing(ordered, shared)
 }
 
 /// A quiz submission version's YAML as Psych dumps the loaded record: its
@@ -874,7 +1021,31 @@ pub(super) fn encode_version(entries: Vec<(Yaml, Yaml)>) -> String {
 /// the first one's `utc` is anchored (`&2`), the second's an alias.
 fn encode_version_sharing(entries: Vec<(Yaml, Yaml)>, shared: Option<(&str, &str)>) -> String {
     use canvas_core::yaml::RubyValue as R;
+    // Psych assigns anchor numbers on the *second* visit. A repeated
+    // published_at within quiz_data can precede the second top-level zone.
+    let mut zones_seen = 0;
+    let mut zone_id = 1;
+    let mut published_id = 0;
+    for (key, value) in &entries {
+        if matches!(value, Yaml::Object { class, .. } if class == "ActiveSupport::TimeWithZone") {
+            zones_seen += 1;
+        }
+        if matches!(key, Yaml::Str(name) if name == "quiz_data")
+            && let Yaml::Array(rows) = value
+            && rows.len() > 1
+            && let Some(published @ Yaml::Object { .. }) = rows[0].get("published_at")
+            && rows.iter().all(|q| q.get("published_at") == Some(published))
+        {
+            if zones_seen < 2 {
+                zone_id = 2;
+                published_id = 1;
+            } else {
+                published_id = 2;
+            }
+        }
+    }
     let mut zone_written = false;
+    let utc_id = if published_id == 0 { 2 } else { 3 };
     let out = entries
         .into_iter()
         .map(|(k, v)| {
@@ -894,13 +1065,13 @@ fn encode_version_sharing(entries: Vec<(Yaml, Yaml)>, shared: Option<(&str, &str
                         .into_iter()
                         .map(|(ik, iv)| {
                             let iv = if matches!(&ik, Yaml::Str(s) if s == "zone") {
-                                let z = if zone_written { R::Alias(1) } else { R::Anchor(1, Box::new(iv.into())) };
+                                let z = if zone_written { R::Alias(zone_id) } else { R::Anchor(zone_id, Box::new(iv.into())) };
                                 zone_written = true;
                                 z
                             } else if matches!(&ik, Yaml::Str(s) if s == "utc") {
                                 match utc_ref {
-                                    Some(true) => R::Anchor(2, Box::new(iv.into())),
-                                    Some(false) => R::Alias(2),
+                                    Some(true) => R::Anchor(utc_id, Box::new(iv.into())),
+                                    Some(false) => R::Alias(utc_id),
                                     None => iv.into(),
                                 }
                             } else {
@@ -910,6 +1081,23 @@ fn encode_version_sharing(entries: Vec<(Yaml, Yaml)>, shared: Option<(&str, &str
                         })
                         .collect(),
                 },
+                Yaml::Array(questions) if name == "quiz_data" && published_id != 0 => {
+                    let mut rows = questions.into_iter().map(R::from).collect::<Vec<_>>();
+                    for (idx, row) in rows.iter_mut().enumerate() {
+                        if let R::Hash(entries) | R::HashWithIndifferentAccess(entries) = row {
+                            for (k, v) in entries {
+                                if matches!(k, R::Str(s) | R::Symbol(s) if s == "published_at") {
+                                    *v = if idx == 0 {
+                                        R::Anchor(published_id, Box::new(std::mem::replace(v, R::Nil)))
+                                    } else {
+                                        R::Alias(published_id)
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    R::Array(rows)
+                }
                 other => other.into(),
             };
             (R::from(k), v)
@@ -965,11 +1153,14 @@ pub(super) async fn enqueue_submission_save_jobs(
     Ok(())
 }
 
-fn grade_fallback(e: GradeError) -> Fallback {
+pub(super) fn grade_fallback(e: GradeError) -> Fallback {
     match e {
-        GradeError::Fallback(r) => Fallback(r),
+        GradeError::Fallback(reason) => Fallback(reason),
         GradeError::Db(e) => Fallback::from(e),
-        _ => Fallback("quiz submit assignment submission"),
+        GradeError::NotFound => Fallback::NOT_FOUND,
+        GradeError::Forbidden(msg) | GradeError::BadRequest(msg) => {
+            Fallback::raised("Assignment::GradeError", msg)
+        }
     }
 }
 

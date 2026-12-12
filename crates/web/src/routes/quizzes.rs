@@ -12,15 +12,18 @@ pub mod grader;
 mod groups_questions_api;
 mod history_page;
 mod index_page;
+mod math;
 mod module_action;
 mod new_quizzes;
 mod not_found;
 mod overrides_api;
+mod outcomes;
 pub(crate) use overrides_api::new_quiz_json_by_id;
 mod question_banks;
 mod question_banks_api;
 mod questions_crud;
 mod score_updates;
+mod regrade;
 pub mod quizzes_api;
 mod show_page;
 mod statistics;
@@ -391,8 +394,8 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(show_page::quizzes_show)
                     .post(classic_writes::classic_quizzes_post_item)
-                    .put(web_quizzes_update)
-                    .patch(web_quizzes_update)
+                    .put(classic_writes::classic_quizzes_put_item)
+                    .patch(classic_writes::classic_quizzes_put_item)
                     .delete(index_page::quizzes_web_destroy),
             ),
         )
@@ -629,15 +632,6 @@ async fn web_groups_destroy(state: axum::extract::State<AppState>, ids: Ids3, re
 
 async fn web_groups_reorder(state: axum::extract::State<AppState>, ids: Ids3, req: axum::extract::Request) -> axum::response::Response {
     super::grading_content::web_alias(state.0, req, |a, r| groups_questions_api::groups_reorder(axum::extract::State(a), ids, r)).await
-}
-
-/// `PUT`/`PATCH /courses/:course_id/quizzes/:id`: `quizzes#update` off the API.
-async fn web_quizzes_update(
-    state: axum::extract::State<AppState>,
-    ids: axum::extract::Path<(String, String)>,
-    req: axum::extract::Request,
-) -> axum::response::Response {
-    super::grading_content::web_alias(state.0, req, |a, r| classic_writes::classic_quizzes_put_item(axum::extract::State(a), ids, r)).await
 }
 
 /// `PUT`/`PATCH /courses/:course_id/quizzes/:quiz_id/questions/:id`: `quiz_questions#update` off the API.

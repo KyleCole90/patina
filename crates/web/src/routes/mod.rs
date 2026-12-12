@@ -40,7 +40,7 @@ mod speedgrader;
 mod submissions;
 pub(crate) mod users;
 mod quizzes;
-mod respondus;
+pub(crate) mod respondus;
 mod registration;
 mod security;
 mod release_notes;

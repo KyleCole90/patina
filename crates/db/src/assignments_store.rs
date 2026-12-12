@@ -675,18 +675,26 @@ pub async fn assignment_has_links_besides_quiz(
     assignment_id: i64,
     quiz_id: i64,
 ) -> Result<bool, sqlx::Error> {
+    assignment_has_other_links(pool, assignment_id, quiz_id, true).await
+}
+
+/// The quiz controller plans ContentTag.delete_for separately.
+pub async fn assignment_has_other_links(
+    pool: &PgPool, assignment_id: i64, quiz_id: i64, include_tags: bool,
+) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT ( \
            EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = $1 AND id <> $2 AND workflow_state <> 'deleted') \
            OR EXISTS(SELECT 1 FROM discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
            OR EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'Assignment' AND content_id = $1 AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
+           OR $3 AND EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'Assignment' AND content_id = $1 AND workflow_state <> 'deleted') \
+           OR $3 AND EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
            OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted') \
          )",
     )
     .bind(assignment_id)
     .bind(quiz_id)
+    .bind(include_tags)
     .fetch_one(pool)
     .await
 }

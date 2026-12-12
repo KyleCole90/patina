@@ -36,6 +36,8 @@ mod media_tracks;
 mod rce_linked;
 mod smart_search;
 mod safe_domain;
+mod purge;
+pub(crate) use purge::purge_generated_attachment;
 mod services_api;
 mod show_html;
 mod show_json;
@@ -6672,7 +6674,7 @@ fn files_updated_msg(count: u64) -> String {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

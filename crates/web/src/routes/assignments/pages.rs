@@ -454,6 +454,61 @@ async fn assignment_perm(
     Ok(granted)
 }
 
+/// Assignment#read and the overridden lock NewQuizzesController checks
+/// before a student starts or resumes an attempt.
+pub(crate) async fn native_assignment_allowed(
+    req: &Req, shell: &Shell, course_id: i64, assignment_id: i64, taking: bool,
+) -> Result<bool, Fallback> {
+    if !assignment_perm(req, shell, course_id, assignment_id, "read").await? {
+        return Ok(false);
+    }
+    if !taking {
+        return Ok(true);
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let viewer = Some(shell.user.id);
+    let now = req.ctx.clock.now_naive();
+    let need = AssignmentNeed {
+        course: Some(course_id),
+        assignments: vec![assignment_id],
+        viewer,
+        ..Default::default()
+    };
+    let mut rows = AssignmentRows::load(pool, &need, shell.root.id, now).await?;
+    let (mut scope, coursework) = rows.policy_scopes(viewer, shell.root.id);
+    scope.accounts.push(AccountId(shell.site_admin));
+    let mut facts = load_groups(pool, &scope).await?;
+    load_coursework(pool, &mut facts, &coursework).await?;
+    let encryption_key = page_encryption_key(req)?;
+    let jwt_key = jwt_encryption_key()?;
+    let mut flags = PolicyFlags::new(&req.ctx.app.flags);
+    loop {
+        let lock = flags.settle(&flag_env(req, shell), |features| {
+            let p = Policy::new(&facts, features, now);
+            let view = View { p: &p, rows: &rows.base, viewer, domain_root: shell.root.id, origin: &shell.base_url };
+            let av = AssignmentView { view: &view, rows: &rows, encryption_key, jwt_key };
+            let Some(row) = rows.assignments.get(&assignment_id) else { return Ok(false) };
+            av.assignment_lock_info_unchecked(row).map(|l| l.is_none())
+        }).await?;
+        match lock {
+            Err(Unported(crate::routes::modules::progression::GATED_LOCK)) if rows.module_tag_locks.is_none() => {
+                rows.module_tag_locks = Some(crate::routes::modules::progression::assignment_gated_locks(
+                    &req.ctx, course_id, shell.user.id, &rows, assignment_id,
+                ).await?);
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
+pub(crate) async fn native_return_url(
+    req: &Req, shell: &Shell, course_id: i64, referer: Option<&str>,
+) -> Result<Option<String>, Fallback> {
+    let env = flag_env(req, shell);
+    let target = Target::load(&env, ContextRef::Account(shell.root.id)).await?.ok_or(Fallback::NOT_FOUND)?;
+    tool_page::quiz_return_url(shell, &env, &target, course_id, referer).await
+}
+
 pub(super) async fn account_allows_right(
     req: &Req,
     shell: &Shell,
@@ -831,7 +886,7 @@ async fn peer_reviews_inner(
 /// `assignment` (when unlocked for the viewer), `course_id`, `stats_url`, and
 /// `rule`, the active rule `rule_triggered_by` finds for this assignment.
 #[allow(clippy::too_many_arguments)]
-async fn insert_show_conditional_release_env(
+pub(in crate::routes) async fn insert_show_conditional_release_env(
     env: &mut Map<String, Value>,
     pool: &canvas_db::PgPool,
     course_env: &penv::CourseEnvRow,

@@ -89,18 +89,27 @@ pub async fn first_active_auth_type(pool: &PgPool, account_id: i64) -> Result<Op
     .await
 }
 
-/// `Account#feature_enabled?(:persist_inferred_authentication_providers)`
-/// has a row to read anywhere.
-pub async fn inferred_provider_flag_rows(pool: &PgPool) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT COUNT(*) FROM public.feature_flags WHERE feature = 'persist_inferred_authentication_providers'",
+/// Credential changes made by validating a pseudonym without starting a
+/// browser session. This does not update the session's last-login fields.
+pub async fn save_validated_credentials(
+    pool: &PgPool, id: i64, provider: Option<i64>, perishable: Option<&str>, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.pseudonyms SET authentication_provider_id = COALESCE($2, authentication_provider_id),
+            perishable_token = COALESCE($3, perishable_token),
+            updated_at = $4 WHERE id = $1",
     )
-    .fetch_one(pool)
-    .await
+    .bind(id).bind(provider).bind(perishable).bind(now)
+    .execute(pool).await?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, FromRow)]
 pub struct CurrentishEnrollment {
+    pub user_id: i64,
+    pub course_section_id: i64,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
     pub id: i64,
     pub kind: String,
     pub course_id: i64,
@@ -111,7 +120,8 @@ pub struct CurrentishEnrollment {
 /// no ORDER BY (`User#cached_currentish_enrollments`).
 pub async fn currentish_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<CurrentishEnrollment>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT enrollments.id, enrollments.type AS kind, enrollments.course_id, enrollments.workflow_state
+        "SELECT enrollments.id, enrollments.user_id, enrollments.course_section_id, enrollments.start_at, enrollments.end_at,
+                enrollments.type AS kind, enrollments.course_id, enrollments.workflow_state
          FROM public.enrollments INNER JOIN public.courses ON courses.id = enrollments.course_id
          WHERE enrollments.user_id = $1 AND (enrollments.workflow_state='active' AND (courses.workflow_state='available' OR courses.workflow_state IN ('created', 'claimed') AND enrollments.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')) OR enrollments.workflow_state='invited' AND (courses.workflow_state='available' OR courses.workflow_state<>'deleted' AND enrollments.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')))",
     )
@@ -120,22 +130,21 @@ pub async fn currentish_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<C
     .await
 }
 
-/// `User#temporary_invitations` is not empty: an invited enrollment of
-/// another, `creation_pending` user whose unconfirmed email matches one of
-/// this user's active email paths (`Enrollment.for_email`).
-pub async fn has_temporary_invitations(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-           SELECT 1 FROM public.communication_channels mine
+/// Invitations for a pending user with the same email are appended
+/// after current enrollments. They retain the invited user's identity.
+pub async fn temporary_invitations(pool: &PgPool, user_id: i64) -> Result<Vec<CurrentishEnrollment>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.user_id, e.course_section_id, e.start_at, e.end_at, e.type AS kind, e.course_id, e.workflow_state
+           FROM public.communication_channels mine
            JOIN public.communication_channels cc
              ON cc.workflow_state = 'unconfirmed' AND cc.path_type = 'email' AND LOWER(cc.path) = LOWER(mine.path)
            JOIN public.users u ON u.id = cc.user_id AND u.workflow_state = 'creation_pending'
            JOIN public.enrollments e ON e.user_id = u.id AND e.workflow_state = 'invited'
            WHERE mine.user_id = $1 AND mine.workflow_state = 'active'
-             AND mine.path_type IN ('email', 'personal_email') AND e.user_id <> $1)",
+             AND mine.path_type IN ('email', 'personal_email') AND e.user_id <> $1",
     )
     .bind(user_id)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await
 }
 
@@ -146,6 +155,7 @@ pub struct EnrollmentStateRow {
     pub state_is_current: bool,
     pub access_is_current: bool,
     pub restricted_access: bool,
+    pub state_started_at: Option<NaiveDateTime>,
     pub state_valid_until: Option<NaiveDateTime>,
 }
 
@@ -153,7 +163,7 @@ pub async fn enrollment_states(pool: &PgPool, ids: &[i64]) -> Result<Vec<Enrollm
     sqlx::query_as(
         "SELECT enrollment_id, state, COALESCE(state_is_current, false) AS state_is_current,
                 COALESCE(access_is_current, false) AS access_is_current,
-                COALESCE(restricted_access, false) AS restricted_access, state_valid_until
+                COALESCE(restricted_access, false) AS restricted_access, state_started_at, state_valid_until
          FROM public.enrollment_states WHERE enrollment_id = ANY($1)",
     )
     .bind(ids)

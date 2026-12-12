@@ -1099,7 +1099,7 @@ impl Associations {
 }
 
 /// Attachments among `ids` on which `user` has `right` (`Attachment` policy).
-async fn attachments_granting(req: &Req<'_>, ids: &[i64], user: i64, right: &str) -> Result<HashSet<i64>, Fallback> {
+pub(crate) async fn attachments_granting(req: &Req<'_>, ids: &[i64], user: i64, right: &str) -> Result<HashSet<i64>, Fallback> {
     if ids.is_empty() {
         return Ok(HashSet::new());
     }

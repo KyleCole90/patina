@@ -38,7 +38,7 @@ pub(super) async fn render(req: &Req, course_id: i64, show: bool) -> Result<Resp
         req,
         &shell,
         course_id,
-        &["read", "manage_files_add", "manage_files_edit", "read_as_admin", "manage_assignments_edit", "manage_outcomes"],
+        &["read", "manage_files_add", "manage_files_edit", "read_as_admin", "manage_assignments_edit", "manage_outcomes", "use_student_view"],
     )
     .await?;
     let pool = req.ctx.app.db.default_pool();
@@ -76,16 +76,19 @@ pub(super) async fn render(req: &Req, course_id: i64, show: bool) -> Result<Resp
             )),
         );
     }
-    let quizzes_url = format!("{}/courses/{course_id}/quizzes", req.base_url());
+    let quizzes_url = format!("/courses/{course_id}/quizzes");
     env.insert("context_url".into(), json!(quizzes_url));
     env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": ctx.can("manage_assignments_edit") }));
     insert_enhanced_rubrics_context(req, &shell, &ctx, &course_env, &mut env).await?;
 
     let cfg = crate::routes::misc::private_yaml_config(pool, req.ctx.app.test_mode, "ams.yml").await;
     let get = |k: &str| cfg.get(k).cloned().unwrap_or(Value::Null);
+    let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(page::nav::TAB_QUIZZES))
+        .then(|| format!("/courses/{course_id}/student_view/1"));
     let p = ctx.page(Page {
         crumbs: vec![Crumb::link(crate::i18n::t(l, "crumbs.quizzes", "Quizzes", &[]), quizzes_url)],
         active_tab: Some("quizzes".into()),
+        student_view_button,
         css_bundles: vec!["enhanced_rubrics"],
         body_classes: vec!["full-width padless-content"],
         remotes: Some(json!({ "ams": { "launch_url": get("launch_url"), "api_url": get("api_url") } })),

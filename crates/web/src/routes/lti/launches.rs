@@ -3365,7 +3365,138 @@ async fn lti1_html_params(
     shard: i64,
     tz_iana: &str,
 ) -> Result<BTreeMap<String, String>, Fallback> {
-    let mut out = BTreeMap::new();
+    launch_fields(req, lctx, tool, settings, effective_url, context_id, return_url, shape, shard, tz_iana, false).await
+}
+
+fn add_assignment_outcomes(
+    params: &mut BTreeMap<String, String>, tool_id: i64, course_id: i64, assignment_id: i64,
+    submission_types: &str, me: i64, key: &str, base_url: &str,
+) {
+    // `ToolLaunch#for_assignment!`
+    let learner = params
+        .get("roles")
+        .is_some_and(|r| r.split(',').any(|x| x == "Learner" || x == "urn:lti:role:ims/lis/Learner"));
+    if learner {
+        let payload = format!("{}-{}-{}-{me}", tool_id, course_id, assignment_id);
+        let sig = hmac_sha1_hex(&payload, key);
+        params.insert("lis_result_sourcedid".into(), format!("{payload}-{sig}"));
+    }
+    params.insert(
+        "lis_outcome_service_url".into(),
+        format!("{base_url}/api/lti/v1/tools/{}/grade_passback", tool_id),
+    );
+    params.insert(
+        "ext_ims_lis_basic_outcome_url".into(),
+        format!("{base_url}/api/lti/v1/tools/{}/ext_grade_passback", tool_id),
+    );
+    // `LtiAssignmentCreator::SUBMISSION_TYPES_MAP`
+    let return_types: Vec<&str> = submission_types
+        .split(',')
+        .flat_map(|t| match t.trim() {
+            "online_upload" => &["file"][..],
+            "online_url" | "basic_lti_launch" => &["url"][..],
+            "external_tool" => &["url", "text"][..],
+            _ => &[][..],
+        })
+        .copied()
+        .collect();
+    params.insert("ext_outcome_data_values_accepted".into(), return_types.join(","));
+    for k in [
+        "ext_outcome_result_total_score_accepted",
+        "ext_outcome_submission_submitted_at_accepted",
+        "ext_outcome_submission_needs_additional_review_accepted",
+        "ext_outcome_submission_prioritize_non_tool_grade_accepted",
+    ] {
+        params.insert(k.into(), "true".into());
+    }
+    params.insert(
+        "ext_outcomes_tool_placement_url".into(),
+        format!("{base_url}/api/lti/v1/turnitin/outcomes_placement/{}", tool_id),
+    );
+}
+
+/// NewQuizzes::LaunchDataBuilder requests a subset of VariableExpander's
+/// fields. It does not create a user identifier or an OAuth launch.
+pub(crate) async fn new_quiz_fields(
+    req: &page::Req,
+    tool: &ExternalToolRow,
+    course: Option<&db::CourseRow>,
+    account_id: i64,
+    assignment: Option<(&db::AssignmentLookupRow, i64)>,
+    return_url: &str,
+) -> Result<BTreeMap<String, String>, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let me = req.ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?.user.id;
+    let account;
+    let (lctx, stored) = if let Some(course) = course {
+        (LtiContext::Course(course), course.lti_context_id.clone())
+    } else {
+        let row = db::find_account(pool, account_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        account = LtiAccount {
+            id: row.id,
+            root_account_id: row.resolved_root_id(),
+            sis_source_id: db::account_sis_source_id(pool, account_id).await?,
+            name: row.name,
+        };
+        (LtiContext::Account(&account), row.lti_context_id)
+    };
+    let placement = if assignment.is_some() {
+        None
+    } else if course.is_some() {
+        Some("course_navigation")
+    } else {
+        Some("account_navigation")
+    };
+    let settings = parse_settings(tool.settings.as_deref())?;
+    let tz = preflight_custom_fields_ctx(&req.ctx, &settings, placement, true).await?;
+    let ctx = eula::LaunchCtx {
+        kind: lctx.db_type(), id: lctx.id(), name: lctx.name().into(),
+        label: course.and_then(|c| c.course_code.clone()), lti_context_id: stored,
+        account_id: lctx.account_id(), root_account_id: lctx.root_account_id(),
+    };
+    let key = req.ctx.app.encryption_keys.current();
+    let context_id = eula::context_opaque_id(&req.ctx, &ctx, shard).await?;
+    let resource = match assignment {
+        Some((_, tag)) => hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag), key),
+        None => context_id.clone(),
+    };
+    let shape = LaunchShape {
+        resource_link_id: &resource,
+        resource_link_title: assignment.and_then(|(a, _)| a.title.as_deref()).unwrap_or(&tool.name),
+        resource_type: placement,
+    };
+    let mut fields = launch_fields(
+        &LaunchReq {
+            shell: None, params: &req.params, ctx: &req.ctx, host: &req.host, scheme: &req.scheme,
+            assignment_id: None, tag_id: None, selection: None, content: None, student: None,
+        },
+        lctx, tool, &settings, tool.url.as_deref().unwrap_or_default(),
+        &context_id, return_url, &shape, shard, &tz, true,
+    ).await.map_err(Fallback::after_write)?;
+    if let Some((a, _)) = assignment
+        && req.params.get("participant_session_id").is_none_or(|s| s.trim().is_empty())
+    {
+        add_assignment_outcomes(&mut fields, tool.id, a.context_id, a.id, a.submission_types.as_deref().unwrap_or(""),
+                                me, key, &req.base_url());
+    }
+    Ok(fields)
+}
+
+async fn launch_fields(
+    req: &LaunchReq<'_>,
+    lctx: LtiContext<'_>,
+    tool: &ExternalToolRow,
+    settings: &Map<String, Value>,
+    effective_url: &str,
+    context_id: &str,
+    return_url: &str,
+    shape: &LaunchShape<'_>,
+    shard: i64,
+    tz_iana: &str,
+    native: bool,
+) -> Result<BTreeMap<String, String>, Fallback> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
     // LtiOutbound::ToolLaunch#generate escapes the selected HTML before signing.
     if let Some(html) = req.selection {
         out.insert("text".into(), cgi_escape(html));
@@ -3397,17 +3528,19 @@ async fn lti1_html_params(
     );
 
     let privacy = tool.workflow_state.as_str();
-    let is_public = privacy == "public";
+    let is_public = native || privacy == "public";
     let include_name = is_public || privacy == "name_only";
     let include_email = is_public || privacy == "email_only";
 
     if let Some(ref login) = req.ctx.login {
         let user = &login.user;
         let uname = user.name.as_deref().unwrap_or("");
-        let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + user.id), key);
-        let user_opaque = user_opaque_identifier(pool, user.id, lctx.db_type(), lctx.id(), computed, req.ctx.clock.now_naive()).await?;
-        if privacy != "anonymous" || !effective_url.contains("edu-apps.org") {
-            out.insert("user_id".into(), user_opaque);
+        if !native {
+            let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + user.id), key);
+            let user_opaque = user_opaque_identifier(pool, user.id, lctx.db_type(), lctx.id(), computed, req.ctx.clock.now_naive()).await?;
+            if privacy != "anonymous" || !effective_url.contains("edu-apps.org") {
+                out.insert("user_id".into(), user_opaque);
+            }
         }
         if include_name {
             out.insert("lis_person_name_full".into(), uname.to_string());
@@ -3498,7 +3631,7 @@ async fn lti1_html_params(
             lctx.root_account_id(),
         )
         .await?;
-        if is_public && computed.roles.contains("Mentor") {
+        if !native && is_public && computed.roles.contains("Mentor") {
             if let Some(cid) = lctx.course_id() {
                 let obs = canvas_db::lti13_launch::current_observee_ids(pool, user.id, cid).await?;
                 let mut mentor_ids = Vec::with_capacity(obs.len());
@@ -3596,6 +3729,18 @@ async fn lti1_html_params(
     };
     let mut expanded = BTreeMap::new();
     variables::append_and_expand_custom_fields(&mut expanded, settings, shape.resource_type, &ectx);
+    if native {
+        out.retain(|k, _| matches!(k.as_str(),
+            "roles" | "ext_roles" | "resource_link_id" | "resource_link_title" |
+            "context_id" | "context_title" | "context_label" | "user_image" |
+            "lis_person_name_full" | "lis_person_name_given" | "lis_person_name_family" |
+            "lis_person_contact_email_primary" | "launch_presentation_locale" |
+            "launch_presentation_return_url" | "tool_consumer_instance_guid" |
+            "tool_consumer_instance_name" | "tool_consumer_info_product_family_code" |
+            "tool_consumer_info_version" | "custom_canvas_workflow_state" |
+            "custom_canvas_account_id" | "custom_canvas_account_sis_id"
+        ));
+    }
     if let Some(student) = req.student {
         out.insert("ext_lti_student_id".into(), student.global_id.to_string());
     }

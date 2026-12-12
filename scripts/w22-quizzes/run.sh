@@ -13,6 +13,10 @@ export CANVAS_RUST_SERVER_NAME="canvas-rust-test-server-$SLOT"
 export CANVAS_RUST_UPSTREAM="http://canvas-test-server-$SLOT:3000"
 export CANVAS_RUST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true -v $PWD/rust/config/file_store.yml:/usr/src/app/config/file_store.yml:ro"
 export CANVAS_RUST_BIN=${CANVAS_RUST_BIN:-/scratch/cargo/w22-quizzes/x86_64-unknown-linux-musl/gate/canvas-server}
+if [[ "$1" == search ]]; then
+  export SLOT
+  exec python3 -B "$d/search_fixture.py"
+fi
 rust/scripts/rails-test-server.sh >/dev/null
 if [[ "${RAILS_ONLY:-0}" != "1" ]]; then
   rust/scripts/rust-test-server.sh >/dev/null

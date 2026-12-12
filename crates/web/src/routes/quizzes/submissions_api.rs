@@ -55,7 +55,7 @@ fn status_symbol(status: StatusCode) -> &'static str {
 }
 
 /// `reject!` / a service error: a `RequestError`, rendered status first.
-fn reject_json(call: &Call, status: StatusCode, msg: &str) -> Response {
+pub(super) fn reject_json(call: &Call, status: StatusCode, msg: &str) -> Response {
     call.enc.render(
         status,
         json!({ "status": status_symbol(status), "message": msg }),
@@ -785,7 +785,7 @@ async fn submissions_index_action(
         if !pending.is_empty() {
             graded_any = true;
             for qs in pending {
-                super::submit::grade_outstanding(&call.ctx, &course, &quiz, qs, now).await?;
+                super::submit::grade_outstanding(&call.ctx, &call.origin, &course, &quiz, qs, now).await?;
             }
         }
     }
@@ -2005,11 +2005,7 @@ async fn submissions_create_action(
         return Ok(resp);
     }
 
-    // Module items that could be locked by their module (prerequisites,
-    // `unlock_at`, sequential progress) go to Rails' `locked_for?`.
     let module_locked = if cp.read_as_admin || rights.update {
-        super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, call.ctx.clock.now_naive())
-            .await?;
         false
     } else {
         super::module_action::load_with_lock(
@@ -2092,28 +2088,18 @@ async fn submissions_create_action(
     }
 
     // `assert_retriability!`
-    let settings_only_id = if let Some(ref ex) = existing {
-        if ex.workflow_state == "settings_only" {
-            Some(ex.id)
-        } else {
-            let allowed = quiz.allowed_attempts.unwrap_or(1);
-            let extra = ex.extra_attempts.unwrap_or(0);
-            let att = ex.attempt.unwrap_or(0);
-            let retriable =
-                ex.is_completed() && (allowed < 1 || att < allowed + extra);
-            if !retriable {
-                return Ok(reject_json(
-                    &call,
-                    StatusCode::CONFLICT,
-                    "a quiz submission already exists",
-                ));
-            }
-            // a retry: `generate_submission` starts the next attempt on this row
-            Some(ex.id)
+    if let Some(ref ex) = existing {
+        let allowed = quiz.allowed_attempts.unwrap_or(1);
+        let extra = ex.extra_attempts.unwrap_or(0);
+        let att = ex.attempt.unwrap_or(0);
+        if !ex.is_settings_only() && !(ex.is_completed() && (allowed < 1 || att < allowed + extra)) {
+            return Ok(reject_json(
+                &call,
+                StatusCode::CONFLICT,
+                "a quiz submission already exists",
+            ));
         }
-    } else {
-        None
-    };
+    }
 
     let generated_qdata: Option<String> = if quiz.quiz_data.is_none()
         && qdb::count_active_quiz_questions(pool, quiz.id).await? > 0
@@ -2129,90 +2115,10 @@ async fn submissions_create_action(
     if let Some(ref gd) = generated_qdata {
         quiz_for_gen.quiz_data = Some(gd.clone());
     }
-    let sub_questions = if quiz_for_gen.quiz_data.is_some() {
-        super::take_page::build_submission_questions_json(&quiz_for_gen)?
-    } else {
-        Vec::new()
-    };
-    let quiz_data_yaml = super::take_page::submission_quiz_data_yaml(
-        &sub_questions,
-        quiz_for_gen.quiz_data.as_deref(),
-        None,
-    );
-    let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
-    let extra_time = existing.as_ref().and_then(|s| s.extra_time).unwrap_or(0);
-    let manually_unlocked = existing
-        .as_ref()
-        .is_some_and(|s| s.manually_unlocked.unwrap_or(false));
-    let end_at = super::take_page::compute_submission_end_at(
-        &quiz,
-        extra_time,
-        manually_unlocked,
-        eff_lock,
-        in_paced,
-        now,
-    );
-    let token = random_hex_token();
-
-    // `update_assignment_submission`: a quiz for an online_quiz assignment
-    // links the user's submission when it saves
-    let link_submission = match quiz.assignment_id {
-        Some(aid) => match canvas_db::media_services_rows::quiz_assignment_submission(pool, aid, me).await? {
-            Some((types, Some(sub))) if types.as_deref() == Some("online_quiz") => Some(sub),
-            Some((types, None)) if types.as_deref() == Some("online_quiz") => {
-                let sid = canvas_db::submissions_rows::find_or_create_submission_minimal(
-                    pool,
-                    course.id,
-                    aid,
-                    me,
-                    course.root_account_id,
-                    now,
-                )
-                .await?;
-                Some(sid)
-            }
-            _ => None,
-        },
-        None => None,
-    };
-
-    let qs_id = qdb::create_or_start_first_quiz_submission(
-        pool,
-        settings_only_id,
-        quiz.id,
-        me,
-        quiz.points_possible,
-        quiz.root_account_id.or(Some(course.root_account_id)),
-        ver as i32,
-        &quiz_data_yaml,
-        &token,
-        end_at,
-        now,
-    )
-    .await?;
-
-    if let Some(sub) = link_submission {
-        canvas_db::media_services_rows::link_quiz_submission(pool, qs_id, sub).await?;
-    }
-
-    let ev_data = json!({
-        "quiz_version": ver,
-        "quiz_data": super::take_page::event_quiz_data(sub_questions, quiz.quiz_data.as_deref()),
-    });
-    // the json column encodes through `ActiveSupport::JSON`
-    let ev_data_str = crate::api::json::escape_html_entities(&serde_json::to_string(&ev_data).unwrap_or_default());
-    let new_attempt = existing.as_ref().map_or(1, |s| s.attempt.unwrap_or(0) + 1);
-    let _ = qdb::insert_quiz_submission_event(
-        pool,
-        qs_id,
-        new_attempt,
-        "submission_created",
-        Some(&ev_data_str),
-        None,
-        quiz.root_account_id.or(Some(course.root_account_id)),
-        now,
-    )
-    .await;
+    let draw = super::take_page::build_submission_questions(&call, &quiz_for_gen).await?;
+    let qs_id = super::take_page::start_attempt(
+        &call, &course, &quiz_for_gen, Some(me), None, Some(false), existing.as_ref(), draw, eff_lock, in_paced,
+    ).await?;
 
     let _ = qdb::log_asset_user_access_level(
         pool,

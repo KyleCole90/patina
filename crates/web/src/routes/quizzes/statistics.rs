@@ -124,33 +124,11 @@ pub(super) fn oj_floats(v: &mut Value) {
         Value::Object(o) => o.values_mut().for_each(oj_floats),
         Value::Number(n) if n.is_f64() => {
             if let Some(f) = n.as_f64() {
-                *v = float_json(oj_round(f));
+                *v = float_json(crate::api::json::oj_round(f));
             }
         }
         _ => {}
     }
-}
-
-fn oj_round(d: f64) -> f64 {
-    if !d.is_finite() || d.fract() == 0.0 {
-        return d;
-    }
-    let sci = format!("{d:.15e}");
-    let Some((mant, exp)) = sci.split_once('e') else {
-        return d;
-    };
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let g = if !(-4..16).contains(&exp) {
-        let m = mant.trim_end_matches('0').trim_end_matches('.');
-        format!("{m}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
-    } else {
-        let fixed = format!("{d:.*}", (15 - exp) as usize);
-        fixed.trim_end_matches('0').trim_end_matches('.').to_string()
-    };
-    if g.len() >= 17 && (g.ends_with("0001") || g.ends_with("9999")) {
-        return d;
-    }
-    sci.parse().unwrap_or(d)
 }
 
 /// `floats.sum` in Ruby.
@@ -632,6 +610,49 @@ fn numerical_metrics(q: &Obj, responses: &[Obj]) -> Result<Obj, Fallback> {
 }
 
 /// `CanvasQuizStatistics.analyze`, or `None` when no analyzer handles the type.
+/// StudentAnalysis#stats_for_question falls back to QuizQuestion::Base#stats
+/// for question types without a canvas_quiz_statistics analyzer.
+fn legacy_stats(question: &Obj, responses: &[Obj]) -> Result<Obj, Fallback> {
+    let mut stat = question.clone();
+    let users: Vec<_> = responses.iter().map(|r| r.get("user_id").cloned().unwrap_or(Value::Null)).collect();
+    let values: Vec<_> = responses.iter().map(|r| {
+        let text = r.get("text").and_then(Value::as_str).unwrap_or_default();
+        crate::stringex::strip_html_tags(text)
+    }).collect();
+    stat.insert("responses".into(), json!(responses.len()));
+    stat.insert("response_values".into(), json!(values));
+    stat.insert("unexpected_response_values".into(), json!([]));
+    stat.insert("user_ids".into(), json!(users));
+    let answers = stat.get_mut("answers").and_then(Value::as_array_mut)
+        .ok_or_else(|| Fallback::raised("NoMethodError", "undefined method 'each' for quiz answers".into()))?;
+    let mut matched = Vec::new();
+    for answer in &mut *answers {
+        if !answer.is_object() {
+            return Err(Fallback::raised("TypeError", "invalid quiz answer".into()));
+        }
+        let mut ids = Vec::new();
+        for (r, user) in responses.iter().zip(&users) {
+            let md5 = r.get("text").and_then(Value::as_str).map(str::trim)
+                .filter(|s| !s.is_empty()).map(|s| Value::String(md5_hex(s)));
+            let id = &answer["id"];
+            if id == r.get("answer_id").unwrap_or(&Value::Null) || id == md5.as_ref().unwrap_or(&Value::Null) {
+                ids.push(user);
+                matched.push(user);
+            }
+        }
+        answer["responses"] = json!(ids.len());
+        answer["user_ids"] = json!(ids);
+    }
+    if matched.len() < responses.len() {
+        let missing: Vec<_> = users.iter().filter(|user| !matched.contains(user)).collect();
+        answers.push(json!({
+            "responses": responses.len() - matched.len(), "id": "none",
+            "weight": 0, "text": "No Answer", "user_ids": missing,
+        }));
+    }
+    Ok(stat)
+}
+
 fn analyze(q: &Obj, responses: &mut [Obj]) -> Result<Option<Obj>, Fallback> {
     let qt = q.get("question_type").and_then(Value::as_str).unwrap_or("");
     Ok(Some(match qt {
@@ -861,16 +882,18 @@ async fn student_analysis(pool: &canvas_db::PgPool, s: &Stats<'_>) -> Result<Obj
             .find(|(k, _)| *k == oid)
             .map(|(_, r)| r.clone())
             .unwrap_or_default();
-        let Some(analysis) = analyze(obj, &mut responses)? else {
-            return Err(Fallback("quiz statistics legacy question stats"));
-        };
-        let mut stat = Map::new();
-        for k in ["id", "question_type", "question_text", "position"] {
-            if let Some(v) = obj.get(k) {
-                stat.insert(k.into(), v.clone());
+        let mut stat = if let Some(analysis) = analyze(obj, &mut responses)? {
+            let mut stat = Map::new();
+            for k in ["id", "question_type", "question_text", "position"] {
+                if let Some(v) = obj.get(k) {
+                    stat.insert(k.into(), v.clone());
+                }
             }
-        }
-        stat.extend(analysis);
+            stat.extend(analysis);
+            stat
+        } else {
+            legacy_stats(obj, &responses)?
+        };
         if s.anonymous {
             if let Some(Value::Array(ans)) = stat.get_mut("answers") {
                 for a in ans.iter_mut().filter_map(Value::as_object_mut) {

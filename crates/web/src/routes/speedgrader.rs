@@ -12,6 +12,8 @@ mod moderation;
 pub(crate) mod page;
 mod rubric_assessments;
 mod rubric_assessments_extra;
+pub(crate) use rubric_assessments::{calculate_outcome_percent, parse_outcome_scoring, proficiency_scoring, write_result_version};
+pub(crate) use rubric_assessments_extra::enqueue_student_outcome_rollup;
 mod settings;
 
 // Legacy `Submission#as_json` pieces, shared with `submissions#update` (web).

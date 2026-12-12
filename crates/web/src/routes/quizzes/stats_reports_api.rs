@@ -613,22 +613,10 @@ async fn reports_abort_action(
 
     // Case 1: a generated CSV: `csv_attachment.destroy_permanently_plus`, then
     // `statistics.progress&.destroy`
-    if let Some(att_id) = qdb::find_quiz_statistics_attachment_id(pool, stat.id).await? {
-        let Some((root, filename, instfs, children, lti_assets)) =
-            qdb::report_attachment_for_destroy(pool, att_id).await?
-        else {
-            return Err(Fallback("quiz_report abort attachment row"));
-        };
+    if let Some(att_id) = qdb::find_quiz_statistics_attachment_id(pool, stat.id).await?
+    {
         let progresses = qdb::quiz_statistics_progress_ids(pool, stat.id).await?;
-        if root.is_some() || instfs.is_some() || children > 0 || lti_assets > 0 || progresses.len() > 1 {
-            return Err(Fallback("quiz_report abort destroys csv attachment"));
-        }
-        // `destroy_content`: `FileUtils.rm_f(full_filename)` on local storage
-        if let Some(name) = filename.as_deref() {
-            let store = crate::file_store::LocalStore::from_env(call.ctx.app.test_mode)?;
-            let _ = std::fs::remove_file(store.full_filename(att_id, name));
-        }
-        qdb::destroy_attachment_row(pool, att_id).await?;
+        crate::routes::files::purge_generated_attachment(&call, att_id).await?;
         if let Some(pid) = progresses.first() {
             qdb::delete_progress_row(pool, *pid).await?;
         }
@@ -945,7 +933,7 @@ async fn outstanding_grade_action(
     }
     // each in the order Postgres returned them, as `select(&:needs_grading?).each`
     for qs in pending {
-        super::submit::grade_outstanding(&call.ctx, &course, &quiz, qs, now).await?;
+        super::submit::grade_outstanding(&call.ctx, &call.origin, &course, &quiz, qs, now).await?;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -982,8 +970,17 @@ pub(super) async fn filter_students_for_differentiated_quiz(
 ) -> Result<Vec<i64>, Fallback> {
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
-    if all_ovs.iter().any(|o| o.context_module_id.is_some()) {
-        return Err(Fallback("quiz_submission_users module overrides"));
+    if all_ovs.iter().any(|o| o.context_module_id.is_some() || o.set_type == "Group")
+        || !qdb::quiz_module_overrides(pool, course_id, quiz.id).await?.is_empty()
+    {
+        let mut visible = Vec::new();
+        for id in all_student_ids {
+            if canvas_db::modules_rows::visible_quiz_ids_for_students(pool, course_id, &[id])
+                .await?.contains(&quiz.id) {
+                visible.push(id);
+            }
+        }
+        return Ok(visible);
     }
     let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;

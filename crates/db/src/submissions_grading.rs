@@ -2871,7 +2871,11 @@ async fn save_loaded_submission(
             post_manually,
             discussion_checkpoints_enabled,
             request_id,
-            loaded_version_leading: Some(&["score", "workflow_state", "grade"][..]),
+            loaded_version_leading: Some(if resave && asg.submission_types.as_deref() == Some("online_quiz") {
+                &["assignment_id", "workflow_state", "grade"][..]
+            } else {
+                &["score", "workflow_state", "grade"][..]
+            }),
             suspend_assignment_callbacks: resave,
             ..SaveOpts::default()
         },
@@ -3536,6 +3540,9 @@ pub struct QuizGradeFields<'a> {
 pub enum QuizSubmissionInstance {
     /// `find_or_create_submission`'s, on completion.
     Found,
+    /// A completed ungraded attempt acquiring an assignment. The web
+    /// controller suspends due-date caching, so this can create the row.
+    Relink { created: bool },
     /// `update_scores`' `submission`: `mark_unread` loaded it and
     /// `with_versioning(explicit: true, &:save)` saved it first.
     /// `sent_to_stream` is that save's `@already_sent_to_stream`.
@@ -3609,6 +3616,29 @@ pub async fn save_quiz_submission_grade(
         find_or_create_submission_full(pool, course.id, asg.id, user_id, asg.root_account_id, now)
             .await?;
 
+    let created = matches!(f.instance, QuizSubmissionInstance::Relink { created: true });
+    if created {
+        // find_or_create_submission saved an empty submission before
+        // update_assignment_submission assigned the score. Only created_at
+        // and updated_at are times, and they share one TimeWithZone.
+        use canvas_core::yaml::RubyValue as R;
+        let mut attrs = before.loaded_ruby_entries(&[]);
+        for (key, value) in &mut attrs {
+            match key {
+                R::Str(k) if k == "created_at" => {
+                    if let R::Object { ivars, .. } = value {
+                        for (_, field) in ivars {
+                            if let R::Anchor(_, inner) = field { *field = (**inner).clone(); }
+                        }
+                    }
+                    *value = R::Anchor(1, Box::new(value.clone()));
+                }
+                R::Str(k) if k == "updated_at" => *value = R::Alias(1),
+                _ => {}
+            }
+        }
+        insert_submission_version_and_index(pool, &before, yaml::encode_ruby(&R::Hash(attrs)), now).await?;
+    }
     let mut sub = before.clone();
     if f.kept_score.is_some() {
         sub.score = f.kept_score;
@@ -3650,7 +3680,7 @@ pub async fn save_quiz_submission_grade(
         &SaveOpts {
             regraded,
             audit_grade_changes: false,
-            versioning: Versioning::Save,
+            versioning: if created { Versioning::Explicit } else { Versioning::Save },
             graded_anonymously_set: false,
             post_manually: f.post_manually,
             discussion_checkpoints_enabled: false,
@@ -3659,6 +3689,12 @@ pub async fn save_quiz_submission_grade(
             request_id: f.request_id,
             loaded_version_leading: Some(match f.instance {
                 QuizSubmissionInstance::Found => QUIZ_COMPLETE_LEADING,
+                QuizSubmissionInstance::Relink { created: true } => &[],
+                QuizSubmissionInstance::Relink { created: false } => &[
+                    "assignment_id", "score", "submitted_at", "grade_matches_current_submission",
+                    "quiz_submission_id", "graded_at", "grader_id", "body", "user_id", "submission_type",
+                    "posted_at", "updated_at", "workflow_state", "grade",
+                ],
                 QuizSubmissionInstance::AfterExplicitSave { .. } => QUIZ_EXPLICIT_LEADING,
             }),
             already_sent_to_stream: matches!(
@@ -6358,6 +6394,9 @@ async fn late_policy_applicator(
             if !changed {
                 continue;
             }
+            // A quiz date change runs the applicator on loaded submissions.
+            // The save retains the fields already read and broadcasts the grade.
+            let quiz = asg.submission_types.as_deref() == Some("online_quiz");
             let opts = SaveOpts {
                 regraded: false,
                 audit_grade_changes: false,
@@ -6368,8 +6407,8 @@ async fn late_policy_applicator(
                 ignore_unposted_anonymous: false,
                 suspend_delete_submission_drafts: false,
                 request_id: create_request.unwrap_or_default(),
-                loaded_version_leading: create_request.map(|_| {
-                    &[
+                loaded_version_leading: if create_request.is_some() {
+                    Some(&[
                         "assignment_id",
                         "points_deducted",
                         "late_policy_status",
@@ -6377,10 +6416,16 @@ async fn late_policy_applicator(
                         "score",
                         "workflow_state",
                         "posted_at",
-                    ][..]
-                }),
-                already_sent_to_stream: create_request.is_none(),
-                suspend_assignment_callbacks: create_request.is_none(),
+                    ][..])
+                } else {
+                    quiz.then_some(if is_missing {
+                        &["assignment_id", "points_deducted", "late_policy_status", "grade_matches_current_submission", "score", "workflow_state", "posted_at"][..]
+                    } else {
+                        &["assignment_id", "points_deducted", "late_policy_status", "score"][..]
+                    })
+                },
+                already_sent_to_stream: create_request.is_none() && !quiz,
+                suspend_assignment_callbacks: create_request.is_none() && !quiz,
             };
             save_submission_with_callbacks(
                 pool,

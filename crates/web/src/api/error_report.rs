@@ -12,6 +12,11 @@ use canvas_core::yaml::{self, Value as Y};
 use crate::api::Fallback;
 use crate::ctx::Ctx;
 
+/// ShowExceptions rewrites PATH_INFO and REQUEST_METHOD to dispatch the
+/// error page, preserving the original REQUEST_PATH in the Rack environment.
+#[derive(Clone)]
+pub(crate) struct OriginalRequestPath(pub String);
+
 /// What the handler knows about the exception and the route.
 pub struct Raised<'a> {
     /// `exception.class.name` (the `category` column).
@@ -79,6 +84,10 @@ const FILTERED: &[&str] = &[
 /// `LoggingFilter.filter_params(params).inspect` for a form body: Rack's
 /// nested hash with string keys, `"key" => "value"`.
 pub fn inspect_form(body: &[u8]) -> String {
+    inspect_fields(form_urlencoded::parse(body).map(|(k, v)| (k.into_owned(), v.into_owned())))
+}
+
+fn inspect_fields(fields: impl IntoIterator<Item = (String, String)>) -> String {
     #[derive(Default)]
     struct Node(Vec<(String, Entry)>);
     enum Entry {
@@ -161,7 +170,7 @@ pub fn inspect_form(body: &[u8]) -> String {
         format!("{{{}}}", items.join(", "))
     }
     let mut root = Node::default();
-    for (k, v) in form_urlencoded::parse(body) {
+    for (k, v) in fields {
         let mut keys = Vec::new();
         let (head, mut rest) = match k.find('[') {
             Some(i) => (&k[..i], &k[i..]),
@@ -178,7 +187,7 @@ pub fn inspect_form(body: &[u8]) -> String {
         if named[0].is_empty() || named.iter().skip(2).any(String::is_empty) || (named.len() > 1 && named[1].is_empty() && named.len() < 3) {
             continue;
         }
-        insert(&mut root, &keys, v.into_owned());
+        insert(&mut root, &keys, v);
     }
     render(&root)
 }
@@ -189,6 +198,8 @@ pub fn inspect_body(content_type: Option<&str>, body: &[u8]) -> Option<String> {
     let ct = content_type.unwrap_or("");
     if ct.starts_with("application/x-www-form-urlencoded") {
         Some(inspect_form(body))
+    } else if ct.starts_with("multipart/related") {
+        super::params::multipart_fields(ct, body).map(inspect_fields)
     } else if ct.starts_with("application/json") {
         Some(inspect_json(body))
     } else {
@@ -455,7 +466,8 @@ fn push_request_env(data: &mut Vec<(Y, Y)>, parts: &Parts, path_parameters: &[(&
         ("QUERY_STRING", Some(filter(&format!("?{query}")))),
         ("REMOTE_HOST", None),
         ("REQUEST_METHOD", Some(parts.method.as_str().to_string())),
-        ("REQUEST_PATH", Some(path.to_string())),
+        ("REQUEST_PATH", Some(parts.extensions.get::<OriginalRequestPath>()
+            .map_or_else(|| path.to_string(), |original| original.0.clone()))),
         ("REQUEST_URI", Some(filter(&url))),
         ("SERVER_NAME", Some(server_name)),
         ("SERVER_PORT", Some(server_port)),
