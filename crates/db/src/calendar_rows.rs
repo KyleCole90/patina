@@ -1455,14 +1455,23 @@ pub async fn active_sections_for_courses(
     pool: &PgPool,
     course_ids: &[i64],
 ) -> Result<Vec<SectionCalRow>, sqlx::Error> {
+    let mut sections = active_sections_in_association_order(pool, course_ids).await?;
+    sections.sort_unstable_by_key(|s| s.id);
+    Ok(sections)
+}
+
+/// CalendarsController uses course_sections.active.pluck without an ORDER BY.
+pub async fn active_sections_in_association_order(
+    pool: &PgPool,
+    course_ids: &[i64],
+) -> Result<Vec<SectionCalRow>, sqlx::Error> {
     if course_ids.is_empty() {
         return Ok(vec![]);
     }
     sqlx::query_as(
         "SELECT id, name, course_id, workflow_state, root_account_id
          FROM public.course_sections
-         WHERE course_id = ANY($1) AND workflow_state = 'active'
-         ORDER BY id ASC",
+         WHERE course_id = ANY($1) AND workflow_state = 'active'",
     )
     .bind(course_ids)
     .fetch_all(pool)
@@ -2205,10 +2214,10 @@ pub async fn user_all_observer_enrollments(
 /// `user` to `context_user` (`context if context_type == "User"`), the reader
 /// is nil for non-User contexts so `self.user = user` always sets `user_id`,
 /// while for `User` contexts `self.user` is truthy so `user_id` is left alone.
-pub async fn fill_calendar_event_user(pool: &PgPool, id: i64, user_id: i64) -> Result<(), sqlx::Error> {
+pub async fn fill_calendar_event_user(pool: &PgPool, id: i64, user_id: impl Into<Option<i64>>) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.calendar_events SET user_id = $2 WHERE id = $1 AND context_type <> 'User'")
         .bind(id)
-        .bind(user_id)
+        .bind(user_id.into())
         .execute(pool)
         .await
         .map(drop)

@@ -239,6 +239,7 @@ pub async fn context_membership_type(
             .await?;
             Ok(exists.then(|| "AccountUser".to_string()))
         }
+        "User" if context_id == user_id => Ok(Some("User".to_owned())),
         _ => Ok(None),
     }
 }
