@@ -113,10 +113,12 @@ ban.settings[:banned_email_domains] = ["banned.example"]
 ban.save!
 make_user(ban, "Ban User")
 nonce_state = Canvas::Security.create_jwt({ aac_id: oidc.global_id, nonce: "seed-nonce", host: "www.example.com" }, 1.year.from_now)
-puts({
+ids = {
   root: root.id, user_p: user_p.id,
   sso: sso.id, sso_p: sso_p.id, cas: cas.id, oidc: oidc.id, google: google.id, microsoft: microsoft.id, clever: clever.id,
   flagged: flagged.id, fl_p: fl_p.id, fcas: fcas.id, foidc: foidc.id,
   disco: disco.id, doidc: doidc.id, disco2: disco2.id,
   mfa: mfa.id, otp_cookie:, otp_cookie_other_ip:, gw_ip:, sa_admin_p: sa_admin_p.id, nonce_state:, nonce_num_state:, nonce_blank_state:, mob: mob.id, mob2: mob2.id, ban: ban.id,
-}.to_json)
+}
+# EXTRA_SEED
+puts ids.to_json

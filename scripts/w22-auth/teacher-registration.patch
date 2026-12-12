@@ -1,0 +1,10 @@
+diff --git a/spec/selenium/new_login/registration/teacher_registration_page_spec.rb b/spec/selenium/new_login/registration/teacher_registration_page_spec.rb
+index 7c7667743bc..0126de088ca 100644
+--- a/spec/selenium/new_login/registration/teacher_registration_page_spec.rb
++++ b/spec/selenium/new_login/registration/teacher_registration_page_spec.rb
+@@ -63,4 +63,3 @@ describe "new login Teacher Registration page" do
+         f('[data-testid="back-button"]').click
+-        wait_for_selector("h1")
+-        expect(f("h1").text).to include("Welcome to Canvas")
++        expect(fxpath("//h1[contains(., 'Welcome to Canvas')]")).to be_displayed
+       end

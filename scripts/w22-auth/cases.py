@@ -266,4 +266,233 @@ SETS["gate4"] = lambda s: ms_office(s) + remember_me(s)
 SETS["gate4b"] = lambda s: delegated(s) + logout_pages(s)
 SETS["gate4c"] = lambda s: ms_office(s) + delegated(s)
 SETS["gate4d"] = lambda s: comm_channels(s) + remember_me(s)
-SETS["all"] = lambda s: [c for k in list(SETS) if k not in ("all", "gate4", "gate4b", "gate4c", "gate4d") for c in SETS[k](s)]
+SETS["all"] = lambda s: [c for k in list(SETS) if k not in ("isolation", "security", "token_scopes", "channels", "pages", "all", "gate4", "gate4b", "gate4c", "gate4d") for c in SETS[k](s)]
+
+
+def signed_in(cases):
+    # Drive the normal login flow. A test-only injected pseudonym skips
+    # the request that established the session and its cookies.
+    names = {"user": "plain.user", "sa_admin": "sa.admin", "limit": "at.limit",
+             "ban": "ban.user", "token_other": "token.other"}
+    for case in cases:
+        if case.who in names:
+            case.pre = [login(names[case.who] + "@example.com", root="ban" if case.who == "ban" else "root")]
+            case.who = None
+            if case.method != "GET":
+                case.headers = {**case.headers, "X-CSRF-Token": "@jar"}
+    return cases
+
+
+def login_pages(s):
+    out = []
+    for root in ("root", "observer", "spanish", "french", "ldap", "indexed", "modern", "captcha", "mob2"):
+        for mobile in (True, False):
+            label = "mobile" if mobile else "desktop"
+            out.append(Case(f"{root} {label}", "/login/canvas", root=root, write=True,
+                            headers=IPHONE if mobile else {}))
+    for root in ("root", "observer", "spanish", "modern", "captcha"):
+        for mobile in (True, False):
+            label = "mobile" if mobile else "desktop"
+            out.append(Case(f"missing password {root} {label}", "/login/canvas", root=root, method="POST",
+                            form={"pseudonym_session[unique_id]": "student@example.com"}, write=True,
+                            headers=IPHONE if mobile else {}))
+    return out + [
+        Case("confirm no session", "/login/oauth2/confirm", write=True),
+        Case("confirm signed in", "/login/oauth2/confirm", who="user", write=True),
+        Case("confirm flash", "/login/canvas", pre=[Case("no session", "/login/oauth2/confirm")], write=True),
+        Case("provider redirect", f"/accounts/{s['root']}/authentication_providers?canvas_login=1&authentication_provider=42&extra=bad", write=True),
+        Case("encoded provider", f"/accounts/{s['root']}/authentication_providers?authentication_provider=a%20%26%20b", write=True),
+        Case("nested provider", f"/accounts/{s['root']}/authentication_providers?authentication_provider%5B%5D=1", write=True),
+        Case("directory", "/login/ldap", root="ldap", write=True),
+        Case("directory mobile", "/login/ldap?id=42", root="ldap", headers=IPHONE, write=True),
+        Case("missing directory", "/login/ldap", write=True),
+        Case("missing xhr", "/login/ldap", headers=XHR, write=True),
+        Case("missing text", "/login/ldap", accept="text/plain", write=True),
+        Case("missing json", "/login/ldap", accept=JSON, write=True),
+        Case("missing with login referer", "/login/ldap", headers={"Referer": "http://www.example.com/login"}, write=True),
+        Case("id mobile", "/login/canvas?id=a%26b", headers=IPHONE, write=True),
+        Case("signed in", "/login/canvas", headers=IPHONE, who="user", write=True),
+        Case("site admin on another root", "/login/canvas", root="observer", who="sa_admin", write=True),
+    ]
+
+
+SETS["pages"] = lambda s: signed_in(login_pages(s))
+
+
+def channel_errors(s):
+    url = "/api/v1/users/self/communication_channels"
+    reset = f"/api/v1/accounts/{s['root']}/bounced_communication_channels/reset"
+    admin = "sa_admin"
+    def create(label, form, **kw):
+        return Case(label, url, method="POST", form=form, accept=JSON, write=True, **kw)
+    def channel(kind, address):
+        return {"communication_channel[type]": kind, "communication_channel[address]": address}
+    return [
+        create("no address", {"communication_channel[type]": "email"}, who="user"),
+        create("empty address", channel("email", ""), who="user"),
+        create("missing type", {"communication_channel[address]": "a@b.example"}, who="user"),
+        create("empty type and address", channel("", ""), who="user"),
+        create("unknown type", channel("fax", "a@b.example"), who="user"),
+        create("duplicate", channel("email", "plain.user@example.com"), who="user"),
+        create("non-hash string", {"communication_channel": "abc"}, who="user"),
+        create("non-hash list", {"communication_channel[]": "abc"}, who="user"),
+        create("logged out", channel("email", "test@example.com")),
+        create("upper-case banned", channel("email", "me@BANNED.EXAMPLE"), root="ban", who="ban"),
+        create("allowed subdomain", channel("email", "me@sub.banned.example"), root="ban", who="ban"),
+        create("limit", channel("email", "test@example.com"), who="limit"),
+        Case("web build login", "/communication_channels", method="POST", who="user", accept=JSON, headers=XHR,
+             form={**channel("email", "another@example.com"), "build_pseudonym": "1"}, write=True),
+        Case("web duplicate login", "/communication_channels", method="POST", who="user", accept=JSON, headers=XHR,
+             form={**channel("email", "plain.user@example.com"), "build_pseudonym": "1"}, write=True),
+        Case("web own list", f"/communication_channels?user_id={s['user']}", who="user", accept=JSON, write=True),
+        Case("web other list", f"/communication_channels?user_id={s['other']}", who="user", write=True),
+        Case("web destroy", "/communication_channels/0", method="DELETE", who="user", accept=JSON,
+             form={"type": "email", "address": "PLAIN.USER@example.com"}, write=True),
+        Case("web destroy other", "/communication_channels/0", method="DELETE", who="user", accept=JSON,
+             form={"type": "email", "address": "other.user@example.com"}, write=True),
+        Case("SIS pagination", "/api/v1/users/sis_user_id:space%20id/communication_channels", who="user", accept=JSON, write=True),
+        Case("reset", reset, who=admin, method="POST", accept=JSON, form={}, write=True),
+        Case("filtered reset", reset, who=admin, method="POST", accept=JSON, write=True,
+             form={"pattern": "*@example.com", "path_type": "email", "order": "desc", "with_invalid_paths": "0",
+                   "after": "2026-01-01", "before": "2026-12-01"}),
+        Case("reset after", reset, who=admin, method="POST", accept=JSON, write=True,
+             form={"after": "2026-02-01 12:00:00.123456789", "pattern": "foo: bar"}),
+        Case("reset blank", reset, who=admin, method="POST", accept=JSON, write=True,
+             form={"after": "", "pattern": "", "path_type": ""}),
+        Case("reset refused", reset, who="user", method="POST", accept=JSON, form={"pattern": "*"}, write=True),
+        Case("reset logged out", reset, method="POST", accept=JSON, form={"pattern": "*"}, write=True),
+    ]
+
+
+SETS["channels"] = lambda s: signed_in(channel_errors(s))
+
+
+def token_scopes(s):
+    def api(name, method, token, who="user", target="self"):
+        path = f"/api/v1/users/{target}/tokens"
+        if method == "PUT":
+            path += f"/{s['active']}"
+        return Case(name, path, who=who, method=method, json_body={"token": token}, accept=JSON, write=True)
+
+    def activate(key, who="user", **attrs):
+        path = f"/profile/tokens/{s[key]}/activate"
+        return Case(f"activate {key} {who} {attrs.get('accept', 'html')}", path, who=who,
+                    method="POST", form={}, write=True, **attrs)
+
+    valid = {"purpose": "Reports", "scopes": ["url:GET|/api/v1/users"]}
+    invalid = {"purpose": "Invalid", "scopes": ["wrong"]}
+    return [
+        api("scoped create", "POST", valid),
+        api("invalid create", "POST", invalid),
+        api("invalid purpose and scope", "POST", {**invalid, "purpose": ""}),
+        api("scoped logged out", "POST", valid, who=None),
+        api("scoped unauthorized", "POST", valid, who="token_other", target=s["owner"]),
+        api("admin expiration", "POST", valid, who="sa_admin"),
+        api("admin shorter", "POST", {**valid, "expires_at": "2026-12-11T01:02:03Z"}, who="sa_admin"),
+        api("invalid param", "POST", 22),
+        api("scoped update", "PUT", valid),
+        api("invalid update", "PUT", invalid),
+        api("clear scopes", "PUT", {"scopes": []}),
+        api("ignore scalar", "PUT", {"scopes": "wrong", "purpose": "Updated"}),
+        api("long purpose", "PUT", {"purpose": "x" * 256}),
+        api("wrong param", "PUT", False),
+        activate("active"), activate("pending"), activate("obsolete", accept=JSON),
+        activate("pending", who=None), activate("pending", who=None, accept=JSON),
+        activate("pending", who="token_other", accept=JSON),
+    ]
+
+
+SETS["token_scopes"] = lambda s: signed_in(token_scopes(s))
+
+
+def security(s):
+    out = [Case(key, f"/oauth/redirect_proxy?code=a%26b&state={s[key]}", write=True)
+           for key in ("fragment", "no_query", "relative", "missing", "spaces", "unicode", "empty")]
+    out.extend([
+        Case("proxy logged in", f"/oauth/redirect_proxy?state={s['fragment']}", who="user", write=True),
+        Case("proxy invalid state", "/oauth/redirect_proxy?state=bad", write=True),
+        Case("default kid", "/api/lti/security/jwks", accept=JSON, write=True),
+        Case("short timestamp", "/login/oauth2/jwks?rotation_check=1", accept=JSON, write=True),
+        Case("malformed kid", "/internal/services/jwks?rotation_check=1", accept=JSON, write=True),
+    ])
+    return out
+
+
+SETS["security"] = lambda s: signed_in(security(s))
+
+
+# The Rust session policy intentionally rejects cross-tenant user cookies
+# that OSS Rails accepts. Keep this discrepancy independently reproducible.
+SETS["isolation"] = lambda s: signed_in([
+    Case("other root", "/login/canvas", root="observer", who="user", write=True),
+])
+
+
+def debugging(s):
+    def debug(name, provider, method, account="sso", who="sa_admin", **kw):
+        path = f"/accounts/{s[account]}/authentication_providers/{s[provider]}/debugging"
+        return Case(name, path, method=method, who=who, write=True, **kw)
+
+    return [
+        debug("cas html", "cas", "PUT"),
+        debug("google html", "google", "PUT"),
+        debug("oidc json", "oidc", "PUT", accept=JSON, headers=XHR),
+        debug("child redirect", "cas", "GET", account="sub"),
+        debug("denied", "cas", "GET", account="root", who="user"),
+        debug("logged out", "cas", "GET", who=None),
+        debug("denied json", "cas", "GET", who="user", accept=JSON, headers=XHR),
+        debug("inactive", "cas", "GET"),
+        debug("unsupported", "clever", "PUT"),
+        debug("unsupported show", "clever", "GET"),
+        debug("unsupported stop", "clever", "DELETE"),
+        *[Case("sub " + name, f"/accounts/{s['sub']}/test_ldap_{name}", who="sa_admin", write=True)
+          for name in ("connections", "binds", "searches", "logins")],
+    ]
+
+
+SETS["debugging"] = lambda s: signed_in(debugging(s))
+
+
+def formats(s):
+    return [
+        Case("login json", "/login/canvas", accept="application/json", write=True),
+        Case("login xhr json", "/login/canvas", accept=JSON, headers=XHR, write=True),
+        Case("logout json", "/logout", who="user", accept="application/json", write=True),
+        Case("logout xhr json", "/logout", who="user", accept=JSON, headers=XHR, write=True),
+    ]
+
+
+SETS["formats"] = lambda s: signed_in(formats(s))
+
+
+def policy(s):
+    def create(name, password, confirm=True, who="sa_admin", **params):
+        attrs = {"unique_id": "policy@example.com", "password": password, **params}
+        if confirm is not None:
+            attrs["password_confirmation"] = password if confirm is True else confirm
+        return Case(name, "/users/self/pseudonyms", method="POST", accept=JSON, write=True,
+                    who=who, headers=XHR, form={f"pseudonym[{k}]": v for k, v in attrs.items()})
+
+    return [
+        create("repeat letters", "aaaaabbbb"),
+        create("repeat unicode", "éééééabcd"),
+        create("keyboard", "abqwert89"),
+        create("reverse", "edcba1234"),
+        create("multiple errors", "aaaaaedcba"),
+        create("exact limit", "dcba1234"),
+        create("no confirm", "dcba1234", None),
+        create("wrong confirm", "dcba1234", "different"),
+        create("empty confirm", "dcba1234", ""),
+        create("invalid account", "dcba1234", account_id="invalid"),
+        create("unauthorized", "qwert6789", who="user"),
+        create("logged out", "qwert6789", who=None),
+        *[Case(f"shape {v}", "/users/self/pseudonyms", method="POST", accept=JSON, write=True,
+               who="sa_admin", headers=XHR, json_body={"pseudonym": v}) for v in (1, "x", ["x"])],
+    ]
+
+
+SETS["policy"] = lambda s: signed_in(policy(s))
+
+
+SETS["logo"] = lambda s: [Case("login relative logo", "/login/canvas", write=True)]
+SETS["missing_logo"] = lambda s: [Case("login missing logo", "/login/canvas", write=True)]
