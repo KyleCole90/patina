@@ -69,8 +69,8 @@ pub struct AttachmentRows {
     pub canvadoc_submission_folders: HashSet<i64>,
     /// Default shard ID for `user.global_id` in Canvadocs signed `preview_url`.
     pub default_shard_id: i64,
-    /// Attachment IDs that have an `estimated_durations` row.
-    pub has_estimated_duration: HashSet<i64>,
+    /// Horizon course file durations, by attachment id.
+    pub durations: HashMap<i64, fdb::FileDuration>,
     /// Folder ID -> `(files_count, folders_count)` for visible-only and all-active modes.
     pub folder_counts_visible: HashMap<i64, (i64, i64)>,
     pub folder_counts_all: HashMap<i64, (i64, i64)>,
@@ -114,8 +114,7 @@ impl AttachmentRows {
 
         out.usage_rights = fdb::usage_rights_by_ids(pool, &ur_ids).await?;
         out.failed_uploads = fdb::failed_upload_attachment_ids(pool, &att_ids).await?;
-        out.has_estimated_duration =
-            fdb::attachments_with_estimated_duration(pool, &att_ids).await?;
+        out.durations = fdb::attachment_durations(pool, &att_ids).await?;
         if need.include_canvadoc_id {
             out.canvadoc_ids = fdb::canvadoc_document_ids(pool, &att_ids).await?;
         }
@@ -287,9 +286,6 @@ pub fn attachment_json(
     // Bail to Rails on unported features before building JSON.
     if opts.includes.iter().any(|i| i == "avatar") {
         return Err(Unported("attachment avatar_json"));
-    }
-    if arows.has_estimated_duration.contains(&a.id) {
-        return Err(Unported("attachment estimated_duration"));
     }
     let mut blueprint = None;
     if let Some(cid) = opts.blueprint_course_id {
@@ -464,6 +460,15 @@ pub fn attachment_json(
     // 8. visibility_level (only when context supports visibility, i.e., Course)
     if pa.supports_visibility() {
         m.insert("visibility_level".into(), a.visibility_level.clone().into());
+    }
+
+    if let Some(d) = arows.durations.get(&a.id)
+        && p.feature_enabled(AccountId(d.account_id), "horizon_course_setting")
+    {
+        m.insert("estimated_duration".into(), serde_json::json!({
+            "id": d.id, "duration": d.seconds,
+            "created_at": time(Some(d.created_at)), "updated_at": time(Some(d.updated_at)),
+        }));
     }
 
     // 9. Optional includes in Ruby's exact order

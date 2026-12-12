@@ -1,114 +1,198 @@
-//! `POST /assignments/:assignment_id/files/:id/inline_view` (`files#show`
-//! with `inline: "1"`): the doc preview's ping that the user viewed a file
-//! inline. `fetch` sends it without a CSRF token, so Rails'
-//! `verify_authenticity_token` (right after `load_user`) raises and
-//! `render_rescue_action` renders `shared/errors/AUT_message` with 422.
-//! `InvalidAuthenticityToken` is on ErrorReport's ignore list: no row.
+//! FilesController#show with the route default `inline: "1"`.
+//! SpeedGrader's assignment URL has the current user as its context.
+//! The assignment id neither scopes the file lookup nor grants access.
 
-use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, header, request::Parts};
+use axum::response::Response;
+use canvas_db::files_store as fdb;
+use canvas_policy::files_facts::FilesScope;
+use canvas_policy::ids::AccountId;
+use serde_json::json;
 
+use super::{FilePerm, check_attachment_access, show_html, show_json, viewer_id};
 use crate::AppState;
-use crate::api::Fallback;
-use crate::routes::auth::session_cookie::SessionHash;
+use crate::api::{self, Call, Fallback};
+use crate::page::{Req, error_pages::ErrorAt};
 
-pub(super) async fn inline_view(State(app): State<AppState>, req: Request) -> Response {
-    let headers = req.headers().clone();
+pub(super) async fn show(
+    State(app): State<AppState>,
+    Path((cid, fid)): Path<(String, String)>,
+    req: Request,
+    kind: Option<&'static str>,
+) -> Response {
+    dispatch(app, req, kind.map(|k| (k, cid)), fid).await
+}
+
+/// GETs asking for an inline ping, the JSON preview, or a download run
+/// through the same lookup and authorization as the dedicated POST.
+pub(super) fn handles(req: &Request) -> bool {
+    crate::routes::inbox::wants_json(req)
+        || form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
+            .any(|(k, _)| matches!(k.as_ref(), "inline" | "download" | "preview"))
+}
+
+pub(super) async fn dispatch(
+    app: AppState,
+    req: Request,
+    route: Option<(&'static str, String)>,
+    fid: String,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-    };
-    // the AUT rescue page renders whatever the format, like other error pages
-    crate::page::serve_error_page(app, parts, bytes, move |req| async move {
-        let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
-        let submitted = [req.params.get("authenticity_token"), h("x-csrf-token")];
-        if submitted.iter().any(|t| req.ctx.csrf.accepts(*t)) {
-            // the real ping: module progression and an asset access
-            return Err(Fallback("inline_view with a CSRF token"));
-        }
-        // `load_user` ran `masked_authenticity_token` first, so the
-        // `_csrf_token` cookie is never blank here: no `needs_cookies` redirect
-        let accept = h("accept").unwrap_or("*/*");
-        if h("x-requested-with").is_some() || accept.starts_with("text/plain") {
-            return Err(Fallback("inline_view xhr or text rescue"));
-        }
-        if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-            return Err(Fallback("inline_view rescue page with session state"));
-        }
-        let html_format = accept.contains("text/html") || accept.starts_with("*/*");
-        let key = &req.ctx.app.cookie_key;
-        let now_ts = req.ctx.clock.now().timestamp();
-        let mut sess = match req.ctx.session {
-            Some(_) => SessionHash::from_headers_with_expiry(key, &headers, now_ts, req.ctx.session_expire_after),
-            None => SessionHash::default(),
-        };
-        let shell = match req.ctx.login {
-            Some(_) => crate::page::Shell::load(&req).await?,
-            None => crate::page::Shell::load_anonymous(&req).await?,
-        };
-        let esc = crate::redirect::html_escape;
-        let user = req.ctx.login.as_ref();
-        let url = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
-        let (email_label, roles) = match user {
-            Some(_) => (
-                "Email (optional):",
-                format!(
-                    "\n      <input value=\"{}\" autocomplete=\"off\" type=\"hidden\" name=\"error[user_roles]\" id=\"error_user_roles\" />",
-                    esc(&shell.roles().join(","))
-                ),
-            ),
-            None => ("Email (required):", String::new()),
-        };
-        // `@current_user.email`: nil drops the `value` attribute
-        let email = match user {
-            Some(l) => canvas_db::chrome_counts::user_email(req.ctx.app.db.default_pool(), l.user.id).await?,
-            None => Some(String::new()),
-        };
-        let content = format!(
-            r##"<div style="width: 400px; margin-left: auto; margin-right: auto; margin-top: 50px;">
-  <h2>Page Error</h2>
-  <p>There was a problem with your last request.  You may have tried to perform an action after a long period of inactivity.  If that&#39;s the case, try going back, reloading the page you were working on, and resubmitting.  If not, please let us know what you were doing when the error happened.</p>
-  <a href="#" style="font-size: 1.2em;" class="submit_error_link discussion-topic">Click here to tell us what happened</a>
-  <form id="submit_error_form" style="display: none;" action="/error_reports" method="POST">
-  <input value="AUT" autocomplete="off" type="hidden" name="error[category]" id="error_category" />
-  <input autocomplete="off" type="hidden" name="error[id]" id="error_id" />
-  <input value="{url}" autocomplete="off" type="hidden" name="error[url]" id="error_url" />
-  <div style="width: 100%; margin: 0px auto;">
-    <input value="" type="text" name="error[username]" id="error_username" />
-    <textarea style="width: 100%; height: 100px; border: 1px solid #888;" name="error[comments]" id="error_comments">
-</textarea>
-      {email_label}{roles}
-    <input {email}style="border: 1px solid #888;" type="text" name="error[email]" id="error_email" />
-  </div>
-  <div class="button-container">
-    <button type="submit" class="btn">Send Comments</button>
-  </div>
-</form>
-
-</div>
-"##,
-            url = esc(&url),
-            email = email.map(|e| format!("value=\"{}\" ", esc(&e))).unwrap_or_default(),
+    let req = Request::from_parts(parts.clone(), body);
+    let mut res = api::serve_json(app.clone(), req, |call| async {
+        let mut res = action(call, route, fid, &parts, xhr, wants_json).await?;
+        res.headers_mut().insert(
+            "x-robots-tag",
+            HeaderValue::from_static("noindex, nofollow"),
         );
-        let mut env = serde_json::Map::new();
-        if html_format {
-            env.insert("SENTRY_BOOT_MESSAGE".into(), serde_json::json!("Invalid authenticity token on post"));
-        }
-        let page = crate::page::Page {
-            title: Some("Session Timeout".into()),
-            js_bundles: vec!["error_form"],
-            content,
-            env,
-            js_env_from_view: !html_format,
-            ..crate::page::Page::default()
-        };
-        let mut res = crate::page::render(&req, &shell, page).await?;
-        *res.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
-        // the layout swept the flash; `last_error_id` is nil, which `session[]=` doesn't store
-        sess.delete("flash");
-        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
         Ok(res)
     })
-    .await
+    .await;
+    // `open_limited_cors` runs after CSRF verification, before Attachment.find.
+    if res.headers().contains_key("x-robots-tag")
+        && res.extensions().get::<crate::proxy::Proxied>().is_none()
+    {
+        super::apply_limited_cors(res.headers_mut(), parts.headers.get(header::ORIGIN));
+    }
+    super::render_unauthorized_marker(app, parts, res).await
+}
+
+async fn action(
+    call: Call,
+    route: Option<(&'static str, String)>,
+    fid: String,
+    parts: &Parts,
+    xhr: bool,
+    wants_json: bool,
+) -> Result<Response, Fallback> {
+    if call.params.has("download") || call.params.has("preview") {
+        let path = parts
+            .uri
+            .path_and_query()
+            .map_or("", |p| p.as_str())
+            .to_owned();
+        return super::file_download_action(call, route, Some(fid), path, None).await;
+    }
+    super::safe_domain::check_sf_verifier(&call)?;
+    let viewer = viewer_id(&call);
+    let pool = call.ctx.app.db.default_pool();
+    let context = match route {
+        Some((kind, raw)) => {
+            let Ok(c) = super::resolve_context(&call, kind, &raw).await? else {
+                return Err(Fallback::not_found_at(ErrorAt {
+                    tab: Some("files"),
+                    robots_noindex: true,
+                    ..Default::default()
+                }));
+            };
+            Some((kind, c.context_id))
+        }
+        None => viewer.map(|id| ("User", id)),
+    };
+    let at = ErrorAt {
+        ctx: context,
+        tab: Some("files"),
+        robots_noindex: true,
+        student_view: true,
+        ..Default::default()
+    };
+    let not_found = || Fallback::not_found_at(at);
+    let id = api::find::find_id(&fid)?.ok_or_else(not_found)?;
+    let att = match context {
+        Some((kind, cid)) if viewer.is_some() && context != viewer.map(|id| ("User", id)) => {
+            fdb::attachment_or_replacement(pool, kind, cid, id).await?
+        }
+        _ => fdb::attachment_by_id(pool, id).await?,
+    }
+    .ok_or_else(not_found)?;
+    if att.file_state.as_deref() == Some("deleted") {
+        if wants_json && viewer.is_some() && att.user_id == viewer {
+            let mut res = call.json(json!({"deleted": true}));
+            super::w16_b2::apply_cache_buster(&mut res, xhr);
+            return Ok(res);
+        }
+        let deleted_in = match context {
+            Some(("Course", id)) => show_html::DeletedIn::Course(id),
+            Some(("User", id)) => show_html::DeletedIn::User(id),
+            None => show_html::DeletedIn::Nothing,
+            _ => return Err(Fallback("files#inline_view deleted")),
+        };
+        let mut req = Req::from_parts(call.ctx, parts);
+        return show_html::deleted_file(&mut req, &parts.headers, deleted_in, &att).await;
+    }
+    let mut perm = FilePerm::load(
+        &call,
+        FilesScope {
+            attachments: vec![att.id],
+            ..Default::default()
+        },
+    )
+    .await?;
+    let now = call.ctx.clock.now_naive();
+    let root = AccountId(call.ctx.domain_root_account.id);
+    if !check_attachment_access(
+        pool,
+        &mut perm,
+        &att,
+        viewer,
+        call.params.get("verifier"),
+        call.params.get("location"),
+        "read",
+        root,
+        now,
+    )
+    .await?
+    {
+        if wants_json {
+            return super::web_refuse_no_store(&call, true, "files#inline_view unauthorized HTML");
+        }
+        return Err(Fallback::unauthorized_at(ErrorAt {
+            ctx: context.filter(|c| Some(*c) != viewer.map(|id| ("User", id))),
+            login_no_store: true,
+            js_env_from_view: true,
+            ..at
+        }));
+    }
+    let show_json::Preview {
+        mut response,
+        module_read,
+        log_access,
+    } = if parts.method == axum::http::Method::POST || call.params.has("inline") {
+        show_json::Preview {
+            response: call.json(json!({"ok": true})),
+            module_read: true,
+            log_access: true,
+        }
+    } else {
+        show_json::render(&call, &mut perm, &att).await?
+    };
+    show_html::ensure_media_object(&call.ctx, &att)
+        .await
+        .map_err(Fallback::after_write)?;
+    if module_read {
+        super::preview_module_read(&call.ctx, &att, viewer)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    if log_access && let Some(uid) = viewer {
+        // Membership comes from get_context, but AssetUserAccess.get_correct_context
+        // stores the attachment's own context, even for another user's submission.
+        let membership = match context {
+            Some(("Course", cid)) => {
+                canvas_db::courses_rows::first_course_enrollment_type(pool, cid, uid)
+                    .await
+                    .map_err(Fallback::after_write)?
+            }
+            Some(("User", id)) if id == uid => Some("User".to_owned()),
+            _ => None,
+        };
+        canvas_db::users_file_access::log_file_access(pool, uid, &att, membership.as_deref(), now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    super::w16_b2::apply_cache_buster(&mut response, xhr);
+    Ok(response)
 }

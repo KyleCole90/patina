@@ -19,7 +19,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use canvas_db::files_store as fdb;
 
-use super::{Outcome, file_download_with_cors, full_path_of, parse_numeric_id, render_unauthorized_marker};
+use super::{Outcome, file_download_action, full_path_of, parse_numeric_id, render_unauthorized_marker};
 use crate::AppState;
 use crate::api::{self, Call, Fallback};
 use crate::page::error_pages::ErrorAt;
@@ -282,7 +282,6 @@ async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw
     });
     let fullpath = full_path_of(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
-    let origin_hdr = origin.clone();
     let (parts, body) = req.into_parts();
     let again = parts.clone();
     let mut res = api::serve(app.clone(), Request::from_parts(parts, body), move |call| async move {
@@ -314,7 +313,7 @@ async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw
                 }
             }
         }
-        file_download_with_cors(call, ctx_spec, Some(raw_file), fullpath, origin).await
+        file_download_action(call, ctx_spec, Some(raw_file), fullpath, None).await
     })
     .await;
     if let Some(m) = res.extensions_mut().get_mut::<ErrorAt>() {
@@ -325,7 +324,7 @@ async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw
     let mut res = render_unauthorized_marker(app, again, res).await;
     // `open_limited_cors` runs before the action
     if res.extensions().get::<crate::proxy::Proxied>().is_none() {
-        super::apply_limited_cors(res.headers_mut(), origin_hdr.as_ref());
+        super::apply_limited_cors(res.headers_mut(), origin.as_ref());
     }
     res
 }

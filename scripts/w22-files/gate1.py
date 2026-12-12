@@ -42,6 +42,7 @@ def send(base, case):
         "X-Canvas-Test-Domain-Root-Account": str(S["root"]),
         "Accept": extra.get("accept", "text/html,application/xhtml+xml,*/*;q=0.8"),
     }
+    hd.update(extra.get("headers", {}))
     if extra.get("test_host"):
         hd["X-Canvas-Test-Host"] = extra["test_host"]
     if extra.get("xhr"):
@@ -101,11 +102,20 @@ def compare(ra, rb):
     return probs
 
 
-def masked(cols, lines):
+def masked(table, cols, lines):
     names = [x.strip().strip('"') for x in cols.split(",")]
     idx = [i for i, n in enumerate(names) if n in MASK]
+    # The progression INSERT uses PostgreSQL now(), outside the frozen Rails clock.
+    if table == "context_module_progressions":
+        idx.append(names.index("created_at"))
     out = []
     for line in lines:
+        if table == "error_reports":
+            # The YAML copy of request_id also varies between Rails requests.
+            line = re.sub(r"(request_id: )[0-9a-f-]{36}", r"\1M", line)
+            line = re.sub(r"(hostname|pid): [^\\]*", r"\1: M", line)
+            # The MIME type hash uses Ruby's per-process hash key.
+            line = re.sub(r"hash: -?\d+", "hash: H", line)
         f = line.split("\t")
         for i in idx:
             if i < len(f):
@@ -118,9 +128,19 @@ def full_diff(ta, tb):
     probs = []
     for t in sorted(set(ta) | set(tb)):
         cols = ta.get(t, ("", []))[0] or tb.get(t, ("", []))[0]
-        la, lb = masked(cols, ta.get(t, ("", []))[1]), masked(cols, tb.get(t, ("", []))[1])
+        la, lb = masked(t, cols, ta.get(t, ("", []))[1]), masked(t, cols, tb.get(t, ("", []))[1])
         if la != lb:
-            probs.append(f"table {t}:\n      R: {[x for x in la if x not in lb][:2]}\n      S: {[x for x in lb if x not in la][:2]}")
+            left, right = [x for x in la if x not in lb], [x for x in lb if x not in la]
+            if len(left) == len(right) == 1:
+                fields = []
+                for name, a, b in zip(cols.split(","), left[0].split("\t"), right[0].split("\t")):
+                    if a != b:
+                        off = next((i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), min(len(a), len(b)))
+                        span = slice(max(0, off - 50), off + 120)
+                        fields.append(f"{name.strip()} @{off} {a[span]!r} vs {b[span]!r}")
+                probs.append(f"table {t}: " + ", ".join(fields))
+            else:
+                probs.append(f"table {t}:\n      R: {left[:2]}\n      S: {right[:2]}")
     return probs
 
 
@@ -134,12 +154,14 @@ for case in cases:
         gate_db.restore(DB, snap)
         subprocess.run(["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", REDIS_DB, "FLUSHDB"], stdout=subprocess.DEVNULL, check=True)
         res = send(base, case)
-        runs[side] = (res, gate_db.tables(DB))
+        runs[side] = (res, gate_db.tables(gate_db.snapshot(DB)))
     ra, ta = runs["rails"]
     rb, tb = runs["rust"]
     probs = compare(ra, rb)
     probs += full_diff(ta, tb)
     who = served_by(rb[1]) if served_by else "?"
+    if os.environ.get("REQUIRE_RUST") and who != "rust":
+        probs.append(f"served by {who}")
     print(("SAME " if not probs else "DIFF ") + f"{case[0]}  {ra[0]} ({who})", flush=True)
     for p in probs:
         print("   " + p[:2000], flush=True)

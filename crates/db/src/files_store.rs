@@ -353,22 +353,37 @@ pub async fn canvadoc_submission_folder_ids(
     Ok(rows.into_iter().collect())
 }
 
-/// Whether an attachment has an `estimated_durations` row.
-pub async fn attachments_with_estimated_duration(
+#[derive(Clone, Debug, FromRow)]
+pub struct FileDuration {
+    pub attachment_id: i64,
+    pub account_id: i64,
+    pub id: i64,
+    pub seconds: Option<i64>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+/// Only Horizon courses serialize an attachment duration. The account
+/// feature flag is checked by the serializer together with its other flags.
+pub async fn attachment_durations(
     pool: &PgPool,
     ids: &[i64],
-) -> Result<HashSet<i64>, sqlx::Error> {
+) -> Result<HashMap<i64, FileDuration>, sqlx::Error> {
     if ids.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(HashMap::new());
     }
-    let rows: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT attachment_id FROM public.estimated_durations
-         WHERE attachment_id = ANY($1)",
+    let rows = sqlx::query_as::<_, FileDuration>(
+        "SELECT d.attachment_id, c.account_id, d.id, trunc(extract(epoch from d.duration))::bigint AS seconds,
+                d.created_at, d.updated_at
+         FROM public.estimated_durations d
+         JOIN public.attachments a ON a.id = d.attachment_id AND a.context_type = 'Course'
+         JOIN public.courses c ON c.id = a.context_id AND c.horizon_course
+         WHERE d.attachment_id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().collect())
+    Ok(rows.into_iter().map(|row| (row.attachment_id, row)).collect())
 }
 
 /// `usage_rights` rows by ids.
@@ -2320,9 +2335,11 @@ pub async fn update_attachment_metadata(
     locked: bool,
     file_state: &str,
     visibility_level: &str,
+    duration: Option<DurationChange>,
     now: NaiveDateTime,
 ) -> Result<AttachmentRow, sqlx::Error> {
-    sqlx::query_as(&format!(
+    let mut tx = pool.begin().await?;
+    let att = sqlx::query_as::<_, AttachmentRow>(&format!(
         "UPDATE public.attachments
          SET folder_id = $1, display_name = $2, lock_at = $3, unlock_at = $4,
              locked = $5, file_state = $6, visibility_level = $7, updated_at = $8
@@ -2338,8 +2355,37 @@ pub async fn update_attachment_metadata(
     .bind(visibility_level)
     .bind(now)
     .bind(attachment_id)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    // ContentTag.update_for synchronizes publication state but preserves
+    // the custom title of each Attachment item. Touch every parent module.
+    if !matches!(att.context_type.as_deref(), Some("SisBatch" | "Folder")) {
+        let state = if att.file_state.as_deref() == Some("deleted") {
+            "deleted"
+        } else if locked {
+            "unpublished"
+        } else {
+            "active"
+        };
+        sqlx::query(
+            "WITH tags AS (
+               UPDATE public.content_tags SET workflow_state = $2, updated_at = $3
+               WHERE content_type = 'Attachment' AND content_id = $1 AND workflow_state <> 'deleted'
+               RETURNING context_module_id
+             )
+             UPDATE public.context_modules SET updated_at = $3 WHERE id IN (SELECT context_module_id FROM tags)",
+        )
+        .bind(att.id)
+        .bind(state)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if let Some(change) = duration {
+        save_attachment_duration(&mut tx, &att, change, now).await?;
+    }
+    tx.commit().await?;
+    Ok(att)
 }
 
 /// Filters a list of attachment IDs to those active (non-deleted) in a context.
@@ -2911,43 +2957,76 @@ pub async fn user_has_group_memberships(pool: &PgPool, user_id: i64) -> Result<b
         .await
 }
 
-/// `attachment.estimated_duration_attributes = { minutes: }` on create:
-/// one `estimated_durations` row of `PT<minutes>M`.
-pub async fn insert_attachment_estimated_duration(
-    pool: &PgPool,
-    attachment_id: i64,
-    minutes: i64,
-    root_account_id: i64,
+/// An id addresses the current has_one row. Supplying no id replaces it.
+pub enum DurationChange {
+    Replace(Option<f64>),
+    Update(i64, Option<f64>),
+    Destroy(i64),
+}
+
+pub async fn save_attachment_duration(
+    conn: &mut sqlx::PgConnection,
+    att: &AttachmentRow,
+    change: DurationChange,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO public.estimated_durations (duration, attachment_id, root_account_id, created_at, updated_at) \
-         VALUES (make_interval(mins => $2::int), $1, $3, $4, $4)",
-    )
-    .bind(attachment_id)
-    .bind(minutes)
-    .bind(root_account_id)
-    .bind(now)
-    .execute(pool)
-    .await?;
+    match change {
+        DurationChange::Replace(seconds) => {
+            sqlx::query("DELETE FROM public.estimated_durations WHERE attachment_id = $1")
+                .bind(att.id)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query(
+                "INSERT INTO public.estimated_durations (duration, attachment_id, root_account_id, created_at, updated_at)
+                 VALUES (make_interval(secs => $1), $2, $3, $4, $4)",
+            )
+            .bind(seconds)
+            .bind(att.id)
+            .bind(att.root_account_id)
+            .bind(now)
+            .execute(conn)
+            .await?;
+        }
+        DurationChange::Update(id, seconds) => {
+            sqlx::query(
+                "UPDATE public.estimated_durations SET duration = make_interval(secs => $1), updated_at = $2
+                 WHERE id = $3 AND attachment_id = $4 AND duration IS DISTINCT FROM make_interval(secs => $1)",
+            )
+            .bind(seconds)
+            .bind(now)
+            .bind(id)
+            .bind(att.id)
+            .execute(conn)
+            .await?;
+        }
+        DurationChange::Destroy(id) => {
+            sqlx::query("DELETE FROM public.estimated_durations WHERE id = $1 AND attachment_id = $2")
+                .bind(id)
+                .bind(att.id)
+                .execute(conn)
+                .await?;
+        }
+    }
     Ok(())
 }
 
-/// `AttachmentAssociation.find_by(attachment:, context_id:, context_type:, context_concern: nil)` exists.
-pub async fn attachment_association_exists(
+/// Association's root account, with the syllabus concern kept distinct.
+pub async fn attachment_association_root(
     pool: &PgPool,
     attachment_id: i64,
     context_type: &str,
     context_id: i64,
-) -> Result<bool, sqlx::Error> {
+    concern: Option<&str>,
+) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.attachment_associations WHERE attachment_id = $1 \
-         AND context_type = $2 AND context_id = $3 AND context_concern IS NULL)",
+        "SELECT COALESCE(root_account_id, 0) FROM public.attachment_associations WHERE attachment_id = $1 \
+         AND context_type = $2 AND context_id = $3 AND context_concern IS NOT DISTINCT FROM $4 LIMIT 1",
     )
     .bind(attachment_id)
     .bind(context_type)
     .bind(context_id)
-    .fetch_one(pool)
+    .bind(concern)
+    .fetch_optional(pool)
     .await
 }
 
@@ -3305,3 +3384,76 @@ pub async fn attachment_row_json(pool: &PgPool, id: i64) -> Result<Option<String
         .await
 }
 
+
+/// Attachment#can_read_through_assignment? checks the submitter and
+/// observers against active submissions (including previous attempts
+/// and published comments). Peer review uses all linked submissions.
+pub async fn assignment_attachment_visible(
+    pool: &PgPool,
+    assignment: i64,
+    course: i64,
+    attachment: i64,
+    viewer: i64,
+    peer_reviews: bool,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"SELECT EXISTS (
+             SELECT 1 FROM public.submissions s
+             WHERE s.assignment_id = $1 AND (
+               (s.workflow_state <> 'deleted'
+                AND (s.user_id = $4 OR EXISTS (
+                  SELECT 1 FROM public.enrollments o
+                  JOIN public.enrollments e ON e.user_id = o.associated_user_id AND e.course_id = o.course_id
+                  WHERE o.course_id = $2 AND o.user_id = $4 AND o.type = 'ObserverEnrollment'
+                    AND o.workflow_state NOT IN ('rejected', 'deleted')
+                    AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+                    AND e.workflow_state NOT IN ('rejected', 'deleted', 'inactive') AND e.user_id = s.user_id
+                ))
+                AND (
+                  $3 = ANY(string_to_array(NULLIF(s.attachment_ids, ''), ',')::bigint[])
+                  OR EXISTS (
+                    SELECT 1 FROM public.versions v WHERE v.versionable_type = 'Submission' AND v.versionable_id = s.id
+                      AND $3 = ANY(string_to_array((regexp_match(v.yaml, 'attachment_ids: [''"]([0-9,]+)[''"]'))[1], ',')::bigint[])
+                  )
+                  OR EXISTS (
+                    SELECT 1 FROM public.submission_comments c WHERE c.submission_id = s.id
+                      AND c.provisional_grade_id IS NULL AND c.draft = false AND c.hidden = false
+                      AND $3 = ANY(string_to_array(NULLIF(c.attachment_ids, ''), ',')::bigint[])
+                  )
+                ))
+               OR ($5 AND (s.attachment_id = $3 OR $3 = ANY(string_to_array(NULLIF(s.attachment_ids, ''), ',')::bigint[]))
+                 AND EXISTS (SELECT 1 FROM public.attachment_associations aa WHERE aa.context_type = 'Submission'
+                             AND aa.context_id = s.id AND aa.attachment_id = $3)
+                 AND EXISTS (SELECT 1 FROM public.assessment_requests r WHERE r.asset_type = 'Submission'
+                             AND r.asset_id = s.id AND r.assessor_id = $4)
+                 AND EXISTS (SELECT 1 FROM public.enrollments e WHERE e.course_id = $2 AND e.user_id = s.user_id
+                             AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') AND e.workflow_state = 'active'))
+             )
+           )"#,
+    )
+    .bind(assignment)
+    .bind(course)
+    .bind(attachment)
+    .bind(viewer)
+    .bind(peer_reviews)
+    .fetch_one(pool)
+    .await
+}
+
+/// AssessmentQuestion#user_can_see_through_quiz_question? restricts the
+/// candidate quizzes to courses in which the viewer has an active enrollment.
+pub async fn assessment_question_quizzes(
+    pool: &PgPool,
+    question: i64,
+    viewer: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT q.id FROM public.quizzes q JOIN public.quiz_questions qq ON qq.quiz_id = q.id
+         JOIN public.enrollments e ON e.course_id = q.context_id AND e.user_id = $2
+         WHERE qq.assessment_question_id = $1 AND q.context_type = 'Course' AND e.workflow_state = 'active'",
+    )
+    .bind(question)
+    .bind(viewer)
+    .fetch_all(pool)
+    .await
+}

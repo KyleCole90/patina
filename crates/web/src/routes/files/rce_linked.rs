@@ -22,49 +22,34 @@ struct FileUrl {
     context: Option<(&'static str, String)>,
 }
 
-/// `recognize_path(url)` for the routes that carry a file id. `Ok(None)` is a
-/// URL that yields no attachment id; a path shape this doesn't model, which
-/// may carry an id under some other route, is a fallback.
-fn recognize(url: &str) -> Result<Option<FileUrl>, Fallback> {
-    let path = match url.find("://") {
-        Some(i) => match url[i + 3..].find('/') {
-            Some(j) => &url[i + 3 + j..],
-            None => return Ok(None),
-        },
-        None => url,
+/// Rails plucks any route's `:id`, `:attachment_id` or `:file_id`, even
+/// for links that point at another controller. Keep the relative-files
+/// glob here since the shared route table only binds ordinary segments.
+fn recognize(url: &str) -> Option<FileUrl> {
+    let path = url.split(['?', '#']).next()?;
+    let path = match path.split_once("://") {
+        Some((_, rest)) => &rest[rest.find('/')?..],
+        None => path,
     };
-    let path = path.split(['?', '#']).next().unwrap_or("");
-    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-    let strip_format = |s: &str| s.split('.').next().unwrap_or("").to_string();
-    let hit = match segs.as_slice() {
-        ["media_attachments_iframe", id] => Some((strip_format(id), None)),
-        ["media_attachments", id, "thumbnail" | "info" | "immersive_view" | "redirect"] => {
-            Some((id.to_string(), None))
-        }
-        ["files", id] => Some((strip_format(id), None)),
-        ["files", id, "download" | "public_url" | "edit"] => Some((id.to_string(), None)),
-        [kind @ ("courses" | "groups" | "users" | "accounts"), cid, "files", id, rest @ ..]
-            if !matches!(*id, "folder" | "search" | "quota" | "reorder" | "new") =>
-        {
-            let key = match *kind {
-                "courses" => "Course",
-                "groups" => "Group",
-                "users" => "User",
-                _ => "Account",
-            };
-            let id = if rest.is_empty() { strip_format(id) } else { id.to_string() };
-            Some((id, Some((key, strip_format(cid)))))
-        }
-        _ => None,
-    };
-    match hit {
-        // a non-numeric or empty id never equals an `att.id.to_s` key, so it finds nothing
-        Some((id, context)) if !id.is_empty() => Ok(Some(FileUrl { id, context })),
-        Some(_) => Ok(None),
-        // No segment that ActiveRecord could cast to an id: nothing to find.
-        None if !segs.iter().any(|s| s.starts_with(|c: char| c.is_ascii_digit())) => Ok(None),
-        None => Err(Fallback("rce_linked unmodeled url shape")),
+    let path = format!("/{}", path.trim_start_matches('/'));
+    let (parts, _) = axum::http::Request::builder().uri(path.as_str()).body(()).ok()?.into_parts();
+    let params = api::error_report::route_path_parameters(&parts);
+    let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    if let Some(id) = ["id", "attachment_id", "file_id"].into_iter().find_map(param) {
+        let context = [("account_id", "Account"), ("course_id", "Course"), ("group_id", "Group"), ("user_id", "User")]
+            .into_iter().find_map(|(key, kind)| param(key).map(|v| (kind, v)));
+        return Some(FileUrl { id, context });
     }
+    let segments: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let [kind, cid, "files", id, _, ..] = segments.as_slice() else { return None };
+    let context = match *kind {
+        "courses" => "Course",
+        "groups" => "Group",
+        "accounts" => "Account",
+        "users" => "User",
+        _ => return None,
+    };
+    Some(FileUrl { id: id.to_string(), context: Some((context, cid.to_string())) })
 }
 
 pub(super) async fn rce_linked_file_instfs_ids(State(app): State<AppState>, req: Request) -> Response {
@@ -78,18 +63,6 @@ pub(super) async fn rce_linked_file_instfs_ids(State(app): State<AppState>, req:
             Some(u) => fdb::active_user_id_by_uuid(pool, u).await?.map(UserId),
             None => None,
         };
-        let urls: Vec<&str> = match call.params.value("file_urls") {
-            None | Some(Param::Null) => vec![],
-            Some(Param::List(items)) => items
-                .iter()
-                .map(|p| match p {
-                    Param::Str(s) => Ok(s.as_str()),
-                    _ => Err(Fallback("rce_linked non-string file url")),
-                })
-                .collect::<Result<_, _>>()?,
-            Some(Param::Str(s)) if s.trim().is_empty() => vec![],
-            Some(_) => return Err(Fallback("rce_linked file_urls not a list")),
-        };
         let mut scope = FilesScope::default();
         scope.users.extend(target);
         let mut perm = FilePerm::load(&call, scope.clone()).await?;
@@ -100,20 +73,35 @@ pub(super) async fn rce_linked_file_instfs_ids(State(app): State<AppState>, req:
         if !can_read {
             return Ok(unauthorized(&call));
         }
-        if urls.is_empty() {
+        let Some(urls) = call.params.value("file_urls").filter(|v| !v.blank() && **v != Param::Bool(false)) else {
             return Ok(errors(&call, StatusCode::BAD_REQUEST, "No valid file URLs given"));
-        }
-        if urls.len() > 100 {
+        };
+        let size = match urls {
+            Param::List(items) => items.len(),
+            Param::Hash(h) => h.len(),
+            Param::Str(s) => s.chars().count(),
+            // Integer#size is its storage size and always within the cap here.
+            Param::Num(n) if !n.contains(['.', 'e', 'E']) => return Err(Fallback::no_method_on("filter_map", urls)),
+            _ => return Err(Fallback::no_method_on("size", urls)),
+        };
+        if size > 100 {
             return Ok(errors(
                 &call,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Too many file links requested.  A maximum of 100 file links can be processed per request.",
             ));
         }
+        let Param::List(items) = urls else { return Err(Fallback::no_method_on("filter_map", urls)) };
         let mut parsed = Vec::new();
-        for u in &urls {
-            if let Some(f) = recognize(u)? {
-                parsed.push((*u, f));
+        for item in items {
+            let url = match item {
+                Param::Str(s) => s.as_str(),
+                Param::Null => continue,
+                Param::List(_) | Param::Hash(_) => return Err(Fallback::no_method_on("encoding", item)),
+                _ => return Err(Fallback::no_method_on("include?", item)),
+            };
+            if let Some(f) = recognize(url) {
+                parsed.push((url, f));
             }
         }
         let ids: Vec<i64> = parsed.iter().filter_map(|(_, f)| f.id.parse().ok()).collect();
@@ -239,7 +227,7 @@ mod tests {
     use super::*;
 
     fn ok(url: &str) -> Option<(String, Option<(&'static str, String)>)> {
-        recognize(url).unwrap().map(|f| (f.id, f.context))
+        recognize(url).map(|f| (f.id, f.context))
     }
 
     #[test]
@@ -250,6 +238,7 @@ mod tests {
         assert_eq!(ok("http://example.canvas.edu/files/6/download"), Some(("6".into(), None)));
         assert_eq!(ok("/courseles?wrap=1"), None);
         assert_eq!(ok("https://really-bad-url@"), None);
-        assert!(recognize("/courses/1/assignments/2").is_err());
+        assert_eq!(ok("/courses/1/assignments/2"), Some(("2".into(), Some(("Course", "1".into())))));
+        assert_eq!(ok("/no-such-route/123"), None);
     }
 }

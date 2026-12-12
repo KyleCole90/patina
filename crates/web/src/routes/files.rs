@@ -10,7 +10,6 @@ use axum::response::Response;
 use axum::routing::{get, post, put};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use canvas_core::id::GlobalId;
 use canvas_db::files_store::{self as fdb, AttachmentRow, FolderRow};
 use canvas_flags::Env;
 use canvas_policy::Policy;
@@ -29,6 +28,8 @@ use super::ported;
 mod canvadoc_session;
 mod file_session;
 mod inline_view;
+mod verifier;
+mod quiz_access;
 mod media_objects;
 mod media_player;
 mod media_tracks;
@@ -64,7 +65,7 @@ pub fn routes() -> Router<AppState> {
             ported(get(super::chrome::routing_not_found_route)),
         )
         .route("/media_attachments_iframe/{attachment_id}", ported(get(media_player::iframe)))
-        .route("/assignments/{assignment_id}/files/{id}/inline_view", ported(post(inline_view::inline_view)))
+        .route("/assignments/{assignment_id}/files/{id}/inline_view", ported(post(|s, p, req| inline_view::show(s, p, req, None))))
         .route("/media_attachments/{attachment_id}/info", ported(get(media_player::info)))
         // ---- Media Objects ----
         .route(
@@ -472,10 +473,10 @@ pub fn routes() -> Router<AppState> {
         .route("/images/thumbnails/{id}/{uuid}", ported(get(w16_b2::image_thumbnail_uuid)))
         .route("/images/thumbnails/show/{id}", ported(get(w16_b2::show_thumbnail)))
         .route("/images/thumbnails/show/{id}/{uuid}", ported(get(w16_b2::show_thumbnail_uuid)))
-        .route("/courses/{course_id}/files/{file_id}/inline_view", ported(post(web_course_inline_view)))
-        .route("/groups/{group_id}/files/{file_id}/inline_view", ported(post(web_group_inline_view)))
-        .route("/users/{user_id}/files/{file_id}/inline_view", ported(post(web_user_inline_view)))
-        .route("/accounts/{account_id}/files/{file_id}/inline_view", ported(post(web_account_inline_view)))
+        .route("/courses/{course_id}/files/{file_id}/inline_view", ported(post(|s, p, req| inline_view::show(s, p, req, Some("Course")))))
+        .route("/groups/{group_id}/files/{file_id}/inline_view", ported(post(|s, p, req| inline_view::show(s, p, req, Some("Group")))))
+        .route("/users/{user_id}/files/{file_id}/inline_view", ported(post(|s, p, req| inline_view::show(s, p, req, Some("User")))))
+        .route("/accounts/{account_id}/files/{file_id}/inline_view", ported(post(|s, p, req| inline_view::show(s, p, req, Some("Account")))))
         .route("/courses/{course_id}/files/{file_id}/preview", ported(get(course_file_download)))
         .route("/groups/{group_id}/files/{file_id}/preview", ported(get(group_file_download)))
         .route("/users/{user_id}/files/{file_id}/preview", ported(get(user_file_download)))
@@ -535,7 +536,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/users/{user_id}/files/{file_id}",
-            ported(get(show_json::user_file_show).put(web_user_file_update).patch(web_user_file_update).delete(web_user_file_destroy)),
+            ported(get(show_html::user_file_show_html).put(web_user_file_update).patch(web_user_file_update).delete(web_user_file_destroy)),
         )
         .route(
             "/users/{user_id}/files/{file_id}/download",
@@ -639,6 +640,7 @@ impl ResolvedContext {
 }
 
 struct FilePerm<'a> {
+    call: &'a Call,
     facts: Facts,
     flags: PolicyFlags<'a>,
     env: Env<'a>,
@@ -658,6 +660,7 @@ impl<'a> FilePerm<'a> {
             .extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
         let facts = load_files(pool, &scope).await?;
         Ok(FilePerm {
+            call,
             facts,
             flags: PolicyFlags::new(&app.flags),
             env: Env {
@@ -679,42 +682,7 @@ impl<'a> FilePerm<'a> {
             .map_err(crate::api::raised::db_err)
     }
 
-    async fn course_grants_any(
-        &mut self,
-        course: CourseId,
-        viewer: Option<UserId>,
-        rights: &[&str],
-    ) -> Result<bool, Fallback> {
-        if self.facts.courses.contains_key(&course) {
-            return self
-                .ask(|p| {
-                    let c = &p.facts.courses[&course];
-                    rights.iter().any(|r| p.grants(c, viewer, r))
-                })
-                .await;
-        }
-        let mut scope = FilesScope {
-            courses: vec![course],
-            users: viewer.into_iter().collect(),
-            ..FilesScope::default()
-        };
-        scope.accounts.extend(self.env.site_admin_id.map(AccountId));
-        scope
-            .accounts
-            .extend(self.env.domain_root_account_id.map(AccountId));
-        let facts = load_files(self.env.pool, &scope).await?;
-        let now = self.now;
-        self.flags
-            .settle(&self.env, |features| {
-                let p = Policy::new(&facts, features, now);
-                facts
-                    .courses
-                    .get(&course)
-                    .is_some_and(|c| rights.iter().any(|r| p.grants(c, viewer, r)))
-            })
-            .await
-            .map_err(crate::api::raised::db_err)
-    }
+
 }
 
 fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
@@ -779,14 +747,7 @@ fn in_app(call: &Call) -> bool {
 }
 
 fn parse_numeric_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(id) = GlobalId::parse(raw) else {
-        return Err(Fallback("non-numeric id"));
-    };
-    // a missing file's 404 page lacks the course nav Rails renders
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
-    Ok(id.0)
+    api::find::find_id(raw)?.ok_or(Fallback::NOT_FOUND)
 }
 
 fn verify_api_id(raw: &str) -> Result<Result<i64, Response>, Fallback> {
@@ -3430,36 +3391,12 @@ async fn file_show_action(
     // `params[:view] && @context.horizon_course?`: `context_module_action` and `"view": true`
     let mut horizon_view = false;
     let mut horizon_module_course: Option<i64> = None;
-    if call.params.has("view") && call.params.get("view").is_some_and(|v| !v.is_empty()) {
-        if let Some(ref c) = rctx {
-            if c.context_type == "Course"
-                && fdb::course_is_horizon(pool, c.context_id).await?
-                && let Some(course) = fdb::find_course(pool, c.context_id).await?
-            {
-                let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-                let env = Env {
-                    pool,
-                    registry: &call.ctx.app.flags,
-                    site_admin_id: site_admin,
-                    domain_root_account_id: Some(call.ctx.domain_root_account.id),
-                    local: call.ctx.app.test_mode,
-                };
-                if let Some(target) = canvas_flags::Target::load(
-                    &env,
-                    canvas_db::feature_flags::ContextRef::Account(course.account_id),
-                )
-                .await
-                .map_err(crate::api::raised::db_err)?
-                {
-                    horizon_view = env
-                        .feature_enabled(&target, "horizon_course_setting")
-                        .await
-                        .map_err(crate::api::raised::db_err)?;
-                    if horizon_view && call.ctx.login.is_some() && fdb::attachment_has_module_tags(pool, att.id).await? {
-                        horizon_module_course = Some(c.context_id);
-                    }
-                }
-            }
+    if call.params.get("view").is_some_and(|v| !v.is_empty())
+        && let Some(c) = rctx.as_ref().filter(|c| c.context_type == "Course")
+    {
+        horizon_view = file_store::horizon_course(&call, c.context_id).await?;
+        if horizon_view && call.ctx.login.is_some() && fdb::attachment_has_module_tags(pool, att.id).await? {
+            horizon_module_course = Some(c.context_id);
         }
     }
     if call
@@ -3579,9 +3516,6 @@ async fn files_api_update_inner(call: Call, raw_id: String) -> Outcome {
             Ok(id) => id,
             Err(r) => return Ok(r),
         };
-        if call.params.has("estimated_duration_attributes") {
-            return Err(Fallback("update estimated_duration_attributes"));
-        }
         let pool = call.ctx.app.db.default_pool();
         let Some(att) = fdb::attachment_by_id(pool, id).await? else {
             return Ok(call.error(ApiError::NotFound));
@@ -3681,6 +3615,11 @@ async fn files_api_update_inner(call: Call, raw_id: String) -> Outcome {
             att.visibility_level.clone()
         };
 
+        let duration = match (att.context_type.as_deref(), att.context_id) {
+            (Some("Course"), Some(cid)) => file_store::duration_change(&call, &call.params, cid, Some(id)).await?,
+            _ => None,
+        };
+
         let ur_required = match (att.context_type.as_deref(), att.context_id) {
             (Some("Course"), Some(cid)) => {
                 if let Some(c) = fdb::find_course(pool, cid).await? {
@@ -3751,12 +3690,13 @@ async fn files_api_update_inner(call: Call, raw_id: String) -> Outcome {
             locked,
             &file_state,
             &visibility_level,
+            duration,
             now,
         )
         .await?;
 
         if let Some(mode) = on_dup_mode {
-            file_store::handle_duplicates(pool, &updated, mode, None, now).await?;
+            file_store::handle_duplicates(pool, &updated, mode, None, now).await.map_err(Fallback::after_write)?;
         }
         render_single_attachment(
             &call,
@@ -4890,7 +4830,7 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
         perm
     };
 
-    let url = public_download_url(&call, &mut perm, &att).await?;
+    let url = public_download_url(&call, &mut perm, &att, viewer).await?;
     let mut res = call.json(json!({ "public_url": url }));
     if !is_api && !xhr {
         res.headers_mut()
@@ -4903,11 +4843,13 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
 
 /// `Attachment#public_url` on local storage: the context's download URL
 /// with the file's verifier, on the default host.
-pub(super) async fn public_download_url(call: &Call, perm: &mut FilePerm<'_>, att: &AttachmentRow) -> Result<String, Fallback> {
+async fn public_download_url(call: &Call, perm: &mut FilePerm<'_>, att: &AttachmentRow, user: Option<i64>) -> Result<String, Fallback> {
     let root_acc = AccountId(att.root_account_id.unwrap_or(call.ctx.domain_root_account.id));
-    if perm.ask(|p| p.feature_enabled(root_acc, "file_association_access")).await? {
-        return Err(Fallback("public_url with file_association_access JWT"));
-    }
+    let verifier = if perm.ask(|p| p.feature_enabled(root_acc, "file_association_access")).await? {
+        verifier::issue(perm, att.id, user).await?
+    } else {
+        att.uuid.clone().unwrap_or_default()
+    };
     let prefix = match (att.context_type.as_deref(), att.context_id) {
         (Some("Course"), Some(cid)) => format!("/courses/{cid}"),
         (Some("Group"), Some(gid)) => format!("/groups/{gid}"),
@@ -4917,7 +4859,7 @@ pub(super) async fn public_download_url(call: &Call, perm: &mut FilePerm<'_>, at
     };
     let scheme = if call.origin.starts_with("https://") { "https" } else { "http" };
     let host = default_canvas_host();
-    Ok(format!("{scheme}://{host}{prefix}/files/{}/download?verifier={}", att.id, att.uuid.as_deref().unwrap_or("")))
+    Ok(format!("{scheme}://{host}{prefix}/files/{}/download?verifier={verifier}", att.id))
 }
 
 async fn course_file_ref(
@@ -5211,16 +5153,21 @@ async fn unauthorized_html(
     .await
 }
 
+/// The FilesController before_action also supplies CORS headers when
+/// Attachment.find raises and the shared error handler renders the page.
 async fn file_download_with_cors(
-    call: Call,
+    app: AppState,
+    req: Request,
     ctx_spec: Option<(&'static str, String)>,
-    raw_id: Option<String>,
-    fullpath: String,
-    origin: Option<HeaderValue>,
-) -> Outcome {
-    let mut res = file_download_action(call, ctx_spec, raw_id, fullpath, None).await?;
-    apply_limited_cors(res.headers_mut(), origin.as_ref());
-    Ok(res)
+    raw_id: String,
+) -> Response {
+    let fullpath = full_path_of(&req);
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    let mut res = serve_file(app, req, move |call| file_download_action(call, ctx_spec, Some(raw_id), fullpath, None)).await;
+    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
+        apply_limited_cors(res.headers_mut(), origin.as_ref());
+    }
+    res
 }
 
 async fn file_download(
@@ -5228,21 +5175,14 @@ async fn file_download(
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
-    let fullpath = full_path_of(&req);
-    let origin = req.headers().get(header::ORIGIN).cloned();
-    serve_file(app, req, move |call| file_download_with_cors(call, None, Some(raw_id), fullpath, origin)).await
+    file_download_with_cors(app, req, None, raw_id).await
 }
 
 /// `GET /files/:id` (`files#show`): `download` or `preview` sends the file
 /// as `/files/:id/download` does; otherwise the HTML page.
 async fn bare_file_show(State(app): State<AppState>, Path(raw_id): Path<String>, req: Request) -> Response {
-    let q = req.uri().query().unwrap_or("");
-    let download = q.split('&').any(|kv| {
-        let k = kv.split('=').next().unwrap_or("");
-        k == "download" || k == "preview"
-    });
-    if download {
-        return file_download(State(app), Path(raw_id), req).await;
+    if inline_view::handles(&req) {
+        return inline_view::dispatch(app, req, None, raw_id).await;
     }
     let origin = req.headers().get(header::ORIGIN).cloned();
     let headers = req.headers().clone();
@@ -5284,9 +5224,7 @@ async fn course_file_download(
     Path((cid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let fullpath = full_path_of(&req);
-    let origin = req.headers().get(header::ORIGIN).cloned();
-    serve_file(app, req, move |call| file_download_with_cors(call, Some(("Course", cid)), Some(fid), fullpath, origin)).await
+    file_download_with_cors(app, req, Some(("Course", cid)), fid).await
 }
 
 async fn group_file_download(
@@ -5294,9 +5232,7 @@ async fn group_file_download(
     Path((gid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let fullpath = full_path_of(&req);
-    let origin = req.headers().get(header::ORIGIN).cloned();
-    serve_file(app, req, move |call| file_download_with_cors(call, Some(("Group", gid)), Some(fid), fullpath, origin)).await
+    file_download_with_cors(app, req, Some(("Group", gid)), fid).await
 }
 
 async fn account_file_download(
@@ -5304,9 +5240,7 @@ async fn account_file_download(
     Path((aid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let fullpath = full_path_of(&req);
-    let origin = req.headers().get(header::ORIGIN).cloned();
-    serve_file(app, req, move |call| file_download_with_cors(call, Some(("Account", aid)), Some(fid), fullpath, origin)).await
+    file_download_with_cors(app, req, Some(("Account", aid)), fid).await
 }
 
 async fn user_file_download(
@@ -5314,9 +5248,7 @@ async fn user_file_download(
     Path((uid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let fullpath = full_path_of(&req);
-    let origin = req.headers().get(header::ORIGIN).cloned();
-    serve_file(app, req, move |call| file_download_with_cors(call, Some(("User", uid)), Some(fid), fullpath, origin)).await
+    file_download_with_cors(app, req, Some(("User", uid)), fid).await
 }
 
 /// `request.fullpath`.
@@ -5494,7 +5426,15 @@ async fn file_download_action(
                     }
                 }
             } else {
-                let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback::NOT_FOUND)?)?;
+                let id = api::find::find_id(raw_id.as_deref().unwrap_or_default())?.ok_or_else(|| {
+                    Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+                        ctx: ctx_spec_parsed,
+                        tab: Some("files"),
+                        robots_noindex: true,
+                        student_view: true,
+                        ..Default::default()
+                    })
+                })?;
                 let viewer = viewer_id(&call);
                 // `if @context.nil? || @current_user.nil? || @context == @current_user`
                 if viewer.is_none() || (rctx.context_type == "User" && viewer == Some(rctx.context_id)) {
@@ -5654,14 +5594,6 @@ async fn file_download_action(
         && viewer.is_some()
         && matches!(ctx_spec_parsed, Some(("Course", _)))
         && att.context_type.as_deref() == Some("Course");
-    if log_course_access
-        && canvas_db::settings::plugin_setting(pool, "asset_user_access_logs")
-            .await?
-            .is_some()
-    {
-        return Err(Fallback("asset_user_access_logs plugin"));
-    }
-
     // `render_or_redirect_to_stored_file`: build the response before any DB write
     // so no fallback can follow `asset_user_accesses` logging.
     let res = if let Some(host) = safe_domain::safer_domain(&call, files_domain.as_deref())? {
@@ -5727,6 +5659,7 @@ async fn file_download_action(
         file_store::send_local_file(pool, &store, &att, inline, now).await?
     };
 
+    show_html::ensure_media_object(&call.ctx, &att).await.map_err(Fallback::after_write)?;
     if log_course_access {
         show_html::log_course_attachment_access(&call.ctx, &att)
             .await
@@ -5876,24 +5809,7 @@ async fn log_preview_access(
         ("User", _) if rctx.context_id == user_id => Some("User".to_string()),
         _ => None,
     };
-    let root_account_id = match kind {
-        "Course" => rctx.root_account_id,
-        _ => att.root_account_id.unwrap_or(0),
-    };
-    canvas_db::groups_collab_store::log_asset_access(
-        pool,
-        user_id,
-        rctx.context_type,
-        rctx.context_id,
-        root_account_id,
-        &format!("attachment_{}", att.id),
-        "files",
-        "files",
-        att.display_name.as_deref(),
-        membership.as_deref(),
-        ctx.clock.now_naive(),
-    )
-    .await?;
+    canvas_db::users_file_access::log_file_access(pool, user_id, att, membership.as_deref(), ctx.clock.now_naive()).await?;
     Ok(())
 }
 
@@ -6164,9 +6080,9 @@ async fn media_preview_page(
     let p = preview_bare_context(&req, &shell, kind, &rctx, p).await?;
     let res = page::render(&req, &shell, p).await?;
     // the page rendered: now its writes, so a fallback can't repeat them
-    preview_module_read(&req.ctx, &att, user).await?;
+    preview_module_read(&req.ctx, &att, user).await.map_err(Fallback::after_write)?;
     if let Some(uid) = user {
-        log_preview_access(&req.ctx, kind, &rctx, &att, uid).await?;
+        log_preview_access(&req.ctx, kind, &rctx, &att, uid).await.map_err(Fallback::after_write)?;
     }
     Ok(res)
 }
@@ -6210,24 +6126,8 @@ async fn file_preview_action(call: &Call, kind: &'static str, raw_cid: &str, raw
     let location = if let Some(cd_path) = canvadoc_url {
         format!("{}{cd_path}", call.origin)
     } else if google_docs_previewable(services.as_deref(), ct) {
-        let root_acc = AccountId(att.root_account_id.unwrap_or(domain_root.0));
-        if perm
-            .ask(|p| p.feature_enabled(root_acc, "file_association_access"))
-            .await?
-        {
-            return Err(Fallback("file_preview public_url JWT verifier"));
-        }
-        // `GoogleDocsPreview.url_for` -> `public_url` -> `local_storage_path`
-        let prefix = match kind {
-            "Course" => format!("/courses/{}", rctx.context_id),
-            _ => format!("/users/{}", rctx.context_id),
-        };
-        let url = format!(
-            "http://{}{prefix}/files/{}/download?verifier={}",
-            default_canvas_host(),
-            att.id,
-            att.uuid.as_deref().unwrap_or("")
-        );
+        // GoogleDocsPreview.url_for supplies no user to public_url.
+        let url = public_download_url(call, &mut perm, &att, None).await?;
         format!("//docs.google.com/viewer?embedded=true&url={}", form_pct(&url))
     } else if ct == "text/html" || ct.starts_with("image/") {
         let prefix = match kind {
@@ -6250,7 +6150,7 @@ async fn file_preview_action(call: &Call, kind: &'static str, raw_cid: &str, raw
         )
     });
 
-    preview_module_read(&call.ctx, &att, user_id).await?;
+    preview_module_read(&call.ctx, &att, user_id).await.map_err(Fallback::after_write)?;
     if let Some(uid) = user_id {
         log_preview_access(&call.ctx, kind, &rctx, &att, uid)
             .await
@@ -6599,87 +6499,51 @@ async fn apply_usage_rights(
 // Small utilities
 // ===========================================================================
 
-/// `Attachment` read for an `AssessmentQuestion` context: its bank's course
-/// grants `manage_assignments_edit`, `_add` or `_delete` (`AssessmentQuestion`'s
-/// `:read`). The quiz-question path, other bank contexts, downloads of locked
-/// files and a course missing from `perm` go to Rails.
-async fn assessment_question_access(
-    pool: &canvas_db::PgPool,
+async fn quiz_attachment_access(
     perm: &mut FilePerm<'_>,
     att: &AttachmentRow,
-    viewer: Option<i64>,
-    access_type: &str,
+    user: Option<UserId>,
+    right: &str,
 ) -> Result<bool, Fallback> {
-    let qid = att.context_id.ok_or(Fallback("unported attachment context_type"))?;
-    let Some((Some(ctype), Some(cid), in_quiz)) = fdb::assessment_question_context(pool, qid).await? else {
-        return Err(Fallback("unported attachment context_type"));
-    };
-    if ctype != "Course" {
-        return Err(Fallback("unported attachment context_type"));
+    let Some(id) = att.context_id else { return Ok(false) };
+    if !matches!(right, "read" | "download") {
+        return Ok(false);
     }
-    let can = perm
-        .course_grants_any(
-            CourseId(cid),
-            viewer.map(UserId),
-            &["manage_assignments_edit", "manage_assignments_add", "manage_assignments_delete"],
-        )
-        .await?;
-    if !can {
-        // `user_can_see_through_quiz_question?`
-        return if in_quiz { Err(Fallback("attachment via quiz question")) } else { Ok(false) };
+    let unlocked = perm.ask(|p| p.facts.files.attachments.get(&att.id)
+        .is_some_and(|a| p.attachment_locked_for(a, user, true).is_none())).await?;
+    if right == "download" && !unlocked {
+        return Ok(false);
     }
-    if access_type == "download" && (att.locked == Some(true) || att.unlock_at.is_some() || att.lock_at.is_some()) {
-        return Err(Fallback("assessment question attachment lock"));
+    match att.context_type.as_deref() {
+        Some("AssessmentQuestion") => quiz_access::question(perm, id, user, unlocked).await,
+        Some("Quizzes::QuizSubmission") => quiz_access::attempt(perm, att, id, user, false).await,
+        Some("Quizzes::Quiz") => Ok((user.is_some() && user.map(|u| u.0) == att.user_id)
+            || quiz_access::grants(perm, id, user, None, "grade").await?),
+        _ => Ok(false),
     }
-    Ok(matches!(access_type, "read" | "download"))
 }
 
-/// `Attachment#can_read_through_assignment?` + `locked_for?` for `context_type == "Assignment"`.
-async fn assignment_context_access(
+/// Supply the submitter, observer and peer-review facts used by
+/// Attachment#can_read_through_assignment? for this viewer. The policy
+/// already knows about the uploader, graders and download locks.
+async fn load_assignment_access(
     pool: &canvas_db::PgPool,
-    perm: &mut FilePerm<'_>,
-    att: &AttachmentRow,
-    viewer: Option<i64>,
-    access_type: &str,
-    now: NaiveDateTime,
-) -> Result<bool, Fallback> {
-    if !matches!(access_type, "read" | "download") {
-        return Ok(false);
+    facts: &mut Facts,
+    id: i64,
+    viewer: Option<UserId>,
+) -> Result<(), Fallback> {
+    let Some(uid) = viewer else { return Ok(()) };
+    let Some(attachment) = facts.files.attachments.get(&id) else { return Ok(()) };
+    let FileContext::Assignment(aid) = attachment.context else { return Ok(()) };
+    let Some(assignment) = facts.coursework.assignments.get(&aid) else { return Ok(()) };
+    if attachment.user_id == Some(uid) || facts.files.assignment_submission_attachments.contains_key(&(id, uid)) {
+        return Ok(());
     }
-    let Some(aid) = att.context_id else {
-        return Ok(false);
-    };
-    let Some(course_id) = canvas_db::lti_gates_rows::assignment_course_id(pool, aid).await? else {
-        return Ok(false);
-    };
-    let can_read = if viewer.is_some() && att.user_id == viewer {
-        true
-    } else if let Some(uid) = viewer {
-        let is_grader = perm
-            .course_grants_any(CourseId(course_id), Some(UserId(uid)), &["manage_grades"])
-            .await?;
-        if is_grader {
-            true
-        } else {
-            return Err(Fallback("assignment attachment non-grader access"));
-        }
-    } else {
-        false
-    };
-    if !can_read {
-        return Ok(false);
-    }
-    if access_type == "download" {
-        if att.locked == Some(true)
-            || att.unlock_at.is_some_and(|t| now < t)
-            || att.lock_at.is_some_and(|t| now > t)
-            || att.folder_id.is_some()
-            || att.could_be_locked == Some(true)
-        {
-            return Err(Fallback("assignment attachment lock"));
-        }
-    }
-    Ok(true)
+    let visible = fdb::assignment_attachment_visible(
+        pool, aid, assignment.course_id.0, id, uid.0, assignment.published() && assignment.peer_reviews,
+    ).await?;
+    facts.files.assignment_submission_attachments.insert((id, uid), visible);
+    Ok(())
 }
 
 async fn check_attachment_access(
@@ -6694,31 +6558,9 @@ async fn check_attachment_access(
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
     // `access_via_location?`: `AttachmentAssociation.verify_access(location, ...)`
-    let location = location.filter(|s| !s.is_empty());
-    if let Some(loc) = location {
-        if matches!(access_type, "read" | "download") {
-            if loc.starts_with("avatar_") {
-                return Err(Fallback("attachment access via location"));
-            }
-            let (kind, id) = loc.rsplit_once('_').unwrap_or(("", loc));
-            let camel: String = kind
-                .split('_')
-                .map(|w| {
-                    let mut c = w.chars();
-                    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
-                })
-                .collect();
-            if matches!(camel.as_str(), "CourseSyllabus" | "Quiz" | "QuizQuestion" | "QuizSubmission" | "AssessmentQuestion")
-                || camel.contains('/')
-            {
-                return Err(Fallback("attachment access via location"));
-            }
-            // a context id that isn't an integer finds no association
-            if let Ok(cid) = id.parse::<i64>() {
-                if fdb::attachment_association_exists(pool, att.id, &camel, cid).await? {
-                    return Err(Fallback("attachment access via location"));
-                }
-            }
+    if let Some(loc) = location.filter(|_| matches!(access_type, "read" | "download")) {
+        if verifier::via_location(perm, att, loc, viewer.map(UserId)).await? {
+            return Ok(true);
         }
     }
     // `params[:verifier] && !params[:location]`
@@ -6736,24 +6578,43 @@ async fn check_attachment_access(
                 }
             }
         }
-        // Let Rails handle JWT verifiers cleanly if non-UUID
-        if att.uuid.as_deref() != Some(v) && v.contains('.') {
-            return Err(Fallback("jwt verifier check"));
+        if v.contains('.') && verifier::grants(perm, att, v, access_type).await? {
+            return Ok(true);
         }
     }
-    let sub_ids = fdb::submission_ids_for_attachment(pool, att.id).await?;
-    if !sub_ids.is_empty() {
-        return Err(Fallback("submission-associated attachment access"));
+    if perm.facts.files.submission_associated_attachments.contains(&att.id) {
+        let sub_ids = fdb::submission_ids_for_attachment(pool, att.id).await?;
+        // AttachmentHelper#access_allowed checks each associated submission
+        // before falling through to the attachment's own policy. A user's
+        // upload need not belong to the course where it was submitted.
+        let mut probe = Facts::default();
+        let cw = canvas_policy::coursework_facts::CourseworkScope { submissions: sub_ids, ..Default::default() };
+        canvas_policy::coursework_facts::load(pool, &mut probe, &cw).await?;
+        let subs = &probe.coursework.submissions;
+        let mut facts = load_files(pool, &FilesScope {
+            users: subs.values().map(|s| s.user_id).chain(viewer.map(UserId)).collect(),
+            courses: subs.values().map(|s| s.course_id).chain(probe.coursework.assignments.values().map(|a| a.course_id)).collect(),
+            accounts: perm.env.site_admin_id.map(AccountId).into_iter().chain(Some(domain_root)).collect(),
+            ..Default::default()
+        }).await?;
+        facts.coursework = probe.coursework;
+        let granted = perm.flags.settle(&perm.env, |features| {
+            let p = Policy::new(&facts, features, now);
+            facts.coursework.submissions.values().any(|s| p.grants(s, viewer.map(UserId), access_type))
+        }).await.map_err(crate::api::raised::db_err)?;
+        if granted {
+            return Ok(true);
+        }
     }
-    if att.context_type.as_deref() == Some("AssessmentQuestion") {
-        return assessment_question_access(pool, perm, att, viewer, access_type).await;
+    if matches!(att.context_type.as_deref(), Some("AssessmentQuestion" | "Quizzes::Quiz" | "Quizzes::QuizSubmission")) {
+        return quiz_attachment_access(perm, att, viewer.map(UserId), access_type).await;
     }
     if att.context_type.as_deref() == Some("Assignment") {
-        return assignment_context_access(pool, perm, att, viewer, access_type, now).await;
+        load_assignment_access(pool, &mut perm.facts, att.id, viewer.map(UserId)).await?;
     }
     if !matches!(
         att.context_type.as_deref(),
-        Some("Course" | "Group" | "User" | "Account")
+        Some("Course" | "Group" | "User" | "Account" | "Assignment" | "Submission")
     ) {
         return Err(Fallback("unported attachment context_type"));
     }
@@ -6766,7 +6627,6 @@ async fn check_attachment_access(
                 .is_some_and(|pa| p.grants(pa, viewer.map(UserId), access_type))
         })
         .await?;
-    let _ = now;
     Ok(ok)
 }
 
@@ -6881,30 +6741,6 @@ async fn image_jpg_not_found(state: axum::extract::State<AppState>, mut req: axu
 pub(crate) use crate::api::format::browser_like_accept;
 
 // ---- Wave 16 Batch 2 thin wrappers (files & folders web routes) ----
-async fn web_course_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
-    let xhr = crate::routes::inbox::is_xhr(&req);
-    let origin = req.headers().get(header::ORIGIN).cloned();
-    let wants_json = crate::routes::inbox::wants_json(&req);
-    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Course", cid, fid, xhr, origin, wants_json)).await
-}
-async fn web_group_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
-    let xhr = crate::routes::inbox::is_xhr(&req);
-    let origin = req.headers().get(header::ORIGIN).cloned();
-    let wants_json = crate::routes::inbox::wants_json(&req);
-    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Group", cid, fid, xhr, origin, wants_json)).await
-}
-async fn web_user_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
-    let xhr = crate::routes::inbox::is_xhr(&req);
-    let origin = req.headers().get(header::ORIGIN).cloned();
-    let wants_json = crate::routes::inbox::wants_json(&req);
-    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "User", cid, fid, xhr, origin, wants_json)).await
-}
-async fn web_account_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
-    let xhr = crate::routes::inbox::is_xhr(&req);
-    let origin = req.headers().get(header::ORIGIN).cloned();
-    let wants_json = crate::routes::inbox::wants_json(&req);
-    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Account", cid, fid, xhr, origin, wants_json)).await
-}
 async fn web_course_images(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve(app, req, move |call| w16_b2_more::web_files_images(call, "Course", cid, xhr)).await

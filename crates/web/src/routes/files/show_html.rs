@@ -22,6 +22,9 @@ pub(super) async fn course_file_show_html(
     Path((cid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    if super::inline_view::handles(&req) {
+        return super::inline_view::dispatch(app, req, Some(("Course", cid)), fid).await;
+    }
     let origin = req.headers().get(axum::http::header::ORIGIN).cloned();
     let headers = req.headers().clone();
     let mut res = page::serve(app, req, move |r| show_page(r, cid, fid, headers)).await;
@@ -38,6 +41,9 @@ pub(super) async fn user_file_show_html(
     Path((uid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    if super::inline_view::handles(&req) {
+        return super::inline_view::dispatch(app, req, Some(("User", uid)), fid).await;
+    }
     let origin = req.headers().get(axum::http::header::ORIGIN).cloned();
     let headers = req.headers().clone();
     let mut res = page::serve(app, req, move |r| show_page_in(r, Owner::User, uid, fid, headers)).await;
@@ -119,40 +125,13 @@ async fn show_page_in_opts(
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
     let view = load(&call, owner, &raw_cid, &raw_id, &fullpath, lookup_by_id).await;
     let module_item = call.params.has("module_item_id");
-    if module_item
-        && call.ctx.login.is_some()
-        && canvas_db::settings::plugin_setting(call.ctx.app.db.default_pool(), "asset_user_access_logs")
-            .await?
-            .is_some()
-    {
-        return Err(Fallback("asset_user_access_logs plugin"));
-    }
     if let Ok(Loaded::Redirect { url, att, module_read }) = &view {
         let mut res = crate::redirect::found(url);
         let h = res.headers_mut();
         h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
         h.insert("cache-control", HeaderValue::from_static("no-store"));
         h.insert("pragma", HeaderValue::from_static("no-cache"));
-        if *module_read
-            && let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id)
-            && let Some(course) = att.context_id.filter(|_| att.context_type.as_deref() == Some("Course"))
-        {
-            crate::routes::discussions::module_action::context_module_action(
-                &call.ctx,
-                course,
-                me,
-                &[("Attachment", att.id)],
-                crate::routes::discussions::module_action::ModuleAction::Read,
-            )
-            .await
-            .map_err(Fallback::after_write)?;
-        }
-        if module_item {
-            log_course_attachment_access(&call.ctx, att)
-                .await
-                .map_err(Fallback::after_write)?;
-        }
-        return Ok(res);
+        return finish_page(&call.ctx, att, *module_read, module_item, res).await;
     }
     let Call { ctx, params, .. } = call;
     let mut req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
@@ -167,27 +146,7 @@ async fn show_page_in_opts(
             };
             let zone = if v.lock.is_some() { Some(shell.zone()?) } else { None };
             let res = render(&req, &shell, ctx, zone, v).await?;
-            // the page rendered: now its writes, so a fallback can't repeat them
-            if module_read
-                && let Some(me) = req.ctx.login.as_ref().map(|l| l.user.id)
-                && let Some(course) = att.context_id.filter(|_| att.context_type.as_deref() == Some("Course"))
-            {
-                crate::routes::discussions::module_action::context_module_action(
-                    &req.ctx,
-                    course,
-                    me,
-                    &[("Attachment", att.id)],
-                    crate::routes::discussions::module_action::ModuleAction::Read,
-                )
-                .await
-                .map_err(Fallback::after_write)?;
-            }
-            if module_item {
-                log_course_attachment_access(&req.ctx, &att)
-                    .await
-                    .map_err(Fallback::after_write)?;
-            }
-            Ok(res)
+            return finish_page(&req.ctx, &att, module_read, module_item, res).await;
         }
         Loaded::NeedsModuleEval(ev) => {
             req.ctx.localized = true;
@@ -208,7 +167,7 @@ async fn show_page_in_opts(
                         &ev.tags,
                         true,
                     )
-                    .await?;
+                    .await.map_err(Fallback::after_write)?;
                     ev.tags.iter().all(|t| locks.get(&t.tag_id).copied().unwrap_or(true))
                 }
                 None => true,
@@ -219,32 +178,13 @@ async fn show_page_in_opts(
                 h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
                 h.insert("cache-control", HeaderValue::from_static("no-store"));
                 h.insert("pragma", HeaderValue::from_static("no-cache"));
-                if ev.module_read
-                    && let Some(me) = viewer
-                    && let Some(course) = ev.att.context_id.filter(|_| ev.att.context_type.as_deref() == Some("Course"))
-                {
-                    crate::routes::discussions::module_action::context_module_action(
-                        &req.ctx,
-                        course,
-                        me,
-                        &[("Attachment", ev.att.id)],
-                        crate::routes::discussions::module_action::ModuleAction::Read,
-                    )
-                    .await
-                    .map_err(Fallback::after_write)?;
-                }
-                if module_item {
-                    log_course_attachment_access(&req.ctx, &ev.att)
-                        .await
-                        .map_err(Fallback::after_write)?;
-                }
-                return Ok(res);
+                return finish_page(&req.ctx, &ev.att, ev.module_read, module_item, res).await;
             }
             let lock = if locked_by_module {
                 let folder_locked = match ev.att.folder_id {
                     Some(fid) => fdb::folder_by_id(pool, fid)
                         .await
-                        .map_err(crate::api::raised::db_err)?
+                        .map_err(Fallback::after_write)?
                         .filter(|f| f.locked.unwrap_or(false))
                         .map(|f| f.name.unwrap_or_default()),
                     None => None,
@@ -271,25 +211,7 @@ async fn show_page_in_opts(
             let res = render(&req, &shell, ctx, Some(zone), view)
                 .await
                 .map_err(Fallback::after_write)?;
-            if !is_locked && module_read && let Some(me) = viewer {
-                if let Some(course) = att.context_id.filter(|_| att.context_type.as_deref() == Some("Course")) {
-                    crate::routes::discussions::module_action::context_module_action(
-                        &req.ctx,
-                        course,
-                        me,
-                        &[("Attachment", att.id)],
-                        crate::routes::discussions::module_action::ModuleAction::Read,
-                    )
-                    .await
-                    .map_err(Fallback::after_write)?;
-                }
-            }
-            if module_item {
-                log_course_attachment_access(&req.ctx, &att)
-                    .await
-                    .map_err(Fallback::after_write)?;
-            }
-            Ok(res)
+            return finish_page(&req.ctx, &att, !is_locked && module_read, module_item, res).await;
         }
         Loaded::NotFound(context) => not_found(&req, context).await,
         Loaded::Redirect { .. } => unreachable!(),
@@ -303,6 +225,26 @@ async fn show_page_in_opts(
     }
 }
 
+/// Commit the view effects only once the page or redirect is ready.
+async fn finish_page(
+    ctx: &crate::ctx::Ctx,
+    att: &fdb::AttachmentRow,
+    module_read: bool,
+    module_item: bool,
+    res: Response,
+) -> Result<Response, Fallback> {
+    ensure_media_object(ctx, att).await.map_err(Fallback::after_write)?;
+    if module_read {
+        super::preview_module_read(ctx, att, ctx.login.as_ref().map(|l| l.user.id))
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    if module_item {
+        log_course_attachment_access(ctx, att).await.map_err(Fallback::after_write)?;
+    }
+    Ok(res)
+}
+
 pub(super) async fn log_course_attachment_access(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow) -> Result<(), Fallback> {
     let Some(login) = &ctx.login else { return Ok(()) };
     if att.context_type.as_deref() != Some("Course") {
@@ -310,23 +252,10 @@ pub(super) async fn log_course_attachment_access(ctx: &crate::ctx::Ctx, att: &fd
     }
     let Some(cid) = att.context_id else { return Ok(()) };
     let pool = ctx.app.db.default_pool();
-    let Some(course) = canvas_db::page_env_store::course_env(pool, cid).await? else { return Ok(()) };
     let me = login.user.id;
     // `@context_membership`: the viewer's enrollment in the page's course
     let membership = canvas_db::courses_rows::first_course_enrollment_type(pool, cid, me).await?;
-    canvas_db::courses_rows::log_course_asset_access(
-        pool,
-        me,
-        cid,
-        course.root_account_id,
-        &format!("attachment_{}", att.id),
-        "files",
-        "files",
-        membership.as_deref(),
-        att.display_name.as_deref(),
-        ctx.clock.now_naive(),
-    )
-    .await?;
+    canvas_db::users_file_access::log_file_access(pool, me, att, membership.as_deref(), ctx.clock.now_naive()).await?;
     Ok(())
 }
 
@@ -411,14 +340,6 @@ async fn load(
     lookup_by_id: bool,
 ) -> Result<Loaded, Fallback> {
     let super::safe_domain::SfCheck::Ignore { .. } = super::safe_domain::check_sf_verifier(call)?;
-    for p in ["module_item_id", "download", "preview", "inline", "verifier", "access_token", "location", "instfs_id"] {
-        // the owner's own files keep a `verifier` in their links; a course
-        // file opened from a module only logs the access too
-        let allowed = (owner == Owner::User && p == "verifier") || (owner == Owner::Course && p == "module_item_id");
-        if call.params.has(p) && !allowed {
-            return Err(Fallback("files#show HTML special param"));
-        }
-    }
     let cid = parse_numeric_id(raw_cid)?;
     let viewer = viewer_id(call);
     let logged_out_other_user = owner == Owner::User && viewer.is_none();
@@ -449,9 +370,6 @@ async fn load(
         return Ok(Loaded::NotFound(Some((owner, cid))));
     };
     if att.file_state.as_deref() == Some("deleted") {
-        if viewer.is_none() {
-            return Err(Fallback("files#show HTML deleted file"));
-        }
         return Ok(Loaded::Deleted { att: Box::new(att), cid });
     }
     let ct = att.content_type.as_deref().unwrap_or("");
@@ -463,15 +381,12 @@ async fn load(
     }
     // `%r{\Avideo/|audio/}`
     let media = ct.starts_with("video/") || ct.contains("audio/");
-    if needs_media_object(&att) {
-        return Err(Fallback("files#show HTML build_media_object"));
-    }
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let canvadocs_on = fdb::canvadocs_plugin_enabled(pool).await?;
     let services = canvas_db::accounts::layout(pool, domain_root.0).await?.and_then(|a| a.allowed_services);
     let now = call.ctx.clock.now_naive();
     let mut perm = FilePerm::load(call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
-    if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), None, "read", domain_root, now).await? {
+    if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), call.params.get("location"), "read", domain_root, now).await? {
         // `authorized_action`'s `render_unauthorized_action`
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
             ctx: Some((kind, cid)),
@@ -902,7 +817,7 @@ pub(super) async fn bare_file_show_html(
     raw_id: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    for p in ["module_item_id", "inline", "verifier", "access_token", "location", "instfs_id", "replacement_chain_context_type"] {
+    for p in ["replacement_chain_context_type"] {
         if req.params.has(p) {
             return Err(Fallback("files#show bare HTML special param"));
         }
@@ -932,7 +847,7 @@ pub(super) async fn bare_file_show_html(
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let now = call.ctx.clock.now_naive();
     let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
-    let can_read = check_attachment_access(pool, &mut perm, &att, me, None, None, "read", domain_root, now).await?;
+    let can_read = check_attachment_access(pool, &mut perm, &att, me, call.params.get("verifier"), call.params.get("location"), "read", domain_root, now).await?;
     let Call { ctx, params, .. } = call;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     if can_read {
@@ -957,7 +872,7 @@ pub(super) async fn bare_file_show_html(
 
 /// The context of a deleted file's `files#show`.
 #[derive(Clone, Copy)]
-enum DeletedIn {
+pub(super) enum DeletedIn {
     Course(i64),
     /// The viewer, as `get_context` loads it.
     User(i64),
@@ -969,7 +884,7 @@ enum DeletedIn {
 /// than its uploader gets `404_message` with `@not_found_message`, under the
 /// context's and the "Files" crumb; the uploader is sent back to the
 /// context's files with a notice.
-async fn deleted_file(
+pub(super) async fn deleted_file(
     req: &mut Req,
     headers: &axum::http::HeaderMap,
     ctx: DeletedIn,
@@ -1023,11 +938,16 @@ async fn deleted_file(
                 "url": format!("{}/about/{uid}", shell.base_url),
             });
             Page {
-                crumbs: vec![
-                    // `add_crumb(@context.short_name, user_url)`
-                    Crumb::link(shell.user.short_name().to_string(), format!("{}/about/{uid}", shell.base_url)),
-                    files_crumb(&format!("/users/{uid}/files")),
-                ],
+                crumbs: {
+                    let mut crumbs = Vec::new();
+                    // An assignment ping has an implicit viewer context but
+                    // no user_id route parameter to add the profile crumb.
+                    if !req.path.starts_with("/assignments/") {
+                        crumbs.push(Crumb::link(shell.user.short_name().to_string(), format!("{}/about/{uid}", shell.base_url)));
+                    }
+                    crumbs.push(files_crumb(&format!("/users/{uid}/files")));
+                    crumbs
+                },
                 active_tab: Some("files".into()),
                 user_current_context: Some(current),
                 context_asset: Some(format!("user_{uid}")),
@@ -1046,15 +966,51 @@ async fn deleted_file(
     Ok(res)
 }
 
-/// `Attachment#ensure_media_object` would `build_media_object` (a
-/// `Progress` and a job): an available, attached audio or video file
-/// whose `media_entry_id` is still `"maybe"`.
-pub(super) fn needs_media_object(att: &fdb::AttachmentRow) -> bool {
+/// `Attachment#ensure_media_object`. Run after authorization and after any
+/// fallible response preparation, so handing off to Rails cannot queue twice.
+pub(super) async fn ensure_media_object(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow) -> Result<(), Fallback> {
+    use canvas_jobs::{progress, queue::priority, ruby::{self, RubyValue, Target}};
+
+    const TAG: &str = "add_media_files";
     let ct = att.content_type.as_deref().unwrap_or("");
-    att.file_state.as_deref() == Some("available")
-        && !att.workflow_state.as_deref().unwrap_or("").starts_with("unattached")
-        && att.media_entry_id.as_deref() == Some("maybe")
-        && (ct.starts_with("video") || ct.starts_with("audio"))
+    if att.file_state.as_deref() != Some("available")
+        || att.workflow_state.as_deref().unwrap_or("").starts_with("unattached")
+        || att.media_entry_id.as_deref() != Some("maybe")
+        || !(ct.starts_with("video") || ct.starts_with("audio"))
+    {
+        return Ok(());
+    }
+
+    let pool = ctx.app.db.default_pool();
+    let now = ctx.clock.now_naive();
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let mut conn = pool.acquire().await?;
+    let progress = match progress::last(&mut conn, TAG, "Attachment", att.id).await? {
+        Some(p) if p.pending() => return Ok(()),
+        Some(p) => p,
+        None => progress::create(&mut conn, TAG, "Attachment", att.id, None, now).await?,
+    };
+    canvas_db::courses_rows::reset_progress_queued(&mut conn, progress.id, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
+    opts.run_at = Some(now + chrono::Duration::minutes(1));
+    opts.priority = priority::LOWER;
+    opts.max_attempts = 5;
+    ruby::progress_process_job(
+        &mut conn,
+        &progress,
+        Target::Class("MediaObject".into()),
+        "add_media_files",
+        vec![RubyValue::ActiveRecord { class: "Attachment".into(), id: att.id }, RubyValue::Bool(false)],
+        vec![],
+        opts,
+        true,
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    Ok(())
 }
 
 /// `find_attachment_possibly_replaced`'s last step: the live file now at a

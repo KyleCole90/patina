@@ -395,6 +395,7 @@ pub(super) async fn web_file_update(
         locked,
         &file_state,
         vis,
+        None,
         now,
     )
     .await?;

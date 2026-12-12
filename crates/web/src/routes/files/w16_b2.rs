@@ -1,7 +1,6 @@
 //! Batch 2 Wave 16 route-coverage ports for `files` and `folders`:
 //! - `GET /images/thumbnails/:id`, `GET /images/thumbnails/:id/:uuid` (`files#image_thumbnail`)
 //! - `GET /images/thumbnails/show/:id`, `GET /images/thumbnails/show/:id/:uuid` (`files#show_thumbnail`)
-//! - `POST /{courses,groups,users,accounts}/:id/files/:file_id/inline_view` (`files#show` inline=1)
 //! - `GET /{courses,groups,users,accounts}/:id/images` (`files#images`)
 //! - `GET /{courses,groups,users,accounts}/:id/folders` (`folders#index`)
 //! - `GET /{courses,groups,users,accounts}/:id/folders/:id` (`folders#show`)
@@ -13,7 +12,6 @@ use axum::response::{IntoResponse, Response};
 use canvas_db::files_store as fdb;
 use canvas_policy::files_facts::FilesScope;
 use canvas_policy::ids::{AccountId, UserId};
-use serde_json::json;
 
 use super::{
     FilePerm, check_attachment_access, default_canvas_host, parse_numeric_id, viewer_id,
@@ -28,7 +26,7 @@ fn apply_open_cors(headers: &mut HeaderMap, origin: Option<&HeaderValue>) {
     headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"));
 }
 
-fn apply_cache_buster(res: &mut Response, xhr: bool) {
+pub(super) fn apply_cache_buster(res: &mut Response, xhr: bool) {
     if !xhr {
         res.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -93,7 +91,7 @@ async fn image_thumbnail_action(
                     att,
                     viewer,
                     verifier,
-                    None,
+                    call.params.get("location"),
                     "download",
                     domain_root,
                     now,
@@ -201,7 +199,7 @@ async fn show_thumbnail_action(
     let viewer = viewer_id(&call);
     let now = call.ctx.clock.now_naive();
     let allowed = old_auth
-        || check_attachment_access(pool, &mut perm, &att, viewer, None, None, "download", domain_root, now).await?;
+        || check_attachment_access(pool, &mut perm, &att, viewer, call.params.get("verifier"), call.params.get("location"), "download", domain_root, now).await?;
     if !allowed {
         return Err(Fallback("files#show_thumbnail unauthorized HTML"));
     }
@@ -216,110 +214,6 @@ async fn show_thumbnail_action(
     }
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    Ok(res)
-}
-
-/// `POST /{courses,groups,users,accounts}/:id/files/:file_id/inline_view` (`files#show` with `inline=1`).
-pub(super) async fn context_inline_view(
-    call: Call,
-    ctx_type: &'static str,
-    raw_cid: String,
-    raw_fid: String,
-    xhr: bool,
-    origin: Option<HeaderValue>,
-    wants_json: bool,
-) -> Result<Response, Fallback> {
-    let cid = parse_numeric_id(&raw_cid)?;
-    let fid = parse_numeric_id(&raw_fid)?;
-    let pool = call.ctx.app.db.default_pool();
-    let Some(att) = fdb::attachment_or_replacement(pool, ctx_type, cid, fid).await? else {
-        // `attachment_or_replacement` raises RecordNotFound in the context
-        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
-            ctx: Some((ctx_type, cid)),
-            tab: Some("files"),
-            robots_noindex: true,
-            student_view: true,
-            ..Default::default()
-        }));
-    };
-    if att.file_state.as_deref() == Some("deleted") {
-        return Err(Fallback("files#inline_view deleted"));
-    }
-    let ct = att.content_type.as_deref().unwrap_or("");
-    if ct.starts_with("video/") || ct.starts_with("audio/") || att.media_entry_id.is_some() {
-        return Err(Fallback("files#inline_view media"));
-    }
-    let viewer = viewer_id(&call);
-    let domain_root = AccountId(call.ctx.domain_root_account.id);
-    let now = call.ctx.clock.now_naive();
-    let mut perm = FilePerm::load(
-        &call,
-        FilesScope {
-            attachments: vec![att.id],
-            ..FilesScope::default()
-        },
-    )
-    .await?;
-    let verifier = call.params.get("verifier").filter(|v| !v.is_empty());
-    if !check_attachment_access(pool, &mut perm, &att, viewer, verifier, None, "read", domain_root, now).await? {
-        let mut res = super::web_refuse_no_store(&call, wants_json, "files#inline_view unauthorized")?;
-        super::apply_limited_cors(res.headers_mut(), origin.as_ref());
-        return Ok(res);
-    }
-    let has_module_tags = fdb::attachment_has_module_tags(pool, att.id).await?;
-    if canvas_db::settings::plugin_setting(pool, "asset_user_access_logs").await?.is_some() {
-        return Err(Fallback("asset_user_access_logs plugin"));
-    }
-    if let Some(uid) = viewer {
-        if has_module_tags && ctx_type == "Course" {
-            crate::routes::discussions::module_action::context_module_action(
-                &call.ctx,
-                cid,
-                uid,
-                &[("Attachment", att.id)],
-                crate::routes::discussions::module_action::ModuleAction::Read,
-            )
-            .await?;
-        }
-        match ctx_type {
-            "Course" => {
-                if let Some(c) = canvas_db::page_env_store::course_env(pool, cid).await? {
-                    let membership = canvas_db::courses_rows::first_course_enrollment_type(pool, cid, uid).await?;
-                    canvas_db::courses_rows::log_course_asset_access(
-                        pool, uid, cid, c.root_account_id, &format!("attachment_{}", att.id),
-                        "files", "files", membership.as_deref(), att.display_name.as_deref(), now,
-                    ).await?;
-                }
-            }
-            "User" if uid == cid => {
-                canvas_db::users_file_access::log_user_file_access(
-                    pool, uid, att.id, att.display_name.as_deref(), att.root_account_id, now,
-                ).await?;
-            }
-            _ => {
-                let root_acc = att.root_account_id.unwrap_or(domain_root.0);
-                canvas_db::groups_collab_store::log_asset_access(
-                    pool,
-                    uid,
-                    ctx_type,
-                    cid,
-                    root_acc,
-                    &format!("attachment_{}", att.id),
-                    "files",
-                    "files",
-                    att.display_name.as_deref(),
-                    None,
-                    now,
-                )
-                .await?;
-            }
-        }
-    }
-    let mut res = call.json(json!({ "ok": true }));
-    super::apply_limited_cors(res.headers_mut(), origin.as_ref());
-    res.headers_mut()
-        .insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
-    apply_cache_buster(&mut res, xhr);
     Ok(res)
 }
 

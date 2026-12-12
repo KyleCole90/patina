@@ -46,7 +46,7 @@ use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Sha256, Sha512};
 
-use crate::api::{ApiError, Call, Fallback, Params};
+use crate::api::{ApiError, Call, Fallback, Param, Params};
 use crate::policy_flags::PolicyFlags;
 use crate::{AppState, Source};
 
@@ -259,6 +259,76 @@ pub async fn preflight(
     preflight_with_url_opts(call, store, opts, override_params, UrlUploadOpts::default()).await
 }
 
+/// Course#horizon_course? uses the course account's feature flag.
+pub(crate) async fn horizon_course(call: &Call, course_id: i64) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if !fdb::course_is_horizon(pool, course_id).await? {
+        return Ok(false);
+    }
+    let Some(course) = fdb::find_course(pool, course_id).await? else { return Ok(false) };
+    let env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(crate::site_admin::id(&call.ctx).await?),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    let target = canvas_flags::Target::existing(&env, canvas_db::feature_flags::ContextRef::Account(course.account_id))
+        .await.map_err(crate::api::raised::db_err)?;
+    env.feature_enabled(&target, "horizon_course_setting").await.map_err(crate::api::raised::db_err)
+}
+
+/// EstimatedDuration#minutes= assigns PT<minutes>M. The interval cast
+/// accepts a signed decimal (dot or comma) and casts invalid input to nil.
+fn duration_seconds(minutes: &Param) -> Option<f64> {
+    let raw = minutes.ruby_to_s();
+    let digits = raw.strip_prefix('-').unwrap_or(&raw);
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits.split_once(['.', ',']).map_or_else(|| number(digits), |(a, b)| number(a) && number(b)) {
+        return None;
+    }
+    let seconds = raw.replace(',', ".").parse::<f64>().ok()? * 60.0;
+    seconds.is_finite().then_some(seconds)
+}
+
+/// `accepts_nested_attributes_for :estimated_duration, allow_destroy: true`.
+/// Upload preflight takes only minutes. An update may name or destroy the
+/// attached record, but must never address another attachment's duration.
+pub(crate) async fn duration_change(
+    call: &Call,
+    params: &Params,
+    course: i64,
+    attachment: Option<i64>,
+) -> Result<Option<fdb::DurationChange>, Fallback> {
+    let Some(attrs) = params.value("estimated_duration_attributes") else { return Ok(None) };
+    if matches!(attrs, Param::Null | Param::Bool(false)) || (attachment.is_none() && attrs.blank())
+        || !horizon_course(call, course).await? {
+        return Ok(None);
+    }
+    let minutes = attrs.get("minutes");
+    let seconds = minutes.and_then(duration_seconds);
+    let Some(att) = attachment else {
+        return Ok(Some(fdb::DurationChange::Replace(seconds)));
+    };
+    if !matches!(attrs, Param::Hash(_)) {
+        return Err(Fallback::no_method_on("permit", attrs));
+    }
+    let destroy = attrs.get("_destroy").and_then(Param::text).is_some_and(|s|
+        !matches!(s.to_ascii_lowercase().as_str(), "" | "0" | "false" | "f" | "off"));
+    let Some(raw_id) = attrs.get("id").filter(|v| !v.blank()).and_then(Param::text) else {
+        return Ok((!destroy).then_some(fdb::DurationChange::Replace(seconds)));
+    };
+    let existing = canvas_db::modules_rows::find_estimated_duration_id(
+        call.ctx.app.db.default_pool(), "attachment_id", att,
+    ).await?;
+    let id = existing.filter(|id| id.to_string() == raw_id).ok_or(Fallback::NOT_FOUND)?;
+    Ok(if destroy {
+        Some(fdb::DurationChange::Destroy(id))
+    } else {
+        minutes.map(|_| fdb::DurationChange::Update(id, seconds))
+    })
+}
+
 /// `Api::V1::Attachment#api_attachment_preflight` with explicit URL-upload options.
 pub async fn preflight_with_url_opts(
     call: &Call,
@@ -271,37 +341,10 @@ pub async fn preflight_with_url_opts(
 
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    // `context.try(:horizon_course?) && params[:estimated_duration_attributes].present?`
-    let est_minutes = match params.value("estimated_duration_attributes") {
-        None | Some(crate::api::Param::Null) => None,
-        Some(v) if opts.context_type == "Course" => {
-            let course = fdb::find_course(pool, opts.context_id).await?.ok_or(Fallback("estimated_duration_attributes"))?;
-            let horizon = fdb::course_is_horizon(pool, course.id).await? && {
-                let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-                let env = Env {
-                    pool,
-                    registry: &call.ctx.app.flags,
-                    site_admin_id: site_admin,
-                    domain_root_account_id: Some(call.ctx.domain_root_account.id),
-                    local: call.ctx.app.test_mode,
-                };
-                let target = canvas_flags::Target::existing(&env, canvas_db::feature_flags::ContextRef::Account(course.account_id))
-                    .await
-                    .map_err(crate::api::raised::db_err)?;
-                env.feature_enabled(&target, "horizon_course_setting").await.map_err(crate::api::raised::db_err)?
-            };
-            if horizon {
-                let m = v.get("minutes").and_then(crate::api::Param::text).map(str::trim).unwrap_or("");
-                if m.is_empty() || !m.bytes().all(|b| b.is_ascii_digit()) || m.len() > 6 {
-                    return Err(Fallback("estimated_duration_attributes"));
-                }
-                // at most 6 ASCII digits (checked above)
-                Some(m.bytes().fold(0i64, |n, b| n * 10 + i64::from(b - b'0')))
-            } else {
-                None
-            }
-        }
-        Some(_) => None,
+    let duration = if opts.context_type == "Course" {
+        duration_change(call, params, opts.context_id, None).await?
+    } else {
+        None
     };
 
     // Handle deprecated `folder` alias for `parent_folder_path`.
@@ -529,8 +572,9 @@ pub async fn preflight_with_url_opts(
         },
     )
     .await?;
-    if let Some(m) = est_minutes {
-        fdb::insert_attachment_estimated_duration(pool, att.id, m, att.root_account_id.unwrap_or(0), now).await?;
+    if let Some(change) = duration {
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+        fdb::save_attachment_duration(&mut conn, &att, change, now).await.map_err(Fallback::after_write)?;
     }
 
     // URL upload path (`params[:url]`): create `Progress` + enqueue `SubmitHomeworkService` job.
