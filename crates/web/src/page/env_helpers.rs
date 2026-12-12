@@ -195,7 +195,8 @@ fn yaml_truthy(v: &Yaml) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct ConditionalReleaseOpts {
     /// Include `active_rules` in `CONDITIONAL_RELEASE_ENV` (`includes: :active_rules`).
-    pub include_active_rules: bool,
+    /// The request time determines whether the course still inherits an account scheme.
+    pub active_rules_at: Option<NaiveDateTime>,
     /// User can read or manage assignments in the course (required for `active_rules`).
     pub can_read_or_manage_assignments: bool,
 }
@@ -251,9 +252,9 @@ pub async fn insert_conditional_release_js_env(
         "stats_url".into(),
         Value::String(format!("/api/v1/courses/{}/mastery_paths/stats", course.id)),
     );
-    if opts.include_active_rules {
+    if let Some(now) = opts.active_rules_at {
         if opts.can_read_or_manage_assignments {
-            let rules = build_active_rules_json(pool, course.id).await?;
+            let rules = build_active_rules_json(pool, course.id, now).await?;
             cyoe.insert("active_rules".into(), Value::Array(rules));
         } else {
             cyoe.insert("active_rules".into(), Value::Null);
@@ -263,7 +264,7 @@ pub async fn insert_conditional_release_js_env(
     Ok(())
 }
 
-async fn build_active_rules_json(pool: &PgPool, course_id: i64) -> Result<Vec<Value>, Fallback> {
+async fn build_active_rules_json(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<Vec<Value>, Fallback> {
     let rules = db::active_cr_rules(pool, course_id).await?;
     if rules.is_empty() {
         return Ok(vec![]);
@@ -276,12 +277,27 @@ async fn build_active_rules_json(pool: &PgPool, course_id: i64) -> Result<Vec<Va
     let assocs = db::active_cr_assocs(pool, &set_ids).await?;
     let trigger_ids: Vec<i64> = rules.iter().filter_map(|r| r.trigger_assignment_id).collect();
     let triggers = db::cr_trigger_assignments(pool, course_id, &trigger_ids).await?;
+    use canvas_db::submissions_grading as grading;
+    let mut schemes = std::collections::HashMap::new();
+    let mut course = None;
     for t in &triggers {
-        if t.grading_standard_id.is_some()
-            && matches!(t.grading_type.as_deref(), Some("letter_grade" | "gpa_scale"))
+        if !t.grading_type.as_deref().is_some_and(grading::uses_grading_standard)
+            || schemes.contains_key(&t.grading_standard_id)
         {
-            return Err(Fallback("conditional_release trigger grading_scheme"));
+            continue;
         }
+        if course.is_none() {
+            course = grading::load_grading_course(pool, course_id).await?;
+        }
+        let scheme = grading::resolve_grading_standard_id_or_default(
+            pool,
+            t.grading_standard_id,
+            course.as_ref().ok_or(Fallback::NOT_FOUND)?,
+            now,
+        )
+        .await?;
+        let bounds: Map<String, Value> = scheme.grading_scheme().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        schemes.insert(t.grading_standard_id, Value::Object(bounds));
     }
     let mut out = Vec::with_capacity(rules.len());
     for rule in &rules {
@@ -330,7 +346,9 @@ async fn build_active_rules_json(pool: &PgPool, course_id: i64) -> Result<Vec<Va
                 json!({
                     "points_possible": t.points_possible,
                     "grading_type": t.grading_type,
-                    "grading_scheme": Value::Null,
+                    "grading_scheme": t.grading_type.as_deref()
+                        .filter(|gt| grading::uses_grading_standard(gt))
+                        .and_then(|_| schemes.get(&t.grading_standard_id)),
                 })
             })
             .unwrap_or(Value::Null);

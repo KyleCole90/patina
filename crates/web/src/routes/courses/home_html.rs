@@ -1336,7 +1336,7 @@ async fn course_show_page(
             &account_chain,
             true,
             &ConditionalReleaseOpts {
-                include_active_rules: true,
+                active_rules_at: Some(req.ctx.clock.now_naive()),
                 can_read_or_manage_assignments,
             },
         )
@@ -1841,7 +1841,7 @@ async fn course_show_page(
             &acct_chain_top,
             true,
             &ConditionalReleaseOpts {
-                include_active_rules: true,
+                active_rules_at: Some(req.ctx.clock.now_naive()),
                 can_read_or_manage_assignments: can_read_or_manage_asg,
             },
         )

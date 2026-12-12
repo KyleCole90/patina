@@ -214,6 +214,11 @@ pub struct GradingStandardData {
 }
 
 impl GradingStandardData {
+    /// `GradingStandard#grading_scheme` serializes even integral bounds as floats.
+    pub fn grading_scheme(&self) -> impl Iterator<Item = (&str, f64)> {
+        self.ordered_scheme.iter().map(|(name, bound)| (name.as_str(), scaled_to_f64(*bound)))
+    }
+
     pub fn default_scheme() -> Self {
         let raw = [
             ("A", 940_000),
@@ -717,7 +722,18 @@ pub async fn resolve_grading_standard_or_default(
     course: &GradingCourseRow,
     now: NaiveDateTime,
 ) -> Result<GradingStandardData, sqlx::Error> {
-    if let Some(id) = asg.grading_standard_id.filter(|&i| i > 0) {
+    resolve_grading_standard_id_or_default(pool, asg.grading_standard_id, course, now).await
+}
+
+/// Resolve an assignment's scheme when a projection already has its
+/// `grading_standard_id` (conditional release trigger assignments).
+pub async fn resolve_grading_standard_id_or_default(
+    pool: &PgPool,
+    grading_standard_id: Option<i64>,
+    course: &GradingCourseRow,
+    now: NaiveDateTime,
+) -> Result<GradingStandardData, sqlx::Error> {
+    if let Some(id) = grading_standard_id.filter(|&i| i > 0) {
         if let Some(gs) = load_grading_standard_by_id(pool, id).await? {
             return Ok(gs);
         }

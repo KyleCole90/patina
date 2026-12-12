@@ -268,7 +268,7 @@ pub async fn course_pacing_page(
         &course_env,
         &account_chain,
         true,
-        &ConditionalReleaseOpts { include_active_rules: true, can_read_or_manage_assignments },
+        &ConditionalReleaseOpts { active_rules_at: Some(req.ctx.clock.now_naive()), can_read_or_manage_assignments },
     )
     .await?;
     if !gp_rows.is_empty() {

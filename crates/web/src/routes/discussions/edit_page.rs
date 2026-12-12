@@ -928,7 +928,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         &account_chain,
         true,
         &ConditionalReleaseOpts {
-            include_active_rules: false,
+            active_rules_at: None,
             can_read_or_manage_assignments: false,
         },
     )

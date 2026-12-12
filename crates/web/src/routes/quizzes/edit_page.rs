@@ -700,7 +700,7 @@ async fn quizzes_edit_inner(
         &account_chain,
         true,
         &ConditionalReleaseOpts {
-            include_active_rules: false,
+            active_rules_at: None,
             can_read_or_manage_assignments: can_read_or_manage,
         },
     )

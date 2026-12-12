@@ -815,7 +815,7 @@ async fn insert_show_conditional_release_env(
         account_chain,
         true,
         &ConditionalReleaseOpts {
-            include_active_rules: true,
+            active_rules_at: Some(now),
             can_read_or_manage_assignments: true,
         },
     )
@@ -6506,7 +6506,7 @@ async fn render_classic_edit_or_new(
         &account_chain,
         true,
         &ConditionalReleaseOpts {
-            include_active_rules: false,
+            active_rules_at: None,
             can_read_or_manage_assignments: true,
         },
     )

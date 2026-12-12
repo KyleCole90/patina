@@ -1261,7 +1261,7 @@ async fn group_topics_index_inner(
             &course_chain,
             true,
             &ConditionalReleaseOpts {
-                include_active_rules: true,
+                active_rules_at: Some(req.ctx.clock.now_naive()),
                 can_read_or_manage_assignments: false,
             },
         )
@@ -1624,7 +1624,7 @@ async fn course_topics_index_inner(
         &account_chain,
         true,
         &ConditionalReleaseOpts {
-            include_active_rules: true,
+            active_rules_at: Some(req.ctx.clock.now_naive()),
             can_read_or_manage_assignments: can_read_or_manage_asg,
         },
     )
@@ -2486,7 +2486,7 @@ async fn course_topic_show_inner(
         &account_chain,
         true,
         &ConditionalReleaseOpts {
-            include_active_rules: false,
+            active_rules_at: None,
             can_read_or_manage_assignments: false,
         },
     )

@@ -571,7 +571,7 @@ pub(crate) async fn group_topic_show_inner(
             ce,
             cc,
             true,
-            &ConditionalReleaseOpts { include_active_rules: false, can_read_or_manage_assignments: false },
+            &ConditionalReleaseOpts { active_rules_at: None, can_read_or_manage_assignments: false },
         )
         .await?;
     }
