@@ -1907,11 +1907,14 @@ impl<'a> Policy<'a> {
                         .coursework
                         .groups
                         .values()
-                        .find(|g| {
-                            !g.deleted()
+                        // context.groups.where(group_category_id:).first
+                        // orders collaborative groups by primary key.
+                        .filter(|g| {
+                            !g.non_collaborative
                                 && g.context == GroupContext::Course(course.id)
                                 && g.group_category_id == Some(gc_id)
                         })
+                        .min_by_key(|g| g.id)
                         .map(|g| g.id)
                 };
                 if let Some(gid) = group_id {
