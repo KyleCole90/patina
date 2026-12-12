@@ -114,16 +114,13 @@ fn error_entry(
     ])
 }
 
-async fn convert_action(call: Call, raw_course: String, xhr: bool, wants_json: bool) -> Outcome {
-    let (course, me) = match authorize_horizon(&call, &raw_course, wants_json).await? {
-        Ok(v) => v,
-        Err(res) => return Ok(res),
-    };
-    let pool = call.ctx.app.db.default_pool();
-    let cid = course.id;
-    let origin = call.origin.as_str();
-    let data = cdb::horizon_validation_data(pool, cid).await?;
-
+/// Both Horizon actions run the same validators. Conversion serializes
+/// ActiveModel errors into a job, validation renders them as JSON.
+pub(crate) fn validation_errors<T>(
+    cid: i64,
+    data: &cdb::HorizonValidationData,
+    error_entry: impl Fn(&str, i64, Option<&str>, String, Vec<(&str, String)>) -> T,
+) -> Vec<(&'static str, Vec<T>)> {
     let mut assignments_errs = Vec::new();
     for a in &data.assignments {
         let mut errs: Vec<(&str, String)> = Vec::new();
@@ -168,7 +165,7 @@ async fn convert_action(call: Call, raw_course: String, xhr: bool, wants_json: b
         }
     }
 
-    let groups_errs: Vec<RubyValue> = data
+    let groups_errs: Vec<T> = data
         .groups
         .iter()
         .map(|g| {
@@ -183,7 +180,7 @@ async fn convert_action(call: Call, raw_course: String, xhr: bool, wants_json: b
         })
         .collect();
 
-    let discussions_errs: Vec<RubyValue> = data
+    let discussions_errs: Vec<T> = data
         .discussions
         .iter()
         .map(|d| {
@@ -197,9 +194,18 @@ async fn convert_action(call: Call, raw_course: String, xhr: bool, wants_json: b
         })
         .collect();
 
-    let has_published_quizzes = data.quizzes.iter().any(|q| q.workflow_state == "available");
+    let quizzes_errs = data.quizzes.iter()
+        .filter(|q| q.workflow_state == "available")
+        .map(|q| error_entry(
+            "Quizzes::Quiz",
+            q.id,
+            q.title.as_deref(),
+            format!("/courses/{cid}/quizzes/{}", q.id),
+            vec![("quiz_type", "Published classic quizzes are not supported in Canvas Career courses.".into())],
+        ))
+        .collect();
 
-    let collaborations_errs: Vec<RubyValue> = data
+    let collaborations_errs: Vec<T> = data
         .collaborations
         .iter()
         .map(|c| {
@@ -213,7 +219,7 @@ async fn convert_action(call: Call, raw_course: String, xhr: bool, wants_json: b
         })
         .collect();
 
-    let outcomes_errs: Vec<RubyValue> = data
+    let outcomes_errs: Vec<T> = data
         .outcomes
         .iter()
         .map(|o| {
@@ -227,22 +233,31 @@ async fn convert_action(call: Call, raw_course: String, xhr: bool, wants_json: b
         })
         .collect();
 
-    let mut error_pairs: Vec<(RubyValue, RubyValue)> = Vec::new();
-    if !assignments_errs.is_empty() {
-        error_pairs.push((RubyValue::Symbol("assignments".into()), RubyValue::Array(assignments_errs)));
-    }
-    if !groups_errs.is_empty() {
-        error_pairs.push((RubyValue::Symbol("groups".into()), RubyValue::Array(groups_errs)));
-    }
-    if !discussions_errs.is_empty() {
-        error_pairs.push((RubyValue::Symbol("discussions".into()), RubyValue::Array(discussions_errs)));
-    }
-    if !collaborations_errs.is_empty() {
-        error_pairs.push((RubyValue::Symbol("collaborations".into()), RubyValue::Array(collaborations_errs)));
-    }
-    if !outcomes_errs.is_empty() {
-        error_pairs.push((RubyValue::Symbol("outcomes".into()), RubyValue::Array(outcomes_errs)));
-    }
+    [
+        ("assignments", assignments_errs),
+        ("groups", groups_errs),
+        ("discussions", discussions_errs),
+        ("quizzes", quizzes_errs),
+        ("collaborations", collaborations_errs),
+        ("outcomes", outcomes_errs),
+    ].into_iter().filter(|(_, errors)| !errors.is_empty()).collect()
+}
+
+async fn convert_action(call: Call, raw_course: String, xhr: bool, wants_json: bool) -> Outcome {
+    let (course, me) = match authorize_horizon(&call, &raw_course, wants_json).await? {
+        Ok(v) => v,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let cid = course.id;
+    let origin = call.origin.as_str();
+    let data = cdb::horizon_validation_data(pool, cid).await?;
+
+    let errors = validation_errors(cid, &data, error_entry);
+    let has_published_quizzes = errors.iter().any(|(key, _)| *key == "quizzes");
+    let error_pairs: Vec<_> = errors.into_iter()
+        .map(|(key, errors)| (RubyValue::Symbol(key.into()), RubyValue::Array(errors)))
+        .collect();
 
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;

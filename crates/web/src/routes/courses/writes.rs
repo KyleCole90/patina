@@ -3895,7 +3895,7 @@ fn account_chain_self_enrollment_allowed(
     false
 }
 
-async fn generate_self_enrollment_code(pool: &canvas_db::PgPool) -> Result<Option<String>, Fallback> {
+pub(crate) async fn generate_self_enrollment_code(pool: &canvas_db::PgPool) -> Result<Option<String>, Fallback> {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPRTWXY346789";
     for _ in 0..10 {
         let mut buf = [0u8; 6];

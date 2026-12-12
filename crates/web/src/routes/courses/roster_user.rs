@@ -75,7 +75,7 @@ fn readable_type(kind: &str) -> &'static str {
 }
 
 /// `User#pronouns` (translated defaults when `can_add_pronouns` is on).
-fn translate_pronouns(locale: &str, raw: Option<&str>, allowed: bool) -> Option<String> {
+pub(crate) fn translate_pronouns(locale: &str, raw: Option<&str>, allowed: bool) -> Option<String> {
     if !allowed {
         return None;
     }
@@ -175,7 +175,7 @@ async fn user_rights(req: &Req, shell: &Shell, ctx: &CourseShell, target: i64) -
 
 /// `AvatarHelper#avatar_image_attrs` URL for the target under the root
 /// account's avatar setting.
-fn avatar_url(req: &Req, shell: &Shell, u: &cdb::RosterUserRow) -> Result<String, Fallback> {
+pub(crate) fn avatar_url(req: &Req, shell: &Shell, u: &cdb::RosterUserRow) -> Result<String, Fallback> {
     let default = format!("{}/images/messages/avatar-50.png", req.base_url());
     let settings = Settings::parse(shell.root.settings.as_deref());
     let setting = match settings.get("avatars") {
@@ -197,6 +197,62 @@ fn avatar_url(req: &Req, shell: &Shell, u: &cdb::RosterUserRow) -> Result<String
         Some(img) if img.starts_with("http://") || img.starts_with("https://") => Ok(img.to_string()),
         Some(img) => Ok(format!("{}{img}", req.base_url())),
     }
+}
+
+pub(crate) fn profile_avatar(
+    req: &Req,
+    shell: &Shell,
+    user: &cdb::RosterUserRow,
+    short_name: &str,
+    reported: bool,
+) -> Result<Option<String>, Fallback> {
+    // `avatar(@user_data[:id], size: 128, url: nil)` in `shared/_profile_main`
+    let avatar = if shell.avatars_enabled {
+        let (url, alt) = if reported {
+            ("/images/messages/avatar-50.png".to_string(), String::new())
+        } else {
+            (avatar_url(req, shell, user)?, short_name.to_string())
+        };
+        Some(format!(
+            "<div class=\"image-block-image profile-avatar-wrapper\">\n<span class=\"fs-exclude avatar \" style=\"background-image: url({});width: 128px;height: 128px\"><span class=\"screenreader-only\">{}</span></span>\n</div>\n",
+            esc(&url),
+            esc(&alt)
+        ))
+    } else {
+        None
+    };
+    Ok(avatar)
+}
+
+pub(crate) async fn profile_main(
+    message_course: Option<i64>,
+    req: &Req,
+    shell: &Shell,
+    target: i64,
+    avatar: Option<&str>,
+    own_profile: &mut Option<Option<Map<String, Value>>>,
+) -> Result<String, Fallback> {
+    let me = shell.user.id;
+    let pool = req.ctx.app.db.default_pool();
+    // ---- `shared/_profile_main` (legacy header block)
+    let content = if me == target {
+        // the owner's: editable, with `ENV.PROFILE` and `ENV.folder_id`
+        let own = crate::routes::users::own_profile_main(req, shell).await?;
+        *own_profile = Some(own.profile);
+        own.main_html
+    } else {
+        let profile_target = canvas_db::users_rows::find_user_for_profile_settings(pool, target)
+            .await?
+            .ok_or(Fallback::NOT_FOUND)?;
+        let form = crate::routes::users::other_profile_form(req, shell, &profile_target, true, message_course).await?;
+        let mut c = String::from("<div class=\"header-block legacy\">\n<div  class=\"account-info-block\">\n");
+        c.push_str(avatar.unwrap_or(""));
+        c.push_str(&form);
+        c.push_str("</div>\n<div  class=\"button-area-block\">\n</div>\n</div>\n");
+        c
+    };
+
+    Ok(content)
 }
 
 pub(super) async fn page(
@@ -393,21 +449,7 @@ pub(super) async fn page(
 
     let mut own_profile = None;
     let (right, content) = if profiles {
-        // `avatar(@user_data[:id], size: 128, url: nil)` in `shared/_profile_main`
-        let avatar = if shell.avatars_enabled {
-            let (url, alt) = if reported {
-                ("/images/messages/avatar-50.png".to_string(), String::new())
-            } else {
-                (avatar_url(&req, &shell, &user)?, short_name.clone())
-            };
-            Some(format!(
-                "<div class=\"image-block-image profile-avatar-wrapper\">\n<span class=\"fs-exclude avatar \" style=\"background-image: url({});width: 128px;height: 128px\"><span class=\"screenreader-only\">{}</span></span>\n</div>\n",
-                esc(&url),
-                esc(&alt)
-            ))
-        } else {
-            None
-        };
+        let avatar = profile_avatar(&req, &shell, &user, &short_name, reported)?;
         profiles_view(
             &req,
             &shell,
@@ -1167,23 +1209,7 @@ async fn profiles_view(
     }
     right.push_str(&format!("</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n"));
 
-    // ---- `shared/_profile_main` (legacy header block)
-    let mut content = if me == target {
-        // the owner's: editable, with `ENV.PROFILE` and `ENV.folder_id`
-        let own = crate::routes::users::own_profile_main(req, shell).await?;
-        *own_profile = Some(own.profile);
-        own.main_html
-    } else {
-        let profile_target = canvas_db::users_rows::find_user_for_profile_settings(pool, target)
-            .await?
-            .ok_or(Fallback::NOT_FOUND)?;
-        let form = crate::routes::users::other_profile_form(req, shell, &profile_target, true).await?;
-        let mut c = String::from("<div class=\"header-block legacy\">\n<div  class=\"account-info-block\">\n");
-        c.push_str(avatar.unwrap_or(""));
-        c.push_str(&form);
-        c.push_str("</div>\n<div  class=\"button-area-block\">\n</div>\n</div>\n");
-        c
-    };
+    let mut content = profile_main(Some(cid), req, shell, target, avatar, own_profile).await?;
 
     // ---- memberships
     let can_manage_students = ctx.can("manage_students");

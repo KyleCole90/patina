@@ -84,7 +84,7 @@ async fn about_page(req: Req, raw_id: String, headers: axum::http::HeaderMap) ->
 /// `ProfileController#show` for another user: `profile_data` without the
 /// owner's edit permissions, so no `ENV.PROFILE` and a read-only form.
 async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsUserRow) -> Result<Response, Fallback> {
-    let form = other_profile_form(&req, &shell, &target, false).await?;
+    let form = other_profile_form(&req, &shell, &target, false, None).await?;
     let tid = target.id;
     let short_name = target.short_name.clone().or_else(|| target.name.clone()).unwrap_or_default();
     let mut main = String::with_capacity(form.len() + 256);
@@ -128,6 +128,7 @@ pub(crate) async fn other_profile_form(
     shell: &Shell,
     target: &db::ProfileSettingsUserRow,
     avatars_ok: bool,
+    message_course: Option<i64>,
 ) -> Result<String, Fallback> {
     use crate::routes::inbox::address_book::AddressBook;
     if shell.fake_student() {
@@ -167,7 +168,7 @@ pub(crate) async fn other_profile_form(
     if course_ids.len() > 1 || group_ids.len() > 1 {
         return Err(Fallback("profile#show several common contexts"));
     }
-    // `course_json`/`group_json` `html_url` use `HostUrl.context_host`
+    // Course links use HostUrl.context_host. Group links use the request origin.
     // (Rails drops the port: `X-Canvas-Test-Host: h:1234` gives `http://h`)
     let context_origin = format!("http://{}", req.test_host.as_deref().map_or("localhost", |h| h.split(':').next().unwrap_or(h)));
     let mut contexts: Vec<(String, String, String)> = Vec::new();
@@ -180,7 +181,7 @@ pub(crate) async fn other_profile_form(
     for gid in &group_ids {
         if let Some(name) = db::active_collaborative_group_name(pool, *gid).await? {
             let roles = entry.common.groups[gid].join(", ");
-            contexts.push((roles, format!("{context_origin}/groups/{gid}"), name));
+            contexts.push((roles, format!("{}/groups/{gid}", req.base_url()), name));
         }
     }
 
@@ -299,12 +300,12 @@ pub(crate) async fn other_profile_form(
     o.push_str("      <div class=\"hide-if-editing\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          <ul class=\"social-links\">\n");
     if is_account_admin {
         let full_name = target.name.clone().unwrap_or_default();
-        let encoded_name = form_urlencode(&full_name);
+        // message_user_path leaves the name raw until the view HTML-escapes the link.
+        let context = message_course.map(|c| format!("course_{c}")).unwrap_or_default();
         let _ = write!(
             o,
             "              <li><a href=\"{}\" class=\"social hide-text message\" title=\"Message\" data-tooltip>Message {name} in Canvas</a></li>\n",
-            // `message_user_path(user)` without a context
-            html_esc(&format!("/conversations?context_id=&user_id={tid}&user_name={encoded_name}"))
+            html_esc(&format!("/conversations?context_id={context}&user_id={tid}&user_name={full_name}"))
         );
     }
     o.push_str("          </ul>\n      </div>\n");
@@ -2794,20 +2795,6 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
     profile_json.insert("k5_user".into(), Value::Bool(false));
     profile_json.insert("use_classic_font_in_k5".into(), Value::Bool(false));
     Ok(profile_json)
-}
-
-fn form_urlencode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => out.push(b as char),
-            b' ' => out.push('+'),
-            _ => {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
 }
 
 /// One `profile/_access_token` row.
