@@ -33,6 +33,7 @@ pub(crate) use report_review::{launch_report, launch_settings};
 pub(crate) use eula::eula_launch_urls;
 mod resource_link;
 mod variables;
+pub(super) use variables::membership_custom;
 pub(crate) use eula::{account_eula_launch, course_eula_launch};
 use crate::AppState;
 use crate::api::{self, ApiError, Fallback};
