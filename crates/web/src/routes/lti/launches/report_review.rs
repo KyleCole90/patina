@@ -82,10 +82,15 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
     let Some(ap) = rows::asset_processor(pool, ap_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    let course_id = ap.course_id.ok_or(Fallback("report launch non-course assignment"))?;
+    let course_id = ap.course_id.ok_or(Fallback::NOT_FOUND)?;
     let Some(course) = db::find_course(pool, course_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
+    crate::after_write::note_context("Course", course_id);
+    crate::after_write::note_error_at(crate::page::error_pages::ErrorAt {
+        no_badge: true,
+        ..crate::page::error_pages::ErrorAt::new("Course", course_id, None)
+    });
     let shell = Shell::load(&req).await?;
     let root_ref = canvas_db::feature_flags::ContextRef::Account(course.root_account_id);
     if !page_flag_enabled(&req, &shell, root_ref, "lti_asset_processor").await? {
@@ -117,7 +122,10 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
                     || cshell.can("manage_grades")
                     || cshell.can("view_all_grades"));
             if !visible {
-                return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
+                return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+                    page_no_cache: true, no_badge: true,
+                    ..crate::page::error_pages::ErrorAt::new("Course", course_id, None)
+                }));
             }
             Some(report)
         }
@@ -137,15 +145,12 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
     let Some(tool) = db::find_external_tool(pool, ap.context_external_tool_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    if tool.lti_version != "1.3" {
-        return Err(Fallback("report launch 1.1 tool"));
-    }
     let file_assoc = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(course.root_account_id), "file_association_access").await?;
     let privacy = super::resource_link::privacy_claims(pool, &tool, me, &course, &shell.default_host, file_assoc).await?;
     let settings = parse_settings(tool.settings.as_deref())?;
     let report_settings: Value = if report.is_some() {
         match ap.report.as_deref() {
-            Some(t) => serde_json::from_str(t).map_err(|_| Fallback("report launch report json"))?,
+            Some(t) => serde_json::from_str(t).map_err(|err| Fallback::raised("JSON::ParserError", err.to_string()))?,
             None => Value::Null,
         }
     } else {
@@ -154,22 +159,25 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
     // `unexpanded_custom_parameters`: the tool's custom fields merged with
     // `ap.custom` (and `report["custom"]` for `ReportReviewRequest`)
     let mut custom = Map::new();
-    let vars = super::variables::Vars13::user(me);
-    tool_custom_fields(&settings, &mut custom, &vars)?;
+    let course_ctx = LaunchCtx {
+        kind: "Course",
+        id: course.id,
+        name: course.name.clone(),
+        label: course.course_code.clone(),
+        lti_context_id: course.lti_context_id.clone(),
+        account_id: course.account_id,
+        root_account_id: course.root_account_id,
+    };
     let ap_custom: Value = match ap.custom.as_deref() {
-        Some(t) => serde_json::from_str(t).map_err(|_| Fallback("report launch custom json"))?,
+        Some(t) => serde_json::from_str(t).map_err(|err| Fallback::raised("JSON::ParserError", err.to_string()))?,
         None => Value::Null,
     };
-    for extra in [&ap_custom, report_settings.get("custom").unwrap_or(&Value::Null)] {
-        match extra {
-            Value::Null => {}
-            Value::Object(m) => {
-                for (k, v) in m {
-                    custom.insert(k.clone(), vars.expand(v)?);
-                }
-            }
-            _ => return Err(Fallback("report launch non-hash custom")),
-        }
+    let extra_fields = [&ap_custom, report_settings.get("custom").unwrap_or(&Value::Null)];
+    let inputs = super::variables::variable_inputs(&settings, &extra_fields);
+    let vars = super::variables::Vars13::load(&req.ctx, &req.params, Some(&shell), &shell.default_host, &course_ctx, me, &tool, &inputs, &req.base_url(), Some(ap.assignment_id), None).await?;
+    tool_custom_fields(&settings, &mut custom, &vars)?;
+    for extra in extra_fields {
+        super::resource_link::merge_resource_custom(&mut custom, &vars, extra)?;
     }
     let mut legacy_sourcedid: Option<Value> = None;
     let report_claim_data = if let Some(report) = &report {
@@ -180,38 +188,22 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
                 }
             }
         }
-        // `submission_lti_claim_id`: a regular assignment's `lti_attempt_id(attempt_number)`
-        if report.asset_entry_version_id.is_some() || (report.asset_attachment_id.is_some() && report.submission_type.as_deref() == Some("discussion_topic")) {
-            return Err(Fallback("report launch discussion asset"));
-        }
-        let attempt = match report.asset_attempt {
-            Some(a) => a,
-            None => match (report.asset_attachment_id, report.submission_id) {
-                (Some(att_id), Some(sub_id)) => {
-                    let yamls = canvas_db::lti_ags::submission_version_yamls(pool, sub_id).await?;
-                    super::submission_history_attempt_for_attachment(&yamls, att_id, report.submission_attempt)
-                        .ok_or(Fallback("report launch attachment asset attempt"))?
-                }
-                _ => return Err(Fallback("report launch attachment asset attempt")),
-            },
-        };
-        let sub_lti_id = report.submission_lti_id.clone().ok_or(Fallback("report launch submission lti_id"))?;
-        Some((attempt, sub_lti_id, report.report_type.clone(), report.asset_uuid.clone()))
+        let claim = submission_claim_id(pool, report).await?;
+        Some((claim, report.report_type.clone(), report.asset_uuid.clone()))
     } else {
         None
     };
-    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, &tool, &settings, super::eula::LaunchUrl::Placement(None)).await?;
+    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, &tool, &settings, super::eula::LaunchUrl::Placement(None), None).await?;
     let services = super::resource_link::service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
-    let target_link_uri = if report.is_some() {
-        match report_settings.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            Some(u) => u.to_string(),
-            None => tool.url.clone().filter(|u| !u.is_empty()).ok_or(Fallback("report launch no launch url"))?,
-        }
+    let supplied_url = if report.is_some() {
+        report_settings.get("url").filter(|v| !matches!(v, Value::Null | Value::Bool(false)))
+            .map(super::super::reg_services::ruby_to_s)
     } else {
-        match ap.url.as_deref().filter(|s| !s.is_empty()) {
-            Some(u) => u.to_string(),
-            None => tool.url.clone().filter(|u| !u.is_empty()).ok_or(Fallback("report launch no launch url"))?,
-        }
+        ap.url.clone()
+    };
+    let target_link_uri = match supplied_url {
+        Some(url) => url,
+        None => super::eula::launch_url_13(&tool, &settings, None)?,
     };
     let jwt_key = crate::security_yml::jwt_encryption_key()?.to_string();
     let enc_key = req.ctx.app.encryption_keys.current().clone();
@@ -219,39 +211,14 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
     let root = db::find_account(pool, course.root_account_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let contexts = super::super::tool_finder::course_contexts(pool, course.id, course.account_id).await?;
     let assoc = super::super::tool_finder::associated_1_1_tool(pool, &tool, &contexts, Some(&target_link_uri)).await?;
-    let tool_account = match (tool.context_type.as_deref(), tool.context_id) {
-        (Some("Course"), Some(id)) if id == course.id => None,
-        (Some("Account"), Some(id)) => Some(db::find_account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?),
-        _ => return Err(Fallback("report launch tool context")),
-    };
+    let installation = super::eula::Installation::load(pool, &tool, "Course", course.id).await?;
     let (lti_id, user_ctx_id) = db::user_lti_ids(pool, me).await?;
-    let lti_id = lti_id.ok_or(Fallback("report launch user without lti_id"))?;
     let past_sub = db::find_past_lti_user_id(pool, me, "Course", course.id).await?;
     let past_hint = db::find_past_lti_id(pool, me, "Course", course.id).await?;
 
     // writes from here on
     let now_naive = req.ctx.clock.now_naive();
-    let course_ctx = LaunchCtx {
-        kind: "Course",
-        id: course.id,
-        name: course.name.clone(),
-        label: course.course_code.clone(),
-        lti_context_id: course.lti_context_id.clone(),
-        account_id: course.account_id,
-        root_account_id: course.root_account_id,
-    };
-    let ctx_opaque_id = context_opaque_id(&req, &course_ctx, shard).await?;
-    let tool_ctx_opaque_id = match &tool_account {
-        None => ctx_opaque_id.clone(),
-        Some(a) => match &a.lti_context_id {
-            Some(id) => id.clone(),
-            None => {
-                let id = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + a.id), &enc_key);
-                db::set_account_lti_context_id(pool, a.id, &id, now_naive).await?;
-                id
-            }
-        },
-    };
+    let ctx_opaque_id = context_opaque_id(&req.ctx, &course_ctx, shard).await?;
     let user_opaque = match user_ctx_id {
         Some(id) => id,
         None => {
@@ -263,7 +230,8 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
     let now = req.ctx.clock.now().timestamp();
     let host = shell.default_host.clone();
     let dk_global = (shard * IDS_PER_SHARD + dk_id).to_string();
-    let deployment_id: String = format!("{}:{tool_ctx_opaque_id}", tool.id).chars().take(255).collect();
+    let deployment_id = installation.deployment_id(&req.ctx, tool.id, shard, &ctx_opaque_id).await?;
+    super::eula::validate_message(&iss, &target_link_uri)?;
 
     let mut p = Map::new();
     let msg_type = if report_claim_data.is_some() {
@@ -274,8 +242,8 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
     p.insert(format!("{CLAIM}message_type"), json!(msg_type));
     p.insert(format!("{CLAIM}version"), json!("1.3.0"));
     p.insert(format!("{CLAIM}activity"), json!({ "id": ap.assignment_lti_context_id, "title": ap.assignment_title }));
-    if let Some((attempt, sub_lti_id, report_type, asset_uuid)) = report_claim_data {
-        p.insert(format!("{CLAIM}submission"), json!({ "id": format!("{sub_lti_id}:{attempt}") }));
+    if let Some((claim, report_type, asset_uuid)) = report_claim_data {
+        p.insert(format!("{CLAIM}submission"), json!({ "id": claim }));
         p.insert(format!("{CLAIM}assetreport_type"), json!(report_type));
         p.insert(format!("{CLAIM}for_user"), json!({ "user_id": lti_id }));
         p.insert(format!("{CLAIM}asset"), json!({ "id": asset_uuid }));
@@ -287,7 +255,7 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
     p.insert("iat".into(), json!(now));
     p.insert("iss".into(), json!(iss));
     p.insert("nonce".into(), json!(random_uuid_v4()));
-    p.insert("sub".into(), json!(past_sub.unwrap_or_else(|| lti_id.clone())));
+    p.insert("sub".into(), json!(past_sub.or(lti_id)));
     p.insert(format!("{CLAIM}target_link_uri"), json!(target_link_uri));
     for (k, v) in privacy {
         p.insert(k, v);
@@ -368,4 +336,31 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
         ("lti_storage_target".into(), "post_message_forwarding".into()),
     ];
     render_launch_page(&req, &shell, CtxShell::Course(cshell), &tool, &settings, &login_url, &params, "Course", course.id).await
+}
+
+/// Lti::Asset#submission_lti_claim_id. A discussion entry is identified
+/// by its version and attachment, other submissions by the attempt.
+async fn submission_claim_id(pool: &canvas_db::PgPool, report: &rows::ReportRow) -> Result<Option<String>, Fallback> {
+    let Some(submission) = report.submission_id else { return Ok(None) };
+    let lti = report.submission_lti_id.as_deref().unwrap_or_default();
+    if report.asset_entry_version_id.is_some()
+        || (report.asset_attachment_id.is_some() && report.submission_type.as_deref() == Some("discussion_topic"))
+    {
+        let version = canvas_db::lti_gates_rows::discussion_claim_version(
+            pool, report.asset_entry_version_id, submission, report.asset_attachment_id,
+        ).await?;
+        return Ok(version.map(|(id, attachment)| {
+            let attachment = attachment.map(|v| v.to_string()).unwrap_or_default();
+            format!("{lti}:{id}:{attachment}")
+        }));
+    }
+    let attempt = match (report.asset_attempt, report.asset_attachment_id) {
+        (None, Some(id)) => {
+            let yamls = canvas_db::lti_ags::submission_version_yamls(pool, submission).await?;
+            super::submission_history_attempt_for_attachment(&yamls, id, report.submission_attempt)
+        }
+        (attempt, _) => attempt.or(report.submission_attempt),
+    };
+    let attempt = attempt.map(|v| v.to_string()).unwrap_or_default();
+    Ok(Some(format!("{lti}:{attempt}")))
 }

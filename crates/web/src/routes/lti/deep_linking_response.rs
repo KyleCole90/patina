@@ -3,6 +3,8 @@
 //! - `POST /courses/:course_id/deep_linking_response`
 //! - `POST /groups/:group_id/deep_linking_response`
 
+mod resources;
+
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
@@ -48,15 +50,18 @@ enum DlCtx {
 }
 
 pub async fn account_response(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
-    page::serve_csrf_exempt(app, req, move |r| response_action(r, DlCtx::Account, id)).await
+    let parts = super::authorize::capture_parts(&req);
+    page::serve_csrf_exempt(app, req, move |r| response_action(r, parts, DlCtx::Account, id)).await
 }
 
 pub async fn course_response(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
-    page::serve_csrf_exempt(app, req, move |r| response_action(r, DlCtx::Course, id)).await
+    let parts = super::authorize::capture_parts(&req);
+    page::serve_csrf_exempt(app, req, move |r| response_action(r, parts, DlCtx::Course, id)).await
 }
 
 pub async fn group_response(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
-    page::serve_csrf_exempt(app, req, move |r| response_action(r, DlCtx::Group, id)).await
+    let parts = super::authorize::capture_parts(&req);
+    page::serve_csrf_exempt(app, req, move |r| response_action(r, parts, DlCtx::Group, id)).await
 }
 
 fn json_bad_request(val: Value) -> Response {
@@ -209,7 +214,7 @@ async fn dk_usable_in_account(
     Ok(binding.is_some_and(|b| b.workflow_state == "on"))
 }
 
-fn validate_standard_claims(jwt: &Map<String, Value>, expected_aud: &str, now_secs: i64) -> Vec<String> {
+fn validate_standard_claims(jwt: &Map<String, Value>, expected_aud: Option<&str>, now_secs: i64) -> Vec<String> {
     let mut errs = Vec::new();
     let mut missing = Vec::new();
     let has = |k: &str| jwt.contains_key(k);
@@ -236,8 +241,8 @@ fn validate_standard_claims(jwt: &Map<String, Value>, expected_aud: &str, now_se
         return errs;
     }
     let aud_ok = match jwt.get("aud") {
-        Some(Value::String(s)) => s == expected_aud,
-        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(expected_aud)),
+        Some(Value::String(s)) => Some(s.as_str()) == expected_aud,
+        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str().is_some() && v.as_str() == expected_aud),
         _ => false,
     };
     if !aud_ok {
@@ -266,7 +271,7 @@ fn validate_standard_claims(jwt: &Map<String, Value>, expected_aud: &str, now_se
     errs
 }
 
-async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Response, Fallback> {
+async fn response_action(req: Req, parts: axum::http::request::Parts, kind: DlCtx, raw_id: String) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let shard = canvas_db::default_shard_id(pool).await?;
     let site_admin = crate::site_admin::id(&req.ctx).await?;
@@ -294,7 +299,7 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
                 return Err(Fallback::NOT_FOUND);
             };
             let (acct_id, c_opt) = if g.context_type == "Course" {
-                let c = db::find_course(pool, g.context_id).await?.ok_or(Fallback("deep_linking_response group course"))?;
+                let c = db::find_course(pool, g.context_id).await?.ok_or(Fallback::NOT_FOUND)?;
                 (c.account_id, Some(c.id))
             } else {
                 (g.context_id, None)
@@ -327,8 +332,7 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
     let Some(dk) = store::find(pool, dk_local).await? else {
         return Ok(jwt_err(&["Client not found"]));
     };
-    let expected_aud = crate::security_yml::lti_iss()
-        .ok_or(Fallback("deep_linking_response no lti_iss"))?;
+    let expected_aud = crate::security_yml::lti_iss();
     let now = req.ctx.clock.now();
     let now_secs = now.timestamp();
 
@@ -385,7 +389,8 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     });
-    let parent_origin = super::authorize::resolve_parent_frame_origin(&req.ctx, raw_pfc.as_deref()).await?;
+    let mut frame = super::authorize::ParentFrame::default();
+    let parent_origin = super::authorize::resolve_parent_frame_origin(&mut frame, &req.ctx, raw_pfc.as_deref()).await?;
 
     let placement = data_map.get("placement").and_then(Value::as_str);
     let content_items: Vec<Value> = jwt_map
@@ -410,10 +415,12 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
         || has_module_id
         || add_assignment;
 
-    // Determine whether this placement writes resources (which stays on Rails for now — BEFORE Redis nonce!)
+    // A placement may return content, create course links, or save module items.
     let mut render_items = content_items.clone();
     let mut include_tool_id = false;
     let mut create_context_links = false;
+    let mut reload_page = false;
+    let mut needs_module = false;
     if placement == Some("link_selection") && lti_resource_links.len() == 1 && !add_assignment {
         // fast render, no resource creation
     } else if placement == Some("collaboration") {
@@ -433,21 +440,12 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
             .collect();
         include_tool_id = true;
     } else if !create_resources {
-        if !lti_resource_links.is_empty() {
-            for link in &lti_resource_links {
-                if let Some(c) = link.get("custom").filter(|v| !v.is_null()) {
-                    let ok = c.as_object().is_some_and(|m| m.values().all(|v| v.is_string()));
-                    if !ok {
-                        return Err(Fallback("deep_linking_response invalid link custom"));
-                    }
-                }
-            }
-            create_context_links = true;
-        }
+        create_context_links = !lti_resource_links.is_empty();
     } else if matches!(placement, Some("assignment_selection" | "submission_type_selection")) {
         // fast render, no resource creation
     } else {
-        return Err(Fallback("deep_linking_response creates assignments or modules"));
+        reload_page = true;
+        needs_module = lti_resource_links.iter().any(|item| item.get("errors").is_none());
     }
 
     // Look up tool & permissions BEFORE consuming the Redis nonce
@@ -457,10 +455,6 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
     let group_ids: Vec<i64> = group_id_opt.into_iter().collect();
     let tools = db::list_active_tools_for_contexts(pool, &course_ids, &account_ids, &group_ids).await?;
     let tool = tools.into_iter().find(|t| t.developer_key_id == Some(dk.id));
-
-    if include_tool_id && tool.is_none() {
-        return Err(Fallback("deep_linking_response missing tool for tool_id"));
-    }
 
     let authorized = if create_resources {
         let uid = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
@@ -504,11 +498,32 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
                     .await?
             }
             DlCtx::Group => {
-                return Err(Fallback("deep_linking_response group update rights"));
+                use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+                let facts = load_groups(pool, &GroupScope {
+                    users: uid.into_iter().collect(),
+                    accounts: vec![AccountId(site_admin), AccountId(account_id)],
+                    courses: course_id_opt.into_iter().map(CourseId).collect(),
+                    groups: vec![ctx_id],
+                    ..Default::default()
+                }).await?;
+                let target = facts.group_facts.groups.get(&ctx_id).ok_or(Fallback::NOT_FOUND)?;
+                PolicyFlags::new(&req.ctx.app.flags)
+                    .settle(&flag_env, |flags| {
+                        let p = Policy::new(&facts, flags, now_naive);
+                        p.grants(target, uid, "manage_course_content_add") || p.grants(target, uid, "update")
+                    })
+                    .await?
             }
         }
     } else {
         true
+    };
+
+    let save = if needs_module && authorized && tool.is_some() {
+        let client = shard * canvas_core::id::IDS_PER_SHARD + dk.id;
+        Some(resources::Plan::prepare(&req, ctx_id, root_id, client, allow_line_items, &mut render_items).await?)
+    } else {
+        None
     };
 
     // Load shell & context shell before consuming Redis nonce so we never fall back after Redis write
@@ -523,6 +538,11 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
     };
     let ashell = match kind {
         DlCtx::Account if req.ctx.login.is_some() => Some(AccountShell::load(&req, &shell, ctx_id, &[]).await?),
+        _ => None,
+    };
+
+    let gshell = match kind {
+        DlCtx::Group if req.ctx.login.is_some() => Some(page::GroupShell::load_any_root(&req, &shell, ctx_id, &[]).await?),
         _ => None,
     };
 
@@ -545,6 +565,22 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
         }));
     }
 
+    if include_tool_id && tool.is_none() {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'id' for nil".into()));
+    }
+
+    let module_created = if let (Some(save), Some(t)) = (save, tool.as_ref()) {
+        let name = jwt_map.get("https://canvas.instructure.com/lti/module_name")
+            .and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("New Content From App");
+        match save.execute(t, &mut render_items, placement, create_new_module.then_some(name), data_map.get("context_module_id")).await {
+            Ok(created) => created,
+            Err(f) if f.0 == Fallback::NOT_FOUND.0 => return Err(Fallback::not_found_at(ErrorAt::new("Course", ctx_id, None))),
+            Err(f) => return Err(Fallback::after_write(f)),
+        }
+    } else {
+        false
+    };
+
     if create_context_links {
         let ctx_type_str = match kind {
             DlCtx::Account => "Account",
@@ -558,10 +594,7 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
             }
             let url = item.get("url").and_then(Value::as_str).map(str::to_string);
             let title = item.get("title").and_then(Value::as_str).map(str::to_string);
-            let custom = item
-                .get("custom")
-                .filter(|v| v.is_object())
-                .map(|v| v.to_string());
+            let custom = resources::custom(item);
             let lookup_val = if let Some(ref t) = tool {
                 let uuid = db::insert_context_link(
                     pool,
@@ -619,8 +652,8 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
         "ltiEndpoint".into(),
         json!(format!("{}://{}/{retrieve_seg}/{ctx_id}/external_tools/retrieve", req.scheme, req.host)),
     );
-    resp.insert("reloadpage".into(), json!(false));
-    resp.insert("moduleCreated".into(), json!(false));
+    resp.insert("reloadpage".into(), json!(reload_page));
+    resp.insert("moduleCreated".into(), json!(module_created));
     resp.insert("replaceEditorContents".into(), json!(replace_editor));
     if include_tool_id && let Some(t) = tool {
         resp.insert("tool_id".into(), json!(t.id));
@@ -643,8 +676,11 @@ async fn response_action(req: Req, kind: DlCtx, raw_id: String) -> Result<Respon
         cs.page(page)
     } else if let Some(a) = ashell {
         a.page(page)
+    } else if let Some(g) = gshell {
+        g.page(page)
     } else {
         page
     };
+    frame.finish(&req.ctx, &parts).await?;
     page::render(&req, &shell, page).await.map_err(Fallback::after_write)
 }

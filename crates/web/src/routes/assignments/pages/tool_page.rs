@@ -135,58 +135,29 @@ pub(super) async fn render(
         );
     }
 
-    if p.borderless {
-        let mut js_bundles = vec!["external_tools_show"];
-        if !launch.new_tab {
-            js_bundles.push("external_tool_redirect");
-        }
-        let mut page = ctx.page_k5_mode(
-            shell,
-            Page {
-                title: Some(p.title.to_string()),
-                js_bundles,
-                css_bundles: vec!["assignments"],
-                body_classes: vec![],
-                env,
-                crumbs: vec![
-                    Crumb::link("Assignments", format!("/courses/{cid}/assignments")),
-                    Crumb::link(p.title.to_string(), format!("{base}/courses/{cid}/assignments/{}", p.assignment_id)),
-                    Crumb { name: p.title.to_string(), url: None },
-                ],
-                active_tab: Some("assignments".into()),
-                context_in_env: true,
-                content: launch.html,
-                right_side: None,
-                student_view_button: None,
-                borderless_lti: true,
-                ..Page::default()
-            },
-        );
-        page.borderless_lti = true;
-        return page::render(req, shell, page).await;
-    }
-
     let mut html = String::with_capacity(16384);
-    // `assignments/_lti_header`
-    if p.omit_from_final_grade {
-        html.push_str(
-            "  <div class=\"alert alert-info omit-from-final-warning\">\n    This assignment does not count toward the final grade.\n  </div>\n",
-        );
-    }
-    html.push_str(&format!(
-        "<div id='assignment_show'>\n  <div class='assignment-title'>\n    <div class='title-content'>\n      <div style='margin-top: 2rem'>\n        <h1 class=\"title\">\n          {}\n        </h1>\n      </div>\n    </div>\n    <div class='assignment-buttons'>\n      <span style=\"display: inline-block\">\n        \n\n{}      </span>\n    </div>\n  </div>\n",
-        esc(p.title),
-        p.mark_done.map(|m| mark_as_done_html(cid, m)).unwrap_or_default()
-    ));
-    if let Some(o) = &p.overview {
-        html.push_str(&overview_html(o));
-    }
-    html.push_str("</div>\n");
-    if !p.description.trim().is_empty() {
+    if !p.borderless {
+        // `assignments/_lti_header`
+        if p.omit_from_final_grade {
+            html.push_str(
+                "  <div class=\"alert alert-info omit-from-final-warning\">\n    This assignment does not count toward the final grade.\n  </div>\n",
+            );
+        }
         html.push_str(&format!(
-            "  <div class=\"description user_content\" style=\"margin: 20px\">\n    {}\n  </div>\n",
-            p.description
+            "<div id='assignment_show'>\n  <div class='assignment-title'>\n    <div class='title-content'>\n      <div style='margin-top: 2rem'>\n        <h1 class=\"title\">\n          {}\n        </h1>\n      </div>\n    </div>\n    <div class='assignment-buttons'>\n      <span style=\"display: inline-block\">\n        \n\n{}      </span>\n    </div>\n  </div>\n",
+            esc(p.title),
+            p.mark_done.map(|m| mark_as_done_html(cid, m)).unwrap_or_default()
         ));
+        if let Some(o) = &p.overview {
+            html.push_str(&overview_html(o));
+        }
+        html.push_str("</div>\n");
+        if !p.description.trim().is_empty() {
+            html.push_str(&format!(
+                "  <div class=\"description user_content\" style=\"margin: 20px\">\n    {}\n  </div>\n",
+                p.description
+            ));
+        }
     }
     html.push_str(&launch.html);
     if p.can_update && !p.quiz_lti {
@@ -220,8 +191,23 @@ pub(super) async fn render(
         html.push_str(&rubrics);
     }
     html.push('\n');
+    let mut js_bundles = vec!["external_tools_show"];
+    if !launch.new_tab {
+        js_bundles.push("external_tool_redirect");
+    }
+    js_bundles.push("edit_rubric");
+    let mut css_bundles = Vec::new();
+    if !p.borderless {
+        css_bundles.push("assignments");
+    }
+    if !p.quiz_lti {
+        css_bundles.push("learning_outcomes");
+        if p.can_update {
+            css_bundles.push("side_tabs_table");
+        }
+    }
     // `context_modules/_tool_sequence_footer`: `shared/_sequence_footer` for `@module_tag`
-    if let Some(tag_id) = p.module_tag_id {
+    if !p.borderless && let Some(tag_id) = p.module_tag_id {
         html.push_str(&format!(
             "  <div id=\"sequence_footer\" data-course-id=\"{cid}\" data-asset-id=\"{tag_id}\" data-asset-type=\"ModuleItem\"></div>\n"
         ));
@@ -230,37 +216,29 @@ pub(super) async fn render(
 
     // `context_modules/_tool_sequence_footer`'s right side
     let mut right = String::new();
-    if p.can_edit_assignments {
+    if !p.borderless && p.can_edit_assignments {
         let return_to = form_urlencoded::byte_serialize(req_url(req, base).as_bytes()).collect::<String>();
         right.push_str(&format!(
             "      <a href=\"/courses/{cid}/assignments/{}/edit?return_to={return_to}\" class=\"btn button-sidebar-wide\">\n        <i class=\"icon-edit\"></i>\n        Edit Assignment Settings\n      </a>\n",
             p.assignment_id
         ));
     }
-    if p.can_view_sg_link {
+    if !p.borderless && p.can_view_sg_link {
         right.push_str("      <div id=\"student_group_filter_container\"></div>\n      <div id=\"speed_grader_link_container\"></div>\n");
     }
 
-    let student_view_button = ctx.can("use_student_view").then(|| format!("/courses/{cid}/student_view/1"));
-    let mut js_bundles = vec!["external_tools_show"];
-    if !launch.new_tab {
-        js_bundles.push("external_tool_redirect");
+    let student_view_button = (!p.borderless && ctx.can("use_student_view")).then(|| format!("/courses/{cid}/student_view/1"));
+    if !p.borderless {
+        js_bundles.push("module_sequence_footer");
     }
-    js_bundles.push("edit_rubric");
-    js_bundles.push("module_sequence_footer");
     let page = ctx.page_k5_mode(
         shell,
         Page {
             title: Some(p.title.to_string()),
             js_bundles,
-            css_bundles: if p.quiz_lti {
-                vec!["assignments"]
-            } else if p.can_update {
-                vec!["assignments", "learning_outcomes", "side_tabs_table"]
-            } else {
-                vec!["assignments", "learning_outcomes"]
-            },
-            body_classes: vec!["ic-framed-lti-tool"],
+            css_bundles,
+            borderless_lti: p.borderless,
+            body_classes: if p.borderless { vec![] } else { vec!["ic-framed-lti-tool"] },
             env,
             crumbs: vec![
                 Crumb::link("Assignments", format!("/courses/{cid}/assignments")),
@@ -348,7 +326,9 @@ pub(super) async fn guard(
             return Err(Fallback("assignments#show quiz_lti navigation updates"));
         }
     }
-    if req.params.get("display").is_some() || req.params.get("module_item_id").is_some() {
+    // The dedicated tool_launch action already renders borderless.
+    let borderless = req.path.ends_with("/tool_launch") && req.params.get("display") == Some("borderless");
+    if (req.params.get("display").is_some() && !borderless) || req.params.get("module_item_id").is_some() {
         return Err(Fallback("assignments#show external_tool display or module item"));
     }
     if has_current_submission {

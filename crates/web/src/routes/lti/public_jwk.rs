@@ -1,21 +1,20 @@
 //! `Lti::PublicJwkController#update`: the token's own developer key gets a
 //! new `public_jwk` through `update!`, then `developer_key_json` with no
 //! user and site admin as the context. The save runs the key's
-//! callbacks and validations; a key any of them would change or reject
-//! falls back before the write.
+//! callbacks and validations before updating the dirty columns together.
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::dev_keys_store as store;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::advantage::{self, all_of};
 use super::ags_line_items::{cache_headers, json_with};
 use super::ims_services::{ServiceCall, serve_lti_service};
 use crate::AppState;
 use crate::api::Fallback;
-use crate::routes::dev_keys::input::{Attrs, blank, valid_url};
+use crate::routes::dev_keys::input::{Attrs, UrlCheck, blank, check_url, valid_url};
 use crate::routes::dev_keys::json::{Lti, Opts, key_json};
 
 const UPDATE: &str = "https://canvas.instructure.com/lti/public_jwk/scope/update";
@@ -31,7 +30,7 @@ pub async fn update(State(app): State<AppState>, req: Request) -> Response {
     if let Some(rc) = &rc {
         rc.store_request_meta(req.method().as_str(), req.uri().path());
     }
-    cache_headers(serve_lti_service(app, req, move |call| async move { update_action(&call, rc.as_ref()).await }).await)
+    cache_headers(serve_lti_service(app, req, move |call| async move { update_action(&call).await }).await)
 }
 
 /// Ruby's `blank?` on the hash's JSON value.
@@ -46,17 +45,13 @@ fn value_blank(v: &Value) -> bool {
     }
 }
 
-async fn update_action(call: &ServiceCall, rc: Option<&crate::request_context::RequestContext>) -> Result<Response, Fallback> {
+async fn update_action(call: &ServiceCall) -> Result<Response, Fallback> {
     let pool = &call.pool;
     let authed = match advantage::authenticate(call, all_of(&[UPDATE])).await? {
         Ok(k) => k,
         Err(res) => return Ok(res),
     };
     let key = authed.key;
-    // `verify_developer_key`'s meta header
-    if let Some(rc) = rc {
-        rc.add_meta("dk", call.default_shard().await? * canvas_core::id::IDS_PER_SHARD + key.id);
-    }
     // a raise below reports with no `@current_user`, on the domain root account
     let domain_root = match call.domain_root_account_id {
         Some(id) => id,
@@ -64,10 +59,7 @@ async fn update_action(call: &ServiceCall, rc: Option<&crate::request_context::R
     };
     crate::after_write::note_who(None, domain_root);
     // `params.require(:developer_key)[:public_jwk]&.to_unsafe_h`
-    if !call.content_type.as_deref().is_some_and(|c| c.starts_with("application/json")) {
-        return Err(Fallback("public_jwk non-JSON body"));
-    }
-    let body: Map<String, Value> = serde_json::from_slice(&call.raw_body).map_err(|_| Fallback("public_jwk body"))?;
+    let body = call.params.tree_json();
     let dk = match body.get("developer_key") {
         Some(Value::Object(dk)) if !dk.is_empty() => dk,
         // `false` passes `require`, then `false[:public_jwk]` raises
@@ -103,54 +95,69 @@ async fn update_action(call: &ServiceCall, rc: Option<&crate::request_context::R
     // `normalize_public_jwk`, `validate_public_jwk`, `validate_lti_fields`
     let jwk = jwk.filter(|h| !h.is_empty());
     let mut rec_errs: Vec<(Option<&str>, String, String)> = Vec::new();
-    if let Some(h) = jwk {
-        for msg in super::launches::public_jwk_validation_errors(h) {
-            rec_errs.push((Some("public_jwk"), msg.clone(), msg));
+    let old = Attrs::of(&key)?;
+    let jwk_url = key.public_jwk_url.as_deref().filter(|u| !blank(u));
+    let mut error = |field, msg: String| rec_errs.push((Some(field), msg.clone(), msg));
+    let errors = old.validate_for_save()?.err().unwrap_or_default();
+    for (field, message, _) in errors.iter().filter(|(f, _, _)| *f == "scopes") {
+        error(*field, message.clone());
+    }
+    if !matches!(key.client_type.as_str(), "public" | "confidential") {
+        error("client_type", "is not included in the list".into());
+    }
+    for (field, url) in [("oidc_initiation_url", key.oidc_initiation_url.as_deref()), ("public_jwk_url", jwk_url)] {
+        if let Some(url) = url {
+            match check_url(url) {
+                UrlCheck::Valid => {}
+                UrlCheck::Invalid => error(field, "is not a valid URL".into()),
+                UrlCheck::MaybeRewrite => valid_url(url)?,
+            }
         }
     }
-    let jwk_url = key.public_jwk_url.as_deref().filter(|u| !blank(u));
+    for (field, message, _) in errors.into_iter().filter(|(f, _, _)| *f != "scopes") {
+        error(field, message);
+    }
+    if let Some(h) = jwk {
+        for msg in super::launches::public_jwk_validation_errors(h) {
+            error("public_jwk", msg);
+        }
+    }
     if key.is_lti_key && jwk.is_none() && jwk_url.is_none() {
-        let msg = "developer key must have public jwk or public jwk url".to_string();
-        rec_errs.push((Some("lti_key"), msg.clone(), msg));
+        error("lti_key", "developer key must have public jwk or public jwk url".into());
+    }
+    if key.auto_expire_tokens && key.force_token_reuse == Some(true) {
+        error("auto_expire_tokens", "auto_expire_tokens cannot be set if force_token_reuse is set".into());
+    }
+    let invalid: Vec<_> = key.authorized_flows.iter().map(String::as_str)
+        .filter(|f| *f != "service_user_client_credentials").collect();
+    if !invalid.is_empty() {
+        error("authorized_flows", format!("contains invalid values: {}", invalid.join(", ")));
+    }
+    if key.authorized_flows.iter().enumerate().any(|(i, f)| key.authorized_flows[..i].contains(f)) {
+        error("authorized_flows", "contains duplicate values".into());
     }
     if !rec_errs.is_empty() {
         return Ok(super::ags_writes::record_invalid_owned(&rec_errs));
     }
-    // the other validations and callbacks must leave the stored row as it is
-    if !matches!(key.client_type.as_str(), "public" | "confidential")
-        || (key.auto_expire_tokens && key.force_token_reuse == Some(true))
-        || key.authorized_flows.iter().any(|f| f != "service_user_client_credentials")
-        || key.authorized_flows.len() > 1
-        || key.public_jwk_url.as_deref().is_some_and(|u| blank(u))
-    {
-        return Err(Fallback("developer key validation the port doesn't run"));
-    }
-    for url in [key.oidc_initiation_url.as_deref(), jwk_url].into_iter().flatten() {
-        valid_url(url)?;
-    }
-    let old = Attrs::of(&key)?;
-    let has_jwk = jwk.is_some() || jwk_url.is_some();
-    let saved = old.clone().saved(has_jwk, Some(&old))?;
-    let require_scopes = saved.fields.require_scopes;
-    let mut unchanged = saved.clone();
-    unchanged.fields.require_scopes = old.fields.require_scopes;
-    if unchanged.differs(&old) {
-        return Err(Fallback("developer key save callbacks change other columns"));
-    }
+    let saved = old.clone().saved(jwk.is_some() || jwk_url.is_some(), Some(&old))?;
+    let site_admin = crate::site_admin::id_at(&call.app, call.now_naive()).await?;
     // `changed?`: jsonb compares as values
     let stored: Option<Value> = match &key.public_jwk {
-        Some(text) => Some(serde_json::from_str(text).map_err(|_| Fallback("stored public_jwk"))?),
+        Some(text) => Some(serde_json::from_str(text).map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?),
         None => None,
     };
     let new_jwk = jwk.map(|h| Value::Object(h.clone()));
-    if stored != new_jwk || require_scopes != old.fields.require_scopes {
+    if stored != new_jwk || saved.differs(&old) || jwk_url != key.public_jwk_url.as_deref() {
         let text = new_jwk.as_ref().map(Value::to_string);
-        canvas_db::lti_ags::update_public_jwk(pool, key.id, text.as_deref(), require_scopes, call.now_naive()).await?;
+        canvas_db::lti_ags::update_public_jwk(
+            pool, key.id, (stored != new_jwk).then_some(text.as_deref()),
+            (jwk_url != key.public_jwk_url.as_deref()).then_some(jwk_url),
+            &old.fields, &saved.fields, call.now_naive(),
+        ).await?;
     }
     // after_save :clear_cache (MultiCache); test and development have no cache store
     // `developer_key_json(developer_key, nil, session, Account.site_admin)`
     let key = store::find(pool, key.id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id).ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let binding = store::binding_for(pool, &key, site_admin, &[site_admin]).await?;
     let checks = canvas_db::settings::get(pool, "dev_key_test_cluster_checks_enabled").await?;
     let opts = Opts {

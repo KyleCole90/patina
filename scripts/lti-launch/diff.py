@@ -5,7 +5,7 @@ server cached in Redis (nonce/iat/exp masked).
 Usage: diff.py CASESET RAILS_URL RUST_URL SEED_CMD DB RAILS_CONTAINER
 Read cases run on one seed: Rails twice (self-consistency) and Rust once.
 Write cases reseed before each side and compare HTTP + `rows` SQL output."""
-import base64, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, hashlib, hmac, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 import yaml
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
@@ -83,35 +83,57 @@ def send(base, s, c):
     elif c.form is not None:
         data = urllib.parse.urlencode(c.form, doseq=True).encode()
         h["Content-Type"] = "application/x-www-form-urlencoded"
+    redis = ["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", _redis_db()]
+    if hasattr(c, "launch"):
+        key, raw = c.launch
+        subprocess.check_call(redis + ["SETEX", key, "300", raw], stdout=subprocess.DEVNULL)
     try:
         r = opener.open(urllib.request.Request(base + c.path, data=data, headers=h, method=c.method), timeout=120)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, {k.lower(): v for k, v in r.headers.items()}, expand_hints(r.read().decode("utf-8", "replace"))
+    body = r.read().decode("utf-8", "replace")
+    if hasattr(c, "launch"):
+        assert subprocess.check_output(redis + ["EXISTS", key]).strip() == b"0", c.name
+    if "/jwt_token?" in c.path and r.status == 200:
+        token = json.loads(body).get("jwt_token")
+        if token:
+            header, claims, sig = token.split(".")
+            secret = b"secret" if "ctool" in c.name else b"s11"
+            mac = hmac.digest(secret, f"{header}.{claims}".encode(), hashlib.sha256)
+            assert hmac.compare_digest(mac, decode(sig)), c.name
+            payload = json.loads(decode(claims))
+            if "lti_message_hint" in payload:
+                payload["lti_message_hint"] = json.loads(expand_hint(payload["lti_message_hint"]))
+            body = json.dumps([json.loads(decode(header)), payload], sort_keys=True)
+    return r.status, {k.lower(): v for k, v in r.headers.items()}, expand_hints(body)
+
+
+def decode(segment):
+    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
+def expand_hint(tok):
+    """Read the cached launch immediately, before the next restore flushes Redis."""
+    hint = json.loads(decode(tok.split(".")[1]))
+    raw = subprocess.run(["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", _redis_db(), "GET",
+                          f"{hint.get('context_type')}:external_tool:id_token:{hint.get('verifier')}"],
+                         capture_output=True, text=True).stdout.strip()
+    for k in ("verifier", "exp"):
+        hint[k] = "X"
+    payload = json.loads(raw) if raw else None
+    if payload:
+        for k in ("nonce", "iat", "exp"):
+            if k in payload.get("post_payload", {}):
+                payload["post_payload"][k] = "X"
+    out = json.dumps({"hint": hint, "cached": payload}, sort_keys=True)
+    # the deep linking return url's `data` JWT carries a random nonce
+    out = re.sub(r'data=[A-Za-z0-9._%-]+', 'data=JWT', out)
+    return out
+
 
 def expand_hints(body):
-    """Each lti_message_hint JWT -> its claims and the cached launch, read
-    now (the next restore flushes Redis)."""
     def one(m):
-        tok = m.group(2)
-        try:
-            p = tok.split(".")[1]; p += "=" * (-len(p) % 4)
-            hint = json.loads(base64.urlsafe_b64decode(p))
-        except Exception:
-            return m.group(1) + "BADHINT" + m.group(3)
-        raw = subprocess.run(["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", _redis_db(), "GET",
-                              f"{hint.get('context_type')}:external_tool:id_token:{hint.get('verifier')}"],
-                             capture_output=True, text=True).stdout.strip()
-        for k in ("verifier", "exp"):
-            hint[k] = "X"
-        payload = json.loads(raw) if raw else None
-        if payload:
-            for k in ("nonce", "iat", "exp"):
-                if k in payload.get("post_payload", {}):
-                    payload["post_payload"][k] = "X"
-        out = json.dumps({"hint": hint, "cached": payload}, sort_keys=True)
-        # the deep linking return url's `data` JWT carries a random nonce
-        out = re.sub(r'data=[A-Za-z0-9._%-]+', 'data=JWT', out)
+        out = expand_hint(m.group(2))
         return m.group(1) + out.replace('"', "&quot;") + m.group(3)
     return re.sub(r'(name="lti_message_hint"[^>]*?value=")([^"]+)(")', one, body)
 
@@ -259,6 +281,7 @@ MASK = {"request_context_id", "backtrace", "uuid", "pid", "hostname", "request_i
 # (`UserAccountAssociation` upserts use the database's now()), so two Rails
 # runs differ.
 MASK_TABLE = {("user_account_associations", "updated_at"),
+              ("context_module_progressions", "created_at"),
               # `update_or_create_participant` stamps both servers' wall clocks
               ("discussion_entry_participants", "created_at"), ("discussion_entry_participants", "updated_at")}
 
@@ -334,6 +357,49 @@ def full_diff(ta, tb):
                 probs.append(f"table {t} row {k}: " + "; ".join(d))
     return probs
 
+def link_ids(result, tables, returned, case):
+    """Compare generated UUIDs by row, checking the same lookup UUID was returned."""
+    import uuid
+    before = dump_tables(snap)["lti_resource_links"][1]
+    existing = {line.split("\t", 1)[0] for line in before}
+    cols, rows = tables["lti_resource_links"]
+    names = [c.strip().strip('"') for c in cols.split(",")]
+    body = result[2]
+    seen = set()
+    for index, line in enumerate(rows):
+        fields = line.split("\t")
+        if fields[0] in existing:
+            continue
+        for name in ("lookup_uuid", "resource_link_uuid"):
+            col = names.index(name)
+            value = fields[col]
+            if fields[names.index("context_type")] == "Assignment" and name == "resource_link_uuid":
+                acols, assignments = tables["assignments"]
+                keys = [k.strip().strip('"') for k in acols.split(",")]
+                assignment = next(r.split("\t") for r in assignments if r.split("\t")[0] == fields[names.index("context_id")])
+                assert assignment[keys.index("lti_context_id")] == value
+            assert uuid.UUID(value).version == 4 and value not in seen
+            seen.add(value)
+            if name == "lookup_uuid" and returned:
+                assert value in body
+            fields[col] = f"{name}-{fields[0]}"
+            body = body.replace(value, fields[col])
+        rows[index] = "\t".join(fields)
+    if case.startswith("response line") and "submissions" in tables:
+        # SLM inserts these new submissions with database now().
+        cols, rows = tables["submissions"]
+        original = {r.split("\t", 1)[0] for r in dump_tables(snap).get("submissions", ("", []))[1]}
+        keys = [k.strip().strip('"') for k in cols.split(",")]
+        for i, line in enumerate(rows):
+            values = line.split("\t")
+            if values[0] not in original:
+                assert values[keys.index("created_at")] == values[keys.index("updated_at")]
+                for k in ("created_at", "updated_at"):
+                    values[keys.index(k)] = "WALL CLOCK"
+                rows[i] = "\t".join(values)
+    return result[0], result[1], body
+
+
 ok = total = 0
 s = seed()
 initial_cases = C.SETS[caseset](s)
@@ -379,6 +445,9 @@ for idx in write_idxs:
             print("   " + p.replace("rails", "before").replace("rust", "after")[:3000], flush=True)
     restore_db(snap)
     rb = send(RUST, s, c); db = rows(sql); fb = dump_tables()
+    if c.name in ("response custom", "response assignment", "tag upgrade", "tag upgrade item") or c.name.startswith(("response module", "response line")):
+        returned = c.name in ("response custom", "response assignment")
+        ra, rb = link_ids(ra, fa, returned, c.name), link_ids(rb, fb, returned, c.name)
     if os.environ.get("DUMP"):
         open(f"{os.environ['DUMP']}.{idx}.rails", "w").write(ra[2]); open(f"{os.environ['DUMP']}.{idx}.rust", "w").write(rb[2])
     same = compare(c.name, ra, rb)

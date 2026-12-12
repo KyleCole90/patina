@@ -1,6 +1,8 @@
 //! Shared LTI custom-field formatter and variable expander
 //! (`LtiOutbound::LTITool#format_lti_params` and `Lti::VariableExpander`).
 
+mod fields;
+
 use std::collections::BTreeMap;
 
 use canvas_core::id::IDS_PER_SHARD;
@@ -12,6 +14,7 @@ use crate::routes::calendar::tz::CalTz;
 
 /// Inputs `Lti::VariableExpander` reads for the ported substitutions.
 pub(super) struct ExpandCtx<'a> {
+    pub extra: Option<&'a Vars13>,
     pub shard: i64,
     pub tool_id: i64,
     pub context_opaque_id: &'a str,
@@ -40,73 +43,63 @@ pub(super) struct ExpandCtx<'a> {
     pub now_ts: i64,
 }
 
-fn is_supported_var(name: &str, allow_logout_service: bool) -> bool {
-    match name {
-        "Person.address.timezone"
-        | "Context.title"
-        | "Context.id"
-        | "Canvas.course.id"
-        | "Canvas.course.name"
-        | "Canvas.course.workflowState"
-        | "Canvas.account.id"
-        | "Canvas.rootAccount.id"
-        | "Canvas.root_account.id"
-        | "Canvas.root_account.global_id"
-        | "Canvas.shard.id"
-        | "Canvas.api.domain"
-        | "Canvas.api.baseUrl"
-        | "Canvas.user.id"
-        | "Canvas.user.loginId"
-        | "Person.name.full"
-        | "Person.name.given"
-        | "Person.name.family"
-        | "ToolConsumerInstance.guid"
-        | "Message.locale"
-        | "Message.documentTarget"
-        | "ResourceLink.id"
-        | "ResourceLink.title"
-        | "Canvas.externalTool.global_id"
-        | "Canvas.enrollment.enrollmentState" => true,
-        "Canvas.logoutService.url" => allow_logout_service,
-        _ => false,
+/// The common login fields are already loaded by the adapter. Only a
+/// request for other registered substitutions needs the larger context.
+fn needs_fields(raw: &str) -> bool {
+    raw.split('$').skip(1).any(|v| {
+        let key = v.trim_start_matches('{').split('}').next().unwrap_or_default();
+        registered(key) && !matches!(key,
+            "Person.name.full" | "Person.name.given" | "Person.name.family" | "Canvas.user.id" |
+            "Canvas.user.globalId" | "Context.title" | "Canvas.account.id" | "Canvas.rootAccount.id" |
+            "Canvas.root_account.id" | "Canvas.root_account.global_id" | "Canvas.api.domain" |
+            "Canvas.course.id" | "Canvas.course.name" | "com.instructure.contextLabel")
+    })
+}
+
+fn extra_fields(settings: &Map<String,Value>) -> bool {
+    fn needs(v: &Value) -> bool {
+        match v {
+            Value::String(s) => needs_fields(s),
+            Value::Object(o) => o.values().any(needs),
+            Value::Array(a) => a.iter().any(needs),
+            _ => false,
+        }
     }
+    settings.values().any(needs)
 }
 
-fn looks_like_var_name(name: &str) -> bool {
-    name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+/// Include resource and asset-processor substitutions when deciding which
+/// lookups to perform. This does not change the precedence of custom keys.
+pub(super) fn variable_inputs<'a>(
+    settings: &'a Map<String,Value>, extra: &[&Value],
+) -> std::borrow::Cow<'a,Map<String,Value>> {
+    let mut inputs = std::borrow::Cow::Borrowed(settings);
+    for (index, value) in extra.iter().enumerate() {
+        if value.as_object().is_some_and(|m| !m.is_empty()) {
+            inputs.to_mut().insert(format!("__resource_{index}"), (**value).clone());
+        }
+    }
+    inputs
 }
 
-fn check_value(raw: &str, allow_logout_service: bool) -> Result<(), Fallback> {
-    if let Some(name) = raw.strip_prefix('$')
-        && !raw.contains("${")
+/// Unregistered names stay literal. The capability list uses "<>" for
+/// parameterized expansions, while the launch supplies the argument.
+fn registered(name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| super::super::ims_services::expansion_keys().into_iter().collect());
+    if let Some((stem, arg)) = name.strip_suffix('>').and_then(|s| s.rsplit_once('<'))
+        && !arg.is_empty()
     {
-        if !looks_like_var_name(name) || is_supported_var(name, allow_logout_service) {
-            return Ok(());
-        }
-        return Err(Fallback("lti custom variable expansion"));
+        return names.contains(&format!("{stem}<>"));
     }
-    if raw.contains("${") {
-        let mut rest = raw;
-        while let Some(idx) = rest.find("${") {
-            let after = &rest[idx + 2..];
-            let Some(end) = after.find('}') else { break };
-            let inner = &after[..end];
-            if looks_like_var_name(inner) && !is_supported_var(inner, allow_logout_service) {
-                return Err(Fallback("lti custom variable expansion"));
-            }
-            rest = &after[end + 1..];
-        }
-    }
-    Ok(())
+    names.contains(name)
 }
 
-/// Check every custom field on `settings` (and `placement`, if given) before
-/// any DB write runs, so an unported `$...` variable (or an unresolvable
-/// request timezone when `$Person.address.timezone` is used) falls back cleanly.
+/// Resolve the request timezone before the adapter writes lazy identifiers.
 pub(super) fn preflight_custom_fields(
     settings: &Map<String, Value>,
     placement: Option<&str>,
-    allow_logout_service: bool,
+    _allow_logout_service: bool,
     user_time_zone: Option<&str>,
     domain_root_time_zone: Option<&str>,
 ) -> Result<String, Fallback> {
@@ -114,7 +107,6 @@ pub(super) fn preflight_custom_fields(
     let mut check_map = |m: &Map<String, Value>| -> Result<(), Fallback> {
         for v in m.values() {
             if let Some(s) = v.as_str() {
-                check_value(s, allow_logout_service)?;
                 if s.contains("Person.address.timezone") {
                     needs_tz = true;
                 }
@@ -159,6 +151,13 @@ pub(super) fn format_custom_key(raw: &str) -> String {
 }
 
 fn expand_name(ctx: &ExpandCtx<'_>, name: &str) -> Option<String> {
+    if let Some(extra) = ctx.extra && registered(name) && name != "Canvas.logoutService.url" {
+        return match extra.value(name) {
+            Val::Text(v) => Some(v.clone()),
+            Val::Nil => None,
+            Val::Guarded => Some(format!("${name}")),
+        };
+    }
     let literal = || Some(format!("${name}"));
     match name {
         "Person.address.timezone" => {
@@ -196,6 +195,10 @@ fn expand_name(ctx: &ExpandCtx<'_>, name: &str) -> Option<String> {
         "Canvas.shard.id" => Some(ctx.shard.to_string()),
         "Canvas.api.domain" => Some(ctx.api_domain.to_string()),
         "Canvas.api.baseUrl" => Some(format!("{}://{}", ctx.scheme, ctx.api_domain)),
+        "Canvas.user.globalId" => ctx.user_id.map(|id| (ctx.shard * IDS_PER_SHARD + id).to_string()).or_else(literal),
+        "com.instructure.contextLabel" => ctx.extra.and_then(|vars| match vars.value(name) {
+            Val::Text(s) => Some(s.clone()), _ => literal(),
+        }),
         "Canvas.user.id" => match ctx.user_id {
             Some(id) => Some(id.to_string()),
             None => literal(),
@@ -313,16 +316,43 @@ impl Val {
     }
 }
 
-/// What an LTI 1.3 launch's `Lti::VariableExpander#expand_variables!` gives
-/// each ported variable. A variable not listed here goes to Rails.
+/// Substitutions for this launch. A registered variable whose guard
+/// requires absent input keeps its name, even in an embedded expression.
 pub(super) struct Vars13 {
     vals: Vec<(&'static str, Val)>,
+    permissions: BTreeMap<String, Val>,
 }
 
 impl Vars13 {
-    /// Only `$Canvas.user.id`.
-    pub(super) fn user(user_id: i64) -> Self {
-        Vars13 { vals: vec![("Canvas.user.id", Val::Text(user_id.to_string()))] }
+    pub(super) async fn load(
+        ctx: &crate::ctx::Ctx,
+        params: &crate::api::Params,
+        shell: Option<&crate::page::Shell>,
+        host: &str,
+        c: &super::eula::LaunchCtx,
+        user_id: i64,
+        tool: &super::db::ExternalToolRow,
+        settings: &Map<String,Value>,
+        origin: &str,
+        assignment: Option<i64>,
+        tag: Option<i64>,
+    ) -> Result<Self, Fallback> {
+        let pool = ctx.app.db.default_pool();
+        let u = canvas_db::lti13_launch::user(pool, user_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let shard = canvas_db::default_shard_id(pool).await?;
+        let course = (c.kind == "Course").then_some((c.id, c.name.as_str(), c.label.as_deref()));
+        let mut vars = Self::launch(
+            user_id, u.name.as_deref(), u.sortable_name.as_deref(), course,
+            &c.name, c.account_id, ctx.domain_root_account.id, shard, host,
+        );
+        if extra_fields(settings) {
+            if let Some(shell) = shell {
+                vars.brand_fields(shell, origin, settings)?;
+            }
+            vars.request_fields(ctx, c, params, settings, user_id).await?;
+            vars.fields(ctx, c, tool, host, origin, user_id, assignment, tag).await?;
+        }
+        Ok(vars)
     }
 
     /// The context-free and context variables for a launch in a course or
@@ -355,7 +385,7 @@ impl Vars13 {
             ("Canvas.rootAccount.id", text(domain_root_account_id.to_string())),
             ("Canvas.root_account.id", text(domain_root_account_id.to_string())),
             ("Canvas.root_account.global_id", text((shard * IDS_PER_SHARD + domain_root_account_id).to_string())),
-            ("Canvas.shard.id", text(shard.to_string())),
+            ("Canvas.shard.id", text(if shard == 0 { "default".into() } else { shard.to_string() })),
             ("Canvas.api.domain", text(api_domain.to_string())),
         ];
         // `COURSE_GUARD`
@@ -371,14 +401,30 @@ impl Vars13 {
                 }
             }
         }
-        Vars13 { vals }
+        Vars13 { vals, permissions: BTreeMap::new() }
     }
 
-    fn get(&self, name: &str) -> Result<&Val, Fallback> {
-        match self.vals.iter().find(|(n, _)| *n == name) {
-            Some((_, v)) => Ok(v),
-            None => Err(Fallback("lti 1.3 custom variable expansion")),
+    pub(super) fn resource_link(&mut self, link: &canvas_db::lti13_launch::ResourceLink, fallback_title: &str) {
+        self.vals.push(("ResourceLink.id", Val::Text(link.resource_link_uuid.clone())));
+        if link.title.is_some() || !matches!(self.value("ResourceLink.title"), Val::Text(_)) {
+            self.vals.push(("ResourceLink.title", Val::Text(link.title.as_deref().unwrap_or(fallback_title).to_string())));
         }
+    }
+
+    fn value(&self, name: &str) -> &Val {
+        if let Some(v) = self.permissions.get(name) { return v; }
+        self.vals.iter().rev().find(|(n, _)| *n == name).map(|(_,v)| v).unwrap_or(&Val::Guarded)
+    }
+
+    pub(super) async fn for_legacy(
+        ctx: &crate::ctx::Ctx, params: &crate::api::Params, shell: Option<&crate::page::Shell>, host: &str, origin: &str, c: &super::eula::LaunchCtx,
+        tool: &super::db::ExternalToolRow, settings: &Map<String,Value>, assignment: Option<i64>, tag: Option<i64>,
+    ) -> Result<Option<Self>, Fallback> {
+        let Some(login) = &ctx.login else { return Ok(None) };
+        if !extra_fields(settings) && !settings.values().any(|v| v.to_string().contains("com.instructure.contextLabel")) {
+            return Ok(None);
+        }
+        Self::load(ctx,params,shell,host,c,login.user.id,tool,settings,origin,assignment,tag).await.map(Some)
     }
 
     /// `expand_variables!` on one custom value. A 1.3 tool gets numbers and
@@ -386,13 +432,13 @@ impl Vars13 {
     pub(super) fn expand(&self, v: &Value) -> Result<Value, Fallback> {
         match v {
             Value::String(s) => Ok(Value::String(self.expand_str(s)?)),
-            Value::Number(n) if n.is_i64() || n.is_u64() => Ok(Value::String(n.to_string())),
-            // Ruby's `Float#to_s`
-            Value::Number(_) => Err(Fallback("lti 1.3 non-string custom field")),
+            Value::Number(n) => Ok(Value::String(crate::api::params::ruby_num_to_s(&n.to_string()))),
             Value::Bool(b) => Ok(Value::String(b.to_string())),
             Value::Null => Ok(Value::Null),
             // `v.to_s =~ SUBSTRING_REGEX` then `gsub` on a structure
-            other if other.to_string().contains("${") => Err(Fallback("lti 1.3 non-string custom field")),
+            other if other.to_string().split_once("${").is_some_and(|(_, tail)| tail.contains('}')) => {
+                Err(Fallback::raised("NoMethodError", format!("undefined method 'gsub' for {}", super::super::schema::receiver(other))))
+            }
             other => Ok(other.clone()),
         }
     }
@@ -402,10 +448,10 @@ impl Vars13 {
         if let Some(name) = s.strip_prefix('$')
             && !s.contains("${")
         {
-            if !looks_like_var_name(name) {
+            if !registered(name) {
                 return Ok(s.to_string());
             }
-            return Ok(match self.get(name)? {
+            return Ok(match self.value(name) {
                 Val::Text(v) => v.clone(),
                 Val::Guarded | Val::Nil => s.to_string(),
             });
@@ -426,7 +472,7 @@ impl Vars13 {
             };
             let inner = &after[..end];
             // a name no expansion has stays as written
-            let val = if looks_like_var_name(inner) { self.get(inner)? } else { &Val::Nil };
+            let val = if registered(inner) { self.value(inner) } else { &Val::Nil };
             match val {
                 Val::Text(v) => out.push_str(v),
                 Val::Guarded => out.push_str(&format!("${inner}")),

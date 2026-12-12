@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use super::bookmark::{self, Bookmark};
 use super::gates;
-use super::tool_finder::{self, Match};
+use super::tool_finder;
 use super::{Env, Outcome};
 use crate::AppState;
 use crate::api::{self, Fallback, Param};
@@ -78,14 +78,10 @@ handler!(destroy, true, api::serve_json, |e, course, id, _path| {
             "Cannot delete resource links associated with Assignments, Module Items, or Collaborations",
         ));
     }
-    // `dependent: :destroy` on line items runs their own destroy callbacks
-    if rows::link_has_line_items(e.pool, link.id).await? {
-        return Err(Fallback("resource link destroy with line items"));
-    }
     let now = e.call.ctx.clock.now_naive();
     rows::delete_link(e.pool, link.id, now).await?;
     let link = ResourceLinkRow { workflow_state: "deleted".into(), updated_at: now, ..link };
-    let body = link_json(&e, &link, kind, item, None).map_err(|_| Fallback::AFTER_WRITE)?;
+    let body = link_json(&e, course.id, &link, kind, item).map_err(|_| Fallback::AFTER_WRITE)?;
     Ok(e.call.json(saved_order(body, &["workflow_state"])))
 });
 
@@ -178,24 +174,16 @@ impl<'a, 'e> Scope<'a, 'e> {
 
     async fn link_json(&self, link: &ResourceLinkRow) -> Result<Value, Fallback> {
         let (kind, item) = self.kind(link).await?;
-        self.render_async(link, kind, item).await
-    }
-
-    async fn render_async(&self, link: &ResourceLinkRow, kind: &str, item: Option<i64>) -> Result<Value, Fallback> {
-        if kind == "assignment" {
-            let course_id = rows::assignment_course_id(self.e.pool, link.context_id).await?.ok_or(Fallback("resource link assignment course"))?;
-            return link_json(self.e, link, kind, item, Some(course_id));
-        }
-        link_json(self.e, link, kind, item, None)
+        link_json(self.e, self.course.id, link, kind, item)
     }
 }
 
 /// `lti_resource_link_json(link, ..., type, content_tag_id)`: every column
 /// (`api_json`), then `resource_type`, `canvas_launch_url` and the module item.
-fn link_json(e: &Env<'_>, l: &ResourceLinkRow, kind: &str, item: Option<i64>, assignment_course: Option<i64>) -> Result<Value, Fallback> {
+fn link_json(e: &Env<'_>, course: i64, l: &ResourceLinkRow, kind: &str, item: Option<i64>) -> Result<Value, Fallback> {
     let custom = match l.custom.as_deref() {
         None => Value::Null,
-        Some(t) => serde_json::from_str(t).map_err(|_| Fallback("resource link custom json"))?,
+        Some(t) => serde_json::from_str(t).map_err(|err| Fallback::raised("JSON::ParserError", err.to_string()))?,
     };
     let t = |d: NaiveDateTime| Value::String(api::json::time(d.and_utc()));
     let mut m = Map::new();
@@ -215,14 +203,11 @@ fn link_json(e: &Env<'_>, l: &ResourceLinkRow, kind: &str, item: Option<i64>, as
     m.insert("title".into(), json!(l.title));
     m.insert("resource_type".into(), json!(kind));
     let origin = &e.call.origin;
-    let launch = match (kind, assignment_course) {
-        ("assignment", Some(course)) => format!("{origin}/courses/{course}/assignments/{}", l.context_id),
-        ("assignment", None) => return Err(Fallback("resource link assignment course")),
-        _ if l.context_type == "Course" => format!(
-            "{origin}/courses/{}/external_tools/retrieve?resource_link_lookup_uuid={}",
-            l.context_id, l.lookup_uuid
-        ),
-        _ => return Err(Fallback("resource link launch url outside a course")),
+    // IN_COURSE restricts the scope to this course and its own assignments.
+    let launch = if kind == "assignment" {
+        format!("{origin}/courses/{course}/assignments/{}", l.context_id)
+    } else {
+        format!("{origin}/courses/{course}/external_tools/retrieve?resource_link_lookup_uuid={}", l.lookup_uuid)
     };
     m.insert("canvas_launch_url".into(), json!(launch));
     if let Some(item) = item {
@@ -234,17 +219,21 @@ fn link_json(e: &Env<'_>, l: &ResourceLinkRow, kind: &str, item: Option<i64>, as
 
 async fn index_action(e: &Env<'_>, course: &CourseRow, base: &str) -> Outcome {
     let per_page = bookmark::per_page_for(&e.call.params, 50);
-    let after = match bookmark::page(&e.call.params)? {
-        Bookmark::First => None,
-        // `validate`: [datetime, integer], else the first page
+    // SimpleBookmarker validates strings with Time.parse, but preserves
+    // the supplied token (including the original spelling) in the Link header.
+    let (after, current) = match bookmark::page(&e.call.params)? {
         Bookmark::After(b) => match b.as_slice() {
-            [Value::String(t), id] => match (bookmark::time(t), bookmark::int(id)) {
-                (Some(t), Some(id)) => Some((t, id)),
-                (None, _) => return Err(Fallback("resource links bookmark time Time.parse takes")),
-                (Some(_), None) => None,
-            },
-            _ => None,
+            [Value::String(t), id] => {
+                let time = bookmark::time(t).or_else(|| {
+                    let utc = crate::routes::calendar::tz::CalTz::utc();
+                    crate::time_parse::zone_parse(&utc, t, e.call.ctx.clock.now_naive()).ok().flatten()
+                });
+                let after = time.zip(bookmark::int(id));
+                (after, after.map(|_| Value::Array(b)))
+            }
+            _ => (None, None),
         },
+        Bookmark::First => (None, None),
     };
     let s = Scope::new(e, course, include_deleted(e));
     let mut links = rows::course_links_page(e.pool, course.id, s.include_deleted, after, per_page + 1).await?;
@@ -253,7 +242,6 @@ async fn index_action(e: &Env<'_>, course: &CourseRow, base: &str) -> Outcome {
         let last = links.last().expect("a full page");
         json!([bookmark::format_time(last.created_at), last.id])
     });
-    let current = after.map(|(t, id)| json!([bookmark::format_time(t), id]));
     let items = s.module_items().await?;
     let collab = rows::collaboration_lookup_uuids(e.pool, course.id, s.include_deleted).await?;
     let mut out = Vec::with_capacity(links.len());
@@ -268,7 +256,7 @@ async fn index_action(e: &Env<'_>, course: &CourseRow, base: &str) -> Outcome {
         } else {
             "rich_content"
         };
-        out.push(s.render_async(l, kind, item).await?);
+        out.push(link_json(e, course.id, l, kind, item)?);
     }
     let link = bookmark::link_header(&e.call.params, base, per_page, current.as_ref(), next.as_ref());
     Ok(api::with_link(e.call.json(Value::Array(out)), &link))
@@ -284,35 +272,49 @@ fn valid_custom(v: Option<&Param>) -> bool {
 }
 
 /// `valid_url?`: `nil`, or a string that `URI.parse` takes. Non-strings are invalid.
-fn valid_url(v: Option<&Param>) -> Result<bool, Fallback> {
+fn valid_url(v: Option<&Param>) -> bool {
     match v {
-        None | Some(Param::Null) => Ok(true),
-        Some(Param::Str(s)) => ruby_uri_parses(s).ok_or(Fallback("resource link url URI.parse edge")),
-        Some(_) => Ok(false),
+        None | Some(Param::Null) => true,
+        Some(Param::Str(s)) => ruby_uri_parses(s),
+        Some(_) => false,
     }
 }
 
-/// `URI.parse(s)` (RFC 3986) succeeds: `None` for shapes this doesn't decide.
-fn ruby_uri_parses(s: &str) -> Option<bool> {
-    let b = s.as_bytes();
-    let chars_ok = b.iter().all(|c| c.is_ascii_alphanumeric() || b"-._~:/?#@!$&'()*+,;=%".contains(c));
-    let escapes_ok = b.iter().enumerate().all(|(i, c)| *c != b'%' || (b.len() > i + 2 && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit()));
-    if !chars_ok || !escapes_ok || b.iter().filter(|c| **c == b'#').count() > 1 {
-        return Some(false);
+/// URI.parse also accepts relative references and opaque URIs. Tool
+/// matching is a separate check after syntax validation.
+fn ruby_uri_parses(s: &str) -> bool {
+    if s.trim() != s || !super::crypto::uri_parses(s) || s.matches('#').count() > 1 {
+        return false;
     }
-    // `scheme://host[:port]/path?query`, the shape tools use
-    let Some((scheme, rest)) = s.split_once("://") else {
-        return None;
+    let first = s.split(['/', '?', '#']).next().unwrap_or_default();
+    let rest = if let Some((scheme, _)) = first.split_once(':') {
+        if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        {
+            return false;
+        }
+        &s[scheme.len() + 1..]
+    } else {
+        s
     };
-    let scheme_ok = scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
-    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_ok = !auth.contains('@') && !auth.contains('[') && {
-        let (host, port) = auth.rsplit_once(':').map_or((auth, None), |(h, p)| (h, Some(p)));
-        host.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=%".contains(&c))
-            && port.is_none_or(|p| p.bytes().all(|c| c.is_ascii_digit()))
+    let Some(authority) = rest.strip_prefix("//") else {
+        return !rest.split(['?', '#']).next().unwrap_or_default().contains(['[', ']']);
     };
-    (scheme_ok && host_ok).then_some(true)
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.split_once('@').map_or(authority, |(_, hp)| hp);
+    let port = if let Some(ip) = host_port.strip_prefix('[') {
+        let Some((ip, suffix)) = ip.split_once(']') else { return false };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        suffix
+    } else {
+        if host_port.contains(['[', ']', '@']) {
+            return false;
+        }
+        &host_port[host_port.find(':').unwrap_or(host_port.len())..]
+    };
+    port.is_empty() || port.strip_prefix(':').is_some_and(|p| p.bytes().all(|c| c.is_ascii_digit()))
 }
 
 /// A permitted scalar param (`params.permit(:url, :title)`): a hash or list
@@ -347,11 +349,7 @@ async fn tool_from_url(e: &Env<'_>, course: &CourseRow, url: Option<&str>) -> Re
         let available = canvas_db::lti_rows::context_control_available_deployment_ids(e.pool, &paths).await?;
         ranked.retain(|r| available.contains(&r.tool.id));
     }
-    match tool_finder::find_matching_tool(url, &ranked) {
-        Match::None => Ok(None),
-        Match::Tool(t) => Ok(Some(*t)),
-        Match::Ambiguous => Err(Fallback("resource link tool match ambiguous")),
-    }
+    Ok(tool_finder::first_matching_tool(url, &ranked))
 }
 
 async fn create_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
@@ -359,7 +357,7 @@ async fn create_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
     if !valid_custom(p.value("custom")) {
         return Ok(render_error(e, "invalid_custom", "'custom' param must contain key/value pairs"));
     }
-    if !valid_url(p.value("url"))? {
+    if !valid_url(p.value("url")) {
         return Ok(render_error(e, "invalid_url", "'url' param must be a valid URL"));
     }
     let url = scalar(p.value("url"));
@@ -373,17 +371,21 @@ async fn create_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
     let ids = rows::insert_course_links(e.pool, course.id, &[link], now).await?;
     let made = rows::links_by_ids(e.pool, &ids).await.map_err(Fallback::after_write)?;
     let link = made.first().ok_or(Fallback::AFTER_WRITE)?;
-    Ok(e.call.json(link_json(e, link, "rich_content", None, None).map_err(|_| Fallback::AFTER_WRITE)?))
+    Ok(e.call.json(link_json(e, course.id, link, "rich_content", None).map_err(|_| Fallback::AFTER_WRITE)?))
 }
 
 async fn bulk_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
     let items = match e.call.params.value("_json") {
-        Some(Param::List(items)) => items,
+        // Strong parameters drop non-hash entries before the size check.
+        Some(Param::List(items)) => items.iter().filter_map(|v| match v {
+            Param::Hash(h) => Some(h),
+            _ => None,
+        }).collect::<Vec<_>>(),
         // `permit` drops anything but a list, then `nil.size`
         None | Some(Param::Null | Param::Str(_) | Param::Num(_) | Param::Bool(_)) => {
             return Err(Fallback::nil_method("size"));
         }
-        Some(Param::Hash(_)) => return Err(Fallback("resource links bulk with a JSON object")),
+        Some(v @ Param::Hash(_)) => return Err(Fallback::no_method_on("size", v)),
     };
     if items.len() > MAX_BULK_CREATE {
         return Ok(render_error(
@@ -393,12 +395,9 @@ async fn bulk_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
         ));
     }
     let mut possible = Vec::with_capacity(items.len());
-    for item in items {
-        let Param::Hash(h) = item else {
-            return Err(Fallback("resource links bulk item that isn't an object"));
-        };
+    for h in items {
         // `permit(_json: [:url, :title, { custom: ANYTHING }])`
-        let url = h.get("url");
+        let url = h.get("url").filter(|v| !matches!(v, Param::Hash(_) | Param::List(_)));
         let tool = match url {
             Some(Param::Str(u)) => tool_from_url(e, course, Some(u)).await?,
             _ => None,
@@ -408,7 +407,7 @@ async fn bulk_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
     let mut errors = Vec::new();
     for (url, _, custom, tool) in &possible {
         let url_value = url.map_or(Value::Null, Param::to_json);
-        if !valid_url(*url)? {
+        if !valid_url(*url) {
             errors.push(json!({"value": url_value, "error": "invalid_url", "message": "'url' param must be a valid URL"}));
         } else if !valid_custom(custom.filter(|c| !matches!(c, Param::Null))) {
             let v = custom.map_or(Value::Null, Param::to_json);
@@ -438,7 +437,7 @@ async fn bulk_action(e: &Env<'_>, course: &CourseRow) -> Outcome {
     let ids = rows::insert_course_links(e.pool, course.id, &links, now).await?;
     // `where(id: ids)` without an order: Postgres returns them in id order here
     let made = rows::links_by_ids(e.pool, &ids).await.map_err(Fallback::after_write)?;
-    let out: Result<Vec<Value>, Fallback> = made.iter().map(|l| link_json(e, l, "rich_content", None, None)).collect();
+    let out: Result<Vec<Value>, Fallback> = made.iter().map(|l| link_json(e, course.id, l, "rich_content", None)).collect();
     Ok(e.call.json(Value::Array(out.map_err(|_| Fallback::AFTER_WRITE)?)))
 }
 
@@ -447,7 +446,7 @@ async fn update_action(e: &Env<'_>, course: &CourseRow, raw_id: &str) -> Outcome
     if !valid_custom(p.value("custom")) {
         return Ok(render_error(e, "invalid_custom", "'custom' param must contain key/value pairs"));
     }
-    if !valid_url(p.value("url"))? {
+    if !valid_url(p.value("url")) {
         return Ok(render_error(e, "invalid_url", "'url' param must be a valid URL"));
     }
     let s = Scope::new(e, course, include_deleted(e));
@@ -497,7 +496,7 @@ async fn update_action(e: &Env<'_>, course: &CourseRow, raw_id: &str) -> Outcome
             Some(t) => t.clone(),
             None => {
                 let id = link!().context_external_tool_id;
-                canvas_db::lti_rows::find_external_tool(e.pool, id).await?.ok_or(Fallback("resource link tool missing"))?
+                canvas_db::lti_rows::find_external_tool(e.pool, id).await?.ok_or_else(|| Fallback::nil_method("matches_host?"))?
             }
         };
         if let Some(url) = url {

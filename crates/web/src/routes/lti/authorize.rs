@@ -27,7 +27,7 @@ const REQUIRED_PARAMS: [&str; 9] =
     ["client_id", "login_hint", "lti_message_hint", "nonce", "prompt", "redirect_uri", "response_mode", "response_type", "scope"];
 
 pub async fn authorize(State(app): State<AppState>, req: Request) -> Response {
-    let parts = super::ims_services::parts_snapshot(&req);
+    let parts = capture_parts(&req);
     api::serve(app, req, move |call| async move { authorize_action(call, parts).await }).await
 }
 
@@ -80,8 +80,49 @@ pub(crate) fn valid_csp_frame_ancestor(origin: &str) -> bool {
         && !origin.contains([' ', '*', ';'])
 }
 
+pub(super) fn capture_parts(req: &Request) -> Parts {
+    let mut parts = super::ims_services::parts_snapshot(req);
+    if let Some(rc) = req.extensions().get::<crate::request_context::RequestContext>() {
+        parts.extensions.insert(rc.clone());
+    }
+    parts
+}
+
+/// Defer CanvasErrors.capture until the action won't proxy. The report
+/// has the original query, including nested parameters but no POST data.
+#[derive(Default)]
+pub(super) struct ParentFrame {
+    invalid: bool,
+}
+
+impl ParentFrame {
+    pub(super) async fn finish(self, ctx: &crate::ctx::Ctx, parts: &Parts) -> Result<(), Fallback> {
+        use canvas_core::yaml::Value as Y;
+        if !self.invalid {
+            return Ok(());
+        }
+        fn query_value(v: Value) -> Y {
+            match v {
+                Value::Object(map) => Y::HashWithIndifferentAccess(map.into_iter().map(|(k, v)| (Y::Str(k), query_value(v))).collect()),
+                Value::Array(a) => Y::Array(a.into_iter().map(query_value).collect()),
+                Value::String(s) => Y::Str(s),
+                _ => Y::Nil,
+            }
+        }
+        let q = api::Params::from_query(parts.uri.query().unwrap_or_default()).tree_json();
+        let extra = vec![(Y::Str("query_params".into()), query_value(Value::Object(q)))];
+        let data = api::error_report::capture_message_data(parts, extra);
+        canvas_db::lti_gates_rows::capture_invalid_parent(
+            ctx.app.db.default_pool(), &api::error_report::unknown_email(), "Invalid CSP header for nested LTI launch",
+            "Nested LTI launch likely failed. Check query parameters,\ntool may have ignored query string in launch/content return URL.\n",
+            &data, ctx.clock.now_naive(),
+        ).await.map_err(Fallback::after_write)
+    }
+}
+
 /// `Lti::Concerns::ParentFrame#parent_frame_origin`.
-pub(crate) async fn resolve_parent_frame_origin(
+pub(super) async fn resolve_parent_frame_origin(
+    frame: &mut ParentFrame,
     ctx: &crate::ctx::Ctx,
     raw_pfc: Option<&str>,
 ) -> Result<Option<String>, Fallback> {
@@ -98,11 +139,12 @@ pub(crate) async fn resolve_parent_frame_origin(
     if login.pseudonym.is_none() {
         return Ok(None);
     }
-    let Some(raw) = raw_pfc.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = raw_pfc.filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
     };
-    if !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Fallback("invalid parent_frame_context (CanvasErrors.capture)"));
+    if raw.len() > 19 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        frame.invalid = true;
+        return Ok(None);
     }
     let pool = ctx.app.db.default_pool();
     let shard = canvas_db::default_shard_id(pool).await?;
@@ -110,7 +152,7 @@ pub(crate) async fn resolve_parent_frame_origin(
         return Ok(None);
     };
     if gid.shard() != 0 && gid.shard() != shard {
-        return Err(Fallback("cross-shard parent_frame_context"));
+        return Ok(None);
     }
     let Some(tool) = db::find_external_tool(pool, gid.local()).await? else {
         return Ok(None);
@@ -127,9 +169,7 @@ pub(crate) async fn resolve_parent_frame_origin(
     let can_launch = if login.user.workflow_state == "fake_student" {
         true
     } else {
-        let Some(site_admin) = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id) else {
-            return Err(Fallback("parent_frame site_admin"));
-        };
+        let site_admin = crate::site_admin::id(ctx).await?;
         let uid = Some(UserId(login.user.id));
         let flag_env = FlagEnv {
             pool,
@@ -189,27 +229,46 @@ pub(crate) async fn resolve_parent_frame_origin(
     Ok(None)
 }
 
-/// `String#to_i`: the leading integer after whitespace, 0 without one.
-/// None where Ruby reads further (`1_000`) or past `i64`.
-fn ruby_to_i(raw: &str) -> Option<i64> {
-    let t = raw.trim_start();
-    let (neg, rest) = match t.as_bytes().first() {
-        Some(b'-') => (true, &t[1..]),
-        Some(b'+') => (false, &t[1..]),
-        _ => (false, t),
-    };
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return Some(0);
+/// DeveloperKey.find_cached(client_id.to_i). A single underscore between
+/// digits is part of a Ruby integer. Preserve overflow for AR's range error.
+fn client_id(raw: &str) -> Result<i64, Fallback> {
+    let raw = raw.trim_start();
+    let mut digits = String::new();
+    let mut chars = raw.strip_prefix(['+', '-']).unwrap_or(raw).chars().peekable();
+    if raw.starts_with('-') {
+        digits.push('-');
     }
-    if rest[digits.len()..].starts_with('_') {
-        return None;
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else if c != '_' || !digits.ends_with(|c: char| c.is_ascii_digit()) || !chars.peek().is_some_and(char::is_ascii_digit) {
+            break;
+        }
     }
-    let n: i64 = digits.parse().ok()?;
-    Some(if neg { -n } else { n })
+    Ok(api::find::find_id(&digits)?.unwrap_or(0))
 }
 
 async fn authorize_action(call: Call, parts: Parts) -> Outcome {
+    let ctx = call.ctx.clone();
+    // Asset.opaque_identifier_for saves the first login hint even on
+    // login_required and missing-key responses. Defer this until the
+    // action is known to be answered here, so a proxy never repeats it.
+    let mut save_user_id = None;
+    let mut frame = ParentFrame::default();
+    let result = authorize_request(call, parts.clone(), &mut save_user_id, &mut frame).await;
+    if result.is_ok() {
+        frame.finish(&ctx, &parts).await?;
+    }
+    if let Some((user, id)) = save_user_id
+        && result.as_ref().err().is_none_or(|e| e.0 == Fallback::NOT_FOUND.0 || e.0 == Fallback::RAISED.0)
+    {
+        db::set_user_lti_context_id(ctx.app.db.default_pool(), user, &id, ctx.clock.now_naive())
+            .await.map_err(Fallback::after_write)?;
+    }
+    result
+}
+
+async fn authorize_request(call: Call, parts: Parts, save_user_id: &mut Option<(i64, String)>, frame: &mut ParentFrame) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let param = |k: &str| call.params.get(k);
     // `validate_oidc_params!`: the scope message replaces the missing one
@@ -240,18 +299,24 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     });
-    let parent_origin = resolve_parent_frame_origin(&call.ctx, raw_pfc.as_deref()).await?;
-    let verifier = hint.get("verifier").and_then(Value::as_str).ok_or(Fallback("authorize hint without verifier"))?.to_string();
+    let parent_origin = resolve_parent_frame_origin(frame, &call.ctx, raw_pfc.as_deref()).await?;
+    let verifier = hint.get("verifier").map(super::reg_services::ruby_to_s).unwrap_or_default();
     let shard = canvas_db::default_shard_id(pool).await?;
     // an id on another shard stays whole and matches no row, as in Rails
     let local = |gid: i64| if gid >= shard * IDS_PER_SHARD && gid < (shard + 1) * IDS_PER_SHARD { gid - shard * IDS_PER_SHARD } else { gid };
-    let ctx_gid = hint.get("context_id").and_then(Value::as_i64).ok_or(Fallback("authorize hint context_id"))?;
-    let ctx_id = local(ctx_gid);
-    let kind = match hint.get("context_type").and_then(Value::as_str) {
-        Some("Course") => "Course",
-        Some("Account") => "Account",
-        _ => return Err(Fallback("authorize context type")),
+    let kind = match hint.get("context_type") {
+        Some(Value::String(name)) => match name.as_str() {
+            "Course" => "Course",
+            "Account" => "Account",
+            _ => return Err(Fallback::raised("NameError", format!("uninitialized constant {name}"))),
+        },
+        value => {
+            let receiver = super::schema::receiver(value.unwrap_or(&Value::Null));
+            return Err(Fallback::raised("NoMethodError", format!("undefined method 'constantize' for {receiver}")));
+        }
     };
+    let raw_id = hint.get("context_id").map(super::reg_services::ruby_to_s).unwrap_or_default();
+    let ctx_id = local(api::find::find_id(&raw_id)?.ok_or(Fallback::NOT_FOUND)?);
     // `context`, the account `validate_client_id!` binds against, and `public_course?`
     let (binding_account, root_account_id, public_course) = match kind {
         "Course" => {
@@ -272,12 +337,14 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         let hint_matches = match me {
             None => false,
             Some(me) => {
-                let expected = match db::find_past_lti_id(pool, me, kind, ctx_id).await? {
-                    Some(old) => old,
-                    None => db::user_lti_ids(pool, me)
-                        .await?
-                        .1
-                        .ok_or(Fallback("authorize user without lti_context_id (saved on read)"))?,
+                let expected = match db::user_lti_ids(pool, me).await?.1 {
+                    Some(stored) => db::find_past_lti_id(pool, me, kind, ctx_id).await?.unwrap_or(stored),
+                    None => {
+                        let gid = shard * IDS_PER_SHARD + me;
+                        let id = super::crypto::hmac_sha1_hex(&format!("user_{gid}"), call.ctx.app.encryption_keys.current());
+                        *save_user_id = Some((me, id.clone()));
+                        id
+                    }
                 };
                 Some(expected.as_str()) == param("login_hint")
             }
@@ -287,7 +354,8 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         }
     }
     // `validate_client_id!`: `DeveloperKey.find_cached(client_id.to_i).usable_in_context?`
-    let client_gid = ruby_to_i(param("client_id").unwrap_or_default()).ok_or(Fallback("authorize client_id"))?;
+    crate::after_write::note_context(kind, ctx_id);
+    let client_gid = client_id(param("client_id").unwrap_or_default())?;
     let dk_id = local(client_gid);
     // `find_cached`'s `or raise ActiveRecord::RecordNotFound`
     let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -306,7 +374,7 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         let key = canvas_db::developer_keys::find(pool, dk_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let chain = db::account_chain(pool, binding_account).await?;
         let chain_root_first: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+        let site_admin = Some(crate::site_admin::id(&call.ctx).await?);
         canvas_db::developer_keys::binding_state(pool, &key, site_admin, &chain_root_first).await?.as_deref() == Some("on")
     };
     if !usable {
@@ -330,12 +398,7 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     }
     // `redirect_uri`'s `oidc_params[:redirect_uri].split("?")`: only a
     // missing-params `@oidc_error` gets here without one
-    let redirect_uri = param("redirect_uri")
-        .ok_or_else(|| {
-            crate::after_write::note_context(kind, ctx_id);
-            Fallback::nil_method("split")
-        })?
-        .to_string();
+    let redirect_uri = param("redirect_uri").ok_or_else(|| Fallback::nil_method("split"))?.to_string();
     if let Some((error, description)) = oidc_error {
         if !redirect_uri_allowed(&dk.redirect_uris, &redirect_uri) {
             return Ok(invalid_redirect_uri(&call));
@@ -345,10 +408,6 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         let content = authorize_form(&req, &redirect_uri, &[("error", Some(error)), ("error_description", Some(&description)), ("state", state.as_deref())]);
         return error_page(&req, (kind, ctx_id), StatusCode::OK, "", content, extra_ancestors).await;
     }
-    let present_jwk = match present_key_raw(pool, call.ctx.app.test_mode).await {
-        Some(raw) => Some(serde_json::from_str::<serde_json::Map<String, Value>>(&raw).map_err(|_| Fallback("authorize invalid jwk-present.json"))?),
-        None => None,
-    };
     // `validate_launch_eligibility!` → `cached_launch_with_nonce`
     let redis_key = format!("{kind}:external_tool:id_token:{verifier}");
     let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(call.ctx.app.test_mode))?;
@@ -370,14 +429,23 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         );
         return error_page(&req, (kind, ctx_id), StatusCode::OK, "", content, extra_ancestors).await;
     };
-    let launch: Value = serde_json::from_str(&payload).map_err(|_| Fallback("authorize unparseable cached launch"))?;
+    // Fetch and delete before decoding, including malformed entries. Do
+    // not send the request to Rails once the single-use launch is gone.
+    redis.del(&redis_key).map_err(|err| err.raised(call.ctx.app.test_mode))?;
+    let launch: Value = serde_json::from_str(&payload)
+        .map_err(|e| Fallback::raised("JSON::ParserError", super::return_pages::parse_error(payload.as_bytes(), e)))?;
     let Some(mut post_payload) = launch.get("post_payload").filter(|p| p.is_object()).cloned() else {
-        return Err(Fallback("authorize cached launch shape"));
+        return Err(Fallback::nil_method("[]="));
+    };
+    if launch.get("assoc_tool_data").is_none_or(Value::is_null) {
+        return Err(Fallback::nil_method("[]"));
+    }
+    let present_jwk = match present_key_raw(pool, call.ctx.app.test_mode).await {
+        Some(raw) => Some(serde_json::from_str::<serde_json::Map<String, Value>>(&raw)
+            .map_err(|e| Fallback::raised("JSON::ParserError", super::return_pages::parse_error(raw.as_bytes(), e)))?),
+        None => None,
     };
     if let Some(jwk) = present_jwk {
-        if !redirect_uri_allowed(&dk.redirect_uris, &redirect_uri) {
-            return Ok(invalid_redirect_uri(&call));
-        }
         if let Some(nonce) = param("nonce") {
             if let Some(obj) = post_payload.as_object_mut() {
                 obj.insert("nonce".into(), json!(nonce));
@@ -411,7 +479,10 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
             }
         }
         let id_token = super::crypto::sign_jwt_rs256_jwk(&post_payload, &jwk)
-            .ok_or(Fallback("authorize RS256 id_token signing"))?;
+            .ok_or_else(|| Fallback::raised("OpenSSL::PKey::RSAError", "private key is needed".into()))?;
+        if !redirect_uri_allowed(&dk.redirect_uris, &redirect_uri) {
+            return Ok(invalid_redirect_uri(&call));
+        }
         let state = param("state").map(str::to_string);
         let include_storage = hint
             .get("include_storage_target")
@@ -425,30 +496,11 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
             fields.push(("lti_storage_target", Some("post_message_forwarding")));
         }
         let content = authorize_form(&req, &redirect_uri, &fields);
-        let res = error_page(&req, (kind, ctx_id), StatusCode::OK, "", content, extra_ancestors).await?;
-        let _ = redis.del(&redis_key);
-        return Ok(res);
+        return error_page(&req, (kind, ctx_id), StatusCode::OK, "", content, extra_ancestors)
+            .await.map_err(Fallback::after_write);
     }
-    // `fetch_and_delete_launch`: the launch is consumed before signing
-    let _ = redis.del(&redis_key);
-    // `JwtMessage.generate_id_token` → `create_jws(body, nil)`
-    let path_parameters = [("format", "json"), ("controller", "lti/ims/authentication"), ("action", "authorize")];
-    // `context` loaded the launch context, which tags the request
-    let meta_headers = format!("o=lti/ims/authentication;n=authorize;t={kind};i={ctx_id};");
-    let raised = api::error_report::Raised {
-        class: "NoMethodError",
-        message: "undefined method 'sign' for nil",
-        response_code: 500,
-        meta_headers: &meta_headers,
-        path_parameters: &path_parameters,
-        request_parameters: "{}",
-        json: true,
-    };
-    let id = api::error_report::log(&call.ctx, &parts, &raised, &api::error_report::request_context_id()).await?;
-    Ok(call.enc.render(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        json!({ "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }], "error_report_id": id }),
-    ))
+    // JwtMessage.generate_id_token calls create_jws(body, nil).
+    Err(Fallback::nil_method("sign"))
 }
 
 const LOGIN_REQUIRED_SCREEN: &str = "\n<div class=\"ic-Error-page full-width\">\n  <img class=\"ic-Error-img\" src=\"/images/500_pageerror.svg\" role=\"presentation\" aria-hidden=\"true\">\n\n  <h1>Launch Error</h1>\n  <p>We apologize for the inconvenience, but an error occurred while launching the tool. Please try launching the tool again. If the issue persists, please contact support. You can do so by reaching out to your institution or click on the &#39;Help&#39; button in the Canvas sidebar for assistance.</p>\n\n</div>\n";

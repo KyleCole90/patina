@@ -127,7 +127,7 @@ pub async fn account_launch(State(app): State<AppState>, Path(p): Path<Vec<(Stri
     let post = req.method() == axum::http::Method::POST;
     // `show`: an HTML launch
     if let Some(tool_id) = tool_id.filter(|_| !json && !post && !req.uri().path().ends_with("/resource_selection")) {
-        let headers = req.headers().clone();
+        let parts = super::authorize::capture_parts(&req);
         return crate::page::serve(app, req, move |req| async move {
             let pool = req.ctx.app.db.default_pool();
             let shard = canvas_db::default_shard_id(pool).await?;
@@ -141,7 +141,7 @@ pub async fn account_launch(State(app): State<AppState>, Path(p): Path<Vec<(Stri
             if req.ctx.login.is_none() {
                 return Err(Fallback::unauthorized_at(ErrorAt::new("Account", id.local(), None)));
             }
-            super::launches::account_show_html_with_headers(req, id.local(), tool_id, &headers).await
+            super::launches::account_show_html_with_headers(req, id.local(), tool_id, &parts).await
         })
         .await;
     }

@@ -11,18 +11,18 @@ use super::super::crypto::{
     RedisClient, decode_canvas_jwt, hmac_sha1_hex, random_hex, random_uuid_v4, sign_jwt_hs256,
 };
 use super::eula::{
-    CACHE_TTL, CLAIM, EULA_DEPLOYMENT_SCOPE, EULA_USER_SCOPE, HINT_LIFESPAN, ID_TOKEN_PREFIX, LaunchCtx, all_roles_lti13,
+    CACHE_TTL, CLAIM, EULA_DEPLOYMENT_SCOPE, EULA_USER_SCOPE, ID_TOKEN_PREFIX, LaunchCtx, all_roles_lti13,
     context_opaque_id, tool_custom_fields,
 };
 use super::*;
 use super::variables::Vars13;
 
 /// `DeepLinkingRequest::DEEP_LINKING_DETAILS`: accept_multiple, accept_types,
-/// auto_create, document_targets, media_types. `collaboration` (its content
-/// item lookup) is not here, so it falls back.
+/// auto_create, document_targets, media_types.
 const DETAILS: &[(&str, bool, &[&str], bool, &[&str], &[&str])] = &[
     ("assignment_selection", false, &["ltiResourceLink"], false, &["iframe", "window"], &["application/vnd.ims.lti.v1.ltilink"]),
     ("ActivityAssetProcessor", true, &["ltiAssetProcessor"], true, &["iframe", "window"], &["application/vnd.ims.lti.v1.ltilink"]),
+    ("collaboration", false, &["ltiResourceLink"], true, &["iframe"], &["application/vnd.ims.lti.v1.ltilink"]),
     ("conference_selection", false, &["link", "html"], true, &["iframe", "window"], &["text/html", "*/*"]),
     ("course_assignments_menu", true, &["ltiResourceLink"], false, &["iframe", "window"], &["application/vnd.ims.lti.v1.ltilink"]),
     (
@@ -67,11 +67,6 @@ const MODAL_PLACEMENTS: &[&str] = &[
     "module_menu_modal",
 ];
 
-/// Whether a 1.3 deep linking launch can take this placement here.
-pub(super) fn supported_placement(placement: &str) -> bool {
-    DETAILS.iter().any(|d| d.0 == placement)
-}
-
 /// `launch_presentation`'s height or width: the placement's setting, else
 /// the tool's, `to_i` when present.
 pub(super) fn launch_size(tool: &ExternalToolRow, settings: &Map<String, Value>, placement: &str, key: &str) -> Result<Option<i64>, Fallback> {
@@ -83,15 +78,10 @@ pub(super) fn launch_size(tool: &ExternalToolRow, settings: &Map<String, Value>,
         Value::Null | Value::Bool(false) => None,
         Value::Number(n) => Some(n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)).unwrap_or(0)),
         Value::String(s) if s.trim().is_empty() => None,
-        Value::String(s) => {
-            let t = s.trim_start();
-            let digits: String = t.chars().take_while(char::is_ascii_digit).collect();
-            if digits.is_empty() || t.starts_with(['-', '+']) {
-                return Err(Fallback("lti 1.3 launch size string"));
-            }
-            Some(digits.parse().map_err(|_| Fallback("lti 1.3 launch size"))?)
-        }
-        _ => return Err(Fallback("lti 1.3 launch size type")),
+        Value::String(s) => Some(crate::api::paginate::ruby_to_i(&s)),
+        Value::Array(ref a) if a.is_empty() => None,
+        Value::Object(ref m) if m.is_empty() => None,
+        other => return Err(Fallback::raised("NoMethodError", format!("undefined method 'to_i' for {}", super::super::schema::receiver(&other)))),
     })
 }
 
@@ -99,20 +89,8 @@ pub(super) fn launch_size(tool: &ExternalToolRow, settings: &Map<String, Value>,
 pub(super) fn custom_claim(settings: &Map<String, Value>, placement: Option<&str>, vars: &Vars13) -> Result<Map<String, Value>, Fallback> {
     let mut custom = Map::new();
     tool_custom_fields(settings, &mut custom, vars)?;
-    if let Some(fields) = placement.and_then(|pl| settings.get(pl)).and_then(|p| p.get("custom_fields")).filter(|v| !v.is_null()) {
-        let fields = fields.as_object().ok_or(Fallback("lti 1.3 non-hash placement custom_fields"))?;
-        for (k, v) in fields {
-            let mut key: String = k
-                .chars()
-                .map(|ch| if ch.is_alphanumeric() || ch == '_' { ch } else { '_' })
-                .collect::<String>()
-                .to_lowercase();
-            if !key.starts_with("custom_") {
-                key = format!("custom_{key}");
-            }
-            custom.insert(key.replacen("custom_", "", 1), vars.expand(v)?);
-        }
-    }
+    let fields = placement.and_then(|pl| settings.get(pl)).and_then(|p| p.get("custom_fields"));
+    super::eula::add_custom_fields(fields, &mut custom, vars)?;
     Ok(custom)
 }
 
@@ -122,28 +100,31 @@ pub(super) fn custom_claim(settings: &Map<String, Value>, placement: Option<&str
 pub(super) async fn resource_selection_login(
     req: &page::Req,
     shell: &Shell,
-    course: &db::CourseRow,
+    course: &LaunchCtx,
     tool: &ExternalToolRow,
     settings: &Map<String, Value>,
     placement: &str,
     secure_params: Option<&str>,
     return_url: &str,
+    preferred_url: Option<&str>,
 ) -> Result<(String, Vec<(String, String)>), Fallback> {
     let pool = req.ctx.app.db.default_pool();
-    let login = req.ctx.login.as_ref().ok_or(Fallback("lti 1.3 launch without a user"))?;
+    let login = req.ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?;
     let me = login.user.id;
     let Some(&(_, accept_multiple, accept_types, auto_create, targets, media)) = DETAILS.iter().find(|d| d.0 == placement) else {
-        return Err(Fallback("lti 1.3 deep linking placement"));
+        // DEEP_LINKING_DETAILS.dig(placement, :media_types).join(",")
+        return Err(Fallback::raised("NoMethodError", "undefined method 'join' for nil".into()));
     };
     // `lti_launch`: `Canvas::Security.decode_jwt(secure_params)`
     let lti_assignment_id = match secure_params.filter(|s| !s.is_empty()) {
         None => None,
         Some(token) => {
-            let claims = decode_canvas_jwt(token, req.ctx.clock.now(), false).map_err(|_| Fallback("lti 1.3 invalid secure_params"))?;
+            let claims = decode_canvas_jwt(token, req.ctx.clock.now(), false).map_err(|_| selection_unauthorized(course.id))?;
             match claims.get("lti_assignment_id") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.clone()),
-                Some(_) => return Err(Fallback("lti 1.3 non-string lti_assignment_id")),
+                Some(Value::Bool(false)) => None,
+                Some(v) => Some(super::super::reg_services::ruby_to_s(v)),
             }
         }
     };
@@ -155,64 +136,49 @@ pub(super) async fn resource_selection_login(
             None => None,
             Some((id, ctype, cid, ws, title)) => {
                 if ctype != "Course" || cid != course.id || ws == "deleted" {
-                    return Err(Fallback("lti 1.3 deep linking assignment elsewhere"));
+                    None
+                } else if !assignment_readable(req, shell, course.id, id, me).await? {
+                    return Err(selection_unauthorized(course.id));
+                } else {
+                    Some((id, title))
                 }
-                if !assignment_readable(req, shell, course.id, id, me).await? {
-                    return Err(Fallback("lti 1.3 deep linking assignment unauthorized"));
-                }
-                Some((id, title))
             }
         },
     };
-    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, tool, settings, super::eula::LaunchUrl::Placement(Some(placement))).await?;
+    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, tool, settings, super::eula::LaunchUrl::Placement(Some(placement)), None).await?;
     let services = super::resource_link::service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
-    let vars = super::variables::Vars13::user(me);
+    let course_id = (course.kind == "Course").then_some(course.id);
+    let path = if course_id.is_some() { "courses" } else { "accounts" };
+    let vars = super::variables::Vars13::load(&req.ctx, &req.params, Some(&shell), &shell.default_host, course, me, tool, settings, &req.base_url(), assignment.as_ref().map(|(id, _)| *id), None).await?;
     let custom = custom_claim(settings, Some(placement), &vars)?;
     let height = launch_size(tool, settings, placement, "selection_height")?;
     let width = launch_size(tool, settings, placement, "selection_width")?;
     let file_assoc = page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(course.root_account_id), "file_association_access").await?;
-    let privacy = super::resource_link::privacy_claims(pool, tool, me, course, &shell.default_host, file_assoc).await?;
-    let target_link_uri = target_link_uri(tool, settings, placement)?;
+    let suppress = course_id.is_none() && account_flag_enabled(&req.ctx, course.root_account_id, "lti_suppress_unresolved_variable_names_in_claims").await?;
+    let privacy = super::resource_link::privacy_claims_in(pool, tool, me, course_id, course.root_account_id, &shell.default_host, file_assoc, suppress).await?;
+    let target_link_uri = match preferred_url.filter(|u| !u.trim().is_empty()) {
+        Some(url) => url.to_owned(),
+        None => target_link_uri(tool, settings, placement)?,
+    };
     let jwt_key = crate::security_yml::jwt_encryption_key()?.to_string();
     let enc_key = req.ctx.app.encryption_keys.current().clone();
     let shard = canvas_db::default_shard_id(pool).await?;
-    let roles = all_roles_lti13(pool, me, Some(course.id), course.account_id, course.root_account_id).await?;
+    let roles = all_roles_lti13(pool, me, course_id, course.account_id, course.root_account_id).await?;
     let root = db::find_account(pool, course.root_account_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let eula = page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(tool.root_account_id), "lti_asset_processor").await?;
-    let contexts = super::super::tool_finder::course_contexts(pool, course.id, course.account_id).await?;
-    let assoc = super::super::tool_finder::associated_1_1_tool(pool, tool, &contexts, Some(&target_link_uri)).await?;
-    let tool_account = match (tool.context_type.as_deref(), tool.context_id) {
-        (Some("Course"), Some(id)) if id == course.id => None,
-        (Some("Account"), Some(id)) => Some(db::find_account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?),
-        _ => return Err(Fallback("lti 1.3 launch tool context")),
+    let contexts = match course_id {
+        Some(cid) => super::super::tool_finder::course_contexts(pool, cid, course.account_id).await?,
+        None => super::super::tool_finder::account_contexts(pool, course.id).await?,
     };
+    let assoc = super::super::tool_finder::associated_1_1_tool(pool, tool, &contexts, Some(&target_link_uri)).await?;
+    let installation = super::eula::Installation::load(pool, tool, course.kind, course.id).await?;
     let (lti_id, user_ctx_id) = db::user_lti_ids(pool, me).await?;
-    let past_sub = db::find_past_lti_user_id(pool, me, "Course", course.id).await?;
-    let past_hint = db::find_past_lti_id(pool, me, "Course", course.id).await?;
+    let past_sub = db::find_past_lti_user_id(pool, me, course.kind, course.id).await?;
+    let past_hint = db::find_past_lti_id(pool, me, course.kind, course.id).await?;
 
     // writes from here on
     let now_naive = req.ctx.clock.now_naive();
-    let course_ctx = LaunchCtx {
-        kind: "Course",
-        id: course.id,
-        name: course.name.clone(),
-        label: course.course_code.clone(),
-        lti_context_id: course.lti_context_id.clone(),
-        account_id: course.account_id,
-        root_account_id: course.root_account_id,
-    };
-    let ctx_opaque_id = context_opaque_id(req, &course_ctx, shard).await?;
-    let tool_ctx_opaque_id = match &tool_account {
-        None => ctx_opaque_id.clone(),
-        Some(a) => match &a.lti_context_id {
-            Some(id) => id.clone(),
-            None => {
-                let id = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + a.id), &enc_key);
-                db::set_account_lti_context_id(pool, a.id, &id, now_naive).await?;
-                id
-            }
-        },
-    };
+    let ctx_opaque_id = context_opaque_id(&req.ctx, course, shard).await?;
     let user_opaque = match user_ctx_id {
         Some(id) => id,
         None => {
@@ -225,7 +191,8 @@ pub(super) async fn resource_selection_login(
     let host = shell.default_host.clone();
     let base_url = req.base_url();
     let dk_global = (shard * IDS_PER_SHARD + dk_id).to_string();
-    let deployment_id: String = format!("{}:{tool_ctx_opaque_id}", tool.id).chars().take(255).collect();
+    let deployment_id = installation.deployment_id(&req.ctx, tool.id, shard, &ctx_opaque_id).await?;
+    super::eula::validate_message(&iss, &target_link_uri)?;
 
     // `deep_link_params`: `Lti::DeepLinkingData.jwt_from`, nils compacted
     let mut data = Map::new();
@@ -234,6 +201,11 @@ pub(super) async fn resource_selection_login(
     data.insert("placement".into(), json!(placement));
     if let Some((id, _)) = &assignment {
         data.insert("assignment_id".into(), json!(id));
+    }
+    for key in ["context_module_id", "parent_frame_context"] {
+        if let Some(value) = req.params.value(key).map(|v| v.to_json()).filter(|v| !v.is_null()) {
+            data.insert(key.into(), value);
+        }
     }
     let data_jwt = sign_jwt_hs256(&Value::Object(data), &jwt_key);
     let enc = |s: &str| form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
@@ -244,7 +216,7 @@ pub(super) async fn resource_selection_login(
     p.insert(
         "https://purl.imsglobal.org/spec/lti-dl/claim/deep_linking_settings".into(),
         json!({
-            "deep_link_return_url": format!("{base_url}/courses/{}/deep_linking_response?data={}", course.id, enc(&data_jwt)),
+            "deep_link_return_url": format!("{base_url}/{path}/{}/deep_linking_response?data={}", course.id, enc(&data_jwt)),
             "accept_types": accept_types,
             "accept_presentation_document_targets": targets,
             "accept_media_types": media.join(","),
@@ -276,15 +248,7 @@ pub(super) async fn resource_selection_login(
     for (k, v) in privacy {
         p.insert(k, v);
     }
-    p.insert(
-        format!("{CLAIM}context"),
-        json!({
-            "id": ctx_opaque_id,
-            "label": course.course_code,
-            "title": course.name,
-            "type": ["http://purl.imsglobal.org/vocab/lis/v2/course#CourseOffering"],
-        }),
-    );
+    p.insert(format!("{CLAIM}context"), course.claim(&ctx_opaque_id));
     p.insert(
         format!("{CLAIM}tool_platform"),
         json!({ "guid": root.lti_guid, "name": root.name, "version": "cloud", "product_family_code": "canvas" }),
@@ -308,7 +272,9 @@ pub(super) async fn resource_selection_login(
     p.insert("locale".into(), json!("en"));
     p.insert(format!("{CLAIM}roles"), json!(roles));
     p.insert(format!("{CLAIM}custom"), Value::Object(custom));
-    services.service_claims(&mut p, &host, course.id);
+    if let Some(cid) = course_id {
+        services.service_claims(&mut p, &host, cid);
+    }
     p.insert(format!("{CLAIM}lti11_legacy_user_id"), json!(user_opaque));
     // `include_lti1p1_claims?`: the saved `lti_context_id` never equals the uuid `lti_id`
     if lti_id.as_deref() != Some(user_opaque.as_str()) || assoc.is_some() {
@@ -333,18 +299,10 @@ pub(super) async fn resource_selection_login(
     });
     let verifier = random_hex(64);
     let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(req.ctx.app.test_mode))?;
-    redis.setex(&format!("Course:{ID_TOKEN_PREFIX}{verifier}"), CACHE_TTL, &cached.to_string()).map_err(|err| err.raised(req.ctx.app.test_mode))?;
-    let hint = sign_jwt_hs256(
-        &json!({
-            "verifier": verifier,
-            "canvas_domain": host,
-            "context_type": "Course",
-            "context_id": shard * IDS_PER_SHARD + course.id,
-            "canvas_locale": "en",
-            "include_storage_target": true,
-            "exp": now + HINT_LIFESPAN,
-        }),
-        &jwt_key,
+    redis.setex(&format!("{}:{ID_TOKEN_PREFIX}{verifier}", course.kind), CACHE_TTL, &cached.to_string()).map_err(|err| err.raised(req.ctx.app.test_mode))?;
+    let hint = super::resource_link::message_hint(
+        &verifier, &host, course.kind, shard * IDS_PER_SHARD + course.id,
+        req.params.value("parent_frame_context").map(|p| p.to_json()), now, &jwt_key,
     );
     let params = vec![
         ("iss".into(), iss),
@@ -362,9 +320,10 @@ pub(super) async fn resource_selection_login(
 
 /// `adapter.target_link_uri`: the placement's, defaulting to the tool's url.
 pub(super) fn target_link_uri(tool: &ExternalToolRow, settings: &Map<String, Value>, placement: &str) -> Result<String, Fallback> {
-    extension_setting_prop(tool, settings, placement, "target_link_uri")
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or(Fallback("lti 1.3 launch no target_link_uri"))
+    let target = extension_setting_prop(tool, settings, placement, "target_link_uri");
+    Ok(if matches!(target, Value::Null | Value::Bool(false)) {
+        tool.url.clone().unwrap_or_default()
+    } else {
+        super::super::reg_services::ruby_to_s(&target)
+    })
 }

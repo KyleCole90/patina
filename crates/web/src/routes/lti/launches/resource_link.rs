@@ -49,15 +49,34 @@ const NRPS_SCOPE: &str = "https://purl.imsglobal.org/spec/lti-nrps/scope/context
 const AGS_CLAIM: &str = "https://purl.imsglobal.org/spec/lti-ags/claim/endpoint";
 const NRPS_CLAIM: &str = "https://purl.imsglobal.org/spec/lti-nrps/claim/namesroleservice";
 
+/// DeveloperKey serializes `scopes` with ActiveRecord's typed Array coder.
+pub(super) fn key_scopes(scopes_yaml: Option<&str>) -> Result<Vec<String>, Fallback> {
+    use canvas_core::yaml::Value as Y;
+    let Some(text) = scopes_yaml.filter(|s| !s.trim().is_empty()) else { return Ok(Vec::new()) };
+    match crate::api::raised::yaml(text)? {
+        Y::Array(a) => Ok(a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()),
+        Y::Nil => Ok(Vec::new()),
+        other => {
+            let value = super::super::settings::yaml_to_json(&other);
+            let class = match &other {
+                Y::Bool(true) => "TrueClass",
+                Y::Bool(false) => "FalseClass",
+                Y::Symbol(_) => "Symbol",
+                _ => super::super::schema::receiver(&value).trim_start_matches("an instance of "),
+            };
+            let inspected = match &other {
+                Y::Str(s) => crate::api::params::ruby_str_inspect(s),
+                Y::Symbol(s) => format!(":{s}"),
+                _ => super::super::reg_services::ruby_to_s(&value),
+            };
+            Err(Fallback::raised("ActiveRecord::SerializationTypeMismatch",
+                format!("can't load `scopes`: was supposed to be a Array, but was a {class}. -- {inspected}")))
+        }
+    }
+}
+
 pub(super) fn service_scopes(scopes_yaml: Option<&str>) -> Result<ServiceScopes, Fallback> {
-    let scopes: Vec<String> = match scopes_yaml.map(str::trim).filter(|t| !t.is_empty()) {
-        None => Vec::new(),
-        Some(text) => match crate::api::raised::yaml(text)? {
-            canvas_core::yaml::Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-            canvas_core::yaml::Value::Nil => Vec::new(),
-            _ => return Err(Fallback("lti 1.3 scopes yaml")),
-        },
-    };
+    let scopes = key_scopes(scopes_yaml)?;
     let mut ags: Vec<String> = Vec::new();
     for s in &scopes {
         if AGS_SCOPES.contains(&s.as_str()) && !ags.contains(s) {
@@ -215,6 +234,8 @@ pub(super) struct CourseLaunch<'a> {
     /// `opts[:resource_type]`: the placement claim and its custom fields
     pub placement: Option<&'a str>,
     pub target_link_uri: String,
+    pub parent_frame_context: Option<Value>,
+    pub student: Option<&'a super::CardStudent>,
     pub return_url: &'a str,
     /// the content tag whose `link_settings` size the frame
     pub tag_id: Option<i64>,
@@ -236,23 +257,18 @@ pub(super) async fn course_login(
     settings: &Map<String, Value>,
     spec: CourseLaunch<'_>,
 ) -> Result<LoginForm, Fallback> {
-    let c = LaunchCtx {
-        kind: "Course",
-        id: course.id,
-        name: course.name.clone(),
-        label: course.course_code.clone(),
-        lti_context_id: course.lti_context_id.clone(),
-        account_id: course.account_id,
-        root_account_id: course.root_account_id,
-    };
-    context_login(req, shell, &c, tool, settings, spec).await
+    let c = LaunchCtx::course(course);
+    context_login(&req.ctx, &req.params, Some(shell), &shell.default_host, &req.base_url(), &c, tool, settings, spec).await
 }
 
 /// [`course_login`] in a course or an account (`kind` "Account": no AGS,
 /// NRPS or mentor claims, and no course label).
 pub(super) async fn context_login(
-    req: &page::Req,
-    shell: &Shell,
+    ctx: &crate::ctx::Ctx,
+    params: &crate::api::Params,
+    shell: Option<&crate::page::Shell>,
+    host: &str,
+    origin: &str,
     c: &LaunchCtx,
     tool: &ExternalToolRow,
     settings: &Map<String, Value>,
@@ -261,8 +277,8 @@ pub(super) async fn context_login(
     let in_course = c.kind == "Course";
     let course_id = in_course.then_some(c.id);
     let return_url = spec.return_url;
-    let pool = req.ctx.app.db.default_pool();
-    let login = req.ctx.login.as_ref().ok_or(Fallback("lti 1.3 launch without a user"))?;
+    let pool = ctx.app.db.default_pool();
+    let login = ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?;
     let user_id = login.user.id;
     // a content tag launch posts to `login_or_launch_url(preferred_launch_url:
     // @resource_url)`; the others to the adapter's `launch_url`
@@ -270,26 +286,11 @@ pub(super) async fn context_login(
         Some(_) => super::eula::LaunchUrl::Preferred(&spec.target_link_uri),
         None => super::eula::LaunchUrl::Placement(spec.placement),
     };
-    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, tool, settings, launch).await?;
+    // ResourceLinkRequest constructs its id before reading tool settings.
+    let ctx_opaque_id = context_opaque_id(ctx, c, canvas_db::default_shard_id(pool).await?).await?;
+    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, tool, settings, launch, Some((ctx, c))).await?;
     // AGS, NRPS and PNS claims follow the key's scopes
     let services = service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
-    let vars = {
-        let u = rows::user(pool, user_id).await?.ok_or(Fallback::NOT_FOUND)?;
-        let shard = canvas_db::default_shard_id(pool).await?;
-        let course = in_course.then(|| (c.id, c.name.as_str(), c.label.as_deref()));
-        super::variables::Vars13::launch(
-            user_id,
-            u.name.as_deref(),
-            u.sortable_name.as_deref(),
-            course,
-            &c.name,
-            c.account_id,
-            shell.root.id,
-            shard,
-            &shell.default_host,
-        )
-    };
-    let mut custom = super::deep_linking::custom_claim(settings, spec.placement, &vars)?;
     let parse_dim = |v: Option<&Value>| -> Option<i64> {
         match v {
             Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
@@ -304,7 +305,12 @@ pub(super) async fn context_login(
         None => Map::new(),
         Some(tag_id) => match rows::tag_link_settings(pool, tag_id).await? {
             Some(raw) if !matches!(raw.as_str(), "{}" | "null") => {
-                serde_json::from_str::<Map<String, Value>>(&raw).map_err(|_| Fallback("lti 1.3 launch tag link_settings"))?
+                match serde_json::from_str::<Value>(&raw).map_err(api::raised::db_err)? {
+                    Value::Object(m) => m,
+                    Value::Array(_) => return Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into())),
+                    v => return Err(Fallback::raised("NoMethodError",
+                        format!("undefined method 'dig' for {}", super::super::schema::receiver(&v)))),
+                }
             }
             _ => Map::new(),
         },
@@ -324,33 +330,24 @@ pub(super) async fn context_login(
         Some(w) => Some(w),
         None => tool_dim("selection_width")?,
     };
+    if let (Some(a), Some(tag)) = (spec.assignment, spec.tag_id) {
+        assignment_migration(ctx, a.assignment_id, tag, tool, canvas_db::default_shard_id(pool).await?).await?;
+    }
     let mut link = match spec.assignment {
         Some(a) => rows::assignment_resource_link(pool, a.assignment_id).await?,
         None => spec.resource_link,
     };
-    // `@assignment.migrate_to_1_3_if_needed!(@tool)`: `update_line_items`
-    // with the tag's opaque id as the primary link's `lti_1_1_id`
-    let migrate = match spec.assignment {
-        // a module item's `tag.migrate_to_1_3_if_needed!`: its 1.3 link
-        // gets the tag's opaque id (the caller checked the content is 1.3)
-        None => link.as_ref().filter(|l| l.lti_1_1_id.as_deref().is_none_or(str::is_empty)).map(|l| l.id),
-        Some(a) => {
-            let (active_items, any_links, primary) = rows::migration_state(pool, a.assignment_id).await?;
-            match (&primary, active_items) {
-                (Some((_, Some(id))), true) if !id.is_empty() => None,
-                _ if !active_items => return Err(Fallback("lti 1.3 launch creates a line item")),
-                (Some((id, _)), _) => Some(*id),
-                (None, _) if any_links => return Err(Fallback("lti 1.3 launch without a primary resource link")),
-                (None, _) => None,
-            }
-        }
-    };
-    if let Some(raw) = link.as_ref().and_then(|l| l.custom.as_deref()).filter(|c| !matches!(*c, "{}" | "null")) {
-        let map: Map<String, Value> = serde_json::from_str(raw).map_err(|_| Fallback("lti 1.3 launch resource link custom params"))?;
-        for (k, v) in map {
-            custom.insert(k, vars.expand(&v)?);
-        }
+    let migrate = link.as_ref().filter(|l| spec.assignment.is_none() && spec.tag_id.is_some()
+        && l.lti_1_1_id.as_deref().is_none_or(str::is_empty)).map(|l| l.id);
+    let resource_custom = link.as_ref().and_then(|l| l.custom.as_deref())
+        .map(serde_json::from_str::<Value>).transpose().map_err(api::raised::db_err)?.unwrap_or_default();
+    let inputs = super::variables::variable_inputs(settings, &[&resource_custom]);
+    let mut vars = super::variables::Vars13::load(ctx, params, shell, host, c, user_id, tool, &inputs, origin, spec.assignment.map(|a| a.assignment_id), spec.tag_id).await?;
+    if let Some(link) = &link {
+        vars.resource_link(link, spec.link_tag_title.as_deref().unwrap_or(&c.name));
     }
+    let mut custom = super::deep_linking::custom_claim(settings, spec.placement, &vars)?;
+    merge_resource_custom(&mut custom, &vars, &resource_custom)?;
     // `line_item_for_assignment`: `assignment_line_item?` is the first by created_at
     let (line_item, description) = match spec.assignment {
         Some(a) => (
@@ -359,35 +356,30 @@ pub(super) async fn context_login(
         ),
         None => (None, None),
     };
-    let root_ref = canvas_db::feature_flags::ContextRef::Account(c.root_account_id);
-    let file_assoc = page_flag_enabled(req, shell, root_ref, "file_association_access").await?;
-    let suppress = !in_course && page_flag_enabled(req, shell, root_ref, "lti_suppress_unresolved_variable_names_in_claims").await?;
+    let file_assoc = account_flag_enabled(ctx, c.root_account_id, "file_association_access").await?;
+    let suppress = !in_course && account_flag_enabled(ctx, c.root_account_id, "lti_suppress_unresolved_variable_names_in_claims").await?;
     let privacy =
-        privacy_claims_in(pool, tool, user_id, course_id, c.root_account_id, &shell.default_host, file_assoc, suppress).await?;
+        privacy_claims_in(pool, tool, user_id, course_id, c.root_account_id, host, file_assoc, suppress).await?;
     let jwt_key = crate::security_yml::jwt_encryption_key()?.to_string();
-    let enc_key = req.ctx.app.encryption_keys.current().clone();
+    let enc_key = ctx.app.encryption_keys.current().clone();
     let shard = canvas_db::default_shard_id(pool).await?;
     let target_link_uri = spec.target_link_uri.clone();
     let roles = all_roles_lti13(pool, user_id, course_id, c.account_id, c.root_account_id).await?;
     let root = db::find_account(pool, c.root_account_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    let eula = page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(tool.root_account_id), "lti_asset_processor").await?;
+    let eula = account_flag_enabled(ctx, tool.root_account_id, "lti_asset_processor").await?;
     let contexts = match course_id {
         Some(cid) => super::super::tool_finder::course_contexts(pool, cid, c.account_id).await?,
         None => super::super::tool_finder::account_contexts(pool, c.id).await?,
     };
     let assoc = super::super::tool_finder::associated_1_1_tool(pool, tool, &contexts, Some(&target_link_uri)).await?;
     // `tool.deployment_id`: the tool's own context's opaque id
-    let tool_ctx = match (tool.context_type.as_deref(), tool.context_id) {
-        (Some(kind), Some(id)) if kind == c.kind && id == c.id => None,
-        (Some("Account"), Some(id)) => Some(db::find_account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?),
-        _ => return Err(Fallback("lti 1.3 launch tool context")),
-    };
+    let installation = super::eula::Installation::load(pool, tool, c.kind, c.id).await?;
     let (lti_id, user_ctx_id) = db::user_lti_ids(pool, user_id).await?;
     let past_sub = db::find_past_lti_user_id(pool, user_id, c.kind, c.id).await?;
     let past_hint = db::find_past_lti_id(pool, user_id, c.kind, c.id).await?;
 
     // writes from here on
-    let now_naive = req.ctx.clock.now_naive();
+    let now_naive = ctx.clock.now_naive();
     if let (Some(primary_id), Some(tag_id)) = (migrate, spec.tag_id) {
         let rl_1_1 = hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag_id), &enc_key);
         rows::set_lti_1_1_id(pool, primary_id, &rl_1_1, now_naive).await?;
@@ -396,18 +388,6 @@ pub(super) async fn context_login(
             l.lti_1_1_id = Some(rl_1_1);
         }
     }
-    let ctx_opaque_id = context_opaque_id(req, c, shard).await?;
-    let tool_ctx_opaque_id = match &tool_ctx {
-        None => ctx_opaque_id.clone(),
-        Some(a) => match &a.lti_context_id {
-            Some(id) => id.clone(),
-            None => {
-                let id = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + a.id), &enc_key);
-                db::set_account_lti_context_id(pool, a.id, &id, now_naive).await?;
-                id
-            }
-        },
-    };
     // `Lti::V1p1::Asset.opaque_identifier_for(user)`, saved if unset
     let user_opaque = match user_ctx_id.clone() {
         Some(id) => id,
@@ -417,10 +397,10 @@ pub(super) async fn context_login(
             id
         }
     };
-    let now = req.ctx.clock.now().timestamp();
+    let now = ctx.clock.now().timestamp();
     let dk_global = (shard * IDS_PER_SHARD + dk_id).to_string();
-    let deployment_id: String = format!("{}:{tool_ctx_opaque_id}", tool.id).chars().take(255).collect();
-    let host = &shell.default_host;
+    let deployment_id = installation.deployment_id(ctx, tool.id, shard, &ctx_opaque_id).await?;
+    super::eula::validate_message(&iss, &target_link_uri)?;
     let launch_rl_id = link.as_ref().map(|l| l.resource_link_uuid.clone()).unwrap_or_else(|| ctx_opaque_id.clone());
     let lti_1_1_id = link.as_ref().and_then(|l| l.lti_1_1_id.clone()).filter(|s| !s.is_empty());
     let migrated_rl = lti_1_1_id.as_ref().filter(|id| **id != launch_rl_id).cloned();
@@ -454,15 +434,7 @@ pub(super) async fn context_login(
     for (k, v) in privacy {
         p.insert(k, v);
     }
-    let mut context_claim = Map::new();
-    context_claim.insert("id".into(), json!(ctx_opaque_id));
-    if in_course {
-        context_claim.insert("label".into(), json!(c.label));
-    }
-    context_claim.insert("title".into(), json!(c.name));
-    let ctx_type = if in_course { "http://purl.imsglobal.org/vocab/lis/v2/course#CourseOffering" } else { "Account" };
-    context_claim.insert("type".into(), json!([ctx_type]));
-    p.insert(format!("{CLAIM}context"), Value::Object(context_claim));
+    p.insert(format!("{CLAIM}context"), c.claim(&ctx_opaque_id));
     p.insert(
         format!("{CLAIM}tool_platform"),
         json!({ "guid": root.lti_guid, "name": root.name, "version": "cloud", "product_family_code": "canvas" }),
@@ -479,7 +451,7 @@ pub(super) async fn context_login(
     lp.insert("locale".into(), json!("en"));
     p.insert(format!("{CLAIM}launch_presentation"), Value::Object(lp));
     if services.pns {
-        let (k, v) = notice_service_claim(&shell.default_host, tool.id);
+        let (k, v) = notice_service_claim(host, tool.id);
         p.insert(k, v);
     }
     p.insert("locale".into(), json!("en"));
@@ -509,6 +481,12 @@ pub(super) async fn context_login(
             }),
         );
     }
+    if let Some(student) = spec.student {
+        p.insert("https://www.instructure.com/lti_student_id".into(), json!(student.global_id.to_string()));
+        if let Some(lti_id) = student.lti_id.as_deref().filter(|v| !v.trim().is_empty()) {
+            p.insert("https://www.instructure.com/student_context".into(), json!({"id": lti_id}));
+        }
+    }
     p.insert("https://www.instructure.com/placement".into(), json!(spec.placement));
     let cached = json!({
         "post_payload": Value::Object(p),
@@ -519,20 +497,9 @@ pub(super) async fn context_login(
     });
 
     let verifier = random_hex(64);
-    let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(req.ctx.app.test_mode))?;
-    redis.setex(&format!("{}:{ID_TOKEN_PREFIX}{verifier}", c.kind), CACHE_TTL, &cached.to_string()).map_err(|err| err.raised(req.ctx.app.test_mode))?;
-    let hint = sign_jwt_hs256(
-        &json!({
-            "verifier": verifier,
-            "canvas_domain": host,
-            "context_type": c.kind,
-            "context_id": shard * IDS_PER_SHARD + c.id,
-            "canvas_locale": "en",
-            "include_storage_target": true,
-            "exp": now + HINT_LIFESPAN,
-        }),
-        &jwt_key,
-    );
+    let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(ctx.app.test_mode))?;
+    redis.setex(&format!("{}:{ID_TOKEN_PREFIX}{verifier}", c.kind), CACHE_TTL, &cached.to_string()).map_err(|err| err.raised(ctx.app.test_mode))?;
+    let hint = message_hint(&verifier, host, c.kind, shard * IDS_PER_SHARD + c.id, spec.parent_frame_context, now, &jwt_key);
     let login_hint = past_hint.unwrap_or_else(|| user_opaque.clone());
     let params = vec![
         ("iss".into(), iss),
@@ -546,4 +513,74 @@ pub(super) async fn context_login(
         ("lti_storage_target".into(), "post_message_forwarding".into()),
     ];
     Ok(LoginForm { action: login_url, params })
+}
+
+
+/// ResourceLinkRequest#custom_parameters and the report review adapter
+/// merge resource settings after the tool and placement custom fields.
+pub(super) fn merge_resource_custom(
+    custom: &mut Map<String, Value>,
+    vars: &super::variables::Vars13,
+    raw: &Value,
+) -> Result<(), Fallback> {
+    match raw {
+        Value::Null | Value::Bool(false) => {}
+        Value::Object(m) => {
+            for (k, v) in m {
+                custom.insert(k.clone(), vars.expand(v)?);
+            }
+        }
+        other => return Err(Fallback::raised("TypeError", format!("no implicit conversion of {} into Hash",
+            super::super::schema::receiver(other).trim_start_matches("an instance of ")))),
+    }
+    Ok(())
+}
+
+/// The primary link needs the tag's opaque id on both HTML and sessionless launches.
+pub(super) async fn assignment_migration(
+    ctx: &crate::ctx::Ctx,
+    assignment_id: i64,
+    tag_id: i64,
+    tool: &ExternalToolRow,
+    shard: i64,
+) -> Result<(), Fallback> {
+    let Some(key) = tool.developer_key_id else { return Ok(()) };
+    let pool = ctx.app.db.default_pool();
+    let (active, links, primary) = rows::migration_state(pool, assignment_id).await?;
+    if active && primary.as_ref().is_some_and(|(_, id)| id.as_deref().is_some_and(|id| !id.is_empty())) {
+        return Ok(());
+    }
+    let now = ctx.clock.now_naive();
+    let code = hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag_id), ctx.app.encryption_keys.current());
+    if !active {
+        canvas_db::lti_gates_rows::couple_launch_item(pool, assignment_id, tool.id, shard * IDS_PER_SHARD + key, &code, now).await?;
+    }
+    if let Some((id, _)) = primary {
+        rows::set_lti_1_1_id(pool, id, &code, now).await?;
+    } else if links && (active || rows::migration_state(pool, assignment_id).await?.2.is_none()) {
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError", message: "undefined method 'update!' for nil".into(),
+        }));
+    }
+    Ok(())
+}
+
+/// `LtiAdvantageAdapter#cache_payload` omits nil parent frames.
+pub(super) fn message_hint(
+    verifier: &str, host: &str, kind: &str, context_id: i64,
+    parent: Option<Value>, now: i64, key: &str,
+) -> String {
+    let mut payload = json!({
+        "verifier": verifier,
+        "canvas_domain": host,
+        "context_type": kind,
+        "context_id": context_id,
+        "canvas_locale": "en",
+        "include_storage_target": true,
+        "exp": now + HINT_LIFESPAN,
+    });
+    if let Some(parent) = parent.filter(|v| !v.is_null()) {
+        payload["parent_frame_context"] = parent;
+    }
+    sign_jwt_hs256(&payload, key)
 }

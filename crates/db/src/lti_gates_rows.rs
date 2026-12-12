@@ -94,6 +94,23 @@ pub async fn course_link(
         .await
 }
 
+/// An HTML launch looks only in its own context, excluding assignment links.
+pub async fn launch_link(
+    pool: &PgPool,
+    kind: &str,
+    id: i64,
+    by_resource_id: bool,
+    uuid: &str,
+) -> Result<Option<ResourceLinkRow>, sqlx::Error> {
+    let column = if by_resource_id { "resource_link_uuid" } else { "lookup_uuid" };
+    let sql = format!(
+        "SELECT {LINK_COLS} FROM public.lti_resource_links l
+         WHERE l.context_type = $1 AND l.context_id = $2 AND l.workflow_state = 'active'
+           AND l.{column} = $3::uuid LIMIT 1"
+    );
+    sqlx::query_as(&sql).bind(kind).bind(id).bind(uuid).fetch_optional(pool).await
+}
+
 /// `link_id_to_module_item_id`: `[associated_asset_id, id]` of the course's
 /// module item tags on resource links, in `position, id` order.
 pub async fn link_module_items(pool: &PgPool, course_id: i64, include_deleted: bool) -> Result<Vec<(i64, i64)>, sqlx::Error> {
@@ -209,22 +226,34 @@ pub async fn update_link(
     Ok(())
 }
 
-/// `Canvas::SoftDeletable#destroy`: `workflow_state = 'deleted'`.
+/// ResourceLink#destroy! runs dependent destroys on line items and their
+/// results. SoftDeletable skips already deleted parents and their children.
+/// Results disable record_timestamps.
 pub async fn delete_link(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE public.lti_results r SET workflow_state = 'deleted'
+         FROM public.lti_line_items i
+         WHERE i.lti_resource_link_id = $1 AND i.workflow_state <> 'deleted'
+           AND r.lti_line_item_id = i.id AND r.workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE public.lti_line_items SET workflow_state = 'deleted', updated_at = $2
+         WHERE lti_resource_link_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("UPDATE public.lti_resource_links SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
         .bind(id)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
-}
-
-/// `line_items.any?` (every state: `dependent: :destroy` visits them all).
-pub async fn link_has_line_items(pool: &PgPool, link_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.lti_line_items WHERE lti_resource_link_id = $1)")
-        .bind(link_id)
-        .fetch_one(pool)
-        .await
+    tx.commit().await
 }
 
 /// An `lti_registrations` row's columns the ported actions read.
@@ -1032,6 +1061,463 @@ pub async fn site_admin_bindings_for_list(pool: &PgPool, site_admin: i64, ids: &
     )
     .bind(site_admin)
     .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// CanvasErrors.capture with a message and comments, without an exception.
+pub async fn capture_invalid_parent(
+    pool: &PgPool, email: &str, message: &str, comments: &str, data: &str, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.error_reports (backtrace, message, comments, created_at, updated_at, email, data, category)
+         VALUES ('', $1, $2, $3, $3, $4, $5, 'invalid_parent_frame_context')",
+    )
+    .bind(message)
+    .bind(comments)
+    .bind(now)
+    .bind(email)
+    .bind(data)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Lti::MessageAuthenticator uses the first installation for the consumer
+/// key, including older installations. This is distinct from LtiApi's
+/// root-account-scoped active tool lookup.
+pub async fn message_secret(pool: &PgPool, consumer_key: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT shared_secret FROM public.context_external_tools WHERE consumer_key = $1 ORDER BY id LIMIT 1",
+    )
+    .bind(consumer_key)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The version an LTI asset refers to, or the latest version of the most
+/// recent post with the given attachment in the submitter's discussion.
+pub async fn discussion_claim_version(
+    pool: &PgPool, version: Option<i64>, submission: i64, attachment: Option<i64>,
+) -> Result<Option<(i64, Option<i64>)>, sqlx::Error> {
+    if let Some(version) = version {
+        return sqlx::query_as(
+            "SELECT v.id, e.attachment_id FROM public.discussion_entry_versions v
+             JOIN public.discussion_entries e ON e.id = v.discussion_entry_id WHERE v.id = $1",
+        )
+        .bind(version)
+        .fetch_optional(pool)
+        .await;
+    }
+    sqlx::query_as(
+        "SELECT v.id, e.attachment_id FROM (
+           SELECT de.id, de.attachment_id FROM public.submissions s
+           JOIN public.discussion_topics t ON t.assignment_id = s.assignment_id
+           JOIN public.discussion_entries de ON de.discussion_topic_id = t.id AND de.user_id = s.user_id
+           WHERE s.id = $1 AND de.attachment_id = $2 ORDER BY de.id DESC LIMIT 1
+         ) e JOIN public.discussion_entry_versions v ON v.discussion_entry_id = e.id
+         ORDER BY v.version DESC LIMIT 1",
+    )
+    .bind(submission)
+    .bind(attachment)
+    .fetch_optional(pool)
+    .await
+}
+
+/// AbstractAssignment#update_line_items only creates the coupled item
+/// when *no* line items exist, including soft-deleted ones. Serialize
+/// concurrent first launches on the assignment, then recheck that condition.
+pub async fn couple_launch_item(
+    pool: &PgPool,
+    assignment: i64,
+    tool: i64,
+    client: i64,
+    legacy: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM public.assignments WHERE id = $1 FOR UPDATE")
+        .bind(assignment)
+        .fetch_one(&mut *tx)
+        .await?;
+    insert_coupled_item(&mut tx, assignment, tool, client, Some(legacy), None, None, None, now).await?;
+    tx.commit().await
+}
+
+/// The primary assignment resource link, coupled line item, and prior scores.
+pub async fn insert_coupled_item(
+    tx: &mut sqlx::PgConnection,
+    assignment: i64,
+    tool: i64,
+    client: i64,
+    legacy: Option<&str>,
+    custom: Option<&str>,
+    resource_id: Option<&str>,
+    tag: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let line: Option<i64> = sqlx::query_scalar(
+        "WITH link AS (
+           INSERT INTO public.lti_resource_links
+             (context_type, context_id, context_external_tool_id, root_account_id, lookup_uuid,
+              resource_link_uuid, lti_1_1_id, custom, workflow_state, created_at, updated_at)
+           SELECT 'Assignment', a.id, $2, a.root_account_id, gen_random_uuid(),
+                  COALESCE(a.lti_context_id::uuid, gen_random_uuid()), $3, $6::jsonb, 'active', $4, $4
+           FROM public.assignments a WHERE a.id = $1 AND NOT EXISTS
+             (SELECT 1 FROM public.lti_line_items WHERE assignment_id = a.id)
+           RETURNING id
+         )
+         INSERT INTO public.lti_line_items
+           (assignment_id, lti_resource_link_id, root_account_id, client_id, label, score_maximum,
+            start_date_time, end_date_time, resource_id, tag, coupled, workflow_state, created_at, updated_at)
+         SELECT a.id, link.id, a.root_account_id, $5, a.title, a.points_possible, a.unlock_at,
+                a.due_at, $7, $8, true, 'active', $4, $4
+         FROM public.assignments a CROSS JOIN link WHERE a.id = $1 RETURNING id",
+    )
+    .bind(assignment)
+    .bind(tool)
+    .bind(legacy)
+    .bind(now)
+    .bind(client)
+    .bind(custom)
+    .bind(resource_id)
+    .bind(tag)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(line) = line {
+        sqlx::query(
+            "INSERT INTO public.lti_results
+               (lti_line_item_id, user_id, submission_id, root_account_id, result_score,
+                result_maximum, extensions, workflow_state, created_at, updated_at)
+             SELECT $1, s.user_id, s.id, a.root_account_id, s.score, COALESCE(a.points_possible, 0),
+                    jsonb_build_object('https://canvas.instructure.com/lti/submission',
+                      jsonb_build_object('submitted_at', to_char(s.submitted_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))),
+                    'active', $3, s.graded_at
+             FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+             WHERE a.id = $2 AND s.score IS NOT NULL ORDER BY s.id",
+        )
+        .bind(line)
+        .bind(assignment)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// ContentTag#migrate_to_1_3_if_needed! attaches a course-owned resource
+/// link to a legacy external tool module item.
+pub async fn migrate_module_launch(
+    pool: &PgPool,
+    tag: i64,
+    tool: i64,
+    legacy: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH link AS (
+           INSERT INTO public.lti_resource_links
+             (context_type, context_id, context_external_tool_id, root_account_id, lookup_uuid,
+              resource_link_uuid, lti_1_1_id, url, workflow_state, created_at, updated_at)
+           SELECT 'Course', t.context_id, e.id, e.root_account_id, gen_random_uuid(),
+                  gen_random_uuid(), $3, t.url, 'active', $4, $4
+           FROM public.content_tags t JOIN public.context_external_tools e ON e.id = $2
+           WHERE t.id = $1 AND t.content_type = 'ContextExternalTool' AND t.context_module_id IS NOT NULL
+           RETURNING id
+         )
+         , saved AS (UPDATE public.content_tags SET associated_asset_type = 'Lti::ResourceLink',
+           associated_asset_id = link.id, content_id = $2, updated_at = $4 FROM link WHERE content_tags.id = $1
+           RETURNING context_module_id)
+         UPDATE public.context_modules SET updated_at = $4 WHERE id IN (SELECT context_module_id FROM saved)",
+    )
+    .bind(tag)
+    .bind(tool)
+    .bind(legacy)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The export selection is a set of IDs from the context's association,
+/// not a listing of published or non-deleted content.
+pub async fn export_items(
+    pool: &PgPool,
+    course: i64,
+    kind: &str,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    let sql = match kind {
+        "assignments" => "SELECT id, title FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND id = ANY($2)",
+        "discussion_topics" => "SELECT id, title FROM public.discussion_topics WHERE context_type = 'Course' AND context_id = $1 AND id = ANY($2)",
+        "modules" => "SELECT id, name FROM public.context_modules WHERE context_type = 'Course' AND context_id = $1 AND id = ANY($2)",
+        "module_items" => "SELECT id, title FROM public.content_tags WHERE context_type = 'Course' AND context_id = $1 AND tag_type = 'context_module' AND id = ANY($2)",
+        "pages" => "SELECT id, title FROM public.wiki_pages WHERE context_type = 'Course' AND context_id = $1 AND id = ANY($2)",
+        "quizzes" => "SELECT id, title FROM public.quizzes WHERE context_type = 'Course' AND context_id = $1 AND id = ANY($2)",
+        _ => return Ok(Vec::new()),
+    };
+    sqlx::query_as(sql).bind(course).bind(ids).fetch_all(pool).await
+}
+
+/// ContextModule#add_item creates and attaches the LTI link in the same save.
+pub async fn link_deep_item(
+    conn: &mut sqlx::PgConnection,
+    tag: i64,
+    custom: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH link AS (
+           INSERT INTO public.lti_resource_links
+             (context_type, context_id, context_external_tool_id, root_account_id,
+              lookup_uuid, resource_link_uuid, custom, url, workflow_state, created_at, updated_at)
+           SELECT 'Course', t.context_id, t.content_id, t.root_account_id,
+                  gen_random_uuid(), gen_random_uuid(), $2::jsonb, t.url, 'active', $3, $3
+           FROM public.content_tags t WHERE t.id = $1 RETURNING id
+         )
+         UPDATE public.content_tags SET associated_asset_type = 'Lti::ResourceLink',
+           associated_asset_id = link.id FROM link WHERE content_tags.id = $1",
+    )
+    .bind(tag)
+    .bind(custom)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Context and enrollment data shared by custom fields on 1.1 and 1.3 launches.
+#[derive(FromRow)]
+pub struct Substitutions {
+    pub account_uuid: Option<String>,
+    pub root_uuid: Option<String>,
+    pub account_name: String,
+    pub account_sis: Option<String>,
+    pub root_sis: Option<String>,
+    pub account_settings: Option<String>,
+    pub course_uuid: Option<String>,
+    pub course_sis: Option<String>,
+    pub course_code: Option<String>,
+    pub integration: Option<String>,
+    pub course_settings: Option<String>,
+    pub workflow: Option<String>,
+    pub start_at: Option<NaiveDateTime>,
+    pub conclude_at: Option<NaiveDateTime>,
+    pub passback: Option<String>,
+    pub term_id: Option<i64>,
+    pub term_name: Option<String>,
+    pub term_start: Option<NaiveDateTime>,
+    pub term_end: Option<NaiveDateTime>,
+    pub user_uuid: Option<String>,
+    pub short_name: Option<String>,
+    pub pronouns: Option<String>,
+    pub preferences: Option<String>,
+    pub login: Option<String>,
+    pub sis_user: Option<String>,
+    pub sis_integration: Option<String>,
+    pub sis_email: Option<String>,
+    pub sections: Vec<i64>,
+    pub section_sis: Vec<String>,
+    pub section_names: Vec<String>,
+    pub restricted: bool,
+    pub roles: Vec<String>,
+    pub prior_courses: Vec<i64>,
+    pub prior_contexts: Vec<String>,
+    pub groups: Vec<i64>,
+}
+
+pub async fn substitutions(
+    pool: &PgPool,
+    root: i64,
+    account: i64,
+    course: Option<i64>,
+    user: i64,
+    pseudonym: Option<i64>,
+) -> Result<Substitutions, sqlx::Error> {
+    sqlx::query_as(
+        "WITH enrolled AS (
+           SELECT e.*, s.name AS section_name, s.sis_source_id AS section_sis
+           FROM public.enrollments e JOIN public.course_sections s ON s.id = e.course_section_id
+           WHERE e.course_id = $3 AND e.user_id = $4
+             AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+         ), prior AS (
+           SELECT id, lti_context_id FROM public.courses WHERE id IN
+             (SELECT source_course_id FROM public.content_migrations
+              WHERE context_id = $3 AND workflow_state = 'imported')
+         )
+         SELECT a.uuid AS account_uuid, r.uuid AS root_uuid, a.name AS account_name,
+           a.sis_source_id AS account_sis, r.sis_source_id AS root_sis, a.settings AS account_settings,
+           c.uuid AS course_uuid, c.sis_source_id AS course_sis, c.course_code,
+           c.integration_id AS integration, c.settings AS course_settings, c.workflow_state AS workflow,
+           c.start_at, c.conclude_at, c.grade_passback_setting::text AS passback,
+           t.id AS term_id, t.name AS term_name, t.start_at AS term_start, t.end_at AS term_end,
+           u.uuid AS user_uuid, u.short_name, u.pronouns, u.preferences,
+           p.unique_id AS login, p.sis_user_id AS sis_user, p.integration_id AS sis_integration,
+           ch.path AS sis_email,
+           ARRAY(SELECT DISTINCT course_section_id FROM enrolled ORDER BY 1) AS sections,
+           ARRAY(SELECT DISTINCT section_sis FROM enrolled WHERE section_sis IS NOT NULL ORDER BY 1) AS section_sis,
+           ARRAY(SELECT section_name FROM enrolled WHERE section_name IS NOT NULL AND workflow_state = 'active'
+                 ORDER BY course_section_id) AS section_names,
+           COALESCE((SELECT bool_and(limit_privileges_to_course_section) FROM enrolled), false) AS restricted,
+           ARRAY(SELECT COALESCE(ro.name,e.type) FROM enrolled e LEFT JOIN public.roles ro ON ro.id=e.role_id ORDER BY e.id) AS roles,
+           ARRAY(SELECT id FROM prior ORDER BY id) AS prior_courses,
+           ARRAY(SELECT lti_context_id FROM prior WHERE lti_context_id IS NOT NULL ORDER BY id) AS prior_contexts,
+           ARRAY(SELECT id FROM public.groups WHERE context_type = 'Course' AND context_id = $3 AND workflow_state = 'available' ORDER BY id) AS groups
+         FROM public.accounts a JOIN public.accounts r ON r.id = $1
+         LEFT JOIN public.courses c ON c.id = $3
+         LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         LEFT JOIN public.users u ON u.id = $4
+         LEFT JOIN public.pseudonyms p ON p.id = $5 AND p.user_id = $4
+         LEFT JOIN public.communication_channels ch ON ch.id = p.sis_communication_channel_id
+         WHERE a.id = $2",
+    )
+    .bind(root)
+    .bind(account)
+    .bind(course)
+    .bind(user)
+    .bind(pseudonym)
+    .fetch_one(pool)
+    .await
+}
+
+#[derive(FromRow)]
+pub struct AssignmentVariables {
+    pub settings: Option<String>,
+    pub submission_types: Option<String>,
+    pub allowed_extensions: Option<String>,
+    pub due_dates: Vec<Option<NaiveDateTime>>,
+    pub user_due: Option<NaiveDateTime>,
+    pub group_id: Option<i64>,
+    pub group_name: Option<String>,
+    pub id: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub points_possible: Option<f64>,
+    pub lti_context_id: Option<String>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub due_at: Option<NaiveDateTime>,
+    pub published: bool,
+    pub hide_in_gradebook: bool,
+    pub omit_from_final_grade: bool,
+    pub anonymous_grading: bool,
+    pub allowed_attempts: Option<i32>,
+    pub attempt: Option<i32>,
+    pub resource_link_id: Option<String>,
+}
+
+/// Only pass the assignment selected and authorized by the launch adapter.
+pub async fn assignment_variables(pool: &PgPool, id: i64, user: i64) -> Result<AssignmentVariables, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.title, a.description, a.points_possible, a.lti_context_id,
+           a.settings::text AS settings, a.submission_types, a.allowed_extensions,
+           ARRAY(SELECT s.cached_due_date FROM public.submissions s WHERE s.assignment_id=a.id ORDER BY s.id) AS due_dates,
+           (SELECT s.cached_due_date FROM public.submissions s WHERE s.assignment_id=a.id AND s.user_id=$2 LIMIT 1) AS user_due,
+           g.id AS group_id, g.name AS group_name,
+           a.unlock_at, a.lock_at, a.due_at, a.workflow_state = 'published' AS published,
+           a.hide_in_gradebook, a.omit_from_final_grade, a.anonymous_grading, a.allowed_attempts,
+           (SELECT s.attempt FROM public.submissions s WHERE s.assignment_id=a.id AND s.user_id=$2 LIMIT 1) AS attempt,
+           (SELECT l.resource_link_uuid::text FROM public.lti_line_items li JOIN public.lti_resource_links l
+              ON l.id=li.lti_resource_link_id WHERE li.assignment_id=a.id ORDER BY li.created_at LIMIT 1) AS resource_link_id
+         FROM public.assignments a
+         LEFT JOIN LATERAL (
+            SELECT gr.id, gr.name FROM public.groups gr
+            JOIN public.group_memberships gm ON gm.group_id=gr.id AND gm.workflow_state='accepted'
+            WHERE gr.group_category_id=a.group_category_id AND gm.user_id=$2 ORDER BY gr.id LIMIT 1
+         ) g ON true
+         WHERE a.id=$1",
+    )
+    .bind(id)
+    .bind(user)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_id_history(pool: &PgPool, user: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT user_lti_context_id FROM public.user_past_lti_ids
+         WHERE user_id = $1 AND coalesce(user_lti_context_id,'') <> '' ORDER BY id",
+    )
+    .bind(user)
+    .fetch_all(pool)
+    .await
+}
+
+/// Follow course imports transitively, visiting each migration once even
+/// for courses copied back into their origin.
+pub async fn prior_contexts(pool: &PgPool, course_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE prior AS (
+           SELECT source_course_id, created_at FROM public.content_migrations
+           WHERE context_id=$1 AND workflow_state='imported' AND source_course_id IS NOT NULL
+           UNION
+           SELECT m.source_course_id, m.created_at FROM public.content_migrations m
+           JOIN prior p ON p.source_course_id=m.context_id
+           WHERE m.workflow_state='imported' AND m.source_course_id IS NOT NULL
+         )
+         SELECT c.lti_context_id FROM prior p JOIN public.courses c ON c.id=p.source_course_id
+         WHERE c.lti_context_id IS NOT NULL GROUP BY c.lti_context_id ORDER BY max(p.created_at) DESC LIMIT 1000",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn available_assignment_groups(pool: &PgPool, course: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name FROM public.assignment_groups
+         WHERE context_type='Course' AND context_id=$1 AND workflow_state<>'deleted'
+         ORDER BY position, id",
+    )
+    .bind(course)
+    .fetch_all(pool)
+    .await
+}
+
+/// The starting accounts are subaccounts in this root where the user
+/// is an admin. Root-level memberships have a NULL root_account_id.
+pub async fn administered_accounts(pool: &PgPool, root: i64, user: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE adminable AS (
+           SELECT a.id FROM public.accounts a JOIN public.account_users au ON au.account_id = a.id
+           WHERE au.user_id=$2 AND au.workflow_state='active' AND a.root_account_id=$1
+           UNION
+           SELECT a.id FROM public.accounts a JOIN adminable ON adminable.id=a.parent_account_id
+         ) SELECT a.id FROM public.accounts a JOIN adminable ON adminable.id=a.id WHERE a.workflow_state<>'deleted'",
+    )
+    .bind(root)
+    .bind(user)
+    .fetch_all(pool)
+    .await
+}
+
+
+/// Lti::ImportHistory.recursive_import_history, in breadth-first order.
+pub async fn activity_history(pool: &PgPool, target: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE history AS (
+           SELECT id, source_lti_id, created_at FROM public.lti_import_histories WHERE target_lti_id=$1
+           UNION ALL
+           SELECT i.id, i.source_lti_id, i.created_at FROM public.lti_import_histories i
+           JOIN history h ON h.source_lti_id=i.target_lti_id
+         ) SEARCH BREADTH FIRST BY id SET ordercol CYCLE id SET is_cycle USING path
+         SELECT source_lti_id FROM history WHERE NOT is_cycle
+         ORDER BY ordercol, source_lti_id, created_at DESC LIMIT 1001",
+    )
+    .bind(target)
+    .fetch_all(pool)
+    .await
+}
+
+
+pub async fn user_course_groups(pool: &PgPool, cid: i64, user: i64) -> Result<Vec<(i64,Option<String>)>,sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.id, g.lti_context_id FROM public.groups g JOIN public.group_memberships gm ON gm.group_id=g.id
+         WHERE g.context_type='Course' AND g.context_id=$1 AND g.workflow_state='available'
+           AND gm.user_id=$2 AND gm.workflow_state='accepted' ORDER BY g.id",
+    )
+    .bind(cid)
+    .bind(user)
     .fetch_all(pool)
     .await
 }

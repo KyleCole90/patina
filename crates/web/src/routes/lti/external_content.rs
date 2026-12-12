@@ -8,7 +8,7 @@
 //! into one content item, `external_tool_redirect` hands back `params`.
 
 use axum::extract::{Path, Request, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -96,20 +96,15 @@ pub async fn success_id(State(app): State<AppState>, Path((service, id)): Path<(
 async fn serve(app: AppState, req: Request, ctx: Ctx, cid: Option<String>, service: String, id: Option<String>) -> Response {
     // `protect_from_forgery except: [:selection_test, :success]`
     let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
-    page::serve_csrf_exempt(app, req, move |r| success_page(r, ctx, cid, service, id, activity)).await
+    let parts = super::authorize::capture_parts(&req);
+    page::serve_csrf_exempt(app, req, move |r| success_page(r, ctx, cid, service, id, activity, parts)).await
 }
 
 /// `params[key].present? && params[key].to_s`: the value, or `false`.
 fn param_if_set(r: &Req, key: &str) -> Value {
-    match r.params.get(key) {
-        Some(v) if !v.trim().is_empty() => json!(v),
-        _ => {
-            if r.params.value(key).is_some_and(|v| v.text().is_none() && !matches!(v, crate::api::Param::Null)) {
-                // a list or hash param: `.to_s` of a Ruby structure
-                return Value::Null;
-            }
-            Value::Bool(false)
-        }
+    match r.params.value(key) {
+        Some(v) if !v.blank() => Value::String(v.ruby_to_s()),
+        _ => Value::Bool(false),
     }
 }
 
@@ -120,19 +115,8 @@ async fn success_page(
     service: String,
     id: Option<String>,
     activity: Option<crate::activity::ActivitySlot>,
+    parts: axum::http::request::Parts,
 ) -> Result<Response, Fallback> {
-    for k in ["lti_message_type", "data"] {
-        if r.params.has(k) {
-            return Err(Fallback("external_content#success LTI message or data"));
-        }
-    }
-    let parent_origin = super::authorize::resolve_parent_frame_origin(&r.ctx, r.params.get("parent_frame_context")).await?;
-    // a structured value in a param the action reads as a string
-    for k in ["return_type", "embed_type", "url", "text", "title", "endpoint", "oembed_token", "lti_msg", "lti_log", "lti_errormsg", "lti_errorlog"] {
-        if r.params.value(k).is_some_and(|v| v.text().is_none()) {
-            return Err(Fallback("external_content#success structured param"));
-        }
-    }
     // `params`: the request's, then the path's; keys the action sets later
     // come after both
     let mut params = r.params.tree_json();
@@ -170,13 +154,20 @@ async fn success_page(
     }
     let retrieved: Value;
     if return_type.as_deref() == Some("oembed") {
-        env.insert("oembed".into(), json!({ "endpoint": get("endpoint"), "url": get("url") }));
+        env.insert("oembed".into(), json!({ "endpoint": params.get("endpoint"), "url": params.get("url") }));
         oembed_token = get("oembed_token");
         retrieved = json!({});
     } else if service == "external_tool_dialog" {
         // `get_context`, which sets `@context_enrollment`
         layout = context_layout(&r, &shell, ctx, cid.as_deref()).await?;
-        retrieved = Value::Array(vec![resource_selection_item(&params, ctx, layout.as_ref())?]);
+        if let Some(l) = &layout {
+            crate::after_write::note_context(l.kind, l.id);
+        }
+        retrieved = if params.contains_key("lti_message_type") {
+            message_items(&r, ctx, layout.as_ref())?
+        } else {
+            Value::Array(vec![resource_selection_item(&r, &params, ctx, layout.as_ref())?])
+        };
     } else if service == "external_tool_redirect" {
         hide_message = true;
         let ok = matches!(return_type.as_deref(), Some("oembed" | "lti_launch_url" | "url" | "image_url" | "iframe" | "file"));
@@ -186,7 +177,7 @@ async fn success_page(
         let mut data = params.clone();
         if matches!(data.get("return_type").and_then(Value::as_str), Some("lti_launch_url")) {
             if let Some(url) = data.get("url").and_then(Value::as_str) {
-                let normalized = normalize_url(url)?;
+                let normalized = normalize_url(url);
                 data.insert("url".into(), normalized.map_or(Value::Null, Value::String));
             }
         }
@@ -195,27 +186,59 @@ async fn success_page(
         retrieved = json!({});
     }
 
-    if id.is_some() {
-        // `Lti::MessageAuthenticator#valid?` needs an OAuth signature
-        if r.params.has("oauth_signature") || r.params.has("oauth_consumer_key") {
-            return Err(Fallback("external_content#success signed message"));
+    let denied = match layout.as_ref() {
+        Some(l) => l.error_at(),
+        None => ErrorAt { no_context: true, login_no_store: true, ..ErrorAt::default() },
+    };
+    let mut pending_nonce = None;
+    if let Some(id) = id.as_deref() {
+        if let Some(raw) = r.params.get("jwt") {
+            // Message.generate parses the two extension maps before
+            // MessageAuthenticator verifies the signature.
+            let Ok((_, claims)) = super::crypto::decode_jwt_unverified(raw) else {
+                let mut res = axum::http::StatusCode::BAD_REQUEST.into_response();
+                res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/html"));
+                return Ok(res);
+            };
+            let message = claims.get("org.imsglobal.lti.message");
+            for key in ["custom", "ext"] {
+                let value = message.and_then(|m| m.get(key)).unwrap_or(&Value::Null);
+                if !value.is_object() && !value.is_array() {
+                    return Err(Fallback::raised("NoMethodError",
+                        format!("undefined method 'each' for {}", super::schema::receiver(value))));
+                }
+            }
         }
-        let at = match layout.as_ref() {
-            Some(l) => l.error_at(),
-            None => ErrorAt { no_context: true, login_no_store: true, ..ErrorAt::default() },
-        };
-        if !env.is_empty() {
-            return Err(Fallback("external_content#success refused after js_env"));
+        pending_nonce = signed_message(&r).await?;
+        if pending_nonce.is_none() {
+            if !env.is_empty() && r.ctx.login.is_some() && r.html_format {
+                let wrap = Box::new(move |mut page: Page| {
+                    page.env.extend(env);
+                    page.js_env_from_view = false;
+                    page
+                });
+                return crate::routes::groups_collab::pages::render_unauthorized_no_context_wrap(&r, &shell, &parts.headers, wrap).await;
+            }
+            return Err(Fallback::unauthorized_at(denied));
         }
-        return Err(Fallback::unauthorized_at(at));
+        let data = r.params.get("data").and_then(|v| super::crypto::decode_canvas_jwt(v, r.ctx.clock.now(), false).ok());
+        if !data.as_ref().is_some_and(|d| {
+            d.get("content_item_id").and_then(Value::as_str) == Some(id)
+                && d.get("oauth_consumer_key").and_then(Value::as_str) == r.params.get("oauth_consumer_key")
+        }) {
+            if let Some(nonce) = pending_nonce {
+                nonce.consume()?;
+            }
+            return Err(Fallback::unauthorized_at(denied));
+        }
     }
-
+    let mut frame = super::authorize::ParentFrame::default();
+    let parent_origin = super::authorize::resolve_parent_frame_origin(&mut frame, &r.ctx, r.params.get("parent_frame_context")).await?;
     let mut messages = Map::new();
     if let Some(ref o) = parent_origin {
         env.insert("DEEP_LINKING_POST_MESSAGE_ORIGIN".into(), json!(o));
     }
     for k in ["lti_msg", "lti_log", "lti_errormsg", "lti_errorlog"] {
-        // a structured value returned above, so this is a string or false
         let v = param_if_set(&r, k);
         if v != Value::Bool(false) {
             messages.insert(k.into(), v);
@@ -258,11 +281,18 @@ async fn success_page(
             p.extra_frame_ancestors.push(o.clone());
         }
     }
+    let signed = pending_nonce.is_some();
+    if let Some(nonce) = pending_nonce && !nonce.consume()? {
+        return Err(Fallback::unauthorized_at(denied));
+    }
     let p = match layout {
         Some(l) => l.wrap(p),
         None => p,
     };
-    page::render(&r, &shell, p).await
+    let response = page::render(&r, &shell, p).await;
+    let response = if signed { response.map_err(Fallback::after_write)? } else { response? };
+    frame.finish(&r.ctx, &parts).await?;
+    Ok(response)
 }
 
 /// `params.merge(path_parameters)`: Rails adds the route's parameters last.
@@ -281,10 +311,10 @@ fn add_path_params(data: &mut Map<String, Value>, ctx: Ctx, cid: Option<&str>, s
 /// `URI.parse(url).to_s`, for a URL that parses to itself. A URL with no
 /// scheme becomes `"http://"` (the action prefixes a nil `value`); a byte
 /// RFC 3986 allows nowhere raises `URI::InvalidURIError`, rescued to nil.
-fn normalize_url(url: &str) -> Result<Option<String>, Fallback> {
+fn normalize_url(url: &str) -> Option<String> {
     let plain = url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b));
     if !plain {
-        return Ok(None);
+        return None;
     }
     let scheme_end = url.find(':');
     let has_scheme = scheme_end.is_some_and(|i| {
@@ -295,11 +325,16 @@ fn normalize_url(url: &str) -> Result<Option<String>, Fallback> {
     if has_scheme {
         // `URI::MailTo` checks its parts; any other opaque URL prints as given
         if !url.contains("://") && url[..url.find(':').unwrap_or(0)].eq_ignore_ascii_case("mailto") {
-            return Err(Fallback("external_content#success opaque URL"));
+            let addresses = url[7..].split('?').next().unwrap_or_default();
+            if !addresses.is_empty() && addresses.split(',').any(|address| {
+                !address.split_once('@').is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty() && !domain.contains('@'))
+            }) {
+                return None;
+            }
         }
-        return Ok(Some(url.to_string()));
+        return Some(url.to_string());
     }
-    Ok(Some("http://".into()))
+    Some("http://".into())
 }
 
 /// `@context` and its layout for `external_tool_dialog` (`get_context`).
@@ -360,14 +395,33 @@ async fn context_layout(r: &Req, shell: &Shell, ctx: Ctx, cid: Option<&str>) -> 
             let a = page::AccountShell::load_any_root(r, shell, id, &[]).await?;
             ContextLayout { kind: "Account", id, wrap_fn: Box::new(move |p| a.page(p)) }
         }
-        Ctx::User | Ctx::None => return Err(Fallback("external_tool_dialog in a user context")),
+        Ctx::User => {
+            let me = r.ctx.login.as_ref().map(|l| l.user.id);
+            let id = crate::api::find::user_id(pool, r.ctx.domain_root_account.id, me, raw).await?.ok_or_else(not_found)?;
+            let user = canvas_db::lti_rows::find_active_user_by_id(pool, id).await?.ok_or_else(not_found)?;
+            let name = user.short_name.filter(|s| !s.is_empty()).or(user.name).unwrap_or_default();
+            let current = super::launches::user_context(r, shell, id);
+            let about = format!("{}/about/{id}", shell.base_url);
+            ContextLayout {
+                kind: "User", id,
+                wrap_fn: Box::new(move |p| Page {
+                    crumbs: vec![page::nav::Crumb::link(name, about)],
+                    user_current_context: current,
+                    context_asset: Some(format!("user_{id}")),
+                    context_features: Some([false, false]),
+                    context_in_env: true,
+                    ..p
+                }),
+            }
+        }
+        Ctx::None => return Ok(None),
     };
     Ok(Some(layout))
 }
 
 /// `Lti::ContentItemConverter.convert_resource_selection` of
 /// `params.permit(url text title return_type content_type height width)`.
-fn resource_selection_item(params: &Map<String, Value>, ctx: Ctx, layout: Option<&ContextLayout>) -> Result<Value, Fallback> {
+fn resource_selection_item(r: &Req, params: &Map<String, Value>, ctx: Ctx, layout: Option<&ContextLayout>) -> Result<Value, Fallback> {
     let s = |k: &str| params.get(k).and_then(Value::as_str);
     let rt = s("return_type");
     let image_mime = |url: Option<&str>| -> &'static str {
@@ -392,8 +446,7 @@ fn resource_selection_item(params: &Map<String, Value>, ctx: Ctx, layout: Option
         Some("image_url") => ("embed", Some(s("content_type").unwrap_or_else(|| image_mime(s("url")))), "ContentItem"),
         Some("file") => ("download", s("content_type"), "FileItem"),
         Some("rich_content") => ("embed", Some("text/html"), "ContentItem"),
-        Some("url" | "iframe") | None => (if rt == Some("iframe") { "iframe" } else { "window" }, Some("text/html"), "ContentItem"),
-        _ => return Err(Fallback("external_content#success return type")),
+        _ => (if rt == Some("iframe") { "iframe" } else { "window" }, Some("text/html"), "ContentItem"),
     };
     let mut item = Map::new();
     for k in ["text", "title", "url"] {
@@ -418,17 +471,152 @@ fn resource_selection_item(params: &Map<String, Value>, ctx: Ctx, layout: Option
         item.insert("@id".into(), json!(u));
     }
     if ty == "LtiLinkItem" {
-        // `named_context_url(@context, :retrieve_context_external_tools_path, url:)`
-        let (Some(l), Some(url)) = (layout, s("url")) else {
-            return Err(Fallback("external_content#success launch item without a url"));
-        };
-        let seg = match ctx {
-            Ctx::Course => "courses",
-            Ctx::Group => "groups",
-            Ctx::Account => "accounts",
-            _ => return Err(Fallback("external_content#success launch item context")),
-        };
-        item.insert("canvasURL".into(), json!(format!("/{seg}/{}/external_tools/retrieve?url={}", l.id, cgi_escape(url))));
+        let url = canvas_url(r, ctx, layout, s("url"), false)?;
+        item.insert("canvasURL".into(), json!(url));
     }
     Ok(Value::Object(item))
+}
+
+fn canvas_url(r: &Req, ctx: Ctx, layout: Option<&ContextLayout>, url: Option<&str>, borderless: bool) -> Result<String, Fallback> {
+    let mut query = Vec::new();
+    if borderless {
+        query.push("display=borderless".into());
+    }
+    let data = match (url, r.params.get("data")) {
+        (None, Some(raw)) => super::crypto::decode_canvas_jwt(raw, r.ctx.clock.now(), false).map_err(|e| {
+            let (class, message) = e.rails_category_and_message();
+            Fallback::raised(class, message.into())
+        })?,
+        _ => Map::new(),
+    };
+    if let Some(u) = url.or_else(|| data.get("default_launch_url").and_then(Value::as_str)) {
+        query.push(format!("url={}", cgi_escape(u)));
+    }
+    let Some(l) = layout else {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'url_context_class' for class NilClass".into()));
+    };
+    let segment = match ctx {
+        Ctx::Course => "courses",
+        Ctx::Group => "groups",
+        Ctx::Account => "accounts",
+        Ctx::User | Ctx::None => return Err(Fallback::raised("NoMethodError",
+            "undefined method 'retrieve_user_external_tools_path' for an instance of ExternalContentController".into())),
+    };
+    let mut path = format!("/{segment}/{}/external_tools/retrieve", l.id);
+    if !query.is_empty() {
+        path.push('?');
+        path.push_str(&query.join("&"));
+    }
+    Ok(path)
+}
+
+/// Message.generate receives request.POST. ContentItemContainer converts
+/// @graph to IMS models, preserving unknown fields ahead of known ones.
+fn message_items(r: &Req, ctx: Ctx, layout: Option<&ContextLayout>) -> Result<Value, Fallback> {
+    if r.params.get("lti_message_type") != Some("ContentItemSelection") {
+        return Err(Fallback::raised("NoMethodError",
+            "undefined method 'content_items' for an instance of IMS::LTI::Models::Messages::Message".into()));
+    }
+    let Some(raw) = r.params.get("content_items") else {
+        return Err(Fallback::nil_method("map"));
+    };
+    let container: Value = serde_json::from_str(raw)
+        .or_else(|_| serde_json::from_str(&super::crypto::oauth_unescape(raw)))
+        .map_err(|err| Fallback::raised("JSON::ParserError", err.to_string()))?;
+    let graph = container.get("@graph").and_then(Value::as_array).ok_or_else(|| Fallback::nil_method("map"))?;
+    let mut items = Vec::with_capacity(graph.len());
+    for node in graph {
+        let mut raw = node.as_object().cloned()
+            .ok_or_else(|| Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()))?;
+        let mut fields = Map::new();
+        let ty = raw.get("@type").and_then(Value::as_str).unwrap_or("ContentItem").to_string();
+        for k in ["text", "title", "url", "confirmUrl", "custom", "icon", "placementAdvice", "thumbnail"] {
+            if let Some(v) = raw.shift_remove(k).filter(|v| !v.is_null()) {
+                fields.insert(k.into(), v);
+            } else if k == "placementAdvice" {
+                fields.insert(k.into(), json!({"displayHeight":600,"displayWidth":800,"presentationDocumentTarget":"default"}));
+            }
+        }
+        raw.entry("@type").or_insert(json!(ty));
+        for k in ["mediaType", "@type", "@id", "copyAdvice", "expiresAt"] {
+            if let Some(v) = raw.shift_remove(k).filter(|v| !v.is_null()) {
+                fields.insert(k.into(), v);
+            }
+        }
+        if ty == "LtiLinkItem" {
+            let target = fields["placementAdvice"].get("presentationDocumentTarget").and_then(Value::as_str);
+            let url = canvas_url(r, ctx, layout, fields.get("url").and_then(Value::as_str), matches!(target, Some("iframe" | "window")))?;
+            fields.insert("canvasURL".into(), json!(url));
+        }
+        raw.extend(fields);
+        items.push(Value::Object(raw));
+    }
+    Ok(Value::Array(items))
+}
+
+struct SignedNonce {
+    key: String,
+    timestamp: i64,
+    now: i64,
+}
+
+impl SignedNonce {
+    fn consume(self) -> Result<bool, Fallback> {
+        super::ims_services::check_and_store_nonce_redis(&self.key, self.timestamp, 600, self.now)
+    }
+}
+
+/// IMS::LTI::Services::MessageAuthenticator signs the original URL and the
+/// supplied GET + POST parameters, before normalize_deprecated_data!.
+async fn signed_message(r: &Req) -> Result<Option<SignedNonce>, Fallback> {
+    use super::crypto;
+    let get = |key| r.params.get(key);
+    let (Some(key), Some(nonce), Some(ts)) = (get("oauth_consumer_key"), get("oauth_nonce"), get("oauth_timestamp")) else {
+        return Ok(None);
+    };
+    if get("lti_version").map(str::trim) != Some("LTI-1p0") {
+        return Ok(None);
+    }
+    let Some(secret) = canvas_db::lti_gates_rows::message_secret(r.ctx.app.db.default_pool(), key).await? else {
+        return Ok(None);
+    };
+    let original = format!("{}{}", r.base_url(), r.fullpath);
+    let Some((url, mut params)) = crypto::split_oauth_url(&original) else {
+        return Ok(None);
+    };
+    let signed_nonce = SignedNonce {
+        key: format!("lti_nonce__{key}_{nonce}"),
+        timestamp: crate::api::paginate::ruby_to_i(ts),
+        now: r.ctx.clock.now().timestamp(),
+    };
+    // IMS::LTI::Services::MessageAuthenticator#valid_jwt? verifies the
+    // signature and compares normalized audiences without the fragment.
+    if let Some(token) = get("jwt") {
+        let jwt = match crypto::verify_jwt_hmac(token, &secret) {
+            Ok(claims) => claims,
+            Err(crypto::JwtError::VerificationFailed) => return Ok(None),
+            Err(e) => {
+                let (class, msg) = e.rails_category_and_message();
+                return Err(Fallback::raised(class, msg.into()));
+            }
+        };
+        let audience = jwt.get("aud").and_then(Value::as_str).and_then(crypto::split_oauth_url);
+        return Ok((audience == Some((url, params))).then_some(signed_nonce));
+    }
+    let Some(signature) = get("oauth_signature") else { return Ok(None) };
+    if get("oauth_signature_method") != Some("HMAC-SHA1") {
+        return Ok(None);
+    }
+    for (k, value) in r.params.tree_json() {
+        let Value::String(v) = value else { return Ok(None) };
+        params.push((k, v));
+    }
+    if !r.params.has("oauth_version") {
+        params.push(("oauth_version".into(), "1.0".into()));
+    }
+    let (_, expected) = crypto::oauth_hmac_sha1_sign("POST", &url, &params, &secret, "");
+    if !crypto::constant_time_eq(expected.as_bytes(), signature.as_bytes()) {
+        return Ok(None);
+    }
+    Ok(Some(signed_nonce))
 }

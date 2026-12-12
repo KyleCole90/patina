@@ -24,14 +24,18 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course, "non-numeric course_id")?;
     let tag_id = parse_id(&raw_id, "non-numeric item id")?;
-    let shell = Shell::load(&req).await?;
+    let shell = if req.ctx.login.is_some() {
+        Shell::load(&req).await?
+    } else {
+        Shell::load_anonymous(&req).await?
+    };
     if req.params.get("display").is_some() {
         return Err(Fallback("item_redirect external tool display param"));
     }
     let pool = req.ctx.app.db.default_pool();
     let ctx = CourseShell::load(&req, &shell, cid, RIGHTS).await?;
     // `authorized_action(@context, :read)`, then `find(params[:id])`
-    let at = ErrorAt::new("Course", cid, Some("modules"));
+    let at = ErrorAt { login_no_store: true, ..ErrorAt::new("Course", cid, Some("modules")) };
     if !ctx.can("read") {
         return Err(Fallback::unauthorized_at(at));
     }
@@ -117,7 +121,8 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
     )
     .await?;
     // `tag.context_module_action(@current_user, :read)`
-    super::super::progression::read_action(&req.ctx, cid, me, std::slice::from_ref(&item)).await?;
+    super::super::progression::read_action(&req.ctx, cid, me, std::slice::from_ref(&item)).await.map_err(Fallback::after_write)?;
+    let launch = match launch { Ok(form) => form, Err(redirect) => return Ok(redirect) };
     // `log_asset_access(@tool, "external_tools", "external_tools", overwrite: false)`
     let membership = canvas_db::courses_rows::first_course_enrollment_type(pool, cid, me).await?;
     let _ = canvas_db::courses_rows::log_course_asset_access(

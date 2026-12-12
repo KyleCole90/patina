@@ -88,8 +88,7 @@ pub async fn mock_lti_subscription_handler(State(app): State<AppState>, req: Req
 /// `GET /test/mock_lti/jwks`: a fresh 2048-bit key each request.
 pub async fn mock_lti_jwks(State(app): State<AppState>, req: Request) -> Response {
     if !app.test_mode {
-        let (parts, body) = req.into_parts();
-        return crate::proxy::forward_parts(&app, parts, body, "mock_lti outside the test environment").await;
+        return crate::api::format::no_route(&app, req).await;
     }
     let jwk = tokio::task::spawn_blocking(fresh_rsa_jwk).await.ok().flatten();
     match jwk {
@@ -153,29 +152,41 @@ pub async fn mock_lti_ui(State(app): State<AppState>, req: Request) -> Response 
             // the `Rails.env.test?` routes: no route elsewhere
             return Err(Fallback::NO_ROUTE);
         }
-        let token = req.params.get("id_token").ok_or(Fallback("mock_lti ui without an id_token (JWT::DecodeError)"))?;
-        let claims = unverified_claims(token).ok_or(Fallback("mock_lti ui undecodable id_token (JWT::DecodeError)"))?;
-        // `dig` on a claim that is not a hash raises
+        // The test controller skips load_user, including when decoding raises.
+        crate::after_write::note_who(None, req.ctx.domain_root_account.id);
+        let token = match req.params.value("id_token") {
+            None | Some(Param::Null | Param::Bool(false)) => return Err(decode_error("Nil JSON web token")),
+            Some(Param::Str(token)) => token,
+            _ => return Err(Fallback::raised("ArgumentError", "Provided JWT must be a String".into())),
+        };
+        let claims = unverified_claims(token)?;
+        // The controller calls Hash#dig for eulaservice, but &.dig on the other claims.
         let hash = |k: &str| -> Result<Option<&Map<String, Value>>, Fallback> {
             match claims.get(k) {
                 None | Some(Value::Null) => Ok(None),
                 Some(Value::Object(m)) => Ok(Some(m)),
-                Some(_) => Err(Fallback("mock_lti ui non-hash claim (TypeError)")),
+                Some(Value::Array(_)) => Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into())),
+                Some(v) if k.ends_with("/eulaservice") => {
+                    let class = match v {
+                        Value::Bool(true) => "TrueClass",
+                        Value::Bool(false) => "FalseClass",
+                        Value::Number(n) if n.is_f64() => "Float",
+                        Value::Number(_) => "Integer",
+                        _ => "String",
+                    };
+                    Err(Fallback::raised("TypeError", format!("{class} does not have #dig method")))
+                }
+                Some(v) => Err(Fallback::raised("NoMethodError", format!("undefined method 'dig' for {}", super::schema::receiver(v)))),
             }
         };
         let dl = hash("https://purl.imsglobal.org/spec/lti-dl/claim/deep_linking_settings")?;
         let eula = hash("https://purl.imsglobal.org/spec/lti/claim/eulaservice")?;
         let pns = hash("https://purl.imsglobal.org/spec/lti/claim/platformnotificationservice")?;
         let get = |m: Option<&Map<String, Value>>, k: &str| m.and_then(|m| m.get(k)).cloned().unwrap_or(Value::Null);
-        let eula_url = match get(eula, "url") {
-            Value::Null => String::new(),
-            Value::String(s) => s,
-            _ => return Err(Fallback("mock_lti ui non-string eula url")),
-        };
+        let eula_url = super::reg_services::ruby_to_s(&get(eula, "url"));
         let data = match get(dl, "data") {
-            Value::Null => json!(""),
-            v @ Value::String(_) => v,
-            _ => return Err(Fallback("mock_lti ui non-string deep link data")),
+            Value::Null | Value::Bool(false) => json!(""),
+            v => v,
         };
         let host = req.test_host.clone().unwrap_or_else(|| "localhost".into());
         let bearer = format!("Bearer {token}");
@@ -210,20 +221,64 @@ pub async fn mock_lti_ui(State(app): State<AppState>, req: Request) -> Response 
             axum::http::header::CONTENT_TYPE,
             axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
         );
-        Ok(res)
+        Ok(super::ims_services::with_no_store(res))
     })
     .await
 }
 
-/// `JWT.decode(token, nil, false)`'s payload.
-fn unverified_claims(token: &str) -> Option<Map<String, Value>> {
+/// Oj's JSON parser distinguishes empty input from a truncated container.
+/// Keep the input in the diagnostic, as Rails does in ErrorReport.
+pub(super) fn parse_error(raw: &[u8], error: serde_json::Error) -> String {
+    let input = String::from_utf8_lossy(raw);
+    if input.is_empty() {
+        return "An empty string is not a valid JSON string.".into();
+    }
+    if error.line() == 1 && error.column() == 1 {
+        let prefix = match input.as_ref() {
+            "{" => "unexpected character (after ) at line 1, column 1 [parse.c:863]",
+            "[" => "unexpected character (after [0]) at line 1, column 1 [parse.c:863]",
+            _ => "Empty input (after ) at line 1, column 1 [parse.c:1239]",
+        };
+        return format!("{prefix} in '{input}");
+    }
+    error.to_string()
+}
+
+fn decode_error(message: &str) -> Fallback {
+    Fallback::raised("JWT::DecodeError", message.into())
+}
+
+/// JWT.decode(token, nil, false) accepts an omitted signature but still
+/// decodes the header to check for a detached, unencoded payload.
+fn unverified_claims(token: &str) -> Result<Value, Fallback> {
     use base64::Engine as _;
     let mut parts = token.split('.');
-    let (_, payload) = (parts.next()?, parts.next()?);
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
-    match serde_json::from_slice(&raw).ok()? {
-        Value::Object(m) => Some(m),
-        _ => None,
+    let header = parts.next().unwrap_or_default();
+    let payload = parts.next().ok_or_else(|| decode_error("Not enough or too many segments"))?;
+    if parts.nth(1).is_some() {
+        return Err(decode_error("Not enough or too many segments"));
+    }
+    let parse = |s: &str| -> Result<Value, Fallback> {
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s.trim_end_matches('='))
+            .map_err(|_| Fallback::raised("JWT::Base64DecodeError", "Invalid base64 encoding caused by invalid base64".into()))?;
+        serde_json::from_slice(&raw).map_err(|e| decode_error(&format!("Invalid segment encoding caused by {}", parse_error(&raw, e))))
+    };
+    if payload.is_empty() {
+        return Err(decode_error("Encoded payload is empty"));
+    }
+    let claims = if parse(header)?["b64"] == false {
+        serde_json::from_str(payload).map_err(|_| decode_error("Invalid segment encoding"))?
+    } else {
+        parse(payload)?
+    };
+    match claims {
+        Value::Object(_) => Ok(claims),
+        Value::Array(_) => Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into())),
+        Value::Number(ref n) if n.is_i64() => Err(Fallback::raised("TypeError", "no implicit conversion of String into Integer".into())),
+        _ => {
+            let method = if claims.is_string() { "dig" } else { "[]" };
+            Err(Fallback::raised("NoMethodError", format!("undefined method '{method}' for {}", super::schema::receiver(&claims))))
+        }
     }
 }
 

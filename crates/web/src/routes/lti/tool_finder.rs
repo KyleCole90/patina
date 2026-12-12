@@ -115,12 +115,12 @@ fn sort_tuple(r: &Ranked) -> (u8, u8, u8, usize, i32, u8) {
 
 /// `find_tool_match`: non-duplicates first; a 1.1 non-duplicate match still
 /// loses to a matching 1.3 duplicate.
-fn find_tool_match(tools: &[Ranked], matcher: impl Fn(&ExternalToolRow) -> bool) -> Match {
+fn find_tool_match(tools: &[Ranked], detect_ties: bool, matcher: impl Fn(&ExternalToolRow) -> bool) -> Match {
     let first = |pool: &mut dyn Iterator<Item = &Ranked>| -> Match {
         let hits: Vec<&Ranked> = pool.filter(|r| matcher(&r.tool)).collect();
         match hits.as_slice() {
             [] => Match::None,
-            [a, b, ..] if sort_tuple(a) == sort_tuple(b) => Match::Ambiguous,
+            [a, b, ..] if detect_ties && sort_tuple(a) == sort_tuple(b) => Match::Ambiguous,
             [a, ..] => Match::Tool(Box::new(a.tool.clone())),
         }
     };
@@ -134,10 +134,23 @@ fn find_tool_match(tools: &[Ranked], matcher: impl Fn(&ExternalToolRow) -> bool)
 
 /// `find_matching_tool(url, sorted_external_tools)` (outside a test cluster).
 pub(crate) fn find_matching_tool(url: &str, tools: &[Ranked]) -> Match {
+    matching_tool(url, tools, true)
+}
+
+/// Rails `find` takes the first row in query order even when all sort
+/// keys tie. Keep that order for callers that can accept either match.
+pub(crate) fn first_matching_tool(url: &str, tools: &[Ranked]) -> Option<ExternalToolRow> {
+    match matching_tool(url, tools, false) {
+        Match::Tool(t) => Some(*t),
+        Match::None | Match::Ambiguous => None,
+    }
+}
+
+fn matching_tool(url: &str, tools: &[Ranked], detect_ties: bool) -> Match {
     for m in [
-        find_tool_match(tools, |t| t.url.as_deref().is_some_and(|u| !u.is_empty()) && tool_matches_url(t, url, true)),
-        find_tool_match(tools, |t| t.url.as_deref().is_some_and(|u| !u.is_empty()) && tool_matches_url(t, url, false)),
-        find_tool_match(tools, |t| t.domain.as_deref().is_some_and(|d| !d.is_empty()) && tool_matches_domain(t, url)),
+        find_tool_match(tools, detect_ties, |t| t.url.as_deref().is_some_and(|u| !u.is_empty()) && tool_matches_url(t, url, true)),
+        find_tool_match(tools, detect_ties, |t| t.url.as_deref().is_some_and(|u| !u.is_empty()) && tool_matches_url(t, url, false)),
+        find_tool_match(tools, detect_ties, |t| t.domain.as_deref().is_some_and(|d| !d.is_empty()) && tool_matches_domain(t, url)),
     ] {
         if !matches!(m, Match::None) {
             return m;

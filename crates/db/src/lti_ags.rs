@@ -842,15 +842,35 @@ pub async fn insert_asset_report(pool: &PgPool, r: &NewAssetReport<'_>, now: Nai
     .await
 }
 
-/// `developer_key.update!(public_jwk:)`: the jsonb column and `set_require_scopes`.
-pub async fn update_public_jwk(pool: &PgPool, id: i64, jwk: Option<&str>, require_scopes: bool, now: NaiveDateTime) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.developer_keys SET public_jwk = $2::jsonb, require_scopes = $3, updated_at = $4 WHERE id = $1")
-        .bind(id)
-        .bind(jwk)
-        .bind(require_scopes)
-        .bind(now)
-        .execute(pool)
-        .await?;
+/// Active Record writes the changed attributes only. Keep concurrent
+/// changes to fields untouched by the normalizers and callbacks.
+pub async fn update_public_jwk(
+    pool: &PgPool,
+    id: i64,
+    jwk: Option<Option<&str>>,
+    jwk_url: Option<Option<&str>>,
+    old: &crate::dev_keys_store::Fields,
+    fields: &crate::dev_keys_store::Fields,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new("UPDATE public.developer_keys SET updated_at = ");
+    query.push_bind(now);
+    if let Some(value) = jwk {
+        query.push(", public_jwk = ").push_bind(value).push("::jsonb");
+    }
+    if let Some(url) = jwk_url {
+        query.push(", public_jwk_url = ").push_bind(url);
+    }
+    if old.require_scopes != fields.require_scopes {
+        query.push(", require_scopes = ").push_bind(fields.require_scopes);
+    }
+    if old.scopes != fields.scopes {
+        query.push(", scopes = ").push_bind(fields.scopes.as_deref());
+    }
+    if old.icon_url != fields.icon_url {
+        query.push(", icon_url = ").push_bind(fields.icon_url.as_deref());
+    }
+    query.push(" WHERE id = ").push_bind(id).build().execute(pool).await?;
     Ok(())
 }
 
