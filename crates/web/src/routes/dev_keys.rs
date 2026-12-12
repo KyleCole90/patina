@@ -22,11 +22,11 @@ use canvas_policy::ids::{AccountId, UserId};
 use canvas_policy::load::{Scope, load};
 use serde_json::{Value, json};
 
-use self::input::{Attrs, Input, Submitted};
+use self::input::{Attrs, Submitted};
 use self::json::{Lti, Opts, key_json};
 use super::ported;
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::policy_flags::PolicyFlags;
 
 pub fn routes() -> Router<AppState> {
@@ -195,9 +195,6 @@ impl<'a> Env<'a> {
         {
             return Ok(id);
         }
-        if !self.call.ctx.app.test_mode {
-            return Err(Fallback("DeveloperKey.default creation"));
-        }
         let now = self.call.ctx.clock.now_naive();
         let api_key = crate::ctx::random_alnum(64);
         let site_admin_uuid = crate::ctx::random_alnum(40);
@@ -332,6 +329,15 @@ fn resolved_root(a: &AccountRow) -> i64 {
     if is_root(a) { a.id } else { a.root_account_id.unwrap_or(a.id) }
 }
 
+/// `DeveloperKey#protect_default_key` (`before_save`): a `RuntimeError` before the write.
+fn protect_default_binding() -> Fallback {
+    Fallback::raised("RuntimeError", "Please don't turn off the default developer key".into())
+}
+
+fn protect_default_key() -> Fallback {
+    Fallback::raised("RuntimeError", "Please never delete the default developer key".into())
+}
+
 fn read_only_error() -> ApiError {
     ApiError::Json(
         StatusCode::FORBIDDEN,
@@ -428,8 +434,11 @@ async fn create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     if !is_root(&context) {
         return e.render(ApiError::NotFound);
     }
-    let Submitted::Hash { empty: false, attrs, .. } = input::read(e.call)? else {
-        return e.render(ApiError::param_missing("developer_key"));
+    let attrs = match input::read(e.call)? {
+        Submitted::Hash { empty: false, attrs, .. } => attrs,
+        // `params.require(:developer_key).permit(..)` on a present scalar or list
+        Submitted::Other(p) if !p.blank() => return Err(Fallback::no_method_on("permit", &p)),
+        _ => return e.render(ApiError::param_missing("developer_key")),
     };
     let mut new = Attrs::new_record();
     new.assign(&attrs)?;
@@ -499,17 +508,32 @@ async fn update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         Ok(found) => found,
         Err(err) => return e.render(err),
     };
-    let Submitted::Hash { event, attrs, .. } = input::read(e.call)? else {
-        return Err(Fallback("params[:developer_key] missing"));
+    // `params[:developer_key].key?(:event)`
+    let (event, attrs) = match input::read(e.call)? {
+        Submitted::Hash { event, attrs, .. } => (event, attrs),
+        Submitted::Missing => return Err(Fallback::nil_method("key?")),
+        Submitted::Other(p) => return Err(Fallback::no_method_on("key?", &p)),
     };
     let old = Attrs::of(&key)?;
     let mut new = old.clone();
     // `process_event!`
     match (event.as_ref(), key.workflow_state.as_str()) {
         (None, _) => {}
-        (Some(Input::Str(ev)), "active") if ev == "deactivate" => new.fields.workflow_state = "inactive".into(),
-        (Some(Input::Str(ev)), "inactive") if ev == "activate" => new.fields.workflow_state = "active".into(),
-        _ => return Err(Fallback("workflow event with no transition")),
+        (Some(Param::Str(ev)), "active") if ev == "deactivate" => new.fields.workflow_state = "inactive".into(),
+        (Some(Param::Str(ev)), "inactive") if ev == "activate" => new.fields.workflow_state = "active".into(),
+        (Some(Param::Str(ev)), state) => {
+            let msg = format!("There is no event {ev} defined for the {state} state");
+            return Err(Fallback::raised("Workflow::NoTransitionAllowed", msg));
+        }
+        // `name.to_sym`
+        (Some(other), _) => return Err(Fallback::no_method_on("to_sym", other)),
+    }
+    let has_jwk = key.public_jwk_url.is_some();
+    // the transition's `update_attribute` saves at once, so `protect_default_key`
+    // raises before the attributes are assigned, and a later 400 keeps the state
+    let evented = (new.fields.workflow_state != old.fields.workflow_state).then(|| new.clone());
+    if evented.is_some() && new.fields.workflow_state != "active" && e.default_key().await? == key.id {
+        return Err(protect_default_key());
     }
     new.assign(&attrs)?;
     // `@key.scopes & TokenScopes.all_scopes` (not an LTI key: `load_key`)
@@ -521,19 +545,49 @@ async fn update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     }
     new.scopes = kept;
     if let Err(errs) = new.validate_for_save()? {
+        if let Some(evented) = evented {
+            let state = evented.saved(has_jwk, Some(&old))?;
+            store::update(e.pool, key.id, &state.fields, e.call.ctx.clock.now_naive()).await?;
+        }
         return e.render(validation_400(&errs));
     }
-    let has_jwk = key.public_jwk_url.is_some();
     let saved = new.saved(has_jwk, Some(&old))?;
     if saved.fields.workflow_state != "active" && e.default_key().await? == key.id {
-        return Err(Fallback("protect_default_key"));
+        return Err(protect_default_key());
     }
-    // after_update :invalidate_access_tokens_if_scopes_removed!
-    if old.scopes.iter().any(|s| !saved.scopes.contains(s)) && store::has_active_tokens(e.pool, key.id).await? {
-        return Err(Fallback("invalidate_access_tokens!"));
+    // after_update :invalidate_access_tokens_if_scopes_removed! (in the save's
+    // transaction): each active token's soft `destroy`
+    let tokens = if old.scopes.iter().any(|s| !saved.scopes.contains(s)) {
+        store::active_tokens(e.pool, key.id).await?
+    } else {
+        Vec::new()
+    };
+    let mut purposes = Vec::with_capacity(tokens.len());
+    if tokens.iter().any(|t| t.has_endpoints) {
+        return Err(Fallback("invalidate_access_tokens! with notification endpoints (SNS)"));
     }
+    if !tokens.is_empty() {
+        // `before_validation`: `purpose ||= developer_key.name unless manually_created?`
+        let manual = e.default_key().await? == key.id || saved.fields.name.as_deref() == Some("User-Generated");
+        for t in &tokens {
+            let purpose = if manual { t.purpose.clone() } else { t.purpose.clone().or(saved.fields.name.clone()) };
+            // `validates :purpose, length: 1..255`: the token's `RecordInvalid`
+            // rolls the key back, and `save` returns false with no key errors
+            let len = purpose.as_deref().map_or(0, |p| p.chars().count());
+            if !(1..=255).contains(&len) {
+                return e.render(validation_400(&[]));
+            }
+            purposes.push(purpose);
+        }
+    }
+    let now = e.call.ctx.clock.now_naive();
     if saved.differs(&old) {
-        store::update(e.pool, key.id, &saved.fields, e.call.ctx.clock.now_naive()).await?;
+        let mut tx = e.pool.begin().await?;
+        store::update(&mut *tx, key.id, &saved.fields, now).await?;
+        for (t, purpose) in tokens.iter().zip(&purposes) {
+            store::soft_delete_token(&mut *tx, t.id, purpose.as_deref(), now).await?;
+        }
+        tx.commit().await?;
     }
     e.key_json(key.id, &ac).await
 }
@@ -544,7 +598,12 @@ async fn destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         Err(err) => return e.render(err),
     };
     if e.default_key().await? == key.id {
-        return Err(Fallback("protect_default_key"));
+        // `destroy_associated_records!` soft-destroys each binding first,
+        // and a default key's binding refuses to turn off
+        if !store::bindings_of(e.pool, key.id).await?.is_empty() {
+            return Err(protect_default_binding());
+        }
+        return Err(protect_default_key());
     }
     let old = Attrs::of(&key)?;
     let mut saved = old.clone().saved(key.public_jwk_url.is_some(), Some(&old))?;
@@ -634,15 +693,17 @@ async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let raw_state = e.call.params.get("developer_key_account_binding[workflow_state]").map(str::to_string);
     let state = match raw_state.as_deref() {
         None | Some("") => return e.render(ApiError::param_missing("developer_key_account_binding")),
-        Some("on" | "off" | "allow") => raw_state.expect("matched"),
-        Some(_) => return Err(Fallback("binding workflow_state")),
+        Some("on" | "off" | "allow" | "deleted") => raw_state.expect("matched"),
+        // `write_initial_state`: a state the workflow doesn't know saves as the initial `off`
+        Some(_) => "off".to_string(),
     };
     let is_default = key.name.as_deref() == Some("User-Generated")
         && canvas_db::settings::get(e.pool, "User-Generated_developer_key_id").await?.as_deref()
             == Some(key.id.to_string().as_str());
     let existing = store::find_binding(e.pool, account.id, key.id).await?;
     if is_default && existing.is_some() && state != "on" {
-        return Err(Fallback("default key binding"));
+        // `protect_default_key_binding` (`before_update`)
+        return Err(protect_default_binding());
     }
     let state = if is_default && existing.is_none() { "on".to_string() } else { state };
     let now = e.call.ctx.clock.now_naive();

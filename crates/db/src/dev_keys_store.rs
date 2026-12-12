@@ -110,14 +110,45 @@ pub async fn nondeleted_ids_in(pool: &PgPool, accounts: &[i64]) -> Result<Vec<i6
     .await
 }
 
-/// Whether any active access token belongs to the key.
-pub async fn has_active_tokens(pool: impl PgExecutor<'_>, key: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.access_tokens WHERE developer_key_id = $1 AND workflow_state = 'active')",
+/// An active access token of a key, as `invalidate_access_tokens!` reads it.
+#[derive(Clone, Debug, FromRow, PartialEq, Eq)]
+pub struct ActiveToken {
+    pub id: i64,
+    pub purpose: Option<String>,
+    /// It has an active `notification_endpoints` row (`dependent: :destroy`).
+    pub has_endpoints: bool,
+}
+
+/// The key's `access_tokens` association (`workflow_state = 'active'`).
+pub async fn active_tokens(pool: impl PgExecutor<'_>, key: i64) -> Result<Vec<ActiveToken>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT t.id, t.purpose, EXISTS (SELECT 1 FROM public.notification_endpoints n
+           WHERE n.access_token_id = t.id AND n.workflow_state = 'active') AS has_endpoints
+         FROM public.access_tokens t WHERE t.developer_key_id = $1 AND t.workflow_state = 'active'",
     )
     .bind(key)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await
+}
+
+/// `AccessToken#destroy` (soft): `workflow_state` and `updated_at`, and the
+/// `purpose` its `before_validation` fills in when it was nil.
+pub async fn soft_delete_token(
+    db: impl PgExecutor<'_>,
+    id: i64,
+    purpose: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.access_tokens SET workflow_state = 'deleted', purpose = COALESCE(purpose, $2), updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(purpose)
+    .bind(now)
+    .execute(db)
+    .await
+    .map(drop)
 }
 
 /// The columns a developer key write sets.

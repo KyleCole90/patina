@@ -21,8 +21,10 @@ pub enum Input {
 pub enum Submitted {
     /// The key isn't there.
     Missing,
+    /// A value that isn't a hash.
+    Other(Param),
     /// A hash: its `event`, whether it had any key, and the permitted pairs.
-    Hash { event: Option<Input>, empty: bool, attrs: Vec<(String, Input)> },
+    Hash { event: Option<Param>, empty: bool, attrs: Vec<(String, Input)> },
 }
 
 const STRINGS: &[&str] = &[
@@ -39,15 +41,25 @@ pub fn read(call: &Call) -> Result<Submitted, Fallback> {
     let map = match call.params.value("developer_key") {
         None => return Ok(Submitted::Missing),
         Some(Param::Hash(map)) => map,
-        Some(_) => return Err(Fallback("developer_key is not a hash")),
+        Some(other) => return Ok(Submitted::Other(other.clone())),
     };
     let mut event = None;
     let mut attrs = Vec::new();
     for (k, v) in map {
+        if k == "event" {
+            event = Some(v.clone());
+            continue;
+        }
+        if !permitted(k) {
+            continue;
+        }
+        // `permit`: `redirect_uris` takes a scalar or an array of scalars,
+        // `scopes` only an array, the rest only scalars; anything else is dropped
+        let list_ok = k == "redirect_uris" || k == "scopes";
         let input = match v {
-            Param::Null => Input::Null,
-            Param::Bool(b) => Input::Bool(*b),
-            Param::Str(s) => Input::Str(s.clone()),
+            Param::Hash(_) => continue,
+            Param::List(_) if !list_ok => continue,
+            Param::List(items) if items.iter().any(|i| matches!(i, Param::Hash(_) | Param::List(_))) => continue,
             Param::List(items) => Input::List(
                 items
                     .iter()
@@ -58,15 +70,13 @@ pub fn read(call: &Call) -> Result<Submitted, Fallback> {
                     .collect::<Option<_>>()
                     .ok_or(Fallback("developer_key list of non-strings"))?,
             ),
-            // numbers cast, hashes nest; neither is sent by the UI
-            _ if !permitted(k) && k != "event" => continue,
-            _ => return Err(Fallback("developer_key value type")),
+            _ if k == "scopes" => continue,
+            Param::Null => Input::Null,
+            Param::Bool(b) => Input::Bool(*b),
+            Param::Str(s) => Input::Str(s.clone()),
+            Param::Num(_) => return Err(Fallback("developer_key value type")),
         };
-        if k == "event" {
-            event = Some(input);
-        } else if permitted(k) {
-            attrs.push((k.clone(), input));
-        }
+        attrs.push((k.clone(), input));
     }
     Ok(Submitted::Hash { event, empty: map.is_empty(), attrs })
 }
@@ -82,11 +92,13 @@ fn boolean(v: &Input) -> Result<bool, Fallback> {
     }
 }
 
+/// `ActiveModel::Type::String#cast`: `true` is `"t"`, `false` is `"f"`.
 fn string(v: &Input) -> Result<Option<String>, Fallback> {
     match v {
         Input::Null => Ok(None),
         Input::Str(s) => Ok(Some(s.clone())),
-        _ => Err(Fallback("developer_key string value type")),
+        Input::Bool(b) => Ok(Some(if *b { "t" } else { "f" }.to_string())),
+        Input::List(_) => Err(Fallback("developer_key string value type")),
     }
 }
 
