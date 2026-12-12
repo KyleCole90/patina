@@ -26,7 +26,7 @@ use crate::policy_flags::PolicyFlags;
 use crate::redirect::html_escape;
 use crate::routes::auth::login_redirect::no_cache;
 use crate::routes::lti::crypto::hmac_sha1_hex;
-use crate::routes::courses::{Perm, accept_language, english, unauthorized};
+use crate::routes::courses::{roster_user, Perm, accept_language, english, unauthorized};
 
 fn is_xhr(req: &Request) -> bool {
     req.headers()
@@ -184,7 +184,7 @@ pub async fn group_roster_user(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
         group_roster_user_page(req, group_id, user_id, headers)
     })
     .await
@@ -221,7 +221,6 @@ async fn group_roster_user_page(
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
     req.ctx.localized = true;
-    // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
     let Some(gid) = crate::api::find::group_id(&req.ctx, &raw_group).await? else {
         return page::error_pages::not_found_page(&req, &headers, None).await;
@@ -269,9 +268,7 @@ async fn group_roster_user_page(
     let me = shell.user.id;
     let base = req.base_url();
     let root_settings = Settings::parse(shell.root.settings.as_deref());
-    if root_settings.truthy("enable_profiles") {
-        return Err(Fallback("group roster_user enable_profiles"));
-    }
+    let profiles = root_settings.truthy("enable_profiles");
 
     let l = shell.locale.as_str();
     let Some(_membership_id) = udb::group_active_membership_id(pool, gid, target).await? else {
@@ -289,22 +286,12 @@ async fn group_roster_user_page(
         );
     };
     let facts = udb::group_roster_user_facts(pool, gid, me, target, shell.root.id).await?;
-    if facts.viewer_is_account_user || facts.any_user_services || facts.target_has_entries {
-        return Err(Fallback("group roster_user admin/services/entries"));
-    }
-    let mut user = cdb::roster_user_row(pool, target)
-        .await?
-        .ok_or(Fallback("group roster_user target row"))?;
-    if root_settings.truthy("can_add_pronouns") {
-        if user.pronouns.as_deref().is_some_and(|p| !p.is_empty()) {
-            return Err(Fallback("group roster_user pronouns"));
-        }
-    } else {
-        user.pronouns = None;
-    }
-    // a group's page shows no enrollment dates; with no messages (above)
-    // neither time zone shows
-
+    let Some(mut user) = cdb::roster_user_row(pool, target).await? else {
+        let msg = crate::i18n::t(l, "context.no_user.group",
+            "That user does not exist or is not currently a member of this group", &[]);
+        return redirect_with_flash(&req, &headers, &format!("{base}/groups/{gid}/users"), &msg);
+    };
+    user.pronouns = roster_user::translate_pronouns(l, user.pronouns.as_deref(), root_settings.truthy("can_add_pronouns"));
     // Target user rights
     let p_facts = load(
         pool,
@@ -316,7 +303,7 @@ async fn group_roster_user_page(
     )
     .await?;
     let Some(tu) = p_facts.users.get(&UserId(target)) else {
-        return Err(Fallback("group roster_user target facts"));
+        return Err(Fallback::not_found_at(page::error_pages::ErrorAt::new("Group", gid, None)));
     };
     let fenv = FlagEnv {
         pool,
@@ -340,13 +327,16 @@ async fn group_roster_user_page(
                 ]
             })
             .await?;
-    if view_stats {
-        return Err(Fallback("group roster_user view_statistics"));
-    }
-    if shell.avatars_enabled {
-        return Err(Fallback("group roster_user avatars enabled"));
-    }
-    let _ = remove_avatar;
+    let reported = req.ctx.session.as_ref().is_some_and(|s| s.reported_avatars.contains(&target));
+    let show_messages = if read_profile && profiles {
+        let site = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(shell.site_admin)).await?;
+        fenv.feature_enabled(&site, "show_recent_messages_on_new_roster_user_page").await?
+    } else {
+        read_profile
+    };
+    let messages = if show_messages && facts.target_has_entries {
+        super::messages::recent(&req, &shell, &ctx, &user, reported && !remove_avatar).await?
+    } else { String::new() };
 
     let name = user.name.clone().unwrap_or_default();
     let short_name = user.short_name.clone().or(user.name.clone()).unwrap_or_default();
@@ -357,102 +347,187 @@ async fn group_roster_user_page(
     };
     let pairing = gen_pairing && facts.target_has_student_enrollment && facts.root_self_registration;
 
-    let more_about = html_escape(&crate::i18n::t(
-        l,
-        "context.roster_user.links.more_about_this_user",
-        "More About This User",
-        &[],
-    ));
-    let mut right = format!(
-        "<h2>{more_about}</h2>\n<div class=\"page-action-list rs-margin-bottom\" id=\"right_nav\">\n"
-    );
-    if ctx.can("send_messages") {
-        let send_msg = html_escape(&crate::i18n::t(
+    let title_name = match &user.pronouns {
+        Some(p) => format!("{short_name} ({p})"),
+        None => short_name.clone(),
+    };
+    let crumb = if profiles { &short_name } else { &title_name };
+    let mut own_profile = None;
+    let mut js_bundles = vec!["user_name", "context_roster_user"];
+    let mut css_bundles = vec!["roster_user", "pairing_code"];
+    let (right, content) = if profiles {
+        js_bundles.push("profile_show");
+        css_bundles.extend(["profile_show", "tinymce"]);
+        let mut right = String::from("<div id=\"right_nav\">\n");
+        if view_stats {
+            let label = html_escape(&crate::i18n::t(l, "context.new_roster_user.links.user_account_details", "User Account Details", &[]));
+            right.push_str(&format!("<a href=\"/users/{target}\" class=\"btn button-sidebar-wide\">\n<i class=\"icon-user\" aria-hidden=\"true\"></i>\n{label}\n</a>\n"));
+        }
+        if pairing { right.push_str("<div id=\"pairing-code\"></div>\n"); }
+        right.push_str(&format!("</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n"));
+        let avatar = roster_user::profile_avatar(&req, &shell, &user, &short_name, reported)?;
+        let mut content = roster_user::profile_main(ctx.parent_course.as_ref().map(|c| c.id), &req, &shell, target, avatar.as_deref(), &mut own_profile).await?;
+        if show_messages {
+            let title = html_escape(&crate::i18n::t(l, "context.new_roster_user.legends.recent_messages", "Recent Messages", &[]));
+            let empty = html_escape(&crate::i18n::t(l, "context.new_roster_user.no_messages", "No Messages", &[]));
+            let empty = if messages.is_empty() { &empty } else { &messages };
+            content.push_str(&format!("<div class=\"more_user_information\">\n<fieldset>\n<legend>\n<h4 class=\"profileHeader\">\n{title}\n</h4>\n</legend>\n{empty}\n</fieldset>\n</div>\n"));
+        }
+        (right, content)
+    } else {
+        let more_about = html_escape(&crate::i18n::t(
             l,
-            "context.roster_user.links.message_user",
-            "Send Message",
+            "context.roster_user.links.more_about_this_user",
+            "More About This User",
             &[],
         ));
+        let mut right = format!(
+            "<h2>{more_about}</h2>\n<div class=\"page-action-list rs-margin-bottom\" id=\"right_nav\">\n"
+        );
+        if ctx.can("send_messages") {
+            let send_msg = html_escape(&crate::i18n::t(
+                l,
+                "context.roster_user.links.message_user",
+                "Send Message",
+                &[],
+            ));
+            right.push_str(&format!(
+                "<a href=\"/conversations?context_id={msg_ctx}&amp;user_id={target}&amp;user_name={}\">\n<i class=\"icon-email\" aria-hidden=\"true\"></i>\n{send_msg}\n</a>\n",
+                html_escape(&name)
+            ));
+        }
+        if ctx.can("read_reports") {
+            let access_rep = html_escape(&crate::i18n::t(
+                l,
+                "context.roster_user.links.access_report",
+                "Access Report",
+                &[],
+            ));
+            right.push_str(&format!(
+                "<a href=\"/groups/{gid}/users/{target}/usage\">\n<i class=\"icon-clock\" aria-hidden=\"true\"></i>\n{access_rep}\n</a>\n"
+            ));
+        }
+        if view_stats {
+            let label = html_escape(&crate::i18n::t(l, "context.roster_user.links.user_account_details", "User Account Details", &[]));
+            right.push_str(&format!(
+                "<a href=\"/users/{target}\">\n<i class=\"icon-user\" aria-hidden=\"true\"></i>\n{label}\n</a>\n"
+            ));
+        }
+        if pairing {
+            right.push_str("<div id=\"pairing-code\"></div>\n");
+        }
+        let reg_svc = html_escape(&crate::i18n::t(
+            l,
+            "context.roster_user.headings.user_services",
+            "Registered Web Services",
+            &[],
+        ));
+        // GroupMembership grants no read_services. Services affect only the
+        // hidden-services text and the owner's help paragraph.
+        let mut services = false;
+        if facts.any_user_services {
+            for svc in canvas_db::users_rows::list_user_services(pool, target, None, false).await? {
+                let name = svc.service.as_str();
+                if !page::root_service_enabled(shell.root.allowed_services.as_deref(), name) {
+                    continue;
+                }
+                services = match name {
+                    "google_drive" | "diigo" => canvas_db::submissions_rows::plugin_setting_enabled(pool, name).await?,
+                    "google_docs_previews" | "avatars" | "account_survey_notifications" => true,
+                    _ => false,
+                };
+                if services { break; }
+            }
+        }
+        let no_svc = if services {
+            html_escape(&crate::i18n::t(l, "context.roster_user.services_not_visible",
+                "%{user}'s registered services are not visible to you at this time.", &[("user", &short_name)]))
+        } else { html_escape(&crate::i18n::t(
+            l,
+            "context.roster_user.no_services",
+            "%{user} hasn't linked any external services to their account yet.",
+            &[("user", &short_name)],
+        )) };
         right.push_str(&format!(
-            "<a href=\"/conversations?context_id={msg_ctx}&amp;user_id={target}&amp;user_name={}\">\n<i class=\"icon-email\" aria-hidden=\"true\"></i>\n{send_msg}\n</a>\n",
-            html_escape(&name)
+            "</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n<h2>{reg_svc}</h2>\n<div>\n<p>\n{no_svc}\n</p>\n"
         ));
-    }
-    if ctx.can("read_reports") {
-        let access_rep = html_escape(&crate::i18n::t(
-            l,
-            "context.roster_user.links.access_report",
-            "Access Report",
-            &[],
-        ));
-        right.push_str(&format!(
-            "<a href=\"/groups/{gid}/users/{target}/usage\">\n<i class=\"icon-clock\" aria-hidden=\"true\"></i>\n{access_rep}\n</a>\n"
-        ));
-    }
-    if pairing {
-        right.push_str("<div id=\"pairing-code\"></div>\n");
-    }
-    let reg_svc = html_escape(&crate::i18n::t(
-        l,
-        "context.roster_user.headings.user_services",
-        "Registered Web Services",
-        &[],
-    ));
-    let no_svc = html_escape(&crate::i18n::t(
-        l,
-        "context.roster_user.no_services",
-        "%{user} hasn't linked any external services to their account yet.",
-        &[("user", &short_name)],
-    ));
-    right.push_str(&format!(
-        "</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n<h2>{reg_svc}</h2>\n<div>\n<p>\n{no_svc}\n</p>\n"
-    ));
-    if me == target {
-        let help_svc = html_escape(&crate::i18n::t(
-            l,
-            "context.roster_user.help.services",
-            "You haven't linked your user profile to any external services. You can link your Canvas account to services like X.com. This will make it easier for fellow course and group members to link up with you outside of class.",
-            &[],
-        ));
-        let link_svc = html_escape(&crate::i18n::t(
-            l,
-            "context.roster_user.links.link_services",
-            "Link web services to my account",
-            &[],
-        ));
-        right.push_str(&format!(
-            "<p>\n{help_svc}\n</p>\n<p>\n<a href=\"/about/{me}#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> {link_svc}</a>\n</p>\n"
-        ));
-    }
-    right.push_str("</div>\n");
+        if me == target && !services {
+            let help_svc = html_escape(&crate::i18n::t(
+                l,
+                "context.roster_user.help.services",
+                "You haven't linked your user profile to any external services. You can link your Canvas account to services like X.com. This will make it easier for fellow course and group members to link up with you outside of class.",
+                &[],
+            ));
+            let link_svc = html_escape(&crate::i18n::t(
+                l,
+                "context.roster_user.links.link_services",
+                "Link web services to my account",
+                &[],
+            ));
+            right.push_str(&format!(
+                "<p>\n{help_svc}\n</p>\n<p>\n<a href=\"/about/{me}#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> {link_svc}</a>\n</p>\n"
+            ));
+        } else if me == target && !canvas_db::users_rows::find_user_for_profile_settings(pool, target).await?
+            .is_some_and(|u| u.show_user_services == Some(true)) {
+            let help = html_escape(&crate::i18n::t(l, "context.roster_user.help.list_services",
+                "You haven't enabled your list of registered services. Enabling this list will let fellow course and group members more easily link up with you outside of class.", &[]));
+            let label = html_escape(&crate::i18n::t(l, "context.roster_user.labels.public_list_services",
+                "Let fellow course/group members see which services I've linked to my profile", &[]));
+            right.push_str(&format!(r#"<p>{help}</p>
+    <p><input type="checkbox" id="show_user_services" class="show_user_services_checkbox"/><label for="show_user_services">{label}</label></p>"#));
+        }
+        right.push_str("</div>\n");
 
-    let mut content = format!("<h1>{} </h1>\n", html_escape(&name));
-    if view_tokens {
-        let tok_lbl = html_escape(&crate::i18n::t(
-            l,
-            "context.roster_user.access_tokens",
-            "Access Tokens",
-            &[],
-        ));
-        content.push_str(&format!(
-            "<fieldset id=\"access_tokens\">\n<legend>{tok_lbl}</legend>\n<div id=\"user_access_tokens_react_mount_point\"></div>\n</fieldset>\n"
-        ));
-    }
-    if read_profile {
-        let recent_lbl = html_escape(&crate::i18n::t(
-            l,
-            "context.roster_user.headings.recent_messages",
-            "Recent Messages",
-            &[],
-        ));
-        let no_msgs = html_escape(&crate::i18n::t(
-            l,
-            "context.roster_user.no_messages",
-            "No Messages",
-            &[],
-        ));
-        content.push_str(&format!("<h2>{recent_lbl}</h2>\n{no_msgs}\n"));
-    }
+        let pronouns = user.pronouns.as_ref().map(|p| format!("<i>({})</i>", html_escape(p))).unwrap_or_default();
+        let mut content = format!("<h1>{} {pronouns}</h1>\n", html_escape(&name));
+        if shell.avatars_enabled {
+            let (url, alt) = if reported && !remove_avatar {
+                ("/images/messages/avatar-50.png".to_owned(), String::new())
+            } else {
+                (roster_user::avatar_url(&req, &shell, &user)?, short_name.clone())
+            };
+            content.push_str(&format!(r#"<div style="margin-bottom: 20px;">
+    <span class="fs-exclude avatar " style="background-image: url({})"><span class="screenreader-only">{}</span></span>
+    "#, html_escape(&url), html_escape(&alt)));
+            if remove_avatar {
+                let label = html_escape(&crate::i18n::t(l, "context.roster_user.links.remove_avatar", "Remove avatar picture", &[]));
+                content.push_str(&format!(r##"<a href="#" class="remove_avatar_picture_link">{label}</a>"##));
+            } else if !reported {
+                let label = html_escape(&crate::i18n::t(l, "context.roster_user.links.report_avatar", "Report inappropriate picture", &[]));
+                content.push_str(&format!(r#"<a href="{base}/images/users/{target}/report" class="report_avatar_picture_link">{label}</a>"#));
+            }
+            content.push_str("\n</div>\n");
+        }
+        if view_tokens {
+            let tok_lbl = html_escape(&crate::i18n::t(
+                l,
+                "context.roster_user.access_tokens",
+                "Access Tokens",
+                &[],
+            ));
+            content.push_str(&format!(
+                "<fieldset id=\"access_tokens\">\n<legend>{tok_lbl}</legend>\n<div id=\"user_access_tokens_react_mount_point\"></div>\n</fieldset>\n"
+            ));
+        }
+        if show_messages {
+            let recent_lbl = html_escape(&crate::i18n::t(
+                l,
+                "context.roster_user.headings.recent_messages",
+                "Recent Messages",
+                &[],
+            ));
+            let no_msgs = html_escape(&crate::i18n::t(
+                l,
+                "context.roster_user.no_messages",
+                "No Messages",
+                &[],
+            ));
+            let no_msgs = if messages.is_empty() { &no_msgs } else { &messages };
+            content.push_str(&format!("<h2>{recent_lbl}</h2>\n{no_msgs}\n"));
+        }
+
+        (right, content)
+    };
 
     let mut env = Map::new();
     env.insert("USER_ID".into(), json!(target));
@@ -462,10 +537,20 @@ async fn group_roster_user_page(
     );
     env.insert("CONTEXT_USER_DISPLAY_NAME".into(), json!(short_name));
 
+    let own = own_profile.is_some();
+    if let Some(profile) = own_profile {
+        if let Some(p) = profile {
+            env.insert("PROFILE".into(), Value::Object(p));
+        }
+        let folder = canvas_db::users_rows::get_or_create_profile_pics_folder(pool, me, shell.root.id, now).await?;
+        env.insert("folder_id".into(), json!(folder));
+    }
     let page = ctx.page(Page {
-        title: Some(crate::i18n::join_title(l, &[&short_name, &gname])),
-        js_bundles: vec!["user_name", "context_roster_user"],
-        css_bundles: vec!["roster_user", "pairing_code"],
+        title: Some(crate::i18n::join_title(l, &[&title_name, &gname])),
+        js_bundles,
+        css_bundles,
+        body_classes: if profiles { vec!["not-editing"] } else { vec![] },
+        raw_env_keys: if own { vec!["PROFILE.known_user"] } else { vec![] },
         env,
         content,
         right_side: Some(right),
@@ -474,7 +559,7 @@ async fn group_roster_user_page(
                 crate::i18n::t(l, "crumbs.people", "People", &[]),
                 format!("/groups/{gid}/users"),
             ),
-            Crumb::link(&short_name, format!("/groups/{gid}/users/{target}")),
+            Crumb::link(crumb, format!("/groups/{gid}/users/{target}")),
         ],
         active_tab: Some("people".into()),
         ..Page::default()
@@ -506,28 +591,6 @@ fn aua_icon(cat: Option<&str>) -> &'static str {
         "syllabus" => "icon-syllabus",
         "topics" => "icon-discussion",
         _ => "icon-question",
-    }
-}
-
-fn aua_class_name(asset_code: Option<&str>) -> Option<&'static str> {
-    let raw = asset_code?;
-    let tail = raw.rsplit(':').next().unwrap_or(raw);
-    let prefix = tail.rsplit_once('_')?.0;
-    match prefix {
-        "calendar_event" => Some("calendar_event"),
-        "assignment" => Some("assignment"),
-        "discussion_topic" => Some("discussion_topic"),
-        "announcement" => Some("discussion_topic"),
-        "attachment" => Some("attachment"),
-        "wiki_page" => Some("wiki_page"),
-        "context_module" => Some("context_module"),
-        "enrollment" => Some("enrollment"),
-        "course" | "group" | "user" => Some(""),
-        "collaboration" => Some("collaboration"),
-        "web_conference" => Some("web_conference"),
-        "context_external_tool" => Some("context_external_tool"),
-        "quiz" | "quizzes/quiz" => Some("Quiz"),
-        _ => None,
     }
 }
 
@@ -643,7 +706,7 @@ pub async fn course_roster_user_usage(
         .await;
     }
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
         course_usage_html(req, course_id, user_id, headers)
     })
     .await
@@ -710,12 +773,7 @@ async fn usage_json(call: &Call, all: &[udb::AssetUserAccessRow], base_url: &str
     let mut out = Vec::with_capacity(slice.len());
     for r in slice {
         let readable = aua_readable_name(pool, r, "en", false).await?;
-        let cls = match aua_class_name(r.asset_code.as_deref()) {
-            Some("") => None,
-            Some(c) => Some(c),
-            None if r.asset_code.is_some() => return Err(Fallback("usage unknown asset_class_name")),
-            None => None,
-        };
+        let cls = udb::usage_asset_class(pool, r).await?;
         let icon = aua_icon(r.asset_category.as_deref());
         let mut m = Map::new();
         m.insert("id".into(), json!(r.id));
@@ -756,7 +814,6 @@ async fn course_usage_html(
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
     req.ctx.localized = true;
-    // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
     let cid = match crate::routes::courses::page_course_id(&req, &raw_course, &headers, None).await? {
         Ok(id) => id,
@@ -785,9 +842,8 @@ async fn course_usage_html(
     };
     let all = udb::course_user_usage_rows(pool, cid, uid).await?;
     let total_pages = all.len().div_ceil(50).max(1);
-    if total_pages > 1 {
-        return Err(Fallback("course usage multi-page will_paginate"));
-    }
+    let current = req.params.get("page").map(crate::api::paginate::ruby_to_i).unwrap_or(1).max(1);
+    let start = (current as usize - 1).saturating_mul(50);
     let l = shell.locale.as_str();
     let last_activity = udb::course_user_last_activity_at(pool, cid, uid).await?;
     let now = zone.utc_to_local(req.ctx.clock.now_naive());
@@ -860,13 +916,9 @@ async fn course_usage_html(
          <th style=\"text-align: {dir_right};\">{th_part}</th>\n\
          <th>{th_last}</th>\n    </tr>\n  </thead>\n  <tbody>\n"
     ));
-    for r in &all {
+    for r in all.iter().skip(start).take(50) {
         let readable = aua_readable_name(pool, r, l, true).await?;
-        let cls = match aua_class_name(r.asset_code.as_deref()) {
-            Some(c) => c,
-            None if r.asset_code.is_some() => return Err(Fallback("course usage html unknown asset_class_name")),
-            None => "",
-        };
+        let cls = udb::usage_asset_class(pool, r).await?.unwrap_or_default();
         let icon = aua_icon(r.asset_category.as_deref());
         let mut view = r.view_score.unwrap_or(0.0);
         if r.asset_group_code.as_deref() == Some("quizzes") {
@@ -892,6 +944,11 @@ async fn course_usage_html(
         "    <tr class=\"access blank\" style=\"display: none;\">\n      <td class=\"name_holder\">\n        <i class=\"icon\" aria-hidden=\"true\"></i>\n        <span class=\"readable_name\">&nbsp;</span>\n      </td>\n      <td class=\"view_score\">&nbsp;</td>\n      <td class=\"participate_score\">&nbsp;</td>\n      <td class=\"last_viewed time_ago_date\">&nbsp;</td>\n    </tr>\n  </tbody>\n</table>\n</div>\n",
     );
 
+    let path = format!("/courses/{cid}/users/{uid}/usage");
+    let defaults = [("context_id", cid.to_string()), ("context_type", "Course".to_owned())];
+    content.push_str(&page::will_paginate::render(
+        current, total_pages as i64, |p| page::will_paginate::href(&path, &req.params, &defaults, p), None,
+    ));
     let back_lbl = html_escape(&crate::i18n::t(
         l,
         "context.roster_user_usage.links.back_to_user",
@@ -948,7 +1005,7 @@ pub async fn group_roster_user_usage(
         .await;
     }
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
         group_usage_html(req, group_id, user_id, headers)
     })
     .await
@@ -1017,32 +1074,23 @@ async fn group_usage_html(
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
     req.ctx.localized = true;
-    // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
     let Some(gid) = crate::api::find::group_id(&req.ctx, &raw_group).await? else {
         return page::error_pages::not_found_page(&req, &headers, None).await;
     };
-    let ctx = GroupShell::load(&req, &shell, gid, &["read_reports"]).await?;
-    if !ctx.can("read_reports") {
-        let public = ctx
-            .group
-            .is_public
-            .unwrap_or(false)
-            .then(|| ctx.group.name.clone().unwrap_or_default());
-        let wrap = Box::new(move |p| Page {
-            js_env_from_view: true,
-            ..ctx.page(p)
-        });
-        return crate::routes::groups_collab::pages::render_unauthorized_page(
-            &req,
-            &shell,
-            &headers,
-            wrap,
-            public.as_deref(),
-            None,
-            false,
-        )
-        .await;
-    }
-    Err(Fallback("group usage authorized html"))
+    let ctx = GroupShell::load(&req, &shell, gid, &[]).await?;
+    // Group has no policy rule granting read_reports, even for an
+    // account administrator. The action stops at authorized_action.
+    let public = ctx
+        .group
+        .is_public
+        .unwrap_or(false)
+        .then(|| ctx.group.name.clone().unwrap_or_default());
+    let wrap = Box::new(move |p| Page {
+        js_env_from_view: true,
+        ..ctx.page(p)
+    });
+    crate::routes::groups_collab::pages::render_unauthorized_page(
+        &req, &shell, &headers, wrap, public.as_deref(), None, false,
+    ).await
 }

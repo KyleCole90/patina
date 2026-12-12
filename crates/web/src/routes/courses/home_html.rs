@@ -344,33 +344,20 @@ async fn course_show_page(
     req.ctx.localized = true;
     let pool = req.ctx.app.db.default_pool();
     let course = cdb::course_by_id(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
-    let shell = if req.ctx.login.is_none() && !course.homeroom_course {
+    let k5 = !course.horizon_course
+        && account_inherited_bool(&pedb::account_chain_settings(pool, course.account_id).await?, "enable_as_k5_account", false);
+    // nobody logged in: K-5 homes, like ordinary ones, render on the anonymous shell
+    if k5 && req.ctx.login.is_none() && !crate::routes::auth::login_redirect::anon_can_read_course(&req, cid).await? {
+        return crate::routes::auth::login_redirect::redirect_to_login(&req, cookie_header.as_deref())
+            .map(crate::routes::auth::login_redirect::no_cache);
+    }
+    let shell = if req.ctx.login.is_none() && (k5 || !course.homeroom_course) {
         Shell::load_anonymous(&req).await?
     } else {
         Shell::load_k5_observed_nicknames_embed(&req, Some(cid), cookie_header.as_deref()).await?
     };
-    if !course.horizon_course {
-        let acct_chain = pedb::account_chain_settings(pool, course.account_id).await?;
-        if account_inherited_bool(&acct_chain, "enable_as_k5_account", false) {
-            if for_reload {
-                return Err(Fallback("courses#show k5 for_reload notice"));
-            }
-            if course.homeroom_course {
-                return crate::routes::k5_subject::course_show_k5_homeroom(
-                    req, shell, cid, course,
-                )
-                .await;
-            }
-            return crate::routes::k5_subject::course_show_k5_subject(
-                req,
-                shell,
-                cid,
-                course,
-                cookie_header,
-                headers,
-            )
-            .await;
-        }
+    if k5 {
+        return crate::routes::k5_subject::course_show(req, shell, cid, course, cookie_header, headers).await;
     }
     if shell.facts.observation_links.iter().any(|&(o, _)| o == shell.me()) {
         return Err(Fallback("observer links"));
@@ -381,20 +368,7 @@ async fn course_show_page(
     if unported::account_notifications(pool).await? {
         return Err(Fallback("courses#show global announcements"));
     }
-    // `@context.claim if @context.created?` (before any rights check):
-    // the save's `update_enrolled_users` touches enrollments and users
-    let mut course = if course.workflow_state == "created" {
-        let now = req.ctx.clock.now_naive();
-        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-        // write-safety: Rails' rerun finds the course claimed
-        cdb::set_course_workflow_state(&mut tx, cid, "claimed", now).await?;
-        tx.commit().await.map_err(crate::api::Fallback::after_write)?;
-        // write-safety: the claim above did it; Rails' rerun finds the course claimed
-        cdb::touch_course_enrollments_and_users(pool, cid, now).await?;
-        cdb::course_by_id(pool, cid).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?
-    } else {
-        course
-    };
+    let mut course = claim_created(&req, course).await?;
     if course.horizon_course || course.homeroom_course {
         return Err(Fallback("horizon or homeroom course"));
     }
@@ -2045,38 +2019,7 @@ async fn course_show_page(
         }
         right.push_str("    </div>\n");
     }
-    // `visible_self_enrollment_option`
-    let active_enrollment = enrollment.as_ref().filter(|e| e.workflow_state == "active");
-    if course.workflow_state == "available"
-        && self_enrollment
-        && course.open_enrollment.unwrap_or(false)
-        && active_enrollment.is_none()
-    {
-        let code = course.self_enrollment_code.as_deref().unwrap_or_default();
-        let join_lbl = html_escape(&crate::i18n::t(
-            l,
-            "courses.course_show_secondary.links.join_course",
-            "Join this Course",
-            &[],
-        ));
-        right.push_str(&format!(
-            "    <a href=\"{base_url}/enroll/{}\" class=\"btn button-sidebar-wide self_enrollment_link\">\n      <i class=\"icon-user-add\"></i>\n      {join_lbl}\n    </a>\n",
-            html_escape(code)
-        ));
-    } else if let Some(e) = active_enrollment
-        && canvas_db::courses_self_enroll::enrollment_self_enrolled(pool, e.id).await?
-    {
-        let drop_lbl = html_escape(&crate::i18n::t(
-            l,
-            "courses.course_show_secondary.links.drop_course",
-            "Drop this Course",
-            &[],
-        ));
-        right.push_str(&format!(
-            "    <a href=\"#\" class=\"btn button-sidebar-wide self_unenrollment_link\">\n      <i class=\"icon-end\"></i>\n      {drop_lbl}\n    </a>\n    <div id=\"self_unenrollment_modal_mount_point\" data-api-url=\"/courses/{cid}/self_unenrollment/{}\"></div>\n",
-            html_escape(&e.uuid)
-        ));
-    }
+    self_enrollment_sidebar(pool, &course, enrollment.as_ref(), &base_url, l, &mut right).await?;
     if enrollment_is_student {
         let cal_lbl = html_escape(&crate::i18n::t(
             l,
@@ -2312,13 +2255,7 @@ async fn course_show_page(
         keyboard_navigation: classic_kb_nav,
         padless: is_wiki_home,
         student_view_button,
-        flash_now: if for_reload {
-            vec![("notice", crate::i18n::t(l, "courses.notices.updated", "Course was successfully updated.", &[]))]
-        } else if let Some(notice) = invite.as_ref().and_then(|i| i.notice.clone()) {
-            vec![notice]
-        } else {
-            vec![]
-        },
+        flash_now: show_notice(&req, l, invite.as_ref()),
         ..Page::default()
     });
     render_home(&req, &shell, &course, page, display_short, enrollment.as_ref(), invite, is_assignments_home).await
@@ -3634,13 +3571,92 @@ fn avatars_service_enabled(allowed_services: Option<&str>) -> bool {
     on
 }
 
+pub(crate) async fn self_enrollment_sidebar(
+    pool: &canvas_db::PgPool,
+    course: &cdb::CourseFull,
+    enrollment: Option<&cdb::CourseHomeEnrollmentRow>,
+    base_url: &str,
+    l: &str,
+    right: &mut String,
+) -> Result<(), Fallback> {
+    let cid = course.id;
+    // `visible_self_enrollment_option`
+    let chain = canvas_db::courses_self_enroll::course_account_settings_chain(pool, cid).await?;
+    let active_enrollment = enrollment.filter(|e| e.workflow_state == "active");
+    if course.workflow_state == "available"
+        && super::self_enroll::enabled(course.self_enrollment, course.sis_source_id.as_deref(), &chain)
+        && course.open_enrollment.unwrap_or(false)
+        && active_enrollment.is_none()
+    {
+        let generated;
+        let code = if let Some(code) = course.self_enrollment_code.as_deref() {
+            code
+        } else {
+            generated = super::generate_self_enrollment_code(pool).await?;
+            generated.as_deref().unwrap_or_default()
+        };
+        let join_lbl = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.links.join_course",
+            "Join this Course",
+            &[],
+        ));
+        right.push_str(&format!(
+            "    <a href=\"{base_url}/enroll/{}\" class=\"btn button-sidebar-wide self_enrollment_link\">\n      <i class=\"icon-user-add\"></i>\n      {join_lbl}\n    </a>\n",
+            html_escape(code)
+        ));
+    } else if let Some(e) = active_enrollment
+        && canvas_db::courses_self_enroll::enrollment_self_enrolled(pool, e.id).await?
+    {
+        let drop_lbl = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.links.drop_course",
+            "Drop this Course",
+            &[],
+        ));
+        right.push_str(&format!(
+            "    <a href=\"#\" class=\"btn button-sidebar-wide self_unenrollment_link\">\n      <i class=\"icon-end\"></i>\n      {drop_lbl}\n    </a>\n    <div id=\"self_unenrollment_modal_mount_point\" data-api-url=\"/courses/{cid}/self_unenrollment/{}\"></div>\n",
+            html_escape(&e.uuid)
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn claim_created(req: &Req, course: cdb::CourseFull) -> Result<cdb::CourseFull, Fallback> {
+    let cid = course.id;
+    let pool = req.ctx.app.db.default_pool();
+    // `@context.claim if @context.created?` (before any rights check):
+    // the save's `update_enrolled_users` touches enrollments and users
+    let course = if course.workflow_state == "created" {
+        let now = req.ctx.clock.now_naive();
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+        // write-safety: Rails' rerun finds the course claimed
+        cdb::set_course_workflow_state(&mut tx, cid, "claimed", now).await?;
+        tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+        // write-safety: a claimed course skips this whole branch on a retry
+        cdb::touch_course_enrollments_and_users(pool, cid, now).await.map_err(Fallback::after_write)?;
+        cdb::course_by_id(pool, cid).await.map_err(Fallback::after_write)?.ok_or(Fallback::AFTER_WRITE)?
+    } else {
+        course
+    };
+    Ok(course)
+}
+
+pub(crate) fn show_notice(req: &Req, locale: &str, invite: Option<&Invite>) -> Vec<(&'static str, String)> {
+    if req.params.get("for_reload").is_some() {
+        vec![("notice", crate::i18n::t(locale, "courses.notices.updated", "Course was successfully updated.", &[]))]
+    } else {
+        invite.and_then(|i| i.notice.clone()).into_iter().collect()
+    }
+}
+
 /// What `check_enrollment` leaves for show: the flash notice it rendered
 /// and the session it wrote.
-struct Invite {
-    notice: Option<(&'static str, String)>,
-    cookie: axum::http::HeaderValue,
+pub(crate) struct Invite {
+    pub(crate) notice: Option<(&'static str, String)>,
+    pub(crate) cookie: axum::http::HeaderValue,
     /// `shared/_dashboard_invitation` under previews
-    banner: Option<String>,
+    pub(crate) banner: Option<String>,
 }
 
 /// `check_enrollment` on show with the user's own pending invitation:
@@ -3648,7 +3664,7 @@ struct Invite {
 /// show renders on as a member. A preview renders the page for the invited
 /// user with the invitation banner and `check_for_readonly_enrollment_state`'s
 /// `html_notice`.
-async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Option<&str>) -> Result<Option<Invite>, Fallback> {
+pub(crate) async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Option<&str>) -> Result<Option<Invite>, Fallback> {
     use super::invitation;
     let key = &req.ctx.app.cookie_key;
     let now_ts = req.ctx.clock.now().timestamp();

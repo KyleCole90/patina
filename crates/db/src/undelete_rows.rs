@@ -476,20 +476,19 @@ pub async fn find_group_category_any_state(
     .await
 }
 
-pub async fn group_category_has_groups(pool: &PgPool, cat_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.groups WHERE group_category_id = $1)")
-        .bind(cat_id)
-        .fetch_one(pool)
-        .await
-}
-
 pub async fn restore_group_category(
     pool: &PgPool,
     id: i64,
     now: NaiveDateTime,
 ) -> Result<RestorableGroupCategory, sqlx::Error> {
     sqlx::query_as(
-        "UPDATE public.group_categories
+        "WITH restored_groups AS (
+            UPDATE public.groups g SET workflow_state = 'available', deleted_at = NULL
+            FROM public.group_categories c
+            WHERE c.id = $1 AND g.group_category_id = c.id
+              AND g.deleted_at BETWEEN c.deleted_at - INTERVAL '10 minutes' AND c.deleted_at
+         )
+         UPDATE public.group_categories
          SET deleted_at = NULL, updated_at = $2
          WHERE id = $1
          RETURNING id, context_id, context_type, name, role, deleted_at, self_signup,
@@ -543,23 +542,21 @@ pub async fn find_assignment_group_any_state(
     .await
 }
 
-pub async fn assignment_group_has_assignments(
-    pool: &PgPool,
-    ag_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.assignments WHERE assignment_group_id = $1)")
-        .bind(ag_id)
-        .fetch_one(pool)
-        .await
-}
-
 pub async fn restore_assignment_group(
     pool: &PgPool,
     id: i64,
     now: NaiveDateTime,
 ) -> Result<RestorableAssignmentGroup, sqlx::Error> {
     sqlx::query_as(
-        "UPDATE public.assignment_groups
+        "WITH restored_scores AS (
+            UPDATE public.scores s SET workflow_state = 'active', updated_at = $2
+            FROM public.enrollments e, public.assignment_groups ag
+            WHERE s.assignment_group_id = ag.id AND ag.id = $1 AND s.workflow_state = 'deleted'
+              AND s.enrollment_id = e.id AND e.course_id = ag.context_id
+              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+              AND e.workflow_state NOT IN ('completed', 'deleted')
+         )
+         UPDATE public.assignment_groups
          SET workflow_state = 'available', updated_at = $2
          WHERE id = $1
          RETURNING id, name, context_id, context_type, position, assignment_weighting_scheme,
@@ -765,4 +762,287 @@ pub async fn group_user_usage_rows(
     .bind(user_id)
     .fetch_all(pool)
     .await
+}
+
+/// Context.find_asset_by_asset_string followed by AssetUserAccess#asset_class_name.
+/// The type whitelist is Context::ASSET_TYPES. A missing or out-of-context
+/// record has no class, even if its asset string has a recognized prefix.
+pub async fn usage_asset_class(pool: &PgPool, row: &AssetUserAccessRow) -> Result<Option<&'static str>, sqlx::Error> {
+    let Some(code) = row.asset_code.as_deref().and_then(|s| s.trim_end_matches(':').rsplit(':').next()) else {
+        return Ok(None);
+    };
+    let Some((prefix, id)) = code.rsplit_once('_') else { return Ok(None) };
+    let Ok(id) = id.parse::<i64>() else { return Ok(None) };
+    let (table, class, scoped) = match prefix {
+        "announcement" | "discussion_topic" => ("discussion_topics", "discussion_topic", true),
+        "assessment_question" => ("assessment_questions", "assessment_question", true),
+        "assessment_question_bank" => ("assessment_question_banks", "assessment_question_bank", true),
+        "assignment" => ("assignments", "assignment", true),
+        "assignment_group" => ("assignment_groups", "assignment_group", true),
+        "attachment" => ("attachments", "attachment", true),
+        "calendar_event" => ("calendar_events", "calendar_event", true),
+        "collaboration" => ("collaborations", "collaboration", true),
+        "content_tag" => ("content_tags", "content_tag", true),
+        "context_external_tool" => ("context_external_tools", "context_external_tool", true),
+        "context_module" => ("context_modules", "context_module", true),
+        "discussion_entry" => ("discussion_entries", "discussion_entry", false),
+        "enrollment" => ("enrollments", "enrollment", false),
+        "eportfolio" => ("eportfolios", "eportfolio", false),
+        "folder" => ("folders", "folder", true),
+        "learning_outcome" => ("learning_outcomes", "learning_outcome", true),
+        "learning_outcome_group" => ("learning_outcome_groups", "learning_outcome_group", true),
+        "media_object" => ("media_objects", "media_object", true),
+        "progress" => ("progresses", "progress", true),
+        "quiz" => ("quizzes", "quizzes/quiz", true),
+        "quiz_group" => ("quiz_groups", "quizzes/quiz_group", false),
+        "quiz_question" => ("quiz_questions", "quizzes/quiz_question", false),
+        "quiz_submission" => ("quiz_submissions", "quizzes/quiz_submission", false),
+        "rubric" => ("rubrics", "rubric", true),
+        "rubric_association" => ("rubric_associations", "rubric_association", true),
+        "submission" => ("submissions", "submission", false),
+        "web_conference" => ("web_conferences", "web_conference", true),
+        "wiki" => ("wikis", "wiki", false),
+        "wiki_page" => ("wiki_pages", "wiki_page", true),
+        _ => return Ok(None),
+    };
+    if table == "enrollments" {
+        let ty: Option<String> = sqlx::query_scalar("SELECT type FROM public.enrollments WHERE id = $1 AND course_id = $2")
+            .bind(id).bind(row.context_id).fetch_optional(pool).await?;
+        return Ok(match ty.as_deref() {
+            Some("StudentEnrollment") => Some("student_enrollment"),
+            Some("TeacherEnrollment") => Some("teacher_enrollment"),
+            Some("TaEnrollment") => Some("ta_enrollment"),
+            Some("ObserverEnrollment") => Some("observer_enrollment"),
+            Some("DesignerEnrollment") => Some("designer_enrollment"),
+            Some("StudentViewEnrollment") => Some("student_view_enrollment"),
+            Some(_) => Some(class),
+            None => None,
+        });
+    }
+    if table == "discussion_topics" {
+        let ty: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT type FROM public.discussion_topics WHERE id = $1 AND context_id = $2 AND context_type = $3",
+        )
+        .bind(id).bind(row.context_id).bind(&row.context_type).fetch_optional(pool).await?;
+        return Ok(match ty {
+            Some(Some(t)) if t == "Announcement" => Some("announcement"),
+            Some(_) if prefix != "announcement" => Some(class),
+            _ => None,
+        });
+    }
+    let filter = if scoped { " AND context_id = $2 AND context_type = $3" } else { "" };
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM public.{table} WHERE id = $1{filter})");
+    let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(id);
+    if scoped {
+        q = q.bind(row.context_id).bind(&row.context_type);
+    }
+    Ok(q.fetch_one(pool).await?.then_some(class))
+}
+
+/// Active Record models for the undelete and Horizon validation responses.
+/// Only names from this enum enter dynamic SQL.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RecordKind {
+    LearningOutcome,
+    Group, Assignment, WikiPage, DiscussionTopic, Module, Rubric, RubricAssociation, Collaboration, Enrollment, Quiz, Attachment,
+}
+
+impl RecordKind {
+    fn table(self) -> &'static str {
+        match self {
+            Self::LearningOutcome => "learning_outcomes",
+            Self::Group => "groups",
+            Self::Assignment => "assignments",
+            Self::WikiPage => "wiki_pages",
+            Self::DiscussionTopic => "discussion_topics",
+            Self::Module => "context_modules",
+            Self::Rubric => "rubrics",
+            Self::RubricAssociation => "rubric_associations",
+            Self::Collaboration => "collaborations",
+            Self::Enrollment => "enrollments",
+            Self::Quiz => "quizzes",
+            Self::Attachment => "attachments",
+        }
+    }
+}
+
+/// The ordinary Active Record JSON (with the class's serialized columns
+/// decoded by the handler). Read first, including any association needed
+/// by a restore callback, before saving anything.
+pub async fn model_records(
+    pool: &PgPool, kind: RecordKind, context: &str, cid: i64, ids: &[i64],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    let sql = match kind {
+        RecordKind::Group => "SELECT g.id, (to_jsonb(g) - 'uuid' || jsonb_build_object('group_category', gc.name))::text
+            FROM public.groups g LEFT JOIN public.group_categories gc ON gc.id = g.group_category_id
+            WHERE g.id = ANY($1) AND g.context_id = $2 AND g.context_type = $3".to_owned(),
+        RecordKind::Enrollment => "SELECT id, row_to_json(e)::text FROM public.enrollments e
+            WHERE id = ANY($1) AND course_id = $2 AND $3 = 'Course' AND workflow_state <> 'deleted'".to_owned(),
+        _ => format!("SELECT id, row_to_json(t)::text FROM public.{} t
+            WHERE id = ANY($1) AND context_id = $2 AND context_type = $3", kind.table()),
+    };
+    sqlx::query_as(&sql).bind(ids).bind(cid).bind(context).fetch_all(pool).await
+}
+
+pub async fn restore_state(
+    conn: &mut sqlx::PgConnection,
+    kind: RecordKind,
+    context: &str,
+    cid: i64,
+    id: i64,
+    state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if kind == RecordKind::Enrollment {
+        return crate::enrollments_store::update_enrollment_workflow_state(conn, id, state, Some(None), now).await;
+    }
+    let extra = match kind {
+        RecordKind::Group => ", deleted_at = NULL",
+        RecordKind::WikiPage => ", revised_at = $4",
+        _ => "",
+    };
+    let column = if kind == RecordKind::Attachment { "file_state" } else { "workflow_state" };
+    let sql = format!("UPDATE public.{} SET {column} = $3, updated_at = $4{extra}
+                       WHERE id = $1 AND context_type = $5 AND context_id = $2 AND {column} IS DISTINCT FROM $3", kind.table());
+    sqlx::query(&sql).bind(id).bind(cid).bind(state).bind(now).bind(context).execute(&mut *conn).await?;
+    Ok(())
+}
+
+/// Assignment#each_submission_type, in callback order. A linked wiki
+/// page is submittable only in a course using conditional release.
+pub async fn submittables(pool: &PgPool, id: i64, include_pages: bool) -> Result<Vec<(RecordKind, i64)>, sqlx::Error> {
+    let mut items = Vec::new();
+    for kind in [RecordKind::DiscussionTopic, RecordKind::Quiz, RecordKind::WikiPage] {
+        if !include_pages && kind == RecordKind::WikiPage { continue; }
+        let sql = format!("SELECT id FROM public.{} WHERE assignment_id = $1 ORDER BY id LIMIT 1", kind.table());
+        if let Some(child) = sqlx::query_scalar(&sql).bind(id).fetch_optional(pool).await? {
+            items.push((kind, child));
+        }
+    }
+    Ok(items)
+}
+
+pub async fn child_topics(pool: &PgPool, id: i64) -> Result<Vec<(String, i64, i64)>, sqlx::Error> {
+    sqlx::query_as("SELECT context_type, context_id, id FROM public.discussion_topics WHERE root_topic_id = $1 ORDER BY id")
+        .bind(id).fetch_all(pool).await
+}
+
+pub async fn deleted_course_topic(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.discussion_topics
+        WHERE id = $1 AND context_type = 'Course' AND workflow_state = 'deleted')")
+        .bind(id).fetch_one(pool).await
+}
+
+pub async fn student_topic_entries(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.discussion_topics root
+        JOIN public.discussion_topics t ON (CASE WHEN root.group_category_id IS NULL
+          THEN t.id = root.id ELSE t.root_topic_id = root.id END)
+        JOIN public.discussion_entries e ON e.discussion_topic_id = t.id AND e.workflow_state = 'active'
+        JOIN public.enrollments en ON en.user_id = e.user_id AND en.type = 'StudentEnrollment'
+          AND en.course_id = root.context_id AND root.context_type = 'Course'
+        WHERE root.id = $1)").bind(id).fetch_one(pool).await
+}
+
+pub async fn restore_topic_sections(conn: &mut sqlx::PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.discussion_topic_section_visibilities SET workflow_state = 'active', updated_at = $2
+        WHERE id IN (SELECT DISTINCT ON(course_section_id) id FROM public.discussion_topic_section_visibilities
+        WHERE discussion_topic_id = $1 ORDER BY course_section_id, id) AND workflow_state <> 'active'")
+        .bind(id).bind(now).execute(conn).await?;
+    Ok(())
+}
+
+/// Only tags deleted alongside this module are revived. ContentTag
+/// mirrors the asset's visibility and (except for files and tools) title.
+pub async fn restore_module_tags(conn: &mut sqlx::PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("WITH candidates AS (
+        SELECT t.id, COALESCE(a.title, w.title, d.title, q.title, t.title) AS title,
+               COALESCE(a.workflow_state, w.workflow_state, d.workflow_state, q.workflow_state,
+                 CASE WHEN f.file_state = 'deleted' THEN 'deleted' WHEN f.id IS NOT NULL AND NOT f.locked THEN 'active' END,
+                 'unpublished') AS state
+        FROM public.context_modules m JOIN public.content_tags t ON t.context_module_id = m.id
+        LEFT JOIN public.assignments a ON t.content_type = 'Assignment' AND a.id = t.content_id
+        LEFT JOIN public.wiki_pages w ON t.content_type = 'WikiPage' AND w.id = t.content_id
+        LEFT JOIN public.discussion_topics d ON t.content_type = 'DiscussionTopic' AND d.id = t.content_id
+        LEFT JOIN public.quizzes q ON t.content_type IN ('Quiz','Quizzes::Quiz') AND q.id = t.content_id
+        LEFT JOIN public.attachments f ON t.content_type = 'Attachment' AND f.id = t.content_id
+        WHERE m.id = $1 AND m.workflow_state = 'deleted' AND t.workflow_state = 'deleted'
+          AND t.updated_at BETWEEN m.deleted_at - INTERVAL '5 seconds' AND m.deleted_at + INTERVAL '5 seconds')
+        UPDATE public.content_tags t SET title = c.title, updated_at = $2,
+          workflow_state = CASE WHEN c.state IN ('active','available','published') THEN 'active' ELSE 'unpublished' END
+        FROM candidates c WHERE t.id = c.id AND c.state <> 'deleted'")
+        .bind(id).bind(now).execute(conn).await?;
+    Ok(())
+}
+
+pub async fn restore_attachment_folders(conn: &mut sqlx::PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("WITH RECURSIVE ancestors(id, parent_folder_id) AS (
+        SELECT id, parent_folder_id FROM public.folders WHERE id = $1 AND workflow_state = 'deleted'
+        UNION SELECT f.id, f.parent_folder_id FROM public.folders f JOIN ancestors a ON f.id = a.parent_folder_id
+              WHERE f.workflow_state = 'deleted')
+        UPDATE public.folders SET workflow_state = 'visible', updated_at = $2 WHERE id IN (SELECT id FROM ancestors)")
+        .bind(id).bind(now).execute(conn).await?;
+    Ok(())
+}
+
+pub async fn restore_rubric_associations(conn: &mut sqlx::PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.rubric_associations SET workflow_state = 'active', updated_at = $2
+                WHERE rubric_id = $1 AND workflow_state = 'deleted'")
+        .bind(id).bind(now).execute(conn).await?;
+    Ok(())
+}
+
+pub async fn restore_assignment_links(conn: &mut sqlx::PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.lti_resource_links SET workflow_state = 'active', updated_at = $2
+                 WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state = 'deleted'")
+        .bind(id).bind(now).execute(&mut *conn).await?;
+    sqlx::query("UPDATE public.comment_bank_items SET workflow_state = 'active'
+                 WHERE assignment_id = $1 AND workflow_state = 'deleted'")
+        .bind(id).execute(&mut *conn).await?;
+    sqlx::query("UPDATE public.content_tags SET workflow_state = 'active', updated_at = $2
+                 WHERE context_type = 'Assignment' AND context_id = $1 AND content_type = 'ContextExternalTool'")
+        .bind(id).bind(now).execute(&mut *conn).await?;
+    Ok(())
+}
+
+/// AssignmentGroup#restore leaves earlier deletions alone.
+pub async fn assignments_to_restore(pool: &PgPool, group: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT a.id FROM public.assignments a JOIN public.assignment_groups ag ON ag.id = a.assignment_group_id
+                        WHERE ag.id = $1 AND a.updated_at >= ag.updated_at ORDER BY a.position, a.id")
+        .bind(group).fetch_all(pool).await
+}
+
+#[derive(FromRow)]
+pub struct ProfileMessage {
+    pub id: i64,
+    pub discussion_topic_id: i64,
+    pub title: Option<String>,
+    pub parent_id: Option<i64>,
+    pub message: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub read_state: String,
+    pub editor_id: Option<i64>,
+    pub editor_name: Option<String>,
+    pub attachment_id: Option<i64>,
+    pub uuid: Option<String>,
+    pub display_name: Option<String>,
+}
+
+/// ContextController#roster_user filters locked topics and unreadable
+/// entries before taking ten. Page through candidates in newest_first order.
+pub async fn group_profile_messages(
+    pool: &PgPool, group: i64, author: i64, viewer: i64, offset: i64,
+) -> Result<Vec<ProfileMessage>, sqlx::Error> {
+    sqlx::query_as("SELECT e.id, e.discussion_topic_id, t.title, e.parent_id, e.message, e.created_at,
+        COALESCE(p.workflow_state, 'unread') AS read_state, e.editor_id, u.short_name AS editor_name,
+        a.id AS attachment_id, a.uuid, a.display_name
+        FROM public.discussion_entries e
+        JOIN public.discussion_topics t ON t.id = e.discussion_topic_id
+        LEFT JOIN public.discussion_entry_participants p ON p.discussion_entry_id = e.id AND p.user_id = $3
+        LEFT JOIN public.users u ON u.id = e.editor_id
+        LEFT JOIN public.attachments a ON a.id = e.attachment_id
+        WHERE t.context_type = 'Group' AND t.context_id = $1 AND t.workflow_state <> 'deleted'
+          AND (t.anonymous_state IS NULL OR t.anonymous_state = 'partial_anonymity')
+          AND e.workflow_state = 'active' AND e.user_id = $2 AND NOT e.is_anonymous_author
+        ORDER BY e.created_at DESC, e.id DESC LIMIT 25 OFFSET $4")
+        .bind(group).bind(author).bind(viewer).bind(offset).fetch_all(pool).await
 }

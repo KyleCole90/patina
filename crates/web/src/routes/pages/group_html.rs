@@ -20,6 +20,11 @@ use crate::page::rce::{RceInputs, insert_rce_js_env};
 use crate::page::{self, Crumb, GroupShell, Owner, Page, Req, Shell};
 
 const RIGHTS: &[&str] = &[
+    "read_as_admin",
+    "manage_grades",
+    "manage_assignments_add",
+    "manage_assignments_edit",
+    "manage_assignments_delete",
     "manage",
     "manage_content",
     "manage_course_content_edit",
@@ -231,12 +236,6 @@ async fn group_page_inner(
 ) -> Result<Response, Fallback> {
     // `:id` is `[^/]+`: a dot is part of the page's url
     crate::api::format::segment(&raw_group)?;
-    if raw_id == "new" {
-        return Err(Fallback("wiki_pages#show group new"));
-    }
-    if req.params.has("titleize") || req.params.has("module_item_id") {
-        return Err(Fallback("wiki_pages#show group params"));
-    }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     // `get_context`: `api_find(Group.active, params[:group_id])`
@@ -300,17 +299,62 @@ async fn group_page_inner(
         }
     };
     let effective_url = resolve_effective_url(pool, &pg, perm_links).await?.unwrap_or_default();
-    if pg.assignment_id.is_some() || pg.only_visible_to_overrides {
-        return Err(Fallback("wiki_pages#show group page visibility"));
-    }
-
     let (wiki_rights, page_rights, _) =
         eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, Some(pg.id), me, now).await?;
     let page_rights = page_rights.expect("page rights");
     let has = |k: &str| page_rights.iter().any(|&(r, v)| r == k && v);
-    if !edit && pg.id != 0 && effective_url != raw_id && !effective_url.is_empty() && has("read") {
-        let loc = format!("{}/groups/{gid}/pages/{}", shell.base_url, effective_url);
-        return Ok(crate::redirect::found(&loc));
+    // enforce_assignment_visible follows the action's authorization.
+    let authorized = if edit { has("update") || has("update_content") } else { has("read") };
+    if authorized && pg.id != 0 && ctx.has_membership_row
+        && !["read_as_admin", "manage_grades", "manage_assignments_add",
+            "manage_assignments_edit", "manage_assignments_delete"].iter().any(|r| ctx.can(r))
+        && !canvas_db::pages_store::wiki_page_visible_to_everyone(
+            pool, pg.id, pg.only_visible_to_overrides, pg.assignment_id,
+        ).await?
+    {
+        // Visibility queries join Course enrollments, so only a linked
+        // course assignment can give a member access to a restricted group page.
+        let visible = if let Some(aid) = pg.assignment_id {
+            if let Some(a) = canvas_db::serializer_assignment_rows::assignments(pool, &[aid]).await?.first() {
+                a.context_type == "Course" && canvas_db::pages_store::is_wiki_page_visible_to_students(
+                    pool, a.context_id, &[me.0], pg.id, Some(aid),
+                ).await?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !visible {
+            let loc = format!("{}/groups/{gid}/pages", shell.base_url);
+            let msg = crate::i18n::t_inferred(&shell.locale, "You do not have access to the requested resource.", &[]);
+            return super::html::redirect_with_flash(&req, &headers, &loc, "error", &msg);
+        }
+    }
+    // MarkDonePresenter can raise before the access log's after_action.
+    let missing_item = !edit && has("read") && !super::html::module_item_exists(&req).await?;
+    if !edit && pg.id != 0 && has("read") && !missing_item {
+        ddb::log_asset_access(
+            pool,
+            me.0,
+            "Group",
+            gid,
+            ctx.group.root_account_id,
+            &format!("wiki_page_{}", pg.id),
+            "wiki",
+            &format!("wiki_{}", wiki.id),
+            pg.title.as_deref(),
+            ctx.has_membership_row.then_some("GroupMembership"),
+            now,
+        )
+        .await?;
+        if effective_url != raw_id && !effective_url.is_empty() {
+            let mut loc = format!("{}/groups/{gid}/pages/{}", shell.base_url, super::json::escape_url_segment(&effective_url));
+            if let Some(t) = req.params.get("titleize") {
+                loc.push_str(&format!("?titleize={}", crate::api::params::cgi_escape(t)));
+            }
+            return Ok(crate::routes::auth::login_redirect::no_cache(crate::redirect::found(&loc)));
+        }
     }
     let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
         .await?;
@@ -352,7 +396,7 @@ async fn group_page_inner(
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: perm_links,
         has_brand_overrides,
-        deep_check_if_needed: true,
+
         deep_lock: Some(deep_lock),
         rewritten_body: Some(rewritten_body),
         master_course_data: None,
@@ -448,22 +492,6 @@ async fn group_page_inner(
         .await;
     }
 
-    if !edit {
-        ddb::log_asset_access(
-            pool,
-            me.0,
-            "Group",
-            gid,
-            ctx.group.root_account_id,
-            &format!("wiki_page_{}", pg.id),
-            "wiki",
-            &format!("wiki_{}", wiki.id),
-            pg.title.as_deref(),
-            ctx.has_membership_row.then_some("GroupMembership"),
-            now,
-        )
-        .await?;
-    }
     if edit {
         // `ConditionalRelease::Service.env_for(@context)`: never enabled for a Group
         env.insert("CONDITIONAL_RELEASE_SERVICE_ENABLED".into(), json!(false));
@@ -506,6 +534,11 @@ async fn group_page_inner(
     }
     env.insert("ai_alt_text_generation_url".into(), Value::Null);
 
+    if missing_item {
+        let page = ctx.page(Page { env, active_tab: Some("pages".into()), ..Default::default() });
+        return page::error_pages::not_found_in_context(&req, &shell, &headers, page).await;
+    }
+
     let l = shell.locale.as_str();
     let pages_crumb_label = crate::i18n::t(l, "crumbs.wiki_pages", "Pages", &[]);
     let crumb = if ctx.can("read") {
@@ -522,10 +555,11 @@ async fn group_page_inner(
             b.push("prerequisites_lookup");
         }
         b.push("wiki_page_show");
+        let alignments = group_alignments(&req, l, &fenv, course_id, pg.id, &mut env, &mut b).await?;
         (
             b,
             vec!["wiki_page"],
-            "<div id=\"wiki_page_show\"></div>\n<div id=\"module_navigation_target\"></div>".to_string(),
+            format!("<div id=\"wiki_page_show\"></div>\n{alignments}<div id=\"module_navigation_target\"></div>"),
         )
     };
     let page = ctx.page(Page {
@@ -562,10 +596,6 @@ async fn group_new_inner(
     let shell = Shell::load(&req).await?;
     // `get_context`: `api_find(Group.active, params[:group_id])`
     let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
-    if raw_group != gid.to_string() {
-        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
-        return Err(Fallback("group page with a non-canonical id"));
-    }
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
@@ -764,9 +794,6 @@ async fn group_front_page_inner(
         h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
         return Ok(res);
     };
-    if pg.assignment_id.is_some() || pg.only_visible_to_overrides {
-        return Err(Fallback("wiki_pages#front_page group visibility"));
-    }
     let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
         .await?;
     let be_enabled = fenv.feature_enabled(&acct, "block_editor").await?;
@@ -804,7 +831,7 @@ async fn group_front_page_inner(
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: perm_links,
         has_brand_overrides,
-        deep_check_if_needed: true,
+
         deep_lock: Some(deep_lock),
         rewritten_body: Some(rewritten_body),
         master_course_data: None,
@@ -903,6 +930,7 @@ async fn group_front_page_inner(
         js_bundles.push("prerequisites_lookup");
     }
     js_bundles.push("wiki_page_show");
+    let alignments = group_alignments(&req, l, &fenv, course_id, pg.id, &mut env, &mut js_bundles).await?;
     let page = ctx.page(Page {
         title: Some(crate::i18n::join_title(l, &[&page_title, &gname])),
         js_bundles,
@@ -910,7 +938,7 @@ async fn group_front_page_inner(
         env,
         crumbs: vec![crumb],
         active_tab: Some("pages".into()),
-        content: "<div id=\"wiki_page_show\"></div>\n<div id=\"module_navigation_target\"></div>".to_string(),
+        content: format!("<div id=\"wiki_page_show\"></div>\n{alignments}<div id=\"module_navigation_target\"></div>"),
         padless: true,
         ..Page::default()
     });
@@ -1020,8 +1048,8 @@ async fn group_revisions_inner(
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: perm_links,
         has_brand_overrides,
-        deep_check_if_needed: true,
-        deep_lock: None,
+
+        deep_lock: Some(super::html::eval_page_lock_deep_for(&req, &fenv, &facts, pg.id, Some(me), now).await?),
         rewritten_body: Some(rewritten_body),
         master_course_data: None,
     };
@@ -1133,7 +1161,10 @@ async fn new_group_page(
     now: chrono::NaiveDateTime,
 ) -> Result<canvas_db::pages_store::WikiPageRow, Fallback> {
     let me = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
-    let title = crate::inflector::titleize(raw_id);
+    let title = match req.params.get("titleize") {
+        Some(t) if !t.is_empty() && !super::value_to_bool(t) => super::html::cgi_unescape(raw_id)?,
+        _ => crate::inflector::titleize(raw_id),
+    };
     // `opts[:url] = WikiPage.url_for(opts[:title])`
     let url = crate::stringex::url_for(&title);
     let wid = wiki.id;
@@ -1225,4 +1256,13 @@ fn insert_group_editor_feature(
     } else {
         env.insert("EDITOR_FEATURE".into(), Value::Null);
     }
+}
+
+async fn group_alignments(
+    req: &Req, locale: &str, fenv: &canvas_flags::Env<'_>, course: Option<i64>, page: i64,
+    env: &mut Map<String, Value>, bundles: &mut Vec<&'static str>,
+) -> Result<&'static str, Fallback> {
+    let Some(id) = course else { return Ok("") };
+    let Some(course) = canvas_db::pages_store::find_course(fenv.pool, id).await? else { return Ok("") };
+    super::html::outcome_alignments(req, locale, fenv, &course, page, env, bundles).await
 }

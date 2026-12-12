@@ -3,7 +3,9 @@
 //! `AccessibilityController#index`, and `ContextController#undelete_*`.
 
 mod extra;
+mod messages;
 mod undelete;
+pub(super) use undelete::model_json;
 
 use axum::Router;
 use axum::extract::{Path, Request, State};

@@ -1154,9 +1154,9 @@ pub struct NewWikiPage<'a> {
 pub async fn wiki_page_estimated_duration(
     pool: &PgPool,
     wiki_page_id: i64,
-) -> Result<Option<(i64, i64, NaiveDateTime, NaiveDateTime)>, sqlx::Error> {
+) -> Result<Option<(i64, Option<i64>, NaiveDateTime, NaiveDateTime)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, EXTRACT(EPOCH FROM duration)::bigint, created_at, updated_at \
+        "SELECT id, TRUNC(EXTRACT(EPOCH FROM duration))::bigint, created_at, updated_at \
          FROM public.estimated_durations WHERE wiki_page_id = $1",
     )
     .bind(wiki_page_id)
@@ -1185,13 +1185,13 @@ pub async fn wiki_page_estimated_duration_id(conn: &mut PgConnection, wiki_page_
 
 /// Nested `estimated_duration_attributes: { id:, minutes: }`: the row's duration
 /// becomes `PT<minutes>M`, touching it only when that changes.
-pub async fn update_wiki_page_estimated_duration(conn: &mut PgConnection, id: i64, minutes: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+pub async fn update_wiki_page_estimated_duration(conn: &mut PgConnection, id: i64, seconds: Option<f64>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE public.estimated_durations SET duration = make_interval(mins => $2::int), updated_at = $3 \
-         WHERE id = $1 AND duration IS DISTINCT FROM make_interval(mins => $2::int)",
+        "UPDATE public.estimated_durations SET duration = make_interval(secs => $2), updated_at = $3 \
+         WHERE id = $1 AND duration IS DISTINCT FROM make_interval(secs => $2)",
     )
     .bind(id)
-    .bind(minutes)
+    .bind(seconds)
     .bind(now)
     .execute(conn)
     .await?;
@@ -1208,16 +1208,16 @@ pub async fn delete_wiki_page_estimated_duration(conn: &mut PgConnection, id: i6
 pub async fn insert_wiki_page_estimated_duration(
     conn: &mut PgConnection,
     wiki_page_id: i64,
-    minutes: i64,
+    seconds: Option<f64>,
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO public.estimated_durations (duration, wiki_page_id, root_account_id, created_at, updated_at) \
-         VALUES (make_interval(mins => $2::int), $1, $3, $4, $4)",
+         VALUES (make_interval(secs => $2), $1, $3, $4, $4)",
     )
     .bind(wiki_page_id)
-    .bind(minutes)
+    .bind(seconds)
     .bind(root_account_id)
     .bind(now)
     .execute(conn)
@@ -1464,7 +1464,7 @@ pub async fn upsert_block_editor(
     root_account_id: i64,
     time: Option<i64>,
     editor_version: Option<&str>,
-    blocks_json: &str,
+    blocks_json: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<BlockEditorRow, sqlx::Error> {
     let existing: Option<i64> = sqlx::query_scalar(
@@ -2045,6 +2045,104 @@ pub async fn course_has_outcome_links(pool: &PgPool, course_id: i64) -> Result<b
              AND tag_type = 'learning_outcome_association' AND workflow_state <> 'deleted')",
     )
     .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// BlockEditorTemplatesApiController#index selects the heavy fields only
+/// when requested. The remaining columns are also the API representation.
+pub async fn block_templates(
+    pool: &PgPool,
+    course: i64,
+    drafts: bool,
+    types: Option<&[String]>,
+    includes: &[String],
+    sort: Option<&str>,
+    desc: bool,
+    collation: &'static str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let mut sql = String::from("SELECT row_to_json(t)::text FROM (SELECT id, root_account_id,
+        context_type, context_id, name, description, tags, editor_version, template_type, workflow_state");
+    for field in ["node_tree", "thumbnail"] {
+        if includes.iter().any(|i| i == field) {
+            sql.push_str(", ");
+            sql.push_str(field);
+        }
+    }
+    sql.push_str(" FROM public.block_editor_templates WHERE context_type = 'Course' AND context_id = $1
+        AND (workflow_state = 'active' OR ($2 AND workflow_state = 'unpublished'))
+        AND ($3::text[] IS NULL OR template_type = ANY($3)) ORDER BY ");
+    let direction = if desc { " DESC" } else { " ASC" };
+    let column = match sort {
+        Some("name") => Some(format!("name COLLATE \"{collation}\"")),
+        Some("created_at" | "updated_at" | "todo_date") => sort.map(str::to_owned),
+        _ => None,
+    };
+    if let Some(column) = column {
+        sql.push_str(&format!("{column}{direction}, "));
+    }
+    sql.push_str(&format!("id{direction}) t"));
+    sqlx::query_scalar(&sql).bind(course).bind(drafts).bind(types).fetch_all(pool).await
+}
+
+pub async fn block_template(
+    pool: &PgPool,
+    course: i64,
+    id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT row_to_json(t)::text FROM public.block_editor_templates t
+                         WHERE context_type = 'Course' AND context_id = $1 AND id = $2")
+        .bind(course).bind(id).fetch_optional(pool).await
+}
+
+/// Bind the permitted attributes as one object. PostgreSQL preserves the
+/// distinction between JSON strings and nested objects in node_tree.
+pub async fn create_block_template(
+    pool: &PgPool,
+    course: i64,
+    root: i64,
+    attrs: &str,
+    now: NaiveDateTime,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.block_editor_templates AS t
+            (id, root_account_id, context_type, context_id, name, description, node_tree,
+             editor_version, template_type, thumbnail, workflow_state, created_at, updated_at)
+         SELECT COALESCE(p.id, nextval('public.block_editor_templates_id_seq')), $2, 'Course', $1,
+                p.name, p.description, p.node_tree, p.editor_version, p.template_type, p.thumbnail,
+                p.workflow_state, $4, $4
+           FROM jsonb_populate_record(NULL::public.block_editor_templates, $3::jsonb) p
+         RETURNING row_to_json(t)::text",
+    )
+    .bind(course).bind(root).bind(attrs).bind(now).fetch_one(pool).await
+}
+
+pub async fn update_block_template(
+    pool: &PgPool,
+    course: i64,
+    id: i64,
+    attrs: &str,
+    now: NaiveDateTime,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE public.block_editor_templates AS t
+            SET (name, description, node_tree, editor_version, template_type, thumbnail, workflow_state, updated_at) =
+                (SELECT p.name, p.description, p.node_tree, p.editor_version, p.template_type, p.thumbnail,
+                        p.workflow_state, $4 FROM jsonb_populate_record(t, $3::jsonb) p)
+          WHERE context_type = 'Course' AND context_id = $1 AND id = $2
+          RETURNING row_to_json(t)::text",
+    )
+    .bind(course).bind(id).bind(attrs).bind(now).fetch_one(pool).await
+}
+
+/// Active Record inspect lists the context attributes in table order.
+pub async fn wiki_redirect_context(pool: &PgPool, group: bool, id: i64) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar(if group {
+        "SELECT row_to_json(g)::text FROM public.groups g WHERE id = $1"
+    } else {
+        "SELECT row_to_json(c)::text FROM public.courses c WHERE id = $1"
+    })
+    .bind(id)
     .fetch_one(pool)
     .await
 }

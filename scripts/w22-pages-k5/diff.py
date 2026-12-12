@@ -22,7 +22,7 @@ HEADERS = [
 
 def seed():
     global RAILS, RUST
-    out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=subprocess.DEVNULL)
+    out = subprocess.check_output(SEED_CMD, shell=True, text=True)
     s = json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
     same = RAILS == RUST
     subprocess.run(["docker", "restart", RAILS_C], stdout=subprocess.DEVNULL, check=True)
@@ -150,6 +150,9 @@ def norm(b):
     if b is None:
         return None
     b = norm_files_contexts(b)
+    # Course#set_self_enrollment_code samples six characters for a new code.
+    if caseset == "k523":
+        b = re.sub(r'/enroll/[ABCDEFGHJKLMNPRTWXY346789]{6}(?=")', '/enroll/CODE', b)
     b = re.sub(r'sf_verifier=([A-Za-z0-9._~+/-]+)', norm_jwt_match, b)
     b = re.sub(r'(csrf|nonce|request_id|session_id|authenticity_token|page_view_id|ASSIGNMENT_SECURE_PARAMS)(\\?"?\s*[:=]?\s*\\?"?)[A-Za-z0-9._~+/=%-]{5,}', r'\1 U', b)
     b = re.sub(r'content="[A-Za-z0-9+/=%_-]{40,}"', 'content="TOKEN"', b)
@@ -248,7 +251,7 @@ def masked(cols, lines, table=""):
         out.append("\t".join(f))
     return sorted(out)
 
-def full_diff(ta, tb):
+def full_diff(ta, tb, original_submissions):
     probs = []
     for t in sorted(set(ta) | set(tb)):
         ca, la = ta.get(t, ("", []))
@@ -267,6 +270,18 @@ def full_diff(ta, tb):
             if x is None or y is None:
                 probs.append(f"table {t} row {k}: only in {'rust' if x is None else 'rails'}: {(x or y)[:12]}")
                 continue
+            # SubmissionLifecycleManager inserts with PostgreSQL now()
+            # outside Timecop. Only normalize a fresh, unsubmitted row
+            # with equal creation and update times on both sides.
+            if t == "submissions" and k not in original_submissions:
+                start, end = names.index("created_at"), names.index("updated_at")
+                state = names.index("workflow_state")
+                if (x[state] == y[state] == "unsubmitted"
+                        and x[start] == x[end] == "NOW"
+                        and y[start] == y[end] == "2026-05-04 12:00:00"):
+                    y[start] = y[end] = "NOW"
+                    if x == y:
+                        continue
             def show(a, b):
                 k = next((j for j in range(min(len(a), len(b))) if a[j] != b[j]), min(len(a), len(b)))
                 k = max(0, k - 30)
@@ -283,6 +298,7 @@ if os.environ.get("ONLY"):
 read_idxs = [i for i, c in enumerate(initial_cases) if not c.write]
 write_idxs = [i for i, c in enumerate(initial_cases) if c.write]
 snap = snapshot_db() if write_idxs else None
+original_submissions = {line.split("\t", 1)[0] for line in dump_tables(snap).get("submissions", ("", []))[1]} if snap else set()
 
 for idx in read_idxs:
     c = initial_cases[idx]
@@ -312,7 +328,7 @@ for idx in write_idxs:
     if os.environ.get("DUMP"):
         open(f"{os.environ['DUMP']}.{idx}.rails", "w").write(ra[2]); open(f"{os.environ['DUMP']}.{idx}.rust", "w").write(rb[2])
     same = compare(c.name, ra, rb)
-    for p in full_diff(fa, fb):
+    for p in full_diff(fa, fb, original_submissions):
         print("   " + p[:1500], flush=True)
         same = False
     if da != db:

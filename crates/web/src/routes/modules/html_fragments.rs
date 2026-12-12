@@ -887,7 +887,7 @@ fn render_prerequisites_message(
     let style = if show { "" } else { "display: none;" };
     let title = label(fc.locale, "Prerequisites:");
     let heading = crate::i18n::before_label(fc.locale,
-        &keyed(fc.locale, "context_modules.prerequisites_message.prerequisites", "Prerequisites"));
+        &keyed(fc.locale, "context_modules.prerequisites_message.labels.prerequisites", "Prerequisites"));
     let _ = write!(
         out,
         "<div class=\"prerequisites_message\" title='{title} {esc_list}' style=\"{style}\">{heading} {esc_list}</div>\n</div>\n"

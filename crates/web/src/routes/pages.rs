@@ -482,28 +482,32 @@ pub(crate) async fn load_context_for(
     if call.ctx.login.is_none() {
         // `public_horizon_course?`: a missing context is get_context's 404;
         // a group or any other course leaves `require_user` to answer 401
-        let course = match (kind, id) {
+        let public = match (kind, id) {
             (_, None) => return Ok(Err(call.error(ApiError::NotFound))),
             (ContextKind::Group, Some(id)) => match db::find_group(pool, id).await? {
-                Some(g) if g.workflow_state != "deleted" => None,
+                Some(g) if g.workflow_state != "deleted" => false,
                 _ => return Ok(Err(call.error(ApiError::NotFound))),
             },
-            (ContextKind::Course, Some(id)) => match db::find_course(pool, id).await? {
-                Some(c) if c.workflow_state != "deleted" => Some(c),
-                _ => return Ok(Err(call.error(ApiError::NotFound))),
-            },
+            (ContextKind::Course, Some(id)) => {
+                let Some(c) = canvas_db::modules_rows::find_course(pool, id).await? else {
+                    return Ok(Err(call.error(ApiError::NotFound)));
+                };
+                if c.workflow_state == "deleted" {
+                    return Ok(Err(call.error(ApiError::NotFound)));
+                }
+                super::modules::public_horizon_course(call, &c).await?
+            }
         };
-        if course.is_some_and(|c| c.horizon_course) {
-            return Err(Fallback("horizon course public access"));
+        if !public {
+            return Ok(Err(call.error(ApiError::Unauthenticated)));
         }
-        return Ok(Err(call.error(ApiError::Unauthenticated)));
     }
     let Some(id) = id else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
     match kind {
         ContextKind::Course => {
-            let Some(c) = db::find_course(pool, id).await? else {
+            let Some(mut c) = db::find_course(pool, id).await? else {
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
             if c.workflow_state == "deleted" {
@@ -511,6 +515,11 @@ pub(crate) async fn load_context_for(
                 return Ok(Err(call.error(ApiError::NotFound)));
             }
             crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(c.locale.as_deref(), c.account_id)).await?;
+            if c.horizon_course {
+                c.horizon_course = crate::policy_flags::enabled(
+                    &call.ctx, ContextRef::Account(c.account_id), "horizon_course_setting",
+                ).await?;
+            }
             Ok(Ok(PageContext::Course(c)))
         }
         ContextKind::Group => {
@@ -673,13 +682,7 @@ pub(crate) fn tab_disabled_response(call: &Call, ctx: &PageContext) -> Response 
     ))
 }
 
-pub(crate) fn unauthorized(call: &Call) -> Response {
-    call.error(if call.ctx.login.is_some() {
-        ApiError::Unauthorized
-    } else {
-        ApiError::Unauthenticated
-    })
-}
+pub(crate) use super::courses::unauthorized;
 
 /// `Wiki#find_page(param)`
 pub(crate) async fn find_wiki_page(

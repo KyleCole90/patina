@@ -374,7 +374,7 @@ pub(crate) async fn index(
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: permanent_links,
         has_brand_overrides: has_brand,
-        deep_check_if_needed: false,
+
         deep_lock: None,
         rewritten_body: None,
         master_course_data: None,
@@ -417,7 +417,7 @@ pub(crate) async fn index(
         .await??;
     let mut items = items;
     for (v, pg) in items.iter_mut().zip(pages.iter()) {
-        insert_estimated_duration(&call, &ctx, v, pg.id).await?;
+        insert_estimated_duration(pool, &ctx, v, pg.id).await?;
     }
 
     let base_url = format!("{}/api/v1/{}/{}/pages", call.origin, ctx.path_prefix(), ctx.id());
@@ -527,14 +527,6 @@ pub(crate) async fn create(
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
     // `wiki_page[assignment]` isn't a permitted page field (`get_update_params`), and
     // `assignment_params` is never applied, so the API ignores it
-    // Only a horizon course permits `estimated_duration_attributes`; a new page's
-    // nested attributes can only build a row
-    if horizon(&ctx)
-        && (call.params.has("wiki_page[estimated_duration_attributes][id]")
-            || call.params.has("wiki_page[estimated_duration_attributes][_destroy]"))
-    {
-        return Err(Fallback("wiki_page estimated_duration"));
-    }
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let (can_create, can_publish, can_update_wiki, can_edit_todo) = perm
         .ask(|p| {
@@ -985,14 +977,15 @@ async fn perform_save(
     }
 
     // Block editor attributes
-    let block_editor_input: Option<(Option<i64>, Option<String>, Value)> =
+    let block_editor_input =
         // `permit(block_editor_attributes: [...])` drops anything but a hash
         if let Some(Param::Hash(map)) = (allow_be && field_allowed("block_editor_attributes"))
             .then(|| params.value("wiki_page[block_editor_attributes]"))
             .flatten()
         {
-            let blocks_param = map.get("blocks").ok_or(Fallback("block_editor missing blocks"))?;
-            let blocks_json = param_to_json(blocks_param);
+            let blocks_json = map.get("blocks")
+                .filter(|v| !matches!(v, Param::Null))
+                .map(|v| v.to_json().to_string());
             let time = map
                 .get("time")
                 .and_then(Param::text)
@@ -1070,18 +1063,25 @@ async fn perform_save(
     } else {
         None
     };
-    let broadcast = if notify_of_update {
-        plan_updated_wiki_page(call, ctx, existing, final_title.as_str(), new_body.as_deref(), &new_ws, now).await?
-    } else {
-        None
-    };
     let default_shard_id = if schedule_publication_at.is_some() {
         Some(canvas_db::default_shard_id(pool).await?)
     } else {
         None
     };
+    // Resolve recipients before checking out the transaction connection.
+    let audience = if notify_of_update {
+        plan_updated_wiki_page(call, ctx, existing, &new_ws, now).await?
+    } else {
+        None
+    };
     let mut mc_changed_cols: Vec<&'static str> = Vec::new();
     let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
+
+    let duration = if horizon(ctx) {
+        plan_duration(&mut tx, existing.map(|p| p.id), params.value("wiki_page[estimated_duration_attributes]")).await?
+    } else {
+        None
+    };
 
     // `ensure_unique_title` (when permanent_page_links is OFF)
     if !permanent_links {
@@ -1137,6 +1137,12 @@ async fn perform_save(
     } else {
         base_url
     };
+
+    // Only an existing page can broadcast. Its title and URL are now
+    // final, and no page, version, duration or notification has been saved.
+    let broadcast = audience
+        .map(|a| a.render(&final_title, &final_url, new_body.as_deref()))
+        .transpose()?;
 
     if let Some(pg) = existing {
         if pg.title.as_deref() != Some(final_title.as_str()) {
@@ -1199,12 +1205,6 @@ async fn perform_save(
                 },
             )
             .await?;
-            if horizon(ctx) {
-                if let Some(raw) = call.params.get("wiki_page[estimated_duration_attributes][minutes]") {
-                    let minutes: i64 = raw.trim().parse().map_err(|_| Fallback("wiki_page estimated_duration minutes"))?;
-                    db::insert_wiki_page_estimated_duration(&mut tx, inserted.id, minutes, ctx.root_account_id(), now).await?;
-                }
-            }
             (inserted, true, true)
         }
         Some(pg) => {
@@ -1300,17 +1300,19 @@ async fn perform_save(
 
     // `block_editor_attributes`
     if let Some((time, version, blocks)) = block_editor_input {
-        let blocks_str = serde_json::to_string(&blocks).expect("a serde_json Value serializes");
         db::upsert_block_editor(
             &mut tx,
             saved.id,
             ctx.root_account_id(),
             time,
             version.as_deref(),
-            &blocks_str,
+            blocks.as_deref(),
             now,
         )
-        .await?;
+        .await.map_err(|err| {
+            let (_, cause) = crate::after_write::describe(&err, &err);
+            content_service_rescue(cause)
+        })?;
     }
 
     // `process_front_page`
@@ -1337,10 +1339,9 @@ async fn perform_save(
     db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
     if !draft.is_new {
         db::touch_context_modules_for_page(&mut tx, saved.id, now).await?;
-        // a horizon page's nested `estimated_duration_attributes` save with it
-        if horizon(ctx) && call.params.has("wiki_page[estimated_duration_attributes]") {
-            apply_estimated_duration(call, &mut tx, saved.id, ctx.root_account_id(), now).await?;
-        }
+    }
+    if let Some(change) = duration {
+        change.apply(&mut tx, saved.id, ctx.root_account_id(), now).await?;
     }
 
     tx.commit().await?;
@@ -1401,29 +1402,9 @@ async fn perform_save(
     }
 
     // `broadcast_notifications` after the commit
-    if let Some((n, plan, base, ctx_type, ctx_id, ctx_name, root_account_id, can_upd, locked_for_students)) = &broadcast {
-        let rendered = if plan.deliveries.is_empty() {
-            Vec::new()
-        } else {
-            let mut out = Vec::with_capacity(plan.deliveries.len());
-            for d in &plan.deliveries {
-                let avail = !*locked_for_students || can_upd.contains(&d.user_id);
-                let r = crate::notifications_w21::updated_wiki_page_for_ctx(
-                    base,
-                    ctx_type,
-                    *ctx_id,
-                    ctx_name.as_str(),
-                    saved.url.as_deref().unwrap_or(""),
-                    saved.title.as_deref().unwrap_or(""),
-                    new_body.as_deref(),
-                    avail,
-                )
-                .map_err(|w| Fallback::after_write(Fallback(w)))?;
-                out.push(r);
-            }
-            out
-        };
-        canvas_db::notify_store::write(pool, n, plan, "WikiPage", saved.id, Some(*root_account_id), &rendered, now).await?;
+    if let Some((notification, plan, root, rendered)) = &broadcast {
+        canvas_db::notify_store::write(pool, notification, plan, "WikiPage", saved.id, Some(*root), rendered, now)
+            .await.map_err(Fallback::after_write)?;
     }
 
     let mut perm = WikiPerm::load(call, ctx, wiki.id, &[saved.id]).await.map_err(Fallback::after_write)?;
@@ -1435,13 +1416,8 @@ async fn perform_save(
 type WikiBroadcast = (
     canvas_db::notify_store::Notification,
     canvas_db::notify_store::Plan,
-    String,
-    &'static str,
     i64,
-    String,
-    i64,
-    std::collections::HashSet<i64>,
-    bool,
+    Vec<canvas_db::notify_store::Rendered>,
 );
 
 /// `WikiPage#ensure_unique_title`'s `to_cased_title`:
@@ -1483,11 +1459,9 @@ async fn plan_updated_wiki_page(
     call: &Call,
     ctx: &PageContext,
     existing: Option<&WikiPageRow>,
-    planned_title: &str,
-    new_body: Option<&str>,
     new_ws: &str,
     now: chrono::NaiveDateTime,
-) -> Result<Option<WikiBroadcast>, Fallback> {
+) -> Result<Option<WikiAudience>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     // a new page or one created within the minute, or not published after the save
     let Some(page) = existing else { return Ok(None) };
@@ -1563,37 +1537,40 @@ async fn plan_updated_wiki_page(
     let Some((n, plan)) = crate::notifications::plan(pool, "Updated Wiki Page", &users, root_account_id).await? else {
         return Ok(None);
     };
-    if plan.deliveries.is_empty() {
-        return Ok(Some((n, plan, base, ctx_type, ctx_id, ctx_name, root_account_id, can_upd, locked_for_students)));
+    Ok(Some(WikiAudience { n, plan, base, ctx_type, ctx_id, ctx_name, root_account_id, can_upd, locked_for_students }))
+}
+
+struct WikiAudience {
+    n: canvas_db::notify_store::Notification,
+    plan: canvas_db::notify_store::Plan,
+    base: String,
+    ctx_type: &'static str,
+    ctx_id: i64,
+    ctx_name: String,
+    root_account_id: i64,
+    can_upd: std::collections::HashSet<i64>,
+    locked_for_students: bool,
+}
+
+impl WikiAudience {
+    fn render(self, planned_title: &str, planned_url: &str, new_body: Option<&str>) -> Result<WikiBroadcast, Fallback> {
+        let Self { n, plan, base, ctx_type, ctx_id, ctx_name, root_account_id, can_upd, locked_for_students } = self;
+        // Render once for each audience. A renderer refusal goes back to
+        // Rails before commit, never after committing the page.
+        let mut cache = [None, None];
+        let mut rendered = Vec::with_capacity(plan.deliveries.len());
+        for delivery in &plan.deliveries {
+            let available = !locked_for_students || can_upd.contains(&delivery.user_id);
+            let slot = &mut cache[usize::from(available)];
+            if slot.is_none() {
+                *slot = Some(crate::notifications_w21::updated_wiki_page_for_ctx(
+                    &base, ctx_type, ctx_id, &ctx_name, planned_url, planned_title, new_body, available,
+                ).map_err(|reason| Fallback(reason))?);
+            }
+            rendered.push(slot.as_ref().expect("rendered for audience").clone());
+        }
+        Ok((n, plan, root_account_id, rendered))
     }
-    // Pre-check that the body renders before any write occurs.
-    let any_avail = plan.deliveries.iter().any(|d| !locked_for_students || can_upd.contains(&d.user_id));
-    if any_avail {
-        crate::notifications_w21::updated_wiki_page_for_ctx(
-            &base,
-            ctx_type,
-            ctx_id,
-            &ctx_name,
-            page.url.as_deref().unwrap_or(""),
-            planned_title,
-            new_body,
-            true,
-        )
-        .map_err(Fallback)?;
-    } else {
-        crate::notifications_w21::updated_wiki_page_for_ctx(
-            &base,
-            ctx_type,
-            ctx_id,
-            &ctx_name,
-            page.url.as_deref().unwrap_or(""),
-            planned_title,
-            new_body,
-            false,
-        )
-        .map_err(Fallback)?;
-    }
-    Ok(Some((n, plan, base, ctx_type, ctx_id, ctx_name, root_account_id, can_upd, locked_for_students)))
 }
 
 // ============================================================================
@@ -1838,7 +1815,7 @@ pub(crate) async fn duplicate_page_rows(
             ctx.root_account_id(),
             be.time,
             be.editor_version.as_deref(),
-            &be.blocks,
+            Some(&be.blocks),
             now,
         )
         .await?;
@@ -1951,11 +1928,11 @@ pub(crate) async fn revisions(
     let versions = db::list_versions(pool, page.id, pager.per_page, range.start as i64).await?;
     let latest = db::latest_version(pool, page.id).await?.and_then(|v| v.number);
 
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let mut decoded = Vec::with_capacity(versions.len());
     let mut user_ids = Vec::new();
     for v in &versions {
-        let raw = v.yaml.as_deref().ok_or(Fallback("empty version yaml"))?;
-        let m = decode_version_yaml(raw)?;
+        let m = decode_version_yaml(v.yaml.as_deref(), &zone, call.ctx.clock.now_naive())?;
         if let Some(uid) = m.user_id {
             user_ids.push(uid);
         }
@@ -2044,8 +2021,8 @@ pub(crate) async fn show_revision(
         true
     };
     let latest = db::latest_version(pool, page.id).await?.and_then(|v| v.number);
-    let raw = ver.yaml.as_deref().ok_or(Fallback("empty version yaml"))?;
-    let model = decode_version_yaml(raw)?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let model = decode_version_yaml(ver.yaml.as_deref(), &zone, call.ctx.clock.now_naive())?;
     let user_ids = model.user_id.into_iter().collect();
     let rows = load_serializer_rows(&call, &ctx, user_ids).await?;
     let content = if include_content {
@@ -2119,8 +2096,8 @@ pub(crate) async fn revert(
     let Some(ver) = db::find_version(pool, page.id, rev_num).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let raw = ver.yaml.as_deref().ok_or(Fallback("empty version yaml"))?;
-    let rev_model = decode_version_yaml(raw)?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let rev_model = decode_version_yaml(ver.yaml.as_deref(), &zone, call.ctx.clock.now_naive())?;
     let rev_title = rev_model.title.as_deref().unwrap_or("");
     let rev_url = crate::stringex::url_for(rev_title);
     let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -2149,7 +2126,6 @@ pub(crate) async fn revert(
     }
 
     let now = call.ctx.clock.now_naive();
-    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     // `@page.saving_user = @current_user`: the save links the reverted body's files
     let ucreq = crate::user_content::Req::from(&call);
     let associations = if body_changed {
@@ -2234,7 +2210,7 @@ pub(crate) async fn revert(
     } else {
         db::latest_version(pool, saved.id)
             .await?
-            .ok_or(Fallback("missing latest version"))?
+            .ok_or_else(|| Fallback::raised("NoMethodError", "undefined method 'model' for nil".into()))?
     };
 
     db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
@@ -2251,8 +2227,7 @@ pub(crate) async fn revert(
     )
     .await?;
 
-    let raw = new_ver.yaml.as_deref().ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let model = decode_version_yaml(raw).map_err(crate::api::Fallback::after_write)?;
+    let model = decode_version_yaml(new_ver.yaml.as_deref(), &zone, now).map_err(Fallback::after_write)?;
     let user_ids = model.user_id.into_iter().collect();
     let rows = load_serializer_rows(&call, &ctx, user_ids).await?;
     let has_brand = has_mobile_brand_overrides(&call, &ctx).await?;
@@ -2392,6 +2367,13 @@ pub(crate) async fn accessibility_scan(
 
     let body_html = page.body.as_deref().unwrap_or("");
     let now = call.ctx.clock.now_naive();
+    // Checking HTML can require the Ruby checker. Do this before even
+    // allocating a scan id, since sequence values survive a rollback.
+    let checked = if body_html.len() > MAX_A11Y_HTML_SIZE {
+        Vec::new()
+    } else {
+        canvas_a11y::check_content(body_html).map_err(|canvas_a11y::Unsupported(why)| Fallback(why))?
+    };
     let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
     let scan = db::upsert_page_a11y_scan(&mut tx, course.id, course.root_account_id, &page, now).await?;
 
@@ -2400,8 +2382,6 @@ pub(crate) async fn accessibility_scan(
         let s = db::finish_page_a11y_scan(&mut tx, scan.id, "failed", 0, Some(msg), now).await?;
         (s, vec![])
     } else {
-        let checked = canvas_a11y::check_content(body_html)
-            .map_err(|canvas_a11y::Unsupported(why)| Fallback(why))?;
         db::delete_rescannable_issues(&mut tx, scan.id).await?;
         let ga2 = perm
             .feature_enabled(ContextRef::Account(perm.site_admin), "a11y_checker_ga2_features")
@@ -2664,8 +2644,7 @@ fn a11y_scan_json(
     let mut issue_vals = Vec::new();
     if completed {
         for iss in issues {
-            let meta: Value =
-                serde_json::from_str(&iss.metadata).map_err(|_| Fallback("a11y issue metadata"))?;
+            let meta = super::json::stored_json(&iss.metadata)?;
             let rule = a11y_rules::RULES.iter().find(|r| r.id == iss.rule_type);
             let why = match rule.and_then(|r| r.why.as_ref()) {
                 None => Value::Null,
@@ -2904,7 +2883,7 @@ async fn render_single_page(
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: permanent_links,
         has_brand_overrides: has_brand,
-        deep_check_if_needed: false,
+
         deep_lock: None,
         rewritten_body,
         master_course_data: None,
@@ -2929,7 +2908,7 @@ async fn render_single_page(
         .await??;
     let mut body = body;
     insert_assignment(&mut body, page.assignment_id.and_then(|a| asg_json.get(&a)));
-    insert_estimated_duration(call, ctx, &mut body, page.id).await?;
+    insert_estimated_duration(pool, ctx, &mut body, page.id).await?;
     Ok(call.json(body))
 }
 
@@ -2938,11 +2917,10 @@ fn horizon(ctx: &PageContext) -> bool {
 }
 
 /// `hash["estimated_duration"]` for a horizon course page, last in `wiki_page_json`.
-async fn insert_estimated_duration(call: &Call, ctx: &PageContext, page_json: &mut Value, page_id: i64) -> Result<(), Fallback> {
+pub(super) async fn insert_estimated_duration(pool: &canvas_db::PgPool, ctx: &PageContext, page_json: &mut Value, page_id: i64) -> Result<(), Fallback> {
     if !horizon(ctx) {
         return Ok(());
     }
-    let pool = call.ctx.app.db.default_pool();
     if let (Some(obj), Some((id, secs, created, updated))) =
         (page_json.as_object_mut(), db::wiki_page_estimated_duration(pool, page_id).await?)
     {
@@ -2969,58 +2947,78 @@ fn ends_with_dash_digits(s: &str) -> bool {
     !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn param_to_json(p: &Param) -> Value {
-    match p {
-        Param::Null => Value::Null,
-        Param::Bool(b) => Value::Bool(*b),
-        Param::Str(s) => Value::String(s.clone()),
-        Param::Num(s) => serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone())),
-        Param::List(items) => Value::Array(items.iter().map(param_to_json).collect()),
-        Param::Hash(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| (k.clone(), param_to_json(v)))
-                .collect(),
-        ),
+/// The OSS controller's create/update rescue refers to an exception in a
+/// plugin that isn't shipped. Ruby raises NameError with the original cause.
+fn content_service_rescue(cause: String) -> Fallback {
+    Fallback::raised("NameError", format!(
+        "uninitialized constant WikiPagesApiController::InstructureMiscPlugin caused by {cause}"
+    ))
+}
+
+enum DurationChange {
+    Delete(i64),
+    Update(i64, Option<f64>),
+    Replace(Option<i64>, Option<f64>),
+}
+
+impl DurationChange {
+    async fn apply(
+        self,
+        tx: &mut canvas_db::PgConnection,
+        page_id: i64,
+        root: i64,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), Fallback> {
+        match self {
+            Self::Delete(id) => db::delete_wiki_page_estimated_duration(tx, id).await,
+            Self::Update(id, seconds) => db::update_wiki_page_estimated_duration(tx, id, seconds, now).await,
+            Self::Replace(old, seconds) => {
+                if let Some(id) = old {
+                    db::delete_wiki_page_estimated_duration(tx, id).await.map_err(api::raised::db_err)?;
+                }
+                db::insert_wiki_page_estimated_duration(tx, page_id, seconds, root, now).await
+            }
+        }.map_err(api::raised::db_err)
     }
 }
 
-/// `accepts_nested_attributes_for :estimated_duration` on an existing page, inside
-/// its save's transaction (a fallback rolls the whole save back): update by `id`,
-/// `_destroy` by `id`, or build one when the page has none. Replacing an existing
-/// row without its `id`, or naming another row, stays on Rails.
-async fn apply_estimated_duration(
-    call: &Call,
+/// accepts_nested_attributes_for :estimated_duration, allow_destroy: true.
+/// Match the association's id as a string before allocating a wiki page id.
+async fn plan_duration(
     tx: &mut canvas_db::PgConnection,
-    page_id: i64,
-    root_account_id: i64,
-    now: chrono::NaiveDateTime,
-) -> Result<(), Fallback> {
-    let p = |k: &str| call.params.get(&format!("wiki_page[estimated_duration_attributes][{k}]")).map(str::trim);
-    let existing = db::wiki_page_estimated_duration_id(tx, page_id).await?;
-    let id = match p("id").filter(|s| !s.is_empty()) {
-        Some(raw) => Some(raw.parse::<i64>().map_err(|_| Fallback("wiki_page estimated_duration id"))?),
+    page: Option<i64>,
+    attrs: Option<&Param>,
+) -> Result<Option<DurationChange>, Fallback> {
+    let Some(Param::Hash(attrs)) = attrs else { return Ok(None) };
+    let existing = match page {
+        Some(id) => db::wiki_page_estimated_duration_id(tx, id).await.map_err(api::raised::db_err)?,
         None => None,
     };
-    let destroy = p("_destroy").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "t" | "on" | "yes"));
-    let minutes = match p("minutes").filter(|s| !s.is_empty()) {
-        Some(raw) => Some(raw.parse::<i64>().map_err(|_| Fallback("wiki_page estimated_duration minutes"))?),
-        None => None,
-    };
-    match (id, existing) {
-        (Some(i), Some(e)) if i == e => {
-            if destroy {
-                db::delete_wiki_page_estimated_duration(tx, e).await?;
-            } else if let Some(m) = minutes {
-                db::update_wiki_page_estimated_duration(tx, e, m, now).await?;
-            }
-            Ok(())
+    let destroy = attrs.get("_destroy").and_then(Param::ar_bool) == Some(true);
+    // EstimatedDuration#minutes= assigns PT<minutes>M to an interval.
+    // Invalid ISO durations cast to nil, while fractions are retained.
+    let seconds = attrs.get("minutes").and_then(Param::text).and_then(|v| {
+        let v = v.replace(',', ".");
+        let number = v.strip_prefix(['+', '-']).unwrap_or(&v);
+        if !number.starts_with(|c: char| c.is_ascii_digit()) || number.ends_with('.')
+            || !number.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        {
+            return None;
         }
-        (None, None) if !destroy => {
-            if let Some(m) = minutes {
-                db::insert_wiki_page_estimated_duration(tx, page_id, m, root_account_id, now).await?;
-            }
-            Ok(())
-        }
-        _ => Err(Fallback("wiki_page estimated_duration update")),
+        v.parse::<f64>().ok().map(|minutes| minutes * 60.0)
+    });
+    if let Some(raw) = attrs.get("id").filter(|v| !v.blank()).and_then(Param::text) {
+        let Some(id) = existing.filter(|id| id.to_string() == raw) else {
+            return Err(content_service_rescue(format!(
+                "Couldn't find EstimatedDuration with ID={raw} for WikiPage with ID={}",
+                page.map(|id| id.to_string()).unwrap_or_default(),
+            )));
+        };
+        return Ok(if destroy {
+            Some(DurationChange::Delete(id))
+        } else {
+            attrs.contains_key("minutes").then_some(DurationChange::Update(id, seconds))
+        });
     }
+    Ok((!destroy).then_some(DurationChange::Replace(existing, seconds)))
 }

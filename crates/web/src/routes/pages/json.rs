@@ -40,7 +40,7 @@ pub(crate) struct PageJsonOpts {
     pub block_content_editor_enabled: bool,
     pub permanent_page_links: bool,
     pub has_brand_overrides: bool,
-    pub deep_check_if_needed: bool,
+
     /// The caller's resolved `locked_for?` answer (`deep_check_if_needed` evaluates
     /// progressions, which only an async caller can do); `None` asks the policy.
     pub deep_lock: Option<WikiPageLockInfo>,
@@ -140,7 +140,7 @@ pub(crate) fn build_wiki_page_json_raw(
     let lock_info: Option<LockInfo> = if let Some(wp) = policy.facts.wiki.wiki_pages.get(&page.id) {
         let info = match &opts.deep_lock {
             Some(info) => info.clone(),
-            None => policy.wiki_page_lock_info(wp, viewer.map(UserId), true, opts.deep_check_if_needed),
+            None => policy.wiki_page_lock_info(wp, viewer.map(UserId), true, false),
         };
         match info {
             WikiPageLockInfo::Unlocked => None,
@@ -188,7 +188,9 @@ pub(crate) fn build_wiki_page_json_raw(
                 missing_permission: None,
             }),
             WikiPageLockInfo::NeedsEvaluation => {
-                return Err(Fallback("wiki_page locked_for deep_check needs eval"));
+                // Only deep checks can yield this. Every HTML caller resolves
+                // them in eval_page_lock_deep_for before serialization.
+                unreachable!("unresolved deep wiki page lock")
             }
         }
     } else {
@@ -299,7 +301,7 @@ pub(crate) fn build_wiki_page_json_raw(
         if opts.block_content_editor_enabled && block_editor.is_some() {
             let be = block_editor.unwrap();
             let blocks: Value =
-                serde_json::from_str(&be.blocks).map_err(|_| Fallback("block_editor json"))?;
+                stored_json(&be.blocks)?;
             h.insert(
                 "block_editor_attributes".into(),
                 json!({
@@ -310,7 +312,7 @@ pub(crate) fn build_wiki_page_json_raw(
         } else if opts.block_editor_flag && block_editor.is_some() {
             let be = block_editor.unwrap();
             let blocks: Value =
-                serde_json::from_str(&be.blocks).map_err(|_| Fallback("block_editor json"))?;
+                stored_json(&be.blocks)?;
             h.insert(
                 "block_editor_attributes".into(),
                 json!({
@@ -340,6 +342,12 @@ pub(crate) fn build_wiki_page_json_raw(
     Ok(Value::Object(h))
 }
 
+/// These columns are PostgreSQL jsonb. Even a decoder limit must be
+/// reported locally, as scans and editor changes may already be saved.
+pub(crate) fn stored_json(raw: &str) -> Result<Value, Fallback> {
+    serde_json::from_str(raw).map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))
+}
+
 fn block_editor_viewer_iframe_html(id: i64) -> String {
     format!(
         "    <style>\n      html, body {{\n        margin: 0;\n        padding: 0;\n        width: 100%;\n        height: 100%;\n        overflow: hidden;\n      }}\n      iframe.block_editor_view {{\n        height: 100%;\n      }}\n    </style>\n    <iframe class='block_editor_view' src='/block_editors/{id}' />\n"
@@ -349,6 +357,7 @@ fn block_editor_viewer_iframe_html(id: i64) -> String {
 /// Decoded fields from a `versions.yaml` document for a `WikiPage`.
 #[derive(Clone, Debug)]
 pub(crate) struct VersionModel {
+    pub has_context: bool,
     pub title: Option<String>,
     pub body: Option<String>,
     pub url: Option<String>,
@@ -356,69 +365,79 @@ pub(crate) struct VersionModel {
     pub revised_at: Option<NaiveDateTime>,
 }
 
-/// Decodes a `SimplyVersioned::Version#yaml` document using `canvas_core::yaml`.
-pub(crate) fn decode_version_yaml(raw: &str) -> Result<VersionModel, Fallback> {
+/// SimplyVersioned::Version#model assigns YAML attributes through the
+/// Active Record column types. Older versions can predate a column's type.
+pub(super) fn decode_version_yaml(
+    raw: Option<&str>,
+    zone: &crate::routes::calendar::tz::CalTz,
+    now: NaiveDateTime,
+) -> Result<VersionModel, Fallback> {
+    let raw = raw.ok_or_else(|| Fallback::raised("TypeError", "no implicit conversion of nil into String".into()))?;
     let val = crate::api::raised::yaml(raw)?;
-    let title = val.get("title").and_then(yaml_to_opt_string).transpose()?;
-    let body = val.get("body").and_then(yaml_to_opt_string).transpose()?;
-    let url = val.get("url").and_then(yaml_to_opt_string).transpose()?;
-    let user_id = match val.get("user_id") {
-        None | Some(YVal::Nil) => None,
+    if !matches!(val, YVal::Hash(_) | YVal::HashWithIndifferentAccess(_) | YVal::Array(_)) {
+        let receiver = match &val {
+            YVal::Bool(b) => b.to_string(),
+            YVal::Nil => "nil".into(),
+            other => format!("an instance of {}", super::html::ruby_class(other)),
+        };
+        return Err(Fallback::raised("NoMethodError", format!("undefined method 'each' for {receiver}")));
+    }
+    // columns_hash has string keys, so symbol keys don't assign attributes.
+    let field = |name: &str| val.as_hash()?.iter().find_map(|(k, v)| {
+        matches!(k, YVal::Str(s) if s == name).then_some(v)
+    });
+    let text = |name| match field(name) {
+        None | Some(YVal::Nil) => Ok(None),
+        Some(YVal::Bool(b)) => Ok(Some(if *b { "t" } else { "f" }.to_owned())),
+        Some(v) => yaml_string(v).map(Some),
+    };
+    let user_id = match field("user_id") {
         Some(YVal::Int(n)) => Some(*n),
-        _ => return Err(Fallback("version yaml user_id")),
+        Some(YVal::Float(n)) => Some(*n as i64),
+        Some(YVal::Bool(b)) => Some(i64::from(*b)),
+        Some(YVal::Str(s)) if !s.trim().is_empty() => Some(crate::api::paginate::ruby_to_i(s)),
+        _ => None,
     };
-    let revised_at = match val.get("revised_at") {
-        None | Some(YVal::Nil) => None,
-        Some(v) => Some(yaml_to_naive_utc(v)?),
+    let revised_at = match field("revised_at") {
+        Some(YVal::Str(s)) => crate::time_parse::try_parse(zone, s, now)?,
+        Some(YVal::Date(d)) => chrono::NaiveDate::from_ymd_opt(d.year, d.month.into(), d.day.into())
+            .map(|d| zone.beginning_of_day_utc(d)),
+        Some(v) => yaml_to_naive_utc(v),
+        None => None,
     };
-    Ok(VersionModel {
-        title,
-        body,
-        url,
-        user_id,
-        revised_at,
-    })
+    let has_context = field("context_id").is_some_and(|v| !matches!(v, YVal::Nil))
+        && field("context_type").is_some_and(|v| !matches!(v, YVal::Nil));
+    Ok(VersionModel { has_context, title: text("title")?, body: text("body")?, url: text("url")?, user_id, revised_at })
 }
 
-fn yaml_to_opt_string(v: &YVal) -> Option<Result<String, Fallback>> {
+pub(super) fn yaml_string(v: &YVal) -> Result<String, Fallback> {
+    use crate::api::raised;
     match v {
-        YVal::Nil => None,
-        YVal::Str(s) => Some(Ok(s.clone())),
-        YVal::Int(n) => Some(Ok(n.to_string())),
-        _ => Some(Err(Fallback("version yaml non-string field"))),
+        YVal::Array(_) | YVal::Hash(_) | YVal::HashWithIndifferentAccess(_) => {
+            let mut obj = Map::new();
+            obj.insert("value".into(), raised::yaml_json_utc(v)?);
+            let params = crate::api::Params::default().with_json(obj);
+            Ok(params.value("value").expect("inserted value").ruby_to_s())
+        }
+        YVal::Binary(b) => Ok(String::from_utf8_lossy(b).into_owned()),
+        YVal::Time(_) | YVal::DateTime(_) | YVal::Object { .. } | YVal::BigDecimal(_) =>
+            Ok(raised::yaml_json_utc(v)?.as_str().unwrap_or_default().to_owned()),
+        _ => raised::yaml_key(v),
     }
 }
 
-fn yaml_to_naive_utc(v: &YVal) -> Result<NaiveDateTime, Fallback> {
+fn yaml_to_naive_utc(v: &YVal) -> Option<NaiveDateTime> {
     let t = match v {
         YVal::Time(t) | YVal::DateTime(t) => *t,
         YVal::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => {
-            let utc = ivars
-                .iter()
-                .find(|(k, _)| matches!(k, YVal::Str(s) if s == "utc"))
-                .map(|(_, v)| v);
-            match utc {
-                Some(YVal::Time(t) | YVal::DateTime(t)) => *t,
-                _ => return Err(Fallback("version yaml TimeWithZone utc")),
-            }
+            let (_, utc) = ivars.iter().find(|(k, _)| matches!(k, YVal::Str(s) if s == "utc"))?;
+            return yaml_to_naive_utc(utc);
         }
-        _ => return Err(Fallback("version yaml timestamp")),
+        _ => return None,
     };
-    let date = chrono::NaiveDate::from_ymd_opt(t.year, t.month as u32, t.day as u32)
-        .ok_or(Fallback("version yaml date"))?;
-    let time = chrono::NaiveTime::from_hms_nano_opt(
-        t.hour as u32,
-        t.min as u32,
-        t.sec as u32,
-        t.nsec,
-    )
-    .ok_or(Fallback("version yaml time"))?;
-    let dt = NaiveDateTime::new(date, time);
-    if t.utc {
-        Ok(dt)
-    } else {
-        Ok(dt - chrono::Duration::seconds(t.utc_offset as i64))
-    }
+    chrono::NaiveDate::from_ymd_opt(t.year, t.month.into(), t.day.into())?
+        .and_hms_nano_opt(t.hour.into(), t.min.into(), t.sec.into(), t.nsec)?
+        .checked_sub_signed(chrono::Duration::seconds(t.utc_offset.into()))
 }
 
 /// `simply_versioned_create_version` for a saved page: its attributes except
@@ -597,9 +616,9 @@ pub(crate) fn build_revision_json(
                 origin: &call.origin,
             };
             let mut ud = view
-                .user_display_json(uid, ctx.course().map(|c| c.id), &[])
+                .user_display_json(uid, ctx.course().filter(|_| model.has_context).map(|c| c.id), &[])
                 .map_err(Fallback::from)?;
-            if let PageContext::Group(g) = ctx {
+            if model.has_context && let PageContext::Group(g) = ctx {
                 ud.insert(
                     "html_url".into(),
                     Value::String(format!("{}/groups/{}/users/{uid}", call.origin, g.id)),

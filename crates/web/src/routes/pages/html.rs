@@ -4,7 +4,6 @@
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::page_env_store::{self as pedb, BlueprintStatus};
 use canvas_db::pages_store::{self as db, CourseRow, PageCommentRow, WikiPageRow, WikiRow};
@@ -143,6 +142,93 @@ async fn show_redirect_inner(req: Req, raw_course: String, raw_id: String) -> Re
     redirect_inner(req, RedirectCtx::Course, raw_course, raw_id, false).await
 }
 
+/// A missing page with no slug cannot be passed to the named route. Rails
+/// includes the models in the error report using ActiveRecord#inspect.
+async fn blank_revision_url(
+    req: &Req,
+    kind: RedirectCtx,
+    id: i64,
+    wiki_id: i64,
+    title: &str,
+    fenv: &Env<'_>,
+) -> Result<Fallback, Fallback> {
+    use crate::api::params::ruby_str_inspect;
+    let group = kind == RedirectCtx::Group;
+    let raw = db::wiki_redirect_context(fenv.pool, group, id).await?;
+    let row = super::json::stored_json(&raw)?;
+    let zone = crate::time_parse::request_zone(&req.ctx).await?;
+    let mut attrs = Vec::new();
+    for (key, value) in row.as_object().expect("row_to_json object") {
+        let repr = match value {
+            Value::Null => "nil".into(),
+            Value::String(s) if key.ends_with("_at") => {
+                if let Ok(t) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+                    let local = zone.utc_to_local(t).format("%Y-%m-%d %H:%M:%S%.9f");
+                    let offset = zone.offset_at_utc(t) / 60;
+                    let sign = if offset < 0 { '-' } else { '+' };
+                    format!("\"{local} {sign}{:02}{:02}\"", offset.abs() / 60, offset.abs() % 60)
+                } else {
+                    ruby_str_inspect(s)
+                }
+            }
+            Value::String(s) if key == "tab_configuration" || key == "settings" =>
+                super::json::yaml_string(&api::raised::yaml(s)?)?,
+            Value::String(s) if s.chars().count() > 50 =>
+                ruby_str_inspect(&format!("{}...", s.chars().take(50).collect::<String>())),
+            Value::String(s) => ruby_str_inspect(s),
+            other => other.to_string(),
+        };
+        attrs.push(format!("{key}: {repr}"));
+    }
+    let (class, key) = if group { ("Group", "group_id") } else { ("Course", "course_id") };
+    let mut message = format!(
+        "No route matches {{action: \"show\", controller: \"wiki_pages\", {key}: #<{class} {}>",
+        attrs.join(", ")
+    );
+    // The course's attributes alone normally exceed ErrorReport's limit.
+    {
+        let me = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
+        let course_id = if group { row["context_id"].as_i64().filter(|_| row["context_type"] == "Course") } else { Some(id) };
+        let mut facts = load_wiki(fenv.pool, &WikiScope {
+            users: me.into_iter().collect(),
+            accounts: [fenv.site_admin_id, fenv.domain_root_account_id, row["account_id"].as_i64(), row["root_account_id"].as_i64()]
+                .into_iter().flatten().map(AccountId).collect(),
+            courses: course_id.map(CourseId).into_iter().collect(),
+            groups: group.then_some(id).into_iter().collect(),
+            wikis: vec![wiki_id],
+            wiki_pages: Vec::new(),
+        }).await?;
+        let publish = PolicyFlags::new(&req.ctx.app.flags).settle(fenv, |fl| {
+            let policy = Policy::new(&facts, fl, req.ctx.clock.now_naive());
+            policy.grants(policy.wiki(wiki_id), me, "publish_page")
+        }).await?;
+        let state = if publish { "unpublished" } else { "active" };
+        let roles = row["default_wiki_editing_roles"].as_str().unwrap_or(if group { "members" } else { "teachers" });
+        let context = if group {
+            canvas_policy::wiki_page::WikiContext::Group(id)
+        } else {
+            canvas_policy::wiki_page::WikiContext::Course(CourseId(id))
+        };
+        facts.wiki.wiki_pages.insert(0, canvas_policy::wiki_page::WikiPage {
+            id: 0, wiki_id, context, workflow_state: state.into(), editing_roles: Some(roles.into()),
+            unlock_at: None, lock_at: None, assignment_id: None, could_be_locked: false, only_visible_to_overrides: false,
+        });
+        let (wiki_rights, page_rights, _) = eval_wiki_and_page_rights_for(
+            req, fenv, &facts, wiki_id, Some(0), me, req.ctx.clock.now_naive(),
+        ).await?;
+        let mut page = Page::default();
+        insert_js_rights(&mut page.env, "WIKI_RIGHTS", &wiki_rights);
+        insert_js_rights(&mut page.env, "PAGE_RIGHTS", &page_rights.expect("temporary page rights"));
+        crate::after_write::note_page(page);
+        crate::after_write::note_team("unknown");
+        message.push_str(&format!(
+            ", id: #<WikiPage id: nil, wiki_id: {wiki_id}, title: {}, body: nil, workflow_state: \"{state}\", user_id: nil, created_at: nil, updated_at: nil, url: \"\", protected_editing: false, editing_roles: \"{roles}\", revised_at: nil, could_be_locked: nil, cloned_item_id: nil, migration_id: nil, assignment_id: nil, old_assignment_id: nil, todo_date: nil, context_id: {id}, context_type: \"{class}\", root_account_id: nil, publish_at: nil, current_lookup_id: nil, unlock_at: nil, lock_at: nil, only_visible_to_overrides: false>}}",
+            ruby_str_inspect(title),
+        ));
+    }
+    Ok(Fallback::raised("ActionController::UrlGenerationError", message))
+}
+
 /// `show_redirect` (301 to the page, keeping `titleize` and `module_item_id`)
 /// and `revisions_redirect` (301 to the page's revisions). Neither authorizes.
 async fn redirect_inner(
@@ -152,7 +238,10 @@ async fn redirect_inner(
     raw_id: String,
     revisions: bool,
 ) -> Result<Response, Fallback> {
-    let cid = parse_id(&raw_context)?;
+    let cid = match kind {
+        RedirectCtx::Course => api::find::course_id_in(&req.ctx, &raw_context).await?,
+        RedirectCtx::Group => api::find::group_id(&req.ctx, &raw_context).await?,
+    }.ok_or(Fallback::NOT_FOUND)?;
     let pool = req.ctx.app.db.default_pool();
     let (segment, context_id, wiki_id) = match kind {
         RedirectCtx::Course => {
@@ -227,8 +316,7 @@ async fn redirect_inner(
             };
             let url = crate::stringex::url_for(&title);
             if url.is_empty() {
-                // `UrlGenerationError`, whose message inspects the whole context
-                return Err(Fallback("revisions_redirect for a page whose url is blank"));
+                return Err(blank_revision_url(&req, kind, context_id, wiki_id, &title, &fenv).await?);
             }
             url
         }
@@ -290,11 +378,36 @@ async fn front_page_unauthorized(
     let pool = req.ctx.app.db.default_pool();
     let fenv = flag_env(&req, &shell);
     let me = UserId(shell.user.id);
-    let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wiki.id, &[]).await?;
     let now = req.ctx.clock.now_naive();
-    let (wiki_rights, _, _) = eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, None, me, now).await?;
+    // Wiki#front_page builds a temporary record when the configured slug
+    // has no page. The before_actions still put that record in the 401.
+    let (page, facts) = if let Some(url) = wiki.get_front_page_url() {
+        let (mut pg, facts) = build_new_course_page(&req, &shell, &fenv, &course, wiki, url, me, now).await?;
+        pg.title = Some(crate::inflector::titleize(url));
+        pg.url = Some(url.to_owned());
+        pg.body = None;
+        (Some(pg), facts)
+    } else {
+        (None, load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wiki.id, &[]).await?)
+    };
+    let (wiki_rights, page_rights, _) =
+        eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, page.as_ref().map(|pg| pg.id), me, now).await?;
     let mut env = Map::new();
     insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+    if let Some(rights) = page_rights {
+        insert_js_rights(&mut env, "PAGE_RIGHTS", &rights);
+    }
+    let effective_url;
+    let page = if let Some(pg) = page {
+        let (page_json, url) = build_html_wiki_page_json(
+            &req, &shell, &fenv, &facts, &course, wiki, &pg, false,
+            determine_editor_feature(&fenv, &course).await?, false,
+        ).await?;
+        effective_url = url;
+        Some(WikiPageData { page_json, effective_url: &effective_url, latest_revision: None })
+    } else {
+        None
+    };
     insert_js_wiki_data(
         &mut env,
         &WikiDataInputs {
@@ -303,7 +416,7 @@ async fn front_page_unauthorized(
             default_wiki_editing_roles: course.default_wiki_editing_roles.as_deref(),
             can_read_course: ctx.can("read"),
             course_home: false,
-            page: None,
+            page,
         },
     );
     let opts = crate::routes::discussions::pages::CourseUnauthOpts { env, active_tab: Some("pages"), ..Default::default() };
@@ -311,13 +424,13 @@ async fn front_page_unauthorized(
 }
 
 async fn front_page_inner(mut req: Req, raw_course: String, headers: header::HeaderMap) -> Result<Response, Fallback> {
-    let cid = parse_id(&raw_course)?;
+    let cid = api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    if course.workflow_state == "deleted" || course.horizon_course || course.homeroom_course {
-        return Err(Fallback("course state or horizon/homeroom"));
+    if course.workflow_state == "deleted" {
+        return Err(Fallback::NOT_FOUND);
     }
     let wiki = ensure_course_wiki(pool, &course, req.ctx.clock.now_naive()).await?;
     let site_admin = crate::site_admin::id(&req.ctx).await?;
@@ -348,10 +461,6 @@ async fn front_page_inner(mut req: Req, raw_course: String, headers: header::Hea
             })
             .await?;
         if !can_read {
-            if wiki.get_front_page_url().is_some() {
-                // `@page` is a temp record, whose `PAGE_RIGHTS` the 401 page carries
-                return Err(Fallback("front_page not authorized"));
-            }
             if req.ctx.login.is_none() {
                 // the login redirect keeps the action's `cache_buster`
                 let at = crate::page::error_pages::ErrorAt { login_no_store: true, ..crate::page::error_pages::ErrorAt::new("Course", cid, Some("pages")) };
@@ -371,12 +480,10 @@ async fn front_page_inner(mut req: Req, raw_course: String, headers: header::Hea
 
     // Front page exists: render wiki_pages/show HTML
     req.ctx.localized = true;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
-    if !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
-        return Err(Fallback("wiki_pages#front_page da unauthorized"));
-    }
-    let csp = guard_show_flags(&fenv, &shell, &course, false).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let ctx = CourseShell::load_opts(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS,
+        LoadOpts { any_root: true, k5: true, horizon: true, ..LoadOpts::default() }).await?;
+    let csp = course_root_csp(&fenv, &shell, &course).await?;
 
     let me = UserId(shell.user.id);
     let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wiki.id, &[pg.id]).await?;
@@ -393,7 +500,7 @@ async fn front_page_inner(mut req: Req, raw_course: String, headers: header::Hea
     let text_editor_pref = user_text_editor_pref(&shell);
 
     // `set_js_wiki_data` runs `wiki_page_json` before the action's checks
-    let (page_json, effective_url) = build_html_wiki_page_json(
+    let (mut page_json, effective_url) = build_html_wiki_page_json(
         &req,
         &shell,
         &fenv,
@@ -406,6 +513,9 @@ async fn front_page_inner(mut req: Req, raw_course: String, headers: header::Hea
         ctx.can("participate_as_student"),
     )
     .await?;
+    if let Value::Object(o) = &mut page_json {
+        crate::page::env_helpers::localize_times(o, &["created_at", "updated_at", "todo_date", "publish_at"], &shell.zone()?);
+    }
     let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
 
     let needs_prereq_js = needs_prerequisites_lookup(&page_json);
@@ -471,7 +581,7 @@ async fn front_page_inner(mut req: Req, raw_course: String, headers: header::Hea
     js_bundles.push("wiki_page_show");
     let alignments = outcome_alignments(&req, l, &fenv, &course, pg.id, &mut env, &mut js_bundles).await?;
     let immersive_reader_context_root = immersive_reader_context_root(&fenv, &shell, &course).await?;
-    let page = ctx.page(Page {
+    let page = ctx.page_k5_mode(&shell, Page {
         csp,
         immersive_reader_page: true,
         immersive_reader_context_root,
@@ -504,7 +614,7 @@ async fn course_index_inner(
     raw_course: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    let cid = parse_id(&raw_course)?;
+    let cid = api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let opts = LoadOpts { any_root: true, horizon: true, ..LoadOpts::default() };
@@ -682,17 +792,14 @@ async fn course_show_inner(
     raw_id: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_id == "new" {
-        return Err(Fallback("wiki_pages#new"));
-    }
-    let cid = parse_id(&raw_course)?;
+    let cid = api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
     req.ctx.localized = true;
     let pool = req.ctx.app.db.default_pool();
     let Some(mut course) = db::find_course(pool, cid).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    if course.workflow_state == "deleted" || course.horizon_course || course.homeroom_course {
-        return Err(Fallback("course state or horizon/homeroom"));
+    if course.workflow_state == "deleted" {
+        return Err(Fallback::NOT_FOUND);
     }
     let now = req.ctx.clock.now_naive();
     let wiki = ensure_course_wiki(pool, &course, now).await?;
@@ -729,9 +836,10 @@ async fn course_show_inner(
             || pg.assignment_id.is_some()
             || db::page_has_active_overrides(pool, pg.id).await?;
         // `authorized_action(:read) && enforce_assignment_visible`, then the redirect
-        if has_da {
-            let shell = Shell::load(&req).await?;
-            let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+        if has_da && req.ctx.login.is_some() {
+            let shell = Shell::load_k5(&req).await?;
+            let ctx = CourseShell::load_opts(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS,
+        LoadOpts { any_root: true, k5: true, horizon: true, ..LoadOpts::default() }).await?;
             if !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
                 let loc = format!("{}/courses/{cid}/pages", shell.base_url);
                 let msg = crate::i18n::t_inferred(&shell.locale, "You do not have access to the requested resource.", &[]);
@@ -759,19 +867,16 @@ async fn course_show_inner(
     // Canonical HTML render; logged out, a public course renders for nobody
     use crate::routes::auth::login_redirect as anon;
     let shell = if req.ctx.login.is_some() {
-        Shell::load(&req).await?
+        Shell::load_k5(&req).await?
     } else if anon::anon_can_read_course(&req, cid).await? {
-        if req.params.has("module_item_id") {
-            return Err(Fallback("page without a login"));
-        }
         Shell::load_anonymous(&req).await?
     } else {
         let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
         return anon::unauthorized_to_login(&req, cookie).map(anon::no_cache);
     };
-    let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
-    let is_student = ctx.can("participate_as_student");
-    let csp = guard_show_flags(&fenv, &shell, &course, is_student).await?;
+    let ctx = CourseShell::load_opts(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS,
+        LoadOpts { any_root: true, k5: true, horizon: true, ..LoadOpts::default() }).await?;
+    let csp = course_root_csp(&fenv, &shell, &course).await?;
 
     let me = (!shell.anonymous).then_some(UserId(shell.user.id));
     let facts = load_course_wiki_facts(pool, me, shell.site_admin, shell.root.id, &course, wid, &[pg.id]).await?;
@@ -783,14 +888,8 @@ async fn course_show_inner(
         let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
         return anon::unauthorized_to_login(&req, cookie).map(anon::no_cache);
     }
-    if me.is_none()
-        && (pg.only_visible_to_overrides || pg.assignment_id.is_some() || db::page_has_active_overrides(pool, pg.id).await?)
-    {
-        return Err(Fallback("page without a login"));
-    }
-    // `authorized_action(@page, :read)` runs after the before_actions, so its 401 page
-    // carries their env (rights, wiki data, conditional release); built below
-    if can_read_page && !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
+    // enforce_assignment_visible only filters a logged-in user.
+    if can_read_page && me.is_some() && !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
         let loc = format!("{}/courses/{cid}/pages", shell.base_url);
         let msg = crate::i18n::t_inferred(&shell.locale, "You do not have access to the requested resource.", &[]);
         return redirect_with_flash(&req, &headers, &loc, "error", &msg);
@@ -896,6 +995,13 @@ async fn course_show_inner(
         }
     }
 
+    if perm_links {
+        env.insert("TITLE_AVAILABILITY_PATH".into(), json!(format!("/api/v1/courses/{}/page_title_availability", escape_url_segment(&raw_course))));
+    }
+    if !module_item_exists(&req).await? {
+        let page = ctx.page_k5_mode(&shell, Page { env, active_tab: Some("pages".into()), ..Default::default() });
+        return page::error_pages::not_found_in_context(&req, &shell, &headers, page).await;
+    }
     let mark_done = if page_is_locked {
         String::new()
     } else {
@@ -923,18 +1029,58 @@ async fn course_show_inner(
     if needs_prereq_js {
         js_bundles.push("prerequisites_lookup");
     }
+    let mut action_features = Vec::new();
+    let study = flag_on(&fenv, ContextRef::Course(cid), "study_assist").await?;
+    let notebook = flag_on(&fenv, ContextRef::Account(course.account_id), "notebook").await?;
+    if (study || notebook) && !shell.anonymous && course.workflow_state == "available"
+        && canvas_db::courses_self_enroll::user_is_student(pool, cid, shell.user.id, false).await?
+    {
+        if study {
+            env.insert("WIKI_PAGE_ID".into(), json!(pg.url));
+            let mut tools = Vec::new();
+            for (flag, label) in [
+                ("study_assist_summarize", "Summarize"),
+                ("study_assist_quiz_me", "Quiz me"),
+                ("study_assist_flashcards", "Flashcards"),
+            ] {
+                if flag_on(&fenv, ContextRef::Course(cid), flag).await? {
+                    tools.push(label);
+                }
+            }
+            env.insert("STUDY_ASSIST_TOOLS".into(), json!(tools));
+            action_features.push(("study_assist", json!(true)));
+            js_bundles.push("study_assist");
+        }
+        if notebook {
+            action_features.push(("notebook", json!(true)));
+            let config = crate::routes::gated::career_config_yaml(pool, req.ctx.app.test_mode).await;
+            let hosts = &config["public_app_config"]["hosts"];
+            // CanvasCareer::Config#public_app_config assigns hosts["canvas"].
+            if hosts.is_badvalue() || hosts.is_null() {
+                let method = if config["public_app_config"].is_badvalue() || config["public_app_config"].is_null() { "[]" } else { "[]=" };
+                crate::after_write::note_error_at(page::error_pages::ErrorAt::new("Course", cid, Some("pages")));
+                crate::after_write::note_page(Page { env, action_features, js_bundles, padless: true, ..Default::default() });
+                return Err(Fallback::raised("NoMethodError", format!("undefined method '{method}' for nil")));
+            }
+            env.insert("WIKI_PAGE_ID".into(), json!(pg.url));
+            env.insert("WIKI_PAGE_UPDATED_AT".into(), json!(crate::page::env_helpers::iso8601_in(&zone, pg.updated_at)));
+            env.insert("JOURNEY_URL".into(), json!(hosts["journey"].as_str()));
+            js_bundles.push("notebook");
+        }
+    }
     js_bundles.push("wiki_page_show");
     let alignments = outcome_alignments(&req, l, &fenv, &course, pg.id, &mut env, &mut js_bundles).await?;
     let content = format!(
         "{mark_done}<div id=\"wiki_page_show\"></div>\n{alignments}<div id=\"module_navigation_target\"></div>"
     );
     let immersive_reader_context_root = immersive_reader_context_root(&fenv, &shell, &course).await?;
-    let page = ctx.page(Page {
+    let page = ctx.page_k5_mode(&shell, Page {
         csp,
         immersive_reader_page: true,
         immersive_reader_context_root,
         title: Some(title),
         js_bundles,
+        action_features,
         css_bundles: vec!["wiki_page"],
         env,
         crumbs: vec![pages_crumb, Crumb::text(page_title)],
@@ -981,7 +1127,7 @@ async fn course_edit_inner(
     raw_id: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    let cid = parse_id(&raw_course)?;
+    let cid = api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
@@ -1338,7 +1484,7 @@ async fn course_new_inner(
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
-    let cid = parse_id(&raw_course)?;
+    let cid = api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
@@ -1442,7 +1588,7 @@ async fn course_revisions_inner(
     raw_page: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    let cid = parse_id(&raw_course)?;
+    let cid = api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
@@ -1815,18 +1961,21 @@ async fn handle_missing_page_redirect(
     raw_id: &str,
     now: chrono::NaiveDateTime,
 ) -> Result<Response, Fallback> {
-    let shell = Shell::load(req).await?;
+    let shell = if req.ctx.login.is_some() {
+        Shell::load_k5(req).await?
+    } else {
+        Shell::load_anonymous(req).await?
+    };
     let cid = course.id;
     let wid = wiki.id;
-    let ctx = CourseShell::load_any_root(req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
-    let _ = ctx;
+
     let pool = req.ctx.app.db.default_pool();
     let fenv = flag_env(req, &shell);
-    let me = UserId(shell.user.id);
+    let me = (!shell.anonymous).then_some(UserId(shell.user.id));
 
     let facts = load_course_wiki_facts(
         pool,
-        Some(me),
+        me,
         shell.site_admin,
         shell.root.id,
         course,
@@ -1875,7 +2024,7 @@ pub(super) async fn missing_page_redirect(
     let (shell, fenv, wiki, raw_id) = (m.shell, m.fenv, m.wiki, m.raw_id);
     let wid = wiki.id;
     let pool = req.ctx.app.db.default_pool();
-    let me = UserId(shell.user.id);
+    let me = (!shell.anonymous).then_some(UserId(shell.user.id));
     // `@page_name`: `CGI.unescape`d again when `titleize` is false
     let (page_name, title, url) = match req.params.get("titleize") {
         Some(t) if !t.is_empty() && !value_to_bool(t) => {
@@ -1893,7 +2042,7 @@ pub(super) async fn missing_page_redirect(
     let can_publish = PolicyFlags::new(&req.ctx.app.flags)
         .settle(fenv, |fl| {
             let p = Policy::new(&facts, fl, now);
-            p.grants(p.wiki(wid), Some(me), "publish_page")
+            p.grants(p.wiki(wid), me, "publish_page")
         })
         .await?;
     let is_front_page = wiki.get_front_page_url().is_some_and(|fu| fu == url);
@@ -1919,7 +2068,7 @@ pub(super) async fn missing_page_redirect(
         },
     );
     let (_, page_rights, _) =
-        eval_wiki_and_page_rights(req, fenv, &facts, wid, Some(0), me, now).await?;
+        eval_wiki_and_page_rights_for(req, fenv, &facts, wid, Some(0), me, now).await?;
     let page_rights = page_rights.expect("page rights");
     let can_edit = page_rights
         .iter()
@@ -2024,7 +2173,7 @@ async fn check_page_da_visible(
 
 /// `CGI.unescape`: `+` is a space and `%XX` a byte. Bytes that are not
 /// UTF-8 make Ruby's `WikiPage.url_for` raise.
-fn cgi_unescape(s: &str) -> Result<String, Fallback> {
+pub(super) fn cgi_unescape(s: &str) -> Result<String, Fallback> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -2074,23 +2223,6 @@ async fn course_root_csp(
     crate::page::csp::course_policy_with_flag(pool, shell, course.id, &chain, true).await
 }
 
-async fn guard_show_flags(
-    fenv: &Env<'_>,
-    shell: &Shell,
-    course: &CourseRow,
-    is_student: bool,
-) -> Result<Option<crate::page::csp::Policy>, Fallback> {
-    let csp = course_root_csp(fenv, shell, course).await?;
-    if is_student {
-        if flag_on(fenv, ContextRef::Course(course.id), "study_assist").await?
-            || flag_on(fenv, ContextRef::Account(course.account_id), "notebook").await?
-        {
-            return Err(Fallback("study_assist or notebook"));
-        }
-    }
-    Ok(csp)
-}
-
 /// `show_immersive_reader?` reads `@context.root_account`: for a course
 /// under another root than the domain's, its flag.
 async fn immersive_reader_context_root(fenv: &Env<'_>, shell: &Shell, course: &CourseRow) -> Result<Option<bool>, Fallback> {
@@ -2105,7 +2237,7 @@ async fn immersive_reader_context_root(fenv: &Env<'_>, shell: &Shell, course: &C
 /// and the widget mount, with `set_outcomes_alignment_js_env`'s
 /// `ENV.canvas_outcomes` once the course has outcome links and its root
 /// account has outcomes service credentials. Gives the mount's markup.
-async fn outcome_alignments(
+pub(super) async fn outcome_alignments(
     req: &Req,
     l: &str,
     fenv: &Env<'_>,
@@ -2195,30 +2327,38 @@ fn outcomes_domain_jwt(settings: Option<&str>, scope: &str, now: i64) -> Result<
     let [Some(consumer_key), Some(secret), Some(domain)] = fields else {
         return Ok(None);
     };
-    let consumer_key = match consumer_key {
-        Y::Str(s) | Y::Symbol(s) => Some(json!(s)),
-        Y::Nil => Some(Value::Null),
-        Y::Int(i) => Some(json!(i)),
-        _ => None,
+    let secret = match &secret {
+        Y::Str(s) => s.as_bytes(),
+        Y::Binary(b) => b.as_slice(),
+        Y::Nil | Y::Bool(false) => &[][..],
+        _ => return Err(template_error("HMAC key expected to be a String".into())),
     };
-    let (Y::Str(domain), Y::Str(secret), Some(consumer_key)) = (&domain, &secret, consumer_key) else {
-        return Err(Fallback("outcomes service credentials that aren't strings"));
+    if domain == Y::Nil {
+        return Ok(None);
+    }
+    let consumer_key = api::raised::yaml_json_utc(&consumer_key)?;
+    let host = api::raised::yaml_json_utc(&domain)?;
+    let domain = match &domain {
+        Y::Bool(false) => String::new(),
+        Y::Array(a) if a.is_empty() => String::new(),
+        Y::Hash(h) | Y::HashWithIndifferentAccess(h) if h.is_empty() => String::new(),
+        _ => super::json::yaml_string(&domain)?,
     };
     // `JWT.encode(payload, jwt_secret, "HS512")`
     let b64 = |b: &[u8]| {
         use base64::Engine;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
     };
-    let payload = json!({ "host": domain, "consumer_key": consumer_key, "scope": scope, "exp": now + 86_400 });
+    let payload = json!({ "host": host, "consumer_key": consumer_key, "scope": scope, "exp": now + 86_400 });
     let input = format!("{}.{}", b64(br#"{"alg":"HS512"}"#), b64(payload.to_string().as_bytes()));
-    let mut mac = Hmac::<sha2::Sha512>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key");
+    let mut mac = Hmac::<sha2::Sha512>::new_from_slice(secret).expect("HMAC takes any key");
     mac.update(input.as_bytes());
     let jwt = format!("{input}.{}", b64(&mac.finalize().into_bytes()));
-    Ok(Some((domain.clone(), jwt)))
+    Ok(Some((domain, jwt)))
 }
 
 /// The Ruby class name of a YAML value, for an error message.
-fn ruby_class(v: &canvas_core::yaml::Value) -> &'static str {
+pub(super) fn ruby_class(v: &canvas_core::yaml::Value) -> &'static str {
     use canvas_core::yaml::Value as Y;
     match v {
         Y::Nil => "NilClass",
@@ -2572,7 +2712,7 @@ async fn build_html_wiki_page_json(
         block_content_editor_enabled: editor_feature == EditorFeature::BlockContentEditor,
         permanent_page_links: perm_links,
         has_brand_overrides,
-        deep_check_if_needed: true,
+
         deep_lock: Some(deep_lock),
         rewritten_body,
         master_course_data,
@@ -2605,6 +2745,12 @@ async fn build_html_wiki_page_json(
                 .await?;
         if let (Some(obj), Some(a)) = (page_json.as_object_mut(), asg_json.get(&aid)) {
             obj.insert("assignment".into(), a.clone());
+        }
+    }
+    if course.horizon_course && flag_on(fenv, ContextRef::Account(course.account_id), "horizon_course_setting").await? {
+        super::api_handlers::insert_estimated_duration(pool, &ctx_wrap, &mut page_json, pg.id).await?;
+        if let Some(duration) = page_json.get_mut("estimated_duration").and_then(Value::as_object_mut) {
+            crate::page::env_helpers::localize_times(duration, &["created_at", "updated_at"], &zone);
         }
     }
     Ok((page_json, effective_url))
@@ -2868,8 +3014,14 @@ pub(super) fn needs_prerequisites_lookup(page_json: &Value) -> bool {
 }
 
 fn parse_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(g) = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw)) else {
-        return Err(Fallback("non-numeric id"));
+    api::find::find_id(raw)?.ok_or(Fallback::NOT_FOUND)
+}
+
+/// MarkDonePresenter finds an explicit ContentTag before checking whether
+/// the viewer can mark it done, even for groups and logged-out viewers.
+pub(super) async fn module_item_exists(req: &Req) -> Result<bool, Fallback> {
+    let Some(item) = req.params.get("module_item_id").map(api::paginate::ruby_to_i).filter(|v| *v != 0) else {
+        return Ok(true);
     };
-    Ok(g)
+    Ok(canvas_db::lti_rows::find_content_tag(req.ctx.app.db.default_pool(), item).await?.is_some())
 }
