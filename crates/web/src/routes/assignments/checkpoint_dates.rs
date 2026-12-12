@@ -81,7 +81,6 @@ pub(super) async fn update_checkpointed_topic(
             published: parent.workflow_state == "published",
             only_visible_to_overrides: first.only_visible,
             dates_changed: false,
-            desc_has_associations: false,
         };
         Some(super::submittable::plan(pool, &linked, &saved, now).await?)
     } else {

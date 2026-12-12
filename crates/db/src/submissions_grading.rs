@@ -6157,7 +6157,7 @@ pub async fn late_policy_applicator_for_course(
     assignment_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
-    late_policy_applicator(pool, course_id, assignment_ids, true, now).await
+    late_policy_applicator(pool, course_id, assignment_ids, true, None, now).await
 }
 
 /// `LatePolicyApplicator.for_assignment(assignment)` (inline execution): a
@@ -6166,6 +6166,29 @@ pub async fn late_policy_applicator_for_assignment(
     pool: &PgPool,
     course_id: i64,
     assignment_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    apply_assignment_policy(pool, course_id, assignment_id, None, now).await
+}
+
+/// The API's post-create recompute runs outside the assignment save. Its
+/// submission saves send the stream item, run the assignment callbacks,
+/// and attribute grade-change events to the current request.
+pub async fn late_policy_after_assignment_create(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    apply_assignment_policy(pool, course_id, assignment_id, Some(request_id), now).await
+}
+
+async fn apply_assignment_policy(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    create_request: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
     let eligible: bool = sqlx::query_scalar(
@@ -6181,7 +6204,7 @@ pub async fn late_policy_applicator_for_assignment(
     if !eligible {
         return Ok(());
     }
-    late_policy_applicator(pool, course_id, &[assignment_id], false, now).await
+    late_policy_applicator(pool, course_id, &[assignment_id], false, create_request, now).await
 }
 
 async fn late_policy_applicator(
@@ -6189,6 +6212,7 @@ async fn late_policy_applicator(
     course_id: i64,
     assignment_ids: &[i64],
     require_published_course: bool,
+    create_request: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
     let Some(course) = load_grading_course(pool, course_id).await? else {
@@ -6343,10 +6367,20 @@ async fn late_policy_applicator(
                 discussion_checkpoints_enabled: false,
                 ignore_unposted_anonymous: false,
                 suspend_delete_submission_drafts: false,
-                request_id: "",
-                loaded_version_leading: None,
-                already_sent_to_stream: true,
-                suspend_assignment_callbacks: true,
+                request_id: create_request.unwrap_or_default(),
+                loaded_version_leading: create_request.map(|_| {
+                    &[
+                        "assignment_id",
+                        "points_deducted",
+                        "late_policy_status",
+                        "grade_matches_current_submission",
+                        "score",
+                        "workflow_state",
+                        "posted_at",
+                    ][..]
+                }),
+                already_sent_to_stream: create_request.is_none(),
+                suspend_assignment_callbacks: create_request.is_none(),
             };
             save_submission_with_callbacks(
                 pool,

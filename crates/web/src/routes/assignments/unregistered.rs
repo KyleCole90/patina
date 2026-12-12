@@ -170,7 +170,21 @@ pub async fn rubric_data(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| rubric_data_action(call, raw_course, raw_asg, lang)).await
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+    let mut res = api::serve_json(app, req, move |call| {
+        rubric_data_action(call, raw_course, raw_asg, lang)
+    })
+    .await;
+    if res.status().is_success() && !xhr {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut()
+            .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
+    res
 }
 
 pub async fn assign_peer_review(
@@ -371,6 +385,36 @@ async fn student_group_members_action(
 // 3. `assignments_api#duplicate`
 // ---------------------------------------------------------------------------
 
+/// `target_course_for_duplicate` and `target_assignment_for_duplicate`.
+/// An omitted target assignment means the original, even on a course copy.
+async fn duplicate_target(
+    call: &Call,
+    course: &canvas_db::serializer_rows::Course,
+    source: Option<&store::AssignmentWriteMeta>,
+) -> Result<(canvas_db::serializer_rows::Course, Option<store::AssignmentWriteMeta>), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let destination = match call.params.get("target_course_id").filter(|s| !s.trim().is_empty()) {
+        None => course.clone(),
+        Some(raw) => {
+            let id = api::find::find_id(raw)?.unwrap_or_default();
+            canvas_db::serializer_rows::courses(pool, &[id])
+                .await?
+                .pop()
+                .ok_or_else(|| {
+                    Fallback::raised("NoMethodError", "undefined method 'active_assignments' for nil".into())
+                })?
+        }
+    };
+    let target = match call.params.get("target_assignment_id").filter(|s| !s.trim().is_empty()) {
+        None => source.cloned(),
+        Some(raw) => match api::find::find_id(raw)? {
+            Some(id) => store::find_active_assignment_meta(pool, destination.id, id).await?,
+            None => None,
+        },
+    };
+    Ok((destination, target))
+}
+
 async fn duplicate_action(
     call: Call,
     raw_course: String,
@@ -387,14 +431,7 @@ async fn duplicate_action(
     };
     english_context(&call, &course).await?;
 
-    // Retries targeting another assignment or course fall back before any write.
-    if call.params.get("target_assignment_id").is_some_and(|s| !s.is_empty())
-        || call.params.get("target_course_id").is_some_and(|s| !s.is_empty())
-    {
-        return Err(Fallback("assignments_api#duplicate retry target"));
-    }
-
-    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let asg_id = api::find::find_id(strip_json(&raw_asg))?.unwrap_or_default();
     let pool = call.ctx.app.db.default_pool();
     let Some(old) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
         return Ok(call.enc.render(
@@ -409,6 +446,7 @@ async fn duplicate_action(
         ));
     }
 
+    let (destination, target) = duplicate_target(&call, &course, Some(&old)).await?;
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let now = call.ctx.clock.now_naive();
     let need = AssignmentNeed {
@@ -420,10 +458,11 @@ async fn duplicate_action(
     let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
     let (mut gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
     gscope.accounts.push(AccountId(course.root_account_id));
+    gscope.courses.push(CourseId(destination.id));
     let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
     let (can_create, can_add, use_quiz_json) = perm
         .ask(|p| {
-            let c = &p.facts.courses[&CourseId(course.id)];
+            let c = &p.facts.courses[&CourseId(destination.id)];
             let a = p.facts.coursework.assignments.get(&asg_id);
             let cc = a.is_some_and(|a| p.grants(a, me.map(UserId), "create"));
             let ca = p.grants(c, me.map(UserId), "manage_assignments_add");
@@ -435,27 +474,31 @@ async fn duplicate_action(
     if !can_create || !can_add {
         return Ok(unauthorized(&call));
     }
-    if use_quiz_json {
-        return Err(Fallback("assignments_api#duplicate quiz result_type"));
-    }
+    let target = target.ok_or_else(|| Fallback::raised("NoMethodError", "undefined method 'title' for nil".into()))?;
     // Verify serializer keys before any write so rendering cannot fall back.
     let _ = encryption_key(&call)?;
     let _ = jwt_encryption_key()?;
 
     // Check `can_duplicate?` / unsupported side tables / blueprint retry / horizon / notifications
-    if old.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_"))
-        && old.workflow_state == "failed_to_duplicate"
+    if target
+        .migration_id
+        .as_deref()
+        .is_some_and(|m| m.starts_with("mastercourse_"))
+        && target.workflow_state == "failed_to_duplicate"
     {
         return Err(Fallback("assignments_api#duplicate blueprint retry"));
     }
-    let is_horizon = super::api_crud::course_feature_enabled(&call, course.id, "horizon_course").await?;
-    if store::duplicate_unsupported(pool, asg_id).await?.is_some() {
+    let is_horizon = super::api_crud::course_feature_enabled(&call, destination.id, "horizon_course").await?;
+    if !matches!(
+        store::duplicate_unsupported(pool, asg_id).await?,
+        None | Some("assignment duplicate estimated duration")
+    ) {
         return Err(Fallback("assignments_api#duplicate unsupported side tables"));
     }
-    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
+    let has_students = store::course_has_student_enrollments(pool, destination.id).await?;
     let deprioritize = if has_students && call.ctx.app.test_mode {
         let gscope2 = GroupScope {
-            courses: vec![CourseId(course.id)],
+            courses: vec![CourseId(destination.id)],
             ..Default::default()
         };
         let mut perm2 = CwPerm::load(&call, &gscope2, &CourseworkScope::default()).await?;
@@ -481,20 +524,27 @@ async fn duplicate_action(
         &call,
         description.as_deref(),
         None,
-        course.id,
-        course.root_account_id,
+        destination.id,
+        destination.root_account_id,
     )
     .await?;
 
-    let copy_title = assignment_copy_title(pool, course.id, old.title.as_deref().unwrap_or("")).await?;
-    let target_pos = old.position.map(|p| p + 1);
-
-    // `new_assignment.insert_at(target_assignment.position + 1)` shifts items at >= target_pos,
-    // then inserts the new assignment at `target_pos` (saving version 1).
-    if let (Some(gid), Some(pos)) = (old.assignment_group_id, target_pos) {
+    let copy_title = match target.title.filter(|_| target.id != old.id) {
+        Some(title) => title,
+        None => assignment_copy_title(pool, course.id, old.title.as_deref().unwrap_or("")).await?,
+    };
+    let target_pos = target.position.map(|p| p + 1);
+    let group_id = if destination.id == course.id {
+        old.assignment_group_id
+    } else {
+        target.assignment_group_id
+    };
+    if let (Some(gid), Some(pos)) = (group_id, target_pos) {
         store::shift_group_positions_for_insert(pool, gid, pos).await?;
     }
-    let new_id = store::insert_duplicate_assignment_at(pool, asg_id, &copy_title, target_pos, now).await?;
+    let new_id =
+        store::insert_duplicate_assignment_at(pool, asg_id, &copy_title, target_pos, destination.id, group_id, now)
+            .await?;
     associations
         .apply(&crate::user_content::Req::from(&call), new_id)
         .await
@@ -505,7 +555,7 @@ async fn duplicate_action(
             "assignment_id",
             asg_id,
             new_id,
-            course.root_account_id,
+            destination.root_account_id,
             now,
         )
         .await?;
@@ -513,42 +563,35 @@ async fn duplicate_action(
     if old.moderated_grading || old.anonymous_grading {
         // `updating_user` is set: `create_assignment_created_audit_event!`, then
         // `ensure_manual_posting_if_anonymous` / `_if_moderated`
-        super::moderation::apply_audit_and_policy(pool, course.id, new_id, me, None, now)
+        super::moderation::apply_audit_and_policy(pool, destination.id, new_id, me, None, now)
             .await
             .map_err(Fallback::after_write)?;
     } else {
-        store::create_default_post_policy(pool, course.id, new_id, course.root_account_id, now).await?;
+        store::create_default_post_policy(pool, destination.id, new_id, destination.root_account_id, now).await?;
     }
-    let auditable_copy = old.moderated_grading || old.anonymous_grading;
-    if !auditable_copy {
-        // `insert_at`'s save is the only one that changes anything
-        store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
-    }
+    // insert_at saves the clone before the controller's second save
+    // initializes lti_context_id. Each save gets its own version.
     let attrs1 = av::load_attrs(pool, new_id)
         .await
         .map_err(crate::api::Fallback::after_write)?;
     let mut tx = pool.begin().await?;
     av::insert_version(&mut tx, new_id, &attrs1.new_record_version_yaml(), now).await?;
     tx.commit().await?;
-    if auditable_copy {
-        // the manual post policy leaves `new_assignment.save!` a change:
-        // it populates `lti_context_id` and records v2
-        store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
-        let attrs2 = av::load_attrs(pool, new_id)
-            .await
-            .map_err(crate::api::Fallback::after_write)?;
-        let mut tx = pool.begin().await?;
-        av::insert_version(&mut tx, new_id, &attrs2.version_yaml(&[]), now).await?;
-        tx.commit().await?;
-    }
+    store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
+    let attrs2 = av::load_attrs(pool, new_id)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
+    let mut tx = pool.begin().await?;
+    av::insert_version(&mut tx, new_id, &attrs2.version_yaml(&[]), now).await?;
+    tx.commit().await?;
     store::touch_assignment_group_of(pool, new_id, now).await?;
     if has_students && call.ctx.app.test_mode {
         // `update_cached_due_dates` on the new record
         super::slm::recompute(
             pool,
             &super::slm::SlmRun {
-                course_id: course.id,
-                root_account_id: course.root_account_id,
+                course_id: destination.id,
+                root_account_id: destination.root_account_id,
                 assignment_ids: &[new_id],
                 update_grades: true,
                 deprioritize_nonactive: deprioritize,
@@ -562,7 +605,7 @@ async fn duplicate_action(
     } else if has_students {
         super::enqueue_slm_recompute(
             pool,
-            course.id,
+            destination.id,
             vec![new_id],
             false,
             me,
@@ -571,16 +614,18 @@ async fn duplicate_action(
         )
         .await?;
     }
-    super::refresh_participation_counts(pool, course.id, 1, now).await?;
+    super::refresh_participation_counts(pool, destination.id, 1, now).await?;
 
     let mut positions = Map::new();
-    if let Some(gid) = old.assignment_group_id {
+    if let Some(gid) = target.assignment_group_id {
         for (aid, pos) in store::active_group_positions(pool, gid).await? {
             positions.insert(aid.to_string(), json!(pos));
         }
     }
 
-    let mut result = render_single_assignment_or_quiz(&call, &course, new_id, use_quiz_json, now).await.map_err(crate::api::Fallback::after_write)?;
+    let mut result = render_single_assignment_or_quiz(&call, &destination, new_id, use_quiz_json, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     if let Some(obj) = result.as_object_mut() {
         obj.insert("new_positions".into(), Value::Object(positions));
     }
@@ -607,17 +652,13 @@ async fn retry_alignment_clone_action(
     };
     english_context(&call, &course).await?;
 
-    if call.params.get("target_assignment_id").is_some_and(|s| !s.is_empty())
-        || call.params.get("target_course_id").is_some_and(|s| !s.is_empty())
-    {
-        return Err(Fallback("assignments_api#retry_alignment_clone target params"));
-    }
-
-    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     let pool = call.ctx.app.db.default_pool();
-    let Some(target) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
-        return Err(Fallback("assignments_api#retry_alignment_clone missing assignment"));
-    };
+    let source_id = api::find::find_id(strip_json(&raw_asg))?.unwrap_or_default();
+    let source = store::find_active_assignment_meta(pool, course.id, source_id).await?;
+    let (destination, target) = duplicate_target(&call, &course, source.as_ref()).await?;
+    let target =
+        target.ok_or_else(|| Fallback::raised("NoMethodError", "undefined method 'workflow_state' for nil".into()))?;
+    let asg_id = target.id;
     if target.workflow_state != "failed_to_clone_outcome_alignment" {
         return Ok(call.enc.render(
             StatusCode::BAD_REQUEST,
@@ -626,7 +667,7 @@ async fn retry_alignment_clone_action(
     }
     // If OutcomesService is configured on the root account, fall back before any write so
     // Rails performs the outbound HTTP clone request.
-    if outcomes_service_enabled(pool, course.root_account_id).await? {
+    if source.is_some() && outcomes_service_enabled(pool, destination.root_account_id).await? {
         return Err(Fallback("assignments_api#retry_alignment_clone outcomes service enabled"));
     }
 
@@ -648,12 +689,32 @@ async fn retry_alignment_clone_action(
         .await
         .map_err(crate::api::Fallback::after_write)?;
     let mut tx = pool.begin().await?;
-    av::insert_version(&mut tx, asg_id, &attrs.version_yaml(&["workflow_state", "duplication_started_at"]), now)
+    let lead = [
+        "context_id",
+        "workflow_state",
+        "duplication_started_at",
+        "final_grader_id",
+        "grader_count",
+        "grader_names_visible_to_final_grader",
+        "grader_comments_visible_to_graders",
+        "graders_anonymous_to_graders",
+    ];
+    av::insert_version(&mut tx, asg_id, &attrs.version_yaml(&lead), now)
         .await?;
     tx.commit().await?;
     store::touch_assignment_group_of(pool, asg_id, now).await?;
 
-    let mut result = render_single_assignment_or_quiz(&call, &course, asg_id, use_quiz_json, now).await.map_err(crate::api::Fallback::after_write)?;
+    // Evaluating old_assignment.id raises inside the service rescue clause.
+    if source.is_none() {
+        store::set_assignment_workflow_state(pool, asg_id, "failed_to_clone_outcome_alignment", now).await?;
+        let attrs = av::load_attrs(pool, asg_id).await.map_err(Fallback::after_write)?;
+        let mut tx = pool.begin().await?;
+        av::insert_version(&mut tx, asg_id, &attrs.version_yaml(&lead), now).await?;
+        tx.commit().await?;
+    }
+    let mut result = render_single_assignment_or_quiz(&call, &destination, asg_id, use_quiz_json, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     let mut positions = Map::new();
     positions.insert(asg_id.to_string(), json!(target.position));
     if let Some(obj) = result.as_object_mut() {
@@ -1468,27 +1529,14 @@ async fn rubric_data_action(
     let (assigned_rubric, rubric_association) = match canvas_db::speedgrader_rows::active_rubric_association_for_assignment(pool, asg_id).await? {
         Some(assoc) => match canvas_db::speedgrader_rows::find_rubric(pool, assoc.rubric_id).await? {
             Some(rubric) if rubric.workflow_state != "deleted" => {
-                let context_can_edit = match (rubric.context_type.as_deref(), rubric.context_id) {
-                    (Some("Course"), Some(id)) if id == course.id => can_manage_edit || can_manage_rubrics,
-                    (Some("Account"), Some(account_id)) => {
-                        let ascope = GroupScope {
-                            users: me.map(UserId).into_iter().collect(),
-                            accounts: vec![AccountId(account_id)],
-                            ..Default::default()
-                        };
-                        let mut aperm = CwPerm::load(&call, &ascope, &CourseworkScope::default()).await?;
-                        aperm
-                            .ask(|p| {
-                                let a = &p.facts.accounts[&AccountId(account_id)];
-                                p.grants(a, me.map(UserId), "manage_assignments_edit")
-                                    || p.grants(a, me.map(UserId), "manage_rubrics")
-                            })
-                            .await?
-                    }
-                    _ => return Err(Fallback("assignments#rubric_data cross-context rubric")),
-                };
-                let for_grading_count = store::rubric_for_grading_association_count(pool, rubric.id).await?;
-                let can_update_rubric = !rubric.read_only.unwrap_or(false) && for_grading_count < 2 && context_can_edit;
+                let can_update_rubric = super::rubric_views::can_update_rubric(
+                    &call.ctx,
+                    &rubric,
+                    me.expect("require_user"),
+                    course.id,
+                    can_manage_edit || can_manage_rubrics,
+                )
+                .await?;
                 let unassessed = store::rubric_is_unassessed(pool, rubric.id).await?;
                 let assoc_count = store::rubric_active_association_count(pool, rubric.id).await?;
                 let data_json = super::rubric_views::decode_rubric_data_pub(rubric.data.as_deref())?;
@@ -2006,10 +2054,10 @@ async fn render_single_assignment_or_quiz(
     now: NaiveDateTime,
 ) -> Result<Value, Fallback> {
     if use_quiz_json {
-        if let Some(q) = crate::routes::quizzes::new_quiz_json_by_id(call, course.id, asg_id).await? {
-            return Ok(q);
-        }
-        return Err(Fallback("assignments_api quiz_json render"));
+        // Both callers have just saved this assignment in the destination.
+        return crate::routes::quizzes::new_quiz_json_by_id(call, course.id, asg_id)
+            .await?
+            .ok_or(Fallback::AFTER_WRITE);
     }
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);

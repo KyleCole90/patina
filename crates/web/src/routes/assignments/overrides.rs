@@ -1452,9 +1452,6 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
         return Ok(unauthorized(&call));
     }
 
-    if asg.has_sub_assignments {
-        return Err(Fallback("override create sub-assignments"));
-    }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
     let only_vis_slm = asg.only_visible_to_overrides && has_students;
 
@@ -1515,6 +1512,7 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     let relock_mods = super::relock::plan(&call, asg_id).await?;
     let due_subs_slm =
         parsed.due_at_overridden && store::assignment_has_any_submissions(pool, asg_id).await?;
+    let checkpoints = asg.has_sub_assignments && super::slm::checkpoints(&call, course.id, &[asg_id]).await?;
     let test_inline = if call.ctx.app.test_mode && (only_vis_slm || due_subs_slm) {
         Some(
             perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
@@ -1591,7 +1589,7 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
                 assignment_ids: &[asg_id],
                 update_grades: only_vis_slm,
                 deprioritize_nonactive: deprioritize,
-                checkpoints: false,
+                checkpoints,
                 executing_user: Some(me),
                 late_policy: true,
             },
@@ -1697,9 +1695,6 @@ async fn update_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if asg.has_sub_assignments {
-        return Err(Fallback("override update sub-assignments"));
-    }
     let has_grading_periods = store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?;
 
     let existing_st = existing_ov.set_type.as_deref().unwrap_or("ADHOC");
@@ -1763,6 +1758,7 @@ async fn update_action(
     let needs_slm = (due_changed || parsed.student_ids.is_some())
         && store::assignment_has_any_submissions(pool, asg_id).await?;
     // test mode: `run_if_overrides_changed_later!` runs inline (`delay_if_production`)
+    let checkpoints = asg.has_sub_assignments && super::slm::checkpoints(&call, course.id, &[asg_id]).await?;
     let test_inline = if call.ctx.app.test_mode {
         Some(
             perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
@@ -1877,7 +1873,7 @@ async fn update_action(
                     assignment_ids: &[asg_id],
                     update_grades: asg.only_visible_to_overrides,
                     deprioritize_nonactive: deprioritize,
-                    checkpoints: false,
+                    checkpoints,
                     executing_user: Some(me),
                     late_policy: true,
                 },
@@ -2280,9 +2276,6 @@ async fn batch_create_write(
     let mut relock_map: HashMap<i64, Vec<i64>> = HashMap::new();
     let has_students = store::course_has_student_enrollments(pool, course_id).await?;
     for &aid in &touched {
-        if asgs[&aid].has_sub_assignments {
-            return Err(Fallback("override batch_create sub-assignments"));
-        }
         let mods = super::relock::plan(call, aid).await?;
         if !mods.is_empty() {
             relock_map.insert(aid, mods);
@@ -2293,6 +2286,8 @@ async fn batch_create_write(
             slm.push(aid);
         }
     }
+    let checkpoints =
+        slm.iter().any(|aid| asgs[aid].has_sub_assignments) && super::slm::checkpoints(call, course_id, &slm).await?;
     let deprioritize = if call.ctx.app.test_mode && !slm.is_empty() {
         perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?
@@ -2384,7 +2379,7 @@ async fn batch_create_write(
                     assignment_ids: &[aid],
                     update_grades: asgs[&aid].only_visible_to_overrides,
                     deprioritize_nonactive: deprioritize,
-                    checkpoints: false,
+                    checkpoints,
                     executing_user: None,
                     late_policy: true,
                 },
@@ -2591,9 +2586,6 @@ async fn batch_update_write(
     let mut slm: Vec<i64> = Vec::new();
     let mut relock_map: HashMap<i64, Vec<i64>> = HashMap::new();
     for &aid in &touched {
-        if asgs[&aid].has_sub_assignments {
-            return Err(Fallback("override batch_update sub-assignments"));
-        }
         let mods = super::relock::plan(call, aid).await?;
         if !mods.is_empty() {
             relock_map.insert(aid, mods);
@@ -2605,6 +2597,8 @@ async fn batch_update_write(
 
     // `run_if_overrides_changed!` (`delay_if_production`): inline in test mode.
     // Checked before the writes, so a fallback doesn't make Rails redo them.
+    let checkpoints =
+        slm.iter().any(|aid| asgs[aid].has_sub_assignments) && super::slm::checkpoints(call, course_id, &slm).await?;
     let deprioritize = if call.ctx.app.test_mode && !slm.is_empty() {
         perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?
@@ -2737,7 +2731,7 @@ async fn batch_update_write(
                     assignment_ids: &[aid],
                     update_grades: asgs[&aid].only_visible_to_overrides,
                     deprioritize_nonactive: deprioritize,
-                    checkpoints: false,
+                    checkpoints,
                     executing_user: None,
                     late_policy: true,
                 },

@@ -537,13 +537,22 @@ impl<'a> CwPerm<'a> {
         cw: &CourseworkScope,
         files: Option<canvas_policy::files_facts::FilesScope>,
     ) -> Result<CwPerm<'a>, Fallback> {
-        let app = &call.ctx.app;
+        Self::load_for_context(&call.ctx, scope, cw, files).await
+    }
+
+    async fn load_for_context(
+        ctx: &'a crate::ctx::Ctx,
+        scope: &GroupScope,
+        cw: &CourseworkScope,
+        files: Option<canvas_policy::files_facts::FilesScope>,
+    ) -> Result<CwPerm<'a>, Fallback> {
+        let app = &ctx.app;
         let pool = app.db.default_pool();
-        let site_admin = crate::site_admin::id(&call.ctx).await?;
+        let site_admin = crate::site_admin::id(ctx).await?;
         let mut scope = scope.clone();
         scope
             .accounts
-            .extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
+            .extend([AccountId(site_admin), AccountId(ctx.domain_root_account.id)]);
         let mut facts = match files.filter(|f| !f.attachments.is_empty()) {
             Some(mut f) => {
                 f.users.extend(scope.users.iter().copied());
@@ -555,7 +564,7 @@ impl<'a> CwPerm<'a> {
             None => load_groups(pool, &scope).await?,
         };
         coursework_facts::load(pool, &mut facts, cw).await?;
-        let zone = crate::time_parse::request_zone(&call.ctx).await?;
+        let zone = crate::time_parse::request_zone(ctx).await?;
         Ok(CwPerm {
             zone,
             facts,
@@ -564,10 +573,10 @@ impl<'a> CwPerm<'a> {
                 pool,
                 registry: &app.flags,
                 site_admin_id: Some(site_admin),
-                domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                domain_root_account_id: Some(ctx.domain_root_account.id),
                 local: app.test_mode,
             },
-            now: call.ctx.clock.now_naive(),
+            now: ctx.clock.now_naive(),
         })
     }
 
@@ -664,30 +673,20 @@ pub(super) fn parse_api_time(zone: &CalTz, raw: &str, now: NaiveDateTime) -> Opt
 }
 
 /// `assignment_dates_valid?` over `keys` (in Rails' order): each present value
-/// that isn't `Api::ISO8601_REGEX` adds `assignment[<key>]`'s error. `Ok(None)`
+/// that isn't `Api::ISO8601_REGEX` adds `assignment[<key>]`'s error. `None`
 /// when all are valid.
-pub(super) fn invalid_assignment_dates(
-    params: &crate::api::Params,
+pub(super) fn invalid_assignment_dates<'a>(
+    value: impl Fn(&str) -> Option<&'a Param>,
     keys: &[&str],
-    zone: &CalTz,
-    now: NaiveDateTime,
-) -> Result<Option<serde_json::Value>, Fallback> {
+) -> Option<serde_json::Value> {
     let mut errors = serde_json::Map::new();
     for &key in keys {
-        let valid = match params.value(key) {
+        let valid = match value(key) {
             None | Some(Param::Null) | Some(Param::Bool(false)) => true,
             Some(Param::List(v)) if v.is_empty() => true,
             Some(Param::Hash(h)) if h.is_empty() => true,
             Some(p) => match p.text() {
-                Some(raw) => {
-                    if raw.trim().is_empty() {
-                        true
-                    } else if raw.contains('\n') {
-                        raw.split('\n').any(|line| iso8601_regex().is_match(line))
-                    } else {
-                        parse_api_time(zone, raw, now).is_some()
-                    }
-                }
+                Some(raw) => raw.trim().is_empty() || raw.split('\n').any(|line| iso8601_regex().is_match(line)),
                 None => false,
             },
         };
@@ -698,7 +697,7 @@ pub(super) fn invalid_assignment_dates(
         let attr = format!("assignment[{key}]");
         errors.insert(attr.clone(), serde_json::json!([{ "attribute": attr, "type": msg, "message": msg }]));
     }
-    Ok((!errors.is_empty()).then(|| serde_json::json!({ "errors": errors })))
+    (!errors.is_empty()).then(|| serde_json::json!({ "errors": errors }))
 }
 
 pub(super) fn parse_iso8601_utc(raw: &str) -> Option<NaiveDateTime> {

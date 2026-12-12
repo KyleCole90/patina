@@ -76,6 +76,54 @@ fn decode_rubric_data(raw: Option<&str>) -> Result<Value, Fallback> {
     }
 }
 
+/// Rubric#update checks the rubric's owner. The association still checks
+/// the course in which the assignment is being edited.
+pub(super) async fn can_update_rubric(
+    ctx: &crate::ctx::Ctx,
+    rubric: &sgdb::SgRubric,
+    user_id: i64,
+    course_id: i64,
+    can_edit_here: bool,
+) -> Result<bool, Fallback> {
+    use canvas_policy::coursework_facts::CourseworkScope;
+    use canvas_policy::enrollment_facts::GroupScope;
+    use canvas_policy::ids::{AccountId, CourseId, UserId};
+
+    if rubric.read_only.unwrap_or(false)
+        || store::rubric_for_grading_association_count(ctx.app.db.default_pool(), rubric.id).await? >= 2
+    {
+        return Ok(false);
+    }
+    let Some(id) = rubric.context_id else { return Ok(false) };
+    let me = UserId(user_id);
+    let mut scope = GroupScope {
+        users: vec![me],
+        ..Default::default()
+    };
+    match rubric.context_type.as_deref() {
+        Some("Course") if id == course_id => return Ok(can_edit_here),
+        Some("Course") => scope.courses.push(CourseId(id)),
+        Some("Account") => scope.accounts.push(AccountId(id)),
+        _ => return Ok(false),
+    }
+    let mut permission = super::CwPerm::load_for_context(ctx, &scope, &CourseworkScope::default(), None).await?;
+    permission
+        .ask(|p| {
+            if rubric.context_type.as_deref() == Some("Course") {
+                p.facts.courses.get(&CourseId(id)).is_some_and(|course| {
+                    p.grants(course, Some(me), "manage_assignments_edit")
+                        || p.grants(course, Some(me), "manage_rubrics")
+                })
+            } else {
+                p.facts.accounts.get(&AccountId(id)).is_some_and(|account| {
+                    p.grants(account, Some(me), "manage_assignments_edit")
+                        || p.grants(account, Some(me), "manage_rubrics")
+                })
+            }
+        })
+        .await
+}
+
 pub(crate) async fn load_active_rubric(
     req: &crate::page::Req,
     shell: &crate::page::Shell,
@@ -93,26 +141,18 @@ pub(crate) async fn load_active_rubric(
     if rubric.workflow_state == "deleted" {
         return Ok(None);
     }
-    // `Rubric` policy rights come from `rubric.context`: this course, or an account
-    // (an account rubric used here); another course's rubric still proxies
-    let account_ctx = match (rubric.context_type.as_deref(), rubric.context_id) {
-        (Some("Course"), Some(id)) if id == course_id => None,
-        (Some("Account"), Some(id)) => Some(id),
-        _ => return Err(Fallback("assignments#show cross-context rubric")),
-    };
     let assessments_count = sgdb::rubric_assessment_count_for_association(pool, assoc.id).await?;
-    let for_grading_count = store::rubric_for_grading_association_count(pool, rubric.id).await?;
     let can_manage_rubrics = ctx.can("manage_rubrics");
     let can_update_assoc = can_manage_rubrics;
     let can_delete_assoc = can_manage_rubrics;
-    let context_can_edit = match account_ctx {
-        None => ctx.can("manage_assignments_edit") || can_manage_rubrics,
-        Some(account_id) => {
-            super::pages::account_allows_right(req, shell, account_id, "manage_assignments_edit").await?
-                || super::pages::account_allows_right(req, shell, account_id, "manage_rubrics").await?
-        }
-    };
-    let can_update_rubric = !rubric.read_only.unwrap_or(false) && for_grading_count < 2 && context_can_edit;
+    let can_update_rubric = can_update_rubric(
+        &req.ctx,
+        &rubric,
+        shell.user.id,
+        course_id,
+        ctx.can("manage_assignments_edit") || can_manage_rubrics,
+    )
+    .await?;
     let data_json = decode_rubric_data(rubric.data.as_deref())?;
     Ok(Some(ActiveRubricCtx {
         assoc,

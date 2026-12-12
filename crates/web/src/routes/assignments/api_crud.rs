@@ -446,6 +446,57 @@ fn parse_submission_types_param(param: Option<&Param>) -> Result<Option<Vec<Stri
     Ok(Some(items))
 }
 
+/// `update_parameters_valid?` stops at the first failing check. Missing
+/// annotation access returns false without adding a validation message.
+async fn validate_assignment_input(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    course: &canvas_db::serializer_rows::Course,
+    ap: &indexmap::IndexMap<String, Param>,
+    types: Option<&[String]>,
+    unpublished: bool,
+    api: bool,
+) -> Result<Result<(Option<i64>, Option<AnnotatablePlan>), Value>, Fallback> {
+    let group = ap
+        .get("assignment_group_id")
+        .and_then(Param::text)
+        .filter(|s| !s.trim().is_empty())
+        .map(crate::api::paginate::ruby_to_i);
+    if group.is_some_and(|id| id <= 0) {
+        let attr = "assignment[assignment_group_id]";
+        let msg = "must be a positive number";
+        return Ok(Err(
+            json!({ "errors": { attr: [{ "attribute": attr, "type": msg, "message": msg }] } }),
+        ));
+    }
+    let types = types.unwrap_or_default();
+    if api {
+        let keys = ["due_at", "lock_at", "unlock_at", "peer_reviews_assign_at"];
+        if let Some(errors) = super::invalid_assignment_dates(|k| ap.get(k), &keys) {
+            return Ok(Err(errors));
+        }
+        if types
+            .iter()
+            .any(|s| !ALLOWED_SUBMISSION_TYPES.contains(&s.as_str()) && !(unpublished && s == "default_external_tool"))
+        {
+            let attr = "assignment[submission_types]";
+            let msg = "Invalid submission types";
+            return Ok(Err(
+                json!({ "errors": { attr: [{ "attribute": attr, "type": msg, "message": msg }] } }),
+            ));
+        }
+    }
+    let document = if types.iter().any(|s| s == "student_annotation") {
+        let Some(plan) = plan_annotatable(call, pool, course, ap.get("annotatable_attachment_id")).await? else {
+            return Ok(Err(json!({ "errors": {} })));
+        };
+        Some(plan)
+    } else {
+        None
+    };
+    Ok(Ok((group, document)))
+}
+
 fn is_blank_param(p: &Param) -> bool {
     match p {
         Param::Null => true,
@@ -905,24 +956,17 @@ pub(crate) async fn enqueue_update_submissions(
     Ok(())
 }
 
-fn check_complex_assignment_params(
+async fn check_complex_assignment_params(
+    call: &Call,
+    course: &canvas_db::serializer_rows::Course,
     ap: &indexmap::IndexMap<String, Param>,
-    existing: Option<&store::AssignmentWriteMeta>,
     sub_types_has_external_tool: bool,
     has_active_asset_processors: bool,
     quiz_lti_ok: bool,
-    annotatable_ok: bool,
 ) -> Result<(), Fallback> {
-    // `quiz_lti` triggers `assignment.quiz_lti!` whenever the key is present in Rails;
-    // a create with the course's quiz tool handles it (`quiz_lti_ok`)
-    // (an update's strong params drop it: only `create_api_assignment` reads the key)
-    if ap.contains_key("quiz_lti") && !quiz_lti_ok && existing.is_none() {
-        return Err(Fallback("assignment complex param quiz_lti"));
-    }
+    // `update_new_quizzes_params` reads its two fields only for a new
+    // quiz LTI assignment. Strong params discard them on other writes.
     const ALWAYS_COMPLEX_NON_NULL: &[&str] = &[
-        "new_quizzes_quiz_type",
-        "turnitin_settings",
-        "vericite_settings",
         "report_visibility",
         "migrated_urls_report_url",
         "duplicated_successfully",
@@ -931,37 +975,41 @@ fn check_complex_assignment_params(
         "cc_imported_successfully",
     ];
     for key in ALWAYS_COMPLEX_NON_NULL {
-        if quiz_lti_ok && *key == "new_quizzes_quiz_type" {
-            continue;
-        }
         if let Some(v) = ap.get(*key) {
             if !matches!(v, Param::Null) {
                 return Err(Fallback("assignment complex param always_complex"));
             }
         }
     }
-    const FALSE_OR_BLANK_KEYS: &[&str] = &[
-        "turnitin_enabled",
-        "vericite_enabled",
-        "new_quizzes_anonymous_submission",
-    ];
-    for key in FALSE_OR_BLANK_KEYS {
-        if quiz_lti_ok && *key == "new_quizzes_anonymous_submission" {
-            continue;
-        }
-        if let Some(v) = ap.get(*key) {
-            if !is_false_or_blank(v) {
-                return Err(Fallback("assignment complex param false_or_blank"));
-            }
-        }
-    }
-    if let Some(v) = ap.get("annotatable_attachment_id") {
-        if !is_blank_param(v) && !annotatable_ok {
-            return Err(Fallback("assignment complex param annotatable_attachment_id"));
-        }
+    // `update_assignment_attributes` discards both the switch and the
+    // nested settings when the course doesn't have that integration.
+    let pool = call.ctx.app.db.default_pool();
+    let supplied = |key: &str| ap.get(key).is_some_and(|v| !matches!(v, Param::Null));
+    let turnitin = if supplied("turnitin_enabled") || supplied("turnitin_settings") {
+        let ids: Vec<_> = canvas_db::lti_rows::account_chain(pool, course.account_id)
+            .await?
+            .into_iter()
+            .map(|account| account.id)
+            .collect();
+        let accounts = adb::accounts_turnitin_info(pool, &ids)
+            .await?
+            .into_iter()
+            .map(|account| (account.id, account))
+            .collect();
+        canvas_serializers::assignment::account_chain_turnitin_enabled(&accounts, course.account_id)
+    } else {
+        false
+    };
+    let vericite = (supplied("vericite_enabled") || supplied("vericite_settings"))
+        && canvas_db::gradebook_rows::plugin_setting_enabled(pool, "vericite").await?;
+    if turnitin || vericite {
+        return Err(Fallback("assignment configured plagiarism settings"));
     }
     if let Some(v) = ap.get("asset_processors") {
-        if has_active_asset_processors || !is_empty_collection_param(v) {
+        if !matches!(v, Param::Null)
+            && (has_active_asset_processors || !is_empty_collection_param(v))
+            && course_feature_enabled(call, course.id, "lti_asset_processor").await?
+        {
             return Err(Fallback("assignment complex param asset_processors"));
         }
     }
@@ -1053,7 +1101,7 @@ fn lockdown_browser_settings(ap: &indexmap::IndexMap<String, Param>, settings: O
     Ok((new != old).then_some(new))
 }
 
-/// A student annotation's source file, checked before the create writes anything
+/// A student annotation's source file, checked before the assignment writes anything
 /// (`update_parameters_valid?`: it exists and the user can read it).
 struct AnnotatablePlan {
     source: canvas_db::files_store::AttachmentRow,
@@ -1064,22 +1112,21 @@ async fn plan_annotatable(
     call: &Call,
     pool: &canvas_db::PgPool,
     course: &canvas_db::serializer_rows::Course,
-    v: &Param,
+    v: Option<&Param>,
 ) -> Result<Option<AnnotatablePlan>, Fallback> {
     const FB: Fallback = Fallback("assignment complex param annotatable_attachment_id");
-    let id = v.text().and_then(|t| t.trim().parse::<i64>().ok()).ok_or(FB)?;
-    let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(FB)?;
-    let Some(source) = canvas_db::files_store::attachment_by_id(pool, id).await? else {
-        return Err(FB);
+    let Some(id) = v
+        .and_then(Param::text)
+        .map(crate::api::find::find_id)
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(None);
     };
-    let ct = source.content_type.as_deref().unwrap_or("");
-    // `media_entry_id ||= "maybe"` and Canvadocs' render on the copy stay on Rails
-    if ct.starts_with("video") || ct.starts_with("audio") || source.display_name.as_deref().is_none_or(str::is_empty) {
-        return Err(FB);
-    }
-    if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "canvadocs").await? {
-        return Err(FB);
-    }
+    let me = call.ctx.login.as_ref().expect("require_user").user.id;
+    let Some(source) = canvas_db::files_store::attachment_by_id(pool, id).await? else {
+        return Ok(None);
+    };
     let gscope = GroupScope { courses: vec![CourseId(course.id)], users: vec![UserId(me)], ..GroupScope::default() };
     let files = canvas_policy::files_facts::FilesScope { attachments: vec![id], ..Default::default() };
     let mut perm = CwPerm::load_with_files(call, &gscope, &CourseworkScope::default(), Some(files)).await?;
@@ -1087,6 +1134,14 @@ async fn plan_annotatable(
         .ask(|p| p.facts.files.attachments.get(&id).is_some_and(|a| p.grants(a, Some(UserId(me)), "read")))
         .await?;
     if !readable {
+        return Ok(None);
+    }
+    let ct = source.content_type.as_deref().unwrap_or("");
+    // `media_entry_id ||= "maybe"` and Canvadocs' render on the copy stay on Rails
+    if ct.starts_with("video") || ct.starts_with("audio") || source.display_name.as_deref().is_none_or(str::is_empty) {
+        return Err(FB);
+    }
+    if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "canvadocs").await? {
         return Err(FB);
     }
     // `Course#usage_rights_required?`: a locked account value, else the course's, else the nearest account's
@@ -1259,35 +1314,29 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     let sub_types_has_ext = sub_types
         .as_ref()
         .is_some_and(|st| st.iter().any(|s| s == "external_tool"));
-    // `create_api_assignment`: `quiz_lti!` when the key is present and New Quizzes is on
-    let quiz_tool = if ap.contains_key("quiz_lti") {
+    // `quiz_lti_assignment?` also recognizes a quiz tool by its launch URL.
+    let url = ap
+        .get("external_tool_tag_attributes")
+        .and_then(|t| t.get("url"))
+        .and_then(Param::text)
+        .filter(|u| !u.trim().is_empty());
+    let requested_quiz = ap.contains_key("quiz_lti");
+    let quiz_tool = if requested_quiz || url.is_some() {
         let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
         let nearest_first: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
-        let tool = store::course_quiz_lti_tool(pool, course.id, &nearest_first).await?;
-        if tool.is_none() || !course_feature_enabled(&call, course.id, "quizzes_next").await? {
-            return Err(Fallback("assignment create quiz_lti new quizzes disabled"));
-        }
-        if tool.as_ref().is_some_and(|t| t.lti_version.as_deref() == Some("1.3")) {
-            return Err(Fallback("assignment create quiz_lti 1.3 tool"));
-        }
-        if ["peer_reviews", "automatic_peer_reviews", "peer_review"].iter().any(|k| ap.get(*k).is_some_and(|v| !is_false_or_blank(v))) {
-            return Err(Fallback("assignment create quiz_lti peer reviews"));
-        }
-        tool
+        store::course_quiz_lti_tool(pool, course.id, &nearest_first).await?
     } else {
         None
     };
-    // `update_api_assignment` copies a student annotation's file into the course's
-    // "Student Annotation Documents" folder (`copy_to_student_annotation_documents_folder`)
-    let annotatable = match ap.get("annotatable_attachment_id") {
-        Some(v)
-            if !is_blank_param(v)
-                && matches!(caller, CreateCaller::Rest)
-                && sub_types.as_ref().is_some_and(|st| st.iter().any(|s| s == "student_annotation")) =>
-        {
-            plan_annotatable(&call, pool, &course, v).await?
-        }
-        _ => None,
+    let quiz_lti = if !requested_quiz && quiz_tool.is_some() {
+        let c = canvas_db::modules_rows::find_course(pool, course.id)
+            .await?
+            .ok_or(Fallback::NOT_FOUND)?;
+        crate::routes::modules::tool_from_url_simple(pool, &c, url, None)
+            .await?
+            .is_some_and(|t| t.tool_id.as_deref() == Some("Quizzes 2"))
+    } else {
+        requested_quiz
     };
     let sis = match caller {
         CreateCaller::Rest => Some(sis_params(ap, can_manage_sis)?),
@@ -1298,7 +1347,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         _ => None,
     };
     let new_ab_guid = parse_ab_guid(ap);
-    check_complex_assignment_params(ap, None, sub_types_has_ext, false, quiz_tool.is_some(), annotatable.is_some())?;
+    check_complex_assignment_params(&call, &course, ap, sub_types_has_ext, false, quiz_lti).await?;
     let sis_taken = match &sis {
         Some(sis) => sis_source_id_taken(pool, course.root_account_id, sis, None).await?,
         None => false,
@@ -1313,12 +1362,42 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     if let Some(res) = super::grading_periods::allow_create(&call, course.id, ap, grading_periods, account_admin, &zone, now).await? {
         return Ok(res);
     }
-    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
-    // the inline recompute's `LatePolicyApplicator` on a new record isn't ported
-    if has_students && call.ctx.app.test_mode && canvas_db::assignment_slm::late_policy_enabled(pool, course.id).await? {
-        return Err(Fallback("assignment create late policy"));
+    let (requested_group_id, annotatable) = match validate_assignment_input(
+        &call,
+        pool,
+        &course,
+        ap,
+        sub_types.as_deref(),
+        true,
+        matches!(caller, CreateCaller::Rest),
+    )
+    .await?
+    {
+        Ok(input) => input,
+        Err(errors) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, errors)),
+    };
+    // `create_api_assignment` checks availability after validating the input,
+    // but before the model validations run.
+    let quiz_tool = quiz_tool.filter(|_| quiz_lti);
+    if quiz_lti {
+        if quiz_tool.is_none() || !course_feature_enabled(&call, course.id, "quizzes_next").await? {
+            let attr = "external_tool_tag_attributes[url]";
+            let msg = "New Quizzes is not enabled for this course";
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "errors": { attr: [{ "attribute": attr, "message": msg, "type": msg }] }
+                }),
+            ));
+        }
+        if quiz_tool
+            .as_ref()
+            .is_some_and(|t| t.lti_version.as_deref() == Some("1.3"))
+        {
+            return Err(Fallback("assignment create quiz_lti 1.3 tool"));
+        }
     }
-
+    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
     // Account settings that enforce due_date / name_length.
     let (sis_require_due_date, sis_max_name_len) =
         load_sis_account_rules(&call, pool, course.id, course.account_id).await?;
@@ -1328,12 +1407,6 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         && quiz_tool.is_none()
         && sub_types.as_deref().is_some_and(|st| st.len() == 1 && st[0] == "online_quiz");
     if let Some(ref st) = sub_types {
-        if !st.iter().all(|s| ALLOWED_SUBMISSION_TYPES.contains(&s.as_str())) {
-            return Ok(call.enc.render(
-                StatusCode::BAD_REQUEST,
-                json!({ "errors": { "assignment[submission_types]": [{ "attribute": "assignment[submission_types]", "type": "Invalid submission types", "message": "Invalid submission types" }] } }),
-            ));
-        }
         let topic_types = matches!(caller, CreateCaller::Topic { .. }) && st.len() == 1 && st[0] == "discussion_topic";
         let tool_types = matches!(caller, CreateCaller::Rest) && st.len() == 1 && st[0] == "external_tool";
         let simple = |s: &String| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str()) || (s == "student_annotation" && annotatable.is_some());
@@ -1344,9 +1417,6 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     // an external tool assignment: `peer_reviews = false`, and its tag
     let tool_tag = match (&quiz_tool, sub_types.as_deref()) {
         (None, Some([only])) if only == "external_tool" => {
-            if ["peer_reviews", "automatic_peer_reviews", "peer_review"].iter().any(|k| ap.get(*k).is_some_and(|v| !is_false_or_blank(v))) {
-                return Err(Fallback("assignment create external tool peer reviews"));
-            }
             match ap.get("external_tool_tag_attributes").map(parse_tool_tag).transpose()?.flatten() {
                 Some(t) => {
                     let content = resolve_tool_tag_content(pool, course.id, &t.url, t.content_id).await?;
@@ -1386,7 +1456,10 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         _ => None,
     };
 
-    let peer_reviews = ap.get("peer_reviews").is_some_and(param_to_bool);
+    // `prepare_assignment_create_or_update` disables peer reviews on tool
+    // assignments before deciding whether to create a peer review sub-assignment.
+    let external = matches!(sub_types.as_deref(), Some([only]) if only == "external_tool");
+    let peer_reviews = !external && ap.get("peer_reviews").is_some_and(param_to_bool);
     let automatic_peer_reviews = ap.get("automatic_peer_reviews").is_some_and(param_to_bool);
     let mut pr_parse_err: Option<super::peer_review_crud::PrPlanError> = None;
     let parsed_pr_params = if peer_reviews && peer_review_flag {
@@ -1422,19 +1495,15 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         },
     };
 
-    // `annotatable_and_group_exclusivity_ok?`
-    if annotatable.is_some() && group_category_id.is_some() {
-        return Err(Fallback("assignment complex param annotatable_attachment_id"));
-    }
-
     let mut submission_types_str = match &sub_types {
         _ if quiz_tool.is_some() => "external_tool".to_string(),
         Some(list) if !list.is_empty() => list.join(","),
         _ if grading_type == "not_graded" => "not_graded".to_string(),
         _ => "none".to_string(),
     };
-    let mut peer_reviews = peer_reviews;
-    let mut automatic_peer_reviews = automatic_peer_reviews;
+    // `quiz_lti!` resets peer review settings after the sub-assignment decision.
+    let mut peer_reviews = peer_reviews && !quiz_lti;
+    let mut automatic_peer_reviews = automatic_peer_reviews && !quiz_lti;
     let mut group_category_id = group_category_id;
     // `convert_horizon_assignment` (before_validation)
     if horizon_flag {
@@ -1452,6 +1521,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     let gradeable = !matches!(submission_types_str.as_str(), "not_graded" | "wiki_page");
     // `save!`'s validations; a failed create writes nothing
     let mut invalid = ModelErrors::default();
+    invalid.annotation_group(&submission_types_str, group_category_id);
     if sis_taken {
         invalid.add(Check::SisSourceId, "has already been taken", Some("taken"));
     }
@@ -1637,33 +1707,6 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         invalid.add(Check::DueDate, "cannot be blank when Post to Sis is checked", None);
     }
 
-    // `update_parameters_valid?`: `assignment_group_id` must be a positive number before save
-    let requested_group_id: Option<i64> = if let Some(ag_p) = ap.get("assignment_group_id") {
-        let s = ag_p.text().unwrap_or("");
-        if s.is_empty() {
-            None
-        } else {
-            let gid = s.parse::<i64>().unwrap_or(0);
-            if gid <= 0 {
-                return Ok(call.enc.render(
-                    StatusCode::BAD_REQUEST,
-                    json!({
-                        "errors": {
-                            "assignment[assignment_group_id]": [{
-                                "attribute": "assignment[assignment_group_id]",
-                                "message": "must be a positive number",
-                                "type": "must be a positive number"
-                            }]
-                        }
-                    }),
-                ));
-            }
-            Some(gid)
-        }
-    } else {
-        None
-    };
-
     let allowed_extensions = match ap.get("allowed_extensions") {
         None | Some(Param::Null) => None,
         Some(Param::List(items)) => {
@@ -1708,6 +1751,12 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     if !invalid.is_empty() {
         if !matches!(caller, CreateCaller::Rest) {
             return Err(Fallback("discussions topic assignment create validation errors"));
+        }
+        // Rails copies the source during attribute assignment, before validation.
+        if let Some(plan) = &annotatable {
+            apply_annotatable(pool, &course, plan, now)
+                .await
+                .map_err(Fallback::after_write)?;
         }
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, invalid.render(false)));
     }
@@ -1766,14 +1815,18 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     let associations = plan_description_associations(&call, description, None, course.id, course.root_account_id).await?;
     check_description_renders(&call, description, course.id).await?;
 
-    let peer_review_count = if horizon_flag {
+    let peer_review_count = if horizon_flag || quiz_lti {
         0
     } else {
         ap.get("peer_review_count").and_then(param_to_i32).unwrap_or(0)
     };
-    let peer_reviews_due_at = parse_opt_date("peer_reviews_assign_at")?;
-    let intra_group_peer_reviews = ap.get("intra_group_peer_reviews").is_some_and(param_to_bool);
-    let anonymous_peer_reviews = ap.get("anonymous_peer_reviews").is_some_and(param_to_bool);
+    let peer_reviews_due_at = if quiz_lti {
+        None
+    } else {
+        parse_opt_date("peer_reviews_assign_at")?
+    };
+    let intra_group_peer_reviews = !quiz_lti && ap.get("intra_group_peer_reviews").is_some_and(param_to_bool);
+    let anonymous_peer_reviews = !quiz_lti && ap.get("anonymous_peer_reviews").is_some_and(param_to_bool);
     let pr_sub_req = ap.get("peer_review_submission_required").map(|v| match v {
         Param::Null => true,
         _ => param_to_bool(v),
@@ -2109,7 +2162,9 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         store::set_assignment_settings(pool, new_id, &v.to_string()).await?;
     }
 
-    store::update_assignment_peer_review_flags(pool, new_id, pr_sub_req, pr_across_sec).await?;
+    if !quiz_lti {
+        store::update_assignment_peer_review_flags(pool, new_id, pr_sub_req, pr_across_sec).await?;
+    }
 
     if let Some(ref plan) = ov_plan {
         super::overrides::apply_sync_assignment_overrides(
@@ -2253,11 +2308,22 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
                     deprioritize_nonactive: create_deprioritize_nonactive,
                     checkpoints: false,
                     executing_user: if rest { me } else { None },
-                    late_policy: true,
+                    late_policy: !rest,
                 },
                 now,
             )
             .await?;
+            if rest {
+                canvas_db::submissions_grading::late_policy_after_assignment_create(
+                    pool,
+                    course.id,
+                    *aid,
+                    &call.ctx.request_id(),
+                    now,
+                )
+                .await
+                .map_err(Fallback::after_write)?;
+            }
         }
     } else if has_students {
         super::enqueue_slm_recompute(
@@ -2274,6 +2340,11 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
 
     schedule_auto_peer_review(&call, course.id, new_id, now).await?;
     let mut body = serialize_assignment(&call, course.id, new_id, true, peer_review_flag).await.map_err(Fallback::after_write)?;
+    // before_create sets muted on the instance. Auto-posting a missing
+    // grade changes the database row without reloading that instance.
+    if matches!(caller, CreateCaller::Rest) {
+        body["muted"] = json!(muted);
+    }
     if classic_quiz {
         // the response is the in-memory assignment: `update_submittable` saved the
         // quiz without setting `assignment.quiz`, so `quiz?` is false
@@ -2511,7 +2582,7 @@ async fn update_action_as(
         None => existing.integration_data.clone(),
     };
     let new_ab_guid = parse_ab_guid(ap);
-    check_complex_assignment_params(ap, Some(&existing), eff_has_ext, has_active_aps, false, false)?;
+    check_complex_assignment_params(&call, &course, ap, eff_has_ext, has_active_aps, false).await?;
     let sis_taken = match &sis {
         Some(sis) => sis_source_id_taken(pool, course.root_account_id, sis, Some((asg_id, existing.sis_source_id.as_deref()))).await?,
         None => false,
@@ -2532,7 +2603,6 @@ async fn update_action_as(
         && existing.grader_section_id.is_none();
     if (existing.moderated_grading && !moderated_publish_only)
         || (existing.has_sub_assignments && !matches!(caller, UpdateCaller::Topic { checkpointed: true, .. } | UpdateCaller::Rest))
-        || existing.annotatable_attachment_id.is_some()
     {
         return Err(Fallback("assignment update complex existing assignment"));
     }
@@ -2597,6 +2667,24 @@ async fn update_action_as(
         }
         gp_constrained = !admin;
     }
+    let (requested_group_id, annotatable) = match validate_assignment_input(
+        &call,
+        pool,
+        &course,
+        ap,
+        parsed_sub_types.as_deref(),
+        existing.workflow_state == "unpublished",
+        api_update,
+    )
+    .await?
+    {
+        Ok(input) => input,
+        Err(errors) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, errors)),
+    };
+    // Only an explicit change of submission types clears the document.
+    let kept_document = existing
+        .annotatable_attachment_id
+        .filter(|_| parsed_sub_types.is_none());
     // planned with the new values, before the save
     let notifications_exist = store::any_notifications_exist(pool).await?;
     let freezer_raw = if store::assignment_is_frozen_copy(pool, asg_id).await? {
@@ -2761,7 +2849,12 @@ async fn update_action_as(
         let tool_only = matches!(caller, UpdateCaller::Rest) && st.len() == 1 && st[0] == "external_tool";
         // a kept quiz or topic type, saved through `update_submittable`
         let kept_linked = linked.is_some();
-        if !tool_only && !kept_linked && !st.iter().all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str())) {
+        if !tool_only
+            && !kept_linked
+            && !st
+                .iter()
+                .all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str()) || s == "student_annotation")
+        {
             return Err(Fallback("assignment update non-simple submission_types"));
         }
         st.join(",")
@@ -2769,6 +2862,7 @@ async fn update_action_as(
         existing.submission_types.clone().unwrap_or_else(|| "none".into())
     };
 
+    invalid.annotation_group(&new_sub_types, new_group_category_id);
     let new_workflow_state: String = if let Some(p) = ap.get("published") {
         if param_to_bool(p) {
             "published".into()
@@ -2898,33 +2992,12 @@ async fn update_action_as(
         }
     }
 
-    let new_group_id = if let Some(ag_p) = ap.get("assignment_group_id") {
-        let s = ag_p.text().unwrap_or("");
-        if s.is_empty() {
-            existing.assignment_group_id
-        } else {
-            let gid = s.parse::<i64>().unwrap_or(0);
-            if gid <= 0 {
-                return Ok(call.enc.render(
-                    StatusCode::BAD_REQUEST,
-                    json!({
-                        "errors": {
-                            "assignment[assignment_group_id]": [{
-                                "attribute": "assignment[assignment_group_id]",
-                                "message": "must be a positive number",
-                                "type": "must be a positive number"
-                            }]
-                        }
-                    }),
-                ));
-            }
-            store::find_active_assignment_group(pool, course.id, gid)
-                .await?
-                .map(|g| g.id)
-                .or(existing.assignment_group_id)
-        }
-    } else {
-        existing.assignment_group_id
+    let new_group_id = match requested_group_id {
+        Some(gid) => store::find_active_assignment_group(pool, course.id, gid)
+            .await?
+            .map(|g| g.id)
+            .or(existing.assignment_group_id),
+        None => existing.assignment_group_id,
     };
 
     let new_peer_reviews = ap
@@ -3458,18 +3531,24 @@ async fn update_action_as(
             }
         }
     }
-    // `sync_sub_assignments` and the checkpoints' own syncs aren't ported here
-    if rest_checkpointed
-        && (new_workflow_state != existing.workflow_state
-            || new_grading_type != existing.grading_type.as_deref().unwrap_or("points")
-            || new_unlock != existing.unlock_at
-            || new_lock != existing.lock_at
-            || new_due != existing.due_at
-            || new_points != existing.points_possible)
+    let linked_associations = match linked
+        .as_ref()
+        .and_then(|l| l.changed_html_owner(new_description.as_deref()))
     {
-        return Err(Fallback("assignment update checkpointed parent sync"));
-    }
-    let desc_has_associations = associations.as_ref().is_some_and(|a| !a.is_empty());
+        Some((class, id)) => {
+            let plan = plan_html_associations(
+                &call,
+                class,
+                new_description.as_deref(),
+                Some(id),
+                course.id,
+                course.root_account_id,
+            )
+            .await?;
+            Some((id, plan))
+        }
+        None => None,
+    };
     let submittable_plan = match &linked {
         Some(l) => Some(
             super::submittable::plan(
@@ -3488,7 +3567,6 @@ async fn update_action_as(
                     published: new_workflow_state == "published",
                     only_visible_to_overrides: new_only_visible,
                     dates_changed: new_due != existing.due_at || new_unlock != existing.unlock_at || new_lock != existing.lock_at,
-                    desc_has_associations,
                 },
                 now,
             )
@@ -3574,7 +3652,12 @@ async fn update_action_as(
     };
     let was_gradeable = !matches!(existing.submission_types.as_deref().unwrap_or("none"), "not_graded" | "wiki_page");
     if pre_in_closed == Some(true) && (gradeable || was_gradeable) {
-        let changed: [(&str, bool); 30] = [
+        let document = annotatable.as_ref().map(|plan| plan.source.id).or(kept_document);
+        let changed = [
+            (
+                "annotatable_attachment_id",
+                document != existing.annotatable_attachment_id,
+            ),
             ("title", new_title != existing.title.as_deref().unwrap_or("")),
             ("description", new_description != existing.description),
             ("assignment_group_id", new_group_id != existing.assignment_group_id),
@@ -3640,6 +3723,12 @@ async fn update_action_as(
         // the other callers render their own errors
         if !api_update || !matches!(caller, UpdateCaller::Rest) {
             return Err(Fallback("discussions topic assignment update validation errors"));
+        }
+        // Rails copies the source during attribute assignment, before validation.
+        if let Some(plan) = &annotatable {
+            apply_annotatable(pool, &course, plan, now)
+                .await
+                .map_err(Fallback::after_write)?;
         }
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, invalid.render(true)));
     }
@@ -3745,6 +3834,14 @@ async fn update_action_as(
         // `process_if_quiz` (`before_save`) saves quiz dates before the assignment saves & versions.
         super::submittable::apply_quiz_dates(pool, plan, now).await?;
     }
+    let document = match &annotatable {
+        Some(plan) => Some(
+            apply_annotatable(pool, &course, plan, now)
+                .await
+                .map_err(Fallback::after_write)?,
+        ),
+        None => kept_document,
+    };
     store::update_assignment(
         pool,
         &store::UpdateAssignmentRow {
@@ -3758,6 +3855,7 @@ async fn update_action_as(
             grading_type: &new_grading_type,
             grading_standard_id: new_grading_standard_id,
             submission_types: &new_sub_types,
+            annotatable_attachment_id: document,
             workflow_state: &new_workflow_state,
             due_at: new_due,
             unlock_at: new_unlock,
@@ -3931,6 +4029,19 @@ async fn update_action_as(
     .await
     .map_err(crate::api::Fallback::after_write)?;
 
+    if rest_checkpointed {
+        super::checkpoints::sync_from_parent(
+            pool,
+            &existing,
+            &new_workflow_state,
+            &new_grading_type,
+            new_unlock,
+            new_lock,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
     let mut pr_slm_id: Option<i64> = None;
     // deleting the PeerReviewSubAssignment changes an assignment's workflow_state too
     if existing.peer_reviews && !new_peer_reviews {
@@ -4027,6 +4138,13 @@ async fn update_action_as(
         }
     }
     if let Some(plan) = &submittable_plan {
+        // A quiz version captures the associations the save just replaced.
+        if let Some((id, links)) = linked_associations {
+            links
+                .apply(&crate::user_content::Req::from(&call), id)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
         super::submittable::apply(pool, plan, now).await?;
     }
     // `update_due_date_smart_alerts` when `update_cached_due_dates?`
@@ -4831,6 +4949,8 @@ pub(super) enum Check {
     PointsPossible,
     ModeratedGrading,
     TitleLength,
+    AnnotationAttachment,
+    AnnotationGroup,
     AllowedExtensions,
     AllowedAttempts,
     SisSourceId,
@@ -4857,6 +4977,8 @@ impl Check {
             Check::PointsPossible => ("points_possible", "Points possible"),
             Check::ModeratedGrading => ("moderated_grading", "Moderated grading"),
             Check::TitleLength | Check::TitlePresence => ("title", "Title"),
+            Check::AnnotationAttachment => ("annotatable_attachment_id", "Annotatable attachment"),
+            Check::AnnotationGroup => ("group_category_id", "Group category"),
             Check::AllowedExtensions => ("allowed_extensions", "Allowed extensions"),
             Check::AllowedAttempts => ("allowed_attempts", "Allowed attempts"),
             Check::SisSourceId => ("sis_source_id", "Sis source"),
@@ -4890,6 +5012,21 @@ impl ModelErrors {
     pub(super) fn add_owned(&mut self, check: Check, message: String, kind: Option<String>) {
         let k = kind.unwrap_or_else(|| message.clone());
         self.0.push((check, std::borrow::Cow::Owned(message), std::borrow::Cow::Owned(k)));
+    }
+
+    fn annotation_group(&mut self, types: &str, group: Option<i64>) {
+        if group.is_some() && types.contains("student_annotation") {
+            self.add(
+                Check::AnnotationAttachment,
+                "must be blank when group_category_id is present",
+                None,
+            );
+            self.add(
+                Check::AnnotationGroup,
+                "must be blank when annotatable_attachment_id is present",
+                None,
+            );
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -5002,8 +5139,19 @@ pub(super) async fn plan_description_associations(
     course_id: i64,
     root_account_id: i64,
 ) -> Result<crate::user_content::Associations, Fallback> {
+    plan_html_associations(call, "Assignment", description, id, course_id, root_account_id).await
+}
+
+async fn plan_html_associations(
+    call: &Call,
+    class: &str,
+    description: Option<&str>,
+    id: Option<i64>,
+    course_id: i64,
+    root_account_id: i64,
+) -> Result<crate::user_content::Associations, Fallback> {
     let owner = crate::user_content::Owner {
-        class: "Assignment",
+        class,
         id,
         context: Some(("Course", course_id)),
         root_account_id: Some(root_account_id),

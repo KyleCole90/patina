@@ -16,6 +16,101 @@ use super::CwPerm;
 pub(crate) const REPLY_TO_TOPIC: &str = "reply_to_topic";
 pub(crate) const REPLY_TO_ENTRY: &str = "reply_to_entry";
 
+/// Assignment#sync_sub_assignments saves grading changes immediately.
+/// Assignment#sync_sub_assignments_after_commit saves availability changes
+/// separately. Both set saved_by to :parent_assignment to prevent recursion.
+pub(super) async fn sync_from_parent(
+    pool: &canvas_db::PgPool,
+    parent: &store::AssignmentWriteMeta,
+    state: &str,
+    grading: &str,
+    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let save_state = state != parent.workflow_state;
+    let save_grading = grading != parent.grading_type.as_deref().unwrap_or("points");
+    let save_unlock = unlock_at != parent.unlock_at;
+    let save_lock = lock_at != parent.lock_at;
+    if !(save_state || save_grading || save_unlock || save_lock) {
+        return Ok(());
+    }
+    let mut dates = Vec::new();
+    for tag in [REPLY_TO_TOPIC, REPLY_TO_ENTRY] {
+        let Some(c) = cdb::checkpoint_pair(pool, parent.id, tag).await? else {
+            continue;
+        };
+        let mut changes = cdb::CheckpointChanges::default();
+        let mut lead = vec!["parent_assignment_id"];
+        if save_state && c.c_workflow_state != state {
+            changes.workflow_state = Some(state.to_owned());
+            lead.push("workflow_state");
+        }
+        if save_grading && c.c_grading_type.as_deref() != Some(grading) {
+            changes.grading_type = Some(Some(grading.to_owned()));
+            lead.push("grading_type");
+        }
+        if lead.len() > 1 {
+            lead.extend(PARENT_SAVE_ATTRIBUTES);
+            save_checkpoint(pool, c.id, &changes, &lead, now).await?;
+        }
+        let mut changes = cdb::CheckpointChanges::default();
+        let mut lead = vec!["parent_assignment_id"];
+        if save_unlock && c.unlock_at != unlock_at {
+            changes.unlock_at = Some(unlock_at);
+            lead.push("unlock_at");
+        }
+        if save_lock && c.lock_at != lock_at {
+            changes.lock_at = Some(lock_at);
+            lead.push("lock_at");
+        }
+        if lead.len() > 1 {
+            lead.extend(PARENT_SAVE_ATTRIBUTES);
+            dates.push((c.id, changes, lead));
+        }
+    }
+    for (id, changes, lead) in dates {
+        save_checkpoint(pool, id, &changes, &lead, now).await?;
+    }
+    Ok(())
+}
+
+// Fields read by the assignment validations after the parent assigns
+// the changed fields. Their order determines the checkpoint version YAML.
+const PARENT_SAVE_ATTRIBUTES: [&str; 15] = [
+    "workflow_state",
+    "final_grader_id",
+    "grader_count",
+    "grader_names_visible_to_final_grader",
+    "grader_comments_visible_to_graders",
+    "graders_anonymous_to_graders",
+    "group_category_id",
+    "turnitin_enabled",
+    "vericite_enabled",
+    "anonymous_grading",
+    "moderated_grading",
+    "lti_context_id",
+    "title",
+    "context_type",
+    "points_possible",
+];
+
+async fn save_checkpoint(
+    pool: &canvas_db::PgPool,
+    id: i64,
+    changes: &cdb::CheckpointChanges,
+    lead: &[&str],
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    cdb::update_checkpoint(pool, id, changes, now).await?;
+    let attrs = av::load_attrs(pool, id).await.map_err(Fallback::after_write)?;
+    let mut tx = pool.begin().await?;
+    av::insert_version(&mut tx, id, &attrs.version_yaml(lead), now).await?;
+    tx.commit().await?;
+    store::touch_assignment_group_of(pool, id, now).await?;
+    Ok(())
+}
+
 /// One checkpoint of a graded topic.
 pub(crate) struct CheckpointInput {
     pub tag: &'static str,
@@ -323,12 +418,7 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
         lead.push("updated_at");
     }
     if changed {
-        cdb::update_checkpoint(pool, c.id, &ch, now).await?;
-        let attrs = av::load_attrs(pool, c.id).await.map_err(crate::api::Fallback::after_write)?;
-        let mut tx = pool.begin().await?;
-        av::insert_version(&mut tx, c.id, &attrs.version_yaml(&lead), now).await?;
-        tx.commit().await?;
-        store::touch_assignment_group_of(pool, c.id, now).await?;
+        save_checkpoint(pool, c.id, &ch, &lead, now).await?;
     }
     // `update_grading_period_grades`
     if due_changed {

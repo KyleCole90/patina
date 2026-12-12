@@ -951,6 +951,7 @@ pub struct UpdateAssignmentRow<'a> {
     pub grading_type: &'a str,
     pub grading_standard_id: Option<i64>,
     pub submission_types: &'a str,
+    pub annotatable_attachment_id: Option<i64>,
     pub workflow_state: &'a str,
     pub due_at: Option<NaiveDateTime>,
     pub unlock_at: Option<NaiveDateTime>,
@@ -999,17 +1000,17 @@ pub async fn update_assignment(
            grade_group_students_individually = $26, allowed_attempts = $27, \
            allowed_extensions = $28, important_dates = $29, sis_source_id = $30, \
            integration_id = $31, integration_data = $32, \
-           time_zone_edited = COALESCE($33, time_zone_edited), \
+           time_zone_edited = COALESCE($33, time_zone_edited), annotatable_attachment_id = $36, \
            updated_at = CASE WHEN (assignment_group_id, title, description, position, points_possible, \
              grading_type, grading_standard_id, submission_types, workflow_state, due_at, unlock_at, \
              lock_at, all_day, all_day_date, only_visible_to_overrides, omit_from_final_grade, \
              hide_in_gradebook, post_to_sis, peer_reviews, automatic_peer_reviews, peer_review_count, \
              peer_reviews_due_at, intra_group_peer_reviews, anonymous_peer_reviews, group_category_id, \
              grade_group_students_individually, allowed_attempts, allowed_extensions, important_dates, \
-             sis_source_id, integration_id, integration_data, time_zone_edited) \
+             sis_source_id, integration_id, integration_data, time_zone_edited, annotatable_attachment_id) \
              IS DISTINCT FROM ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
              $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, \
-             COALESCE($33, time_zone_edited)) \
+             COALESCE($33, time_zone_edited), $36) \
              THEN $34 ELSE updated_at END \
          WHERE id = $35",
     )
@@ -1048,6 +1049,7 @@ pub async fn update_assignment(
     .bind(input.time_zone_edited)
     .bind(input.now)
     .bind(input.id)
+    .bind(input.annotatable_attachment_id)
     .execute(&mut *tx)
     .await?;
 
@@ -6631,7 +6633,7 @@ pub async fn shift_group_positions_for_insert(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE public.assignments SET position = position + 1 \
-         WHERE assignment_group_id = $1 AND type = 'Assignment' AND position >= $2",
+         WHERE assignment_group_id = $1 AND position >= $2",
     )
     .bind(assignment_group_id)
     .bind(pos)
@@ -6647,6 +6649,8 @@ pub async fn insert_duplicate_assignment_at(
     src_id: i64,
     title: &str,
     position: Option<i32>,
+    course_id: i64,
+    group_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     let cols: Vec<String> = sqlx::query_scalar(
@@ -6668,6 +6672,8 @@ pub async fn insert_duplicate_assignment_at(
             "peer_reviews_assigned" => "false",
             "post_to_sis" => "false",
             "position" => "$4",
+            "context_id" => "$5",
+            "assignment_group_id" => "$6",
             _ => "",
         })
     };
@@ -6696,6 +6702,8 @@ pub async fn insert_duplicate_assignment_at(
         .bind(title)
         .bind(now)
         .bind(position)
+        .bind(course_id)
+        .bind(group_id)
         .fetch_one(pool)
         .await
 }

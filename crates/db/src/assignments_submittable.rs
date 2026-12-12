@@ -32,17 +32,6 @@ pub async fn topic_for_assignment(pool: &PgPool, assignment_id: i64) -> Result<O
     .await
 }
 
-/// Whether the quiz has questions or groups (`root_entries` would count them).
-pub async fn quiz_has_entries(pool: &PgPool, quiz_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.quiz_questions WHERE quiz_id = $1 AND workflow_state <> 'deleted') \
-             OR EXISTS(SELECT 1 FROM public.quiz_groups WHERE quiz_id = $1)",
-    )
-    .bind(quiz_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// Anything besides `quiz_id` an assignment save would also have to save or
 /// cascade through: other quizzes, topics, pages, tool tags, child assignments.
 pub async fn links_besides_quiz(pool: &PgPool, assignment_id: i64, quiz_id: i64) -> Result<bool, sqlx::Error> {

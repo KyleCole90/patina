@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use canvas_db::assignments_store as store;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::files_store;
@@ -32,10 +32,8 @@ use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentR
 use canvas_serializers::assignment_group::AssignmentGroupArgs;
 use canvas_serializers::{Unported, View};
 use chrono::{Datelike, NaiveDateTime, Timelike};
-use hmac::{Hmac, Mac};
 use minijinja::{Environment, context};
 use serde_json::{Map, Value, json};
-use sha2::Sha256;
 use yaml_rust2::Yaml;
 
 mod tool_page;
@@ -250,6 +248,30 @@ async fn record_not_found_page(
     render_not_found(req, Some(shell), headers, nf).await
 }
 
+/// AssignmentsController#setup_active_tab runs even for a missing or
+/// unauthorized assignment. All three New Quizzes checks must hold.
+async fn editor_tab(req: &Req, shell: &Shell, ctx: &CourseShell) -> Result<&'static str, Fallback> {
+    if req.params.has("quiz_lti") {
+        let env = flag_env(req, shell);
+        let root = Target::existing(&env, ContextRef::Account(ctx.course.root_account_id)).await?;
+        let course = Target::existing(&env, ContextRef::Course(ctx.course.id)).await?;
+        if env.feature_enabled(&root, "newquizzes_on_quiz_page").await?
+            && env.feature_enabled(&course, "quizzes_next").await?
+        {
+            let pool = req.ctx.app.db.default_pool();
+            let ids: Vec<_> = canvas_db::lti_rows::account_chain(pool, ctx.course.account_id)
+                .await?
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
+            if store::course_quiz_lti_tool(pool, ctx.course.id, &ids).await?.is_some() {
+                return Ok("quizzes");
+            }
+        }
+    }
+    Ok("assignments")
+}
+
 /// [`record_not_found_page`] for `edit`, which runs `rce_js_env` before its
 /// `find` (`ctx` loaded with `manage_files_add` and `manage_files_edit`).
 async fn edit_not_found_page(
@@ -259,12 +281,13 @@ async fn edit_not_found_page(
     headers: &axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     use crate::page::error_pages::{NotFound, render_not_found};
-    // `setup_active_tab` may pick `quizzes`
-    if req.params.has("quiz_lti") {
-        return Err(Fallback("assignments#edit 404 quiz_lti"));
-    }
+    let tab = editor_tab(req, shell, &ctx).await?;
     let env = crate::routes::discussions::pages::rce_env_for_course(req, shell, &ctx, ctx.course.id).await?;
-    let nf = NotFound { layout: Some(Box::new(move |p| ctx.page(p))), active_tab: Some("assignments"), env };
+    let nf = NotFound {
+        layout: Some(Box::new(move |p| ctx.page(p))),
+        active_tab: Some(tab),
+        env,
+    };
     render_not_found(req, Some(shell), headers, nf).await
 }
 
@@ -314,7 +337,13 @@ pub async fn new_assignment(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| new_assignment_inner(req, course, headers)).await
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    let req = Request::from_parts(parts, body);
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
+        new_assignment_inner(req, course, headers, facts)
+    })
+    .await
 }
 
 pub async fn edit_assignment(
@@ -323,7 +352,13 @@ pub async fn edit_assignment(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| edit_assignment_inner(req, course, id, headers)).await
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    let req = Request::from_parts(parts, body);
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
+        edit_assignment_inner(req, course, id, headers, facts)
+    })
+    .await
 }
 
 pub async fn syllabus(
@@ -1569,21 +1604,11 @@ fn will_paginate(base: &str, current: i64, total: i64) -> String {
 // ---------------------------------------------------------------------------
 
 fn sign_secure_params_jwt(lti_assignment_id: &str) -> Result<String, Fallback> {
-    let jwt_key = jwt_encryption_key()?;
-    let header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
-    let mut payload_map = Map::new();
-    payload_map.insert(
-        "lti_assignment_id".into(),
-        Value::String(lti_assignment_id.to_string()),
-    );
-    let raw_json = Value::Object(payload_map).to_string();
-    let payload = URL_SAFE_NO_PAD.encode(raw_json.as_bytes());
-    let signing_input = format!("{header}.{payload}");
-    let mut mac = Hmac::<Sha256>::new_from_slice(jwt_key.as_bytes())
-        .map_err(|_| Fallback("jwt hmac init"))?;
-    mac.update(signing_input.as_bytes());
-    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    Ok(format!("{signing_input}.{sig}"))
+    let payload = json!({ "lti_assignment_id": lti_assignment_id });
+    Ok(crate::routes::lti::crypto::sign_jwt_hs256(
+        &payload,
+        jwt_encryption_key()?,
+    ))
 }
 
 fn account_inherited_i64(chain: &[penv::AccountSettingRow], key: &str) -> i64 {
@@ -1768,21 +1793,25 @@ impl GradingStandardForm {
         }
     }
 
-    fn from_row(row: &store::EditGradingStandardRow, course_id: i64, assessed: bool) -> Result<Self, Fallback> {
-        let raw_data = scheme_data(row.data.as_deref()).ok_or(Fallback("assignments#edit grading standard data"))?;
-        let data = upgrade_scheme_data(raw_data, row.version.unwrap_or(1))?;
-        let first_name = data.first().map(|(n, _)| n.clone()).ok_or(Fallback("assignments#edit empty grading standard"))?;
-        // `context_url(grading_standard.context || @context, :context_grading_standard_url, id)`
-        let (kind, cid) = match (row.context_type.as_deref(), row.context_id) {
-            (Some("Course"), Some(id)) => ("courses", id),
-            (Some("Account"), Some(id)) => ("accounts", id),
-            (None, _) => ("courses", course_id),
-            _ => return Err(Fallback("assignments#edit grading standard context")),
+    fn from_row(row: &store::EditGradingStandardRow, course_id: i64, assessed: bool) -> Result<Self, String> {
+        let raw_data = scheme_data(row.data.as_deref()).ok_or("Invalid grading standard data")?;
+        let data = upgrade_scheme_data(raw_data, row.version.unwrap_or_default())?;
+        let first_name = data
+            .first()
+            .map(|(n, _)| n.clone())
+            .ok_or("undefined method '[]' for nil")?;
+        // The partial rescues a missing polymorphic context to @context,
+        // then rescues a failed URL lookup to "#".
+        let update_url = match (row.context_type.as_deref(), row.context_id) {
+            (Some("Course"), Some(id)) => format!("/courses/{id}/grading_standards/{}", row.id),
+            (Some("Account"), Some(id)) => format!("/accounts/{id}/grading_standards/{}", row.id),
+            (None, _) | (_, None) => format!("/courses/{course_id}/grading_standards/{}", row.id),
+            _ => "#".into(),
         };
         Ok(GradingStandardForm {
             id: Some(row.id),
             title: row.title.clone().unwrap_or_default(),
-            update_url: format!("/{kind}/{cid}/grading_standards/{}", row.id),
+            update_url,
             read_only: assessed,
             first_name,
             rows: grading_scheme_template_rows(&data),
@@ -1794,7 +1823,7 @@ impl GradingStandardForm {
 fn upgrade_scheme_data(
     mut data: Vec<(String, SchemeBound)>,
     version: i32,
-) -> Result<Vec<(String, SchemeBound)>, Fallback> {
+) -> Result<Vec<(String, SchemeBound)>, String> {
     match version {
         2 => Ok(data),
         1 => {
@@ -1813,7 +1842,7 @@ fn upgrade_scheme_data(
             }
             Ok(data)
         }
-        _ => Err(Fallback("assignments#edit grading standard upgrade_data")),
+        _ => Err(format!("Unknown GradingStandard data version: {version}")),
     }
 }
 
@@ -1848,7 +1877,8 @@ pub(super) async fn course_grading_standard_env(
     if let Some(id) = gs_id {
         if let Some(row) = store::grading_standard_env_by_id(pool, id).await? {
             if let Some(raw) = scheme_data(row.data.as_deref()) {
-                let data = upgrade_scheme_data(raw, row.version.unwrap_or(1))?;
+                let data = upgrade_scheme_data(raw, row.version.unwrap_or(1))
+                    .map_err(|message| Fallback::raised("RuntimeError", message))?;
                 let arr = Value::Array(
                     data.into_iter()
                         .map(|(n, b)| json!([n, scheme_bound_json(b)]))
@@ -1872,7 +1902,8 @@ async fn assignment_grading_scheme_map(
     if let Some(id) = asg_gs_id.filter(|&i| i > 0) {
         if let Some(row) = store::grading_standard_env_by_id(pool, id).await? {
             if let Some(raw) = scheme_data(row.data.as_deref()) {
-                let data = upgrade_scheme_data(raw, row.version.unwrap_or(1))?;
+                let data = upgrade_scheme_data(raw, row.version.unwrap_or(1))
+                    .map_err(|message| Fallback::raised("RuntimeError", message))?;
                 return Ok(data
                     .into_iter()
                     .map(|(n, b)| (n, scheme_bound_json(b)))
@@ -2468,9 +2499,6 @@ async fn show_assignment_inner(
 
     // `@context.assignments.find` raises `RecordNotFound`
     let Some(asg_page) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
-        if borderless {
-            return Err(Fallback("assignments HTML 404 error page borderless"));
-        }
         let student_view = ctx.can("use_student_view").then(|| format!("/courses/{course_id}/student_view/1"));
         return record_not_found_page(&req, &shell, ctx, &headers, student_view).await;
     };
@@ -3486,7 +3514,7 @@ async fn show_assignment_inner(
     .await?;
     // `external_tools_menu_items(@assignment_menu_tools, in_list: true,
     // url_params: {assignments: [id]})`, rendered in the teacher's menu
-    let assignment_menu_html = assignment_menu_items(&assignment_menu_tools, asg_id)?;
+    let assignment_menu_html = assignment_menu_items(&assignment_menu_tools, asg_id);
     let hw_tools = if a_row
         .submission_types
         .as_deref()
@@ -5366,7 +5394,12 @@ fn append_index_edit_query(mut loc: String, params: &crate::api::Params) -> Stri
     loc
 }
 
-async fn new_assignment_inner(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn new_assignment_inner(
+    mut req: Req,
+    raw_course: String,
+    headers: axum::http::HeaderMap,
+    facts: crate::rescue::RequestFacts,
+) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
     let course_id = parse_id(&raw_course, "course_id")?;
     req.ctx.localized = true;
@@ -5401,6 +5434,7 @@ async fn new_assignment_inner(mut req: Req, raw_course: String, headers: axum::h
         }
     }
 
+    let tab = editor_tab(&req, &shell, &ctx).await?;
     if !ctx.can("manage_assignments_add") {
         // `rce_js_env` ran first
         let env = crate::routes::discussions::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
@@ -5409,7 +5443,11 @@ async fn new_assignment_inner(mut req: Req, raw_course: String, headers: axum::h
             &shell,
             ctx,
             &headers,
-            crate::routes::discussions::pages::CourseUnauthOpts { env: env, active_tab: Some("assignments"), ..Default::default() },
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                env: env,
+                active_tab: Some(tab),
+                ..Default::default()
+            },
         )
         .await;
     }
@@ -5438,7 +5476,7 @@ async fn new_assignment_inner(mut req: Req, raw_course: String, headers: axum::h
                 title: Some("Assignments".into()),
                 css_bundles: vec!["assignment_enhancements_teacher_view"],
                 env,
-                active_tab: Some("assignments".into()),
+                active_tab: Some(tab.into()),
                 context_in_env: true,
                 content: String::new(),
                 ..Page::default()
@@ -5447,7 +5485,7 @@ async fn new_assignment_inner(mut req: Req, raw_course: String, headers: axum::h
         return page::render(&req, &shell, page).await;
     }
 
-    render_classic_edit_or_new(&req, &shell, ctx, course_id, None).await
+    render_classic_edit_or_new(&req, &shell, &facts, ctx, tab, course_id, None).await
 }
 
 async fn edit_assignment_inner(
@@ -5455,6 +5493,7 @@ async fn edit_assignment_inner(
     raw_course: String,
     raw_asg: String,
     headers: axum::http::HeaderMap,
+    facts: crate::rescue::RequestFacts,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
     crate::api::format::segment(&raw_asg)?;
@@ -5479,6 +5518,7 @@ async fn edit_assignment_inner(
         return edit_not_found_page(&req, &shell, ctx, &headers).await;
     }
 
+    let tab = editor_tab(&req, &shell, &ctx).await?;
     let can_update = assignment_perm(&req, &shell, course_id, asg.id, "update").await?;
     if !can_update {
         // `rce_js_env` ran first
@@ -5488,7 +5528,11 @@ async fn edit_assignment_inner(
             &shell,
             ctx,
             &headers,
-            crate::routes::discussions::pages::CourseUnauthOpts { env: env, active_tab: Some("assignments"), ..Default::default() },
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                env: env,
+                active_tab: Some(tab),
+                ..Default::default()
+            },
         )
         .await;
     }
@@ -5516,7 +5560,7 @@ async fn edit_assignment_inner(
                 title: asg.title.clone(),
                 css_bundles: vec!["assignment_enhancements_teacher_view"],
                 env,
-                active_tab: Some("assignments".into()),
+                active_tab: Some(tab.into()),
                 context_in_env: true,
                 content: String::new(),
                 ..Page::default()
@@ -5560,13 +5604,15 @@ async fn edit_assignment_inner(
         }
     }
 
-    render_classic_edit_or_new(&req, &shell, ctx, course_id, Some(asg_id)).await
+    render_classic_edit_or_new(&req, &shell, &facts, ctx, tab, course_id, Some(asg_id)).await
 }
 
 async fn render_classic_edit_or_new(
     req: &Req,
     shell: &Shell,
+    request_facts: &crate::rescue::RequestFacts,
     ctx: CourseShell,
+    tab: &'static str,
     course_id: i64,
     asg_id: Option<i64>,
 ) -> Result<Response, Fallback> {
@@ -5574,10 +5620,7 @@ async fn render_classic_edit_or_new(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
 
-    // `quiz_lti` on #edit changes crumbs and tabs (`on_quizzes_page?`); #new runs `quiz_lti!`
-    if req.params.has("quiz_lti") && (asg_id.is_some() || req.params.has("submission_types")) {
-        return Err(Fallback("assignments#edit/new quiz_lti param"));
-    }
+    let quiz_tab = tab == "quizzes";
     if asg_id.is_none() {
         if let Some(st) = req.params.get("submission_types") {
             if st == "discussion_topic" {
@@ -5683,11 +5726,6 @@ async fn render_classic_edit_or_new(
         .await?;
     let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
         .await?;
-    // `on_quizzes_page?` moves a quiz_lti #new to the Quizzes tab and crumbs
-    if quiz_tool.is_some() && fenv.feature_enabled(&root_target, "newquizzes_on_quiz_page").await? {
-        return Err(Fallback("assignments#new quiz_lti on quizzes page"));
-    }
-
     if fenv.feature_enabled(&course_target, "horizon_course").await? {
         return Err(Fallback("assignments#edit horizon course"));
     }
@@ -6045,16 +6083,15 @@ async fn render_classic_edit_or_new(
         .await?;
     // `shared/_grading_standard` for `@assignment.grading_standard_or_default`
     let asg_gs = asg_id.and_then(|aid| rows.assignments.get(&aid)).and_then(|a| a.grading_standard_id);
-    let gs_form = match asg_gs.or(course_default_gs) {
-        None => GradingStandardForm::default_instance(),
-        Some(id) => {
-            let row = store::edit_grading_standard(pool, id)
-                .await?
-                .ok_or(Fallback("assignments#edit missing grading standard row"))?;
+    let mut gs_form = None;
+    for id in [asg_gs, course_default_gs].into_iter().flatten() {
+        if let Some(row) = store::edit_grading_standard(pool, id).await? {
             let assessed = store::grading_standard_assessed(pool, id, archived_gs).await?;
-            GradingStandardForm::from_row(&row, course_id, assessed)?
+            gs_form = Some(GradingStandardForm::from_row(&row, course_id, assessed));
+            break;
         }
-    };
+    }
+    let gs_form = gs_form.unwrap_or_else(|| Ok(GradingStandardForm::default_instance()));
     let outcomes_decay = fenv
         .feature_enabled(&root_target, "outcomes_new_decaying_average_calculation")
         .await?;
@@ -6262,6 +6299,9 @@ async fn render_classic_edit_or_new(
     }
 
     let cancel_to = match asg_id {
+        None if quiz_tool.is_some() && fenv.feature_enabled(&root_target, "newquizzes_on_quiz_page").await? => {
+            format!("{}/courses/{course_id}/quizzes", shell.base_url)
+        }
         Some(aid) => format!("{}/courses/{course_id}/assignments/{aid}", shell.base_url),
         None => format!("{}/courses/{course_id}/assignments", shell.base_url),
     };
@@ -6553,6 +6593,66 @@ async fn render_classic_edit_or_new(
         .url_for("images/find.png")
         .unwrap_or_else(|| "/images/find.png".into());
 
+    // `js_env` writes these values' `Time`s in `Time.zone`
+    let zone = shell.zone()?;
+    for k in [
+        "ASSIGNMENT",
+        "ASSIGNMENT_GROUPS",
+        "ASSIGNMENT_OVERRIDES",
+        "CONDITIONAL_RELEASE_ENV",
+        "GROUP_CATEGORIES",
+        "MASTER_COURSE_DATA",
+        "SECTION_LIST",
+        "VALID_DATE_RANGE",
+    ] {
+        if let Some(v) = env.get_mut(k) {
+            crate::page::env_helpers::localize_all_times(v, &zone);
+        }
+    }
+    // The grading standard partial renders after the editor has registered
+    // its bundles and JS environment, before the side tabs are rendered.
+    let mut editor = Page {
+        js_bundles: vec!["select_content_dialog"],
+        css_bundles: vec![
+            "assignments",
+            "assignments_edit",
+            "conditional_release_editor",
+            "tinymce",
+            "select_content_dialog",
+            "react_files",
+        ],
+        env,
+        active_tab: Some(tab.into()),
+        context_in_env: true,
+        ..Page::default()
+    };
+    let gs_form = match gs_form {
+        Ok(form) => form,
+        Err(message) => {
+            let mut page = ctx.page_k5_mode(shell, editor);
+            page.crumbs.clear();
+            page.crumb_ids.clear();
+            page.context_crumbs = 0;
+            let course_param = course_id.to_string();
+            let mut params = vec![("course_id", course_param.as_str())];
+            let id = asg_id.map(|aid| aid.to_string());
+            if let Some(id) = &id {
+                params.push(("id", id.as_str()));
+            }
+            let action = crate::rescue::Action {
+                controller: "assignments",
+                action: if asg_id.is_some() { "edit" } else { "new" },
+                path_params: &params,
+                format_json: false,
+                context: Some(("Course", course_id)),
+            };
+            let raised = crate::rescue::Raised {
+                class: "ActionView::Template::Error",
+                message: &message,
+            };
+            return crate::rescue::server_error(req, shell, request_facts, &action, &raised, page).await;
+        }
+    };
     let l = shell.locale.as_str();
     // `I18n.n`: the locale's decimal separator (the bounds stay under 1,000)
     let sep = crate::i18n::lookup(l, "number.format.separator").unwrap_or_else(|| ".".into());
@@ -6618,20 +6718,34 @@ async fn render_classic_edit_or_new(
         }
     };
     let mut crumbs = vec![Crumb::link(
-        crate::i18n::t(l, "crumbs.assignments", "Assignments", &[]),
-        format!("/courses/{course_id}/assignments"),
+        if quiz_tab {
+            crate::i18n::t(l, "crumbs.quizzes", "Quizzes", &[])
+        } else {
+            crate::i18n::t(l, "crumbs.assignments", "Assignments", &[])
+        },
+        format!("/courses/{course_id}/{tab}"),
     )];
     match asg_id {
         None => {
             crumbs.push(Crumb::text(crate::i18n::t_inferred(
                 l,
-                if instui_nav { "Create New Assignment" } else { "Create new" },
+                if !instui_nav {
+                    "Create new"
+                } else if quiz_tab {
+                    "Create Quiz"
+                } else {
+                    "Create New Assignment"
+                },
                 &[],
             )));
         }
         Some(aid) => {
             if instui_nav {
-                crumbs.push(Crumb::text(crate::i18n::t_inferred(l, "Edit Assignment", &[])));
+                crumbs.push(Crumb::text(crate::i18n::t_inferred(
+                    l,
+                    if quiz_tab { "Edit Quiz" } else { "Edit Assignment" },
+                    &[],
+                )));
             } else {
                 let t = rows
                     .assignments
@@ -6646,38 +6760,11 @@ async fn render_classic_edit_or_new(
         }
     }
 
-    // `js_env` writes these values' `Time`s in `Time.zone`
-    let zone = shell.zone()?;
-    for k in [
-        "ASSIGNMENT", "ASSIGNMENT_GROUPS", "ASSIGNMENT_OVERRIDES", "CONDITIONAL_RELEASE_ENV", "GROUP_CATEGORIES",
-        "MASTER_COURSE_DATA", "SECTION_LIST", "VALID_DATE_RANGE",
-    ] {
-        if let Some(v) = env.get_mut(k) {
-            crate::page::env_helpers::localize_all_times(v, &zone);
-        }
-    }
-    let page = ctx.page_k5_mode(
-        shell,
-        Page {
-            title: Some(page_title),
-            js_bundles: vec!["select_content_dialog"],
-            css_bundles: vec![
-                "assignments",
-                "assignments_edit",
-                "conditional_release_editor",
-                "tinymce",
-                "select_content_dialog",
-                "react_files",
-                "side_tabs_table",
-            ],
-            env,
-            crumbs,
-            active_tab: Some("assignments".into()),
-            context_in_env: true,
-            content,
-            ..Page::default()
-        },
-    );
+    editor.css_bundles.push("side_tabs_table");
+    editor.title = Some(page_title);
+    editor.crumbs = crumbs;
+    editor.content = content;
+    let page = ctx.page_k5_mode(shell, editor);
     page::render(req, shell, page).await
 }
 
@@ -7440,37 +7527,41 @@ async fn mark_done_state(
 /// :assignment_menu, in_list: true, url_params: {assignments: [id]})`: the
 /// display hash's URL takes the params through `parse_nested_query.merge.to_query`
 /// (keys sorted), and the icon partial renders before the escaped title.
-fn assignment_menu_items(tools: &[Value], asg_id: i64) -> Result<String, Fallback> {
+fn assignment_menu_items(tools: &[Value], asg_id: i64) -> String {
     use crate::page::nav::esc;
     let mut out = String::new();
     for t in tools {
-        let s = |k: &str| t.get(k).and_then(Value::as_str);
-        let id = t.get("id").and_then(Value::as_i64).ok_or(Fallback("assignment_menu tool id"))?;
-        let base = s("base_url").ok_or(Fallback("assignment_menu tool base_url"))?;
+        // rce::display_hashes_inner supplies a numeric id and a launch URL.
+        let id = &t["id"];
+        let base = t["base_url"].as_str().unwrap_or_default();
         let (path, query) = base.split_once('?').unwrap_or((base, ""));
-        let launch_type = query
-            .strip_prefix("launch_type=")
-            .filter(|v| !v.contains('&'))
-            .ok_or(Fallback("assignment_menu tool url query"))?;
-        let href = format!("{path}?assignments%5B%5D={asg_id}&launch_type={launch_type}");
-        let launch_method = match t.get("launch_method") {
-            None => String::new(),
-            Some(Value::String(m)) => esc(m),
-            Some(_) => return Err(Fallback("assignment_menu tool launch_method")),
+        let params = crate::api::Params::from_query(&format!("{query}&assignments[]={asg_id}"));
+        let href = format!("{path}?{}", params.to_query(&[]));
+        let attr = |v: &Value| match v {
+            Value::String(s) => esc(s),
+            Value::Null => String::new(),
+            _ => esc(&v.to_string()),
         };
-        let icon = match (t.get("canvas_icon_class"), t.get("icon_url")) {
-            (Some(Value::String(c)), _) => format!("\n\n\n  <i class=\"{}\"></i>\n", esc(c)),
-            (Some(Value::Null) | None, Some(Value::String(u))) => {
-                format!("\n\n\n  <img class=\"icon lti_tool_icon\" alt=\"\" src=\"{}\" />\n", esc(u))
-            }
-            (Some(Value::Null) | None, Some(Value::Null) | None) => "\n\n\n".to_string(),
-            _ => return Err(Fallback("assignment_menu tool icon")),
+        let launch_method = attr(&t["launch_method"]);
+        let present = |v: &&Value| !matches!(v, Value::Null | Value::Bool(false));
+        let icon = if let Some(class) = t.get("canvas_icon_class").filter(present) {
+            format!("\n\n\n  <i class=\"{}\"></i>\n", attr(class))
+        } else if let Some(url) = t.get("icon_url").filter(present) {
+            format!(
+                "\n\n\n  <img class=\"icon lti_tool_icon\" alt=\"\" src=\"{}\" />\n",
+                attr(url)
+            )
+        } else {
+            "\n\n\n".to_string()
         };
         out.push_str(&format!(
             "<li role=\"presentation\" class=\"assignment_menu\"><a href=\"{}\" data-tool-id=\"{id}\" data-tool-launch-type=\"assignment_menu\" data-tool-launch-method=\"{launch_method}\" class=\"menu_tool_link\">{icon}{}</a></li>",
             esc(&href),
-            esc(s("title").unwrap_or_default()),
+            attr(&t["title"]),
         ));
     }
-    Ok(out)
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
 }

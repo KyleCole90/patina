@@ -3,6 +3,7 @@
 //! the assignment's title, dates and publish state. [`plan`] runs every check
 //! before the assignment is written; [`apply`] writes after it.
 
+use canvas_core::yaml::Value as Y;
 use canvas_db::assignments_submittable as sdb;
 use canvas_db::graphql_discussions as gdisc;
 use canvas_db::graphql_discussions::DiscussionTopicFullRow;
@@ -33,6 +34,16 @@ impl Linked {
             },
             _ => None,
         })
+    }
+
+    /// The linked record runs LinkedAttachmentHandler independently of
+    /// the assignment. Existing associations can differ between the two.
+    pub(super) fn changed_html_owner(&self, new: Option<&str>) -> Option<(&'static str, i64)> {
+        match self {
+            Linked::Quiz(q) if q.description.as_deref() != new => Some(("Quizzes::Quiz", q.id)),
+            Linked::Topic(t) if t.message.as_deref() != new => Some(("DiscussionTopic", t.id)),
+            _ => None,
+        }
     }
 
     /// Anything else linked to the assignment, which this port doesn't save.
@@ -67,8 +78,6 @@ pub(super) struct Saved<'a> {
     pub only_visible_to_overrides: bool,
     /// due, unlock or lock changed in this save (`process_if_quiz` saves the quiz first)
     pub dates_changed: bool,
-    /// whether the new description introduces any attachment associations
-    pub desc_has_associations: bool,
 }
 
 pub(super) enum Plan {
@@ -77,6 +86,8 @@ pub(super) enum Plan {
     Quiz {
         course_id: i64,
         quiz_id: i64,
+        question_count: i32,
+        unpublished_count: i32,
         dates_changed: bool,
         other_changed: bool,
         old_title: String,
@@ -102,28 +113,78 @@ pub(super) async fn plan(pool: &canvas_db::PgPool, linked: &Linked, a: &Saved<'_
     }
 }
 
+/// `set_defaults` counts the saved quiz, while `update_assignment` counts
+/// the current draft, including edits made since the quiz was published.
+async fn quiz_totals(pool: &canvas_db::PgPool, q: &QuizRow) -> Result<(i32, i32, Option<f64>), Fallback> {
+    let saved = q.quiz_data.as_deref().map(crate::api::raised::yaml).transpose()?;
+    let published = saved
+        .as_ref()
+        .and_then(Y::as_array)
+        .unwrap_or_default()
+        .iter()
+        .map(|entry| match entry.get("pick_count").and_then(Y::as_i64) {
+            Some(pick) => pick as i32,
+            None => i32::from(entry.get("question_type").and_then(Y::as_str) != Some("text_only_question")),
+        })
+        .sum();
+
+    let groups = qdb::list_quiz_groups(pool, q.id).await?;
+    let mut draft: i32 = groups.iter().filter_map(|g| g.pick_count).sum();
+    let mut points: f64 = groups
+        .iter()
+        .map(|g| f64::from(g.pick_count.unwrap_or_default()) * g.question_points.unwrap_or_default())
+        .sum();
+    let questions = qdb::list_active_quiz_questions(pool, q.id).await?;
+    let roots = questions.iter().filter(|qq| qq.quiz_group_id.is_none());
+    let empty = groups.is_empty() && roots.clone().next().is_none();
+    // QuizQuestion#data uses the bank question when its local data is nil.
+    let ids: Vec<_> = roots
+        .clone()
+        .filter(|qq| qq.question_data.is_none())
+        .filter_map(|qq| qq.assessment_question_id)
+        .collect();
+    let bank = qdb::find_assessment_questions_by_ids(pool, &ids).await?;
+    for qq in roots {
+        let raw = qq.question_data.as_deref().or_else(|| {
+            bank.iter()
+                .find(|aq| Some(aq.id) == qq.assessment_question_id)?
+                .question_data
+                .as_deref()
+        });
+        let data = raw.map(crate::api::raised::yaml).transpose()?.unwrap_or(Y::Nil);
+        if matches!(data.get("unsupported"), None | Some(Y::Nil | Y::Bool(false))) {
+            draft += i32::from(data.get("question_type").and_then(Y::as_str) != Some("text_only_question"));
+            if let Some(pts) = data.get("points_possible") {
+                points += pts.as_f64().or_else(|| pts.as_str()?.parse().ok()).unwrap_or_default();
+            }
+        }
+    }
+    Ok((published, draft, (!empty).then_some(points)))
+}
+
 async fn plan_quiz(pool: &canvas_db::PgPool, q: &QuizRow, a: &Saved<'_>) -> Result<Plan, Fallback> {
     let ws = if a.published { "available" } else { "unpublished" };
-    // a publish generates quiz data, and an unpublished quiz's points follow its questions
-    if q.workflow_state != ws || ws != "available" {
+    // Publishing regenerates quiz_data and rechecks submissions.
+    if q.workflow_state != ws {
         return Err(Fallback("assignment update linked quiz publish state"));
     }
-    if q.quiz_type.as_deref() != Some("assignment") || q.assignment_id != Some(a.assignment_id) {
+    if !q.is_graded() {
         return Err(Fallback("assignment update linked quiz type"));
     }
-    if sdb::quiz_has_entries(pool, q.id).await? {
-        return Err(Fallback("assignment update linked quiz with questions"));
-    }
-    // attachment associations on the description
-    if q.description.as_deref() != a.description && a.desc_has_associations {
-        return Err(Fallback("assignment update linked quiz description"));
-    }
+    let (question_count, unpublished_count, draft_points) = quiz_totals(pool, q).await?;
+    let use_draft = !q.is_published() && !q.is_survey();
+    let points_possible = if use_draft {
+        draft_points.or(a.points_possible)
+    } else {
+        a.points_possible
+    };
     let dates_diff = q.due_at != a.due_at || q.unlock_at != a.unlock_at || q.lock_at != a.lock_at;
     let dates_changed = a.dates_changed && dates_diff;
     let other_changed = q.title.as_deref() != Some(a.title)
         || q.description.as_deref() != a.description
         || (!dates_changed && dates_diff)
-        || q.points_possible != a.points_possible
+        || q.points_possible != points_possible
+        || q.last_assignment_id != q.assignment_id
         || q.assignment_group_id != a.assignment_group_id;
     if !dates_changed && !other_changed {
         return Ok(Plan::Unchanged);
@@ -131,18 +192,24 @@ async fn plan_quiz(pool: &canvas_db::PgPool, q: &QuizRow, a: &Saved<'_>) -> Resu
     Ok(Plan::Quiz {
         course_id: a.course_id,
         quiz_id: q.id,
+        question_count,
+        unpublished_count,
         dates_changed,
         other_changed,
         old_title: q.title.clone().unwrap_or_default(),
         old_description: q.description.clone(),
-        old_points_possible: q.points_possible,
+        old_points_possible: if use_draft {
+            draft_points.or(q.points_possible)
+        } else {
+            q.points_possible
+        },
         old_assignment_group_id: q.assignment_group_id,
         title: a.title.to_string(),
         description: a.description.map(str::to_string),
         due_at: a.due_at,
         unlock_at: a.unlock_at,
         lock_at: a.lock_at,
-        points_possible: a.points_possible,
+        points_possible,
         assignment_group_id: a.assignment_group_id,
     })
 }
@@ -158,10 +225,6 @@ async fn plan_topic(pool: &canvas_db::PgPool, t: &DiscussionTopicFullRow, a: &Sa
     // `default_values`: `fancy_midnight` moves a midnight lock date
     if t.discussion_type.is_none() || t.lock_at.is_some_and(|l| l.hour() == 0 && l.minute() == 0) {
         return Err(Fallback("assignment update linked topic defaults"));
-    }
-    // attachment associations on the message
-    if t.message.as_deref() != a.description && a.desc_has_associations {
-        return Err(Fallback("assignment update linked topic message"));
     }
     // `clear_non_applicable_stream_items` checks `locked_by_module?`
     if sdb::topic_in_module(pool, t.id, a.assignment_id).await? {
@@ -201,6 +264,8 @@ pub(super) async fn apply_quiz_dates(pool: &canvas_db::PgPool, plan: &Plan, now:
     if let Plan::Quiz {
         course_id,
         quiz_id,
+        question_count,
+        unpublished_count,
         dates_changed: true,
         old_title,
         old_description,
@@ -224,13 +289,41 @@ pub(super) async fn apply_quiz_dates(pool: &canvas_db::PgPool, plan: &Plan, now:
                 lock_at: *lock_at,
                 points_possible: *old_points_possible,
                 assignment_group_id: *old_assignment_group_id,
-                question_count: 0,
+                question_count: *question_count,
                 now,
             },
         )
         .await?;
-        sdb::set_unpublished_question_count(pool, *quiz_id, 0).await?;
-        canvas_db::quiz_versions::after_save(pool, Some(&before), *quiz_id, now).await?;
+        sdb::set_unpublished_question_count(pool, *quiz_id, *unpublished_count).await?;
+        // process_if_quiz reads the available quiz's points before the
+        // date save. A draft first assigns its points in set_defaults.
+        let published = before.get("workflow_state").and_then(Y::as_str) == Some("available");
+        let mut lead = vec!["assignment_id", "due_at", "lock_at", "unlock_at", "workflow_state"];
+        if published {
+            lead.push("points_possible");
+        }
+        lead.extend([
+            "quiz_type",
+            "ip_filter",
+            "time_limit",
+            "hide_results",
+            "show_correct_answers_at",
+            "hide_correct_answers_at",
+            "context_type",
+            "title",
+        ]);
+        if !published {
+            lead.push("points_possible");
+        }
+        lead.extend([
+            "description",
+            "cant_go_back",
+            "show_correct_answers_last_attempt",
+            "last_assignment_id",
+            "require_lockdown_browser_for_results",
+            "question_count",
+        ]);
+        canvas_db::quiz_versions::after_save_leading(pool, Some(&before), *quiz_id, now, &lead).await?;
         canvas_db::assignments_store::touch_course(pool, *course_id, now).await?;
     }
     Ok(())
@@ -243,6 +336,8 @@ pub(super) async fn apply(pool: &canvas_db::PgPool, plan: &Plan, now: NaiveDateT
         Plan::Quiz {
             course_id,
             quiz_id,
+            question_count,
+            unpublished_count,
             other_changed,
             title,
             description,
@@ -266,23 +361,43 @@ pub(super) async fn apply(pool: &canvas_db::PgPool, plan: &Plan, now: NaiveDateT
                         lock_at: *lock_at,
                         points_possible: *points_possible,
                         assignment_group_id: *assignment_group_id,
-                        question_count: 0,
+                        question_count: *question_count,
                         now,
                     },
                 )
                 .await?;
                 // `update_assignment`'s `set_unpublished_question_count` runs before the version
-                sdb::set_unpublished_question_count(pool, *quiz_id, 0).await?;
-                canvas_db::quiz_versions::after_save(pool, Some(&before), *quiz_id, now).await?;
+                sdb::set_unpublished_question_count(pool, *quiz_id, *unpublished_count).await?;
+                // update_submittable assigns these attributes on a fresh quiz instance.
+                let lead = [
+                    "assignment_id",
+                    "title",
+                    "description",
+                    "due_at",
+                    "unlock_at",
+                    "lock_at",
+                    "points_possible",
+                    "assignment_group_id",
+                    "workflow_state",
+                ];
+                canvas_db::quiz_versions::after_save_leading(pool, Some(&before), *quiz_id, now, &lead).await?;
                 canvas_db::assignments_store::touch_course(pool, *course_id, now).await?;
             }
         }
         Plan::Topic { topic_id, title, message, edited, stream } => {
             sdb::update_topic_from_assignment(pool, *topic_id, title, message.as_deref(), *edited, now).await?;
             if let Some((ctx, recips)) = stream {
-                topic_stream::upsert_topic_stream_item(pool, ctx, *topic_id, recips, now)
-                    .await
-                    .map_err(crate::api::Fallback::after_write)?;
+                topic_stream::upsert_topic_stream_item_as(
+                    pool,
+                    ctx,
+                    *topic_id,
+                    recips,
+                    now,
+                    crate::routes::graphql::StreamTimes::Assignment,
+                    false,
+                )
+                .await
+                .map_err(Fallback::after_write)?;
             }
         }
     }

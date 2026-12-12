@@ -1407,12 +1407,8 @@ async fn update_assignment_inner(
             .is_some_and(|v| !matches!(v, Param::Null) && v.text() != Some(""))
     };
     let cmeta = store::course_write_meta(pool, course.id).await?;
-    if existing.has_sub_assignments
-        || has_non_null_param("reply_to_topic_due_at")
-        || has_non_null_param("required_replies_due_at")
-    {
-        return Err(Fallback("learning_object_dates update assignment checkpoints"));
-    }
+    // Only a DiscussionTopic asset invokes the checkpoint updater. A
+    // direct Assignment update ignores the two reply-specific due dates.
     let peer_review_flag =
         super::api_crud::course_feature_enabled(call, course.id, "peer_review_allocation_and_grading").await?;
     let allow_peer_review_param =
@@ -1461,7 +1457,8 @@ async fn update_assignment_inner(
     }
     // `update_parameters_valid?`'s `assignment_dates_valid?` (the keys
     // `object_update_params` permits); `render json: assignment.errors`
-    if let Some(errors) = super::invalid_assignment_dates(&call.params, &["due_at", "lock_at", "unlock_at"], &zone, now)? {
+    if let Some(errors) = super::invalid_assignment_dates(|k| call.params.value(k), &["due_at", "lock_at", "unlock_at"])
+    {
         return Ok((call.enc.render(StatusCode::BAD_REQUEST, errors), None, None));
     }
     let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
@@ -1726,6 +1723,7 @@ async fn update_assignment_inner(
     // `@overrides_affected > 0 || cached_due_dates_changed`
     let rails_slm = vis_changed || overrides_affected > 0 || new_due != existing.due_at;
     let inline_slm = needs_slm && call.ctx.app.test_mode && rails_slm;
+    let checkpoints = inline_slm && super::slm::checkpoints(call, course.id, &[asg_id]).await?;
     let deprioritize_nonactive = if inline_slm {
         perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?
@@ -1835,6 +1833,20 @@ async fn update_assignment_inner(
     .await
     .map_err(crate::api::Fallback::after_write)?;
 
+    if existing.has_sub_assignments {
+        super::checkpoints::sync_from_parent(
+            pool,
+            &existing,
+            &existing.workflow_state,
+            existing.grading_type.as_deref().unwrap_or("points"),
+            new_unlock,
+            new_lock,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
+
     let mut mc_changed: Vec<&'static str> = Vec::new();
     if new_due != existing.due_at {
         mc_changed.push("due_at");
@@ -1899,7 +1911,7 @@ async fn update_assignment_inner(
                 assignment_ids: &[asg_id],
                 update_grades: true,
                 deprioritize_nonactive,
-                checkpoints: false,
+                checkpoints,
                 executing_user: me,
                 late_policy: true,
             },
