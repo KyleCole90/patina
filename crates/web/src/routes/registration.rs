@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::accounts::settings_data::TIME_ZONES;
 use super::auth::crypto::{canvas_slug, friendly_token, random_hex, scrypt_encrypt};
-use super::auth::session_cookie::{SessionHash, fresh_csrf_cookie};
+use super::auth::session_cookie::{SessionHash, SessionVal, fresh_csrf_cookie};
 use super::ported;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
@@ -166,7 +166,6 @@ async fn confirm_get_page(req: Req, nonce: String, headers: HeaderMap) -> Result
 /// @user`: confirm the channel, touch the user, and redirect back with a
 /// flash (`redirect_back_or_default(user_profile_url(@current_user))`).
 async fn confirm_own_channel(req: &Req, nonce: &str, headers: &HeaderMap) -> Result<Response, Fallback> {
-    use super::auth::session_cookie::SessionVal;
     let pool = req.ctx.app.db.default_pool();
     let login = req.ctx.login.as_ref().expect("called only with a login");
     let Some(cc) = db::channel_by_code(pool, nonce).await? else {
@@ -449,8 +448,11 @@ async fn confirm_register(
         h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
         return Ok(res);
     }
-    if !accepts_json || call.params.get("register").is_none() {
-        return Err(Fallback("confirm POST without register or JSON"));
+    if call.params.get("register").is_none() {
+        return Err(Fallback("confirm POST without register"));
+    }
+    if !accepts_json && channel_fails(&call.ctx, &nonce).await? {
+        return Err(Fallback("confirm HTML failure page"));
     }
     let pool = call.ctx.app.db.default_pool();
     let p = load_pending(&call.ctx, &nonce, &call.params, call.ctx.login.is_some()).await?;
@@ -498,6 +500,9 @@ async fn confirm_register(
         }
     }
     if !user_errors.is_empty() || !ps_errors.is_empty() {
+        if !accepts_json {
+            return Err(Fallback("confirm HTML errors page"));
+        }
         let mut res = call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
             json!({ "errors": { "user": user_errors, "pseudonym": ps_errors } }),
@@ -538,6 +543,17 @@ async fn confirm_register(
         return Err(Fallback("confirm confirmation_redirect"));
     }
     let key = &call.ctx.app.cookie_key;
+    let now_ts = call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
+    // the HTML answer's `redirect_back_or_default(dashboard_url)`
+    let return_to = match sess.get("return_to") {
+        None | Some(SessionVal::Nil) => None,
+        Some(v) => match v.as_str() {
+            Some(url) => Some(url),
+            None if accepts_json => None,
+            None => return Err(Fallback("confirm with non-string return_to")),
+        },
+    };
     let salt = friendly_token(20);
     let persistence = random_hex(64);
     let remote_ip = crate::remote_ip::remote_ip(&headers, peer).map(|ip| ip.to_string());
@@ -588,15 +604,21 @@ async fn confirm_register(
             .map_err(Fallback::after_write)?;
     }
 
-    // `redirect_with_success_flash`, JSON format
-    let url = format!("{}/", call.origin);
-    let mut res = call.json(json!({ "url": url }));
     // `reset_session_saving_keys(:return_to)`, then the `PseudonymSession` login
-    let now_ts = call.ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
     sess.reset_saving_keys(&["return_to"]);
     sess.set_str("pseudonym_credentials", &persistence);
     sess.set_i64("pseudonym_credentials_id", pseudonym_id);
+    // `redirect_with_success_flash`
+    let url = format!("{}/", call.origin);
+    let mut res = if accepts_json {
+        call.json(json!({ "url": url }))
+    } else {
+        sess.delete("return_to");
+        sess.flash_set("notice", "Registration confirmed!");
+        let dest = return_to.map_or(url, |r| crate::redirect::location(&call.origin, &r));
+        let res = super::modules::redirect_302(&dest, true).map_err(Fallback::after_write)?;
+        frame_ancestors(&call.ctx, res)
+    };
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
     res.headers_mut().append(header::SET_COOKIE, fresh_csrf_cookie().1);
     Ok(res)

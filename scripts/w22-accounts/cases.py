@@ -332,6 +332,12 @@ def register(s):
         Case("register other login", f"/register/{s['reg_c3']}", method="POST",
              form=dict(ok, **{"pseudonym[unique_id]": "threelogin"}), accept=j, write=True,
              headers={"X-Canvas-Test-Forgery": "0", "X-Requested-With": "XMLHttpRequest"}),
+        # `store_location` on a logged-out page leaves `session[:return_to]`
+        Case("register html return_to", f"/register/{s['reg_c1']}", method="POST", form=ok, accept=j, write=True,
+             headers={"X-Canvas-Test-Forgery": "0", "x-w22-session-from": "/profile/settings"}),
+        Case("register html errors", f"/register/{s['reg_c1']}", method="POST",
+             form=dict(ok, **{"pseudonym[password]": "x"}), accept=j, write=True,
+             headers={"X-Canvas-Test-Forgery": "0"}),
         # the form's XHR; without it Rails reads jQuery's Accept as HTML
         Case("register xhr", f"/register/{s['reg_c1']}", method="POST", form=ok, accept=j, write=True,
              headers={"X-Canvas-Test-Forgery": "0", "X-Requested-With": "XMLHttpRequest"}),
