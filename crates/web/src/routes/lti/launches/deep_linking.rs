@@ -164,7 +164,7 @@ pub(super) async fn resource_selection_login(
             }
         },
     };
-    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, tool, settings).await?;
+    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, tool, settings, super::eula::LaunchUrl::Placement(Some(placement))).await?;
     let services = super::resource_link::service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
     let vars = super::variables::Vars13::user(me);
     let custom = custom_claim(settings, Some(placement), &vars)?;

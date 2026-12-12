@@ -264,7 +264,13 @@ pub(super) async fn context_login(
     let pool = req.ctx.app.db.default_pool();
     let login = req.ctx.login.as_ref().ok_or(Fallback("lti 1.3 launch without a user"))?;
     let user_id = login.user.id;
-    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, tool, settings).await?;
+    // a content tag launch posts to `login_or_launch_url(preferred_launch_url:
+    // @resource_url)`; the others to the adapter's `launch_url`
+    let launch = match spec.tag_id {
+        Some(_) => super::eula::LaunchUrl::Preferred(&spec.target_link_uri),
+        None => super::eula::LaunchUrl::Placement(spec.placement),
+    };
+    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, tool, settings, launch).await?;
     // AGS, NRPS and PNS claims follow the key's scopes
     let services = service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
     let vars = {

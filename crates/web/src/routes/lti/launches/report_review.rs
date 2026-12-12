@@ -200,7 +200,7 @@ async fn processor_launch(req: Req, raw_ap: String, raw_report: Option<String>) 
     } else {
         None
     };
-    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, &tool, &settings).await?;
+    let super::eula::LoginKey { dk_id, login_url, iss } = super::eula::login_key(pool, &tool, &settings, super::eula::LaunchUrl::Placement(None)).await?;
     let services = super::resource_link::service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
     let target_link_uri = if report.is_some() {
         match report_settings.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {

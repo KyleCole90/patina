@@ -175,4 +175,24 @@ def unv_cases(s):
     return out
 
 
-SETS = {"unv": unv_cases, "inv": inv_cases, "misc": misc_cases, "authorize": authorize_cases, "content": content_cases, "show13": show13_cases, "item13": item13_cases, "acct13": acct13_cases}
+def nooidc_cases(s):
+    """Run with SEED_EXTRA=nooidc.rb: a 1.3 key without an
+    oidc_initiation_url posts its login form to the tool's launch_url."""
+    c, t = s["course"], s["notool"]
+    show = f"/courses/{c}/external_tools/{t}"
+    return [
+        Case("nooidc assignment student", f"/courses/{c}/assignments/{s['noasg']}", "s1", accept=HTML, write=True),
+        Case("nooidc assignment teacher", f"/courses/{c}/assignments/{s['noasg']}", "teacher", accept=HTML, write=True),
+        Case("nooidc module item", f"/courses/{c}/modules/items/{s['noitem']}", "s1", accept=HTML, write=True),
+        Case("nooidc show", show, "teacher", accept=HTML, write=True),
+        Case("nooidc show course_navigation", f"{show}?placement=course_navigation", "teacher", accept=HTML, write=True),
+        Case("nooidc show link_selection", f"{show}?placement=link_selection", "teacher", accept=HTML, write=True),
+        Case("nooidc rs link_selection", f"{show}/resource_selection?placement=link_selection", "teacher", accept=HTML, write=True),
+        Case("nooidc rs editor deep link", f"{show}/resource_selection?placement=editor_button", "teacher", accept=HTML, write=True),
+        Case("nooidc show launch_url param", f"{show}?launch_url=https%3A%2F%2Fnooidc.example.com%2Fdeep", "s1", accept=HTML, write=True),
+        Case("nooidc retrieve", f"/courses/{c}/external_tools/retrieve?url=https%3A%2F%2Fnooidc.example.com%2Fr", "s1", accept=HTML, write=True),
+        Case("nooidc outsider", f"/courses/{c}/assignments/{s['noasg']}", "outsider", accept=HTML, write=True),
+    ]
+
+
+SETS = {"nooidc": nooidc_cases, "unv": unv_cases, "inv": inv_cases, "misc": misc_cases, "authorize": authorize_cases, "content": content_cases, "show13": show13_cases, "item13": item13_cases, "acct13": acct13_cases}

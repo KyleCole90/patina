@@ -61,7 +61,21 @@ pub(super) struct LoginKey {
     pub iss: String,
 }
 
-pub(super) async fn login_key(pool: &canvas_db::PgPool, tool: &ExternalToolRow, settings: &Map<String, Value>) -> Result<LoginKey, Fallback> {
+/// What a 1.3 launch posts to when its key has no `oidc_initiation_url`.
+pub(super) enum LaunchUrl<'a> {
+    /// the adapter's `launch_url`: `opts[:resource_type]` (nil for EULA and
+    /// asset processor launches)
+    Placement(Option<&'a str>),
+    /// `preferred_launch_url:`, as a content tag launch passes
+    Preferred(&'a str),
+}
+
+pub(super) async fn login_key(
+    pool: &canvas_db::PgPool,
+    tool: &ExternalToolRow,
+    settings: &Map<String, Value>,
+    launch: LaunchUrl<'_>,
+) -> Result<LoginKey, Fallback> {
     let dk_id = tool.developer_key_id.ok_or(Fallback("lti 1.3 tool without a developer key"))?;
     let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("lti 1.3 tool's developer key"))?;
     // `settings.dig("oidc_initiation_urls", region)`: the region is unset
@@ -69,10 +83,33 @@ pub(super) async fn login_key(pool: &canvas_db::PgPool, tool: &ExternalToolRow, 
     if settings.get("oidc_initiation_urls").is_some_and(|v| !v.is_object()) {
         return Err(Fallback("lti 1.3 launch non-hash oidc_initiation_urls"));
     }
-    // `lti_1_3_login_url`; without one Rails posts to the tool's `launch_url`
-    let login_url = dk.oidc_initiation_url.ok_or(Fallback("lti 1.3 key without an oidc_initiation_url"))?;
+    // `login_or_launch_url`: `lti_1_3_login_url`, else the tool's `launch_url`
+    let login_url = match dk.oidc_initiation_url {
+        Some(u) => u,
+        None => match launch {
+            LaunchUrl::Preferred(u) => u.to_string(),
+            LaunchUrl::Placement(resource_type) => launch_url_13(tool, settings, resource_type)?,
+        },
+    };
     let iss = crate::security_yml::lti_iss().ok_or(Fallback("lti 1.3 launch no lti_iss"))?.to_string();
     Ok(LoginKey { dk_id, login_url, iss })
+}
+
+/// `ContextExternalTool#launch_url(extension_type:)` for a 1.3 tool
+/// (no environment overrides): the placement's `target_link_uri`, else its
+/// `url`, else the tool's `url`. With no placement, the top-level settings.
+fn launch_url_13(tool: &ExternalToolRow, settings: &Map<String, Value>, resource_type: Option<&str>) -> Result<String, Fallback> {
+    let truthy = |v: Option<&Value>| v.filter(|v| !v.is_null() && **v != Value::Bool(false)).cloned();
+    let picked = match resource_type {
+        None => truthy(settings.get("target_link_uri")).or_else(|| truthy(settings.get("url"))),
+        // `extension_setting(type, :target_link_uri)` defaults to `url`
+        Some(t) => truthy(Some(&crate::routes::lti::settings::extension_setting_prop(tool, settings, t, "target_link_uri"))),
+    };
+    match picked {
+        Some(Value::String(u)) => Ok(u),
+        Some(_) => Err(Fallback("lti 1.3 launch non-string launch url")),
+        None => tool.url.clone().ok_or(Fallback("lti 1.3 launch without a login or launch url")),
+    }
 }
 
 /// `Lti::SubstitutionsHelper#all_roles("lti1_3")`.
@@ -214,7 +251,7 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
         return Err(Fallback("eula_launch tool outside the launch context"));
     }
     let settings = parse_settings(tool.settings.as_deref())?;
-    let LoginKey { dk_id, login_url, iss } = login_key(pool, &tool, &settings).await?;
+    let LoginKey { dk_id, login_url, iss } = login_key(pool, &tool, &settings, LaunchUrl::Placement(None)).await?;
     let eula = settings
         .get("message_settings")
         .and_then(Value::as_array)
