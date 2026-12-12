@@ -758,7 +758,6 @@ async fn canvas_create_action(
                 &parts,
                 &params,
                 root_row.as_ref(),
-                &canvas_aac,
                 &mut sess,
                 cookie_key,
                 now_ts,
@@ -785,7 +784,6 @@ async fn canvas_create_action(
             &parts,
             &params,
             root_row.as_ref(),
-            &canvas_aac,
             &mut sess,
             cookie_key,
             now_ts,
@@ -806,7 +804,6 @@ async fn canvas_create_action(
             &parts,
             &params,
             root_row.as_ref(),
-            &canvas_aac,
             &mut sess,
             cookie_key,
             now_ts,
@@ -852,13 +849,6 @@ async fn canvas_create_action(
         );
         if !pw_ok && has_ldap && ps.authentication_provider_id.is_none() {
             return Err(Fallback("LDAP fallback login"));
-        }
-        if !pw_ok
-            && !is_json
-            && !login_pages::can_render_login_error(&ctx, &parts, root_row.as_ref(), &canvas_aac)
-                .await?
-        {
-            return Err(Fallback("HTML login error page"));
         }
         let acct_for_ps = root_row.as_ref();
         login_error = audit_login_registry(pool, ctx.app.test_mode, ps, acct_for_ps, pw_ok, now).await;
@@ -938,7 +928,6 @@ async fn canvas_create_action(
             &parts,
             &params,
             root_row.as_ref(),
-            &canvas_aac,
             &mut sess,
             cookie_key,
             now_ts,
@@ -976,28 +965,26 @@ async fn canvas_create_action(
                 &parts,
                 &params,
                 root_row.as_ref(),
-                &canvas_aac,
                 &mut sess,
                 cookie_key,
                 now_ts,
                 is_json,
                 &msg,
             )
-            .await;
+            .await.map_err(Fallback::after_write);
         }
         return unsuccessful_login(
             &ctx,
             &parts,
             &params,
             root_row.as_ref(),
-            &canvas_aac,
             &mut sess,
             cookie_key,
             now_ts,
             is_json,
             "Please verify your username or password and try again.",
         )
-        .await;
+        .await.map_err(Fallback::after_write);
     };
 
     // 6. Check user availability (deleted user refused!)
@@ -1010,7 +997,6 @@ async fn canvas_create_action(
             &parts,
             &params,
             root_row.as_ref(),
-            &canvas_aac,
             &mut sess,
             cookie_key,
             now_ts,
@@ -1025,7 +1011,6 @@ async fn canvas_create_action(
             &parts,
             &params,
             root_row.as_ref(),
-            &canvas_aac,
             &mut sess,
             cookie_key,
             now_ts,
@@ -1528,7 +1513,6 @@ async fn unsuccessful_login(
     parts: &axum::http::request::Parts,
     params: &Params,
     root_row: Option<&AuthAccountRow>,
-    canvas_ap: &db::AuthProviderRow,
     sess: &mut SessionHash,
     cookie_key: &canvas_core::cookie::CookieKey,
     now_ts: i64,
@@ -1540,8 +1524,9 @@ async fn unsuccessful_login(
             .render(StatusCode::BAD_REQUEST, json!({ "errors": [message] }));
         Ok(res)
     } else {
+        let root = root_row.ok_or(Fallback::NOT_FOUND)?;
         login_pages::render_login_error(
-            ctx, parts, params, root_row, canvas_ap, sess, cookie_key, now_ts, message,
+            ctx, parts, params, root, sess.to_set_cookie(cookie_key, now_ts), message,
         )
         .await
     }
@@ -1835,76 +1820,50 @@ async fn logout_landing_action(
 /// `render_rescue_action` writes `session[:last_error_id]` (nil, as no
 /// `ErrorReport` is kept for a 404) and renders `shared/errors/404_message`.
 pub(super) async fn not_found_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
-    // `send_broken_content!` notifies a context's admins when the referer is
-    // one of its assets linking here; other referers find no record
-    if let Some(referer) = header_str(&parts.headers, "referer") {
+    let mut req = crate::page::Req::from_parts(ctx, parts);
+    req.ctx.localized = true;
+    // Only a referer from a context asset can trigger send_broken_content!.
+    // Keep serving the login form and other non-context referers locally.
+    let mut headers = parts.headers.clone();
+    if let Some(referer) = header_str(&headers, "referer") {
         let path = referer.split_once("://").map_or(referer, |(_, rest)| {
             rest.find('/').map_or("", |i| &rest[i..])
         });
-        if ["/courses/", "/groups/", "/users/", "/accounts/", "/api/"]
+        if !["/courses/", "/groups/", "/users/", "/accounts/", "/api/"]
             .iter()
             .any(|p| path.starts_with(p))
         {
-            return Err(Fallback("404 page with a context referer"));
+            headers.remove(header::REFERER);
         }
     }
-    if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("404 page with session state"));
+    crate::page::error_pages::not_found_page(&req, &headers, None).await
+}
+
+/// Both login forms and logout confirmation explicitly render an HTML
+/// template. Rails also tries HTML for a wildcard anywhere in the list.
+pub(super) fn accepts_html(parts: &axum::http::request::Parts) -> bool {
+    let accept = header_str(&parts.headers, "accept").unwrap_or_default();
+    !parts.uri.path().ends_with(".json")
+        && (accept.is_empty() || accept.contains("text/html") || accept.contains("*/*"))
+}
+
+/// The shared page renderer sets the HTML cache buster. Rails skips it
+/// for XHR, leaving Rack::ETag to set Cache-Control.
+pub(super) fn login_page_cache(headers: &HeaderMap, mut res: Response) -> Response {
+    if crate::page::error_pages::is_xhr(headers) {
+        res.headers_mut().remove(header::CACHE_CONTROL);
+        res.headers_mut().remove(header::PRAGMA);
+        res
+    } else {
+        super::login_redirect::no_cache(res)
     }
-    // `render_rescue_action`: xhr and text requests get JSON; anything else
-    // the HTML page, after `js_env` saw the request's own format
-    let accept = header_str(&parts.headers, "accept").unwrap_or("*/*");
-    let ext = parts.uri.path().rsplit('/').next().and_then(|seg| seg.rsplit_once('.')).map(|(_, e)| e);
-    if header_str(&parts.headers, "x-requested-with").is_some() || accept.starts_with("text/plain") || ext == Some("txt") {
-        return Err(Fallback("404 page xhr or text format"));
-    }
-    let html_format = ext.is_none() && (accept.contains("text/html") || accept.starts_with("*/*"));
-    let key = &ctx.app.cookie_key;
-    let now_ts = ctx.clock.now().timestamp();
-    let mut sess = match ctx.session {
-        Some(_) => SessionHash::from_headers_with_expiry(key, &parts.headers, now_ts, ctx.session_expire_after),
-        None => SessionHash::default(),
-    };
+}
+
+pub(super) async fn missing_login_template(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
     let mut req = crate::page::Req::from_parts(ctx, parts);
     req.ctx.localized = true;
-    let shell = if req.ctx.login.is_some() {
-        crate::page::Shell::load(&req).await?
-    } else {
-        crate::page::Shell::load_anonymous(&req).await?
-    };
-    let l = shell.locale.as_str();
-    // `/login/:id(.:format)` or a non-HTML Accept: the request isn't HTML
-    // until `render_rescue_action` sets it, so its `js_env` call does nothing
-    let mut env = Map::new();
-    if html_format {
-        env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
-    }
-    let nf_title = crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]);
-    let nf_h1 = crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
-    let page = crate::page::Page {
-        title: Some(nf_title),
-        js_bundles: vec!["not_found_index"],
-        css_bundles: vec!["not_found_index"],
-        env,
-        js_env_from_view: !html_format,
-        skip_translation_preload: html_format,
-        content: format!("<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{nf_h1}</h1>\n</div>\n</div>\n"),
-        ..Default::default()
-    };
-    let mut res = crate::page::render(&req, &shell, page).await?;
-    *res.status_mut() = StatusCode::NOT_FOUND;
-    // the layout rendered the flash; `last_error_id` is nil, which
-    // `session[]=` doesn't store
-    sess.delete("flash");
-    let key = &req.ctx.app.cookie_key;
-    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
-    // the rescue renders on a fresh response: `no-cache`, no `Pragma`
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-cache"),
-    );
-    res.headers_mut().remove(header::PRAGMA);
-    Ok(res)
+    req.html_format = false;
+    crate::page::error_pages::render_missing_template_at(&mut req, &parts.headers, Default::default()).await
 }
 
 /// `login#logout_landing` for a logged-in user: `render :logout_confirm`.
@@ -1914,9 +1873,8 @@ async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Ou
         return Err(Fallback("logout_confirm with session state"));
     }
     let had_flash = ctx.session.as_ref().is_some_and(|s| s.flash.is_some());
-    let accept = header_str(&parts.headers, "accept").unwrap_or("*/*");
-    if !(accept.contains("text/html") || accept.starts_with("*/*")) {
-        return Err(Fallback("logout_confirm non-HTML format"));
+    if !accepts_html(parts) {
+        return missing_login_template(ctx, parts).await;
     }
     let mut req = crate::page::Req::from_parts(ctx, parts);
     req.ctx.localized = true;
@@ -1924,7 +1882,7 @@ async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Ou
     let l = shell.locale.as_str();
     let esc = crate::page::nav::esc;
     let a = crate::page::assets::get().map_err(Fallback)?;
-    let logo = a.url_for("images/login/canvas-logo.svg").ok_or(Fallback("asset login logo"))?;
+    let logo = a.path_to_asset("images/login/canvas-logo.svg");
     let csrf_input = if req.ctx.csrf.protect {
         let token = crate::session::masked_csrf_token(&req.ctx.csrf.token);
         format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, esc(&token))
@@ -1993,7 +1951,7 @@ async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Ou
         sess.delete("flash");
         res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
     }
-    Ok(res)
+    Ok(login_page_cache(&parts.headers, res))
 }
 
 // ============================================================================

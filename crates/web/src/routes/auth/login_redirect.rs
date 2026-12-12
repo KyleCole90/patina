@@ -163,9 +163,6 @@ fn login_redirect(req: &Req, cookie: Option<&str>, warning: bool) -> Result<Resp
     if ms_office(req.user_agent.as_deref()) {
         return Ok(ms_office_page(&req.ctx));
     }
-    if req.params.get("canvas_login").is_some() || req.params.get("authentication_provider").is_some() {
-        return Err(Fallback("login redirect params"));
-    }
     let key = &req.ctx.app.cookie_key;
     if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
         return Err(Fallback("login redirect with session state"));
@@ -180,13 +177,29 @@ fn login_redirect(req: &Req, cookie: Option<&str>, warning: bool) -> Result<Resp
         _ => SessionHash::default(),
     };
     let origin = req.base_url();
-    let return_to = clean_return_to(&req.fullpath, &origin).ok_or(Fallback("login redirect return_to"))?;
-    sess.set_str("return_to", &return_to);
+    if let Some(return_to) = clean_return_to(&req.fullpath, &origin) {
+        sess.set_str("return_to", &return_to);
+    } else {
+        sess.delete("return_to");
+    }
     // `redirect_to` keeps the incoming flash
     if warning && req.path != "/" {
         sess.flash_keep_set("warning", "You must be logged in to access this page");
     }
-    let mut res = crate::redirect::found(&format!("{origin}/login"));
+    // Both filters permit authentication_provider. Only require_user
+    // forwards canvas_login. Rails sorts the permitted query by key.
+    let mut location = format!("{origin}/login");
+    let mut separator = '?';
+    for name in ["authentication_provider", "canvas_login"] {
+        if name == "canvas_login" && !warning {
+            continue;
+        }
+        if let Some(value) = req.params.value(name).and_then(crate::api::Param::text) {
+            location.push_str(&format!("{separator}{name}={}", crate::api::params::cgi_escape(value)));
+            separator = '&';
+        }
+    }
+    let mut res = crate::redirect::found(&location);
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
     res.extensions_mut().insert(page::FlashSwept);
     Ok(res)
