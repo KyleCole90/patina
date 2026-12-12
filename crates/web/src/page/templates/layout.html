@@ -7,7 +7,9 @@
 {%- if meta_description %}
   <meta name="description" content="{{ meta_description }}">
 {%- endif %}
+{%- if not allow_robot_indexing %}
   <meta name="robots" content="noindex,nofollow" />
+{%- endif %}
 {%- if meta_tags %}
   {{ meta_tags }}
 {%- endif %}
@@ -48,6 +50,9 @@
 </script>
 {%- endif %}
   {{ prefetches }}
+{%- if include_recaptcha %}
+  <script src="https://www.google.com/recaptcha/api.js?render=explicit&hl={{ locale }}" async></script>
+{%- endif %}
 </head>
 
 <body class="{{ body_class }}">

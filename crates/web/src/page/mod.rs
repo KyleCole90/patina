@@ -104,6 +104,10 @@ pub struct Page {
     pub header_title: Option<String>,
     /// `provide :meta_description` (`<meta name="description">` in `_head`).
     pub meta_description: Option<String>,
+    /// `@allow_robot_indexing` omits the default noindex tag in `_head`.
+    pub allow_robot_indexing: bool,
+    /// `@include_recaptcha` loads the localized registration script.
+    pub include_recaptcha: bool,
     /// `add_meta_tag`'s tags, HTML (`include_custom_meta_tags` in `_head`).
     pub meta_tags: String,
     /// The action's `js_bundle` calls, in order.
@@ -183,6 +187,8 @@ pub struct Page {
     pub collapse_course_menu: bool,
     /// `flash.now[key] = message`: shown in `ENV.notices` for this response only.
     pub flash_now: Vec<(&'static str, String)>,
+    /// Structured flash contents (including HTML and timeout) prepared by the controller.
+    pub notices: Option<Vec<Value>>,
     /// `flash[key] = nil`: keys of the session's flash this response doesn't show.
     pub flash_cleared: Vec<&'static str>,
     /// The action is one of `show_immersive_reader?`'s pages (`assignments#show`,

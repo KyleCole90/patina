@@ -301,7 +301,7 @@ async fn rce_auto_save_max_age_ms(pool: &canvas_db::PgPool) -> Result<i64, Fallb
     })
 }
 
-fn defer_js_bundle(setting: &str, bundle: &str) -> bool {
+pub(crate) fn defer_js_bundle(setting: &str, bundle: &str) -> bool {
     if setting.is_empty() {
         return false;
     }
@@ -522,7 +522,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 js_env.insert("badge_counts".into(), json!({ "submissions": badge }));
             }
         }
-        let mut notices = flash_notices(req, &page.flash_now, &page.flash_cleared);
+        let mut notices = page.notices.take().map(Value::Array)
+            .unwrap_or_else(|| flash_notices(req, &page.flash_now, &page.flash_cleared));
         // `flash_notices`: `browser_supported?` first
         if !browser_supported(req) && req.params.get("embedded").is_none() && !req.ctx.unsupported_browser_dismissed {
             if let Value::Array(n) = &mut notices {
@@ -873,6 +874,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                     .then(|| canvas_core::csrf::mask(&req.ctx.csrf.token, random_pad())),
                 microfrontend_overrides,
                 meta_description => page.meta_description,
+                allow_robot_indexing => page.allow_robot_indexing,
+                include_recaptcha => page.include_recaptcha,
                 meta_tags => Tpl::from_safe_string(page.meta_tags),
                 theme_color => shell.brand.as_ref().and_then(|b| b.value("ic-brand-global-nav-bgd")).unwrap_or("#334451"),
                 head_js_env => !page.js_env_from_view && !js_env_off,
@@ -1113,7 +1116,7 @@ fn flash_notices(req: &Req, flash_now: &[(&'static str, String)], cleared: &[&'s
 
 /// `to_json` as ActiveSupport writes it into a page: `<`, `>`, `&`, and the
 /// JS line separators escaped.
-fn json_for_html(v: &Value) -> String {
+pub(crate) fn json_for_html(v: &Value) -> String {
     let raw = v.to_string();
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
