@@ -45,17 +45,48 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// `AdaChatPopupController#show`: `not_found` unless the root account has
-/// `ada_chatbot`.
+/// `ada_chatbot`, else `show.html.erb` without a layout, never framed. A
+/// JSON request finds no template there.
 async fn ada_chat_popup(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, |call| async move {
-        if call.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
+    let json = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.starts_with("application/json"));
+    if json {
+        return api::serve(app, req, |call| async move {
+            if call.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
+                // the login redirect of a page action, not the API's 401
+                return Err(Fallback("ada_chat_popup JSON logged out"));
+            }
+            let root = ContextRef::Account(call.ctx.domain_root_account.id);
+            if enabled(&call.ctx, root, "ada_chatbot").await? {
+                return Err(Fallback("ada_chat_popup JSON with ada_chatbot on"));
+            }
+            Err(Fallback::NOT_FOUND)
+        })
+        .await;
+    }
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    crate::page::serve(app, req, move |r| async move {
+        if r.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
             return Err(Fallback::LOGIN_REQUIRED);
         }
-        let root = ContextRef::Account(call.ctx.domain_root_account.id);
-        if enabled(&call.ctx, root, "ada_chatbot").await? {
-            return Err(Fallback("ada_chat_popup with ada_chatbot on"));
+        let root = ContextRef::Account(r.ctx.domain_root_account.id);
+        if !enabled(&r.ctx, root, "ada_chatbot").await? {
+            return Err(Fallback::NOT_FOUND);
         }
-        Err(Fallback::NOT_FOUND)
+        let mut res = axum::response::IntoResponse::into_response(axum::response::Html(include_str!(
+            "../../templates/gated/ada_chat_popup.html"
+        )));
+        let h = res.headers_mut();
+        h.insert("x-frame-options", axum::http::HeaderValue::from_static("DENY"));
+        // `after_action :cache_buster`, which skips an XHR
+        if !xhr {
+            h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+            h.insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        }
+        Ok(res)
     })
     .await
 }
@@ -73,7 +104,17 @@ async fn study_assist(State(app): State<AppState>, Path(raw): Path<String>, req:
         };
         english_context(&call, &course).await?;
         if enabled(&call.ctx, ContextRef::Course(course.id), "study_assist").await? {
-            return Err(Fallback("study_assist with the flag on"));
+            // `require_student_access`, then `require_cedar_enabled`:
+            // `CedarClient.enabled?` is false
+            let e = match crate::routes::polls_ai::Env::new(&call).await? {
+                Ok(e) => e,
+                Err(err) => return Ok(call.error(err)),
+            };
+            if !e.course_grants(course.id, &["participate_as_student"]).await?[0] {
+                return Ok(call.error(ApiError::Unauthorized));
+            }
+            let body = json!({ "error": "Study tools are temporarily unavailable." });
+            return Ok(call.error(ApiError::Json(StatusCode::SERVICE_UNAVAILABLE, body)));
         }
         let body = json!({ "error": "Study tools aren't enabled for this course." });
         Ok(call.error(ApiError::Json(StatusCode::NOT_FOUND, body)))
@@ -111,9 +152,11 @@ async fn create_user_experience(State(app): State<AppState>, req: Request) -> Re
         match db::career_experience_first(pool, me, root).await? {
             None => db::career_experience_create(pool, me, root, now).await?,
             Some((id, state)) if state == "deleted" => {
-                // `undestroy`'s `save!` runs the uniqueness validation over active rows
+                // `undestroy`'s `save!` runs the uniqueness validation over
+                // active rows; the API rescues `RecordInvalid` with a 422
                 if db::career_experience_active(pool, me, root).await?.is_some() {
-                    return Err(Fallback("career user experience undestroy over an active one"));
+                    api::locale::english(&call.ctx, api::locale::Context::None).await?;
+                    return Ok(api::error::record_invalid(&call, &[("user_id", "has already been taken", "taken")]));
                 }
                 db::career_experience_set_state(pool, id, "active", now).await?;
             }

@@ -55,16 +55,17 @@ impl RawRequest {
         error_code: &str,
         context: Option<(&str, i64)>,
     ) -> Outcome {
-        let form = self
-            .parts
-            .headers
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_none_or(|t| t.starts_with("application/x-www-form-urlencoded"));
-        if !form && !self.body.is_empty() {
-            return Err(Fallback("BadRequest error report with a non-form body"));
-        }
-        let request_parameters = api::error_report::inspect_form(if form { &self.body } else { b"" });
+        let content_type = self.parts.headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+        // `request.request_parameters`: Rack reads a body with no type as a form
+        let request_parameters = match content_type {
+            _ if self.body.is_empty() => api::error_report::inspect_form(b""),
+            None => api::error_report::inspect_form(&self.body),
+            Some(t) if t.starts_with("multipart/") || t.starts_with("text/x-json") || t.starts_with("application/jsonrequest") => {
+                return Err(Fallback("BadRequest error report with a multipart body"));
+            }
+            // a type no params parser reads leaves them empty
+            Some(t) => api::error_report::inspect_body(Some(t), &self.body).unwrap_or_else(|| api::error_report::inspect_form(b"")),
+        };
         let path = api::error_report::route_path_parameters(&self.parts);
         let path: Vec<(&str, &str)> = path.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let get = |key: &str| path.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);

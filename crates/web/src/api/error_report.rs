@@ -216,7 +216,8 @@ pub fn inspect_json(body: &[u8]) -> String {
             Value::Number(n) if n.is_f64() => float(n.as_f64().unwrap_or_default()),
             Value::Number(n) => n.to_string(),
             Value::String(s) => ruby_str(s),
-            Value::Array(a) => format!("[{}]", a.iter().map(render).collect::<Vec<_>>().join(", ")),
+            // `NoNilParamEncoder` (`perform_deep_munge`) compacts every array
+            Value::Array(a) => format!("[{}]", a.iter().filter(|v| !v.is_null()).map(render).collect::<Vec<_>>().join(", ")),
             Value::Object(o) => {
                 let items: Vec<String> = o
                     .iter()
@@ -628,7 +629,7 @@ mod tests {
         assert_eq!(filter_query_string("?access_token=abc&x=1"), "?access_token=[FILTERED]&x=1");
         assert_eq!(
             inspect_json(br#"{"plannable_type":"bogus","plannable_id":1,"x":{"a":[true,null,1.5,100.0,1e20]},"password":"p"}"#),
-            r#"{"plannable_type" => "bogus", "plannable_id" => 1, "x" => {"a" => [true, nil, 1.5, 100.0, 1.0e+20]}, "password" => "[FILTERED]"}"#
+            r#"{"plannable_type" => "bogus", "plannable_id" => 1, "x" => {"a" => [true, 1.5, 100.0, 1.0e+20]}, "password" => "[FILTERED]"}"#
         );
         assert_eq!(inspect_json(b"[1]"), r#"{"_json" => [1]}"#);
         assert_eq!(inspect_json(b"{}"), "{}");
