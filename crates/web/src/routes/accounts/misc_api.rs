@@ -17,8 +17,8 @@ type Outcome = Result<Response, Fallback>;
 /// `GET /api/v1/brand_variables`: skips `require_user`, and allows any origin.
 pub async fn brand_variables(State(app): State<AppState>, req: Request) -> Response {
     api::serve(app, req, |call| async move {
-        let root = call.ctx.domain_root_account.id;
-        let mut res = brand_json_redirect(&call, root).await?;
+        let account = crate::page::brand::viewer_account(&call.ctx).await?;
+        let mut res = brand_json_redirect(&call, account).await?;
         res.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
         Ok(res)
     })
@@ -35,8 +35,7 @@ pub async fn account_brand_variables(State(app): State<AppState>, Path(raw): Pat
             Ok(a) => a,
             Err(res) => return Ok(res),
         };
-        let root = if account.parent_account_id.is_none() { account.id } else { account.root_account_id };
-        brand_json_redirect(&call, root).await
+        brand_json_redirect(&call, account.id).await
     })
     .await
 }
@@ -51,7 +50,7 @@ pub async fn course_brand_variables(State(app): State<AppState>, Path(raw): Path
             Ok(c) => c,
             Err(res) => return Ok(res),
         };
-        brand_json_redirect(&call, course.root_account_id).await
+        brand_json_redirect(&call, course.account_id).await
     })
     .await
 }
@@ -72,11 +71,8 @@ pub(super) async fn active_course(call: &Call, raw: &str) -> Result<Result<canva
     }
 }
 
-/// `redirect_to active_brand_config_url("json")`. Every account below
-/// `root` shares `root`'s brand config: [`crate::page::brand::resolve`]
-/// refuses any other account with one. `Canvas::Cdn.config.host` is unset,
-/// so the path is relative to the request.
-async fn brand_json_redirect(call: &Call, root: i64) -> Outcome {
+/// `redirect_to active_brand_config_url("json")` for the selected account.
+async fn brand_json_redirect(call: &Call, account: i64) -> Outcome {
     let ctx = &call.ctx;
     let pool = ctx.app.db.default_pool();
     let env = Env {
@@ -94,17 +90,9 @@ async fn brand_json_redirect(call: &Call, root: i64) -> Outcome {
         },
         None => false,
     };
-    let session_brand = ctx.session.as_ref().and_then(|s| s.brand_config.clone());
-    let brand = crate::page::brand::resolve(pool, root, session_brand.as_ref().map(|m| m.as_deref()), high_contrast).await?;
-    if brand.is_none() && !high_contrast {
-        // `BrandConfig.k12_config if !brand_config && k12?`
-        let domain_root = Target::load(&env, ContextRef::Account(ctx.domain_root_account.id)).await?;
-        if let Some(t) = domain_root {
-            if env.feature_enabled(&t, "k12").await? {
-                return Err(Fallback("k12 brand config"));
-            }
-        }
-    }
+    let domain = Target::existing(&env, ContextRef::Account(ctx.domain_root_account.id)).await?;
+    let k12 = env.feature_enabled(&domain, "k12").await?;
+    let brand = crate::page::brand::resolve(ctx, account, crate::site_admin::id(ctx).await?, high_contrast, k12).await?.active;
     let a = crate::page::assets::get().map_err(Fallback)?;
     let path = match &brand {
         Some(b) => b.url("json", &a.default_brand_md5),

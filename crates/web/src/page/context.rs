@@ -36,7 +36,7 @@ pub struct CourseShell {
     env: ContextEnv,
     editor_buttons: Vec<serde_json::Value>,
     /// `ENV.top_navigation_tools`, under the root's `top_navigation_placement`.
-    top_nav_tools: Option<Vec<serde_json::Value>>,
+    top_nav_tools: Option<super::rce::TopNavigation>,
     hidden_tabs: Vec<TabId>,
     reorder_tabs: Option<Vec<Tab>>,
     k5_enabled: bool,
@@ -77,7 +77,7 @@ pub struct AccountShell {
     env: ContextEnv,
     editor_buttons: Vec<serde_json::Value>,
     /// `ENV.top_navigation_tools`, under the root's `top_navigation_placement`.
-    top_nav_tools: Option<Vec<serde_json::Value>>,
+    top_nav_tools: Option<super::rce::TopNavigation>,
 }
 
 impl CourseShell {
@@ -197,7 +197,7 @@ impl CourseShell {
             page.editor_buttons = self.editor_buttons;
         }
         if let Some(t) = self.top_nav_tools {
-            page.env.entry("top_navigation_tools").or_insert(serde_json::json!(t));
+            t.insert(&mut page.env);
         }
         page
     }
@@ -213,7 +213,7 @@ impl CourseShell {
             page.editor_buttons = self.editor_buttons;
         }
         if let Some(t) = self.top_nav_tools {
-            page.env.entry("top_navigation_tools").or_insert(serde_json::json!(t));
+            t.insert(&mut page.env);
         }
         page
     }
@@ -290,7 +290,6 @@ impl CourseShell {
         opts: LoadOpts,
     ) -> Result<CourseShell, Fallback> {
         let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, defer_badge } = opts;
-        super::layout::preflight_context(req, shell, false)?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -306,10 +305,6 @@ impl CourseShell {
         }
         let course_zone = course_time_zone(pool, shell, course.time_zone.as_deref(), course.root_account_id).await?;
         super::layout::preflight_zone(&course_zone)?;
-        let config_opt = tab_configuration_opt(course.tab_configuration.as_deref())?;
-        let config: Vec<(TabId, bool)> = config_opt.iter().map(|(id, h)| (id.clone(), h.unwrap_or(false))).collect();
-        let hidden_tabs: Vec<TabId> = config.iter().filter(|(_, h)| *h).map(|(id, _)| id.clone()).collect();
-
         let facts = load(
             pool,
             &Scope {
@@ -329,25 +324,16 @@ impl CourseShell {
         if horizon && !allow_horizon {
             return Err(Fallback("horizon or homeroom course"));
         }
-        for (c, f) in [(ctx, "smart_search"), (ctx, "youtube_migration"), (ctx, "canvas_k6_theme"), (root, "ams_root_account_integration"), (root, "allow_limited_access_for_students")] {
-            // `smart_search_available?` also needs `SmartSearch.bedrock_client`,
-            // and the YouTube Migration tab `has_studio_integration?`.
-            let pool = req.ctx.app.db.default_pool();
-            if flags.get(c, f).await?
-                && (f != "smart_search" || bedrock_client_present()?)
-                && (f != "youtube_migration" || canvas_db::courses_rows::any_studio_tool(pool).await?)
-            {
-                return Err(Fallback("course navigation flag"));
-            }
-        }
-        // Disabled account settings leave the ordinary course navigation
-        // intact. Resolve inherited values before testing the feature flag.
-        if Policy::new(&facts, &flags.policy, req.ctx.clock.now_naive())
-            .inherited_setting(AccountId(course.account_id), "horizon_account", false).0
-            && flags.get(account, "horizon_course_setting").await?
-        {
-            return Err(Fallback("horizon account"));
-        }
+        let k6_theme = flags.get(ctx, "canvas_k6_theme").await?;
+        let config_opt = if k6_theme && course.tab_configuration.is_none() {
+            nav::canvas_k6_tab_configuration()
+        } else {
+            tab_configuration_opt(course.tab_configuration.as_deref())?
+        };
+        let config: Vec<(TabId, bool)> = config_opt.iter().map(|(id, h)| (id.clone(), h.unwrap_or(false))).collect();
+        let hidden_tabs: Vec<TabId> = config.iter().filter(|(_, h)| *h).map(|(id, _)| id.clone()).collect();
+
+        let (horizon_account, _) = horizon_account(req, &facts, course.account_id).await?;
         let sa = ContextRef::Account(shell.site_admin);
         let a11y_checker = (flags.get(account, "a11y_checker").await?
             && flags.get(ctx, "a11y_checker_eap").await?)
@@ -362,11 +348,12 @@ impl CourseShell {
                 || (t.context_type == "Account" && account_chain.contains(&t.context_id))
         };
         names.extend(tool_permissions::<canvas_policy::facts::Course>(&shell.tools, "course_navigation", in_chain));
+        if shell.lists_top_navigation_tools() {
+            names.extend(["read_as_admin", "participate_as_student"]);
+            names.extend(tool_permissions::<canvas_policy::facts::Course>(&shell.tools, "top_navigation", in_chain));
+        }
         names.extend(shell.global_nav_rights::<canvas_policy::facts::Course>());
         let conference_lti = flags.get(ContextRef::Account(shell.site_admin), "conference_selection_lti_placement").await?;
-        if !borderless && db::unported_tab_sources_for(pool, "Course", id, &account_chain, conference_lti).await? {
-            return Err(Fallback("LTI 2 apps or plugin settings"));
-        }
         let c = &facts.courses[&CourseId(id)];
         let rights = flags.rights(&facts, c, me, &names, req.ctx.clock.now_naive()).await?;
         let can = |r: &str| rights[r];
@@ -384,14 +371,28 @@ impl CourseShell {
         };
         let analytics_2 = gate.analytics;
         let granted = |p: &str| canvas_policy::facts::Course::right(p).is_some_and(|r| rights[r]);
-        let mut tools = tool_tabs(&shell.tools, "course_navigation", gate, &shell.locale, false, granted, in_chain)?;
+        let mut tools = tool_tabs(&shell.tools, "course_navigation", gate.clone(), &shell.locale, false, granted, in_chain)?;
         if !borderless {
             tools.extend(lti2_tabs(pool, "Course", id, &account_chain, "course_navigation").await?);
         }
         relabel_item_banks(&mut tools, &shell.locale);
         let quiz_tools = quiz_lti_tabs(&shell.tools, &tools);
         let settings = &c.settings;
-        let content = db::course_content(pool, id).await?;
+        let mut content = db::course_content(pool, id).await?;
+        let ams = flags.get(ContextRef::Account(course.root_account_id), "ams_root_account_integration").await?
+            && flags.get(ctx, "ams_course_integration").await?;
+        // Context#active_record_types counts AMS as quiz content.
+        content.quizzes |= ams;
+        // WebConference.config(context:) also accepts an enabled LTI tool.
+        content.conference_lti = conference_lti && shell.tools.iter().any(|t| {
+            in_chain(t) && t.placements.iter().any(|p| p == "conference_selection")
+                && (t.lti_version == "1.1" || deployments.as_ref().is_none_or(|d| d.contains(&t.id)))
+        });
+        content.smart_search = flags.get(ctx, "smart_search").await? && bedrock_client_present()?;
+        content.youtube_migration = flags.get(ctx, "youtube_migration").await? && shell.tools.iter().any(|t| {
+            in_chain(t) && t.domain.as_deref() == Some("arc.instructure.com")
+                && (t.lti_version == "1.1" || deployments.as_ref().is_none_or(|d| d.contains(&t.id)))
+        });
         let cf = CourseFacts {
             id,
             config,
@@ -420,40 +421,44 @@ impl CourseShell {
         };
         let k5_homeroom = k5_enabled && course.homeroom_course;
         let k5_subject = k5_enabled && !course.homeroom_course;
-        let links: Vec<_> = if !borderless && flags.get(ContextRef::Account(course.root_account_id), "nav_menu_links").await? {
+        let links = if !k5_homeroom && flags.get(ContextRef::Account(course.root_account_id), "nav_menu_links").await? {
             canvas_db::courses_self_enroll::course_nav_menu_links(pool, id, &account_chain).await?
-                .into_iter().map(|(id, label, url, _)| Tab::menu_link(id, &label, url)).collect()
+                .into_iter().map(|(id, label, url, _)| nav::Tab::menu_link(id, &label, url)).collect()
         } else {
-            Vec::new()
+            vec![]
         };
         let mut tabs = if k5_homeroom {
             nav::elementary_homeroom_nav_tabs(&cf, &can)
         } else if k5_subject {
-            nav::elementary_course_nav_tabs(&cf, &can)
+            nav::elementary_course_nav_tabs_with_links(&cf, &can, links.clone())
         } else {
             nav::course_tabs_full(&cf, &can, horizon, false, false, links.clone())
         };
-        // `sortable_tabs` on the settings page (K-5 subject courses build
-        // their own from `course_subject_tabs`; homerooms have none)
+        // Reordering shows hidden tabs, including disabled links.
         let mut reorder_tabs = (!k5_enabled).then(|| nav::course_tabs_full(&cf, &can, horizon, false, true, links));
-        // NewQuizzesHelper.override_item_banks_tab replaces only an
-        // existing external tab with the translated Item Banks label.
-        if flags.get(ctx, "new_quizzes_native_experience").await? {
-            let label = crate::i18n::t(shell.locale.as_str(), "tabs.item_banks", "Item Banks", &[]);
-            for list in std::iter::once(&mut tabs).chain(reorder_tabs.iter_mut()) {
-                if let Some(tab) = list.iter_mut().find(|tab| tab.label == label) {
-                    tab.id = TabId::Builtin(23);
-                    tab.external = false;
-                    tab.href = format!("/courses/{id}/banks");
-                }
-            }
-        }
         if !quiz_tools.is_empty()
             && (!flags.get(sa, "new_quizzes_account_course_level_item_banks").await? || !flags.get(ctx, "quizzes_next").await?)
         {
             tabs.retain(|t| !matches!(t.id, TabId::Tool(i) if quiz_tools.contains(&i)));
             if let Some(r) = &mut reorder_tabs {
                 r.retain(|t| !matches!(t.id, TabId::Tool(i) if quiz_tools.contains(&i)));
+            }
+        }
+
+        let native = flags.get(ctx, "new_quizzes_native_experience").await?;
+        let banks = crate::i18n::t(&shell.locale, "tabs.item_banks", "Item Banks", &[]);
+        if !nav::rights::GRANULAR_MANAGE_COURSE_CONTENT.iter()
+            .chain(nav::rights::GRANULAR_MANAGE_ASSIGNMENT)
+            .any(|r| can(r))
+            && let Some(index) = tabs.iter().position(|t| t.external && t.label == banks)
+        {
+            tabs.remove(index);
+        }
+        if native || ams {
+            let href = format!("/courses/{id}/{}", if ams { "item_banks" } else { "banks" });
+            nav::override_item_banks(&mut tabs, &banks, &href, ams);
+            if let Some(reorder) = &mut reorder_tabs {
+                nav::override_item_banks(reorder, &banks, &href, ams);
             }
         }
 
@@ -519,13 +524,17 @@ impl CourseShell {
         } else {
             None
         };
+        let (theme, brand_features) = context_theme(req, shell, &mut flags, course.account_id).await?;
         let env = ContextEnv {
+            horizon_account,
+            theme,
+            brand_features,
             global_nav_tools: Some(global_nav_tools),
             asset_string: format!("course_{id}"),
             is_student,
             a11y_checker,
             direct_share: can("direct_share"),
-            k6_theme: json!(false),
+            k6_theme: json!(k6_theme),
             asset_processor_course: json!(flags.get(ctx, "lti_asset_processor_course").await?),
             account_id: course.account_id,
             enhanced_rubrics: flags.get(ctx, "enhanced_rubrics").await?,
@@ -594,7 +603,8 @@ impl CourseShell {
                 shell.shard,
                 super::rce::ToolContext::Course(id),
                 &chain_rows,
-                |r| rights.get(r).copied(),
+                None,
+                can,
                 deployments.as_deref(),
             )
             .await
@@ -602,18 +612,16 @@ impl CourseShell {
         } else {
             vec![]
         };
-        let top_nav_tools = if shell.flag(super::Owner::Root, "top_navigation_placement")
-            && shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "top_navigation"))
-        {
+        let top_nav_tools = if shell.lists_top_navigation_tools() {
             let chain_rows = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
             Some(
                 super::rce::top_navigation_tools(
                     pool,
-                    &shell.base_url,
-                    shell.shard,
+                    shell,
                     super::rce::ToolContext::Course(id),
                     &chain_rows,
-                    |r| rights.get(r).copied(),
+                    &gate,
+                    |r| rights.get(r).copied().unwrap_or(false),
                 )
                 .await
                 .map_err(crate::api::Fallback::after_write)?,
@@ -677,7 +685,7 @@ impl AccountShell {
             page.editor_buttons = self.editor_buttons;
         }
         if let Some(t) = self.top_nav_tools {
-            page.env.entry("top_navigation_tools").or_insert(serde_json::json!(t));
+            t.insert(&mut page.env);
         }
         page
     }
@@ -685,7 +693,9 @@ impl AccountShell {
     pub async fn load(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
         // `AccountsController` runs `reject_student_view_student` first
         if shell.fake_student() {
-            return Err(Fallback("student view user"));
+            return Err(Fallback::unauthorized_at(super::error_pages::ErrorAt {
+                reject_student_view: true, ..Default::default()
+            }));
         }
         Self::load_with(req, shell, id, extra, false, false).await
     }
@@ -704,7 +714,9 @@ impl AccountShell {
             return Self::load(req, shell, id, extra).await;
         }
         if shell.fake_student() {
-            return Err(Fallback("student view user"));
+            return Err(Fallback::unauthorized_at(super::error_pages::ErrorAt {
+                reject_student_view: true, ..Default::default()
+            }));
         }
         Self::load_site_admin(req, shell, extra).await
     }
@@ -713,7 +725,9 @@ impl AccountShell {
     /// for handlers that read the account's own root account (not `shell.root`).
     pub async fn load_any_root(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
         if shell.fake_student() {
-            return Err(Fallback("student view user"));
+            return Err(Fallback::unauthorized_at(super::error_pages::ErrorAt {
+                reject_student_view: true, ..Default::default()
+            }));
         }
         Self::load_with(req, shell, id, extra, true, false).await
     }
@@ -732,7 +746,9 @@ impl AccountShell {
     /// [`AccountShell::load`] for a `borderless_lti` page (see [`LoadOpts::borderless`]).
     pub async fn load_borderless(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
         if shell.fake_student() {
-            return Err(Fallback("student view user"));
+            return Err(Fallback::unauthorized_at(super::error_pages::ErrorAt {
+                reject_student_view: true, ..Default::default()
+            }));
         }
         Self::load_with_opts(req, shell, id, extra, false, false, true).await
     }
@@ -746,7 +762,6 @@ impl AccountShell {
         site_admin: bool,
         borderless: bool,
     ) -> Result<AccountShell, Fallback> {
-        super::layout::preflight_context(req, shell, false)?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let account = db::account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -769,28 +784,22 @@ impl AccountShell {
             },
         )
         .await?;
-        if chain_has(&facts, id, "horizon_account") {
-            return Err(Fallback("horizon account"));
-        }
+        let (horizon_account, horizon_locked) = horizon_account(req, &facts, id).await?;
         let env = flag_env(req, shell);
         let mut flags = Flags::new(&env).await?;
         let ctx = ContextRef::Account(id);
         let sa = ContextRef::Account(shell.site_admin);
         let rootc = ContextRef::Account(root);
-        if flags.get(ctx, "new_quizzes_native_experience").await? {
-            return Err(Fallback("account navigation flag"));
-        }
         let mut names: Vec<&'static str> = nav::rights::ACCOUNT.to_vec();
-        names.extend_from_slice(&["read", "read_as_admin"]);
+        names.extend_from_slice(&["read", "read_as_admin", "participate_as_student"]);
         names.extend_from_slice(extra);
         let account_chain = chain(&facts, id);
         let in_chain = |t: &NavTool| t.context_type == "Account" && account_chain.contains(&t.context_id);
         names.extend(tool_permissions::<canvas_policy::facts::Account>(&shell.tools, "account_navigation", in_chain));
-        names.extend(shell.global_nav_rights::<canvas_policy::facts::Account>());
-        let conference_lti = flags.get(sa, "conference_selection_lti_placement").await?;
-        if !borderless && db::unported_tab_sources_for(pool, "Account", id, &account_chain, conference_lti).await? {
-            return Err(Fallback("LTI 2 apps or plugin settings"));
+        if shell.lists_top_navigation_tools() {
+            names.extend(tool_permissions::<canvas_policy::facts::Account>(&shell.tools, "top_navigation", in_chain));
         }
+        names.extend(shell.global_nav_rights::<canvas_policy::facts::Account>());
         let a = &facts.accounts[&AccountId(id)];
         let rights = flags.rights(&facts, a, me, &names, req.ctx.clock.now_naive()).await?;
         let can = |r: &str| rights[r];
@@ -807,7 +816,7 @@ impl AccountShell {
             analytics: flags.get(ctx, "admin_analytics").await?,
         };
         let granted = |p: &str| canvas_policy::facts::Account::right(p).is_some_and(|r| rights[r]);
-        let mut tools = tool_tabs(&shell.tools, "account_navigation", gate, &shell.locale, !is_root, granted, in_chain)?;
+        let mut tools = tool_tabs(&shell.tools, "account_navigation", gate.clone(), &shell.locale, !is_root, granted, in_chain)?;
         if !borderless {
             tools.extend(lti2_tabs(pool, "Account", id, &account_chain, "account_navigation").await?);
         }
@@ -842,16 +851,21 @@ impl AccountShell {
             tools,
         };
         let links = if flags.get(rootc, "nav_menu_links").await? {
-            db::account_menu_links(pool, &account_chain, false).await?.into_iter()
-                .map(|(id, label, url)| Tab::menu_link(id, &label, url)).collect()
+            db::account_menu_links(pool, &account_chain, false).await?
+                .into_iter().map(|(id, label, url)| nav::Tab::menu_link(id, &label, url)).collect()
         } else {
-            Vec::new()
+            vec![]
         };
         let mut tabs = nav::account_tabs_with_links(&af, &can, links);
         if !quiz_tools.is_empty()
             && (!flags.get(sa, "new_quizzes_account_course_level_item_banks").await? || !flags.get(ctx, "quizzes_next").await?)
         {
             tabs.retain(|t| !matches!(t.id, TabId::Tool(i) if quiz_tools.contains(&i)));
+        }
+
+        if flags.get(ctx, "new_quizzes_native_experience").await? {
+            let banks = crate::i18n::t(&shell.locale, "tabs.item_banks", "Item Banks", &[]);
+            nav::override_item_banks(&mut tabs, &banks, &format!("/accounts/{id}/banks"), false);
         }
 
         // get_context's crumbs: the readable ancestors, then the account
@@ -903,7 +917,11 @@ impl AccountShell {
         } else {
             None
         };
+        let (theme, brand_features) = context_theme(req, shell, &mut flags, id).await?;
         let env = ContextEnv {
+            horizon_account,
+            theme,
+            brand_features,
             global_nav_tools: Some(global_nav_tools),
             asset_string: format!("account_{id}"),
             is_student: false,
@@ -917,7 +935,7 @@ impl AccountShell {
             course: None,
             account: Some(super::env::AccountEnv {
                 has_courses: db::account_has_courses(pool, id, is_root).await?,
-                horizon_locked: false,
+                horizon_locked,
             }),
             group: None,
             current_context: (can("read") || can("read_as_admin")).then(|| {
@@ -933,25 +951,24 @@ impl AccountShell {
                 shell.shard,
                 super::rce::ToolContext::Account(id),
                 &chain_rows,
-                |r| rights.get(r).copied(),
+                None,
+                can,
                 deployments.as_deref(),
             )
             .await?
         } else {
             vec![]
         };
-        let top_nav_tools = if shell.flag(super::Owner::Root, "top_navigation_placement")
-            && shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "top_navigation"))
-        {
+        let top_nav_tools = if shell.lists_top_navigation_tools() {
             let chain_rows = canvas_db::page_env_store::account_chain_settings(pool, id).await?;
             Some(
                 super::rce::top_navigation_tools(
                     pool,
-                    &shell.base_url,
-                    shell.shard,
+                    shell,
                     super::rce::ToolContext::Account(id),
                     &chain_rows,
-                    |r| rights.get(r).copied(),
+                    &gate,
+                    |r| rights.get(r).copied().unwrap_or(false),
                 )
                 .await?,
             )
@@ -1067,18 +1084,12 @@ impl GroupShell {
         extra: &[&'static str],
         any_root: bool,
     ) -> Result<GroupShell, Fallback> {
-        super::layout::preflight_context(req, shell, true)?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let group = db::group(pool, id).await?.ok_or(Fallback("group row"))?;
         if group.workflow_state == "deleted" || (!any_root && group.root_account_id != shell.root.id) {
             return Err(Fallback("group state or root"));
         }
-        // group tabs list no tools: only the plugin settings matter
-        if db::unported_tab_sources_for(pool, "Group", id, &[], false).await? {
-            return Err(Fallback("LTI 2 apps or plugin settings"));
-        }
-
         // `Group#time_zone` delegates to the group's context
         let time_zone;
         let (parent_course, parent_account, account_id, parent_ctx_ref, parent_crumb) =
@@ -1162,8 +1173,29 @@ impl GroupShell {
         let can = |r: &str| rights[r];
 
         let account_chain = chain(&facts, account_id);
-        let content =
-            db::group_content(pool, id, &group.context_type, group.context_id, &account_chain).await?;
+        let mut content = db::group_content(pool, id, &group.context_type, group.context_id, &account_chain).await?;
+        // ContextToolFinder recurses to the parent. The group's context
+        // control path is the parent course's or account's.
+        let in_group = |t: &NavTool| {
+            (t.context_type == "Group" && t.context_id == id)
+                || (t.context_type == group.context_type && t.context_id == group.context_id)
+                || (t.context_type == "Account" && account_chain.contains(&t.context_id))
+        };
+        let deployments = if shell.tools.iter().any(|t| in_group(t) && t.lti_version != "1.1"
+            && t.placements.iter().any(|p| matches!(p.as_str(), "editor_button" | "conference_selection")))
+            && flags.get(ContextRef::Account(group.root_account_id), "lti_registrations_next").await?
+        {
+            let root_first: Vec<_> = account_chain.iter().rev().copied().collect();
+            let course = (group.context_type == "Course").then_some(group.context_id);
+            Some(control_deployments(pool, &root_first, course).await?)
+        } else {
+            None
+        };
+        content.conference_lti = flags.get(ContextRef::Account(shell.site_admin), "conference_selection_lti_placement").await?
+            && shell.tools.iter().any(|t| {
+                in_group(t) && t.placements.iter().any(|p| p == "conference_selection")
+                    && (t.lti_version == "1.1" || deployments.as_ref().is_none_or(|d| d.contains(&t.id)))
+            });
         let new_collaborations = flags.get(parent_ctx_ref, "new_collaborations").await?;
         let gf = GroupFacts { id, new_collaborations, content };
         let tabs = nav::group_tabs(&gf, &can);
@@ -1191,27 +1223,6 @@ impl GroupShell {
 
         // `editor_buttons`: the group's tools, then its course's or account's
         let editor_buttons = if shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "editor_button")) {
-            let chain_ids = chain(&facts, account_id);
-            let buttons = |t: &&NavTool| {
-                t.placements.iter().any(|p| p == "editor_button")
-                    && ((t.context_type == "Group" && t.context_id == id)
-                        || (t.context_type == group.context_type && t.context_id == group.context_id)
-                        || (t.context_type == "Account" && chain_ids.contains(&t.context_id)))
-            };
-            if shell.tools.iter().filter(buttons).any(|t| t.context_type == "Group") {
-                return Err(Fallback("group editor_button tool"));
-            }
-            // `Lti::ContextControl.calculate_path` reads a group's context
-            let deployments = if shell.tools.iter().filter(buttons).any(|t| t.lti_version != "1.1")
-                && flags.get(ContextRef::Account(group.root_account_id), "lti_registrations_next").await?
-            {
-                let mut root_first = chain_ids.clone();
-                root_first.reverse();
-                let course = (group.context_type == "Course").then_some(group.context_id);
-                Some(control_deployments(pool, &root_first, course).await?)
-            } else {
-                None
-            };
             let tool_context = if group.context_type == "Course" {
                 super::rce::ToolContext::Course(group.context_id)
             } else {
@@ -1224,7 +1235,8 @@ impl GroupShell {
                 shell.shard,
                 tool_context,
                 &chain_rows,
-                |r| rights.get(r).copied(),
+                Some(id),
+                can,
                 deployments.as_deref(),
             )
             .await?
@@ -1257,7 +1269,11 @@ impl GroupShell {
         } else {
             shell.root_csp.clone()
         };
+        let (theme, brand_features) = context_theme(req, shell, &mut flags, account_id).await?;
         let env = ContextEnv {
+            horizon_account: false,
+            theme,
+            brand_features,
             global_nav_tools: Some(global_nav_tools),
             asset_string: format!("group_{id}"),
             is_student: false,
@@ -1318,8 +1334,19 @@ fn chain(facts: &Facts, id: i64) -> Vec<i64> {
     out
 }
 
-fn chain_has(facts: &Facts, id: i64, setting: &str) -> bool {
-    chain(facts, id).iter().any(|a| facts.accounts.get(&AccountId(*a)).is_some_and(|a| a.settings.get(setting).is_some()))
+/// Account#horizon_account? and #horizon_account_locked?. A lock is
+/// inherited only if an ancestor set it.
+async fn horizon_account(req: &Req, facts: &Facts, id: i64) -> Result<(bool, Option<bool>), Fallback> {
+    if !chain(facts, id).iter().any(|a| facts.accounts.get(&AccountId(*a)).is_some_and(|a| a.settings.get("horizon_account").is_some())) {
+        return Ok((false, Some(false)));
+    }
+    let rows = canvas_db::page_env_store::account_chain_settings(req.ctx.app.db.default_pool(), id).await?;
+    let (value, locked) = super::env_helpers::account_inherited_bool_locked(&rows, "horizon_account", false);
+    let on = value && crate::policy_flags::enabled(&req.ctx, ContextRef::Account(id), "horizon_course_setting").await?;
+    let parents = rows.split_last().map_or(&[][..], |(_, p)| p);
+    let (_, inherited) = super::env_helpers::account_inherited_bool_locked(parents, "horizon_account", false);
+    // Ruby's locked && inherited is nil for a lock on self.
+    Ok((on, (!locked || inherited).then_some(inherited)))
 }
 
 /// `Account#branding_allowed?`: a root, or a sub-account whose root lets
@@ -1355,36 +1382,39 @@ pub(crate) fn tab_configuration(text: Option<&str>) -> Result<Vec<(TabId, bool)>
 /// absence of the `:hidden` key in the YAML hash for `ENV.TABS`).
 pub(crate) fn tab_configuration_opt(text: Option<&str>) -> Result<Vec<(TabId, Option<bool>)>, Fallback> {
     let Some(text) = text.filter(|t| !t.trim().is_empty()) else { return Ok(vec![]) };
-    let doc = yaml_rust2::YamlLoader::load_from_str(text).map_err(|_| Fallback("tab_configuration yaml"))?;
-    let Some(Yaml::Array(items)) = doc.into_iter().next() else {
-        return Err(Fallback("tab_configuration shape"));
-    };
-    let key = |h: &yaml_rust2::yaml::Hash, k: &str| {
-        h.get(&Yaml::String(format!(":{k}"))).or_else(|| h.get(&Yaml::String(k.into()))).cloned()
-    };
+    use canvas_core::yaml::Value as Y;
+    let doc = crate::api::raised::yaml(text)?;
+    if matches!(doc, Y::Nil) {
+        return Ok(vec![]);
+    }
+    let items = doc.as_array().ok_or(Fallback::TEMPLATE_ERROR)?;
     let mut out = vec![];
     for item in items {
-        // `compact`
-        let Yaml::Hash(h) = item else {
-            if item.is_null() {
-                continue;
+        if matches!(item, Y::Nil) {
+            continue;
+        }
+        // Course#tabs_available discards obsolete ids that no longer
+        // match any of the built-in or external tabs.
+        let id = match item.get("id") {
+            Some(Y::Int(i)) => TabId::Builtin(*i),
+            Some(Y::Str(s)) => {
+                let Some(id) = [
+                    ("context_external_tool_", TabId::Tool as fn(i64) -> TabId),
+                    ("lti/message_handler_", TabId::MessageHandler),
+                    ("nav_menu_link_", TabId::NavMenuLink),
+                ].into_iter().find_map(|(prefix, make)| {
+                    let n = s.strip_prefix(prefix)?;
+                    let id: i64 = n.parse().ok()?;
+                    (id.to_string() == n).then(|| make(id))
+                }) else { continue };
+                id
             }
-            return Err(Fallback("tab_configuration entry"));
+            _ if item.as_hash().is_some() => continue,
+            _ => return Err(Fallback::TEMPLATE_ERROR),
         };
-        let id = match key(&h, "id") {
-            Some(Yaml::Integer(i)) => TabId::Builtin(i),
-            Some(Yaml::String(s)) => match s.strip_prefix("context_external_tool_").and_then(|n| n.parse().ok()) {
-                Some(n) => TabId::Tool(n),
-                None => match s.strip_prefix("lti/message_handler_").and_then(|n| n.parse().ok()) {
-                    Some(n) => TabId::MessageHandler(n),
-                    None => return Err(Fallback("tab_configuration id")),
-                },
-            },
-            _ => return Err(Fallback("tab_configuration id")),
-        };
-        let hidden = match key(&h, "hidden") {
-            None | Some(Yaml::Null) => None,
-            Some(Yaml::Boolean(b)) => Some(b),
+        let hidden = match item.get("hidden") {
+            None | Some(Y::Nil) => None,
+            Some(Y::Bool(b)) => Some(*b),
             Some(_) => Some(true),
         };
         out.push((id, hidden));
@@ -1394,7 +1424,7 @@ pub(crate) fn tab_configuration_opt(text: Option<&str>) -> Result<Vec<(TabId, Op
 
 /// `Lti::ContextControl.self_and_all_parent_paths(context)` (`a1.a2.c3.`,
 /// root first) and the deployments available there.
-async fn control_deployments(pool: &canvas_db::PgPool, root_first: &[i64], course: Option<i64>) -> Result<Vec<i64>, Fallback> {
+pub(super) async fn control_deployments(pool: &canvas_db::PgPool, root_first: &[i64], course: Option<i64>) -> Result<Vec<i64>, Fallback> {
     let mut paths = vec![];
     let mut path = String::new();
     for a in root_first {
@@ -1412,6 +1442,7 @@ async fn control_deployments(pool: &canvas_db::PgPool, root_first: &[i64], cours
 const ADMIN_ANALYTICS: &str = "admin-analytics";
 
 /// What [`tool_tabs`] reads besides the tools.
+#[derive(Clone)]
 pub(crate) struct ToolGate {
     /// With the root's `lti_registrations_next`, the 1.3 deployments an
     /// available `Lti::ContextControl` keeps
@@ -1420,6 +1451,48 @@ pub(crate) struct ToolGate {
     /// `feature_flag_enabled?` for the admin analytics tool: `analytics_2`
     /// on a course, `admin_analytics` on an account.
     pub analytics: bool,
+}
+
+impl ToolGate {
+    pub(super) fn allows(&self, tool: &NavTool) -> bool {
+        (tool.lti_version == "1.1" || self.deployments.as_ref().is_none_or(|ids| ids.contains(&tool.id)))
+            && (tool.tool_id.as_deref() != Some(ADMIN_ANALYTICS) || self.analytics)
+    }
+}
+
+/// A User context lists the tools of User#account. Resolve the permissions
+/// on that account, which may differ from the domain root.
+pub(super) async fn user_top_navigation_tools(req: &Req, shell: &Shell) -> Result<super::rce::TopNavigation, Fallback> {
+    let me = shell.me();
+    let account = shell.facts.pseudonyms.iter()
+        .find(|p| p.user == me && p.active)
+        .map_or(shell.facts.default_account, |p| p.account);
+    let pool = req.ctx.app.db.default_pool();
+    let chain = canvas_db::page_env_store::account_chain_settings(pool, account.0).await?;
+    let ids: Vec<_> = chain.iter().map(|a| a.id).collect();
+    let Some(&root) = ids.first() else { return Ok(Default::default()) };
+    let in_chain = |t: &NavTool| t.context_type == "Account" && ids.contains(&t.context_id);
+    let mut names = tool_permissions::<canvas_policy::facts::Account>(&shell.tools, "top_navigation", in_chain);
+    names.extend(["read_as_admin", "participate_as_student"]);
+    let env = flag_env(req, shell);
+    let mut flags = Flags::new(&env).await?;
+    let facts = load(pool, &Scope {
+        users: vec![me],
+        accounts: vec![account, AccountId(root), AccountId(shell.site_admin)],
+        courses: vec![],
+    }).await?;
+    let Some(a) = facts.accounts.get(&account) else { return Ok(Default::default()) };
+    let rights = flags.rights(&facts, a, me.0, &names, req.ctx.clock.now_naive()).await?;
+    let deployments = if flags.get(ContextRef::Account(root), "lti_registrations_next").await? {
+        Some(control_deployments(pool, &ids, None).await?)
+    } else {
+        None
+    };
+    let gate = ToolGate { deployments, analytics: flags.get(ContextRef::Account(account.0), "admin_analytics").await? };
+    super::rce::top_navigation_tools(
+        pool, shell, super::rce::ToolContext::Account(account.0), &chain, &gate,
+        |r| rights.get(r).copied().unwrap_or(false),
+    ).await
 }
 
 /// One tool's settings for a placement, read the way
@@ -1588,10 +1661,7 @@ pub(crate) fn tool_tabs(
 ) -> Result<Vec<ToolTab>, Fallback> {
     let mut out = vec![];
     for t in tools.iter().filter(|t| scope(t) && t.placements.iter().any(|p| p == placement)) {
-        if t.lti_version != "1.1" && gate.deployments.as_ref().is_some_and(|d| !d.contains(&t.id)) {
-            continue;
-        }
-        if t.tool_id.as_deref() == Some(ADMIN_ANALYTICS) && !gate.analytics {
+        if !gate.allows(t) {
             continue;
         }
         let ts = ToolSettings::new(t, placement);
@@ -1607,8 +1677,7 @@ pub(crate) fn tool_tabs(
             let only = match only {
                 Some(Yaml::Boolean(b)) => *b,
                 Some(Yaml::String(v)) => v.to_lowercase() == "true",
-                None | Some(Yaml::Null) => false,
-                Some(_) => return Err(Fallback("tool root_account_only")),
+                _ => false,
             };
             if only {
                 continue;
@@ -1679,14 +1748,8 @@ pub async fn sis_grade_export_enabled(req: &Req, shell: &Shell, course_id: Optio
     let mut leaf_first = root_first.clone();
     leaf_first.reverse();
     let (ctx_type, ctx_id) = course_id.map_or(("Account", account_id), |c| ("Course", c));
-    if db::lti2_nav_apps(pool, ctx_type, ctx_id, &leaf_first, "post_grades").await?.is_empty() {
-        return Ok(false);
-    }
-    // `for_non_migrated_tool_proxies` under this flag
-    if flags.get(ContextRef::Account(root), "lti_asset_processor_tii_migration").await? {
-        return Err(Fallback("LTI 2 post_grades handler under tii migration"));
-    }
-    Ok(true)
+    let exclude_migrated = flags.get(ContextRef::Account(root), "lti_asset_processor_tii_migration").await?;
+    Ok(!db::lti2_nav_apps(pool, ctx_type, ctx_id, &leaf_first, "post_grades", exclude_migrated).await?.is_empty())
 }
 
 /// `Lti::MessageHandler.lti_apps_tabs(context, [placement])`.
@@ -1697,7 +1760,7 @@ async fn lti2_tabs(
     account_chain: &[i64],
     placement: &str,
 ) -> Result<Vec<ToolTab>, Fallback> {
-    let apps = db::lti2_nav_apps(pool, context_type, id, account_chain, placement).await?;
+    let apps = db::lti2_nav_apps(pool, context_type, id, account_chain, placement, false).await?;
     Ok(apps
         .into_iter()
         .map(|(mh, label)| ToolTab { tool_id: mh, label, visibility: None, hidden: false, blank: false, lti2: true })
@@ -1709,6 +1772,26 @@ fn relabel_item_banks(tabs: &mut [ToolTab], locale: &str) {
     if let Some(t) = tabs.iter_mut().find(|t| t.label == "Item Banks") {
         t.label = crate::i18n::t(locale, "tabs.item_banks", "Item Banks", &[]);
     }
+}
+
+/// Context pages use their own account, including a group's parent course's account.
+async fn context_theme(
+    req: &Req,
+    shell: &Shell,
+    flags: &mut Flags<'_>,
+    account_id: i64,
+) -> Result<(Option<super::brand::Theme>, HashMap<&'static str, bool>), Fallback> {
+    let mut features = HashMap::new();
+    if account_id == shell.brand_account {
+        return Ok((None, features));
+    }
+    for &name in super::shell::BRAND_ACCOUNT_FEATURES {
+        features.insert(name, flags.get(ContextRef::Account(account_id), name).await?);
+    }
+    let theme = super::brand::resolve(
+        &req.ctx, account_id, shell.site_admin, shell.flag(super::Owner::User, "high_contrast"), shell.k12(),
+    ).await?;
+    Ok((Some(theme), features))
 }
 
 /// Flag answers for a page, loaded on demand, plus the ones policy's
@@ -1857,6 +1940,7 @@ mod tests {
             lti_version: "1.1".into(),
             developer_key_id: None,
             tool_id: None,
+            domain: None,
             placements: placements.iter().map(|s| s.to_string()).collect(),
         }
     }

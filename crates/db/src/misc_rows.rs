@@ -393,27 +393,6 @@ pub async fn find_block_editor(pool: &PgPool, id: i64) -> Result<Option<BlockEdi
 }
 
 #[derive(Clone, Debug, FromRow)]
-pub struct WikiPageCourseMeta {
-    pub workflow_state: String,
-    pub course_id: i64,
-    pub course_workflow_state: String,
-    pub course_is_public: bool,
-}
-
-pub async fn find_wiki_page_course(pool: &PgPool, wiki_page_id: i64) -> Result<Option<WikiPageCourseMeta>, Error> {
-    sqlx::query_as(
-        "SELECT wp.workflow_state, c.id AS course_id, c.workflow_state AS course_workflow_state, \
-                COALESCE(c.is_public, false) AS course_is_public \
-         FROM public.wiki_pages wp \
-         JOIN public.courses c ON c.wiki_id = wp.wiki_id \
-         WHERE wp.id = $1 LIMIT 1",
-    )
-    .bind(wiki_page_id)
-    .fetch_optional(pool)
-    .await
-}
-
-#[derive(Clone, Debug, FromRow)]
 pub struct CoursePublicMeta {
     pub id: i64,
     pub workflow_state: String,

@@ -35,7 +35,7 @@ pub async fn settings(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| settings_page(req, account_id, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| settings_page(req, account_id, headers)).await
 }
 
 
@@ -482,11 +482,27 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         "manage_internal_settings",
     ];
     let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, EXTRA_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+    // The settings filter initializes the editor before the action's
+    // authorization check. Its configuration survives a 401.
+    let rce = crate::page::rce::RceInputs {
+        pool,
+        test_mode: req.ctx.app.test_mode,
+        domain: &req.host,
+        has_user: true,
+        context: crate::page::rce::RceContext::Account {
+            account_id,
+            can_upload_files: ctx.can("manage_files_add"),
+            can_edit_files: ctx.can("manage_files_edit"),
+        },
+        account_chain: None,
+    };
     if !ctx.can("read_as_admin") {
-        return Err(match req.ctx.login { None => Fallback::LOGIN_REQUIRED, Some(_) => Fallback("accounts#settings unauthorized") });
+        let mut env = Map::new();
+        crate::page::rce::insert_rce_js_env(&mut env, &rce).await?;
+        return super::pages::render_unauthorized_html_with_env(&req, &shell, ctx, env).await;
     }
 
-    let pool = req.ctx.app.db.default_pool();
     let chain = adb::account_chain(pool, account_id).await?;
     let Some(account) = chain.first() else {
         return Err(Fallback("accounts#settings missing account"));
@@ -743,10 +759,11 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
 
     // CSP settings
     let (csp_enabled, csp_inherited, csp_locked) = {
-        let st = resolve_inheritable_bool(&chain_settings, "csp_enabled", false);
-        // If never set on account or ancestors, Rails reports inherited: true, enabled: false
-        let self_has_csp = yget(acct_settings, "csp_enabled").is_some();
-        (st.value, !self_has_csp, st.locked)
+        // csp_inherited? compares the stored owner (including nil)
+        // to the current account's global id.
+        let root_first: Vec<_> = chain_ids.iter().rev().copied().collect();
+        let csp = crate::page::csp::account_csp(pool, &root_first).await?;
+        (csp.enabled, csp.account != Some(shell.global_id(account_id)), csp.locked)
     };
 
     let base_url = req.base_url();
@@ -957,22 +974,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         // `shared/_locale_warning`, inside the settings form
         env.insert("crowdsourced_locales".into(), json!(CROWDSOURCED_LOCALES));
     }
-    crate::page::rce::insert_rce_js_env(
-        &mut env,
-        &crate::page::rce::RceInputs {
-            pool,
-            test_mode: req.ctx.app.test_mode,
-            domain: &req.host,
-            has_user: true,
-            context: crate::page::rce::RceContext::Account {
-                account_id,
-                can_upload_files: ctx.can("manage_files_add"),
-                can_edit_files: ctx.can("manage_files_edit"),
-            },
-            account_chain: None,
-        },
-    )
-    .await?;
+    crate::page::rce::insert_rce_js_env(&mut env, &rce).await?;
 
     if can_manage_settings && primary_settings_root && !site_admin {
         let pronouns: Vec<String> = match yget(acct_settings, "pronouns") {

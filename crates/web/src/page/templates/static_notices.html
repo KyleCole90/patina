@@ -1,0 +1,32 @@
+<noscript>
+  <div role="alert" class="ic-flash-static ic-flash-error">
+    <div class="ic-flash__icon" aria-hidden="true">
+      <i class="icon-warning"></i>
+    </div>
+    <h1>{{ t("You need to have JavaScript enabled in order to access this site.", key="shared.static_notices.javascript_required") }}</h1>
+  </div>
+</noscript>
+{%- if theme_preview_editing %}
+
+  <div role="alert" class="ic-flash-static ic-flash-info ic-flash--Theme-Editor">
+      {{ t("You're editing your Canvas Theme! The changes have not been applied yet.") }}
+  </div>
+{%- elif theme_preview_account %}
+
+  <div role="alert" class="ic-flash-static ic-flash-info ic-flash--Theme-Editor">
+      {{ t("You're editing your Canvas Theme! Apply or cancel changes from within the *Theme Editor*.", wrapper='<a target="_top" href="/accounts/' ~ theme_preview_account ~ '/theme_editor">\\1</a>') }}
+{%- if theme_preview_note %}
+        <br />
+        {{ t("Note: sub-account themes are not active during this preview. ") }}
+{%- endif %}
+  </div>
+{%- endif %}
+{%- if bouncing_notice %}
+
+  <div role="alert" class="ic-flash-static ic-flash-warning">
+    <div class="ic-flash__icon" aria-hidden="true">
+      <i class="icon-warning"></i>
+    </div>
+    {{ t("There appears to be a problem with one of your contact methods. Please check your *Settings Page*.", key="shared.static_notices.bouncing_communication_channels", wrapper='<a href="/profile/settings">\\1</a>') }}
+  </div>
+{%- endif %}

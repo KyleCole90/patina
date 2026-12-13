@@ -74,6 +74,7 @@ pub struct NavTool {
     pub lti_version: String,
     pub developer_key_id: Option<i64>,
     pub tool_id: Option<String>,
+    pub domain: Option<String>,
     pub placements: Vec<String>,
 }
 
@@ -81,7 +82,7 @@ pub struct NavTool {
 pub async fn active_tools(pool: &PgPool) -> Result<Vec<NavTool>, sqlx::Error> {
     sqlx::query_as(
         "SELECT t.id, t.context_type, t.context_id, t.name, t.settings, t.lti_version,
-                t.developer_key_id, t.tool_id,
+                t.developer_key_id, t.tool_id, t.domain,
                 COALESCE(array_agg(p.placement_type::text) FILTER (WHERE p.placement_type IS NOT NULL), '{}') AS placements
          FROM public.context_external_tools t
          LEFT JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id
@@ -110,6 +111,14 @@ pub struct CourseContent {
     pub has_collaborations: bool,
     pub wimba_plugin: bool,
     pub bbb_plugin: bool,
+    /// Set by the page after checking conference_selection_lti_placement
+    /// and the tool's deployment. The label uses plugins only.
+    #[sqlx(default)]
+    pub conference_lti: bool,
+    #[sqlx(default)]
+    pub smart_search: bool,
+    #[sqlx(default)]
+    pub youtube_migration: bool,
 }
 
 impl CourseContent {
@@ -425,7 +434,7 @@ pub async fn global_navigation_tools(
     let sql = format!(
         r#"SELECT "context_external_tools".id, "context_external_tools".context_type, "context_external_tools".context_id,
                   "context_external_tools".name, "context_external_tools".settings, "context_external_tools".lti_version,
-                  "context_external_tools".developer_key_id, "context_external_tools".tool_id,
+                  "context_external_tools".developer_key_id, "context_external_tools".tool_id, "context_external_tools".domain,
                   ARRAY['global_navigation']::text[] AS placements
            FROM "public"."context_external_tools"
            WHERE "context_external_tools"."context_type" = 'Account' AND "context_external_tools"."context_id" = {root}
@@ -464,6 +473,7 @@ pub async fn lti2_nav_apps(
     context_id: i64,
     account_chain: &[i64],
     placement: &str,
+    exclude_migrated: bool,
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     lti2_launch_apps(pool, context_type, context_id, account_chain, placement, false).await
 }
@@ -613,6 +623,10 @@ pub struct GroupContent {
     pub has_collaborations: bool,
     pub wimba_plugin: bool,
     pub bbb_plugin: bool,
+    /// Set by the page after checking conference_selection_lti_placement
+    /// and the tool's deployment. The label uses plugins only.
+    #[sqlx(default)]
+    pub conference_lti: bool,
 }
 
 impl GroupContent {

@@ -54,14 +54,15 @@ pub struct Tab {
 }
 
 impl Tab {
+    /// `NavMenuLinkTabs.make_tab`.
     pub(crate) fn menu_link(id: i64, label: &str, url: String) -> Tab {
-        let mut t = Tab::link(0, label, &format!("nav_menu_link_{id}"), url);
-        t.id = TabId::NavMenuLink(id);
-        t.external = true;
-        t.target = Some("_blank".into());
-        t
+        Tab {
+            id: TabId::NavMenuLink(id),
+            external: true,
+            target: Some("_blank".into()),
+            ..Tab::link(0, label, &format!("nav_menu_link_{id}"), url)
+        }
     }
-
 
     /// A plain internal tab.
     pub fn link(id: i64, label: &str, css_class: &str, href: impl Into<String>) -> Tab {
@@ -157,24 +158,28 @@ impl Tab {
         if locale == "en" || !matches!(self.id, TabId::Builtin(_)) {
             return Ok(self.clone());
         }
+        // The native Item Banks override already received the translated tool label.
+        if self.is(TAB_ITEM_BANKS) && (self.href.ends_with("/banks") || self.href.ends_with("/item_banks")) {
+            return Ok(self.clone());
+        }
         if self.css_class == "conferences"
             && (self.href.starts_with("/courses/") || self.href.starts_with("/groups/"))
         {
             // `WebConference.conference_tab_name`: the plugins' names, or
             // `#tabs.conferences`
-            let names: Option<Vec<String>> = self
+            let names: Vec<String> = self
                 .label
                 .split(' ')
                 .map(|n| match n {
-                    "BigBlueButton" => Some(crate::i18n::t(locale, "plugins.big_blue_button.name", n, &[])),
-                    "Wimba" => Some(crate::i18n::t(locale, "plugins.wimba.name", n, &[])),
-                    _ => None,
+                    "BigBlueButton" => crate::i18n::t(locale, "plugins.big_blue_button.name", n, &[]),
+                    "Wimba" => crate::i18n::t(locale, "plugins.wimba.name", n, &[]),
+                    name => name.to_owned(),
                 })
                 .collect();
-            let label = match (self.label.as_str(), names) {
-                ("Conferences", _) => crate::i18n::t(locale, "tabs.conferences", "Conferences", &[]),
-                (_, Some(names)) => crate::i18n::t_inferred(locale, "%{conference_type_names}", &[("conference_type_names", &names.join(" "))]),
-                _ => return Err(Fallback("tab label in a locale")),
+            let label = if self.label == "Conferences" {
+                crate::i18n::t(locale, "tabs.conferences", "Conferences", &[])
+            } else {
+                crate::i18n::t_inferred(locale, "%{conference_type_names}", &[("conference_type_names", &names.join(" "))])
             };
             return Ok(Tab { label, ..self.clone() });
         }
@@ -194,6 +199,7 @@ impl Tab {
 /// English), by its context (the href), css class and English label.
 fn builtin_label_key(href: &str, css: &str, label: &str) -> Option<&'static str> {
     const COURSE: &[(&str, &str, &str)] = &[
+        ("search", "IgniteAI Search", ""),
         ("home", "Home", "tabs.home"), ("announcements", "Announcements", "tabs.announcements"),
         ("assignments", "Assignments", "tabs.assignments"), ("discussions", "Discussions", "tabs.discussions"),
         ("grades", "Grades", "tabs.grades"), ("people", "People", "tabs.people"), ("pages", "Pages", "tabs.pages"),
@@ -298,7 +304,7 @@ pub fn profile_tabs(shell: &Shell) -> Vec<Tab> {
         tabs.push(Tab::link(5, "Observing", "observees", "/profile/observees"));
     }
     tabs.push(Tab::link(0, "Global Announcements", "past_global_announcements", "/account_notifications"));
-    tabs.extend(shell.user_nav_links.iter().cloned());
+    tabs.extend(shell.user_menu_links.iter().cloned());
     tabs
 }
 
@@ -421,7 +427,7 @@ pub mod rights {
 /// `Account#tabs_available(user)` for an account below site admin, after
 /// `AvailableSectionTabs` (which removes nothing from an account's list).
 pub fn account_tabs(a: &AccountFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
-    account_tabs_with_links(a, can, Vec::new())
+    account_tabs_with_links(a, can, vec![])
 }
 
 pub(super) fn account_tabs_with_links(a: &AccountFacts, can: &dyn Fn(&str) -> bool, links: Vec<Tab>) -> Vec<Tab> {
@@ -514,9 +520,39 @@ pub const TAB_COLLABORATIONS_NEW: i64 = 17;
 pub const TAB_RUBRICS: i64 = 18;
 pub const TAB_SCHEDULE: i64 = 19;
 pub const TAB_COURSE_PACES: i64 = 20;
+pub const TAB_SEARCH: i64 = 21;
 pub const TAB_ACCESSIBILITY: i64 = 22;
+pub const TAB_ITEM_BANKS: i64 = 23;
+pub const TAB_YOUTUBE_MIGRATION: i64 = 24;
 pub const TAB_AI_EXPERIENCES: i64 = 25;
 pub const TAB_NOTEBOOK: i64 = 26;
+
+/// Course.canvas_k6_tab_configuration partitions Course.default_tabs
+/// before feature-specific tabs are added.
+pub(super) fn canvas_k6_tab_configuration() -> Vec<(TabId, Option<bool>)> {
+    let visible = [TAB_HOME, TAB_ANNOUNCEMENTS, TAB_GRADES, TAB_MODULES];
+    let hidden = [
+        TAB_ASSIGNMENTS, TAB_DISCUSSIONS, TAB_PEOPLE, TAB_PAGES, TAB_FILES, TAB_SYLLABUS,
+        TAB_OUTCOMES, TAB_RUBRICS, TAB_QUIZZES, TAB_CONFERENCES, TAB_COLLABORATIONS,
+        TAB_COLLABORATIONS_NEW, TAB_SETTINGS,
+    ];
+    visible.into_iter().map(|id| (TabId::Builtin(id), None))
+        .chain(hidden.into_iter().map(|id| (TabId::Builtin(id), Some(true))))
+        .collect()
+}
+
+/// NewQuizzesHelper.override_item_banks_tab preserves the tool's position
+/// and visibility while changing its destination to a native route.
+pub(super) fn override_item_banks(tabs: &mut [Tab], label: &str, href: &str, ams: bool) {
+    if let Some(t) = tabs.iter_mut().find(|t| t.label == label) {
+        t.id = TabId::Builtin(TAB_ITEM_BANKS);
+        t.href = href.to_owned();
+        t.external = false;
+        if ams {
+            t.css_class = "item_banks".into();
+        }
+    }
+}
 
 pub const GROUP_TAB_HOME: i64 = 1;
 pub const GROUP_TAB_PAGES: i64 = 2;
@@ -552,7 +588,7 @@ pub fn group_tabs(g: &GroupFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
         Tab::link(GROUP_TAB_FILES, "Files", "files", p("/files")),
     ];
     if can("read") {
-        if g.content.has_conference_plugin() {
+        if g.content.has_conference_plugin() || g.content.conference_lti {
             tabs.push(Tab::link(
                 GROUP_TAB_CONFERENCES,
                 g.content.conference_tab_name(),
@@ -667,6 +703,26 @@ fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, 
     course_tabs_full(c, can, horizon, api, false, links)
 }
 
+fn add_search(c: &CourseFacts, defaults: &mut Vec<Tab>) {
+    if c.content.smart_search {
+        defaults.insert(1, Tab::link(TAB_SEARCH, "IgniteAI Search", "search", format!("/courses/{}/search", c.id)));
+    }
+}
+
+fn place_search(tabs: &mut Vec<Tab>, defaults: &mut Vec<Tab>) {
+    if !tabs.is_empty() && let Some(at) = defaults.iter().position(|t| t.is(TAB_SEARCH)) {
+        tabs.insert(1, defaults.remove(at));
+    }
+}
+
+fn add_youtube_migration(c: &CourseFacts, tabs: &mut Vec<Tab>, can: &dyn Fn(&str) -> bool) {
+    if c.content.youtube_migration && rights::GRANULAR_MANAGE_COURSE_CONTENT.iter().any(|p| can(p)) {
+        let at = tabs.iter().position(|t| t.is(TAB_SETTINGS)).unwrap_or(tabs.len());
+        tabs.insert(at, Tab::link(TAB_YOUTUBE_MIGRATION, "YouTube Migration", "youtube_migration",
+            format!("/courses/{}/youtube_migration", c.id)));
+    }
+}
+
 /// `reorder`: `for_reordering: true` skips the access filters.
 pub(super) fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, api: bool, reorder: bool, links: Vec<Tab>) -> Vec<Tab> {
     use rights::*;
@@ -679,6 +735,7 @@ pub(super) fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, hori
             t.label = "Overview".into();
         }
     }
+    add_search(c, &mut defaults);
     if c.course_paces && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
         let at = defaults.iter().position(|t| t.is(TAB_MODULES)).expect("modules tab") + 1;
         defaults.insert(at, Tab::link(TAB_COURSE_PACES, "Course Pacing", "course_paces", p("/course_pacing")));
@@ -711,6 +768,7 @@ pub(super) fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, hori
         external.retain(|t| &t.id != id);
         tabs.push(tab);
     }
+    place_search(&mut tabs, &mut defaults);
     if let Some(at) = defaults.iter().position(|t| t.is(TAB_AI_EXPERIENCES))
         && !tabs.is_empty()
     {
@@ -749,6 +807,7 @@ pub(super) fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, hori
         filter_course_tabs(&mut tabs, can, api);
     }
     available_section_tabs(c, &mut tabs);
+    add_youtube_migration(c, &mut tabs, can);
     tabs
 }
 
@@ -818,7 +877,7 @@ fn filter_course_tabs(out: &mut Vec<Tab>, can: &dyn Fn(&str) -> bool, api: bool)
 fn available_section_tabs(c: &CourseFacts, tabs: &mut Vec<Tab>) {
     tabs.retain(|t| match t.id {
         TabId::Builtin(TAB_COLLABORATIONS) => !c.new_collaborations && c.content.has_collaborations,
-        TabId::Builtin(TAB_CONFERENCES) => c.content.has_conference_plugin(),
+        TabId::Builtin(TAB_CONFERENCES) => c.content.has_conference_plugin() || c.content.conference_lti,
         TabId::Builtin(TAB_COLLABORATIONS_NEW) => c.new_collaborations,
         TabId::Builtin(TAB_PEOPLE) => !c.template,
         _ => true,
@@ -845,6 +904,7 @@ pub fn course_subject_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_acti
     .flatten()
     .collect();
     // the dynamic tabs join these defaults too (AI Experiences is then dropped)
+    add_search(c, &mut defaults);
     if c.course_paces && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
         let at = defaults.iter().position(|t| t.is(TAB_MODULES)).map_or(defaults.len(), |i| i + 1);
         defaults.insert(at, Tab::link(TAB_COURSE_PACES, "Course Pacing", "course_paces", format!("{b}/course_pacing")));
@@ -874,6 +934,7 @@ pub fn course_subject_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_acti
         let sched = defaults.remove(at);
         tabs.insert(1, sched);
     }
+    place_search(&mut tabs, &mut defaults);
     tabs.append(&mut defaults);
     tabs.append(&mut external);
     // tools at the bottom, with Groups last when it ended the list
@@ -900,7 +961,7 @@ pub fn course_subject_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_acti
         tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
     }
     if !can("read_as_admin") {
-        tabs.retain(|t| !(t.external && t.hidden));
+        tabs.retain(|t| !(t.external && t.hidden && !matches!(t.id, TabId::NavMenuLink(_))));
     }
     delete_unless(&mut tabs, &[TAB_GRADES], &[&["read_grades", "view_all_grades", "manage_grades"]]);
     delete_unless(&mut tabs, &[TAB_GROUPS], &[&["read_roster"]]);
@@ -912,6 +973,7 @@ pub fn course_subject_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_acti
         };
         !((t.hidden || t.unused) && !staff && (extra.is_empty() || !any(extra)))
     });
+    add_youtube_migration(c, &mut tabs, can);
     tabs
 }
 
@@ -919,6 +981,10 @@ pub fn course_subject_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_acti
 /// for a K-5 subject course's left-hand course nav (`elementary_course_nav_tabs`),
 /// then `AvailableSectionTabs`' filter.
 pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
+    elementary_course_nav_tabs_with_links(c, can, vec![])
+}
+
+pub(super) fn elementary_course_nav_tabs_with_links(c: &CourseFacts, can: &dyn Fn(&str) -> bool, links: Vec<Tab>) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
     let p = |s: &str| format!("/courses/{}{s}", c.id);
@@ -932,6 +998,7 @@ pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -
             t
         })
         .collect();
+    add_search(c, &mut defaults);
     if c.course_paces && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
         let at = defaults.iter().position(|t| t.is(TAB_MODULES)).expect("modules tab") + 1;
         defaults.insert(at, Tab::link(TAB_COURSE_PACES, "Course Pacing", "course_paces", p("/course_pacing")));
@@ -965,6 +1032,11 @@ pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -
             tab
         })
         .collect();
+
+    external.extend(links.into_iter().map(|mut t| {
+        t.hidden = hidden_in_config.contains(&t.id);
+        t
+    }));
 
     // `start_from_tab_config` is false for K-5 subject course left-nav.
     let mut tabs = defaults;
@@ -1013,7 +1085,7 @@ pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -
     if !can("read_as_admin") {
         tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
     }
-    tabs.retain(|t| !(t.external && t.hidden));
+    tabs.retain(|t| !(t.external && t.hidden && !matches!(t.id, TabId::NavMenuLink(_))));
     delete_unless(&mut tabs, &[TAB_GRADES], &[&["read_grades", "view_all_grades", "manage_grades"]]);
     delete_unless(&mut tabs, &[TAB_PEOPLE], &[&["read_roster"]]);
     delete_unless(&mut tabs, &[TAB_DISCUSSIONS], &[&["read_forum", "post_to_forum", "create_forum", "moderate_forum"]]);
@@ -1041,11 +1113,12 @@ pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -
     });
     tabs.retain(|t| match t.id {
         TabId::Builtin(TAB_COLLABORATIONS) => !c.new_collaborations && c.content.has_collaborations,
-        TabId::Builtin(TAB_CONFERENCES) => c.content.has_conference_plugin(),
+        TabId::Builtin(TAB_CONFERENCES) => c.content.has_conference_plugin() || c.content.conference_lti,
         TabId::Builtin(TAB_COLLABORATIONS_NEW) => c.new_collaborations,
         TabId::Builtin(TAB_PEOPLE) => !c.template,
         _ => true,
     });
+    add_youtube_migration(c, &mut tabs, can);
     tabs
 }
 
@@ -1076,6 +1149,7 @@ pub fn elementary_homeroom_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool)
             })
     })
     .collect();
+    add_search(c, &mut defaults);
     if c.a11y_checker && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
         defaults.push(Tab::link(TAB_ACCESSIBILITY, "Accessibility", "accessibility", p("/accessibility")));
     }
@@ -1099,6 +1173,7 @@ pub fn elementary_homeroom_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool)
         defaults.retain(|t| &t.id != id);
         tabs.push(tab);
     }
+    place_search(&mut tabs, &mut defaults);
     if let Some(at) = defaults.iter().position(|t| t.is(TAB_AI_EXPERIENCES))
         && !tabs.is_empty()
     {
@@ -1159,6 +1234,7 @@ pub fn elementary_homeroom_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool)
         TabId::Builtin(TAB_PEOPLE) => !c.template,
         _ => true,
     });
+    add_youtube_migration(c, &mut tabs, can);
     tabs
 }
 
@@ -1210,6 +1286,9 @@ pub fn course_subject_tabs_json(
         builtin(TAB_GRADES, "Grades", "grades", "course_grades_path"),
         builtin(TAB_GROUPS, "Groups", "groups", "course_groups_path"),
     ];
+    if c.content.smart_search {
+        defaults.insert(1, builtin(TAB_SEARCH, "IgniteAI Search", "search", "course_search_path"));
+    }
     if c.course_paces && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
         let at = defaults.iter().position(|t| t.id == TabId::Builtin(TAB_MODULES)).expect("modules") + 1;
         defaults.insert(at, builtin(TAB_COURSE_PACES, "Course Pacing", "course_paces", "course_course_pacing_path"));
@@ -1289,6 +1368,9 @@ pub fn course_subject_tabs_json(
         tabs.insert(1, sched);
     }
 
+    if !tabs.is_empty() && let Some(at) = defaults.iter().position(|t| t.id == TabId::Builtin(TAB_SEARCH)) {
+        tabs.insert(1, defaults.remove(at));
+    }
     tabs.append(&mut defaults);
     tabs.append(&mut external);
     tabs.retain(|t| t.id != TabId::Builtin(TAB_SETTINGS) && t.id != TabId::Builtin(TAB_AI_EXPERIENCES));
@@ -1338,6 +1420,9 @@ pub fn course_subject_tabs_json(
         !(is_hidden && !staff && (extra.is_empty() || !any(extra)))
     });
 
+    if c.content.youtube_migration && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
+        tabs.push(builtin(TAB_YOUTUBE_MIGRATION, "YouTube Migration", "youtube_migration", "course_youtube_migration_path"));
+    }
     tabs.into_iter()
         .map(|t| {
             let mut m = Map::new();
@@ -1445,6 +1530,23 @@ mod tests {
 
     fn labels(tabs: &[Tab]) -> Vec<&str> {
         tabs.iter().map(|t| t.label.as_str()).collect()
+    }
+
+    #[test]
+    fn dynamic_tabs_keep_saved_search_position_and_gate_migration() {
+        let mut c = course(vec![(TabId::Builtin(TAB_HOME), false), (TabId::Tool(9), false)]);
+        c.content.smart_search = true;
+        c.content.youtube_migration = true;
+        c.content.conference_lti = true;
+        let teacher = course_tabs(&c, &|_| true);
+        let names = labels(&teacher);
+        assert_eq!(&names[..3], ["Home", "IgniteAI Search", "Tool"]);
+        assert_eq!(&names[names.len() - 2..], ["YouTube Migration", "Settings"]);
+        assert!(names.contains(&"Conferences"));
+        c.config.push((TabId::Builtin(TAB_SEARCH), false));
+        let student = course_tabs(&c, &|p| matches!(p, "read" | "participate_as_student"));
+        assert_eq!(&labels(&student)[..3], ["Home", "Tool", "IgniteAI Search"]);
+        assert!(!labels(&student).contains(&"YouTube Migration"));
     }
 
     #[test]

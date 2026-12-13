@@ -490,7 +490,9 @@ async fn course_user_search_page(
             let param = if account_id == shell.site_admin { "site_admin".to_string() } else { account_id.to_string() };
             // `set_no_cache_headers`: the cache buster runs on every HTML response
             let to = format!("{}/accounts/{param}/settings", req.base_url());
-            return Ok(crate::routes::lti::ims_services::with_no_store(redirect::found(&to)));
+            let mut res = crate::routes::lti::ims_services::with_no_store(redirect::found(&to));
+            crate::routes::ensure_web_session_cookie(&req.ctx, &headers, req.ctx.request_context.as_ref(), &mut res).await;
+            return Ok(res);
         }
         return render_unauthorized_html(&req, &shell, ctx).await;
     }
@@ -1961,6 +1963,15 @@ fn regex_lite_browser_like(accept: &str) -> bool {
 /// `render_unauthorized_action` on an account page: the 401 page keeps the
 /// account as `@context` (its ENV, tabs and top_navigation tools).
 pub(crate) async fn render_unauthorized_html(req: &Req, shell: &Shell, ctx: AccountShell) -> Result<Response, Fallback> {
+    render_unauthorized_html_with_env(req, shell, ctx, Default::default()).await
+}
+
+pub(super) async fn render_unauthorized_html_with_env(
+    req: &Req,
+    shell: &Shell,
+    ctx: AccountShell,
+    env: serde_json::Map<String, serde_json::Value>,
+) -> Result<Response, Fallback> {
     use axum::http::{HeaderValue, StatusCode, header};
     let l = shell.locale.as_str();
     let heading = html_esc(&crate::i18n::t_inferred(l, "Access Denied", &[]));
@@ -1973,16 +1984,17 @@ pub(crate) async fn render_unauthorized_html(req: &Req, shell: &Shell, ctx: Acco
         "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n\
       <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n\
       <h1>{heading}</h1>\n\
-      <p>{body_msg}</p>\n\
+      <p>
+{body_msg}
+</p>\n\
     </div>"
     );
     let mut page = ctx.page(Page {
-            title: Some(crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[])),
+            title: Some(format!("  {}\n", crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[]))),
             body_classes: vec!["full-width"],
             content,
-            // nothing called `js_env` before the 401, so the head has no
-            // `CANVAS_COOKIE_CONSENT_STATE` script
-            js_env_from_view: true,
+            js_env_from_view: env.is_empty(),
+            env,
             ..Page::default()
         });
     // the 401 page has no section tabs (no left side) and no crumbs:

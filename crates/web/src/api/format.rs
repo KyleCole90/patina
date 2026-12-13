@@ -130,7 +130,7 @@ const MIME_SAME: &[&str] = &[
 /// `Mime::SET` in registration order (Rails' types, then Canvas's
 /// `config/initializers/mime_types.rb`), dumped from the test server:
 /// (symbol, string, synonyms). `fbml` is an alias `Mime::Type.lookup` skips.
-const MIME_SET: &[(&str, &str, &[&str])] = &[
+pub(super) const MIME_SET: &[(&str, &str, &[&str])] = &[
     ("html", "text/html", &["application/xhtml+xml"]),
     ("text", "text/plain", &[]),
     ("js", "text/javascript", &["application/javascript", "application/x-javascript"]),
@@ -358,12 +358,9 @@ fn mime_parse(accept: &str) -> Vec<String> {
     list.into_iter().map(|x| x.1).collect()
 }
 
-/// `respond_to` choosing among `order` (Mime symbols, in the order the
-/// action declares them): `request.formats` (the path's `format`, else a
-/// valid `Accept`, else `js` for an XHR, else `html`) and `negotiate_mime`.
-/// `None` is `ActionController::UnknownFormat`.
-pub fn negotiate(headers: &HeaderMap, path: Format<'_>, order: &[&'static str]) -> Option<&'static str> {
-    let formats: Vec<&'static str> = match path {
+/// MimeNegotiation#formats before an action chooses a response type.
+pub(crate) fn request_formats(headers: &HeaderMap, path: Format<'_>) -> Vec<&'static str> {
+    match path {
         Format::Html => vec!["html"],
         Format::Other(ext) => match mime_symbol(ext) {
             "" => vec![],
@@ -390,7 +387,15 @@ pub fn negotiate(headers: &HeaderMap, path: Format<'_>, order: &[&'static str]) 
                 None => vec!["html"],
             }
         }
-    };
+    }
+}
+
+/// `respond_to` choosing among `order` (Mime symbols, in the order the
+/// action declares them): `request.formats` (the path's `format`, else a
+/// valid `Accept`, else `js` for an XHR, else `html`) and `negotiate_mime`.
+/// `None` is `ActionController::UnknownFormat`.
+pub fn negotiate(headers: &HeaderMap, path: Format<'_>, order: &[&'static str]) -> Option<&'static str> {
+    let formats = request_formats(headers, path);
     for priority in formats {
         if priority == ALL {
             return order.first().copied();

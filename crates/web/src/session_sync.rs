@@ -156,6 +156,11 @@ impl UserIdSlot {
     }
 }
 
+/// A page loaded the flash and rendered without keeping it. Only the
+/// incoming flash is discarded, preserving any replacement by the action.
+#[derive(Clone, Copy)]
+pub(crate) struct SweepFlash;
+
 /// What ran around the action, when the status alone doesn't say: a
 /// `before_action` that answered halts the chain, so no after_action
 /// (`discard_flash_if_xhr`) runs; an action that renders a 4xx still runs
@@ -265,6 +270,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         }
     }
     let discard_flash = discard_flash && after_actions;
+    let sweep_flash = res.extensions().get::<SweepFlash>().is_some();
     if let Some((user, real)) = seen.header {
         let h = res.headers_mut();
         if !h.contains_key("x-canvas-user-id") {
@@ -293,11 +299,11 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         ..Seen::default()
     })));
     let now = clock.now().timestamp();
-    let edit = |entries: &mut Vec<(Value, Value)>| {
+    let edit = |entries: &mut Vec<(Value, Value)>, sweep: bool| {
         let mut changed = false;
-        if discard_flash {
+        if discard_flash || sweep {
             let before = entries.len();
-            entries.retain(|(k, _)| *k != text("flash"));
+            entries.retain(|(k, _)| !matches!(k, Value::Str(s) if s.bytes == b"flash"));
             changed |= entries.len() != before;
         }
         pending.apply(entries) || changed
@@ -308,7 +314,10 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         let value = written[i].to_str().unwrap_or_default()[prefix.len()..].split(';').next().unwrap_or_default().to_string();
         if let Some(entries) = session::entries(key, &value) {
             let original = raw.as_deref().and_then(|r| session::entries(key, r));
-            let cookie = commit(entries, original.as_deref(), edit).and_then(|e| session::fresh(key, now, e));
+            let sweep = sweep_flash && original.as_ref().is_some_and(|old| {
+                old.iter().any(|entry| matches!(&entry.0, Value::Str(s) if s.bytes == b"flash") && entries.contains(entry))
+            });
+            let cookie = commit(entries, original.as_deref(), |e| edit(e, sweep)).and_then(|e| session::fresh(key, now, e));
             res.headers_mut().remove(header::SET_COOKIE);
             for (j, v) in written.into_iter().enumerate() {
                 if j != i {
@@ -320,11 +329,11 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         }
         return res;
     }
-    if seen.store.is_none() && seen.browser.is_none() && !has_remember && !discard_flash {
+    if seen.store.is_none() && seen.browser.is_none() && !has_remember && !discard_flash && !sweep_flash {
         return res;
     }
     let cookie = match raw {
-        Some(raw) => session::rewritten(key, &raw, now, &edit),
+        Some(raw) => session::rewritten(key, &raw, now, |e| edit(e, sweep_flash)),
         // a new session: the store's id, then what the request wrote
         None if seen.browser.is_some() || has_remember => rc.and_then(|rc| rc.session_id()).and_then(|sid| {
             let mut entries = vec![(text("session_id"), text(&sid))];

@@ -23,8 +23,8 @@ use chrono::{Datelike, Duration};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Fallback};
-use crate::page::{self, Page, Shell};
+use crate::api::{self, Call, Fallback};
+use crate::page::{self, Page, error_pages};
 use crate::routes::auth::redis_client::RedisClient;
 use crate::routes::ported;
 
@@ -118,7 +118,7 @@ async fn browserconfig(State(app): State<AppState>, req: Request) -> Response {
 
 async fn web_app_manifest(State(app): State<AppState>, req: Request) -> Response {
     api::serve(app, req, |call| async move {
-        let assets = page::assets::get().map_err(|_| Fallback("web_app_manifest assets"))?;
+        let assets = page::assets::get().map_err(|_| Fallback::TEMPLATE_ERROR)?;
         let custom_icon = brand_vars_for_account(
             call.ctx.app.db.default_pool(),
             call.ctx.domain_root_account.id,
@@ -514,147 +514,56 @@ async fn message_redirect(
 }
 
 async fn test_error(State(app): State<AppState>, req: Request) -> Response {
-    let query = req.uri().query().unwrap_or("");
-    let params = crate::api::Params::from_query(query);
-    if params.get("course_id").is_some_and(|s| !s.is_empty()) {
-        let (parts, body) = req.into_parts();
-        return crate::proxy::forward_parts(&app, parts, body, "test_error course_id").await;
-    }
-    if let Some(st_raw) = params.get("status").filter(|s| !s.is_empty()) {
-        let code: u16 = st_raw.parse().unwrap_or(500);
-        if code == 401 {
-            let wants_json = req
-                .headers()
-                .get(header::ACCEPT)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|a| a.contains("application/json"));
-            if wants_json {
-                return api::serve(app, req, |call| async move {
-                    let mut res = if call.ctx.login.is_some() {
-                        call.error(ApiError::Unauthorized)
-                    } else {
-                        call.error(ApiError::Unauthenticated)
-                    };
-                    res.headers_mut()
-                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                    Ok(res)
-                })
-                .await;
+    let (parts, _) = req.into_parts();
+    let headers = parts.headers.clone();
+    page::serve_error_page(app, parts, axum::body::Bytes::new(), move |mut r| async move {
+        r.ctx.localized = true;
+        // Course.find runs before the status switch, even for an XHR.
+        let mut at = error_pages::ErrorAt { no_context: true, no_badge: true, login_no_store: true, ..Default::default() };
+        if let Some(raw) = r.params.get("course_id").filter(|s| !s.trim().is_empty()) {
+            let id = api::find::find_id(raw)?.ok_or(Fallback::NOT_FOUND)?;
+            canvas_db::nav_tabs::course(r.ctx.app.db.default_pool(), id).await?.ok_or(Fallback::NOT_FOUND)?;
+            at.ctx = Some(("Course", id));
+        }
+        let status = r.params.get("status").filter(|s| !s.trim().is_empty()).map(api::paginate::ruby_to_i);
+        match status {
+            Some(401) => return Err(Fallback::unauthorized_at(at)),
+            Some(422) => return error_pages::authenticity_error(&mut r, &headers, at).await,
+            _ => {}
+        }
+        let shell = error_pages::load_shell(&r).await?;
+        let layout = error_pages::context_layout(&r, &shell, &headers, at).await?;
+        let Some(code) = status else {
+            // The explicit template (no exception) keeps cache_buster and crumbs.
+            if !r.html_format {
+                return error_pages::render_missing_template_at(&mut r, &headers, at).await;
             }
-        }
-        if code == 422 {
-            let (parts, _body) = req.into_parts();
-            let app2 = app.clone();
-            return page::serve_error_page(app2, parts, axum::body::Bytes::new(), move |mut req| async move {
-                req.html_format = true;
-                let shell = match req.ctx.login {
-                    Some(_) => Shell::load(&req).await?,
-                    None => Shell::load_anonymous(&req).await?,
-                };
-                let url = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
-                let content = format!(
-                    "<div style=\"width: 400px; margin-left: auto; margin-right: auto; margin-top: 50px;\">\n\
-                     \x20 <h2>Page Error</h2>\n\
-                     \x20 <p>There was a problem with your last request.</p>\n\
-                     {}\n</div>\n",
-                    page::error_pages::error_form("AUT", &url, None, None),
-                );
-                let mut res = page::render(
-                    &req,
-                    &shell,
-                    Page {
-                        title: Some("Session Timeout".into()),
-                        js_bundles: vec!["error_form"],
-                        content,
-                        ..Page::default()
-                    },
-                )
-                .await?;
-                *res.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
-                Ok(res)
-            })
-            .await;
-        }
-        let has_msg = params.get("message").is_some_and(|s| !s.is_empty());
+            let mut page = Page { js_env_from_view: true, ..Default::default() };
+            if let Some(layout) = layout {
+                page = layout(page);
+            }
+            return error_pages::render_404_message(&r, &shell, &headers, page).await;
+        };
+        let nf = error_pages::NotFound { layout, ..Default::default() };
         if code == 404 {
-            return render_404(app, req, has_msg, true).await;
+            let message = r.params.get("message").filter(|s| !s.trim().is_empty()).map(|_| "(test_error message details)");
+            return error_pages::render_not_found_with_message(&r, Some(&shell), &headers, nf, message).await;
         }
-        let (parts, _body) = req.into_parts();
-        return page::error_pages::exception_page(
-            app,
-            parts,
-            axum::body::Bytes::new(),
-            "RequestError",
-            "test_error".into(),
-            "o=info;n=test_error;",
-            &[("controller", "info"), ("action", "test_error")],
-        )
-        .await;
-    }
-    render_404(app, req, false, false).await
-}
-
-async fn render_404(app: AppState, req: Request, with_msg: bool, no_cache: bool) -> Response {
-    page::serve(app, req, move |mut req| async move {
-        req.ctx.localized = true;
-        let shell = match req.ctx.login {
-            Some(_) => Shell::load(&req).await?,
-            None => Shell::load_anonymous(&req).await?,
-        };
-        let l = shell.locale.as_str();
-        let extra = if with_msg {
-            "\n  <p>(test_error message details)</p>"
-        } else {
-            ""
-        };
-        let title = crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]);
-        let h1 = crate::redirect::html_escape(&crate::i18n::t(
-            l,
-            "shared.errors.404_message.headings.page",
-            "Page Not Found",
-            &[],
-        ));
-        let content = format!(
-            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{h1}</h1>{extra}\n</div>\n</div>\n"
-        );
-        let mut res = page::render(
-            &req,
-            &shell,
-            Page {
-                title: Some(title),
-                js_bundles: vec!["not_found_index"],
-                css_bundles: vec!["not_found_index"],
-                js_env_from_view: true,
-                content,
-                ..Page::default()
-            },
-        )
-        .await?;
-        *res.status_mut() = StatusCode::NOT_FOUND;
-        if no_cache {
-            res.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        }
-        Ok(res)
+        let status = u16::try_from(code).ok().and_then(|n| StatusCode::from_u16(n).ok())
+            .filter(|s| s.canonical_reason().is_some()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        error_pages::render_request_error(&mut r, Some(&shell), &headers, nf, status, Some("test_error")).await
     })
     .await
 }
 
+/// InfoController explicitly renders a styleguide layout, but this checkout
+/// has no styleguide template. MissingTemplate is an expected exception.
 async fn styleguide(State(app): State<AppState>, req: Request) -> Response {
-    let tpl = canvas_root().join("app/views/info/styleguide.html.erb");
-    if tpl.exists() {
-        let (parts, body) = req.into_parts();
-        return crate::proxy::forward_parts(&app, parts, body, "styleguide template present").await;
-    }
-    let (parts, _body) = req.into_parts();
-    page::error_pages::exception_page(
-        app,
-        parts,
-        axum::body::Bytes::new(),
-        "ActionView::MissingTemplate",
-        "Missing template info/styleguide".into(),
-        "o=info;n=styleguide;",
-        &[("controller", "info"), ("action", "styleguide")],
-    )
+    let (parts, _) = req.into_parts();
+    let headers = parts.headers.clone();
+    page::serve_error_page(app, parts, axum::body::Bytes::new(), move |mut r| async move {
+        r.ctx.localized = true;
+        error_pages::render_missing_template_at(&mut r, &headers, Default::default()).await
+    })
     .await
 }

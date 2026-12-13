@@ -20,6 +20,9 @@ fn hex(bytes: &[u8]) -> String {
 
 /// What a course, account, or group `@context` changes in the base `ENV`.
 pub struct ContextEnv {
+    pub horizon_account: bool,
+    pub theme: Option<super::brand::Theme>,
+    pub brand_features: std::collections::HashMap<&'static str, bool>,
     /// `external_tools/_global_nav_menu_items` with this `@context`'s
     /// `required_permissions` grants; `None` uses the shell's (root account).
     pub global_nav_tools: Option<Vec<super::shell::GlobalNavTool>>,
@@ -95,7 +98,7 @@ pub struct BlueprintUi {
 
 pub struct AccountEnv {
     pub has_courses: bool,
-    pub horizon_locked: bool,
+    pub horizon_locked: Option<bool>,
 }
 
 pub struct Inputs<'a> {
@@ -109,9 +112,8 @@ pub struct Inputs<'a> {
     pub context: Option<&'a ContextEnv>,
     /// `@context` is the user (the page sets `ENV.current_context` to them).
     pub user_context: bool,
-    /// `external_tools_display_hashes(:top_navigation)` for a user `@context`
-    /// (`User#account`'s tools), when the root's flag is on and any exists.
-    pub user_top_nav_tools: Option<Vec<Value>>,
+    /// `external_tool_display_hash` adds postMessage origins while building top navigation.
+    pub top_nav_scopes: Option<&'a Value>,
     /// `page_view_path(@page_view.id, page_view_token: @page_view.token)`.
     pub page_view_update_url: Option<&'a str>,
 }
@@ -136,7 +138,8 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     // JS_ENV_ROOT_ACCOUNT_SERVICES
     features.insert("account_survey_notifications".into(), json!(s.survey_notifications));
     for f in BRAND_ACCOUNT_FEATURES {
-        let on = s.brand_flags.as_ref().map_or_else(|| s.flag(Owner::Root, f), |b| b[f]);
+        let on = i.context.and_then(|c| c.brand_features.get(f)).copied()
+            .unwrap_or_else(|| s.brand_flags.as_ref().map_or_else(|| s.flag(Owner::Root, f), |b| b[f]));
         features.insert(f.to_string(), json!(on));
     }
     let cx = i.context;
@@ -148,7 +151,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         "id": s.user.id,
         "anonymous_id": base36(s.user.id),
         "display_name": s.user.short_name(),
-        "avatar_image_url": s.avatar_url,
+        "avatar_image_url": (!s.avatar_url.is_empty()).then_some(&s.avatar_url),
         "html_url": format!("{}/about/{}", s.base_url, s.user.id),
         // `User#pronouns`: nil unless the root allows them, translated
         "pronouns": s.user.pronouns.as_deref().filter(|_| s.root_settings.truthy("can_add_pronouns")).map(|p| crate::i18n::pronouns(&s.locale, p)),
@@ -169,12 +172,12 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         env.insert(k.to_string(), v);
     };
     put("ASSET_HOST", Value::Null);
-    put("active_brand_config_json_url", json!(s.brand_url(a, "json", false)));
-    put("active_brand_config", s.brand.as_ref().map_or(Value::Null, |b| b.json.clone()));
+    put("active_brand_config_json_url", json!(s.brand_url_in(cx, a, "json", false)));
+    put("active_brand_config", s.brand_in(cx).map_or(Value::Null, |b| b.json.clone()));
     put("confetti_branding_enabled", json!(s.flag(Owner::SiteAdmin, "confetti_branding")));
     put(
         "url_to_what_gets_loaded_inside_the_tinymce_editor_css",
-        json!([s.brand_url(a, "css", false), a.css_url("what_gets_loaded_inside_the_tinymce_editor", &variant)?, fonts]),
+        json!([s.brand_url_in(cx, a, "css", false), a.css_url("what_gets_loaded_inside_the_tinymce_editor", &variant)?, fonts]),
     );
     put(
         "url_for_high_contrast_tinymce_editor_css",
@@ -290,13 +293,11 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     mac.update(uuid.as_bytes());
     put("user_cache_key", json!(hex(&mac.finalize().into_bytes())));
     if s.flag(Owner::Root, "top_navigation_placement") {
-        // a course or account page puts its own list over this one; a user
-        // `@context` lists the tools of the user's account (`User#account`)
-        match (&i.user_top_nav_tools, i.user_context && s.lists_top_navigation_tools()) {
-            (Some(t), true) => put("top_navigation_tools", json!(t)),
-            (None, true) => return Err("top_navigation tools without a course or account"),
-            (_, false) => put("top_navigation_tools", json!([])),
+        if let Some(scopes) = i.top_nav_scopes {
+            put("LTI_TOOL_SCOPES", scopes.clone());
         }
+        // The context's tools replace this entry in place when the action's ENV is merged.
+        put("top_navigation_tools", json!([]));
     }
     put("horizon_course", json!(course.is_some_and(|c| c.horizon)));
     if let Some(a) = cx.and_then(|c| c.account.as_ref()) {
@@ -305,8 +306,8 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     }
     put(
         "HORIZON_ACCOUNT",
-        if cx.is_some_and(|c| c.course.is_some() || c.account.is_some()) {
-            json!(false)
+        if let Some(c) = cx.filter(|c| c.course.is_some() || c.account.is_some()) {
+            json!(c.horizon_account)
         } else {
             Value::Null
         },

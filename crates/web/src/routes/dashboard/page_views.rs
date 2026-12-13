@@ -1033,9 +1033,11 @@ async fn try_render_widget_or_educator_dashboard(
     } else {
         let widget_allowed = shell.flag(Owner::Root, "widget_dashboard")
             || flag_env.feature_allowed(root_target, "widget_dashboard").await?;
-        let prefers_widget = matches!(
+        // `prefers_widget_dashboard?` returns the stored value, so any
+        // Ruby-truthy preference (e.g. "yes") opts in.
+        let prefers_widget = !matches!(
             pref_hash_get(prefs_vec, "widget_dashboard_user_preference"),
-            Some(Yaml::Bool(true))
+            None | Some(Yaml::Nil | Yaml::Bool(false))
         );
         if !widget_allowed || !prefers_widget {
             false

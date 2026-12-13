@@ -192,18 +192,21 @@ fn inspect_fields(fields: impl IntoIterator<Item = (String, String)>) -> String 
     render(&root)
 }
 
-/// `request.request_parameters`, inspected, for a form or JSON body by its
-/// content type; `None` for another body type.
+/// Rack text form fields and Rails' JSON MIME aliases share the same
+/// filtered Ruby inspection. File parts still require the upload parser.
 pub fn inspect_body(content_type: Option<&str>, body: &[u8]) -> Option<String> {
     let ct = content_type.unwrap_or("");
-    if ct.starts_with("application/x-www-form-urlencoded") {
-        Some(inspect_form(body))
-    } else if ct.starts_with("multipart/related") {
-        super::params::multipart_fields(ct, body).map(inspect_fields)
-    } else if ct.starts_with("application/json") {
-        Some(inspect_json(body))
-    } else {
-        None
+    let media = ct.split(';').next().unwrap_or("").trim();
+    match media {
+        "" | "application/x-www-form-urlencoded" => Some(inspect_form(body)),
+        "multipart/related" => super::params::multipart_fields(ct, body).map(inspect_fields),
+        "multipart/form-data" => {
+            let fields = super::Params::from_query("").with_multipart(ct, body)?;
+            Some(inspect_json(&serde_json::to_vec(&fields.tree_json()).ok()?))
+        }
+        "text/x-json" | "application/jsonrequest" | "application/problem+json" => Some(inspect_json(body)),
+        _ if media.starts_with("application/json") => Some(inspect_json(body)),
+        _ => None,
     }
 }
 
@@ -255,39 +258,48 @@ fn hostname() -> String {
     std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
-fn mime(path: &str, json: bool, js: bool, accept: Option<&str>, path_parameters: &[(&str, &str)]) -> Y {
-    let s = |v: &str| Y::Str(v.into());
-    let (symbol, synonyms, string) = if path_parameters.contains(&("format", "mp4")) {
-        (Some("mp4"), vec![], "video/mp4")
-    } else if path_parameters.contains(&("format", "zip")) {
-        (Some("zip"), vec![], "application/zip")
-    } else if path_parameters.contains(&("format", CSV_DEFAULT)) {
-        (Some("csv"), vec![], "text/csv")
-    } else if path.ends_with(".atom") || path_parameters.contains(&("format", "atom")) {
-        (Some("atom"), vec![], "application/atom+xml")
-    } else if path_parameters.contains(&("format", "rss")) {
-        (Some("rss"), vec![], "application/rss+xml")
-    } else if path_parameters.contains(&("format", "csv")) {
-        (Some("csv"), vec![], "text/csv")
-    } else if js {
-        (Some("js"), vec!["application/javascript", "application/x-javascript"], "text/javascript")
+fn mime(path: &str, json: bool, accept: Option<&str>) -> Y {
+    // a registered path extension decides the format before Accept
+    request_mime(if path.ends_with(".atom") {
+        "atom"
     } else if accept.is_some_and(|a| a.starts_with("text/plain")) {
-        (Some("text"), vec![], "text/plain")
+        "text"
     } else if !json && accept.map(str::trim) == Some("*/*") {
-        // `Mime::ALL`: no symbol or synonyms
-        (None, vec![], "*/*")
+        "*/*"
     } else if json {
-        (Some("json"), vec!["text/x-json", "application/jsonrequest", "application/problem+json"], "application/json")
+        "json"
     } else {
-        (Some("html"), vec!["application/xhtml+xml"], "text/html")
+        "html"
+    })
+}
+
+/// A route's `format` default or path extension, which wins over the
+/// negotiated format.
+fn path_format(path_parameters: &[(&str, &str)]) -> Option<&'static str> {
+    path_parameters.iter().find(|(k, _)| *k == "format").and_then(|&(_, v)| match v {
+        "mp4" => Some("mp4"),
+        "zip" => Some("zip"),
+        CSV_DEFAULT => Some("csv"),
+        "atom" => Some("atom"),
+        "rss" => Some("rss"),
+        "csv" => Some("csv"),
+        _ => None,
+    })
+}
+
+fn request_mime(symbol: &str) -> Y {
+    let s = |v: &str| Y::Str(v.into());
+    let (sym, string, synonyms) = match super::format::MIME_SET.iter().find(|(name, ..)| *name == symbol) {
+        Some(&(sym, string, synonyms)) => (Y::Symbol(sym.into()), string, synonyms),
+        None if symbol == "*/*" => (Y::Nil, "*/*", &[][..]),
+        None => return Y::Object { class: "Mime::NullType".into(), ivars: vec![] },
     };
     Y::Object {
         class: "Mime::Type".into(),
         ivars: vec![
-            (s("symbol"), symbol.map_or(Y::Nil, |sym| Y::Symbol(sym.into()))),
-            (s("synonyms"), Y::Array(synonyms.into_iter().map(s).collect())),
+            (s("symbol"), sym),
+            (s("synonyms"), Y::Array(synonyms.iter().copied().map(s).collect())),
             (s("string"), s(string)),
-            // `Object#hash`: per Ruby process
             (s("hash"), Y::Int(0)),
         ],
     }
@@ -304,13 +316,16 @@ pub async fn log(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_context_
     log_team(ctx, parts, raised, request_context_id, "unknown").await
 }
 
-/// [`log`] when `fix_xhr_requests` (or a JS Accept header) set `request.format = :js`.
-pub async fn log_js(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_context_id: &str) -> Result<i64, Fallback> {
+/// A rescued action has the negotiated request format, including any
+/// format change made by fix_xhr_requests.
+pub(crate) async fn log_with_format(
+    ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_context_id: &str, format: &str, team: &str,
+) -> Result<i64, Fallback> {
     let who = Who {
         user_id: ctx.login.as_ref().map(|l| l.user.id),
         account_id: ctx.domain_root_account.id,
     };
-    Ok(log_for_team_fmt(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id, "unknown", true).await?)
+    Ok(log_for_team_fmt(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id, team, Some(format)).await?)
 }
 
 /// [`log`] for an exception raised in a file `config/teams/*.yml` owns
@@ -320,7 +335,7 @@ pub async fn log_team(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_con
         user_id: ctx.login.as_ref().map(|l| l.user.id),
         account_id: ctx.domain_root_account.id,
     };
-    Ok(log_for_team_fmt(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id, team, false).await?)
+    Ok(log_for_team_fmt(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id, team, None).await?)
 }
 
 /// [`log`] before a [`Ctx`] exists (a refusal inside `load_user`).
@@ -332,7 +347,7 @@ pub async fn log_for(
     raised: &Raised<'_>,
     request_context_id: &str,
 ) -> Result<i64, canvas_db::Error> {
-    log_for_team_fmt(pool, now, who, parts, raised, request_context_id, "unknown", false).await
+    log_for_team_fmt(pool, now, who, parts, raised, request_context_id, "unknown", None).await
 }
 
 /// [`log_for`] with the owning team (`inst.team`).
@@ -353,7 +368,7 @@ pub async fn log_for_team(
         raised,
         request_context_id,
         team,
-        false,
+        None,
     )
     .await
 }
@@ -391,7 +406,7 @@ async fn log_for_team_fmt(
     raised: &Raised<'_>,
     request_context_id: &str,
     team: &str,
-    js: bool,
+    format: Option<&str>,
 ) -> Result<i64, canvas_db::Error> {
     let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
     let s = |v: &str| Y::Str(v.into());
@@ -404,7 +419,11 @@ async fn log_for_team_fmt(
         // request came with, not the session it loads
         (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
         (s("meta_headers"), s(raised.meta_headers)),
-        (s("format"), mime(parts.uri.path(), raised.json, js, header("accept").as_deref(), raised.path_parameters)),
+        (s("format"), if let Some(f) = path_format(raised.path_parameters) {
+            request_mime(f)
+        } else {
+            format.map_or_else(|| mime(parts.uri.path(), raised.json, header("accept").as_deref()), request_mime)
+        }),
     ];
     push_request_env(&mut data, parts, raised.path_parameters, raised.request_parameters);
     if let Some(auth) = header("authorization")
@@ -538,7 +557,7 @@ pub async fn log_captured(
         (s("request_id"), s(request_context_id)),
         (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
         (s("meta_headers"), s(c.meta_headers)),
-        (s("format"), mime(parts.uri.path(), parts.uri.path().starts_with("/api/"), false, header("accept").as_deref(), &[])),
+        (s("format"), mime(parts.uri.path(), parts.uri.path().starts_with("/api/"), header("accept").as_deref())),
     ];
     let path_parameters = route_path_parameters(parts);
     let path_parameters: Vec<(&str, &str)> = path_parameters.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -793,8 +812,7 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
     }
     out.push(("controller".into(), controller.into()));
     out.push(("action".into(), action.into()));
-    // Journey splits the path before unescaping each captured segment.
-    // A literal '+' in a path is not a space.
+    // Journey splits before decoding. A literal + in a path is not a space.
     out.extend(binds.into_iter().map(|(key, value)| (key, crate::activity::percent_decode(&value))));
     if let (false, Some(ext)) = (api, suffix) {
         out.push(("format".into(), ext.into()));

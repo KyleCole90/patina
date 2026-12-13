@@ -30,6 +30,11 @@
   <link rel="apple-touch-icon" href="{{ apple_touch_icon }}" />
   <link rel="icon" type="image/x-icon" href="{{ favicon }}" />
   {{ head_extra }}
+{%- if global_includes and account_css %}
+{%- for url in account_css %}
+  <link rel="stylesheet" href="{{ url }}" media="all" />
+{%- endfor %}
+{%- endif %}
   <script>if (navigator.userAgent.match(/(MSIE|Trident\/)/)) location.replace('/ie-is-not-supported.html')</script>
   <script>
     INST = {{ inst }};
@@ -56,7 +61,7 @@
 </head>
 
 <body class="{{ body_class }}">
-{%- if masquerade %}
+{%- if masquerade and not content_only %}
   <div role="alert" class="screenreader-only">
 {%- if masquerade.student_view_course %}
         {{ t("You are currently logged into Student View") }}
@@ -66,49 +71,20 @@
   </div>
 {%- endif %}
 
-<noscript>
-  <div role="alert" class="ic-flash-static ic-flash-error">
-    <div class="ic-flash__icon" aria-hidden="true">
-      <i class="icon-warning"></i>
-    </div>
-    <h1>{{ t("You need to have JavaScript enabled in order to access this site.", key="shared.static_notices.javascript_required") }}</h1>
-  </div>
-</noscript>
-{%- if theme_preview_editing %}
-
-  <div role="alert" class="ic-flash-static ic-flash-info ic-flash--Theme-Editor">
-      {{ t("You're editing your Canvas Theme! The changes have not been applied yet.") }}
-  </div>
-{%- elif theme_preview_account %}
-
-  <div role="alert" class="ic-flash-static ic-flash-info ic-flash--Theme-Editor">
-      {{ t("You're editing your Canvas Theme! Apply or cancel changes from within the *Theme Editor*.", wrapper='<a target="_top" href="/accounts/' ~ theme_preview_account ~ '/theme_editor">\\1</a>') }}
-{%- if theme_preview_note %}
-        <br />
-        {{ t("Note: sub-account themes are not active during this preview. ") }}
-{%- endif %}
-  </div>
-{%- endif %}
-{%- if bouncing_notice %}
-
-  <div role="alert" class="ic-flash-static ic-flash-warning">
-    <div class="ic-flash__icon" aria-hidden="true">
-      <i class="icon-warning"></i>
-    </div>
-    {{ t("There appears to be a problem with one of your contact methods. Please check your *Settings Page*.", key="shared.static_notices.bouncing_communication_channels", wrapper='<a href="/profile/settings">\\1</a>') }}
-  </div>
+{%- if not content_only %}
+{% include "static_notices.html" %}
 {%- endif %}
 
 <div id="flash_message_holder"></div>
 <div id="flash_screenreader_holder"></div>
-{% if top_nav %}
+{% if top_nav and not content_only %}
   <div id="drawer-layout-mount-point"></div>
 {%- endif %}
 {%- if show_study_assist %}
   <div id="study_assist_drawer_layout_mount_point"></div>
 {%- endif %}
-<div id="application" class="ic-app ">
-{%- if not no_headers %}
+<div id="application" class="ic-app {% if content_only %}content-only{% endif %}">
+{%- if not no_headers and not content_only %}
 {% include "nav_header.html" %}
 {%- endif %}
 
@@ -118,11 +94,11 @@
   </div>
 
   <div id="wrapper" class="ic-Layout-wrapper">
-{%- if instui_topnav %}
+{%- if instui_topnav and not content_only %}
       <div class="instui-topnav-container">
         <div id="react-instui-topnav"></div>
       </div>
-{%- elif crumbs %}
+{%- elif crumbs and not content_only %}
         <div class="ic-app-nav-toggle-and-crumbs no-print">
 {%- if tabs or left_side %}
             <button type="button" id="courseMenuToggle" class="Button Button--link ic-app-course-nav-toggle" aria-live="polite" aria-label="{{ hide_menu_text }}">
@@ -184,7 +160,7 @@
 {%- if not no_headers %}
         <div class="ic-Layout-watermark" aria-hidden="true"></div>
 {%- endif %}
-{%- if left_side %}
+{%- if left_side and not content_only %}
         <div id="left-side"
           class="ic-app-course-menu ic-sticky-on "
           style="display: {{ left_side_display }}"
@@ -193,7 +169,7 @@
             {{ left_side }}
           </div>
         </div>
-{%- elif tabs %}
+{%- elif tabs and not content_only %}
         <div id="left-side"
           class="ic-app-course-menu ic-sticky-on list-view"
           style="display: {{ left_side_display }}"
@@ -224,7 +200,7 @@
         </div>
       </div>
     </div>
-{%- if show_footer %}
+{%- if show_footer and not content_only %}
 <footer role="contentinfo" id="footer" class="ic-app-footer">
   <a href="http://www.instructure.com" class="footer-logo ic-app-footer__logo-link">
     <span class="screenreader-only">
@@ -330,6 +306,9 @@
 {% for b in foot_bundles %}({{ b.container }} || ({{ b.container }} = [])).push('{{ b.name }}');
 {% endfor %}//]]>
 </script>
+{%- endif %}
+{%- if include_js %}
+{% for url in account_js %}<script src="{{ url }}" defer="defer"></script>{% endfor %}
 {%- endif %}
 
 </div> <!-- #application -->

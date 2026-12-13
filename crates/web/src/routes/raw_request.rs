@@ -22,14 +22,7 @@ impl RawRequest {
         let body = axum::body::to_bytes(body, 64 << 20).await.map_err(|_| {
             axum::response::IntoResponse::into_response((axum::http::StatusCode::PAYLOAD_TOO_LARGE, "body too large"))
         })?;
-        let mut copy = axum::http::Request::builder().method(parts.method.clone()).uri(parts.uri.clone()).version(parts.version);
-        if let Some(h) = copy.headers_mut() {
-            *h = parts.headers.clone();
-        }
-        let (mut kept, ()) = copy.body(()).expect("copied request line").into_parts();
-        if let Some(ci) = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
-            kept.extensions.insert(*ci);
-        }
+        let kept = parts.clone();
         let req = Request::from_parts(parts, axum::body::Body::from(body.clone()));
         Ok((req, RawRequest { parts: kept, body }))
     }
@@ -55,18 +48,19 @@ impl RawRequest {
         error_code: &str,
         context: Option<(&str, i64)>,
     ) -> Outcome {
-        let content_type = self.parts.headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
-        // `request.request_parameters`: Rack reads a body with no type as a form
-        let request_parameters = match content_type {
-            _ if self.body.is_empty() => api::error_report::inspect_form(b""),
-            None => api::error_report::inspect_form(&self.body),
-            Some(t) if t.starts_with("multipart/") || t.starts_with("text/x-json") || t.starts_with("application/jsonrequest") => {
-                return Err(Fallback("BadRequest error report with a multipart body"));
-            }
-            // a type no params parser reads leaves them empty
-            Some(t) => api::error_report::inspect_body(Some(t), &self.body).unwrap_or_else(|| api::error_report::inspect_form(b"")),
-        };
-        let path = api::error_report::route_path_parameters(&self.parts);
+        let mut parts = self.parts.clone();
+        let header = |k: &str| self.parts.headers.get(k).and_then(|v| v.to_str().ok());
+        // Rack::MethodOverride runs before routing and error reporting.
+        if parts.method == axum::http::Method::POST
+            && let Some(method) = call.params.get("_method").or_else(|| header("x-http-method-override"))
+            && let Ok(method) = method.to_ascii_uppercase().parse::<axum::http::Method>()
+        {
+            parts.method = method;
+        }
+        // serve_json has already accepted any multipart body as text fields.
+        let request_parameters = api::error_report::inspect_body(header("content-type"), &self.body)
+            .unwrap_or_else(|| "{}".into());
+        let path = api::error_report::route_path_parameters(&parts);
         let path: Vec<(&str, &str)> = path.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let get = |key: &str| path.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
         let mut meta = match (get("controller"), get("action")) {
@@ -85,7 +79,7 @@ impl RawRequest {
             request_parameters: &request_parameters,
             json: true,
         };
-        let id = api::error_report::log_team(&call.ctx, &self.parts, &raised, &api::error_report::request_context_id(), team).await?;
+        let id = api::error_report::log_team(&call.ctx, &parts, &raised, &api::error_report::request_context_id(), team).await?;
         Ok(call.error(ApiError::Json(
             status,
             serde_json::json!({

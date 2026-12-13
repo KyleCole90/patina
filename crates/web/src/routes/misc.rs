@@ -90,6 +90,8 @@ async fn privacy_policy(State(app): State<AppState>, req: Request) -> Response {
 /// `equation_image_url` service.
 async fn equation_image(State(app): State<AppState>, req: Request) -> Response {
     let xhr = is_xhr(&req);
+    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
+    let headers = req.headers().clone();
     // the glob segment as Rails' router gives it: the path after the prefix,
     // percent-decoded once (`+` stays)
     let raw = req.uri().path().strip_prefix("/equation_images/").unwrap_or_default().to_string();
@@ -111,7 +113,13 @@ async fn equation_image(State(app): State<AppState>, req: Request) -> Response {
                 format!("{base}{latex}")
             }
         };
-        Ok(cache_buster(xhr, found_bytes(&url)))
+        let mut res = cache_buster(xhr, found_bytes(&url));
+        if call.ctx.login.is_some() {
+            ensure_web_session_cookie(&call.ctx, &headers, rc.as_ref(), &mut res).await;
+        } else if !has_session_cookie(&headers) && let Some(rc) = rc {
+            rc.forget_session_id();
+        }
+        Ok(res)
     })
     .await
 }
@@ -157,11 +165,8 @@ async fn mathman_base(call: &Call) -> Result<Option<String>, Fallback> {
         .await
         .map_err(|_| Fallback("mathman consul error"))?
         .ok_or_else(|| Fallback::raised("MathMan::InvalidConfigurationError", "MathMan::InvalidConfigurationError".into()))?;
-    // `Addressable::URI.parse(url)`, path ending in `/`, joined with "svg"
-    let (pre, query) = base.split_once('?').map_or((base.as_str(), None), |(a, b)| (a, Some(b)));
-    if query.is_some() || pre.contains('#') {
-        return Err(Fallback("mathman base_url with a query"));
-    }
+    // Joining a relative path ("svg") replaces both query and fragment.
+    let pre = base.split(['?', '#']).next().unwrap_or_default();
     Ok(Some(if pre.ends_with('/') { pre.to_string() } else { format!("{pre}/") }))
 }
 
@@ -209,6 +214,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn photo_content_item_uses_the_title_as_text() {
+        use serde_json::json;
+        let item = convert_oembed(json!({
+            "type":"photo", "title":"Image", "url":"https://example.invalid/icon.jpg", "width":80, "height":50
+        })).unwrap();
+        assert_eq!(item, json!({
+            "text":"Image", "title":"Image", "url":"https://example.invalid/icon.jpg",
+            "placementAdvice":{"displayHeight":50, "displayWidth":80, "presentationDocumentTarget":"embed"},
+            "mediaType":"image/jpeg", "@type":"ContentItem", "@id":"https://example.invalid/icon.jpg"
+        }));
+        assert_eq!(convert_oembed(json!({"type":"link","url":"missing scheme"})), Some(json!(null)));
+    }
+
+    #[test]
     fn escapes_like_the_rfc2396_parser() {
         assert_eq!(uri_escape("x^2 + \\frac{1}{2}"), "x%5E2%20+%20%5Cfrac%7B1%7D%7B2%7D");
         assert_eq!(percent_decode("a%20b%2"), Some("a b%2".into()));
@@ -216,61 +235,83 @@ mod tests {
     }
 }
 
-/// `DiscoveryPagesApiController#show`: the domain root account's
-/// `settings[:discovery_page]`, after `require_root_account_management`.
+/// `Account#settings` is a serialized Hash. Only indifferent hashes
+/// treat a stored string as a symbol key.
+fn discovery_settings(raw: Option<&str>) -> Result<canvas_core::yaml::Value, Fallback> {
+    use canvas_core::yaml::Value as Y;
+    match raw.filter(|s| !s.trim().is_empty()).map(api::raised::yaml).transpose()? {
+        None | Some(Y::Nil) => Ok(Y::Hash(Vec::new())),
+        Some(v @ (Y::Hash(_) | Y::HashWithIndifferentAccess(_))) => Ok(v),
+        _ => Err(Fallback::raised(
+            "ActiveRecord::SerializationTypeMismatch",
+            "Attribute was supposed to be a Hash".into(),
+        )),
+    }
+}
+
+/// `DiscoveryPagesApiController#show`.
 async fn discovery_page(State(app): State<AppState>, req: Request) -> Response {
     use canvas_core::yaml::Value as Y;
-    use canvas_policy::enrollment_facts::GroupScope;
-    use canvas_policy::ids::{AccountId, UserId};
-    use serde_json::{Map, Value, json};
+    use serde_json::{Value, json};
     api::serve(app, req, |call| async move {
-        if let Some(res) = crate::routes::sis_jobs::require_user(&call)? {
-            return Ok(res);
-        }
-        let root = call.ctx.domain_root_account.id;
-        let me = call.ctx.user_id().expect("require_user guarantees login");
-        let scope = GroupScope { users: vec![UserId(me)], accounts: vec![AccountId(root)], ..Default::default() };
-        let mut perm = crate::routes::courses::Perm::load(&call, &scope).await?;
-        let can = perm
-            .ask(|p| p.grants(p.account(AccountId(root)), Some(UserId(me)), "manage_account_settings"))
-            .await?;
-        if !can {
-            return Ok(crate::routes::courses::unauthorized(&call));
-        }
+        let (root, _) = match discovery_page_auth(&call).await? {
+            Ok(v) => v,
+            Err(res) => return Ok(res),
+        };
         let pool = call.ctx.app.db.default_pool();
         let text = canvas_db::notify_store::account_settings(pool, root).await?;
-        let settings = match text.as_deref() {
-            Some(t) => api::raised::yaml(t)?,
-            None => Y::Nil,
-        };
+        let settings = discovery_settings(text.as_deref())?;
         let stored = match &settings {
-            Y::Nil => None,
             Y::Hash(entries) => entries.iter().find(|(k, _)| matches!(k, Y::Symbol(s) if s == "discovery_page")).map(|(_, v)| v),
-            _ => return Err(Fallback("account settings that aren't a Hash")),
+            _ => settings.get("discovery_page"),
         };
-        // `.presence || {}`, then `page[:primary] ||= []` and the like
-        let mut page = Map::new();
-        match stored {
-            None | Some(Y::Nil) => {}
-            Some(Y::Hash(entries)) => {
-                for (k, v) in entries {
-                    let Y::Symbol(k) = k else {
-                        return Err(Fallback("discovery_page key that isn't a Symbol"));
-                    };
-                    page.insert(k.clone(), api::raised::yaml_json_utc(v)?);
+        // `page[:primary] ||=` and `page[:secondary] ||=` operate on
+        // symbol keys *before* the JSON conversion stringifies all keys.
+        // A legacy string key and a new symbol default can share the
+        // same spelling. Rails emits both in insertion order on the wire.
+        let mut fields = Vec::new();
+        let mut primary = false;
+        let mut secondary = false;
+        let mut active = false;
+        if let Some(value) = stored.filter(|v| !matches!(v, Y::Nil | Y::Bool(false))) {
+            let entries = value.as_hash().ok_or_else(|| Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()))?;
+            for (key, v) in entries {
+                let name = api::raised::yaml_key(key)?;
+                let mut item = api::raised::yaml_json_utc(v)?;
+                if matches!(key, Y::Symbol(_)) || matches!(value, Y::HashWithIndifferentAccess(_)) {
+                    match name.as_str() {
+                        "primary" | "secondary" => {
+                            primary |= name == "primary";
+                            secondary |= name == "secondary";
+                            if matches!(v, Y::Nil | Y::Bool(false)) {
+                                item = json!([]);
+                            }
+                        }
+                        "active" => {
+                            active = true;
+                            item = Value::Bool(matches!(v, Y::Bool(true)));
+                        }
+                        _ => {}
+                    }
                 }
-            }
-            Some(_) => return Err(Fallback("discovery_page that isn't a Hash")),
-        }
-        for key in ["primary", "secondary"] {
-            if page.get(key).is_none_or(|v| v.is_null() || v == &Value::Bool(false)) {
-                page.insert(key.into(), json!([]));
+                fields.push((name, item));
             }
         }
-        // `discovery_page_active?`: `settings.dig(:discovery_page, :active) == true`
-        let active = page.get("active") == Some(&Value::Bool(true));
-        page.insert("active".into(), Value::Bool(active));
-        Ok(call.json(json!({ "discovery_page": page })))
+        if !primary {
+            fields.push(("primary".into(), json!([])));
+        }
+        if !secondary {
+            fields.push(("secondary".into(), json!([])));
+        }
+        if !active {
+            fields.push(("active".into(), Value::Bool(false)));
+        }
+        let fields = fields.into_iter().map(|(key, value)| {
+            let pair = call.enc.encode(json!({ (key): value }));
+            pair[1..pair.len() - 1].to_owned()
+        }).collect::<Vec<_>>().join(",");
+        let body = format!(r#"{{"discovery_page":{{{fields}}}}}"#);
+        Ok(([(header::CONTENT_TYPE, api::json::CONTENT_TYPE)], body).into_response())
     })
     .await
 }
@@ -321,8 +362,11 @@ struct DiscoveryConfig {
 fn parse_discovery_entry(p: &Param) -> Option<DiscoveryEntry> {
     let Param::Hash(map) = p else { return None };
     let mut entry = DiscoveryEntry { provider_id: None, label: None, icon: None, keys: Vec::new() };
-    for (k, v) in map {
-        match k.as_str() {
+    // Strong Parameters builds the result in filter order. That order
+    // survives deep_symbolize_keys and is persisted in accounts.settings.
+    for k in ["authentication_provider_id", "label", "icon"] {
+        let Some(v) = map.get(k) else { continue };
+        match k {
             "authentication_provider_id" => {
                 let val = match v {
                     Param::Num(n) => n.parse::<i64>().map(serde_json::Value::from).unwrap_or_else(|_| serde_json::Value::String(n.clone())),
@@ -380,8 +424,9 @@ fn parse_discovery_page_params(call: &Call) -> Result<DiscoveryConfig, Response>
         }
         Ok(out)
     };
-    for (k, v) in dp {
-        match k.as_str() {
+    for k in ["primary", "secondary", "active"] {
+        let Some(v) = dp.get(k) else { continue };
+        match k {
             "primary" => {
                 if !matches!(v, Param::Null) {
                     cfg.primary = parse_section(v)?;
@@ -465,7 +510,7 @@ async fn discovery_page_upsert(State(app): State<AppState>, req: Request) -> Res
             Ok(v) => v,
             Err(res) => return Ok(res),
         };
-        let cfg = match parse_discovery_page_params(&call) {
+        let mut cfg = match parse_discovery_page_params(&call) {
             Ok(c) => c,
             Err(res) => return Ok(res),
         };
@@ -474,6 +519,14 @@ async fn discovery_page_upsert(State(app): State<AppState>, req: Request) -> Res
             .await
             .map_err(api::raised::db_err)?;
         let provider_ids: std::collections::HashSet<i64> = providers.iter().map(|p| p.id).collect();
+
+        // Account#sanitize_discovery_page runs before validation and
+        // mutates the same entries that are later serialized to YAML.
+        for entry in cfg.primary.iter_mut().chain(&mut cfg.secondary) {
+            if let Some(label) = &mut entry.label {
+                *label = crate::user_content::sanitize_default(label)?;
+            }
+        }
 
         // `Validators::AccountSettingsValidator#validate_discovery_page`
         let mut errs: Vec<String> = Vec::new();
@@ -545,20 +598,18 @@ async fn discovery_page_upsert(State(app): State<AppState>, req: Request) -> Res
         let dp_yaml = Y::Hash(dp_yaml_entries);
 
         let text = canvas_db::notify_store::account_settings(pool, root).await?;
-        let mut pairs = match text.as_deref().filter(|s| !s.trim().is_empty()) {
-            None => Vec::new(),
-            Some(raw) => match api::raised::yaml(raw)? {
-                Y::Nil => Vec::new(),
-                Y::Hash(p) | Y::HashWithIndifferentAccess(p) => p,
-                _ => return Err(Fallback("account settings that aren't a Hash")),
-            },
+        let mut settings = discovery_settings(text.as_deref())?;
+        let (pairs, key) = match &mut settings {
+            Y::Hash(pairs) => (pairs, Y::Symbol("discovery_page".into())),
+            Y::HashWithIndifferentAccess(pairs) => (pairs, Y::Str("discovery_page".into())),
+            _ => unreachable!("discovery_settings returns a hash"),
         };
-        if let Some(slot) = pairs.iter_mut().find(|(k, _)| matches!(k, Y::Symbol(s) if s == "discovery_page")) {
+        if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == &key) {
             slot.1 = dp_yaml;
         } else {
-            pairs.push((Y::Symbol("discovery_page".into()), dp_yaml));
+            pairs.push((key, dp_yaml));
         }
-        let encoded = yaml::encode(&Y::Hash(pairs));
+        let encoded = yaml::encode(&settings);
         canvas_db::misc_rows::update_account_settings(pool, root, &encoded, call.ctx.clock.now_naive())
             .await
             .map_err(api::raised::db_err)?;
@@ -585,11 +636,7 @@ async fn discovery_page_upsert(State(app): State<AppState>, req: Request) -> Res
 
 /// `POST /api/v1/discovery_pages/token` (`DiscoveryPagesApiController#token`).
 async fn discovery_page_token(State(app): State<AppState>, req: Request) -> Response {
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use hmac::{Hmac, Mac};
     use serde_json::{Map, Value, json};
-    use sha2::Sha256;
     api::serve_json(app, req, |call| async move {
         let (root, me) = match discovery_page_auth(&call).await? {
             Ok(v) => v,
@@ -600,18 +647,6 @@ async fn discovery_page_token(State(app): State<AppState>, req: Request) -> Resp
             Err(res) => return Ok(res),
         };
         let pool = call.ctx.app.db.default_pool();
-        // Check if asymmetric services-jwt JWK is configured; if so fall back to Rails RS256 signing
-        let jwk = crate::dynamic_settings::find(Some("services-jwt"))
-            .tree("store")
-            .get_failsafe(Some(pool), call.ctx.app.test_mode, "jwk-present.json")
-            .await;
-        if jwk.is_some_and(|v| !v.trim().is_empty()) {
-            return Err(Fallback("discovery_pages token with asymmetric services-jwt"));
-        }
-        let secrets = crate::page::services_jwt::Secrets::load(call.ctx.app.test_mode, call.ctx.rcs_host.is_some());
-        let Some(signing) = secrets.signing.as_deref() else {
-            return Err(Fallback("discovery_pages token missing signing secret"));
-        };
         let providers = canvas_db::misc_rows::active_auth_providers(pool, root)
             .await
             .map_err(api::raised::db_err)?;
@@ -619,17 +654,7 @@ async fn discovery_page_token(State(app): State<AppState>, req: Request) -> Resp
             .await
             .map_err(api::raised::db_err)?;
         let base = crate::session_sync::global_base(pool).await.map_err(api::raised::db_err)?;
-        let custom_labels = crate::policy_flags::enabled(
-            &call.ctx,
-            canvas_db::feature_flags::ContextRef::Account(crate::site_admin::id(&call.ctx).await?),
-            "new_login_ui_custom_labels",
-        )
-        .await?;
-        if custom_labels {
-            return Err(Fallback("discovery_pages token custom message"));
-        }
-
-        let build_links = |entries: &[DiscoveryEntry]| -> Vec<Value> {
+        let build_links = |entries: &[DiscoveryEntry]| -> Result<Vec<Value>, Fallback> {
             let mut links = Vec::new();
             for entry in entries {
                 let pid = entry_provider_id_i64(entry);
@@ -640,7 +665,8 @@ async fn discovery_page_token(State(app): State<AppState>, req: Request) -> Resp
                 } else {
                     format!("/login/{auth_type}/{}", prov.id)
                 };
-                let label = entry.label.as_deref().unwrap_or("");
+                // Account#discovery_page_link_for also cleans preview labels.
+                let label = crate::user_content::sanitize_default(entry.label.as_deref().unwrap_or(""))?;
                 let mut m = Map::new();
                 m.insert("label".into(), json!(label));
                 if let Some(icon) = &entry.icon {
@@ -649,7 +675,7 @@ async fn discovery_page_token(State(app): State<AppState>, req: Request) -> Resp
                 m.insert("path".into(), json!(path));
                 links.push(Value::Object(m));
             }
-            links
+            Ok(links)
         };
 
         let now = call.ctx.clock.now().timestamp();
@@ -662,18 +688,14 @@ async fn discovery_page_token(State(app): State<AppState>, req: Request) -> Resp
         payload.insert("jti".into(), json!(crate::page::services_jwt::random_uuid_v4()));
         payload.insert("sub".into(), json!((base + me).to_string()));
         payload.insert("org".into(), json!(org));
-        payload.insert("primary".into(), Value::Array(build_links(&cfg.primary)));
-        payload.insert("secondary".into(), Value::Array(build_links(&cfg.secondary)));
+        payload.insert("primary".into(), Value::Array(build_links(&cfg.primary)?));
+        payload.insert("secondary".into(), Value::Array(build_links(&cfg.secondary)?));
+        // OSS Account#discovery_page_allowed? is false even with custom labels.
         payload.insert("customMessageDiscovery".into(), Value::Null);
         payload.insert("scope".into(), json!("discovery.preview"));
 
-        let jws_head = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
-        let jws_body = URL_SAFE_NO_PAD.encode(Value::Object(payload).to_string().as_bytes());
-        let signing_input = format!("{jws_head}.{jws_body}");
-        let mut mac = Hmac::<Sha256>::new_from_slice(signing).expect("any key length");
-        mac.update(signing_input.as_bytes());
-        let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-        let token = format!("{signing_input}.{sig}");
+        crate::after_write::note_context("Account", root);
+        let token = crate::page::services_jwt::sign_unencrypted(pool, call.ctx.app.test_mode, &Value::Object(payload)).await?;
         Ok(call.json(json!({ "token": token })))
     })
     .await
@@ -829,20 +851,141 @@ async fn oembed_retrieve(State(app): State<AppState>, req: Request) -> Response 
         let Some(token) = r.params.get("oembed_token").filter(|s| !s.trim().is_empty()) else {
             return render_400_page_req(r, None, false).await;
         };
-        // `JSON::JWT.decode`: valid compact JWT has 3 dot-separated base64url segments with JSON object header+payload
-        let parts_jwt: Vec<&str> = token.split('.').collect();
-        if parts_jwt.len() != 3 {
-            let mut res = StatusCode::BAD_REQUEST.into_response();
-            let h = res.headers_mut();
-            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            h.remove(header::PRAGMA);
-            ensure_web_session_cookie(&r.ctx, &req_headers, rc.as_ref(), &mut res).await;
-            return Ok(res);
-        }
-        Err(Fallback("oembed_retrieve external HTTP fetch"))
+        let mut res = match retrieve_oembed(&r, token).await? {
+            Oembed::Invalid => {
+                let mut res = StatusCode::BAD_REQUEST.into_response();
+                res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+                res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                res
+            }
+            Oembed::MissingTool => {
+                return page::error_pages::render_not_found(&r, None, &req_headers, Default::default()).await;
+            }
+            Oembed::Denied(message) => api::Encoding::default().render(
+                StatusCode::UNAUTHORIZED, serde_json::json!({ "message": message }),
+            ),
+            Oembed::Item(item) => cache_buster(xhr, api::Encoding::default().render(StatusCode::OK, serde_json::json!([item]))),
+        };
+        ensure_web_session_cookie(&r.ctx, &req_headers, rc.as_ref(), &mut res).await;
+        Ok(res)
     })
     .await
+}
+
+enum Oembed {
+    Invalid,
+    MissingTool,
+    Denied(String),
+    Item(serde_json::Value),
+}
+
+/// Lti::Concerns::Oembed. Only the issuer is read before verification.
+/// The URL and endpoint both come from signed claims, never query params.
+async fn retrieve_oembed(req: &Req, token: &str) -> Result<Oembed, Fallback> {
+    use canvas_db::lti_rows as db;
+    use page::services_jwt::{self, Jose, JoseError};
+    let pool = req.ctx.app.db.default_pool();
+    let parts: Vec<_> = token.as_bytes().split(|&b| b == b'.').collect();
+    if parts.len() != 3 {
+        return Ok(Oembed::Invalid);
+    }
+    let Ok((_, claims, _)) = services_jwt::jws_parts(&parts) else {
+        return Ok(Oembed::Invalid);
+    };
+    let Some(issuer) = claims.get("iss").and_then(|v| v.as_str()) else {
+        return Ok(Oembed::MissingTool);
+    };
+    let root = req.ctx.domain_root_account.id;
+    let Some(key) = db::find_active_tool_secret_by_consumer_key(pool, root, issuer).await? else {
+        return Ok(Oembed::MissingTool);
+    };
+    let claims = match services_jwt::jose_decode(token.as_bytes(), Some(key.as_bytes())) {
+        Ok(Jose::Jws(claims)) => claims,
+        Err(JoseError::InvalidFormat) => return Ok(Oembed::Invalid),
+        _ => return Ok(Oembed::Denied("Error validating oembed_token signature".into())),
+    };
+    let now = req.ctx.clock.now_naive();
+    let ts = now.and_utc().timestamp();
+    let me = req.ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?.user.id;
+    let (lti_id, stored) = db::user_lti_ids(pool, me).await?;
+    let generated = if stored.is_none() {
+        let shard = canvas_db::default_shard_id(pool).await?;
+        let asset = format!("user_{}", shard * canvas_core::id::IDS_PER_SHARD + me);
+        Some(super::lti::crypto::hmac_sha1_hex(&asset, req.ctx.app.encryption_keys.current()))
+    } else {
+        None
+    };
+    let aud = crate::security_yml::lti_iss().unwrap_or("https://canvas.instructure.com");
+    let sub = claims.get("sub").and_then(|v| v.as_str());
+    let mut error = services_jwt::validate_standard_claims(&claims, aud, ts, "sub", "jti").into_iter().next();
+    if error.is_none() {
+        let text = |v: &serde_json::Value| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string());
+        let nonce = format!("nonce:{}:{}", text(&claims["sub"]), text(&claims["jti"]));
+        let iat = claims["iat"].as_f64().unwrap_or_default() as i64;
+        let exp = claims["exp"].as_f64().unwrap_or_default() as i64;
+        let age = exp.saturating_sub(iat).min(i64::MAX - ts - 60);
+        if !super::lti::ims_services::check_and_store_nonce_redis(&nonce, iat, age, ts)? {
+            error = Some("the 'jti' is invalid".into());
+        }
+    }
+    // same_user? computes and persists the user's opaque id even if the
+    // assertions fail. There is no proxy retry after the nonce is stored.
+    if let Some(id) = &generated {
+        db::set_user_lti_context_id(pool, me, id, now).await.map_err(|_| Fallback::AFTER_WRITE)?;
+    }
+    if !sub.is_some_and(|s| Some(s) == stored.as_deref().or(generated.as_deref()) || Some(s) == lti_id.as_deref()) {
+        return Ok(Oembed::Denied("The current user has changed".into()));
+    }
+    if let Some(message) = error {
+        return Ok(Oembed::Denied(message));
+    }
+    // ExternalContentController rescues retrieval/parse errors to {}.
+    let item = async {
+        let endpoint = claims.get("endpoint")?.as_str()?;
+        let url = api::params::cgi_escape(claims.get("url")?.as_str()?);
+        let sep = if endpoint.contains('?') { '&' } else { '?' };
+        let uri = format!("{endpoint}{sep}url={url}&format=json");
+        let res = crate::canvas_http::get(&uri, 3, req.ctx.app.test_mode).await.ok()?;
+        convert_oembed(serde_json::from_slice(&res.body).ok()?)
+    }.await.unwrap_or_else(|| serde_json::json!({}));
+    Ok(Oembed::Item(item))
+}
+
+/// Lti::ContentItemConverter.convert_oembed
+fn convert_oembed(data: serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::{Value, json};
+    let kind = data["type"].as_str()?;
+    let url = data["url"].as_str().unwrap_or_default();
+    let (text, media, target) = match kind {
+        "photo" if url.starts_with("http") => {
+            let media = [data["text"].as_str().unwrap_or_default(), url].into_iter()
+                .map(crate::file_store::mimetype).find(|m| *m != "unknown/unknown").unwrap_or("image");
+            (&data["title"], media, "embed")
+        }
+        "link" if url.starts_with("http") || url.starts_with("mailto") => (&data["text"], "text/html", "window"),
+        "video" | "rich" => (&data["html"], "text/html", "embed"),
+        _ => return Some(Value::Null),
+    };
+    let mut placement = json!({});
+    for (key, field) in [("displayHeight","height"),("displayWidth","width")] {
+        if !data[field].is_null() {
+            placement[key] = data[field].clone();
+        }
+    }
+    placement["presentationDocumentTarget"] = json!(target);
+    let mut item = json!({});
+    for (key, value) in [("text",text),("title",&data["title"]),("url",&data["url"])] {
+        if !value.is_null() {
+            item[key] = value.clone();
+        }
+    }
+    item["placementAdvice"] = placement;
+    item["mediaType"] = json!(media);
+    item["@type"] = json!("ContentItem");
+    if !data["url"].is_null() {
+        item["@id"] = data["url"].clone();
+    }
+    Some(item)
 }
 
 /// Renders `shared/errors/400_message.html.erb` (400 HTML Page Error).
@@ -928,55 +1071,37 @@ async fn block_editor_show_page(
     let Some(be) = canvas_db::misc_rows::find_block_editor(pool, id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    let shell = if req.ctx.login.is_some() {
-        Shell::load(&req).await?
-    } else {
-        Shell::load_anonymous(&req).await?
-    };
+    let shell = Shell::load(&req).await?;
+    // BlockEditor belongs to a WikiPage. Loading the page through the
+    // policy loader includes its wiki, group or course and enrollments.
     let can_read = match be.context_type.as_str() {
-        "Course" => {
-            if let Some(login) = req.ctx.login.as_ref() {
-                let ctx = CourseShell::load_any_root(&req, &shell, be.context_id, &["read"]).await?;
-                let _ = login;
-                ctx.can("read")
-            } else {
-                let Some(c) = canvas_db::misc_rows::find_course_public_meta(pool, be.context_id).await? else {
-                    return Err(Fallback::NOT_FOUND);
-                };
-                c.is_public && c.workflow_state == "available"
-            }
-        }
-        "Account" => {
-            if req.ctx.login.is_some() {
-                let ctx = AccountShell::load_any_root(&req, &shell, be.context_id, &["read"]).await?;
-                ctx.can("read")
-            } else {
-                false
-            }
-        }
         "WikiPage" => {
-            let Some(wp) = canvas_db::misc_rows::find_wiki_page_course(pool, be.context_id).await? else {
-                return Err(Fallback("block_editor wiki_page without course"));
+            use canvas_policy::ids::{AccountId, UserId};
+            use canvas_policy::wiki_page::{WikiScope, load_wiki};
+            let user = UserId(shell.user.id);
+            let facts = load_wiki(pool, &WikiScope {
+                users: vec![user],
+                accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
+                wiki_pages: vec![be.context_id],
+                ..Default::default()
+            }).await?;
+            let wp = facts.wiki.wiki_pages.get(&be.context_id).ok_or_else(|| Fallback::nil_method("grants_right?"))?;
+            let env = canvas_flags::Env {
+                pool,
+                registry: &req.ctx.app.flags,
+                site_admin_id: Some(shell.site_admin),
+                domain_root_account_id: Some(shell.root.id),
+                local: req.ctx.app.test_mode,
             };
-            let published = wp.workflow_state == "active";
-            let unpublished = wp.workflow_state == "unpublished";
-            if req.ctx.login.is_some() {
-                let ctx = CourseShell::load_any_root(
-                    &req,
-                    &shell,
-                    wp.course_id,
-                    &["read", "read_course_content", "manage_wiki_update", "read_as_admin"],
-                )
-                .await?;
-                let read_wiki = ctx.can("read");
-                let view_unpub = ctx.can("manage_wiki_update") || ctx.can("read_as_admin");
-                let read_content = ctx.can("read_course_content") || read_wiki;
-                (unpublished && view_unpub && read_content) || (published && read_wiki)
-            } else {
-                published && wp.course_is_public && wp.course_workflow_state == "available"
-            }
+            crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
+                .settle(&env, |flags| {
+                    canvas_policy::Policy::new(&facts, flags, req.ctx.clock.now_naive()).wiki_page_can_read(wp, Some(user))
+                })
+                .await?
         }
-        _ => return Err(Fallback("block_editor unsupported context type")),
+        "Course" => CourseShell::load_any_root(&req, &shell, be.context_id, &["read"]).await?.can("read"),
+        "Account" => AccountShell::load_any_root(&req, &shell, be.context_id, &["read"]).await?.can("read"),
+        _ => return Err(Fallback::nil_method("grants_right?")),
     };
     if !can_read {
         let heading_tag = if req.params.get("embedded").is_some_and(|v| !v.is_empty()) { "h3" } else { "h1" };
@@ -995,7 +1120,8 @@ async fn block_editor_show_page(
             r#"<body class="full-width bare-layout">"#.to_string()
         };
         let p = Page {
-            title: Some(crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[])),
+            // The ERB provide block includes the surrounding newlines.
+            title: Some(format!("\n  {}\n", crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[]))),
             bare: true,
             bare_body: Some(bare_body),
             js_env_from_view: true,
@@ -1004,6 +1130,7 @@ async fn block_editor_show_page(
         };
         let mut res = page::render(&req, &shell, p).await?;
         *res.status_mut() = StatusCode::UNAUTHORIZED;
+        ensure_web_session_cookie(&req.ctx, &req_headers, rc.as_ref(), &mut res).await;
         return Ok(res);
     }
 
@@ -1365,50 +1492,18 @@ async fn career_show_page(
     req.ctx.localized = true;
     let pool = req.ctx.app.db.default_pool();
 
-    // `allow_public_horizon_access :show` only skips `require_user` for a public
-    // available horizon course.
-    if req.ctx.login.is_none() {
-        if let CareerCtx::Course(raw) = &cctx {
-            if let Ok(cid) = parse_local_id_req(&req, raw).await {
-                if let Some(c) = canvas_db::misc_rows::find_course_public_meta(pool, cid).await? {
-                    if c.horizon_course && c.is_public && c.workflow_state == "available" {
-                        return Err(Fallback("career public horizon course"));
-                    }
-                }
-            }
-        }
-        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
-            no_context: true,
-            ..Default::default()
-        }));
-    }
+    use canvas_db::feature_flags::ContextRef;
+    use serde_json::{Map, Value, json};
 
-    let root = canvas_db::accounts::layout(pool, req.ctx.domain_root_account.id)
-        .await?
-        .ok_or(Fallback::NOT_FOUND)?;
-    let root_settings = canvas_policy::facts::Settings::parse(root.settings.as_deref());
-    let has_horizon_accounts = root_settings
-        .get("horizon_account_ids")
-        .and_then(|v| v.as_vec())
-        .is_some_and(|v| !v.is_empty());
-
-    let resolve_academic = match &cctx {
+    // get_context runs even when allow_public_horizon_access skips require_user.
+    let (target, public) = match &cctx {
         CareerCtx::Account(raw) => {
             let aid = page::account_id_param(&req, raw).await?;
-            let Some(_a) = canvas_db::accounts::layout(pool, aid).await? else {
-                return Err(Fallback::NOT_FOUND);
-            };
-            if !has_horizon_accounts {
-                true
-            } else {
-                return Err(Fallback("career affiliated account resolution"));
-            }
+            (Some(ContextRef::Account(aid)), false)
         }
         CareerCtx::Course(raw) => {
             let cid = parse_local_id_req(&req, raw).await?;
-            let Some(c) = canvas_db::misc_rows::find_course_public_meta(pool, cid).await? else {
-                return Err(Fallback::NOT_FOUND);
-            };
+            let c = canvas_db::nav_tabs::course(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             if c.workflow_state == "deleted" {
                 return Err(Fallback::NOT_FOUND);
             }
@@ -1416,26 +1511,92 @@ async fn career_show_page(
                 && let Some(enrollment) =
                     canvas_db::recent_activity::find_context_enrollment(pool, cid, login.user.id).await?
             {
-                slot.set(crate::activity::PendingActivity {
-                    enrollment,
-                    clock: req.ctx.clock,
-                });
+                slot.set(crate::activity::PendingActivity { enrollment, clock: req.ctx.clock });
             }
-            !c.horizon_course
+            let public = req.ctx.login.is_none() && c.horizon_course && c.workflow_state == "available"
+                && canvas_db::misc_rows::find_course_public_meta(pool, cid).await?.is_some_and(|c| c.is_public)
+                && crate::policy_flags::enabled(&req.ctx, ContextRef::Account(c.account_id), "horizon_course_setting").await?;
+            (Some(ContextRef::Course(cid)), public)
         }
-        CareerCtx::None => !has_horizon_accounts,
+        CareerCtx::None => (None, false),
     };
-
-    if resolve_academic {
-        let loc = format!(
-            "{}/?content_only=true&force_classic=true&hide_global_nav=true&instui_theme=career",
-            req.base_url()
-        );
+    const THEME: &str = "content_only=true&force_classic=true&hide_global_nav=true&instui_theme=career";
+    let (app, config) = if let Some(me) = req.ctx.user_id() {
+        let experience = super::gated::career_experience(&req.ctx, &req_headers, me, target).await?;
+        (experience.current, experience.config)
+    } else if public {
+        ("career_learner", super::gated::career_config(&req.ctx).await?)
+    } else if let Some(ContextRef::Account(id)) = target
+        && req.html_format && super::gated::horizon_account(&req.ctx, id).await?
+    {
+        let cookie = req_headers.get(header::COOKIE).and_then(|c| c.to_str().ok());
+        let mut res = crate::routes::auth::login_redirect::redirect_to_login(&req, cookie)?;
+        if let Some(location) = res.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()) {
+            let sep = if location.contains('?') { '&' } else { '?' };
+            let url = HeaderValue::from_str(&format!("{location}{sep}{THEME}")).map_err(|_| Fallback::TEMPLATE_ERROR)?;
+            res.headers_mut().insert(header::LOCATION, url);
+        }
+        return Ok(res);
+    } else {
+        return Err(Fallback::LOGIN_REQUIRED);
+    };
+    if app == "academic" {
+        let loc = format!("{}/?{THEME}", req.base_url());
         let mut res = cache_buster(false, crate::redirect::found(&loc));
         ensure_web_session_cookie(&req.ctx, &req_headers, rc.as_ref(), &mut res).await;
         return Ok(res);
     }
-    Err(Fallback("career app experience render"))
+    let shell = if public { Shell::load_anonymous(&req).await? } else { Shell::load_k5(&req).await? };
+    let mut features = Map::new();
+    let root = ContextRef::Account(shell.root.id);
+    for flag in [
+        "horizon_hris_integrations", "horizon_user_profile_page", "horizon_manual_dashboard_builder",
+        "horizon_learning_library", "horizon_learning_library_ms2", "horizon_learning_library_ms3",
+        "horizon_chart_view", "horizon_native_permissions_page", "horizon_block_content_editor",
+        "horizon_native_inbox", "horizon_study_tools", "horizon_autopilot",
+    ] {
+        features.insert(flag.into(), json!(crate::policy_flags::enabled(&req.ctx, root, flag).await?));
+    }
+    let mut env = Map::new();
+    env.insert("CANVAS_CAREER".into(), json!({"FEATURES": features}));
+    let limit = canvas_db::settings::get(pool, "max_group_conversation_size").await?
+        .map_or(100, |s| crate::api::paginate::ruby_to_i(&s));
+    env.insert("MAX_GROUP_CONVERSATION_SIZE".into(), json!(limit));
+    let (remote, launch_key) = if app == "career_learning_provider" {
+        ("canvas_career_learning_provider", "learning_provider_launch_url")
+    } else {
+        ("canvas_career_learner", "learner_launch_url")
+    };
+    let mut remotes = Map::new();
+    remotes.insert(remote.into(), config[launch_key].clone());
+    // Config#public_app_config exposes only the public subtree.
+    let mut public_config = config["public_app_config"].clone();
+    let Some(hosts) = public_config.get_mut("hosts").and_then(Value::as_object_mut) else {
+        // CareerController has already called js_env and remote_env
+        // when an unconfigured Config#public_app_config raises.
+        let method = if public_config.is_null() { "[]" } else { "[]=" };
+        crate::after_write::note_page(Page { env, remotes: Some(Value::Object(remotes)), ..Page::default() });
+        return Err(Fallback::nil_method(method));
+    };
+    hosts.insert("canvas".into(), json!(req.base_url()));
+    public_config["experience_mode"] = json!(if shell.root_settings.truthy("horizon_academic_mode") { "academic" } else { "career" });
+    remotes.insert("canvas_career_config".into(), public_config);
+    let page = Page {
+        bare: true,
+        deferred_js_bundles: vec!["canvas_career"],
+        env,
+        remotes: Some(Value::Object(remotes)),
+        ..Page::default()
+    };
+    let page = match target {
+        Some(ContextRef::Course(id)) => CourseShell::load_opts(
+            &req, &shell, id, &[],
+            page::LoadOpts { any_root: true, k5: true, horizon: true, borderless: true, ..Default::default() },
+        ).await?.page(page),
+        Some(ContextRef::Account(id)) => AccountShell::load_borderless(&req, &shell, id, &[]).await?.page(page),
+        _ => page,
+    };
+    page::render(&req, &shell, page).await
 }
 
 // ---------------------------------------------------------------------------

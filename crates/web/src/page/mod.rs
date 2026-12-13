@@ -336,13 +336,13 @@ where
     Fut: Future<Output = Result<Response, Fallback>>,
 {
     let outcome = match Ctx::build(&app, &parts).await {
-        Ok(ctx) if pending_otp_halts(&ctx, &parts, any_format) => {
+        Ok(ctx) if pending_otp_halts(&ctx, &parts, any_format, form.is_some()) => {
             return match crate::routes::auth::otp::pending_otp(&ctx, &parts).await {
                 Ok(res) => res,
                 Err(Fallback(why)) => proxy::forward_parts(&app, parts, body, why).await,
             };
         }
-        Ok(ctx) => before_actions(&ctx, &parts, form.is_some(), any_format).map(|()| {
+        Ok(ctx) => before_actions(&parts, form.is_some(), any_format).map(|()| {
             let mut r = Req::new(ctx, &parts);
             if let Some(form) = &form {
                 r.params = std::mem::replace(&mut r.params, Params::from_query("")).with_form(form);
@@ -355,10 +355,11 @@ where
         Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
         Err(e) => return e.into_response(),
     };
-    let flash_now = match &outcome {
-        Ok(r) if r.ctx.session.as_ref().is_some_and(|s| s.flash.is_some()) => Some(r.ctx.clock.now().timestamp()),
-        _ => None,
+    let handler = |r: Req| {
+        let tools = rce::DisplayTools::new(&r.ctx);
+        rce::DISPLAY_TOOLS.scope(tools, handler(r))
     };
+    let loaded_flash = outcome.as_ref().is_ok_and(|r| r.ctx.session.as_ref().is_some_and(|s| s.flash.is_some()));
     let outcome = match outcome {
         // `require_reacceptance_of_terms` runs before the action's own filters
         Ok(r) if r.ctx.session.as_ref().is_some_and(|s| s.require_terms) => crate::session::terms_required(r).await,
@@ -377,15 +378,25 @@ where
                 Err(f) => Err(f),
             }
         }
+        Ok(r) if !any_format && parts.method == axum::http::Method::GET => {
+            match crate::routes::career_redirect(&r, &parts.headers).await {
+                Ok(Some(res)) => Ok(res),
+                Ok(None) => handler(r).await,
+                Err(f) => Err(f),
+            }
+        }
         Ok(r) => handler(r).await,
         Err(f) => Err(f),
     };
-    let outcome = match (outcome, flash_now) {
-        (Ok(res), Some(now)) => sweep_flash(&app, &parts, res, now),
-        (other, _) => other,
-    };
     match outcome {
-        Ok(res) => res,
+        Ok(mut res) => {
+            // redirect_to runs flash.keep. Otherwise commit the discard in
+            // the same cookie as the handler's writes, even on an error.
+            if loaded_flash && !res.status().is_redirection() && res.extensions().get::<FlashSwept>().is_none() {
+                res.extensions_mut().insert(crate::session_sync::SweepFlash);
+            }
+            res
+        }
         // `InvalidAuthenticityToken` from the handler's own check: the `AUT` answer
         Err(Fallback("CSRF token")) => match axum::body::to_bytes(body, 1 << 20).await {
             Ok(bytes) => Box::pin(crate::page::error_pages::invalid_authenticity(app, parts, bytes)).await,
@@ -406,66 +417,20 @@ pub(crate) fn frame_ancestors(mut res: Response, default_host: &str) -> Response
 }
 
 /// Response extension indicating the handler already rewrote `_normandy_session`
-/// (sweeping or replacing `flash`), so [`sweep_flash`] should not run again.
+/// (sweeping or replacing `flash`), so the session layer must leave it alone.
 #[derive(Clone, Copy)]
 pub(crate) struct FlashSwept;
 
-/// The flash Rails loads is discarded when the request ends: the response
-/// rewrites the session without it. A handler that wrote the session itself
-/// goes to Rails instead (no `flash.keep` or second cookie), unless it marks
-/// the response with [`FlashSwept`].
-fn sweep_flash(app: &AppState, parts: &Parts, mut res: Response, now: i64) -> Result<Response, Fallback> {
-    if res.extensions().get::<FlashSwept>().is_some() {
-        return Ok(res);
-    }
-    use axum::http::header::SET_COOKIE;
-    let prefix = format!("{}=", crate::session::COOKIE);
-    if res.headers().get_all(SET_COOKIE).iter().any(|v| v.to_str().is_ok_and(|c| c.starts_with(&prefix))) {
-        return Err(Fallback("flash with a session write"));
-    }
-    // Canvas's `redirect_to` runs `flash.keep`: the stored flash stays as is
-    if res.status().is_redirection() {
-        return Ok(res);
-    }
-    let key = &app.cookie_key;
-    let raw = parts
-        .headers
-        .get_all(axum::http::header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|pair| pair.trim().strip_prefix(prefix.as_str()))
-        .ok_or(Fallback("flash session reread"))?;
-    // the keys the request wrote go in the same cookie
-    let writes = parts.extensions.get::<crate::session_sync::UserIdSlot>();
-    let cookie = crate::session::rewritten(key, raw, now, |entries| {
-        entries.retain(|(k, _)| !matches!(k, canvas_core::marshal::Value::Str(s) if s.bytes == b"flash"));
-        if let Some(w) = writes {
-            w.apply(entries);
-        }
-        true
-    })
-    .ok_or(Fallback("flash session reread"))?;
-    res.headers_mut().append(SET_COOKIE, axum::http::HeaderValue::from_str(&cookie).map_err(|_| Fallback("flash cookie"))?);
-    Ok(res)
+/// OTP runs after CSRF verification, including on actions exempt from
+/// verification. Exception pages and the OTP controller skip it.
+fn pending_otp_halts(ctx: &Ctx, parts: &Parts, any_format: bool, csrf_exempt: bool) -> bool {
+    !any_format && (parts.method == axum::http::Method::GET || csrf_exempt)
+        && ctx.session.as_ref().is_some_and(|s| s.pending_otp)
 }
 
-/// `check_pending_otp` answers a GET before the action (an exception page
-/// skips it); other methods stop at [`before_actions`].
-fn pending_otp_halts(ctx: &Ctx, parts: &Parts, any_format: bool) -> bool {
-    ctx.session.as_ref().is_some_and(|s| s.pending_otp) && !any_format && parts.method == axum::http::Method::GET
-}
-
-/// `ApplicationController` filters an HTML GET can trip that the port
-/// doesn't run.
-fn before_actions(ctx: &Ctx, parts: &Parts, csrf_exempt_post: bool, any_format: bool) -> Result<(), Fallback> {
+fn before_actions(parts: &Parts, csrf_exempt_post: bool, any_format: bool) -> Result<(), Fallback> {
     if parts.method != axum::http::Method::GET && !csrf_exempt_post {
         return Err(Fallback("page method"));
-    }
-    // an exception page's action ran (it skips `check_pending_otp` or the
-    // exception came first)
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) && !(any_format && parts.method == axum::http::Method::GET) {
-        return Err(Fallback("check_pending_otp"));
     }
 
     // a JSON or JS request to a page action renders something else, except
@@ -579,7 +544,7 @@ fn handles_any_format(path: &str) -> bool {
             | ["courses" | "groups", _, "discussion_topics", _, "edit"]
     );
     let course_download = matches!(segs.as_slice(), ["courses", _, "media_download.mp4"]);
-    media || course_download || external_content || groups_new || discussion
+    media || course_download || external_content || groups_new || discussion || path == "/ada_chat_popup"
 }
 
 /// `ApplicationController#mobile_device?`: a `mobile` param (any value),
@@ -599,15 +564,12 @@ pub(crate) use layout::json_env;
 /// `api_find(Account, id)` for a page's `:account_id`: `self` is the domain
 /// root account, `default` and `site_admin` the special accounts, else
 /// [`crate::api::find::account_id`]. An id no account has (`RecordNotFound`)
-/// goes to Rails, as a missing account row does in `AccountShell::load`.
+/// renders the shared not-found response.
 pub async fn account_id_param(req: &Req, raw: &str) -> Result<i64, Fallback> {
-    let pool = req.ctx.app.db.default_pool();
     match raw {
         "self" => Ok(req.ctx.domain_root_account.id),
-        "default" | "site_admin" => Ok(canvas_db::accounts::special(pool, raw)
-            .await?
-            .ok_or(Fallback("special account creation"))?
-            .id),
-        _ => crate::api::find::account_id(&req.ctx, raw).await?.ok_or(Fallback("account row")),
+        "default" => crate::site_admin::default_id(&req.ctx).await,
+        "site_admin" => crate::site_admin::id(&req.ctx).await,
+        _ => crate::api::find::account_id(&req.ctx, raw).await?.ok_or(Fallback::NOT_FOUND),
     }
 }

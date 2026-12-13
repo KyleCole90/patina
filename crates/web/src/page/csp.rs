@@ -3,7 +3,7 @@
 
 use canvas_db::PgPool;
 use canvas_policy::facts::Settings;
-use yaml_rust2::Yaml;
+use canvas_core::yaml::Value as Y;
 
 use super::Shell;
 use super::shell::Owner;
@@ -91,7 +91,8 @@ async fn build_policy(
     } else if !enabled {
         return Ok(None);
     }
-    let csp_account = csp_account.ok_or(Fallback("csp account"))? % 10_000_000_000_000;
+    // Account#csp_account_id defaults to the current account's global id.
+    let csp_account = csp_account.or_else(|| chain.last().copied()).ok_or(Fallback::TEMPLATE_ERROR)? % 10_000_000_000_000;
 
     // `csp_whitelisted_domains`: the CSP account's domains, the global list,
     // the files host; with tools, `Account.default`'s host and the tools'
@@ -109,7 +110,7 @@ async fn build_policy(
     // whose 1.3 tools also pass `filter_by_unavailable_context_controls` under
     // the root's `lti_registrations_next`), then the course's own
     let accounts = canvas_db::nav_tabs::csp_tools(pool, "Account", chain).await?;
-    let available = if accounts.iter().any(|t| t.1 != "1.1") && root_flag_registrations_next(shell, chain)? {
+    let available = if accounts.iter().any(|t| t.1 != "1.1") && root_flag_registrations_next(shell, chain).await? {
         let mut paths = vec![];
         let mut path = String::new();
         for a in chain {
@@ -167,27 +168,26 @@ pub async fn account_csp(pool: &PgPool, chain: &[i64]) -> Result<AccountCsp, Fal
     let mut locked = false;
     for &a in chain {
         let raw = canvas_db::nav_tabs::settings_yaml(pool, "accounts", a).await?;
-        let Some(Yaml::Hash(h)) = Settings::parse(raw.as_deref()).get("csp_inherited_data").cloned() else {
+        let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else { continue };
+        let settings = crate::api::raised::yaml(&raw)?;
+        let Some(data) = settings.get("csp_inherited_data") else { continue };
+        if matches!(data, Y::Nil) {
             continue;
+        }
+        if data.as_hash().is_none() {
+            return Err(Fallback::TEMPLATE_ERROR);
+        }
+        // load_csp_data uses Ruby multiple assignment: a scalar goes
+        // into the first slot and the account id defaults to self.
+        let values = match data.get("value") {
+            None | Some(Y::Nil | Y::Bool(false)) => &[][..],
+            Some(Y::Array(values)) => values.as_slice(),
+            Some(v) => std::slice::from_ref(v),
         };
-        // symbol keys serialize as `:value`
-        let get = |k: &str| {
-            h.iter()
-                .find(|(key, _)| key.as_str().is_some_and(|s| s.trim_start_matches(':') == k))
-                .map(|(_, v)| v.clone())
-        };
-        // `csp_data&.dig(:value) || [false, nil]`
-        let v = match get("value") {
-            Some(Yaml::Array(v)) => v,
-            None | Some(Yaml::Null) => vec![],
-            Some(_) => return Err(Fallback("csp_inherited_data shape")),
-        };
-        enabled = matches!(v.first(), Some(Yaml::Boolean(true)));
-        csp_account = v.get(1).and_then(|g| match g {
-            Yaml::Integer(i) => Some(*i),
-            _ => None,
-        });
-        locked = matches!(get("locked"), Some(Yaml::Boolean(true)));
+        let truthy = |v: &Y| !matches!(v, Y::Nil | Y::Bool(false));
+        enabled = values.first().is_some_and(truthy);
+        csp_account = values.get(1).and_then(|id| id.as_i64().or_else(|| id.as_str()?.parse().ok()));
+        locked = data.get("locked").is_some_and(truthy);
         if locked {
             break;
         }
@@ -216,11 +216,20 @@ fn tool_domains(domain: Option<&str>, url: Option<&str>) -> Vec<String> {
     }
 }
 
-/// `lti_registrations_next` on the course's root (`chain[0]`); only the
-/// domain root's is loaded, so another root's falls back.
-fn root_flag_registrations_next(shell: &Shell, chain: &[i64]) -> Result<bool, Fallback> {
-    if chain.first() != Some(&shell.root.id) {
-        return Err(Fallback("CSP with LTI 1.3 tools under another root"));
+/// LTI availability is a flag on the course's root, which can differ
+/// from the request's domain root.
+async fn root_flag_registrations_next(shell: &Shell, chain: &[i64]) -> Result<bool, Fallback> {
+    let Some(&root) = chain.first() else { return Ok(false) };
+    if root == shell.root.id {
+        return Ok(shell.flag(Owner::Root, "lti_registrations_next"));
     }
-    Ok(shell.flag(Owner::Root, "lti_registrations_next"))
+    let env = canvas_flags::Env {
+        pool: shell.app.db.default_pool(),
+        registry: &shell.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: shell.app.test_mode,
+    };
+    let target = canvas_flags::Target::account(&env, root).await?;
+    Ok(env.feature_enabled(&target, "lti_registrations_next").await?)
 }

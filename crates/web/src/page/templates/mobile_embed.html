@@ -22,6 +22,11 @@
   <link rel="apple-touch-icon" href="{{ apple_touch_icon }}" />
   <link rel="icon" type="image/x-icon" href="{{ favicon }}" />
   {{ head_extra }}
+{%- if global_includes and account_css %}
+{%- for url in account_css %}
+  <link rel="stylesheet" href="{{ url }}" media="all" />
+{%- endfor %}
+{%- endif %}
   <script>if (navigator.userAgent.match(/(MSIE|Trident\/)/)) location.replace('/ie-is-not-supported.html')</script>
   <script>
     INST = {{ inst }};
@@ -45,14 +50,7 @@
 </head>
 
     
-<noscript>
-  <div role="alert" class="ic-flash-static ic-flash-error">
-    <div class="ic-flash__icon" aria-hidden="true">
-      <i class="icon-warning"></i>
-    </div>
-    <h1>{{ t("You need to have JavaScript enabled in order to access this site.", key="shared.static_notices.javascript_required") }}</h1>
-  </div>
-</noscript>
+{% include "static_notices.html" %}
 
 
 
@@ -79,6 +77,9 @@
       {}
     )
   </script>
+{%- if include_js %}
+{% for url in account_js %}<script src="{{ url }}" defer="defer"></script>{% endfor %}
+{%- endif %}
 
 
 

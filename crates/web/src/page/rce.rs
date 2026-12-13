@@ -10,6 +10,7 @@
 //!   `visible_with_permission_check?`, `label_for`, `extension_setting`)
 
 use canvas_db::PgPool;
+use canvas_db::feature_flags::ContextRef;
 use canvas_db::page_env_store::{self as db, AccountSettingRow, ExternalToolRow};
 use canvas_flags::Env as FlagEnv;
 use canvas_policy::Policy;
@@ -101,23 +102,18 @@ pub struct RceInputs<'a> {
 /// Emits `RICH_CONTENT_APP_HOST`, optional `JWT`, `RICH_CONTENT_CAN_UPLOAD_FILES`,
 /// and `RICH_CONTENT_CAN_EDIT_FILES` in Rails key order.
 pub async fn rce_js_env_base(inputs: &RceInputs<'_>) -> Result<Map<String, Value>, Fallback> {
-    if !inputs.test_mode {
-        return Err(Fallback("rce_js_env outside test mode"));
-    }
-    if db::has_dynamic_settings_override(inputs.pool, "config/canvas/rich-content-service").await? {
-        return Err(Fallback("rich-content-service dynamic setting override"));
-    }
     let app_host = crate::dynamic_settings::find(Some("rich-content-service"))
-        .get_failsafe(Some(inputs.pool), inputs.test_mode, "app-host")
-        .await;
+        .fetch(Some(inputs.pool), inputs.test_mode, "app-host", Some(Some("error".into())))
+        .await
+        .unwrap_or_else(|_| Some("error".into()));
     let mut map = Map::new();
     map.insert(
         "RICH_CONTENT_APP_HOST".into(),
         app_host.map_or(Value::Null, Value::String),
     );
     if inputs.has_user && !inputs.domain.is_empty() {
-        // config/credentials.test.yml lacks canvas_security.{signing,encryption}_secret
-        // -> CanvasSecurity::InvalidJwtKey -> "InvalidJwtKey".
+        // Keep the Rails key order. Complete the token once the layout
+        // knows the user, context and any test host override.
         map.insert("JWT".into(), Value::String("InvalidJwtKey".into()));
     }
     map.insert(
@@ -166,26 +162,29 @@ pub async fn insert_rce_js_env(
     Ok(())
 }
 
-/// Applies `X-Canvas-Test-Rcs-Host` (`stub_rcs_config`) to an RCE `js_env`
-/// map: replaces `RICH_CONTENT_APP_HOST` with the test host and builds the
-/// symmetric encrypted `CanvasSecurity::ServicesJwt` (`workflows: [:rich_content, :ui]`)
-/// with the fixed test secret.
+/// Complete the RCE environment with the symmetric ServicesJwt.for_user
+/// and the harness's optional X-Canvas-Test-Rcs-Host credentials.
 pub async fn apply_rcs_test_host(
     req: &Req,
     shell: &Shell,
     context: Option<&ContextEnv>,
     env: &mut Map<String, Value>,
 ) -> Result<(), Fallback> {
-    let Some(rcs_host) = req.ctx.rcs_host.as_deref() else {
-        return Ok(());
-    };
     if !env.contains_key("RICH_CONTENT_APP_HOST") {
         return Ok(());
     }
-    env.insert("RICH_CONTENT_APP_HOST".into(), Value::String(rcs_host.to_string()));
+    if let Some(host) = &req.ctx.rcs_host {
+        env.insert("RICH_CONTENT_APP_HOST".into(), json!(host));
+    }
     if !env.contains_key("JWT") {
         return Ok(());
     }
+    let secrets = super::services_jwt::Secrets::load(req.ctx.app.test_mode, req.ctx.rcs_host.is_some());
+    let (Some(signing), Some(encryption)) = (secrets.signing.as_deref(), secrets.encryption.as_deref()) else {
+        // Services::RichContent rescues CanvasSecurity::InvalidJwtKey.
+        return Ok(());
+    };
+    let encryption = <&[u8; 32]>::try_from(encryption).map_err(|_| Fallback::TEMPLATE_ERROR)?;
     let me = shell.user.id;
     let can_upload_files = env
         .get("RICH_CONTENT_CAN_UPLOAD_FILES")
@@ -231,9 +230,9 @@ pub async fn apply_rcs_test_host(
 
     let jwt = encode_services_jwt(
         &Value::Object(payload),
-        TEST_RCS_SECRET,
-        TEST_RCS_SECRET,
-        req.ctx.app.test_mode.then_some("test"),
+        signing,
+        encryption,
+        Some(&crate::dynamic_settings::rails_env(req.ctx.app.test_mode)),
     );
     env.insert("JWT".into(), Value::String(jwt));
     Ok(())
@@ -416,6 +415,91 @@ pub const SUPPORTED_TOOL_PLACEMENTS: &[&str] = &[
     "file_index_menu",
 ];
 
+// Like the Rails controller, accumulate launch scopes from all placements
+// evaluated during this action. Keep the policy inputs request-local too:
+// page-specific helpers may have preloaded only a subset of tool rights.
+pub(super) struct DisplayTools {
+    app: crate::AppState,
+    now: chrono::NaiveDateTime,
+    root: i64,
+    viewer: Option<UserId>,
+    scopes: std::cell::RefCell<Map<String, Value>>,
+}
+
+tokio::task_local! {
+    pub(super) static DISPLAY_TOOLS: DisplayTools;
+}
+
+impl DisplayTools {
+    pub(super) fn new(ctx: &crate::ctx::Ctx) -> Self {
+        Self {
+            app: ctx.app.clone(),
+            now: ctx.clock.now_naive(),
+            root: ctx.domain_root_account.id,
+            viewer: ctx.login.as_ref().map(|l| UserId(l.user.id)),
+            scopes: Default::default(),
+        }
+    }
+}
+
+fn merge_scopes(env: &mut Map<String, Value>, scopes: Map<String, Value>) {
+    if !scopes.is_empty()
+        && let Value::Object(values) = env.entry("LTI_TOOL_SCOPES").or_insert_with(|| json!({}))
+    {
+        values.extend(scopes);
+    }
+}
+
+pub(super) fn insert_display_scopes(env: &mut Map<String, Value>) {
+    let _ = DISPLAY_TOOLS.try_with(|d| merge_scopes(env, d.scopes.borrow().clone()));
+}
+
+fn policy_inputs() -> Result<(crate::AppState, chrono::NaiveDateTime, i64, Option<UserId>), Fallback> {
+    DISPLAY_TOOLS.try_with(|d| (d.app.clone(), d.now, d.root, d.viewer))
+        .map_err(|_| Fallback("display tool outside a page request"))
+}
+
+async fn display_flag(pool: &PgPool, context: ContextRef, name: &str) -> Result<bool, Fallback> {
+    let (app, now, root, _) = policy_inputs()?;
+    let env = FlagEnv {
+        pool,
+        registry: &app.flags,
+        site_admin_id: Some(crate::site_admin::id_at(&app, now).await?),
+        domain_root_account_id: Some(root),
+        local: app.test_mode,
+    };
+    let t = canvas_flags::Target::existing(&env, context).await?;
+    Ok(env.feature_enabled(&t, name).await?)
+}
+
+async fn display_right(pool: &PgPool, context: ToolContext, right: &str) -> Result<bool, Fallback> {
+    let (app, now, root, viewer) = policy_inputs()?;
+    let site = crate::site_admin::id_at(&app, now).await?;
+    let mut scope = Scope {
+        users: viewer.into_iter().collect(),
+        accounts: vec![AccountId(root), AccountId(site)],
+        courses: vec![],
+    };
+    match context {
+        ToolContext::Course(id) => scope.courses.push(CourseId(id)),
+        ToolContext::Account(id) => scope.accounts.push(AccountId(id)),
+        ToolContext::Group(_) => return Ok(false), // external_tools_display_hashes excludes groups
+    }
+    let facts = load_facts(pool, &scope).await?;
+    let env = FlagEnv {
+        pool, registry: &app.flags, site_admin_id: Some(site),
+        domain_root_account_id: Some(root), local: app.test_mode,
+    };
+    Ok(PolicyFlags::new(&app.flags).settle(&env, |flags| {
+        let policy = Policy::new(&facts, flags, now);
+        match context {
+            ToolContext::Course(id) => facts.courses.get(&CourseId(id)).is_some_and(|c| policy.grants(c, viewer, right)),
+            ToolContext::Account(id) => facts.accounts.get(&AccountId(id)).is_some_and(|a| policy.grants(a, viewer, right)),
+            ToolContext::Group(_) => false,
+        }
+    }).await?)
+}
+
 /// Context descriptor for LTI tool queries (`external_tools_display_hashes`, `editor_buttons`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolContext {
@@ -486,7 +570,7 @@ pub async fn external_tools_display_hashes_lti_next(
         context,
         account_chain_ids,
         custom_settings,
-        can_right,
+        Some(can_right),
         None,
         Some(lti_registrations_next),
     )
@@ -506,8 +590,25 @@ pub async fn display_hashes(
     can_right: impl Fn(&str) -> Option<bool>,
     admin_analytics: Option<bool>,
 ) -> Result<Vec<Value>, Fallback> {
-    display_hashes_inner(pool, base_url, placement, context, account_chain_ids, custom_settings, can_right, admin_analytics, None)
+    display_hashes_inner(pool, base_url, placement, context, account_chain_ids, custom_settings, Some(can_right), admin_analytics, None)
         .await
+}
+
+pub(crate) async fn module_menu_hashes(
+    pool: &PgPool,
+    base_url: &str,
+    placement: &str,
+    course_id: i64,
+    account_ids: &[i64],
+    lti_registrations_next: bool,
+) -> Result<Vec<Value>, Fallback> {
+    // ContextModulesController#load_menu_tools uses ContextToolFinder
+    // with only_visible: false. It filters deployments, then groups by
+    // placement, without the per-placement display predicate.
+    display_hashes_inner(
+        pool, base_url, placement, ToolContext::Course(course_id), account_ids,
+        &[], None::<fn(&str) -> Option<bool>>, None, Some(lti_registrations_next),
+    ).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -518,7 +619,7 @@ async fn display_hashes_inner(
     context: ToolContext,
     account_chain_ids: &[i64],
     custom_settings: &[&str],
-    can_right: impl Fn(&str) -> Option<bool>,
+    can_right: Option<impl Fn(&str) -> Option<bool>>,
     admin_analytics: Option<bool>,
     lti_registrations_next: Option<bool>,
 ) -> Result<Vec<Value>, Fallback> {
@@ -533,81 +634,72 @@ async fn display_hashes_inner(
         placement,
     )
     .await?;
-    // `Lti::ContextToolFinder.all_tools_for` orders by `best_unicode_collation_key(name), id`.
-    tools.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    // `ToolFinderUtils.filter_by_unavailable_context_controls`: with the
-    // root's `lti_registrations_next` (not read here), a 1.3 tool shows only
-    // where a context control keeps it available, so one that isn't is
-    // ambiguous
-    let mut available: Option<Vec<i64>> = None;
-    let mut out = Vec::with_capacity(tools.len());
-    for tool in &tools {
-        // without the flag, Rails returns the scope unfiltered
-        if tool.lti_version != "1.1" && lti_registrations_next != Some(false) {
-            if available.is_none() {
-                // `Lti::ContextControl.calculate_path`: the account chain,
-                // root first, then the course
-                let leaf = match context {
-                    ToolContext::Course(c) => canvas_db::nav_tabs::course_account_id(pool, c).await?.ok_or(Fallback::NOT_FOUND)?,
-                    ToolContext::Account(a) => a,
-                    ToolContext::Group(_) => unreachable!("groups return early"),
-                };
-                let chain = canvas_db::page_env_store::account_chain_settings(pool, leaf).await?;
-                let mut paths = vec![];
-                let mut path = String::new();
-                for a in &chain {
-                    path.push_str(&format!("a{}.", a.id));
-                    paths.push(path.clone());
-                }
-                if let ToolContext::Course(c) = context {
-                    path.push_str(&format!("c{c}."));
-                    paths.push(path);
-                }
-                available = Some(canvas_db::nav_tabs::available_deployment_ids(pool, &paths).await?);
-            }
-            if !available.as_ref().is_some_and(|d| d.contains(&tool.id)) {
-                if lti_registrations_next == Some(true) {
-                    continue;
-                }
-                return Err(Fallback("LTI 1.3 display tool without an available context control"));
-            }
-        }
-        if let Some(dk) = tool.developer_key_id {
-            if canvas_db::nav_tabs::developer_key_has_postmessage_scope(pool, dk).await? {
-                return Err(Fallback("LTI tool postMessage scopes"));
-            }
-        }
-        // `ContextExternalTool::ADMIN_ANALYTICS`: shown per `feature_flag_enabled?`
-        if tool.tool_id.as_deref() == Some("admin-analytics") {
-            match admin_analytics {
-                None => return Err(Fallback("admin_analytics tool")),
-                Some(false) => continue,
-                Some(true) => {}
-            }
-        }
-        let s = Settings::parse(tool.settings.as_deref());
-        let vis = ext_setting_str(&s, placement, "visibility");
-        if !tool_visible(vis.as_deref(), &can_right)? {
+    let mut keyed = Vec::with_capacity(tools.len());
+    for tool in tools.drain(..) {
+        let key = canvas_core::icu_collation::collation_key(&tool.name).ok_or(Fallback::TEMPLATE_ERROR)?;
+        keyed.push((key, tool));
+    }
+    keyed.sort_by(|(a, t), (b, u)| a.cmp(b).then(t.id.cmp(&u.id)));
+    let available = if lti_registrations_next != Some(false) && keyed.iter().any(|(_, t)| t.lti_version != "1.1") {
+        let (leaf, course) = match context {
+            ToolContext::Course(c) => (canvas_db::nav_tabs::course_account_id(pool, c).await?.ok_or(Fallback::NOT_FOUND)?, Some(c)),
+            ToolContext::Account(a) => (a, None),
+            ToolContext::Group(_) => unreachable!("groups return early"),
+        };
+        let chain: Vec<_> = db::account_chain_settings(pool, leaf).await?.iter().map(|a| a.id).collect();
+        let next = match lti_registrations_next {
+            Some(v) => v,
+            None => display_flag(pool, ContextRef::Account(*chain.first().unwrap_or(&leaf)), "lti_registrations_next").await?,
+        };
+        if next { Some(super::context::control_deployments(pool, &chain, course).await?) } else { None }
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(keyed.len());
+    for (_, tool) in &keyed {
+        if tool.lti_version != "1.1" && available.as_ref().is_some_and(|ids| !ids.contains(&tool.id)) {
             continue;
         }
-        if let Some(req_perms) = ext_setting_str(&s, placement, "required_permissions") {
-            let mut ok = true;
-            for p in req_perms.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-                let Some(granted) = can_right(p) else {
-                    return Err(Fallback("unloaded tool required_permissions"));
+        let s = Settings::parse(tool.settings.as_deref());
+        if let Some(can_right) = &can_right {
+            if tool.tool_id.as_deref() == Some("admin-analytics") {
+                let enabled = match (admin_analytics, context) {
+                    (Some(flag), _) => flag,
+                    (_, ToolContext::Course(c)) => display_flag(pool, ContextRef::Course(c), "analytics_2").await?,
+                    (_, ToolContext::Account(a)) => display_flag(pool, ContextRef::Account(a), "admin_analytics").await?,
+                    (_, ToolContext::Group(_)) => false,
                 };
-                if !granted {
-                    ok = false;
-                    break;
+                if !enabled {
+                    continue;
                 }
             }
-            if !ok {
+            let vis = ext_setting_str(&s, placement, "visibility");
+            let mut granted = std::collections::HashMap::new();
+            let required = ext_setting_str(&s, placement, "required_permissions").unwrap_or_default();
+            let required = required.trim_end_matches(',').split_terminator(',');
+            let visibility: &[&str] = match vis.as_deref() {
+                Some("members") => &["read_as_admin", "participate_as_student"],
+                Some("admins") => &["read_as_admin"],
+                _ => &[],
+            };
+            for right in visibility.iter().copied().chain(required.clone()) {
+                let value = match can_right(right) {
+                    Some(v) => v,
+                    None => display_right(pool, context, right).await?,
+                };
+                granted.insert(right, value);
+            }
+            if !tool_visible(vis.as_deref(), &|p| granted[p]) || !required.clone().all(|p| granted[p]) {
                 continue;
+            }
+        }
+        if has_postmessage_scope(pool, tool.developer_key_id).await? {
+            let target = (tool.lti_version == "1.3").then(|| ext_setting_str(&s, placement, "target_link_uri")).flatten();
+            let url = target.or_else(|| ext_setting_str(&s, placement, "url")).or_else(|| tool.url.clone());
+            if let Some(url) = url {
+                let origin = crate::routes::lti::origin_from_url(&url).ok_or(Fallback::TEMPLATE_ERROR)?;
+                // Standalone module fragments have no page ENV to update.
+                let _ = DISPLAY_TOOLS.try_with(|d| d.scopes.borrow_mut().insert(origin, json!([PAGE_CONTENT_SHOW])));
             }
         }
         let mut h = Map::new();
@@ -684,7 +776,8 @@ pub async fn editor_buttons(
     shard: i64,
     context: ToolContext,
     account_chain: &[AccountSettingRow],
-    can_right: impl Fn(&str) -> Option<bool>,
+    group: Option<i64>,
+    can_right: impl Fn(&str) -> bool,
     deployments: Option<&[i64]>,
 ) -> Result<Vec<Value>, Fallback> {
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
@@ -696,6 +789,12 @@ pub async fn editor_buttons(
         "editor_button",
     )
     .await?;
+    if let Some(id) = group {
+        // ToolFinderUtils.contexts_to_search recurses from the group to
+        // its parent. The union is ordered by id across all contexts.
+        tools.extend(db::active_tools_with_placement(pool, "Group", id, &[], "editor_button").await?);
+        tools.sort_by_key(|t| t.id);
+    }
     // `filter_by_unavailable_context_controls` under `lti_registrations_next`
     if let Some(d) = deployments {
         tools.retain(|t| t.lti_version == "1.1" || d.contains(&t.id));
@@ -715,7 +814,7 @@ pub async fn editor_buttons(
     for tool in &tools {
         let s = Settings::parse(tool.settings.as_deref());
         let vis = ext_setting_str(&s, "editor_button", "visibility");
-        if !tool_visible(vis.as_deref(), &can_right)? {
+        if !tool_visible(vis.as_deref(), &can_right) {
             continue;
         }
         let canvas_icon_class = ext_setting_str(&s, "editor_button", "canvas_icon_class");
@@ -764,75 +863,114 @@ pub async fn editor_buttons(
     Ok(out)
 }
 
+#[derive(Default)]
+pub(super) struct TopNavigation {
+    tools: Vec<Value>,
+    scopes: Map<String, Value>,
+}
+
+impl TopNavigation {
+    pub(super) fn insert(self, env: &mut Map<String, Value>) {
+        merge_scopes(env, self.scopes);
+        env.entry("top_navigation_tools").or_insert(Value::Array(self.tools));
+    }
+}
+
+/// `add_lti_tool_scopes_to_js_env`: intersect the key's *exact* scopes
+/// with TokenScopes::LTI_POSTMESSAGE_SCOPES before exposing an origin.
+async fn has_postmessage_scope(pool: &PgPool, key: Option<i64>) -> Result<bool, Fallback> {
+    let Some(key) = key else { return Ok(false) };
+    let Some(raw) = canvas_db::lti13_launch::developer_key_scopes(pool, key).await? else { return Ok(false) };
+    let scopes = crate::api::raised::yaml(&raw)?;
+    Ok(scopes.as_array().is_some_and(|v| v.iter().any(|s| s.as_str() == Some(PAGE_CONTENT_SHOW))))
+}
+
+async fn postmessage_origin(
+    pool: &PgPool,
+    tool: &canvas_db::nav_tabs::NavTool,
+    settings: &super::context::ToolSettings<'_>,
+) -> Result<Option<String>, Fallback> {
+    if !has_postmessage_scope(pool, tool.developer_key_id).await? {
+        return Ok(None);
+    }
+    let target = if tool.lti_version == "1.3" { settings.str("target_link_uri")? } else { None };
+    let url = match target.or(settings.str("url")?) {
+        Some(url) => url.to_owned(),
+        None => {
+            let mut tools = canvas_db::lti_rows::find_external_tools_by_ids(pool, &[tool.id]).await?;
+            let Some(url) = tools.pop().and_then(|t| t.url) else { return Ok(None) };
+            url
+        }
+    };
+    crate::routes::lti::origin_from_url(&url).map(Some).ok_or(Fallback::TEMPLATE_ERROR)
+}
+
+const PAGE_CONTENT_SHOW: &str = "https://canvas.instructure.com/lti/page_content/show";
+
 /// `external_tools_display_hashes(:top_navigation)` for a Course or Account
 /// context (`ENV.top_navigation_tools`): tools sorted by name, then id.
-pub async fn top_navigation_tools(
+pub(super) async fn top_navigation_tools(
     pool: &PgPool,
-    base_url: &str,
-    shard: i64,
+    shell: &Shell,
     context: ToolContext,
     account_chain: &[AccountSettingRow],
-    can_right: impl Fn(&str) -> Option<bool>,
-) -> Result<Vec<Value>, Fallback> {
-    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
-    let mut tools =
-        db::active_tools_with_placement(pool, context.db_type(), context.id(), &account_ids, "top_navigation").await?;
-    // `best_unicode_collation_key(name)`, then id: plain ASCII names compare
-    // case-insensitively; names equal but for case would need ICU's tie-break
-    if tools.iter().any(|t| !t.name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')) {
-        return Err(Fallback("top_navigation tool name collation"));
-    }
-    tools.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()).then(a.id.cmp(&b.id)));
-    if tools.windows(2).any(|w| w[0].name != w[1].name && w[0].name.eq_ignore_ascii_case(&w[1].name)) {
-        return Err(Fallback("top_navigation tool name collation"));
-    }
-    let (path, ctx_id) = match context {
-        ToolContext::Course(id) => ("courses", id),
-        ToolContext::Account(id) => ("accounts", id),
-        ToolContext::Group(_) => return Ok(vec![]),
-    };
+    gate: &super::context::ToolGate,
+    granted: impl Fn(&str) -> bool,
+) -> Result<TopNavigation, Fallback> {
     let favorites = account_inherited_i64_list(account_chain, "top_nav_favorite_tool_ids").unwrap_or_default();
-    let mut out = vec![];
-    for tool in &tools {
-        if tool.lti_version != "1.1" || tool.developer_key_id.is_some() || tool.tool_id.as_deref() == Some("admin-analytics") {
-            return Err(Fallback("top_navigation LTI 1.3 or analytics tool"));
-        }
-        let s = Settings::parse(tool.settings.as_deref());
-        if ext_setting_yaml(&s, "top_navigation", "required_permissions").is_some() {
-            return Err(Fallback("top_navigation required_permissions"));
-        }
-        if !tool_visible(ext_setting_str(&s, "top_navigation", "visibility").as_deref(), &can_right)? {
+    let mut tools = vec![];
+    for tool in &shell.tools {
+        let in_scope = (tool.context_type == context.db_type() && tool.context_id == context.id())
+            || (tool.context_type == "Account" && account_chain.iter().any(|a| a.id == tool.context_id));
+        if !in_scope || !gate.allows(tool) || !tool.placements.iter().any(|p| p == "top_navigation") {
             continue;
         }
+        let settings = super::context::ToolSettings::new(tool, "top_navigation");
+        if !tool_visible(settings.str("visibility")?, &granted)
+            || settings.str("required_permissions")?.is_some_and(|p| !p.split(',').all(&granted))
+        {
+            continue;
+        }
+        let key = canvas_core::icu_collation::collation_key(&tool.name)
+            .ok_or(Fallback("top_navigation tool name collation"))?;
+        tools.push((key, tool, settings));
+    }
+    // `Lti::ContextToolFinder.all_tools_for` sorts by name, then id.
+    tools.sort_by(|(a, t, _), (b, u, _)| a.cmp(b).then(t.id.cmp(&u.id)));
+    let mut out = TopNavigation::default();
+    for (_, tool, settings) in tools {
         let mut h = Map::new();
         h.insert("id".into(), json!(tool.id));
-        h.insert("title".into(), json!(label_for(tool, &s, "top_navigation")));
-        h.insert(
-            "base_url".into(),
-            json!(format!("{base_url}/{path}/{ctx_id}/external_tools/{}?launch_type=top_navigation", tool.id)),
-        );
+        h.insert("title".into(), json!(settings.label(&shell.locale)?));
+        h.insert("base_url".into(), json!(format!(
+            "{}/{}/{}/external_tools/{}?launch_type=top_navigation",
+            shell.base_url, context.url_segment(), context.id(), tool.id,
+        )));
         if let Some(t) = tool.tool_id.as_deref().filter(|t| !t.trim().is_empty()) {
             h.insert("tool_id".into(), json!(t));
         }
-        for k in ["icon_url", "canvas_icon_class"] {
-            h.insert(k.into(), ext_setting_str(&s, "top_navigation", k).map_or(Value::Null, Value::String));
+        for key in ["icon_url", "canvas_icon_class"] {
+            h.insert(key.into(), settings.get(key).map_or(Value::Null, yaml_to_json));
         }
-        h.insert("pinned".into(), json!(favorites.contains(&(shard * 10_000_000_000_000 + tool.id))));
-        for k in ["allow_fullscreen", "launch_method"] {
-            match ext_setting_yaml(&s, "top_navigation", k) {
-                None => {}
-                Some(Yaml::String(v)) if v.trim().is_empty() => {}
-                Some(Yaml::String(v)) => {
-                    h.insert(k.into(), json!(v));
-                }
-                Some(Yaml::Boolean(true)) => {
-                    h.insert(k.into(), json!(true));
-                }
-                Some(Yaml::Boolean(false)) => {}
-                Some(_) => return Err(Fallback("top_navigation extension setting")),
+        h.insert("pinned".into(), json!(favorites.contains(&shell.global_id(tool.id))));
+        if let Some(v) = settings.get("allow_fullscreen").map(yaml_to_json)
+            && match &v {
+                Value::Null | Value::Bool(false) => false,
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(o) => !o.is_empty(),
+                _ => true,
             }
+        {
+            h.insert("allow_fullscreen".into(), v);
         }
-        out.push(Value::Object(h));
+        if let Some(v) = settings.get("launch_method") {
+            h.insert("launch_method".into(), yaml_to_json(v));
+        }
+        if let Some(origin) = postmessage_origin(pool, tool, &settings).await? {
+            out.scopes.insert(origin, json!([PAGE_CONTENT_SHOW]));
+        }
+        out.tools.push(Value::Object(h));
     }
     Ok(out)
 }
@@ -846,22 +984,11 @@ fn is_plain_paragraph(d: &str) -> bool {
 }
 
 /// `ContextExternalTool.visible?(visibility, user, context)`.
-fn tool_visible(
-    visibility: Option<&str>,
-    can_right: &impl Fn(&str) -> Option<bool>,
-) -> Result<bool, Fallback> {
+fn tool_visible(visibility: Option<&str>, can_right: &impl Fn(&str) -> bool) -> bool {
     match visibility {
-        None | Some("") | Some("public") => Ok(true),
-        Some("members") => {
-            let p = can_right("participate_as_student").ok_or(Fallback("tool visibility right"))?;
-            let a = can_right("read_as_admin").ok_or(Fallback("tool visibility right"))?;
-            Ok(p || a)
-        }
-        Some("admins") => {
-            let a = can_right("read_as_admin").ok_or(Fallback("tool visibility right"))?;
-            Ok(a)
-        }
-        Some(_) => Ok(true),
+        Some("members") => can_right("participate_as_student") || can_right("read_as_admin"),
+        Some("admins") => can_right("read_as_admin"),
+        _ => true,
     }
 }
 
@@ -1026,20 +1153,12 @@ mod tests {
 
     #[test]
     fn visibility_rules_match_rails() {
-        let teacher = |r: &str| match r {
-            "read_as_admin" => Some(true),
-            "participate_as_student" => Some(false),
-            _ => None,
-        };
-        let student = |r: &str| match r {
-            "read_as_admin" => Some(false),
-            "participate_as_student" => Some(true),
-            _ => None,
-        };
-        assert!(tool_visible(Some("admins"), &teacher).unwrap());
-        assert!(!tool_visible(Some("admins"), &student).unwrap());
-        assert!(tool_visible(Some("members"), &student).unwrap());
-        assert!(tool_visible(Some("public"), &student).unwrap());
-        assert!(tool_visible(None, &student).unwrap());
+        let teacher = |r: &str| r == "read_as_admin";
+        let student = |r: &str| r == "participate_as_student";
+        assert!(tool_visible(Some("admins"), &teacher));
+        assert!(!tool_visible(Some("admins"), &student));
+        assert!(tool_visible(Some("members"), &student));
+        assert!(tool_visible(Some("public"), &student));
+        assert!(tool_visible(None, &student));
     }
 }

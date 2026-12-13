@@ -19,6 +19,7 @@ use super::Req;
 use crate::api::Fallback;
 
 pub struct Shell {
+    pub(super) app: crate::AppState,
     pub user: Profile,
     pub email: Option<String>,
     pub prefs: Settings,
@@ -50,6 +51,8 @@ pub struct Shell {
     /// `active_brand_config`: the root account's compiled brand config or a
     /// theme editor preview; `None` for the default theme.
     pub brand: Option<super::brand::ActiveBrand>,
+    pub brand_account: i64,
+    pub brand_overrides: super::brand::Overrides,
     /// `session.has_key?(:brand_config)`: the theme editor preview notice.
     pub brand_preview: bool,
     /// `!service_enabled?(:google_docs_previews)`: `INST.disableGooglePreviews`.
@@ -63,6 +66,8 @@ pub struct Shell {
     pub has_groups: bool,
     /// `Account#open_registration?`: `settings[:open_registration] && canvas_authentication?`.
     pub open_registration: bool,
+    /// `ApplicationController#show_career_switch?` before rendering.
+    pub show_career_switch: bool,
     /// `ApplicationHelper#help_link_name`.
     pub help_link_name: String,
     /// `I18n.locale` once the localizer ran ([`super::locale::infer`]):
@@ -70,8 +75,9 @@ pub struct Shell {
     pub locale: String,
     /// The home crumb's locale: the localizer's pass before `get_context`.
     pub crumb_locale: String,
-    /// `ApplicationHelper#help_link_icon`, one of [`HELP_ICONS`].
-    pub help_link_icon: &'static str,
+    /// js_env receives the configured icon name and the header renders the SVG.
+    pub help_link_icon: String,
+    pub help_link_svg: &'static str,
     /// Every active LTI tool; [`super::context`] reads their tabs.
     pub tools: Vec<canvas_db::nav_tabs::NavTool>,
     /// `k5_user?` and `use_classic_font?` (`K5::UserService`). Only
@@ -103,7 +109,7 @@ pub struct Shell {
     /// `UserProfile#insert_lti_tool_tabs`: the root's `user_navigation`
     /// tools this user sees on the profile's tabs.
     pub user_nav_tools: Vec<super::nav::ToolTab>,
-    pub user_nav_links: Vec<super::nav::Tab>,
+    pub user_menu_links: Vec<super::nav::Tab>,
     /// `User#get_preference(:visited_tabs)` (`ENV.current_user_visited_tabs`).
     pub visited_tabs: Option<Vec<String>>,
     /// Effect of `use_classic_font?` calling `observed_users(@current_user, session)`
@@ -217,61 +223,25 @@ const USER_FLAGS: &[&str] = &[
     "user_immersive_reader_wiki_pages",
 ];
 
-/// `users.preferences` keys whose every value the port renders (or that do not
-/// affect the shared page layout shell).
-const KNOWN_PREFERENCES: &[&str] = &[
-    "send_scores_in_emails", "fake_student", "read_notification_privacy_info", "accepted_terms", "disable_inbox",
-    "dashboard_view", "hide_dashcard_color_overlays", "recent_activity_dashboard",
-    "course_nicknames", "dashboard_positions", "custom_colors",
-    "selected_calendar_contexts", "viewed_auto_subscribed_account_calendars",
-    "account_calendar_events_seen", "enabled_account_calendars",
-    "widget_dashboard_user_preference", "widget_dashboard_config",
-    "gradebook_version", "gradebook_settings", "gradebook_column_order",
-    "gradebook_column_size", "course_grades_assignment_order",
-    "files_ui_version", "enable_speedgrader_grade_by_question",
-    "discussions_splitscreen_view", "inbox_labels",
-    "learning_mastery_gradebook_settings", "learner_dashboard_tab_selection",
-    "create_announcements_unlocked", "show_bouncing_channel_message", "educator_dashboard_config",
-    "elementary_dashboard_disabled", "collapse_global_nav", "collapse_course_nav",
-    "split_screen_view_deeply_nested_alert", "send_scores_in_emails_override",
-    // read only by the wiki pages under the block editor
-    "text_editor_preference",
-    "unread_submission_annotations", "unread_rubric_comments", "manual_mark_as_read",
-    // read only by the modules dialog and the tutorial API, which resolve them
-    "module_links_default_new_tab", "new_user_tutorial_statuses", "visited_tabs",
-];
-
-/// `params` that switch layout modes the port doesn't render.
-const UNPORTED_PARAMS: &[&str] = &[
-    "content_only", "hide_global_nav", "session_timezone", "global_includes",
-    "no_avatar_fallback", "embed",
-];
-
-/// The icons `_new_nav_header` renders from `shared/svg` partials.
-pub const HELP_ICONS: &[&str] = &["help", "information", "folder", "cog", "lifepreserver"];
-
 /// The root account settings every layout reads: `help_link_name` and
 /// `help_link_icon` (a setting or the default; the nav header renders a
-/// partial for these icons, `svg_icon` otherwise). `horizon_account_ids`
-/// (the career redirects) isn't modeled here.
+/// partial for these icons, `svg_icon` otherwise).
 fn layout_root_settings(
     root_settings: &Settings,
     locale: &str,
-    career_checked: bool,
-) -> Result<(String, &'static str), Fallback> {
+    k12: bool,
+) -> Result<(String, String, &'static str), Fallback> {
+    use yaml_rust2::Yaml;
     const UNMODELED: Fallback = Fallback("root account setting");
-    if !career_checked && root_settings.truthy("horizon_account_ids") {
-        return Err(UNMODELED);
-    }
     let name = match root_settings.get("help_link_name") {
-        None => crate::i18n::t_inferred(locale, "Help", &[]),
+        None | Some(Yaml::Null | Yaml::Boolean(false)) => crate::i18n::t_inferred(locale, "Help", &[]),
         Some(v) => v.as_str().ok_or(UNMODELED)?.to_string(),
     };
     let icon = match root_settings.get("help_link_icon") {
-        None => "help",
-        Some(v) => HELP_ICONS.iter().copied().find(|&i| v.as_str() == Some(i)).ok_or(UNMODELED)?,
+        None | Some(Yaml::Null | Yaml::Boolean(false)) => "help",
+        Some(v) => v.as_str().ok_or(UNMODELED)?,
     };
-    Ok((name, icon))
+    Ok((name, icon.to_owned(), super::layout::help_icon(icon, k12).ok_or(UNMODELED)?))
 }
 
 impl Shell {
@@ -290,6 +260,11 @@ impl Shell {
             Some(cdn) => format!("{}://{cdn}/images/messages/avatar-50.png", req.scheme),
             None => format!("{}/images/messages/avatar-50.png", req.base_url()),
         };
+        // The avatar helper returns nil with no fallback. Its HTML
+        // callers interpolate an empty string, while user_display_json
+        // serializes the missing URL as null.
+        let suppress = req.params.boolean("no_avatar_fallback");
+        let default_avatar = if suppress { String::new() } else { default_avatar };
         Ok(if !avatars_enabled {
             default_avatar
         } else {
@@ -342,12 +317,21 @@ impl Shell {
                 } else if avatar_setting == "enabled"
                     && info.avatar_image_source.as_deref() == Some("gravatar")
                 {
-                    canvas_serializers::avatar::gravatar_url(email, 50, Some(&default_avatar), &req.base_url())
+                    canvas_serializers::avatar::gravatar_url(email, 50, (!suppress).then_some(default_avatar.as_str()), &req.base_url())
                 } else {
                     default_avatar
                 }
             }
         })
+    }
+
+    /// Flash, brand previews and microfrontend overrides are decoded once
+    /// by the session loader, including on rescue pages.
+    pub(crate) fn preflight_session(req: &Req) -> Result<(), Fallback> {
+        if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash_and_brand || s.require_terms) {
+            return Err(Fallback("session state"));
+        }
+        Ok(())
     }
 
     /// `ApplicationHelper#dashboard_url`: the root account's `dashboard_url`
@@ -360,7 +344,7 @@ impl Shell {
                 Some(s) if s.trim().is_empty() => None,
                 Some(s) => Some(s),
                 // `url += "..."` on a non-string raises
-                None => return Err(Fallback("dashboard_url setting not a string")),
+                None => return Err(Fallback::TEMPLATE_ERROR),
             },
         };
         Ok(match custom {
@@ -420,29 +404,23 @@ impl Shell {
         Ok(shell)
     }
 
-    /// After the controller has handled the Canvas Career redirect.
+    /// After the controller has handled the Canvas Career redirect. The
+    /// shell resolves `horizon_account_ids` itself, so this is [`Shell::load`].
     pub(crate) async fn load_after_career(req: &Req) -> Result<Shell, Fallback> {
-        let allow = Allow { career_checked: true, ..Allow::default() };
-        let shell = Self::load_inner(req, false, None, None, false, allow).await?;
-        if shell.k5_user {
-            return Err(Fallback("k5 user"));
-        }
-        Ok(shell)
+        Self::load(req).await
     }
 
-    /// Like [`Shell::load`] for actions that handle `?embed=true` (`mobile_embed` layout).
+    /// The action selects the mobile layout when it supports `?embed=true`.
+    /// Other actions render normally. Session zone overrides are handled
+    /// before dispatch by `session_sync`.
     pub async fn load_allow_embed(req: &Req) -> Result<Shell, Fallback> {
-        let shell = Self::load_inner(req, false, None, None, true, Allow::default()).await?;
-        if shell.k5_user {
-            return Err(Fallback("k5 user"));
-        }
-        Ok(shell)
+        Self::load(req).await
     }
 
     /// Like [`Shell::load`] but also for K-5 users; the page must render
     /// what `k5_user?` changes.
     pub async fn load_k5(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false, Allow::default()).await
+        Self::load_inner(req, false, None, None).await
     }
 
     /// Like [`Shell::load_k5`] for pages that handle observers with
@@ -452,7 +430,7 @@ impl Shell {
         course_id: Option<i64>,
         cookie_hdr: Option<&str>,
     ) -> Result<Shell, Fallback> {
-        Self::load_inner(req, true, course_id, cookie_hdr, false, Allow::default()).await
+        Self::load_inner(req, true, course_id, cookie_hdr).await
     }
 
     /// [`Shell::load_k5_observed`] that also allows `course_nicknames` rows,
@@ -462,7 +440,7 @@ impl Shell {
         course_id: Option<i64>,
         cookie_hdr: Option<&str>,
     ) -> Result<Shell, Fallback> {
-        Self::load_inner(req, true, course_id, cookie_hdr, false, Allow { course_nicknames: true, ..Allow::default() }).await
+        Self::load_inner(req, true, course_id, cookie_hdr).await
     }
 
     /// [`Shell::load_k5_observed_nicknames`] that also ignores `?embed=`, for
@@ -473,19 +451,19 @@ impl Shell {
         course_id: Option<i64>,
         cookie_hdr: Option<&str>,
     ) -> Result<Shell, Fallback> {
-        Self::load_inner(req, true, course_id, cookie_hdr, true, Allow { course_nicknames: true, ..Allow::default() }).await
+        Self::load_inner(req, true, course_id, cookie_hdr).await
     }
 
     /// Like [`Shell::load_k5`] for pages that read the root's
     /// `allowed_services` themselves (the account settings page).
     pub async fn load_k5_any_services(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false, Allow { root_services: true, ..Allow::default() }).await
+        Self::load_k5(req).await
     }
 
     /// Like [`Shell::load_k5`] for pages that read `course_nicknames`
     /// preference rows themselves (`courses#index`).
     pub async fn load_k5_nicknames(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false, Allow { course_nicknames: true, ..Allow::default() }).await
+        Self::load_inner(req, false, None, None).await
     }
 
     /// Like [`Shell::load_k5`] for course pages that add `ENV.csp`
@@ -496,11 +474,7 @@ impl Shell {
 
     /// Like [`Shell::load`] for a `borderless_lti` page.
     pub async fn load_borderless(req: &Req) -> Result<Shell, Fallback> {
-        let shell = Self::load_inner(req, false, None, None, false, Allow::default()).await?;
-        if shell.k5_user {
-            return Err(Fallback("k5 user"));
-        }
-        Ok(shell)
+        Self::load(req).await
     }
 
     async fn load_inner(
@@ -508,21 +482,11 @@ impl Shell {
         allow_observer_links: bool,
         observed_course_id: Option<i64>,
         cookie_hdr: Option<&str>,
-        allow_embed: bool,
-        allow: Allow,
     ) -> Result<Shell, Fallback> {
         let ctx = &req.ctx;
         let login = ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
         // a flash is rendered by `layout::render` and swept by `serve`
-        if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash_and_brand || s.require_terms) {
-            return Err(Fallback("session state"));
-        }
-        if UNPORTED_PARAMS
-            .iter()
-            .any(|p| !(allow_embed && *p == "embed") && req.params.get(p).is_some())
-        {
-            return Err(Fallback("layout param"));
-        }
+        Self::preflight_session(req)?;
         let pool = ctx.app.db.default_pool();
         let me = login.user.id;
 
@@ -563,9 +527,6 @@ impl Shell {
             Some(z) => z.iana,
             None => crate::time_parse::account_zone(root.default_time_zone.as_deref()).iana,
         };
-        if !allow.root_services && !root_services_supported(root.allowed_services.as_deref()) {
-            return Err(Fallback("root locale or services"));
-        }
         let inferred = super::locale::infer(
             req,
             Some((locale_user, tz_user.locale.as_deref(), tz_user.browser_locale.as_deref())),
@@ -583,23 +544,19 @@ impl Shell {
             user = users::profile(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
         }
         let mut prefs = Settings::parse(user.preferences.as_deref());
-        if let Some(k) = prefs.keys().into_iter().find(|k| !KNOWN_PREFERENCES.contains(&k.as_str())) {
-            tracing::info!(preference = k, "unported user preference");
-            return Err(Fallback("user preferences"));
-        }
+        // The layout reads explicit keys only. get_preference(:visited_tabs)
+        // resolves its external row below. Unrelated keys and external rows
+        // (including per-course nicknames) belong to their individual actions.
         if prefs.str("files_ui_version") == Some(":external") {
             let ext = unported::preference_value(pool, me, "files_ui_version").await?;
             prefs = replace_external_pref(user.preferences.as_deref(), "files_ui_version", ext.as_deref())
-                .ok_or(Fallback("external files_ui_version yaml"))?;
+                .ok_or(Fallback::TEMPLATE_ERROR)?;
         }
         let visited_tabs = resolve_visited_tabs(pool, me, user.preferences.as_deref()).await?;
-        let (help_link_name, help_link_icon) = layout_root_settings(&root_settings, &locale, allow.career_checked)?;
+        let show_career_switch = crate::routes::show_career_switch(ctx, me, &root_settings).await?;
         let open_registration = root_settings.truthy("open_registration")
             && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
         let k5_association = unported::k5_user_association(pool, me).await?;
-        if unported::user_preference_values_besides(pool, me, allow.course_nicknames).await? {
-            return Err(Fallback("user_preference_values"));
-        }
         let has_groups = unported::has_current_active_groups(pool, me, ctx.clock.now_naive()).await?;
         // every active tool; each place that renders a placement reads the
         // ones its context chain sees
@@ -640,55 +597,20 @@ impl Shell {
                 user_target = Some(target);
             }
         }
-        let session_brand = ctx.session.as_ref().and_then(|s| s.brand_config.clone());
-        let brand_preview = session_brand.is_some();
-        let mut brand = super::brand::resolve(
-            pool,
-            root.id,
-            session_brand.as_ref().map(|m| m.as_deref()),
-            flags[&(Owner::User, "high_contrast")],
-        )
-        .await?;
-        if brand.is_none() && !flags[&(Owner::User, "high_contrast")] && flags[&(Owner::Root, "k12")] {
-            brand = Some(super::brand::k12(pool).await?);
-        }
-        // `brand_config_account`: `any_brand_config` and `javascript_csp` are
-        // false, so a subaccount of `root` differs from `root` only if one of
-        // `BRAND_ACCOUNT_FEATURES` differs on it. Accounts outside `root` are
-        // ignored by `BrandAccountChainResolver`.
-        let mut brand_varies = false;
-        for &(u, a, _) in &facts.user_accounts {
-            if u != UserId(me) || a == AccountId(root.id) || brand_varies {
-                continue;
-            }
-            let acc_root = match facts.accounts.get(&a) {
-                Some(acc) => acc.root.map(|r| r.0),
-                None => canvas_db::nav_tabs::account(pool, a.0).await?.and_then(|acc| acc.root_account_id),
-            };
-            if acc_root != Some(root.id) {
-                continue;
-            }
-            let Some(target) = Target::load(&env, ContextRef::Account(a.0)).await? else {
-                return Err(Fallback("brand account below the root"));
-            };
-            for &name in BRAND_ACCOUNT_FEATURES {
-                if env.feature_enabled(&target, name).await? != flags[&(Owner::Root, name)] {
-                    brand_varies = true;
-                }
-            }
-        }
-        let brand_flags = if brand_varies {
-            let brand = resolve_brand_account(pool, me, root.id).await?;
-            let target = Target::load(&env, ContextRef::Account(brand))
-                .await?
-                .ok_or(Fallback("brand account below the root"))?;
+        let brand_preview = ctx.session.as_ref().is_some_and(|s| s.brand_config.is_some());
+        let brand_account = super::brand::viewer_account(ctx).await?;
+        let theme = super::brand::resolve(
+            ctx, brand_account, site_admin, flags[&(Owner::User, "high_contrast")], flags[&(Owner::Root, "k12")],
+        ).await?;
+        let brand_flags = if brand_account == root.id {
+            None
+        } else {
+            let target = Target::existing(&env, ContextRef::Account(brand_account)).await?;
             let mut m = HashMap::new();
             for &name in BRAND_ACCOUNT_FEATURES {
                 m.insert(name, env.feature_enabled(&target, name).await?);
             }
             Some(m)
-        } else {
-            None
         };
         let user_target = user_target.expect("loaded above");
         let site_admin_reader = env.site_admin_reader(Some(me)).await?;
@@ -709,7 +631,9 @@ impl Shell {
         let avatar_url = Self::avatar_url_for(req, &root, &root_settings, avatars_enabled, &user, email.as_deref()).await?;
         let google_previews_disabled = !root_service_enabled(root.allowed_services.as_deref(), "google_docs_previews");
         let survey_notifications = root_service_enabled(root.allowed_services.as_deref(), "account_survey_notifications");
+        let (help_link_name, help_link_icon, help_link_svg) = layout_root_settings(&root_settings, &locale, flags[&(Owner::Root, "k12")])?;
         let mut shell = Shell {
+            app: ctx.app.clone(),
             user,
             email,
             prefs,
@@ -727,15 +651,19 @@ impl Shell {
             root,
             flags,
             brand_flags,
-            brand,
+            brand: theme.active,
+            brand_account,
+            brand_overrides: theme.overrides,
             brand_preview,
             google_previews_disabled,
             survey_notifications,
             can_see_dyslexic,
             has_groups,
             open_registration,
+            show_career_switch,
             help_link_name,
             help_link_icon,
+            help_link_svg,
             locale,
             crumb_locale,
             tools,
@@ -750,13 +678,13 @@ impl Shell {
             global_nav_candidates: vec![],
             global_nav_user_tools: None,
             user_nav_tools: vec![],
-            user_nav_links: vec![],
+            user_menu_links: vec![],
             visited_tabs,
             outside_course_observer: None,
             root_csp: None,
         };
         if shell.flag(Owner::Root, "javascript_csp") {
-            let brand_acc = resolve_brand_account(pool, me, shell.root.id).await?;
+            let brand_acc = shell.brand_account;
             let chain = super::csp::chain_ids(pool, brand_acc).await?;
             shell.root_csp = super::csp::account_policy(pool, &shell, &chain, true).await?;
         }
@@ -774,7 +702,7 @@ impl Shell {
         }
         shell.user_nav_tools = user_nav_tools(req, &shell).await?;
         if shell.flag(Owner::Root, "nav_menu_links") {
-            shell.user_nav_links = canvas_db::nav_tabs::account_menu_links(pool, &[shell.root.id], true).await?
+            shell.user_menu_links = canvas_db::nav_tabs::account_menu_links(pool, &[shell.root.id], true).await?
                 .into_iter().map(|(id, label, url)| super::nav::Tab::menu_link(id, &label, url)).collect();
         }
         let roles = shell.roles();
@@ -847,26 +775,17 @@ impl Shell {
         if ctx.login.is_some() {
             return Err(Fallback("anonymous layout with a login"));
         }
-        if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash_and_brand || s.require_terms) {
-            return Err(Fallback("session state"));
-        }
-        if UNPORTED_PARAMS.iter().any(|p| req.params.get(p).is_some()) {
-            return Err(Fallback("layout param"));
-        }
+        Self::preflight_session(req)?;
         let pool = ctx.app.db.default_pool();
         let root = accounts::layout(pool, ctx.domain_root_account.id)
             .await?
             .ok_or(Fallback::NOT_FOUND)?;
         let root_settings = Settings::parse(root.settings.as_deref());
-        if !root_services_supported(root.allowed_services.as_deref()) {
-            return Err(Fallback("root locale or services"));
-        }
         let time_zone = crate::time_parse::account_zone(root.default_time_zone.as_deref()).iana;
         // `infer_locale` without a user; nothing is saved
         let inferred = super::locale::infer(req, None, root.default_locale.as_deref()).await?;
         let locale = page_locale(req, inferred.locale)?;
         let crumb_locale = page_locale(req, inferred.crumb_locale)?;
-        let (help_link_name, help_link_icon) = layout_root_settings(&root_settings, &locale, false)?;
         let open_registration = root_settings.truthy("open_registration")
             && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
         let tools = canvas_db::nav_tabs::active_tools(pool).await?;
@@ -919,11 +838,11 @@ impl Shell {
         };
         let session_brand = ctx.session.as_ref().and_then(|s| s.brand_config.clone());
         let brand_preview = session_brand.is_some();
-        let mut brand = super::brand::resolve(pool, root.id, session_brand.as_ref().map(|m| m.as_deref()), false).await?;
-        if brand.is_none() && flags[&(Owner::Root, "k12")] {
-            brand = Some(super::brand::k12(pool).await?);
-        }
+        let brand_account = root.id;
+        let theme = super::brand::resolve(ctx, brand_account, site_admin, false, flags[&(Owner::Root, "k12")]).await?;
+        let (help_link_name, help_link_icon, help_link_svg) = layout_root_settings(&root_settings, &locale, flags[&(Owner::Root, "k12")])?;
         let mut shell = Shell {
+            app: ctx.app.clone(),
             user,
             email: None,
             prefs: Settings::parse(None),
@@ -943,13 +862,17 @@ impl Shell {
             root,
             flags,
             brand_flags: None,
-            brand,
+            brand: theme.active,
+            brand_account,
+            brand_overrides: theme.overrides,
             brand_preview,
             can_see_dyslexic: false,
             has_groups: false,
             open_registration,
+            show_career_switch: false,
             help_link_name,
             help_link_icon,
+            help_link_svg,
             locale,
             crumb_locale,
             tools,
@@ -964,7 +887,7 @@ impl Shell {
             global_nav_candidates: vec![],
             global_nav_user_tools: None,
             user_nav_tools: vec![],
-            user_nav_links: vec![],
+            user_menu_links: vec![],
             visited_tabs: None,
             outside_course_observer: None,
             root_csp: None,
@@ -1221,7 +1144,20 @@ impl Shell {
     /// `css_variant`.
     /// `active_brand_config_url(kind, force_high_contrast:)`.
     pub fn brand_url(&self, a: &super::assets::Assets, kind: &str, force_high_contrast: bool) -> String {
-        match &self.brand {
+        self.brand_url_in(None, a, kind, force_high_contrast)
+    }
+
+    pub(super) fn brand_in<'a>(&'a self, context: Option<&'a super::env::ContextEnv>) -> Option<&'a super::brand::ActiveBrand> {
+        match context.and_then(|c| c.theme.as_ref()) {
+            Some(t) => t.active.as_ref(),
+            None => self.brand.as_ref(),
+        }
+    }
+
+    pub(super) fn brand_url_in(
+        &self, context: Option<&super::env::ContextEnv>, a: &super::assets::Assets, kind: &str, force_high_contrast: bool,
+    ) -> String {
+        match self.brand_in(context) {
             Some(b) if !force_high_contrast => b.url(kind, &a.default_brand_md5),
             _ => a.default_brand_url(kind, force_high_contrast || self.flag(Owner::User, "high_contrast")),
         }
@@ -1342,12 +1278,11 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<(GlobalNavTool
         // `global_navigation_permissions_to_check`: `required_permissions.split(",")`
         let required: Option<Vec<String>> = match ts.get("required_permissions") {
             None => None,
-            Some(v) => Some(v.as_str().ok_or(Fallback("global_navigation required_permissions not a string"))?.split(',').map(str::to_string).collect()),
+            Some(Yaml::Null) => None,
+            Some(v) => Some(v.as_str().ok_or(Fallback::TEMPLATE_ERROR)?.split(',').map(str::to_string).collect()),
         };
-        // `url_with_environment_overrides` on a test cluster
-        if t.lti_version == "1.1" && ts.s.get("environments").is_some() {
-            return Err(Fallback("global_navigation tool environments"));
-        }
+        // ApplicationController.test_cluster? is false in Canvas OSS, so
+        // ContextExternalTool#use_environment_overrides? is always false.
         let p = ts.placement_hash().cloned().unwrap_or_default();
         let get = |k: &str| p.get(&Yaml::String(k.into())).filter(|v| !v.is_null()).cloned();
         let label = ts.label(&shell.locale)?;
@@ -1525,21 +1460,9 @@ fn page_locale(req: &Req, locale: String) -> Result<String, Fallback> {
 /// renders English only. `Ok(true)` means Rails would save
 /// `browser_locale = "en"` on this request.
 pub(crate) fn english_only(accept_language: Option<&str>, browser_locale: Option<&str>) -> Result<bool, Fallback> {
-    let mut inferred = None;
-    if let Some(header) = accept_language.filter(|h| !h.trim().is_empty()) {
-        for range in header.split(',') {
-            let mut parts = range.trim().split(';');
-            let tag = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
-            let q = parts
-                .find_map(|p| p.trim().strip_prefix("q="))
-                .map_or(Some(1.0), |q| q.parse::<f64>().ok())
-                .ok_or(Fallback("Accept-Language"))?;
-            match tag.as_str() {
-                "en" if q > 0.0 => inferred = Some("en"),
-                "en" | "en-us" => {}
-                _ => return Err(Fallback("Accept-Language")),
-            }
-        }
+    let inferred = super::locale::infer_browser_locale(accept_language.unwrap_or_default())?;
+    if inferred.is_some_and(|l| l != "en") {
+        return Err(Fallback("page in a locale"));
     }
     match (inferred, browser_locale) {
         (Some(_), Some("en")) | (None, None | Some("en")) => Ok(false),
@@ -1599,18 +1522,6 @@ pub(crate) fn root_service_enabled(allowed_services: Option<&str>, service: &str
     enabled
 }
 
-/// Whether `allowed_services` leaves every built-in Canvas service that affects
-/// the page shell (other than `avatars`, which the shell renders) at its default.
-/// Shell checks a page opts out of because it handles the state itself.
-#[derive(Clone, Copy, Default)]
-struct Allow {
-    career_checked: bool,
-    /// Non-default root `allowed_services`.
-    root_services: bool,
-    /// `course_nicknames` rows in `user_preference_values`.
-    course_nicknames: bool,
-}
-
 /// `BrandAccountChainResolver#resolve`, or the root when it finds nothing.
 pub(crate) async fn resolve_brand_account(pool: &canvas_db::PgPool, user: i64, root: i64) -> Result<i64, Fallback> {
     let assoc = canvas_db::nav_tabs::brand_associated_accounts(pool, user, root).await?;
@@ -1640,12 +1551,7 @@ fn brand_chain(assoc: &[(i64, Option<i64>)], enrolled: &[i64], root: i64) -> i64
     last
 }
 
-fn root_services_supported(allowed_services: Option<&str>) -> bool {
-    root_service_enabled(allowed_services, "google_drive")
-        && root_service_enabled(allowed_services, "google_docs_previews")
-        && root_service_enabled(allowed_services, "diigo")
-        && !root_service_enabled(allowed_services, "account_survey_notifications")
-}
+
 
 async fn resolve_visited_tabs(
     pool: &canvas_db::PgPool,
@@ -1694,7 +1600,7 @@ async fn resolve_visited_tabs(
 
 #[cfg(test)]
 mod tests {
-    use super::{brand_chain, english_only, replace_external_pref, root_service_enabled, root_services_supported};
+    use super::{brand_chain, english_only, replace_external_pref, root_service_enabled};
 
     #[test]
     fn brand_chain_matches_brand_account_chain_resolver() {
@@ -1708,14 +1614,12 @@ mod tests {
 
     #[test]
     fn root_services_match_rails_allowed_services_hash() {
-        assert!(root_services_supported(None));
-        assert!(root_services_supported(Some("")));
-        assert!(root_services_supported(Some("+analytics")));
-        assert!(root_services_supported(Some("-avatars")));
-        assert!(root_services_supported(Some("+avatars")));
-        assert!(!root_services_supported(Some("+account_survey_notifications")));
-        assert!(!root_services_supported(Some("-google_docs_previews")));
-        assert!(!root_services_supported(Some("avatars")));
+        assert!(root_service_enabled(None, "google_docs_previews"));
+        assert!(root_service_enabled(Some(""), "diigo"));
+        assert!(root_service_enabled(Some("+analytics"), "google_drive"));
+        assert!(!root_service_enabled(Some("-google_docs_previews"), "google_docs_previews"));
+        assert!(root_service_enabled(Some("+account_survey_notifications"), "account_survey_notifications"));
+        assert!(!root_service_enabled(Some("avatars"), "google_drive"));
         assert!(root_service_enabled(Some("+avatars"), "avatars"));
         assert!(root_service_enabled(Some("+avatars"), "google_docs_previews"));
         assert!(!root_service_enabled(Some("avatars"), "google_docs_previews"));
@@ -1739,6 +1643,8 @@ mod tests {
         // Rails would save browser_locale = "en"
         assert_eq!(english_only(Some("en-US,en;q=0.9"), None).ok(), Some(true));
         assert_eq!(english_only(Some("en"), Some("fr")).ok(), Some(true));
+        assert_eq!(english_only(Some("en,es;q=0.4"), None).ok(), Some(true));
+        assert_eq!(english_only(Some("zz-ZZ"), None).ok(), Some(false));
         assert!(english_only(Some("es"), Some("en")).is_err());
         assert!(english_only(None, Some("fr")).is_err());
     }

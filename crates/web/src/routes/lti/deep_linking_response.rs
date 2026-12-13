@@ -272,6 +272,17 @@ fn validate_standard_claims(jwt: &Map<String, Value>, expected_aud: Option<&str>
 }
 
 async fn response_action(req: Req, parts: axum::http::request::Parts, kind: DlCtx, raw_id: String) -> Result<Response, Fallback> {
+    let anonymous = req.ctx.login.is_none() && req.ctx.session_cookie.is_none();
+    let context = req.ctx.request_context.clone();
+    let response = handle_response(req, parts, kind, raw_id).await?;
+    // JWT and data validation render JSON without opening a session.
+    if anonymous && response.status() == StatusCode::BAD_REQUEST && let Some(rc) = context {
+        rc.forget_session_id();
+    }
+    Ok(response)
+}
+
+async fn handle_response(req: Req, parts: axum::http::request::Parts, kind: DlCtx, raw_id: String) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let shard = canvas_db::default_shard_id(pool).await?;
     let site_admin = crate::site_admin::id(&req.ctx).await?;

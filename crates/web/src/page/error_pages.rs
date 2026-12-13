@@ -6,7 +6,7 @@
 use axum::body::{Body, Bytes};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 
 use crate::AppState;
 use crate::api::Fallback;
@@ -72,36 +72,36 @@ pub fn invalid_authenticity(
 }
 
 async fn invalid_authenticity_inner(app: AppState, parts: Parts, body: Bytes) -> Response {
-    let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
-    let accept = h("accept").unwrap_or_default();
-    // `request.xhr? || request.format == :text` first. The blank
-    // `_csrf_token` branch (the `needs_cookies` redirect) can't follow:
-    // `load_user`, prepended before `verify_authenticity_token`, has already
-    // set the cookie through `masked_authenticity_token`.
-    if xhr || accept.starts_with("text/plain") {
-        let app2 = app.clone();
-        let parts2 = parts.clone();
-        return crate::page::serve_error_page(app2, parts, body, move |req| async move {
-            let mut res = crate::api::Encoding::default().render(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "AUT" }),
-            );
-            last_error_id(&req.ctx, &parts2, &mut res)?;
-            crate::page::vary_accept(&parts2, &mut res);
-            Ok(res)
-        })
-        .await;
-    }
-    let parts2 = parts.clone();
+    let original = parts.clone();
     crate::page::serve_error_page(app, parts, body, move |mut req| async move {
-        // the template renders as HTML whatever the request's format
+        let mut res = authenticity_error(&mut req, &original.headers, ErrorAt::default()).await?;
+        if is_xhr(&original.headers) || original.headers.get(header::ACCEPT).is_some_and(|v| v.as_bytes().starts_with(b"text/plain")) {
+            crate::page::vary_accept(&original, &mut res);
+        }
+        // `verify_authenticity_token` raises before `set_user_id_header`.
+        res.headers_mut().remove("x-canvas-user-id");
+        res.headers_mut().remove("x-canvas-real-user-id");
+        Ok(res)
+    })
+    .await
+}
+
+/// The same AUT template is also used for an exception raised by an action,
+/// after its context and user headers have been set.
+pub(crate) async fn authenticity_error(
+    req: &mut crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    at: ErrorAt,
+) -> Result<Response, Fallback> {
+    let mut res = if is_xhr(headers) || headers.get(header::ACCEPT).is_some_and(|v| v.as_bytes().starts_with(b"text/plain")) {
+        crate::api::Encoding::default().render(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "AUT" }),
+        )
+    } else {
         let json_request = !req.html_format;
         req.html_format = true;
-        let shell = match req.ctx.login {
-            Some(_) => crate::page::Shell::load(&req).await?,
-            None => crate::page::Shell::load_anonymous(&req).await?,
-        };
+        let shell = load_shell(req).await?;
         let url = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
         let roles = req.ctx.login.as_ref().map(|_| shell.roles().join(","));
         let email = match req.ctx.login.as_ref() {
@@ -125,7 +125,7 @@ async fn invalid_authenticity_inner(app: AppState, parts: Parts, body: Bytes) ->
         if !json_request {
             env.insert("SENTRY_BOOT_MESSAGE".into(), "Invalid authenticity token on post".into());
         }
-        let page = crate::page::Page {
+        let mut page = crate::page::Page {
             title: Some("Session Timeout".into()),
             js_bundles: vec!["error_form"],
             env,
@@ -133,33 +133,43 @@ async fn invalid_authenticity_inner(app: AppState, parts: Parts, body: Bytes) ->
             js_env_from_view: json_request,
             ..crate::page::Page::default()
         };
-        let mut res = crate::page::render(&req, &shell, page).await?;
+        if let Some(layout) = context_layout(req, &shell, headers, at).await? {
+            page = layout(page);
+            page.crumbs.clear();
+            page.crumb_ids.clear();
+            page.context_crumbs = 0;
+        }
+        let mut res = crate::page::render(req, &shell, page).await?;
         *res.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
-        // `verify_authenticity_token` raises before `cache_buster` and
-        // `set_user_id_header` run
-        fresh_cache_headers(&mut res);
-        res.headers_mut().remove("x-canvas-user-id");
-        res.headers_mut().remove("x-canvas-real-user-id");
-        last_error_id(&req.ctx, &parts2, &mut res)?;
-        Ok(res)
-    })
-    .await
+        res
+    };
+    fresh_cache_headers(&mut res);
+    finish_error_session(&req.ctx, &mut res, None);
+    Ok(res)
 }
 
-/// `session[:last_error_id] = nil`: the session cookie, rewritten.
-fn last_error_id(ctx: &crate::ctx::Ctx, parts: &Parts, res: &mut Response) -> Result<(), Fallback> {
-    let key = &ctx.app.cookie_key;
-    let now = ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now, ctx.session_expire_after);
-    sess.set("last_error_id", SessionVal::Nil);
-    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
-    Ok(())
+/// `render_rescue_action` stores the error id and consumes the incoming
+/// flash in the same cookie. A second session write in `sweep_flash`
+/// would send the request to Rails after we already logged the error.
+pub(crate) fn finish_error_session(ctx: &crate::ctx::Ctx, res: &mut Response, id: Option<i64>) {
+    let mut sess = if ctx.voided_session { SessionHash::default() } else { SessionHash::from_ctx(ctx) };
+    // A read of an absent last_error_id also returns nil. Setting it
+    // to nil does not dirty an otherwise unchanged existing session.
+    if id.is_none() && !ctx.voided_session && ctx.session.is_some()
+        && sess.get("last_error_id").is_none() && sess.get("flash").is_none()
+    {
+        return;
+    }
+    sess.set("last_error_id", id.map_or(SessionVal::Nil, SessionVal::Int));
+    sess.delete("flash");
+    let cookie = sess.to_set_cookie(&ctx.app.cookie_key, ctx.clock.now().timestamp());
+    res.headers_mut().append(header::SET_COOKIE, cookie);
+    res.extensions_mut().insert(crate::page::FlashSwept);
 }
 
 /// `rescue_action_in_public` for an exception an HTML action raised: the
-/// `ErrorReport` row, `session[:last_error_id]`, and the 500 page
-/// (`shared/errors/500_message` in the application layout). An XHR or
-/// `text` request (`render_xhr_exception`) goes to Rails, before any write.
+/// `ErrorReport` row, `session[:last_error_id]`, and either the 500 page
+/// or `render_xhr_exception` for an XHR or text request.
 pub async fn exception_page(
     app: AppState,
     parts: Parts,
@@ -312,16 +322,13 @@ async fn render_raised_page(
             request_parameters: &request_parameters,
             json: json_request,
         };
-        let key = &req.ctx.app.cookie_key;
         let rcid = crate::api::error_report::request_context_id();
         let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
         let mut res = crate::api::Encoding::default().render(
             status,
             serde_json::json!({ "errors": { "base": format!("Unexpected error, ID: {id}") }, "status": status.to_string() }),
         );
-        let now = req.ctx.clock.now().timestamp();
-        let sess = SessionHash::from_headers_with_expiry(key, &parts2.headers, now, req.ctx.session_expire_after);
-        save_error_session(&mut res, sess, id, key, now);
+        finish_error_session(&req.ctx, &mut res, Some(id));
         return Ok(res);
     }
     let routed = crate::api::error_report::route_path_parameters(&parts2);
@@ -349,7 +356,7 @@ async fn render_raised_page(
         None
     };
     req.html_format = true;
-    let content = error_message_content(&req, &shell, bad_request).await?;
+    let content = error_message_content(&req, &shell, bad_request, None).await?;
     let l = shell.locale.as_str();
     // a non-HTML request renders the template with an empty `js_env`
     let mut page = *crate::after_write::take_page().unwrap_or_default();
@@ -409,12 +416,9 @@ async fn render_raised_page(
         request_parameters: &request_parameters,
         json: json_request,
     };
-    let key = &req.ctx.app.cookie_key;
     let rcid = crate::api::error_report::request_context_id();
     let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
-    let now = req.ctx.clock.now().timestamp();
-    let sess = SessionHash::from_headers_with_expiry(key, &parts2.headers, now, req.ctx.session_expire_after);
-    save_error_session(&mut res, sess, id, key, now);
+    finish_error_session(&req.ctx, &mut res, Some(id));
     Ok(res)
 }
 
@@ -436,17 +440,13 @@ pub(crate) async fn streaming_failure(
     Ok(response)
 }
 
-/// The report is already written. Sweep the flash in this same session
-/// cookie so the page wrapper never retries the request in Rails.
-fn save_error_session(res: &mut Response, mut sess: SessionHash, id: i64, key: &canvas_core::cookie::CookieKey, now: i64) {
-    sess.set("last_error_id", SessionVal::Int(id));
-    sess.delete("flash");
-    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
-    res.extensions_mut().insert(crate::page::FlashSwept);
-}
-
 /// `shared/errors/400_message` (`bad_request`) or `500_message`.
-async fn error_message_content(req: &crate::page::Req, shell: &crate::page::Shell, bad_request: bool) -> Result<String, Fallback> {
+async fn error_message_content(
+    req: &crate::page::Req,
+    shell: &crate::page::Shell,
+    bad_request: bool,
+    message: Option<&str>,
+) -> Result<String, Fallback> {
     let url = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
     let roles = req.ctx.login.as_ref().map(|_| shell.roles().join(","));
     let email = match req.ctx.login.as_ref() {
@@ -477,7 +477,7 @@ async fn error_message_content(req: &crate::page::Req, shell: &crate::page::Shel
   <h1>{heading}</h1>
   <p>{broke}
   {}<br>{tell}</p>
-  <div class="ic-Error-form">
+{}  <div class="ic-Error-form">
     
 {}
 
@@ -485,8 +485,31 @@ async fn error_message_content(req: &crate::page::Req, shell: &crate::page::Shel
 </div>
 "##,
         if bad_request { "  " } else { "" },
+        if bad_request { error_detail(l, "shared.errors.400_message.error", message) } else { String::new() },
         error_form_in(l, if bad_request { "400" } else { "500" }, &url, roles.as_deref(), email.as_deref())
     ))
+}
+
+fn error_detail(locale: &str, key: &str, message: Option<&str>) -> String {
+    let Some(message) = message else { return String::new() };
+    let label = crate::i18n::t(locale, key, "Error:", &[]);
+    let esc = crate::redirect::html_escape;
+    format!("    <p>{} {}</p>\n", esc(&label), esc(message))
+}
+
+/// `send_broken_content!` returns before looking up a notification if
+/// neither asset finder can resolve the referer. The first requires a
+/// course/group/user route param (or media_objects), the second courses#show.
+fn check_broken_link(headers: &axum::http::HeaderMap) -> Result<(), Fallback> {
+    let Some(uri) = headers.get(header::REFERER).and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<axum::http::Uri>().ok()) else { return Ok(()) };
+    let path = uri.path();
+    if path.split('/').any(|s| matches!(s, "courses" | "groups" | "users" | "media_objects"))
+        || matches!(crate::route_actions::find("GET", path), Some(("media_objects", _) | ("courses", "show")))
+    {
+        return Err(Fallback("broken content notification for asset referer"));
+    }
+    Ok(())
 }
 
 /// `rescue_action_in_public` for a `RecordNotFound` an HTML action raised
@@ -521,17 +544,18 @@ pub async fn render_not_found(
     headers: &axum::http::HeaderMap,
     nf: NotFound<'_>,
 ) -> Result<Response, Fallback> {
+    render_not_found_with_message(req, shell, headers, nf, None).await
+}
+
+pub(crate) async fn render_not_found_with_message(
+    req: &crate::page::Req,
+    shell: Option<&crate::page::Shell>,
+    headers: &axum::http::HeaderMap,
+    nf: NotFound<'_>,
+    message: Option<&str>,
+) -> Result<Response, Fallback> {
     use axum::http::HeaderValue;
     let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
-    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("404 page session state"));
-    }
-    let key = &req.ctx.app.cookie_key;
-    let now = req.ctx.clock.now().timestamp();
-    let mut sess = match req.ctx.session {
-        Some(_) => SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after),
-        None => SessionHash::default(),
-    };
     let xhr = headers
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())
@@ -545,9 +569,7 @@ pub async fn render_not_found(
         )
     } else {
         // `404_message.html.erb` calls `send_broken_content!`, which reads the referer
-        if hv(header::REFERER).is_some() {
-            return Err(Fallback("404 page with a referer"));
-        }
+        check_broken_link(headers)?;
         let non_html = !req.html_format || request_format(req).is_some_and(|f| !f.is_empty() && f != "html");
         let loaded;
         let shell = match shell {
@@ -568,8 +590,9 @@ pub async fn render_not_found(
             active_tab: nf.active_tab.map(Into::into),
             env: nf.env,
             content: format!(
-                "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>\n",
-                crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]))
+                "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n{}</div>\n</div>\n",
+                crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[])),
+                message.map_or_else(String::new, |m| format!("    <p>{}</p>\n", crate::redirect::html_escape(m)))
             ),
             js_env_from_view: non_html,
             force_html_format: non_html,
@@ -595,9 +618,7 @@ pub async fn render_not_found(
         h.remove(header::PRAGMA);
         res
     };
-    sess.delete("flash");
-    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
-    res.extensions_mut().insert(crate::page::FlashSwept);
+    finish_error_session(&req.ctx, &mut res, None);
     Ok(res)
 }
 
@@ -643,9 +664,7 @@ pub async fn render_404_message_with(
     message: Option<&str>,
 ) -> Result<Response, Fallback> {
     // `send_broken_content!` reads the referer
-    if headers.contains_key(header::REFERER) {
-        return Err(Fallback("404_message referer send_broken_content"));
-    }
+    check_broken_link(headers)?;
     let l = shell.locale.as_str();
     let heading = crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
     // the view's bundles follow any the action added
@@ -661,13 +680,27 @@ pub async fn render_404_message_with(
         ),
         ..p
     };
-    let mut res = crate::page::render(req, shell, p).await?;
+    // An explicit render of the template uses no layout on an XHR.
+    let mut res = if is_xhr(headers) {
+        let mut partial = axum::response::Html(p.content).into_response();
+        fresh_cache_headers(&mut partial);
+        finish_layoutless_session(req, headers, &mut partial).await;
+        partial
+    } else {
+        crate::page::render(req, shell, p).await?
+    };
     *res.status_mut() = StatusCode::NOT_FOUND;
-    if is_xhr(headers) {
-        // `cache_buster` skips an XHR
-        fresh_cache_headers(&mut res);
-    }
     Ok(res)
+}
+
+/// Without a layout, load_user is the only source of a new session.
+async fn finish_layoutless_session(req: &crate::page::Req, headers: &axum::http::HeaderMap, res: &mut Response) {
+    let rc = req.ctx.request_context.as_ref();
+    if req.ctx.login.is_some() {
+        crate::routes::ensure_web_session_cookie(&req.ctx, headers, rc, res).await;
+    } else if !crate::routes::has_session_cookie(headers) && let Some(rc) = rc {
+        rc.forget_session_id();
+    }
 }
 
 /// The response as Rails leaves it when `cache_buster` never ran: `no-cache`
@@ -741,15 +774,21 @@ pub(crate) async fn render_unreported(
     nf: NotFound<'_>,
     status: StatusCode,
 ) -> Result<Response, Fallback> {
+    render_request_error(req, shell, headers, nf, status, None).await
+}
+
+pub(crate) async fn render_request_error(
+    req: &mut crate::page::Req,
+    shell: Option<&crate::page::Shell>,
+    headers: &axum::http::HeaderMap,
+    nf: NotFound<'_>,
+    status: StatusCode,
+    message: Option<&str>,
+) -> Result<Response, Fallback> {
     use axum::http::HeaderValue;
     not_acceptable_unported(req, headers, shell)?;
     let html = html_request(req, headers);
-    let key = &req.ctx.app.cookie_key;
-    let now = req.ctx.clock.now().timestamp();
-    let mut sess = match req.ctx.session {
-        Some(_) => SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after),
-        None => SessionHash::default(),
-    };
+
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
     let is_text = match request_format(req) {
         Some(f) => f == "text",
@@ -784,16 +823,35 @@ pub(crate) async fn render_unreported(
         } else {
             "shared.errors.500_message.title"
         };
-        let title = crate::i18n::t(l, title_key, "Page Error", &[]);
+        let (title, content, js_bundles) = if status == StatusCode::FORBIDDEN {
+            check_broken_link(headers)?;
+            let esc = crate::redirect::html_escape;
+            let title = crate::i18n::t_inferred(l, "Access Denied", &[]);
+            let text = crate::i18n::t_inferred(l, "You don't have permission to access this resource.", &[]);
+            let content = format!(
+                r#"<div class="ic-Error-page">
+  <img class="ic-Error-img" role="presentation" alt="" aria-hidden="true" src="/images/401_permissions.svg">
+  <h1>{}</h1>
+  <p>{}</p>
+{}</div>
+"#,
+                esc(&title), esc(&text), error_detail(l, "shared.errors.403_message.error", message)
+            );
+            (title, content, vec![])
+        } else {
+            let title = crate::i18n::t(l, title_key, "Page Error", &[]);
+            let content = error_message_content(req, shell, status == StatusCode::BAD_REQUEST, message).await?;
+            (title, content, vec!["error_form"])
+        };
         // `provide :page_title`: an `@page_title` the action set wins in `<title>`
         let mut p = crate::page::Page {
             title: Some(title.clone()),
             header_title: Some(title),
             body_classes: vec!["full-width"],
-            js_bundles: vec!["error_form"],
+            js_bundles,
             active_tab: nf.active_tab.map(Into::into),
             env: nf.env,
-            content: error_message_content(req, shell, status == StatusCode::BAD_REQUEST).await?,
+            content,
             ..Default::default()
         };
         if let Some(layout) = nf.layout {
@@ -823,22 +881,19 @@ pub(crate) async fn render_unreported(
         h.remove(header::PRAGMA);
         res
     };
-    sess.set("last_error_id", SessionVal::Nil);
-    sess.delete("flash");
-    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
-    res.extensions_mut().insert(crate::page::FlashSwept);
+    finish_error_session(&req.ctx, &mut res, None);
     Ok(res)
 }
 
-/// What [`render_not_acceptable`] leaves to Rails, for a handler to check
-/// before it writes: session state the layout reads.
+/// Check sessions before an action writes. A loaded Shell already passed
+/// the same check, including preview and microfrontend settings.
 pub fn not_acceptable_unported(
     req: &crate::page::Req,
     _headers: &axum::http::HeaderMap,
-    _shell: Option<&crate::page::Shell>,
+    shell: Option<&crate::page::Shell>,
 ) -> Result<(), Fallback> {
-    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("406 page session state"));
+    if shell.is_none() {
+        crate::page::Shell::preflight_session(req)?;
     }
     Ok(())
 }
@@ -954,6 +1009,7 @@ pub(crate) async fn render_unauthorized(
         if let Some(wrap) = context_layout(req, &shell, headers, at).await? {
             return gp::reject_student_view_in(req, &shell, headers, wrap, tab).await;
         }
+        return crate::routes::users::reject_student_view_page(req, &shell, headers).await;
     }
     let mut res = match ctx {
         None if no_context => gp::render_unauthorized_no_context_in_tab(req, &shell, headers, tab).await,
@@ -1158,7 +1214,7 @@ pub async fn render_missing_template_at(
     render_unreported(req, Some(&shell), headers, nf, StatusCode::INTERNAL_SERVER_ERROR).await
 }
 
-async fn load_shell(req: &crate::page::Req) -> Result<crate::page::Shell, Fallback> {
+pub(crate) async fn load_shell(req: &crate::page::Req) -> Result<crate::page::Shell, Fallback> {
     match req.ctx.login {
         Some(_) => crate::page::Shell::load(req).await,
         None => crate::page::Shell::load_anonymous(req).await,
@@ -1166,7 +1222,7 @@ async fn load_shell(req: &crate::page::Req) -> Result<crate::page::Shell, Fallba
 }
 
 /// `@context`'s layout for an error page at `at`.
-pub(super) async fn context_layout(
+pub(crate) async fn context_layout(
     req: &crate::page::Req,
     shell: &crate::page::Shell,
     headers: &axum::http::HeaderMap,
@@ -1178,6 +1234,7 @@ pub(super) async fn context_layout(
         Some(("Course", id)) => {
             let load = crate::page::context::LoadOpts {
                 any_root: true,
+                horizon: true,
                 defer_badge: at.no_badge,
                 k5: at.allow_k5,
                 ..Default::default()
@@ -1346,13 +1403,7 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
         };
     }
     let headers = parts.headers.clone();
-    let json_path = parts.uri.path().ends_with(".json");
-    if !not_found && json_accept(&headers) {
-        // `format.json { render_json_unauthorized }`
-        if let Some(user) = crate::after_write::who_user() {
-            return json_unauthorized(enc, user.is_some(), false);
-        }
-    }
+    let format = authorization_format(&parts);
     crate::page::serve_error_page(app.clone(), parts, bytes, move |mut req| async move {
         if let Some(user) = at.feed_user {
             super::feed_problem::set_user(&mut req, user).await?;
@@ -1360,17 +1411,25 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
         let mut res = if not_found {
             render_not_found_at(&req, &headers, at).await?
         } else {
-            // a browser-like `Accept` outside an XHR is ignored: HTML
-            let html = match crate::api::format::negotiated_accept(&headers) {
-                None => !headers.contains_key("x-requested-with") && !json_path,
-                Some(accept) => {
-                    !headers.contains_key("x-requested-with") && (accept.contains("text/html") || accept.starts_with("*/*"))
+            match format {
+                Some("html" | "pdf") => render_unauthorized(req, &headers, at).await?,
+                Some("zip") => {
+                    // `url_for(path_params)` drops the format and query.
+                    let path = req.path.strip_suffix(".zip").unwrap_or(&req.path);
+                    crate::redirect::found(&format!("{}{path}", req.base_url()))
                 }
-            };
-            if !html {
-                return Err(Fallback("unauthorized page format"));
+                _ => {
+                    let mut response = if format == Some("json") {
+                        json_unauthorized(enc, req.ctx.login.is_some(), false)
+                    } else {
+                        crate::routes::auth::login_redirect::no_cache(
+                            (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
+                        )
+                    };
+                    finish_layoutless_session(&req, &headers, &mut response).await;
+                    response
+                }
             }
-            render_unauthorized(req, &headers, at).await?
         };
         if at.robots_noindex {
             res.headers_mut().insert("x-robots-tag", axum::http::HeaderValue::from_static("noindex, nofollow"));
@@ -1385,10 +1444,8 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
 /// with nobody logged in stores the location and redirects with a warning.
 async fn login_required(app: &AppState, parts: Parts, bytes: Bytes, enc: crate::api::Encoding, api: bool) -> Response {
     let headers = parts.headers.clone();
-    // `request.format`: the path's `.json`, else a negotiated `Accept`
-    let json_format = parts.uri.path().ends_with(".json")
-        || crate::api::format::negotiated_accept(&headers)
-            .is_some_and(|a| a.split(',').next().is_some_and(|t| t.trim().starts_with("application/json")));
+    let format = authorization_format(&parts);
+    let json_format = format == Some("json");
     if api || json_format {
         if let Some(user) = crate::after_write::who_user().map(|u| u.is_some()) {
             let mut res = if user {
@@ -1402,6 +1459,11 @@ async fn login_required(app: &AppState, parts: Parts, bytes: Bytes, enc: crate::
                 h.remove(header::CACHE_CONTROL);
             } else if !api {
                 h.remove(header::WWW_AUTHENTICATE);
+                if !crate::routes::has_session_cookie(&headers)
+                    && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
+                {
+                    rc.forget_session_id();
+                }
             }
             return res;
         }
@@ -1409,8 +1471,11 @@ async fn login_required(app: &AppState, parts: Parts, bytes: Bytes, enc: crate::
     }
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
     crate::page::serve_error_page(app.clone(), parts, bytes, move |req| async move {
-        if is_xhr(&headers) {
-            return Err(Fallback("redirect_to_login format"));
+        if !matches!(format, Some("html" | "pdf")) {
+            let mut res = (StatusCode::UNAUTHORIZED, "Unauthenticated").into_response();
+            fresh_cache_headers(&mut res);
+            finish_layoutless_session(&req, &headers, &mut res).await;
+            return Ok(res);
         }
         crate::routes::auth::login_redirect::redirect_to_login(&req, cookie.as_deref())
     })
@@ -1424,11 +1489,23 @@ pub(crate) fn is_xhr(headers: &axum::http::HeaderMap) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
 }
 
-/// A negotiated `Accept` (an XHR's, or a non-browser one) whose list
-/// starts with JSON: `respond_to` picks `format.json`.
-pub(crate) fn json_accept(headers: &axum::http::HeaderMap) -> bool {
-    crate::api::format::negotiated_accept(headers)
-        .is_some_and(|a| a.split(',').next().is_some_and(|t| t.trim().starts_with("application/json")))
+/// The two login filters share HTML/PDF and JSON negotiation. An XHR
+/// with an explicit HTML format becomes JS in `fix_xhr_requests`, but a
+/// wildcard still selects the first branch of `respond_to`.
+fn authorization_format(parts: &Parts) -> Option<&'static str> {
+    use crate::api::format::{Format, negotiate};
+    let path = match parts.uri.path().rsplit('/').next()?.rsplit_once('.') {
+        Some((_, ext @ ("json" | "pdf" | "html" | "zip" | "js" | "txt"))) => Format::Other(ext),
+        _ => Format::None,
+    };
+    let choice = negotiate(&parts.headers, path, &["html", "pdf", "zip", "json"]);
+    if choice == Some("html") && is_xhr(&parts.headers)
+        && !parts.headers.get(header::ACCEPT).is_some_and(|v| v.as_bytes().starts_with(b"*/*"))
+        && crate::api::Params::from_query(parts.uri.query().unwrap_or("")).get("html_xhr").is_none()
+    {
+        return None;
+    }
+    choice
 }
 
 /// `render_json_unauthorized` and `render_unauthorized_action`'s

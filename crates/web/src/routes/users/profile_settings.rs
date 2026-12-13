@@ -450,6 +450,7 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
     let l = shell.locale.as_str();
     let can_add_pronouns = shell.root_settings.truthy("can_add_pronouns");
     let mut profile = profile_core_json(ProfileCore {
+        avatar_url: &shell.avatar_url,
         req,
         pflags: &mut pflags,
         fenv: &fenv,
@@ -1336,6 +1337,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     let origin = req.base_url();
     let can_add_pronouns = shell.root_settings.truthy("can_add_pronouns");
     let mut profile_json = profile_core_json(ProfileCore {
+        avatar_url: &shell.avatar_url,
         req: &req,
         pflags: &mut pflags,
         fenv: &fenv,
@@ -2847,6 +2849,7 @@ pub(crate) fn details_editable(pseudonyms: &[db::ProfilePseudonymRow], avatar_st
 
 /// Inputs `profile_core_json` reads (the settings and show pages load them).
 pub(crate) struct ProfileCore<'a> {
+    pub(crate) avatar_url: &'a str,
     pub(crate) req: &'a Req,
     pub(crate) pflags: &'a mut PolicyFlags<'a>,
     pub(crate) fenv: &'a FlagEnv<'a>,
@@ -2870,6 +2873,7 @@ pub(crate) struct ProfileCore<'a> {
 /// profile, through `use_classic_font_in_k5`.
 pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, Value>, Fallback> {
     let ProfileCore {
+        avatar_url,
         req, pflags, fenv, facts, rows, me, root_id, now, can_read_sis, can_read_email,
         time_zone, uuid, lti_context_id, locale, user_locale, can_add_pronouns, pronouns,
     } = c;
@@ -2902,10 +2906,9 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
                 "avatars",
             );
             if user_avatars_on {
-                // `avatar_url_for_user`
-                if let Some(av) = view.avatar_url(u)? {
-                    full.insert("avatar_url".into(), Value::String(av));
-                }
+                // The page already resolved avatar_url_for_user including
+                // no_avatar_fallback. A suppressed URL is nil in JSON.
+                full.insert("avatar_url".into(), serde_json::json!((!avatar_url.is_empty()).then_some(avatar_url)));
             }
             let mut sliced = Map::new();
             for k in [

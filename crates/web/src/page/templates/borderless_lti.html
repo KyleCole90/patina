@@ -22,6 +22,11 @@
   <link rel="apple-touch-icon" href="{{ apple_touch_icon }}" />
   <link rel="icon" type="image/x-icon" href="{{ favicon }}" />
   {{ head_extra }}
+{%- if global_includes and account_css %}
+{%- for url in account_css %}
+  <link rel="stylesheet" href="{{ url }}" media="all" />
+{%- endfor %}
+{%- endif %}
   <script>if (navigator.userAgent.match(/(MSIE|Trident\/)/)) location.replace('/ie-is-not-supported.html')</script>
   <script>
     INST = {{ inst }};
@@ -65,4 +70,7 @@
 {% for b in foot_bundles %}(window.bundles || (window.bundles = [])).push('{{ b }}');
 {% endfor %}//]]>
 </script>
+{%- endif %}
+{%- if include_js %}
+{% for url in account_js %}<script src="{{ url }}" defer="defer"></script>{% endfor %}
 {%- endif %}

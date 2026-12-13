@@ -15,6 +15,7 @@ use sha2::Sha512;
 
 use super::env::{self, Inputs};
 use super::nav;
+use super::context::user_top_navigation_tools;
 use super::shell::{Owner, Shell};
 use super::{Page, Req, assets};
 use crate::api::Fallback;
@@ -43,6 +44,8 @@ fn templates() -> &'static Environment<'static> {
             .expect("mobile_embed template");
         e.add_template("bare.html", include_str!("templates/bare.html"))
             .expect("bare template");
+        e.add_template("static_notices.html", include_str!("templates/static_notices.html"))
+            .expect("static notices template");
         e.add_template("nav_header.html", include_str!("templates/nav_header.html"))
             .expect("nav header template");
         e.add_template("microfrontend_override_indicator.html", include_str!("templates/microfrontend_override_indicator.html"))
@@ -129,31 +132,51 @@ macro_rules! svg {
     };
 }
 
-/// The nav icons, verbatim from `app/views/shared/svg`.
-fn svgs(help_icon: &str, k12: bool) -> Tpl {
+/// `GlobalNavigationHelper#svg_icon` tries the K-12 partial first,
+/// then the standard one. Only named application assets can be inlined.
+pub(super) fn help_icon(name: &str, k12: bool) -> Option<&'static str> {
+    macro_rules! icons {
+        ($dir:literal, $($name:literal),*) => {
+            match name {
+                $($name => Some(include_str!(concat!("../../../../../app/views/shared/svg/", $dir, "_svg_icon_", $name, ".svg"))),)*
+                _ => None,
+            }
+        };
+    }
+    if k12 {
+        let icon = icons!("k12/", "calendar_new_styles", "courses", "courses_new_styles", "dashboard", "grades_new_styles", "inbox");
+        if icon.is_some() {
+            return icon;
+        }
+    }
+    icons!("",
+        "accounts_new_styles", "apple", "apps", "arrow_end", "arrow_right", "calendar", "calendar_new_styles",
+        "canvas", "clever", "cog", "courses", "courses_new_styles", "dashboard", "facebook", "folder",
+        "github", "google", "grades", "grades_new_styles", "groups_new_styles", "help", "history", "home",
+        "inbox", "information", "lifepreserver", "linkedin", "magnify", "mail", "microsoft", "navtoggle",
+        "passport"
+    )
+}
+
+/// The nav icons, verbatim from `app/views/shared/svg`. `k12?` swaps in
+/// the `k12/` partials for the icons `_new_nav_header` renders that way.
+fn svgs(help_svg: &str, k12: bool) -> Tpl {
+    let k = |name: &str| Tpl::from_safe_string(help_icon(name, k12).unwrap_or_default().to_owned());
     context! {
         accounts => svg!("_svg_icon_accounts_new_styles.svg"),
         login => svg!("_svg_login_new_styles.svg"),
-        dashboard => if k12 { svg!("k12/_svg_icon_dashboard.svg") } else { svg!("_svg_icon_dashboard.svg") },
+        dashboard => k("dashboard"),
         home => svg!("_svg_icon_home.svg"),
-        courses => if k12 { svg!("k12/_svg_icon_courses_new_styles.svg") } else { svg!("_svg_icon_courses_new_styles.svg") },
+        courses => k("courses_new_styles"),
         groups => svg!("_svg_icon_groups_new_styles.svg"),
-        calendar => if k12 { svg!("k12/_svg_icon_calendar_new_styles.svg") } else { svg!("_svg_icon_calendar_new_styles.svg") },
-        inbox => if k12 { svg!("k12/_svg_icon_inbox.svg") } else { svg!("_svg_icon_inbox.svg") },
+        calendar => k("calendar_new_styles"),
+        inbox => k("inbox"),
+        arrow_end => svg!("_svg_icon_arrow_end.svg"),
         history => svg!("_svg_icon_history.svg"),
-        help => match help_icon {
-            "information" => svg!("_svg_icon_information.svg"),
-            "folder" => svg!("_svg_icon_folder.svg"),
-            "cog" => svg!("_svg_icon_cog.svg"),
-            "lifepreserver" => svg!("_svg_icon_lifepreserver.svg"),
-            _ => svg!("_svg_icon_help.svg"),
-        },
+        help => Tpl::from_safe_string(help_svg.to_owned()),
         navtoggle => svg!("_svg_icon_navtoggle.svg"),
     }
 }
-
-/// Root flags that change the layout in ways the port doesn't render.
-const UNPORTED_ROOT_FLAGS: &[&str] = &[];
 
 /// The `widget_dashboard_overridable` and
 /// `current_user_has_teacher_enrollment` keys `ApplicationController#js_env`
@@ -175,15 +198,18 @@ fn dashboard_env(shell: &Shell, mobile: bool) -> Result<Vec<(String, Value)>, Fa
                 && state_not(&e, &["rejected", "inactive", "deleted", "completed"])
         });
         if observer || (!non_student && !shell.account_membership()) {
-            // User#prefers_widget_dashboard?
-            let pref = match shell.prefs.get("widget_dashboard_user_preference") {
-                None => false,
-                // the dashboard action reads it as a boolean too
-                Some(v) => v.as_bool().ok_or(Fallback("widget_dashboard_user_preference value"))?,
-            };
-            // `js_env` skips the key on a mobile device
+            // User#prefers_widget_dashboard? returns the explicit value verbatim.
             if !mobile {
-                out.push(("widget_dashboard_overridable".to_string(), json!(pref)));
+                let pref = match shell.prefs.get("widget_dashboard_user_preference") {
+                    None => json!(false),
+                    Some(yaml_rust2::Yaml::Boolean(b)) => json!(b),
+                    Some(_) => {
+                        let prefs = crate::api::raised::yaml(shell.user.preferences.as_deref().unwrap_or(""))?;
+                        prefs.get("widget_dashboard_user_preference")
+                            .map(crate::api::raised::yaml_json).transpose()?.unwrap_or(json!(false))
+                    }
+                };
+                out.push(("widget_dashboard_overridable".to_string(), pref));
             }
         }
     }
@@ -200,38 +226,11 @@ fn dashboard_env(shell: &Shell, mobile: bool) -> Result<Vec<(String, Value)>, Fa
 /// first write and [`render`] never falls back on them after one.
 pub(crate) async fn preflight(req: &Req, shell: &Shell) -> Result<(), Fallback> {
     let a = assets::get().map_err(Fallback)?;
-    // The forwarding frame's JWT is signed with the lti_platform_storage
-    // credential, or the JWT key when it's unset (as in test), and its
-    // iframe host is `Lti::Oidc.auth_domain`, the request host only in
-    // local envs. Rust reads neither the credentials nor lti_iss.
-    if !req.ctx.app.test_mode {
-        return Err(Fallback("forwarding frame outside test mode"));
-    }
-    if UNPORTED_ROOT_FLAGS.iter().any(|f| shell.flag(Owner::Root, f)) {
-        return Err(Fallback("layout feature flag"));
-    }
     dashboard_env(shell, super::mobile_device(req))?;
-    head_assets(req, shell, a)?;
-    if shell.prefs.truthy("show_bouncing_channel_message") && req.params.get("embed") == Some("true") {
-        return Err(Fallback("bouncing channel notice outside the layout"));
-    }
+    head_assets(req, shell, None, a)?;
     // a page with no context lists them
     if shell.lists_top_navigation_tools() {
         user_top_navigation_tools(req, shell).await?;
-    }
-    Ok(())
-}
-
-/// A context page's half of [`preflight`]: `brand_config_account` is the
-/// context's account, which the shell didn't resolve, and a group's theme
-/// editor preview notice.
-pub(crate) fn preflight_context(req: &Req, shell: &Shell, group: bool) -> Result<(), Fallback> {
-    if shell.brand_flags.is_some() {
-        return Err(Fallback("brand account below the root"));
-    }
-    let editing = req.params.get("editing_brand_config").is_some();
-    if group && shell.brand_preview && req.params.get("previewing_from_themeeditor").is_none() && !editing {
-        return Err(Fallback("theme editor preview notice in a context"));
     }
     Ok(())
 }
@@ -337,20 +336,20 @@ fn image_asset_href(a: &assets::Assets, source: &str) -> String {
 }
 
 /// The stylesheets and icons every layout links.
-fn head_assets(req: &Req, shell: &Shell, a: &assets::Assets) -> Result<(String, String, String, String), Fallback> {
+fn head_assets(
+    req: &Req, shell: &Shell, context: Option<&env::ContextEnv>, a: &assets::Assets,
+) -> Result<(String, String, String, String), Fallback> {
     let variant = shell.css_variant(false);
     let fonts_css = a.css_url("fonts", &variant).map_err(Fallback)?;
     let common_css = a.css_url("common", &variant).map_err(Fallback)?;
     let apple_src = shell
-        .brand
-        .as_ref()
+        .brand_in(context)
         .and_then(|b| b.value("ic-brand-apple-touch-icon"))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("apple-touch-icon.png");
     let apple_touch_icon = image_asset_href(a, apple_src);
     let fav_custom = shell
-        .brand
-        .as_ref()
+        .brand_in(context)
         .and_then(|b| b.value("ic-brand-favicon"))
         .filter(|s| !s.trim().is_empty() && *s != "favicon.ico");
     let fav_src = fav_custom.unwrap_or(if req.ctx.app.test_mode { "favicon-yellow.ico" } else { "favicon.ico" });
@@ -427,12 +426,11 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         && (page.user_current_context.is_some() || page.env.contains_key("current_context"));
     // the global nav's `@context` is the viewer for a `user_<me>` asset too
     let viewer_nav = user_context || viewer_context(shell, &page);
-    let user_top_nav_tools = if user_context && shell.lists_top_navigation_tools() {
+    super::rce::insert_display_scopes(&mut page.env);
+    if user_context && shell.lists_top_navigation_tools() {
         // write-safety: `preflight` listed them
-        Some(user_top_navigation_tools(req, shell).await?)
-    } else {
-        None
-    };
+        user_top_navigation_tools(req, shell).await?.insert(&mut page.env);
+    }
     let mut js_env = env::base(&Inputs {
         shell: page.initial_env_shell.as_deref().unwrap_or(shell),
         assets: a,
@@ -441,7 +439,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         rce_auto_save_max_age_ms: rce_age,
         context: if page.initial_env_shell.is_some() { None } else { page.context.as_ref() },
         user_context,
-        user_top_nav_tools,
+        top_nav_scopes: page.env.get("LTI_TOOL_SCOPES"),
         page_view_update_url: pv_record.as_ref().map(|(_, u)| u.as_str()),
     })
     // write-safety: a page shape its handler always builds (not data)
@@ -666,6 +664,18 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .flat_map(|(b, _)| a.scripts_for(b))
         .filter(|p| !entries.contains(p) && !preloads.contains(p))
         .collect();
+    // K5Mode#set_k5_mode runs before HTML rendering. Elementary
+    // classes have their own K-5 theme and take precedence.
+    let k6 = page.context.as_ref().is_some_and(|c| c.k6_theme == true)
+        && !page.css_bundles.contains(&"k5_theme")
+        && matches!(crate::route_actions::find("GET", &req.path),
+            Some(("course_paces" | "rubrics" | "gradebooks" | "files" | "assignments" | "groups"
+                | "content_exports" | "context_modules" | "wiki_pages" | "new_quizzes" | "announcements"
+                | "collaborations" | "discussion_topics" | "submissions" | "quizzes/quizzes" | "external_tools"
+                | "courses" | "outcomes" | "context" | "content_migrations", _)));
+    if k6 {
+        page.css_bundles.insert(0, "k6_theme");
+    }
     let mut css = vec![];
     for b in page
         .css_bundles
@@ -681,9 +691,17 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         // write-safety: a bundle every build has
         css.push(a.css_url("disable_transitions", &variant).map_err(Fallback)?);
     }
+    let overrides = page.context.as_ref().and_then(|c| c.theme.as_ref()).map_or(&shell.brand_overrides, |t| &t.overrides);
+    let global_includes = req.params.get("global_includes") != Some("0")
+        && req.path != "/acceptable_use_policy"
+        && !(bare && req.path.starts_with("/login") && shell.flag(Owner::Root, "login_registration_ui_identity"));
+    let include_js = global_includes && !overrides.js.is_empty() && !matches!(
+        crate::route_actions::find("GET", &req.path),
+        Some(("block_editors", "show") | ("media_objects", "iframe_media_player"))
+    );
     let fonts = fonts(a);
     let user_zone = a.path_to_asset(&format!("timezone/{}.js", shell.time_zone));
-    let mut head_scripts = vec![shell.brand_url(a, "js", false)];
+    let mut head_scripts = vec![shell.brand_url_in(page.context.as_ref(), a, "js", false)];
     if !js_env_off {
         head_scripts.push(user_zone);
         if let Some(ctx_tz) = js_env.get("CONTEXT_TIMEZONE").and_then(Value::as_str) {
@@ -713,6 +731,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let collapse_course_menu = page.collapse_course_menu || shell.collapse_course_nav();
     let collapse_global_nav = shell.collapse_global_nav();
     let show_fixed_bottom = shell.acting_as().is_some() && (!page.no_headers || page.outer_frame);
+    let content_only = req.params.boolean("content_only");
     let mut body: Vec<String> = page.body_classes.into_iter().map(str::to_string).collect();
     if page.mobile_embed {
         if shell.flag(Owner::User, "underline_all_links") {
@@ -763,6 +782,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         if shell.flag(Owner::Root, "responsive_student_grades_page") {
             body.push("responsive_student_grades_page".into());
         }
+        if content_only {
+            body.push("content-only".into());
+        }
+        if req.params.boolean("hide_global_nav") {
+            body.push("hide-global-nav".into());
+        }
     }
     let mut seen = std::collections::HashSet::new();
     body.retain(|c| seen.insert(c.clone()));
@@ -791,7 +816,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let title = page.title.unwrap_or_else(|| crate::i18n::t(locale, "layouts.head.default_page_title", "Canvas LMS", &[]));
     let header_title = page.header_title.unwrap_or_else(|| title.clone());
     // write-safety: `preflight`
-    let (fonts_css, common_css, apple_touch_icon, favicon) = head_assets(req, shell, a)?;
+    let (fonts_css, common_css, apple_touch_icon, favicon) = head_assets(req, shell, page.context.as_ref(), a)?;
     // `shared/_static_notices`: the theme editor preview notice, naming
     // `Context.get_account(@context) || @domain_root_account`
     // (`editing_brand_config` names no account: the theme-preview page)
@@ -803,19 +828,14 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         && req.params.get("previewing_from_themeeditor").is_none()
         && !theme_preview_editing
     {
-        let account_id = match &page.context {
-            None => shell.root.id,
-            Some(c) if c.group.is_none() => c.account_id,
-            // write-safety: `preflight_context` refused a group page
-            Some(_) => return Err(Fallback("theme editor preview notice in a context")),
-        };
+        let account_id = page.context.as_ref().map_or(shell.root.id, |c| c.account_id);
         theme_preview_note = if account_id == shell.root.id {
             shell.root_settings.truthy("sub_account_includes")
         } else {
             let row = canvas_db::accounts_rows::find_account(req.ctx.app.db.default_pool(), account_id)
                 .await?
                 // write-safety: the context's own account, read when its shell loaded
-                .ok_or(Fallback("theme editor preview notice in a context"))?;
+                .ok_or(Fallback::TEMPLATE_ERROR)?;
             canvas_policy::facts::Settings::parse(row.settings.as_deref()).truthy("sub_account_includes")
         };
         Some(account_id)
@@ -825,10 +845,6 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     // `shared/_static_notices`: `show_bouncing_channel_message?`
     // (the bare and borderless layouts render no static notices)
     let bouncing_notice = shell.prefs.truthy("show_bouncing_channel_message") && !page.borderless_lti;
-    if bouncing_notice && page.mobile_embed {
-        // write-safety: `preflight` refused `embed=true`, which every mobile_embed page has
-        return Err(Fallback("bouncing channel notice outside the layout"));
-    }
     // `microfrontend_overrides`: the session's, while the Setting allows them
     let session_overrides = req.ctx.session.as_ref().map_or(&[][..], |s| &s.microfrontend_overrides[..]);
     let microfrontend_overrides: Vec<[&str; 2]> = if session_overrides.is_empty()
@@ -852,6 +868,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     } else {
         "layout.html"
     };
+    let oidc_host = crate::security_yml::oidc_auth_domain(&shell.host);
+    let forwarding_origin = crate::security_yml::oidc_origin(&shell.base_url, &oidc_host);
+    let storage = crate::inst_access::credentials_section("lti_platform_storage", req.ctx.app.test_mode);
+    let forwarding_key = storage.as_ref().and_then(|c| c["signing_secret"].as_str()).unwrap_or(&a.jwt_key);
     let forwarding_js = a
         .url_for("javascripts/lti_post_message_forwarding.js")
         .unwrap_or_default();
@@ -864,9 +884,14 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 header_title,
                 font_preloads => fonts,
                 fonts_css,
-                brand_css => shell.brand_url(a, "css", false),
+                brand_css => shell.brand_url_in(page.context.as_ref(), a, "css", false),
                 theme_preview_account,
                 bouncing_notice,
+                content_only,
+                global_includes,
+                include_js,
+                account_css => &overrides.css,
+                account_js => &overrides.js,
                 theme_preview_editing,
                 theme_preview_note,
                 // `button_to` adds a token while forgery protection is on
@@ -877,7 +902,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 allow_robot_indexing => page.allow_robot_indexing,
                 include_recaptcha => page.include_recaptcha,
                 meta_tags => Tpl::from_safe_string(page.meta_tags),
-                theme_color => shell.brand.as_ref().and_then(|b| b.value("ic-brand-global-nav-bgd")).unwrap_or("#334451"),
+                theme_color => shell.brand_in(page.context.as_ref()).and_then(|b| b.value("ic-brand-global-nav-bgd")).unwrap_or("#334451"),
                 head_js_env => !page.js_env_from_view && !js_env_off,
                 pre_cookie_consent => Tpl::from_safe_string(js_env["PRE_COOKIE_CONSENT"].as_str().unwrap_or("null").to_string()),
                 common_css,
@@ -960,7 +985,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 forwarding_frame => !req.path.starts_with("/login"),
                 forwarding_url => format!(
                     "{}/post_message_forwarding?rev={}&token={}",
-                    shell.base_url, a.forwarding_rev, parent_domain_jwt(&shell.host, &a.jwt_key)
+                    forwarding_origin, a.forwarding_rev, parent_domain_jwt(&shell.host, forwarding_key)
                 ),
                 forwarding_js,
                 high_contrast => hc,
@@ -999,7 +1024,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                     conversations => active_path("/conversations"),
                     history => active_path("/history"),
                 },
-                svg => svgs(shell.help_link_icon, shell.k12()),
+                svg => svgs(shell.help_link_svg, shell.k12()),
+                show_career_switch => shell.show_career_switch,
+                career_name => crate::i18n::t_inferred(locale, "Canvas Career", &[]),
                 help_link_name => Tpl::from_safe_string(super::nav::esc(&shell.help_link_name)),
             })
         })
@@ -1192,15 +1219,6 @@ fn random_pad() -> [u8; canvas_core::csrf::TOKEN_LEN] {
 /// before any action adds its own and before ids are stringified.
 pub(crate) async fn json_env(req: &Req, shell: &Shell, context: Option<&env::ContextEnv>) -> Result<serde_json::Map<String, Value>, Fallback> {
     let a = assets::get().map_err(Fallback)?;
-    if !req.ctx.app.test_mode {
-        return Err(Fallback("js_env outside test mode"));
-    }
-    if UNPORTED_ROOT_FLAGS.iter().any(|f| shell.flag(Owner::Root, f)) {
-        return Err(Fallback("layout feature flag"));
-    }
-    if shell.brand_flags.is_some() && context.is_some() {
-        return Err(Fallback("brand account below the root"));
-    }
     let pool = req.ctx.app.db.default_pool();
     let rce_age = rce_auto_save_max_age_ms(pool).await?;
     let key = req.ctx.app.encryption_keys.current();
@@ -1208,11 +1226,11 @@ pub(crate) async fn json_env(req: &Req, shell: &Shell, context: Option<&env::Con
         shell,
         assets: a,
         encryption_key: key,
-        rails_env: "test",
+        rails_env: if req.ctx.app.test_mode { "test" } else { "production" },
         rce_auto_save_max_age_ms: rce_age,
         context,
         user_context: false,
-        user_top_nav_tools: None,
+        top_nav_scopes: None,
         page_view_update_url: None,
     })
     .map_err(Fallback)?;
@@ -1252,31 +1270,4 @@ mod tests {
     fn json_is_script_safe() {
         assert_eq!(json_for_html(&json!({"a": "</script>&"})), "{\"a\":\"\\u003c/script\\u003e\\u0026\"}");
     }
-}
-
-/// `external_tools_display_hashes(:top_navigation)` with a user `@context`:
-/// the tools of `User#account` (the first active login's account, else
-/// `Account.default`). A tool whose visibility needs a right on that account
-/// goes to Rails.
-async fn user_top_navigation_tools(req: &Req, shell: &Shell) -> Result<Vec<Value>, Fallback> {
-    let me = canvas_policy::ids::UserId(shell.user.id);
-    let account = shell
-        .facts
-        .pseudonyms
-        .iter()
-        .filter(|p| p.user == me)
-        .find(|p| p.active)
-        .map_or(shell.facts.default_account, |p| p.account)
-        .0;
-    let pool = req.ctx.app.db.default_pool();
-    let chain = canvas_db::page_env_store::account_chain_settings(pool, account).await?;
-    super::rce::top_navigation_tools(
-        pool,
-        &shell.base_url,
-        shell.shard,
-        super::rce::ToolContext::Account(account),
-        &chain,
-        |_| None,
-    )
-    .await
 }

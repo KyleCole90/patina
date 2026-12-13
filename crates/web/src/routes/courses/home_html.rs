@@ -728,7 +728,7 @@ async fn course_show_page(
             }
             // `user_json`'s `avatar_url` include: `avatar_url_for_user`, as the shell has it
             if avatars_service_enabled(shell.root.allowed_services.as_deref()) {
-                me_json["avatar_url"] = json!(shell.avatar_url);
+                me_json["avatar_url"] = json!((!shell.avatar_url.is_empty()).then_some(&shell.avatar_url));
             }
             json!([me_json])
         } else {
@@ -1077,7 +1077,7 @@ async fn course_show_page(
         let module_tools = if has_menu_tools {
             use crate::routes::modules::progression::{load_menu_tools_for_course, modal_launch_definitions};
             let mut m =
-                load_menu_tools_for_course(pool, &base_url, cid, &account_ids, |r: &str| ctx.try_can(r)).await?;
+                load_menu_tools_for_course(&req.ctx, &base_url, cid, &account_ids, course.root_account_id).await?;
             let mut take = |k: &str| Value::Array(m.remove(k).unwrap_or_default());
             json!({
                 "module_index_menu": take("module_index_menu"),
@@ -1952,10 +1952,11 @@ async fn course_show_page(
             ));
         }
         if show_course_wizard {
-            let nav_empty = course
-                .tab_configuration
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty() || s.trim() == "--- []");
+            // Course#tab_configuration supplies K-6 defaults for nil only.
+            let nav_empty = match course.tab_configuration.as_deref() {
+                Some(raw) => raw.trim().is_empty() || raw.trim() == "--- []",
+                None => !flag_enabled_on(&req, &shell, ContextRef::Course(cid), "canvas_k6_theme").await?,
+            };
             let wizard_json = json!({
                 "COURSE_WIZARD": {
                     "just_saved": Value::Null,

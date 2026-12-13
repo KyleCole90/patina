@@ -195,6 +195,16 @@
             {{ help_link_name }}
           </div>
 </a>      </li>
+{%- if show_career_switch %}
+      <li class="menu-item ic-app-header__menu-list-item">
+        <a class="ic-app-header__menu-list-link" rel="nofollow" data-method="post" href="/career/switch_experience?experience=career">
+          <div class="menu-item-icon-container" aria-hidden="true">
+            {{ svg.arrow_end }}
+          </div>
+          <div class="menu-item__text">{{ career_name }}</div>
+        </a>
+      </li>
+{%- endif %}
     </ul>
   </div>
   <div class="ic-app-header__secondary-navigation">

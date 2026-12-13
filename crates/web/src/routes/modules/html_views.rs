@@ -43,7 +43,7 @@ use crate::page::env_helpers::{
     insert_conditional_release_js_env, insert_tutorial_js_env, section_list_json,
 };
 use crate::page::nav::{Crumb, TAB_MODULES};
-use crate::page::rce::{ToolContext, external_tools_display_hashes};
+use crate::page::rce::module_menu_hashes;
 use crate::page::{self, CourseShell, LoadOpts, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
@@ -265,24 +265,17 @@ async fn serialize_users(
 }
 
 pub(crate) async fn load_menu_tools_for_course(
-    pool: &canvas_db::PgPool,
+    ctx: &crate::Ctx,
     base_url: &str,
     cid: i64,
     account_ids: &[i64],
-    can_right: impl Fn(&str) -> Option<bool>,
+    root: i64,
 ) -> Result<HashMap<String, Vec<Value>>, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let next = crate::policy_flags::enabled(ctx, ContextRef::Account(root), "lti_registrations_next").await?;
     let mut map = HashMap::new();
     for &placement in ALL_MENU_PLACEMENTS {
-        let hashes = external_tools_display_hashes(
-            pool,
-            base_url,
-            placement,
-            ToolContext::Course(cid),
-            account_ids,
-            &[],
-            &can_right,
-        )
-        .await?;
+        let hashes = module_menu_hashes(pool, base_url, placement, cid, account_ids, next).await?;
         map.insert(placement.to_string(), hashes);
     }
     Ok(map)
@@ -995,9 +988,8 @@ async fn index_build<'a>(
         None
     };
 
-    let tool_can_right = |r: &str| ctx.try_can(r);
     let menu_tools =
-        load_menu_tools_for_course(pool, &base_url, cid, &account_ids, tool_can_right).await?;
+        load_menu_tools_for_course(&req.ctx, &base_url, cid, &account_ids, course_row.root_account_id).await?;
     let index_menu_tools = menu_tools.get("module_index_menu").cloned().unwrap_or_default();
     let group_menu_tools = menu_tools.get("module_group_menu").cloned().unwrap_or_default();
     let module_menu_tools = menu_tools.get("module_menu").cloned().unwrap_or_default();
@@ -1970,31 +1962,9 @@ async fn build_fragment_env_from_call(
             )
             .await?;
 
-    // Check menu tool rights
-    let can_read_as_admin = perm
-        .ask(|p| {
-            p.grants(
-                &p.facts.courses[&CourseId(course.id)],
-                me.map(UserId),
-                "read_as_admin",
-            )
-        })
-        .await?;
     let menu_tools = load_menu_tools_for_course(
-        pool,
-        &call.origin,
-        course.id,
-        &account_ids,
-        |r| match r {
-            "participate_as_student" => Some(is_student),
-            "read_as_admin" => Some(can_read_as_admin),
-            "manage_course_content_add" => Some(can_add),
-            "manage_course_content_edit" => Some(can_edit),
-            "manage_course_content_delete" => Some(can_delete),
-            _ => None,
-        },
-    )
-    .await?;
+        &call.ctx, &call.origin, course.id, &account_ids, course.root_account_id,
+    ).await?;
 
     let data = load_fragment_data(
         pool,
