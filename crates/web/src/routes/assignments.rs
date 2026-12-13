@@ -20,7 +20,7 @@ mod index_page;
 mod moderation;
 mod overrides;
 mod page_assignment;
-mod pages;
+pub(crate) mod pages;
 pub(crate) use pages::syllabus_view;
 mod relock;
 pub(crate) mod slm;

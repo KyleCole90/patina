@@ -17,7 +17,6 @@ mod planner;
 use axum::Router;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::Value as Yaml;
 use canvas_db::dashboard_rows as db;
 use canvas_flags::{Env, Target};
@@ -30,6 +29,7 @@ use serde_json::{Map, Value};
 
 use super::ported;
 use crate::AppState;
+use crate::api::find::NO_ROW;
 use crate::api::{ApiError, Call, Fallback, Params};
 use crate::policy_flags::PolicyFlags;
 
@@ -186,19 +186,107 @@ pub(crate) fn unauthorized(call: &Call) -> Response {
     })
 }
 
-/// Parse a local integer ID (falling back on cross-shard or SIS/non-numeric IDs).
-pub(crate) fn parse_local_id(raw: &str) -> Result<i64, Fallback> {
-    let id = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw));
-    id.ok_or(Fallback("non-numeric id"))
+/// `render_json_unauthorized`: as [`unauthorized`] without
+/// `set_no_cache_headers`.
+pub(crate) fn json_unauthorized(call: &Call) -> Response {
+    if call.ctx.login.is_none() {
+        return call.error(ApiError::Unauthenticated);
+    }
+    call.error(ApiError::Json(
+        axum::http::StatusCode::FORBIDDEN,
+        serde_json::json!({"status": "unauthorized", "errors": [{"message": "user not authorized to perform that action"}]}),
+    ))
 }
 
-/// Parse a `user_id` param: `"self"` -> `me`, numeric -> local id.
-pub(crate) fn parse_user_param(raw: &str, me: i64) -> Result<i64, Fallback> {
-    if raw == "self" {
-        Ok(me)
-    } else {
-        parse_local_id(raw)
+/// `Model.find(raw)`'s id, [`NO_ROW`] for `RecordNotFound`.
+pub(crate) fn find_id(raw: &str) -> Result<i64, Fallback> {
+    crate::routes::users::find_id(raw)
+}
+
+/// `api_find(User, raw)`'s id, [`NO_ROW`] for `RecordNotFound`.
+pub(crate) async fn api_find_user(call: &Call, raw: &str) -> Result<i64, Fallback> {
+    crate::routes::users::api_find_user(&call.ctx, raw).await
+}
+
+/// `api_find(Course, raw)`'s id, [`NO_ROW`] for `RecordNotFound`.
+pub(crate) async fn api_find_course(call: &Call, raw: &str) -> Result<i64, Fallback> {
+    Ok(crate::api::find::course_id(call, raw).await?.unwrap_or(NO_ROW))
+}
+
+/// `api_find(Group, raw)`'s id, [`NO_ROW`] for `RecordNotFound`.
+pub(crate) async fn api_find_group(call: &Call, raw: &str) -> Result<i64, Fallback> {
+    Ok(crate::api::find::group_id(&call.ctx, raw).await?.unwrap_or(NO_ROW))
+}
+
+/// `ActiveRecord::Base.parse_asset_string(code)`: the class name and the
+/// id's `to_i` (`None` for an empty id, which `where(id:)` matches no row
+/// with). Pass the id to [`asset_id`] before querying it.
+pub(crate) fn parse_asset_string(code: &str) -> (String, Option<i128>) {
+    let (kind, id) = code.rsplit_once('_').unwrap_or(("", code));
+    // `id.presence`
+    let id = (!id.trim().is_empty()).then(|| crate::api::paginate::ruby_to_i128(id));
+    (convert_class_name(kind), id)
+}
+
+/// A parsed asset id as `where(id:)` binds it: past bigint raises
+/// `ActiveModel::RangeError`.
+pub(crate) fn asset_id(n: i128) -> Result<i64, Fallback> {
+    i64::try_from(n).map_err(|_| {
+        Fallback::raised(
+            "ActiveModel::RangeError",
+            format!("{n} is out of range for ActiveModel::Type::Integer with limit 8 bytes"),
+        )
+    })
+}
+
+/// `ActiveRecord::Base.convert_class_name`: `camelize`d namespaces and a
+/// `classify`d class, joined by `::`.
+fn convert_class_name(kind: &str) -> String {
+    let mut parts: Vec<String> = kind.split(':').map(camelize).collect();
+    if let Some(last) = parts.last_mut() {
+        let raw = kind.rsplit(':').next().unwrap_or_default();
+        // `singularize` for the plurals an asset string can carry
+        let lower = raw.to_ascii_lowercase();
+        let singular = if lower.ends_with("quizzes") {
+            &raw[..raw.len() - 3]
+        } else if lower.ends_with('s') && !lower.ends_with("ss") {
+            &raw[..raw.len() - 1]
+        } else {
+            raw
+        };
+        *last = camelize(singular);
     }
+    parts.join("::")
+}
+
+/// ActiveSupport `camelize`: the leading lowercase run and each `_` part
+/// `capitalize`d, the underscores dropped.
+fn camelize(s: &str) -> String {
+    let capitalize = |w: &str| {
+        let mut c = w.chars();
+        c.next().map_or(String::new(), |f| f.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect())
+    };
+    let lead = s.find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit())).unwrap_or(s.len());
+    let mut out = capitalize(&s[..lead]);
+    let mut rest = &s[lead..];
+    while !rest.is_empty() {
+        match rest.find('_') {
+            Some(0) => {
+                let word_end = rest[1..].find(|c: char| !c.is_ascii_alphanumeric()).map_or(rest.len(), |i| i + 1);
+                out.push_str(&capitalize(&rest[1..word_end]));
+                rest = &rest[word_end..];
+            }
+            Some(i) => {
+                out.push_str(&rest[..i]);
+                rest = &rest[i..];
+            }
+            None => {
+                out.push_str(rest);
+                rest = "";
+            }
+        }
+    }
+    out
 }
 
 /// `Array(params[name])`: `name[]` list, else scalar as one item.
@@ -572,6 +660,21 @@ pub(crate) fn ascii_natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Built-in role label (`Role#label`).
+/// `Role#label` for a course role in `l`: `EnrollmentTypes` labels
+/// (`roles.*`), `roles.account_admin`, else the role's own name.
+pub(crate) fn role_label_in(l: &str, role_name: Option<&str>) -> String {
+    let key = match role_name {
+        Some("StudentEnrollment" | "StudentViewEnrollment") => "roles.student",
+        Some("TeacherEnrollment") => "roles.teacher",
+        Some("TaEnrollment") => "roles.ta",
+        Some("DesignerEnrollment") => "roles.designer",
+        Some("ObserverEnrollment") => "roles.observer",
+        Some("AccountAdmin") => "roles.account_admin",
+        other => return other.unwrap_or("").to_string(),
+    };
+    crate::i18n::t(l, key, role_label(role_name), &[])
+}
+
 pub(crate) fn role_label(role_name: Option<&str>) -> &str {
     match role_name {
         Some("StudentEnrollment") | Some("StudentViewEnrollment") => "Student",

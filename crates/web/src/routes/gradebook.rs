@@ -14,7 +14,7 @@ mod custom_columns;
 mod data_endpoints;
 mod grade_summary;
 mod history_api;
-mod pages;
+pub(crate) mod pages;
 mod submissions_zip;
 mod rubrics;
 mod settings_and_filters;

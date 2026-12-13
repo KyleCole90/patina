@@ -1205,3 +1205,83 @@ pub(crate) fn assignment_all_tags(
         .map(|t| ItemTag { tag_id: t.id, context_module_id: t.context_module_id, position: t.position })
         .collect()
 }
+
+/// `PlannerApiHelper#sync_module_requirement_done` once the item's one
+/// must_mark_done tag is known: `ContextModule#update_for(user, :done, tag)`
+/// when `complete`, else `uncomplete_requirement` + `evaluate` if the
+/// requirement is met.
+pub(crate) async fn sync_module_requirement_done(
+    call: &crate::api::Call,
+    cm_id: i64,
+    tag_id: i64,
+    user_id: i64,
+    complete: bool,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let Some(cm) = mdb::context_modules_by_ids(pool, &[cm_id]).await?.into_iter().next() else {
+        return Err(Fallback::nil_method("completion_requirements"));
+    };
+    let Some(course) = mdb::find_course(pool, cm.context_id).await? else {
+        return Err(Fallback::nil_method("grants_right?"));
+    };
+    let scope = GroupScope {
+        users: vec![UserId(user_id)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(call, scope, None, &[cm_id], &[tag_id]).await?;
+    let now = call.ctx.clock.now_naive();
+    let yaml = crate::api::raised::stored_yaml;
+    let prog = if complete {
+        let is_student = perm
+            .ask(|p| {
+                let c = &p.facts.courses[&CourseId(course.id)];
+                p.grants(c, Some(UserId(user_id)), "participate_as_student")
+            })
+            .await?;
+        if !is_student {
+            return Ok(());
+        }
+        let Some(prog) = evaluate_for(pool, &mut perm, &course, &cm, user_id, now).await.map_err(Fallback::after_write)? else {
+            return Ok(());
+        };
+        if prog.workflow_state == "locked" {
+            return Ok(());
+        }
+        prog
+    } else {
+        let Some(prog) = mdb::find_progression(pool, cm.id, user_id).await? else {
+            return Ok(());
+        };
+        prog
+    };
+    // write-safety: on the done path evaluate_for may have created the progression
+    let after = |f: Fallback| if complete { Fallback::after_write(f) } else { f };
+    let mut met = mdb::parse_requirements_met(prog.requirements_met.as_deref()).map_err(|e| after(yaml(e)))?;
+    let mut inc =
+        mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref()).map_err(|e| after(yaml(e)))?;
+    let is_met = met.iter().any(|r| r.id == tag_id && r.kind == "must_mark_done");
+    if complete == is_met {
+        return Ok(());
+    }
+    if complete {
+        met.push(RequirementMet { id: tag_id, kind: "must_mark_done".into(), min_score: None, min_percentage: None });
+    } else {
+        // `requirements_met.delete(requirements_met.find { |r| r[:id] == id })`
+        if let Some(i) = met.iter().position(|r| r.id == tag_id) {
+            met.remove(i);
+        }
+        inc.retain(|r| r.id != tag_id);
+    }
+    let updated = mdb::update_progression_requirements_outdated(
+        pool,
+        prog.id,
+        &mdb::dump_requirements_met(&met),
+        &mdb::dump_incomplete_requirements(&inc),
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    evaluate_existing(pool, &mut perm, &course, &cm, updated, now).await.map_err(Fallback::after_write)?;
+    Ok(())
+}

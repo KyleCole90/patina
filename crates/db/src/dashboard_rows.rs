@@ -1066,6 +1066,28 @@ pub async fn soft_delete_planner_override(
     .await
 }
 
+/// `item.context_module_tags` (`PlannerApiHelper#mark_doneable_tag`):
+/// `(tag id, context_module_id, module completion_requirements)`; the module
+/// columns are NULL when the tag's module row is missing.
+pub async fn module_tags_with_requirements(
+    pool: &PgPool,
+    content_type: &str,
+    content_id: i64,
+) -> Result<Vec<(i64, Option<i64>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT t.id, cm.id, cm.completion_requirements
+         FROM public.content_tags t
+         LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+         WHERE t.content_type = $1 AND t.content_id = $2
+           AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+         ORDER BY t.id",
+    )
+    .bind(content_type)
+    .bind(content_id)
+    .fetch_all(pool)
+    .await
+}
+
 /// Look up plannable metadata needed for `PlannerOverride#create` and `planner_override_json`.
 #[derive(Clone, Debug)]
 pub struct PlannableMeta {
@@ -1073,7 +1095,6 @@ pub struct PlannableMeta {
     pub canonical_id: i64,
     pub json_type_override: Option<String>,
     pub associated_assignment_id: Option<i64>,
-    pub has_module_tag: bool,
 }
 
 pub async fn resolve_plannable_for_override(
@@ -1092,7 +1113,6 @@ pub async fn resolve_plannable_for_override(
                 canonical_id: plannable_id,
                 json_type_override: None,
                 associated_assignment_id: None,
-                has_module_tag: false,
             }))
         }
         "CalendarEvent" => {
@@ -1105,7 +1125,6 @@ pub async fn resolve_plannable_for_override(
                 canonical_id: plannable_id,
                 json_type_override: None,
                 associated_assignment_id: None,
-                has_module_tag: false,
             }))
         }
         "Assignment" | "SubAssignment" | "PeerReviewSubAssignment" => {
@@ -1125,18 +1144,11 @@ pub async fn resolve_plannable_for_override(
                 .fetch_optional(pool)
                 .await?
                 {
-                    let has_tag: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT 1 FROM public.content_tags WHERE content_type = 'Quizzes::Quiz' AND content_id = $1 AND tag_type = 'context_module' AND workflow_state <> 'deleted')",
-                    )
-                    .bind(qid)
-                    .fetch_one(pool)
-                    .await?;
                     return Ok(Some(PlannableMeta {
                         canonical_type: "Quizzes::Quiz".into(),
                         canonical_id: qid,
                         json_type_override: None,
                         associated_assignment_id: Some(id),
-                        has_module_tag: has_tag,
                     }));
                 }
                 if let Some((tid, ttype, root_id)) = sqlx::query_as::<_, (i64, Option<String>, Option<i64>)>(
@@ -1147,18 +1159,11 @@ pub async fn resolve_plannable_for_override(
                 .await?
                 {
                     let canon_id = root_id.unwrap_or(tid);
-                    let has_tag: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT 1 FROM public.content_tags WHERE content_type = 'DiscussionTopic' AND content_id = $1 AND tag_type = 'context_module' AND workflow_state <> 'deleted')",
-                    )
-                    .bind(canon_id)
-                    .fetch_one(pool)
-                    .await?;
                     return Ok(Some(PlannableMeta {
                         canonical_type: "DiscussionTopic".into(),
                         canonical_id: canon_id,
                         json_type_override: ttype,
                         associated_assignment_id: Some(id),
-                        has_module_tag: has_tag,
                     }));
                 }
                 if let Some(pid) = sqlx::query_scalar::<_, i64>(
@@ -1168,34 +1173,20 @@ pub async fn resolve_plannable_for_override(
                 .fetch_optional(pool)
                 .await?
                 {
-                    let has_tag: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT 1 FROM public.content_tags WHERE content_type = 'WikiPage' AND content_id = $1 AND tag_type = 'context_module' AND workflow_state <> 'deleted')",
-                    )
-                    .bind(pid)
-                    .fetch_one(pool)
-                    .await?;
                     return Ok(Some(PlannableMeta {
                         canonical_type: "WikiPage".into(),
                         canonical_id: pid,
                         json_type_override: None,
                         associated_assignment_id: Some(id),
-                        has_module_tag: has_tag,
                     }));
                 }
             }
             let canon_type = sti.unwrap_or_else(|| "Assignment".into());
-            let has_tag: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM public.content_tags WHERE content_type = 'Assignment' AND content_id = $1 AND tag_type = 'context_module' AND workflow_state <> 'deleted')",
-            )
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
             Ok(Some(PlannableMeta {
                 canonical_type: canon_type.clone(),
                 canonical_id: id,
                 json_type_override: None,
                 associated_assignment_id: if canon_type == "Assignment" { Some(id) } else { None },
-                has_module_tag: has_tag,
             }))
         }
         "DiscussionTopic" | "Announcement" => {
@@ -1210,18 +1201,11 @@ pub async fn resolve_plannable_for_override(
                 return Ok(None);
             }
             let canon_id = root_id.unwrap_or(id);
-            let has_tag: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM public.content_tags WHERE content_type = 'DiscussionTopic' AND content_id = $1 AND tag_type = 'context_module' AND workflow_state <> 'deleted')",
-            )
-            .bind(canon_id)
-            .fetch_one(pool)
-            .await?;
             Ok(Some(PlannableMeta {
                 canonical_type: "DiscussionTopic".into(),
                 canonical_id: canon_id,
                 json_type_override: ttype,
                 associated_assignment_id: assign_id,
-                has_module_tag: has_tag,
             }))
         }
         "WikiPage" => {
@@ -1232,18 +1216,11 @@ pub async fn resolve_plannable_for_override(
             .fetch_optional(pool)
             .await?;
             let Some((id, assign_id)) = row else { return Ok(None) };
-            let has_tag: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM public.content_tags WHERE content_type = 'WikiPage' AND content_id = $1 AND tag_type = 'context_module' AND workflow_state <> 'deleted')",
-            )
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
             Ok(Some(PlannableMeta {
                 canonical_type: "WikiPage".into(),
                 canonical_id: id,
                 json_type_override: None,
                 associated_assignment_id: assign_id,
-                has_module_tag: has_tag,
             }))
         }
         "Quizzes::Quiz" => {
@@ -1254,18 +1231,11 @@ pub async fn resolve_plannable_for_override(
             .fetch_optional(pool)
             .await?;
             let Some((id, assign_id)) = row else { return Ok(None) };
-            let has_tag: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM public.content_tags WHERE content_type = 'Quizzes::Quiz' AND content_id = $1 AND tag_type = 'context_module' AND workflow_state <> 'deleted')",
-            )
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
             Ok(Some(PlannableMeta {
                 canonical_type: "Quizzes::Quiz".into(),
                 canonical_id: id,
                 json_type_override: None,
                 associated_assignment_id: assign_id,
-                has_module_tag: has_tag,
             }))
         }
         "AssessmentRequest" => {
@@ -1278,7 +1248,6 @@ pub async fn resolve_plannable_for_override(
                 canonical_id: plannable_id,
                 json_type_override: None,
                 associated_assignment_id: None,
-                has_module_tag: false,
             }))
         }
         _ => Ok(None),
@@ -1854,6 +1823,36 @@ pub async fn has_cross_shard_stream_items(
     }
 }
 
+/// The activity stream's `submissions.user_id = ?` filter.
+pub enum SubmissionUser {
+    /// Only submissions with comments.
+    Any,
+    /// Also `user_id = value`, the value as Rails quoted it: text with the
+    /// cast Postgres applies to that literal, or `NULL`.
+    Is(Option<(String, LiteralCast)>),
+}
+
+/// How Postgres reads a quoted literal compared with a bigint column.
+#[derive(Clone, Copy)]
+pub enum LiteralCast {
+    /// `'12'`: an unknown literal, read as bigint (and raising when it isn't one).
+    Bigint,
+    /// `12` or `1.5`: a numeric literal.
+    Numeric,
+    /// `TRUE`: a boolean, which bigint can't be compared with.
+    Boolean,
+}
+
+impl LiteralCast {
+    fn sql(self) -> &'static str {
+        match self {
+            LiteralCast::Bigint => "bigint",
+            LiteralCast::Numeric => "numeric",
+            LiteralCast::Boolean => "boolean",
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn visible_stream_items_page(
     pool: &PgPool,
@@ -1861,7 +1860,7 @@ pub async fn visible_stream_items_page(
     context: Option<(&str, i64)>,
     only_active_courses: Option<&[i64]>,
     asset_types: Option<&[String]>,
-    submission_filter: Option<Option<i64>>,
+    submission_filter: Option<SubmissionUser>,
     notif_categories: Option<(&[String], bool)>,
     limit: i64,
     offset: i64,
@@ -1909,12 +1908,19 @@ pub async fn visible_stream_items_page(
         qb_rows.push(" AND si.asset_type = ANY(").push_bind(types).push(")");
     }
 
-    if let Some(user) = submission_filter {
+    if let Some(user) = &submission_filter {
         for query in [&mut qb_count, &mut qb_rows] {
             query.push(" AND EXISTS (SELECT 1 FROM public.submissions s WHERE s.id = si.asset_id \
                         AND s.workflow_state <> 'deleted' AND s.submission_comments_count > 0");
-            if let Some(id) = user {
-                query.push(" AND s.user_id = ").push_bind(id);
+            if let SubmissionUser::Is(value) = user {
+                match value {
+                    Some((text, cast)) => {
+                        query.push(" AND s.user_id = ").push_bind(text.clone()).push(format!("::{}", cast.sql()));
+                    }
+                    None => {
+                        query.push(" AND s.user_id = NULL");
+                    }
+                }
             }
             query.push(")");
         }
@@ -4223,6 +4229,17 @@ pub async fn user_allowed_account_calendar_ids(
 }
 
 /// Active/existing IDs matching `ActiveRecord::Base.find_all_by_asset_string`.
+/// Whether any of `ids` is a `course_sections` row (any state).
+pub async fn any_course_section(pool: &PgPool, ids: &[i64]) -> Result<bool, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.course_sections WHERE id = ANY($1))")
+        .bind(ids)
+        .fetch_one(pool)
+        .await
+}
+
 pub async fn existing_context_ids_for_planner(
     pool: &PgPool,
     courses: &[i64],
@@ -4591,8 +4608,14 @@ pub struct RecentFeedbackRow {
     pub created_at: NaiveDateTime,
     pub has_sub_assignments: bool,
     pub required_replies: Option<i32>,
+    /// `""` for a comment with no text; `None` without a teacher comment.
     pub last_comment_text: Option<String>,
     pub last_comment_media_id: Option<String>,
+    pub last_comment_media_type: Option<String>,
+    pub course_root_account_id: i64,
+    /// `quiz? || discussion_topic? || wiki_page? || quiz_lti?`, which
+    /// `a2_enabled?` rules out before the course's flag.
+    pub a2_excluded: bool,
 }
 
 /// Matches `User#submissions_for_course_ids` for `dashboard_sidebar` recent feedback.
@@ -4669,29 +4692,60 @@ pub async fn recent_feedback_rows(
              ) AS has_sub_assignments,
              COALESCE(dt.reply_to_entry_required_count, 1) AS required_replies,
              lc.comment AS last_comment_text,
-             lc.media_comment_id AS last_comment_media_id
+             lc.media_comment_id AS last_comment_media_id,
+             lc.media_comment_type AS last_comment_media_type,
+             c.root_account_id AS course_root_account_id,
+             (a.submission_types = 'online_quiz'
+                  AND EXISTS (SELECT 1 FROM public.quizzes q WHERE q.assignment_id = a.id))
+              OR (a.submission_types = 'discussion_topic'
+                  AND EXISTS (SELECT 1 FROM public.discussion_topics d
+                              WHERE d.assignment_id = a.id AND d.root_topic_id IS NULL))
+              OR (a.submission_types = 'wiki_page'
+                  AND EXISTS (SELECT 1 FROM public.wiki_pages w WHERE w.assignment_id = a.id))
+              OR (a.submission_types = 'external_tool'
+                  AND COALESCE((SELECT ct.content_type = 'ContextExternalTool'
+                                       AND EXISTS (SELECT 1 FROM public.context_external_tools t
+                                                   WHERE t.id = ct.content_id
+                                                     AND t.tool_id = 'Quizzes 2')
+                                FROM public.content_tags ct
+                                WHERE ct.context_type = 'Assignment' AND ct.context_id = a.id
+                                ORDER BY ct.id LIMIT 1), false))
+              AS a2_excluded
          FROM combined cmb
          JOIN public.submissions s ON s.id = cmb.id
          JOIN public.assignments a ON a.id = s.assignment_id
          JOIN public.courses c ON c.id = s.course_id
-         LEFT JOIN public.discussion_topics dt
-           ON dt.assignment_id = COALESCE(a.parent_assignment_id, a.id)
-          AND dt.workflow_state <> 'deleted'
+         -- `parent_assignment.discussion_topic ||
+         -- DiscussionTopic.find_by(old_assignment_id: parent_assignment.id)`
          LEFT JOIN LATERAL (
-             SELECT sc.comment, sc.media_comment_id
+             SELECT d.reply_to_entry_required_count
+             FROM public.discussion_topics d
+             WHERE a.type = 'SubAssignment'
+               AND ((d.assignment_id = a.parent_assignment_id AND d.root_topic_id IS NULL)
+                    OR d.old_assignment_id = a.parent_assignment_id)
+             ORDER BY (d.assignment_id = a.parent_assignment_id AND d.root_topic_id IS NULL) DESC,
+                      d.created_at, d.id
+             LIMIT 1
+         ) dt ON true
+         -- `last_teacher_comment`: off the preloaded `submission_comments`
+         -- for the submission itself; off a query for a sub-assignment's
+         -- parent submission (`submission_for_student`, deleted ones too)
+         LEFT JOIN LATERAL (
+             SELECT COALESCE(sc.comment, '') AS comment, sc.media_comment_id, sc.media_comment_type
              FROM public.submission_comments sc
-             WHERE sc.submission_id = COALESCE(
-                 (SELECT ps.id FROM public.submissions ps
-                  WHERE a.type = 'SubAssignment'
-                    AND ps.assignment_id = a.parent_assignment_id
-                    AND ps.user_id = s.user_id
-                    AND ps.workflow_state <> 'deleted'
-                  LIMIT 1),
-                 s.id
-             )
-               AND COALESCE(sc.hidden, false) = false
-               AND COALESCE(sc.draft, false) = false
-               AND (sc.author_id IS NULL OR sc.author_id <> s.user_id)
+             WHERE sc.provisional_grade_id IS NULL
+               AND CASE WHEN a.type = 'SubAssignment' THEN
+                       sc.submission_id = (SELECT ps.id FROM public.submissions ps
+                                           WHERE ps.assignment_id = a.parent_assignment_id
+                                             AND ps.user_id = s.user_id
+                                           ORDER BY ps.id LIMIT 1)
+                       AND sc.draft = false
+                       AND sc.author_id <> s.user_id
+                   ELSE
+                       sc.submission_id = s.id
+                       AND sc.draft IS NOT TRUE
+                       AND sc.author_id IS DISTINCT FROM s.user_id
+                   END
              ORDER BY sc.created_at DESC, sc.id DESC
              LIMIT 1
          ) lc ON true
@@ -4932,16 +4986,12 @@ pub async fn teacher_todo_metrics(
     course_id: i64,
     section_ids: Option<&[i64]>,
     has_sub_assignments: bool,
+    exclude_ids: &[i64],
 ) -> Result<TeacherTodoMetricsRow, sqlx::Error> {
     let asg_filter = if has_sub_assignments {
         "s.assignment_id IN (SELECT sub.id FROM public.assignments sub WHERE sub.parent_assignment_id = $1 AND sub.workflow_state <> 'deleted')"
     } else {
         "s.assignment_id = $1"
-    };
-    let sec_filter = if section_ids.is_some() {
-        "AND se.course_section_id = ANY($3)"
-    } else {
-        ""
     };
     let sql = format!(
         "WITH active_subs AS (
@@ -4967,7 +5017,8 @@ pub async fn teacher_todo_metrics(
              LEFT JOIN public.quiz_submissions qs ON qs.id = s.quiz_submission_id
              WHERE {asg_filter}
                AND s.workflow_state <> 'deleted'
-               {sec_filter}
+               AND ($3::bigint[] IS NULL OR se.course_section_id = ANY($3))
+               AND NOT (s.id = ANY($4))
              ORDER BY s.id
          ),
          classified AS (
@@ -5009,11 +5060,38 @@ pub async fn teacher_todo_metrics(
              COUNT(*) FILTER (WHERE NOT excused)::bigint AS total_submissions_count
          FROM classified"
     );
-    let mut q = sqlx::query_as(&sql).bind(assignment_id).bind(course_id);
-    if let Some(secs) = section_ids {
-        q = q.bind(secs);
-    }
-    q.fetch_one(pool).await
+    sqlx::query_as(&sql)
+        .bind(assignment_id)
+        .bind(course_id)
+        .bind(section_ids)
+        .bind(exclude_ids)
+        .fetch_one(pool)
+        .await
+}
+
+/// `TeacherTodoMetricsQuery#submission_ids_resolved_for_grader`: submissions
+/// `user_id` already scored provisionally, plus those other graders took to
+/// the threshold (2 for students in the moderation set, else 1).
+pub async fn moderated_resolved_submission_ids(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT s.id FROM public.submissions s
+         JOIN public.moderated_grading_provisional_grades pg ON pg.submission_id = s.id
+         WHERE s.assignment_id = $1 AND pg.final = FALSE
+         GROUP BY s.id, s.user_id
+         HAVING bool_or(pg.scorer_id = $2 AND pg.score IS NOT NULL)
+             OR COUNT(*) FILTER (WHERE pg.scorer_id <> $2) >=
+                CASE WHEN EXISTS (SELECT 1 FROM public.moderated_grading_selections mgs
+                                  WHERE mgs.assignment_id = $1 AND mgs.student_id = s.user_id)
+                     THEN 2 ELSE 1 END",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
 }
 
 /// Course metadata needed by `dashboard_sidebar` and `dashboard_stream_items`.
@@ -5297,20 +5375,22 @@ pub async fn todo_peer_review_sub_assignments_needing_submitting(
 }
 
 /// `Course#section_visibilities_for(user)`: `(course_section_id,
-/// limit_privileges_to_course_section, temporary)` of the user's enrollments
-/// that aren't deleted, rejected or inactive.
+/// limit_privileges_to_course_section)` of the user's enrollments that aren't
+/// deleted, rejected or inactive; temporary ones only while their state is active.
 pub async fn user_course_section_visibilities(
     pool: &PgPool,
     user_id: i64,
     course_id: i64,
-) -> Result<Vec<(i64, bool, bool)>, sqlx::Error> {
+) -> Result<Vec<(i64, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT course_section_id, COALESCE(limit_privileges_to_course_section, FALSE),
-                temporary_enrollment_source_user_id IS NOT NULL
-         FROM public.enrollments
-         WHERE user_id = $1 AND course_id = $2
-           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
-         ORDER BY id",
+        "SELECT e.course_section_id, COALESCE(e.limit_privileges_to_course_section, FALSE)
+         FROM public.enrollments e
+         WHERE e.user_id = $1 AND e.course_id = $2
+           AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+           AND (e.temporary_enrollment_source_user_id IS NULL
+                OR EXISTS (SELECT 1 FROM public.enrollment_states es
+                           WHERE es.enrollment_id = e.id AND es.state = 'active'))
+         ORDER BY e.id",
     )
     .bind(user_id)
     .bind(course_id)
@@ -5424,6 +5504,17 @@ pub struct DashboardInvitationRow {
 /// `User#cached_invitations` (before the session's and temporary ones), in
 /// the order of Rails' unordered `invited_by_date` query, which runs verbatim.
 pub async fn dashboard_invitations(pool: &PgPool, user_id: i64) -> Result<Vec<DashboardInvitationRow>, sqlx::Error> {
+    dashboard_invitations_with(pool, user_id, None).await
+}
+
+/// `User#cached_invitations(include_enrollment_uuid:)`: the user's
+/// invitations, then the session's pending one (`invited_by_date`'s first
+/// row with that uuid, any user's) unless already listed, then temporary ones.
+pub async fn dashboard_invitations_with(
+    pool: &PgPool,
+    user_id: i64,
+    include_uuid: Option<&str>,
+) -> Result<Vec<DashboardInvitationRow>, sqlx::Error> {
     let mut order: Vec<i64> = sqlx::query(
         "SELECT \"enrollments\".* FROM \"public\".\"enrollments\" \
          INNER JOIN \"public\".\"enrollment_states\" ON \"enrollment_states\".\"enrollment_id\" = \"enrollments\".\"id\" \
@@ -5437,8 +5528,28 @@ pub async fn dashboard_invitations(pool: &PgPool, user_id: i64) -> Result<Vec<Da
     .iter()
     .map(|r| sqlx::Row::try_get::<i64, _>(r, "id"))
     .collect::<Result<_, _>>()?;
+    if let Some(uuid) = include_uuid.filter(|u| !u.is_empty()) {
+        let listed: Vec<i64> = sqlx::query_scalar("SELECT id FROM public.enrollments WHERE id = ANY($1) AND uuid = $2")
+            .bind(&order)
+            .bind(uuid)
+            .fetch_all(pool)
+            .await?;
+        if listed.is_empty() {
+            let pending: Option<i64> = sqlx::query_scalar(
+                "SELECT \"enrollments\".\"id\" FROM \"public\".\"enrollments\" \
+                 INNER JOIN \"public\".\"enrollment_states\" ON \"enrollment_states\".\"enrollment_id\" = \"enrollments\".\"id\" \
+                 WHERE \"enrollment_states\".\"restricted_access\" = FALSE \
+                 AND (enrollment_states.state IN ('invited', 'pending_invited')) AND \"enrollments\".\"uuid\" = $1 \
+                 ORDER BY \"enrollments\".\"id\" ASC LIMIT 1",
+            )
+            .bind(uuid)
+            .fetch_optional(pool)
+            .await?;
+            order.extend(pending);
+        }
+    }
     order.extend(temporary_invitation_ids(pool, user_id).await?);
-    let mut rows: Vec<DashboardInvitationRow> = sqlx::query_as(
+    let rows: Vec<DashboardInvitationRow> = sqlx::query_as(
         "SELECT e.id, e.uuid, e.course_id, c.name AS course_name, c.settings AS course_settings,
                 cs.name AS section_name, r.name AS role_name, r.workflow_state AS role_workflow_state,
                 r.base_role_type AS role_base_type, ra.settings AS role_account_settings
@@ -5453,8 +5564,8 @@ pub async fn dashboard_invitations(pool: &PgPool, user_id: i64) -> Result<Vec<Da
     .bind(&order)
     .fetch_all(pool)
     .await?;
-    rows.sort_by_key(|r| order.iter().position(|o| *o == r.id));
-    Ok(rows)
+    // in list order, an enrollment listed twice (invited and temporary) twice
+    Ok(order.iter().filter_map(|id| rows.iter().find(|r| r.id == *id).cloned()).collect())
 }
 
 /// `(submission id, assignment id, course id, parent assignment id)` for

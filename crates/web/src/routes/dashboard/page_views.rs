@@ -22,12 +22,14 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use chrono::{Datelike, Duration, NaiveTime};
 use serde_json::{Map, Value, json};
 
-use super::cards::{load_menu_courses_from_ctx, map_courses_for_menu_parts};
+use super::cards::{map_courses_for_menu_parts, menu_courses};
 use super::{
     Outcome, Perm, decode_prefs_hash, pref_hash_get, pref_hash_set, read_all_nicknames,
     read_pref_map, require_user, resolve_course_image,
 };
 use crate::AppState;
+/// `ERB::Util.html_escape`.
+use crate::redirect::html_escape as erb_escape;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::page::rce::{RceContext, RceInputs, rce_js_env_base};
 use crate::page::{self, Owner, Page, Req, Shell};
@@ -85,16 +87,24 @@ async fn dashboard_redirect_action(mut req: Req, cookie_hdr: Option<String>, hea
             return Ok(res);
         }
     }
-    if req.ctx.session.as_ref().is_some_and(|s| s.unported_page_state) {
-        return Err(Fallback("session state"));
+    // `redirect_to dashboard_url, status: :moved_permanently`; `Shell::load`
+    // already sent session state a page can't render to Rails, and a
+    // redirect keeps the flash
+    let mut res = crate::redirect::found(&format!("{}/", shell.base_url));
+    *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
+    Ok(cache_buster(&headers, res))
+}
+
+/// The `cache_buster` after_action: no-store unless the request is an XHR,
+/// which keeps Rails' default `Cache-Control` (`no-cache` on a redirect).
+fn cache_buster(headers: &axum::http::HeaderMap, mut res: Response) -> Response {
+    if crate::page::error_pages::is_xhr(headers) {
+        if res.status().is_redirection() {
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        }
+        return res;
     }
-    let location = format!("{}/", shell.base_url);
-    let mut res = (StatusCode::MOVED_PERMANENTLY, "").into_response();
-    let h = res.headers_mut();
-    h.insert(header::LOCATION, HeaderValue::from_str(&location).map_err(|_| Fallback("header"))?);
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    Ok(res)
+    crate::routes::auth::login_redirect::no_cache(res)
 }
 
 // ============================================================================
@@ -184,18 +194,17 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
     let announcements =
         crate::routes::accounts::notifications_for_user_and_account(&req.ctx, me, &root_row, false)
             .await?;
-    let announcements_html = render_announcements(pool, &req.host, me, &announcements).await?;
+    let announcements_html =
+        render_account_notifications_in(pool, &shell.locale, &req.host, me, &announcements, false).await?;
     let pseud_id = req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref().map(|p| p.id));
     let facts = db::dashboard_html_facts(pool, me, pseud_id).await?;
     // users#user_dashboard sets no @current_conferences, so its
     // dashboard_messages partial never lists conferences
     // @pending_invitations: an invitation the session holds joins the list
-    if req.ctx.session.as_ref().is_some_and(|s| s.enrollment_uuid) {
-        return Err(Fallback("dashboard session enrollment_uuid"));
-    }
+    let session_uuid = req.ctx.session.as_ref().and_then(|s| s.enrollment_uuid.as_deref());
     let mut invitations_html = String::new();
-    for inv in db::dashboard_invitations(pool, me).await? {
-        invitations_html.push_str(&render_dashboard_invitation(&inv, &req.ctx.csrf)?);
+    for inv in db::dashboard_invitations_with(pool, me, session_uuid).await? {
+        invitations_html.push_str(&render_dashboard_invitation_in(&shell.locale, &inv, &req.ctx.csrf));
     }
     let roles = shell.roles();
     let is_observer = roles.contains(&"observer");
@@ -303,6 +312,7 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
             let pages_origin = format!("http://{}", shell.default_host);
             let mapped = map_courses_for_menu_parts(
                 &req.ctx.app,
+                &shell.locale,
                 root_id,
                 now,
                 &pages_origin,
@@ -574,9 +584,6 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
     }
 
     content.push_str("<div id=\"dashboard\" class=\"ic-dashboard-app\">\n");
-    if l != "en" && (!invitations_html.is_empty() || !announcements.is_empty()) {
-        return Err(Fallback("dashboard invitations/announcements in a locale"));
-    }
     content.push_str(&format!(
         "  <h1 class=\"screenreader-only\">{}</h1>\n",
         crate::redirect::html_escape(&title)
@@ -654,10 +661,7 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
             if subacct_picker {
                 content.push_str("        <div id=\"create_course_modal_container\"></div>\n");
             } else {
-                if l != "en" {
-                    return Err(Fallback("dashboard new course form in a locale"));
-                }
-                content.push_str(&render_new_course_form(&req.ctx.csrf.token, can_manage_vis));
+                content.push_str(&render_new_course_form_in(l, &req.ctx.csrf.token, can_manage_vis));
             }
         }
         let props = json!({
@@ -665,7 +669,7 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
             "viewGradesUrl": "/grades",
         })
         .to_string();
-        html_escape_attr(&props)
+        erb_escape(&props)
     } else {
         "null".to_string()
     };
@@ -1202,7 +1206,7 @@ async fn fetch_courses_with_grades(
     let now = req.ctx.clock.now_naive();
     let target_user = observed_user.unwrap_or(me);
 
-    let (menu_courses, _) = load_menu_courses_from_ctx(&req.ctx, target_user, observed_user, Some(50)).await?;
+    let (menu_courses, _) = menu_courses(&req.ctx, target_user, observed_user, Some(50)).await?;
     if menu_courses.is_empty() {
         return Ok(vec![]);
     }
@@ -1441,7 +1445,8 @@ pub(crate) fn create_courses_right(
         .facts
         .enrollments
         .iter()
-        .filter(|e| e.user == user && e.root_account == root_id && e.workflow_state == "active")
+        // `Enrollment.active` is every enrollment not deleted
+        .filter(|e| e.user == user && e.root_account == root_id && e.workflow_state != "deleted")
         .collect();
     let in_course_scope = |cid: CourseId| -> bool {
         let Some(c) = p.facts.courses.get(&cid) else { return false };
@@ -1528,6 +1533,50 @@ fn url_escape_iso(dt: chrono::NaiveDateTime) -> String {
 
 /// `shared/_dashboard_invitation`.
 pub(crate) fn render_dashboard_invitation(inv: &db::DashboardInvitationRow, csrf: &crate::ctx::Csrf) -> Result<String, Fallback> {
+    Ok(render_dashboard_invitation_in("en", inv, csrf))
+}
+
+/// `AttachmentLocationTagger.tag_url`: `location=` added to each file or
+/// `media_attachments_iframe` path not preceded by a letter, digit or `:`.
+fn tag_attachment_urls(html: &str, location: &str) -> String {
+    use std::sync::LazyLock;
+    static FILE_URL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"/(?:[A-Za-z0-9_-]+/\d+(?:~\d+)?/)?(?:files/\d+(?:~\d+)?(?:/[A-Za-z0-9_-]+)?|media_attachments_iframe/\d+(?:~\d+)?)(?:\?[^"'<>]*)?"#,
+        )
+        .expect("file url regex")
+    });
+    let mut out = String::with_capacity(html.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(m) = FILE_URL.find_at(html, at) {
+        // `(?<![a-zA-Z0-9:])`
+        if html[..m.start()].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == ':') {
+            at = m.start() + 1;
+            continue;
+        }
+        let (url, fragment) = match m.as_str().split_once('#') {
+            Some((u, f)) => (u, Some(f)),
+            None => (m.as_str(), None),
+        };
+        out.push_str(&html[copied..m.start()]);
+        out.push_str(url);
+        out.push(if url.contains('?') { '&' } else { '?' });
+        out.push_str("location=");
+        out.push_str(location);
+        if let Some(f) = fragment {
+            out.push('#');
+            out.push_str(f);
+        }
+        copied = m.end();
+        at = m.end();
+    }
+    out.push_str(&html[copied..]);
+    out
+}
+
+/// `shared/_dashboard_invitation` with its strings in `locale`.
+pub(crate) fn render_dashboard_invitation_in(l: &str, inv: &db::DashboardInvitationRow, csrf: &crate::ctx::Csrf) -> String {
     let c_settings = canvas_policy::facts::Settings::parse(inv.course_settings.as_deref());
     let ra_settings = canvas_policy::facts::Settings::parse(inv.role_account_settings.as_deref());
     let is_horizon = match ra_settings.get("horizon_account") {
@@ -1551,80 +1600,79 @@ pub(crate) fn render_dashboard_invitation(inv: &db::DashboardInvitationRow, csrf
         Some(sec) if sec != course_name => format!("{course_name}, {sec}"),
         _ => course_name,
     };
-    // Role#label (with CanvasCareer label overrides when horizon_account is enabled)
+    // Role#label: `EnrollmentTypes.labels`, with the CanvasCareer overrides
+    // when the role's account is a horizon account
+    let t = |key: &str, default: &str| crate::i18n::t(l, key, default, &[]);
     let role = if inv.role_workflow_state == "built_in" {
         match (inv.role_name.as_str(), is_horizon) {
-            ("StudentEnrollment", true) => "Learner".to_string(),
-            ("StudentEnrollment", false) => "Student".to_string(),
-            ("TeacherEnrollment", true) => "Instructor".to_string(),
-            ("TeacherEnrollment", false) => "Teacher".to_string(),
-            ("TaEnrollment", true) => "Facilitator".to_string(),
-            ("TaEnrollment", false) => "TA".to_string(),
-            ("DesignerEnrollment", _) => "Designer".to_string(),
-            ("ObserverEnrollment", _) => "Observer".to_string(),
+            ("StudentEnrollment", true) => t("enrollment.roles.learner", "Learner"),
+            ("StudentEnrollment", false) => t("roles.student", "Student"),
+            ("TeacherEnrollment", true) => t("enrollment.roles.instructor", "Instructor"),
+            ("TeacherEnrollment", false) => t("roles.teacher", "Teacher"),
+            ("TaEnrollment", true) => t("enrollment.roles.facilitator", "Facilitator"),
+            ("TaEnrollment", false) => t("roles.ta", "TA"),
+            ("DesignerEnrollment", _) => t("roles.designer", "Designer"),
+            ("ObserverEnrollment", _) => t("roles.observer", "Observer"),
             (other, _) => other.to_string(),
         }
     } else {
         inv.role_name.clone()
     };
     let cid = inv.course_id;
-    let uuid_attr = html_escape_attr(uuid);
+    let uuid_attr = erb_escape(uuid);
+    let link = format!("/courses/{cid}?invitation={uuid}");
+    // `mt` markdown-escapes each value; `mt_value` can't read a backslash
+    let message = crate::i18n::mt_literal(
+        l,
+        "shared.dashboard_invitation.invitation_text",
+        "You have been invited to join [%{course}](%{link_to_course}) with the following user role: %{role_name}",
+        &[("course", &long_name), ("link_to_course", &link), ("role_name", &role)],
+    )
+    .unwrap_or_else(|| {
+        crate::i18n::mt(
+            l,
+            "shared.dashboard_invitation.invitation_text",
+            "You have been invited to join [%{course}](%{link_to_course}) with the following user role: %{role_name}",
+            &[("course", &erb_escape(&long_name)), ("link_to_course", &link), ("role_name", &erb_escape(&role))],
+        )
+    });
     // `form_tag` adds the token while forgery protection is on
     let token = if csrf.protect {
         let t = crate::session::masked_csrf_token(&csrf.token);
-        format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, html_escape_attr(&t))
+        format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, erb_escape(&t))
     } else {
         String::new()
     };
-    Ok(format!(
+    let icon = erb_escape(&t("global_message_icons.invitation", "invitation"));
+    let decline = erb_escape(&t("shared.dashboard_invitation.buttons.decline", "Decline"));
+    let accept = erb_escape(&t("shared.dashboard_invitation.buttons.accept", "Accept"));
+    format!(
         r#"<div class="ic-notification ic-notification--success">
   <div class="ic-notification__icon" role="presentation">
     <i class="icon-invitation"></i>
     <span class="screenreader-only">
-      invitation
+      {icon}
     </span>
   </div>
   <div class="ic-notification__content">
     <div class="ic-notification__message notification_message">
-      You have been invited to join <a href="/courses/{cid}?invitation={uuid_attr}">{}</a> with the following user role: {}
+      {message}
     </div>
     <div class="ic-notification__actions">
       <form action="/courses/{cid}/enrollment_invitation" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{token}
         <input type="hidden" name="invitation" value="{uuid_attr}" />
-        <button type="submit" name="reject" class="Button Button--small">Decline</button>
-        <button type="submit" name="accept" class="Button Button--small Button--success">Accept</button>
+        <button type="submit" name="reject" class="Button Button--small">{decline}</button>
+        <button type="submit" name="accept" class="Button Button--small Button--success">{accept}</button>
 </form>    </div>
   </div>
 </div>
-"#,
-        html_escape_attr(&long_name),
-        html_escape_attr(&role),
-    ))
+"#
+    )
 }
 
-/// `shared/_account_notification` for each of `@announcements` on the dashboard.
-async fn render_announcements(
-    pool: &canvas_db::PgPool,
-    host_with_port: &str,
-    me: i64,
-    list: &[canvas_db::accounts_ext_rows::AccountNotificationRow],
-) -> Result<String, Fallback> {
-    render_account_notifications(pool, host_with_port, me, list, false).await
-}
-
-/// `shared/_account_notification` for each of `list`; `for_display` is
-/// `@for_display`, which drops the close button.
-pub(crate) async fn render_account_notifications(
-    pool: &canvas_db::PgPool,
-    host_with_port: &str,
-    me: i64,
-    list: &[canvas_db::accounts_ext_rows::AccountNotificationRow],
-    for_display: bool,
-) -> Result<String, Fallback> {
-    render_account_notifications_in(pool, "en", host_with_port, me, list, for_display).await
-}
-
-/// [`render_account_notifications`] with the partial's strings in `locale`.
+/// `shared/_account_notification` for each of `list` with the partial's
+/// strings in `locale`; `for_display` is `@for_display`, which drops the
+/// close button.
 pub(crate) async fn render_account_notifications_in(
     pool: &canvas_db::PgPool,
     locale: &str,
@@ -1665,10 +1713,6 @@ pub(crate) async fn render_account_notifications_in(
         let message = match n.message.as_deref() {
             None => String::new(),
             Some(m) => {
-                // `AttachmentLocationTagger.tag_url` rewrites file links
-                if m.contains("files/") || m.contains("media_attachments_iframe/") {
-                    return Err(Fallback("dashboard announcement with file links"));
-                }
                 let mut m = m.to_string();
                 for (open, close) in [("{{", "}}"), ("{{", "%7D%7D"), ("%7B%7B", "}}"), ("%7B%7B", "%7D%7D")] {
                     m = m.replace(&format!("{open}ACCOUNT_DOMAIN{close}"), host_with_port);
@@ -1676,7 +1720,8 @@ pub(crate) async fn render_account_notifications_in(
                 for (open, close) in [("{{", "}}"), ("{{", "%7D%7D"), ("%7B%7B", "}}"), ("%7B%7B", "%7D%7D")] {
                     m = m.replace(&format!("{open}CANVAS_USER_ID{close}"), &me.to_string());
                 }
-                m
+                // `user_content(..., safe_html: true, location: notification.asset_string)`
+                tag_attachment_urls(&m, &format!("account_notification_{}", n.id))
             }
         };
         let from = if Some(n.account_id) == site_admin {
@@ -1702,23 +1747,17 @@ pub(crate) async fn render_account_notifications_in(
     Ok(out)
 }
 
-/// `ERB::Util.html_escape`.
-fn erb_escape(s: &str) -> String {
-    html_escape_attr(s).replace('\'', "&#39;")
-}
-
-fn html_escape_attr(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
 
 /// `shared/_new_course_form` as `/dashboard-sidebar` (`layout: false`) renders it:
 /// `form_for`'s own attribute order, the `utf8` enforcer instead of the token, and
 /// the explanation's parentheses.
 pub(crate) fn render_sidebar_new_course_form(csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
-    let html = render_new_course_form(csrf_raw, can_manage_vis);
+    render_sidebar_new_course_form_in("en", csrf_raw, can_manage_vis)
+}
+
+/// [`render_sidebar_new_course_form`] with its strings in `l`.
+pub(crate) fn render_sidebar_new_course_form_in(l: &str, csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
+    let html = new_course_form(l, csrf_raw, can_manage_vis, true);
     let start = html.find("<input type=\"hidden\" name=\"authenticity_token\"").expect("token input");
     let end = start + html[start..].find("/>").expect("token input end") + 2;
     let html = format!(
@@ -1731,57 +1770,94 @@ pub(crate) fn render_sidebar_new_course_form(csrf_raw: &canvas_core::csrf::Raw, 
         "<form class=\"bootstrap-form form-horizontal\" id=\"new_course_form\"",
         1,
     )
-    .replacen(
-        "<div>student data will remain private</div>",
-        "<div>(student data will remain private)</div>",
-        1,
-    )
 }
 
-/// Renders `app/views/shared/_new_course_form.html.erb`.
-pub(crate) fn render_new_course_form(csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
+/// Renders `app/views/shared/_new_course_form.html.erb` with its strings in `l`.
+pub(crate) fn render_new_course_form_in(l: &str, csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
+    new_course_form(l, csrf_raw, can_manage_vis, false)
+}
+
+/// The form; `parens` keeps the explanation's parentheses, which the
+/// dashboard page drops and the sidebar keeps.
+fn new_course_form(l: &str, csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool, parens: bool) -> String {
     let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
     getrandom::fill(&mut pad).expect("OS randomness");
     let masked = canvas_core::csrf::mask(csrf_raw, pad);
-    let tok = html_escape_attr(&masked);
+    let tok = erb_escape(&masked);
+    let t = |key: &str, default: &str| erb_escape(&crate::i18n::t(l, &format!("shared.new_course_form.{key}"), default, &[]));
+    let cc = |key: &str, default: &str| erb_escape(&crate::i18n::t(l, &format!("cc.{key}"), default, &[]));
     let vis_checkbox = if can_manage_vis {
-        r#"        <label class="checkbox" for="course_is_public">
+        let explanation = crate::i18n::t_wrapped(
+            l,
+            "shared.new_course_form.course_is_public_explanation",
+            "Make course publicly visible *(student data will remain private)*",
+            &[],
+            &["\u{E210}\\1\u{E211}"],
+        );
+        // the wrapped run, between the markers
+        let explanation = match (explanation.find('\u{E210}'), explanation.find('\u{E211}')) {
+            (Some(a), Some(b)) if a < b => {
+                let run = &explanation[a + '\u{E210}'.len_utf8()..b];
+                let run = if parens { run } else { run.strip_prefix('(').and_then(|r| r.strip_suffix(')')).unwrap_or(run) };
+                format!("{}<div>{run}</div>{}", &explanation[..a], &explanation[b + '\u{E211}'.len_utf8()..])
+            }
+            _ => explanation,
+        };
+        format!(
+            r#"        <label class="checkbox" for="course_is_public">
           <input name="course[is_public]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" name="course[is_public]" id="course_is_public" />
-          Make course publicly visible <div>student data will remain private</div>
+          {explanation}
         </label>
 "#
+        )
     } else {
-        ""
+        String::new()
     };
+    let start = t("start_a_new_course", "Start a New Course");
+    let name_label = t("labels.name", "Course Name");
+    let name_placeholder = t("new_course_name_placeholder", "Course Name");
+    let code_label = t("labels.course_code", "Short Name");
+    let code_placeholder = t("sample_course_code", "Course-101");
+    let code_explanation = t("course_cose_explanation", "This will be displayed in places with little space");
+    let license_label = t("labels.license", "Content License");
+    let cc_group = erb_escape(&crate::i18n::t_inferred(l, "Creative Commons Licenses", &[]));
+    let cancel = t("cancel", "Cancel");
+    let creating = t("creating_course", "Creating course...");
+    let create = t("create_course", "Create course");
+    let (private, public_domain) = (cc("private", "Private (Copyrighted)"), cc("public_domain", "Public Domain"));
+    let (by, by_sa, by_nc) = (cc("by", "CC Attribution"), cc("by_sa", "CC Attribution Share Alike"), cc("by_nc", "CC Attribution Non-Commercial"));
+    let by_nc_sa = cc("by_nc_sa", "CC Attribution Non-Commercial Share Alike");
+    let by_nd = cc("by_nd", "CC Attribution No Derivatives");
+    let by_nc_nd = cc("by_nc_nd", "CC Attribution Non-Commercial No Derivatives");
     format!(
-        r#"<form id="new_course_form" class="bootstrap-form form-horizontal" data-turn-into-dialog="{{&quot;responsive&quot;:true,&quot;width&quot;:500,&quot;resizable&quot;:false}}" title="Start a New Course" style="display:none;" action="/courses" accept-charset="UTF-8" method="post"><input type="hidden" name="authenticity_token" value="{tok}" autocomplete="off" />
+        r#"<form id="new_course_form" class="bootstrap-form form-horizontal" data-turn-into-dialog="{{&quot;responsive&quot;:true,&quot;width&quot;:500,&quot;resizable&quot;:false}}" title="{start}" style="display:none;" action="/courses" accept-charset="UTF-8" method="post"><input type="hidden" name="authenticity_token" value="{tok}" autocomplete="off" />
 
   <div class="control-group">
-    <label class="control-label" for="course_name">Course Name</label>
+    <label class="control-label" for="course_name">{name_label}</label>
     <div class="controls">
-      <input placeholder="Course Name" class="input-xlarge" maxlength="255" size="255" type="text" name="course[name]" id="course_name" />
+      <input placeholder="{name_placeholder}" class="input-xlarge" maxlength="255" size="255" type="text" name="course[name]" id="course_name" />
     </div>
   </div>
   <div id="course_code_wrapper" class="control-group" style="display:none">
-    <label class="control-label" for="course_course_code">Short Name</label>
+    <label class="control-label" for="course_course_code">{code_label}</label>
     <div class="controls">
-      <input placeholder="Course-101" class="input-small" maxlength="255" size="255" type="text" name="course[course_code]" id="course_course_code" />
-      <div>This will be displayed in places with little space</div>
+      <input placeholder="{code_placeholder}" class="input-small" maxlength="255" size="255" type="text" name="course[course_code]" id="course_course_code" />
+      <div>{code_explanation}</div>
     </div>
   </div>
 
   <div class="control-group">
-    <label class="control-label" for="course_license">Content License</label>
+    <label class="control-label" for="course_license">{license_label}</label>
     <div class="controls">
       <select name="course[license]" id="course_license" class="input-xlarge">
-        <option value="private">Private (Copyrighted)</option>
-<option value="public_domain">Public Domain</option>
-        <optgroup label="Creative Commons Licenses"><option value="cc_by">CC Attribution</option>
-<option value="cc_by_sa">CC Attribution Share Alike</option>
-<option value="cc_by_nc">CC Attribution Non-Commercial</option>
-<option value="cc_by_nc_sa">CC Attribution Non-Commercial Share Alike</option>
-<option value="cc_by_nd">CC Attribution No Derivatives</option>
-<option value="cc_by_nc_nd">CC Attribution Non-Commercial No Derivatives</option></optgroup>
+        <option value="private">{private}</option>
+<option value="public_domain">{public_domain}</option>
+        <optgroup label="{cc_group}"><option value="cc_by">{by}</option>
+<option value="cc_by_sa">{by_sa}</option>
+<option value="cc_by_nc">{by_nc}</option>
+<option value="cc_by_nc_sa">{by_nc_sa}</option>
+<option value="cc_by_nd">{by_nd}</option>
+<option value="cc_by_nc_nd">{by_nc_nd}</option></optgroup>
       </select>
     </div>
   </div>
@@ -1794,11 +1870,11 @@ pub(crate) fn render_new_course_form(csrf_raw: &canvas_core::csrf::Raw, can_mana
 
   <div class="button-container">
     <button type="button"
-            data-text-while-loading="Cancel"
-            class="btn dialog_closer">Cancel</button>
+            data-text-while-loading="{cancel}"
+            class="btn dialog_closer">{cancel}</button>
     <button class="btn btn-primary"
-            data-text-while-loading="Creating course..."
-            type="submit">Create course</button>
+            data-text-while-loading="{creating}"
+            type="submit">{create}</button>
   </div>
 </form>
 "#
@@ -1833,16 +1909,22 @@ pub async fn dashboard_sidebar(State(app): State<AppState>, req: Request) -> Res
 
 async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::request::Parts) -> Outcome {
     if call.ctx.login.is_none() {
+        // redirect_to_login's plain-text answer to an XHR
+        if crate::page::error_pages::is_xhr(&parts.headers) {
+            return Ok((StatusCode::UNAUTHORIZED, "Unauthenticated").into_response());
+        }
         return Ok(super::login_page(app, parts).await);
     }
+    // the sidebar's partials render in English only
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::None).await?;
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
     let (target_user, obs_course_ids): (i64, Option<Vec<i64>>) =
-        if let Some(obs_raw) = call.params.get("observed_user_id").filter(|s| !s.is_empty()) {
-            let obs_id = super::parse_local_id(obs_raw)?;
+        if let Some(obs_raw) = call.params.get("observed_user_id").filter(|s| !s.trim().is_empty()) {
+            let obs_id = super::api_find_user(&call, obs_raw).await?;
             if db::user_prefs(pool, obs_id).await?.is_none() {
                 return Err(Fallback::NOT_FOUND);
             }
@@ -1860,9 +1942,6 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         };
     let root_id = call.ctx.domain_root_account.id;
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-    if canvas_db::accounts::any_brand_config(pool).await? {
-        return Err(Fallback("dashboard_sidebar brand config"));
-    }
 
     let flag_env = Env {
         pool,
@@ -1887,6 +1966,19 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
     let subacct_picker = flag_env
         .feature_enabled(&root_target, "create_course_subaccount_picker")
         .await?;
+    // `brand_variable("ic-brand-right-sidebar-logo")`: `active_brand_config`
+    // for the current user's account, none for a high-contrast user
+    let sidebar_logo = {
+        let high_contrast = match Target::load(&flag_env, canvas_db::feature_flags::ContextRef::User(me)).await? {
+            Some(t) => flag_env.feature_enabled(&t, "high_contrast").await?,
+            None => false,
+        };
+        let k12 = flag_env.feature_enabled(&root_target, "k12").await?;
+        let account = crate::page::brand::viewer_account(&call.ctx).await?;
+        let site_admin_id = crate::site_admin::id(&call.ctx).await?;
+        let theme = crate::page::brand::resolve(&call.ctx, account, site_admin_id, high_contrast, k12).await?;
+        theme.active.as_ref().and_then(|b| b.value("ic-brand-right-sidebar-logo")).map(str::to_string)
+    };
 
     let pseud_id = if target_user == me {
         call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref().map(|p| p.id))
@@ -1954,40 +2046,45 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         if rows.is_empty() {
             Some("\n<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for now\n      </small>\n    </li>\n  </ul>\n</div>\n".to_string())
         } else {
-            // Check for edge cases needing Rails helpers (media comments, RQD, A2 assignments, HTML entities in comments)
-            let rqd_flag = flag_env
-                .feature_enabled(&root_target, "restrict_quantitative_data")
-                .await?;
-            let mut needs_fallback = false;
-            for r in &rows {
-                if r.last_comment_media_id.is_some()
-                    || r.last_comment_text
-                        .as_deref()
-                        .is_some_and(|t| t.contains('<') || t.contains('&') || t.chars().count() > 120)
-                {
-                    needs_fallback = true;
-                    break;
-                }
-                let cs = canvas_policy::facts::Settings::parse(r.course_settings.as_deref());
-                if rqd_flag && cs.truthy("restrict_quantitative_data") {
-                    needs_fallback = true;
-                    break;
-                }
-                let a_settings = canvas_policy::facts::Settings::parse(r.assignment_settings.as_deref());
-                if a_settings.truthy("a2_enabled") {
-                    needs_fallback = true;
-                    break;
-                }
-            }
-            if needs_fallback {
-                return Err(Fallback("dashboard_sidebar recent feedback items"));
-            }
             let me_row = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
             let me_prefs = decode_prefs_hash(me_row.preferences.as_deref())?;
             let nicks = read_all_nicknames(pool, me, &me_prefs).await?;
+            // `icon_data`'s check mark needs `participate_as_student` for the viewer;
+            // without observing, the rows come from the viewer's own student courses
+            let viewer_student_cids: Option<HashSet<i64>> = match obs_course_ids {
+                None => None,
+                Some(_) => {
+                    let mut cids: Vec<i64> = rows.iter().map(|r| r.course_id).collect();
+                    cids.sort_unstable();
+                    cids.dedup();
+                    let scope = GroupScope {
+                        users: vec![UserId(me)],
+                        courses: cids.iter().copied().map(CourseId).collect(),
+                        ..GroupScope::default()
+                    };
+                    let mut perm = Perm::load(&call, &scope).await?;
+                    Some(
+                        perm.ask(|p| {
+                            cids.iter()
+                                .copied()
+                                .filter(|c| {
+                                    p.facts
+                                        .courses
+                                        .get(&CourseId(*c))
+                                        .is_some_and(|course| p.grants(course, Some(UserId(me)), "participate_as_student"))
+                                })
+                                .collect()
+                        })
+                        .await?,
+                    )
+                }
+            };
             let mut out = String::from(
                 "\n<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n",
             );
+            let now = call.ctx.clock.now_naive();
+            // per course: (`a2_enabled?`'s course flag, `restrict_quantitative_data?(@current_user)`)
+            let mut course_flags: HashMap<i64, (bool, bool)> = HashMap::new();
             let mut display_count = 3usize;
             if rows.len() == display_count + 1 {
                 display_count += 1;
@@ -2000,10 +2097,34 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
                 } else {
                     r.assignment_id
                 };
-                let url = format!(
-                    "/courses/{}/assignments/{}/submissions/{}",
-                    r.course_id, link_aid, target_user
-                );
+                let (a2_flag, rqd) = match course_flags.get(&r.course_id) {
+                    Some(&f) => f,
+                    None => {
+                        let a2 = match Target::load(&flag_env, canvas_db::feature_flags::ContextRef::Course(r.course_id)).await? {
+                            Some(t) => flag_env.feature_enabled(&t, "assignments_2_student").await?,
+                            None => false,
+                        };
+                        let rqd = crate::routes::gradebook::pages::restrict_quantitative_data(
+                            pool,
+                            &flag_env,
+                            &call.ctx.app.flags,
+                            &canvas_policy::facts::Settings::parse(r.course_settings.as_deref()),
+                            r.course_root_account_id,
+                            r.course_account_id,
+                            me,
+                            now,
+                        )
+                        .await?;
+                        course_flags.insert(r.course_id, (a2, rqd));
+                        (a2, rqd)
+                    }
+                };
+                // `context_assignment_url` for `a2_enabled?`, else the submission
+                let url = if a2_flag && !r.a2_excluded {
+                    format!("/courses/{}/assignments/{}", r.course_id, link_aid)
+                } else {
+                    format!("/courses/{}/assignments/{}/submissions/{}", r.course_id, link_aid, target_user)
+                };
                 let base_title = r.assignment_title.as_deref().unwrap_or("");
                 let title = if is_sub {
                     match r.sub_assignment_tag.as_deref() {
@@ -2011,7 +2132,7 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
                         Some("reply_to_entry") => {
                             format!("{base_title} Required Replies ({})", r.required_replies.unwrap_or(1))
                         }
-                        _ => base_title.to_string(),
+                        _ => String::new(),
                     }
                 } else {
                     base_title.to_string()
@@ -2022,7 +2143,8 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
                     .or(r.course_code.as_deref())
                     .or(r.course_name.as_deref())
                     .unwrap_or("");
-                let icon_class = if r.workflow_state != "unsubmitted" {
+                let viewer_is_student = viewer_student_cids.as_ref().is_none_or(|s| s.contains(&r.course_id));
+                let icon_class = if viewer_is_student && r.workflow_state != "unsubmitted" {
                     "icon-check"
                 } else {
                     match r.submission_types.as_deref() {
@@ -2039,15 +2161,53 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
                     r.points_possible,
                 );
                 out.push_str(&format!(
-                    "    <li style=\"{hidden_attr}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent feedback\"\n    class=\"recent_feedback_icon\" href=\"{url}\"\n  >\n    <i class=\"{icon_class}\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title recent_feedback_title\">\n        {}\n      </b>\n        <p class=\"event-details__context\">\n          {}\n        </p>\n",
-                    html_escape_attr(&title),
-                    html_escape_attr(short_ctx),
+                    "    <li style=\"{hidden_attr}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent feedback\"\n    class=\"recent_feedback_icon\" href=\"{url}\"\n  >\n    <i class=\"{icon_class}\"></i>\n    <div class=\"event-details\">\n"
+                ));
+                // `comment.media_comment?`: a Kaltura thumbnail, through a
+                // `CanvasKaltura::ClientV3.new` that raises on a nil config
+                if let (Some(_), Some(media_id), Some(_)) =
+                    (&r.last_comment_text, &r.last_comment_media_id, &r.last_comment_media_type)
+                {
+                    let config = crate::routes::files::kaltura_config(pool).await?.ok_or_else(|| {
+                        Fallback::raised(
+                            "ActionView::Template::Error",
+                            "undefined method '[]' for nil caused by undefined method '[]' for nil".into(),
+                        )
+                    })?;
+                    let src = config.thumbnail_url(media_id, 50, 35, "F3F4F5", 2)?;
+                    out.push_str(&format!(
+                        "        <img src=\"{}\" style=\"max-width: 50px; max-height: 35px; float: right; padding-left: 3px;\" alt=\"\"/>\n",
+                        erb_escape(&src)
+                    ));
+                }
+                out.push_str(&format!(
+                    "      <b class=\"event-details__title recent_feedback_title\">\n        {}\n      </b>\n        <p class=\"event-details__context\">\n          {}\n        </p>\n",
+                    erb_escape(&title),
+                    erb_escape(short_ctx),
                 ));
                 if let Some(g) = grade_str {
-                    out.push_str(&format!("          <p><strong>{}</strong></p>\n", html_escape_attr(&g)));
+                    let preserve_grade = matches!(r.grading_type.as_deref(), Some("letter_grade" | "pass_fail"));
+                    let shown = if rqd && !preserve_grade {
+                        let (Some(g_asg), Some(g_course)) = (
+                            canvas_db::submissions_grading::load_grading_assignment(pool, r.assignment_id).await?,
+                            canvas_db::submissions_grading::load_grading_course(pool, r.course_id).await?,
+                        ) else {
+                            return Err(Fallback::NOT_FOUND);
+                        };
+                        let gs = canvas_db::submissions_grading::resolve_grading_standard_or_default(pool, &g_asg, &g_course, now).await?;
+                        crate::routes::assignments::pages::forced_letter_grade(r.score, Some(&g), r.points_possible, &gs)?
+                    } else {
+                        g
+                    };
+                    out.push_str(&format!("          <p><strong>{}</strong></p>\n", erb_escape(&shown)));
                 }
+                // `HtmlTextHelper.strip_and_truncate(comment.comment, max_length: 120)`
                 if let Some(ref cmt) = r.last_comment_text {
-                    out.push_str(&format!("        <p>&quot;{}&quot;</p>\n", html_escape_attr(cmt)));
+                    let text = crate::routes::inbox::serialize::truncate_text(
+                        &crate::routes::discussions::llm_summary::strip_tags(cmt),
+                        120,
+                    );
+                    out.push_str(&format!("        <p>\"{}\"</p>\n", erb_escape(&text)));
                 }
                 out.push_str("    </div>\n    <div class=\"clear\"></div>\n  </a>\n  <div class=\"clear\"></div>\n</li>\n");
             }
@@ -2137,13 +2297,30 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         }
         html.push_str("  <a href=\"/grades\" class=\"Button button-sidebar-wide element_toggler_inst_focus_ring\">\n  View Grades\n  </a>\n</div>\n");
     }
+    if let Some(logo) = sidebar_logo {
+        // `image_tag`: a bare name is an image asset
+        let src = if logo.starts_with("http://") || logo.starts_with("https://") || logo.starts_with('/') {
+            logo
+        } else {
+            crate::page::assets::get().map_err(Fallback)?.path_to_asset(&format!("images/{logo}"))
+        };
+        let block = format!(
+            "<div class=\"ic-sidebar-logo\">\n  <img class=\"ic-sidebar-logo__image\" alt=\"Canvas by Instructure\" src=\"{}\" />\n</div>\n",
+            erb_escape(&src)
+        );
+        // after the template's leading blank line, which each part above opens with
+        match html.strip_prefix('\n') {
+            Some(rest) => html = format!("\n{block}{rest}"),
+            None => html = format!("\n{block}{html}"),
+        }
+    }
 
     let mut res = (StatusCode::OK, html).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    Ok(crate::routes::auth::login_redirect::no_cache(res))
+    Ok(cache_buster(&parts.headers, res))
 }
 
 fn fmt_score_num(n: f64) -> String {
@@ -2446,7 +2623,8 @@ pub(crate) async fn recent_activity_list(
     let mut topic_snapshots: HashMap<i64, TopicSnapshot> = HashMap::new();
 
     for r in &raw_rows {
-        let Some(si_id) = r.stream_item_id else { continue };
+        // `next if si.blank?`: the join found no stream item (whose data is NOT NULL)
+        let (Some(si_id), Some(raw_yaml)) = (r.stream_item_id, r.data.as_deref()) else { continue };
         let at = r.asset_type.as_deref().unwrap_or("");
         if at == "Submission" {
             continue;
@@ -2464,10 +2642,6 @@ pub(crate) async fn recent_activity_list(
             (Some("Group"), Some(gid)) => group_courses.get(&gid).copied(),
             _ => None,
         };
-        let raw_yaml = r
-            .data
-            .as_deref()
-            .ok_or(Fallback("dashboard_stream_items empty data"))?;
         let yv = crate::api::raised::yaml(raw_yaml)?;
         let data_type = yv.get("type").and_then(|v| v.as_str()).unwrap_or(at);
         let category: &'static str = if data_type == "Message" {
@@ -2676,12 +2850,12 @@ pub(crate) async fn recent_activity_list(
             if let Some(u) = url.filter(|_| cat != "Conversation") {
                 link_parts.push(format!(
                     "<a href=\"{}\" aria-label=\"{a11y_label} for {}\">{}</a>",
-                    html_escape_attr(u),
-                    html_escape_attr(cname),
-                    html_escape_attr(cname),
+                    erb_escape(u),
+                    erb_escape(cname),
+                    erb_escape(cname),
                 ));
             } else {
-                link_parts.push(html_escape_attr(cname));
+                link_parts.push(erb_escape(cname));
             }
         }
         if uniq_ctxs.len() > 4 {
@@ -2707,20 +2881,20 @@ pub(crate) async fn recent_activity_list(
             let dt_str = format_time(&user_zone);
             let tooltip = it.course_id.and_then(|cid| zones.get(&cid))
                 .map(format_time).filter(|course| *course != dt_str)
-                .map(|course| format!("Local: {}<br>Course: {}", html_escape_attr(&dt_str), html_escape_attr(&course)))
-                .unwrap_or_else(|| html_escape_attr(&dt_str));
+                .map(|course| format!("Local: {}<br>Course: {}", erb_escape(&dt_str), erb_escape(&course)))
+                .unwrap_or_else(|| erb_escape(&dt_str));
             let close_label = format!("Ignore {}", it.summary);
             let ignore_url = format!("{}/dashboard/ignore_stream_item/{}", call.origin, it.stream_item_id);
             html.push_str(&format!(
                 "<tr>\n  <td>{unread_td}</td>\n  <td>\n    <a href=\"{}\" class=\"content_summary\">\n      <span class=\"fake-link\">{}</span>\n      <strong></strong>\n      {}\n    </a>\n  </td>\n  <td class=\"date\">\n    <span data-html-tooltip-title=\"{}\" data-tooltip=\"top\">{}</span>\n  </td>\n  <td class=\"remove\">\n    <a class=\"close ignore-item\" href=\"#\" data-url=\"{}\" data-remove='tr' title=\"{}\" aria-label=\"{}\" role=\"button\">\n      <i class=\"icon-x\" aria-hidden=\"true\"></i>\n    </a>\n  </td>\n</tr>\n",
-                html_escape_attr(&it.path),
-                html_escape_attr(&it.ctx_name),
-                html_escape_attr(&it.summary),
+                erb_escape(&it.path),
+                erb_escape(&it.ctx_name),
+                erb_escape(&it.summary),
                 tooltip,
-                html_escape_attr(&dt_str),
-                html_escape_attr(&ignore_url),
-                html_escape_attr(&close_label),
-                html_escape_attr(&close_label),
+                erb_escape(&dt_str),
+                erb_escape(&ignore_url),
+                erb_escape(&close_label),
+                erb_escape(&close_label),
             ));
         }
 
@@ -2745,14 +2919,16 @@ async fn dashboard_stream_items_action(call: Call, app: AppState, parts: axum::h
         }
         return Err(Fallback::LOGIN_REQUIRED);
     }
+    // `_recent_activity` renders in English only
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::None).await?;
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
     let (target_user, obs_course_ids): (i64, Option<Vec<i64>>) =
-        if let Some(obs_raw) = call.params.get("observed_user_id").filter(|s| !s.is_empty()) {
-            let obs_id = super::parse_local_id(obs_raw)?;
+        if let Some(obs_raw) = call.params.get("observed_user_id").filter(|s| !s.trim().is_empty()) {
+            let obs_id = super::api_find_user(&call, obs_raw).await?;
             if db::user_prefs(pool, obs_id).await?.is_none() {
                 return Err(Fallback::NOT_FOUND);
             }
@@ -3071,7 +3247,7 @@ pub(crate) enum TodoScope {
 const NO_CONTEXT: &str = "\u{1}no-context\u{1}";
 
 fn ctx_arg(show_context: bool, name: &str) -> String {
-    if show_context { html_escape_attr(name) } else { NO_CONTEXT.to_string() }
+    if show_context { erb_escape(name) } else { NO_CONTEXT.to_string() }
 }
 
 fn drop_context_lines(html: String) -> String {
@@ -3588,10 +3764,10 @@ pub(crate) async fn teacher_todo_and_coming_up(
             let sr_ignore = format!("Ignore {title} until new submission");
             out.push_str(&format!(
                 "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n              class=\"item\"\n              href=\"{href}\"\n              {target_attr}\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs grading\"\n            >\n              <div class=\"todo-badge-wrapper\">\n                <div class=\"todo-badge\">\n                  <span aria-hidden=\"true\">{badge}</span>\n                  <span class=\"screenreader-only\">{sr_label}</span>\n                </div>\n              </div>\n              <div class=\"todo-details\">\n                  <b class=\"todo-details__title\">Grade {}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore until new submission\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"This item will reappear when a new submission is made.\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
-                html_escape_attr(&format!("{title}{}", suffix.as_deref().unwrap_or(""))),
+                erb_escape(&format!("{title}{}", suffix.as_deref().unwrap_or(""))),
                 ctx_arg(show_context, ctx_sn),
-                html_escape_attr(due_lbl),
-                html_escape_attr(&sr_ignore),
+                erb_escape(due_lbl),
+                erb_escape(&sr_ignore),
             ));
         }
         for (i, r) in moderation_rows.iter().enumerate() {
@@ -3627,10 +3803,10 @@ pub(crate) async fn teacher_todo_and_coming_up(
             let sr_ignore = format!("Ignore {title} until new mark");
             out.push_str(&format!(
                 "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n            class=\"item\"\n            href=\"{href}\"\n            data-track-category=\"dashboard\"\n            data-track-label=\"todo needs moderation\"\n            >\n              <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n              <div class=\"todo-details\">\n                <b class=\"todo-details__title\">Moderate {}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore until new mark\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"This item will reappear when there are new grades to moderate.\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
-                html_escape_attr(title),
+                erb_escape(title),
                 ctx_arg(show_context, ctx_sn),
-                html_escape_attr(due_lbl),
-                html_escape_attr(&sr_ignore),
+                erb_escape(due_lbl),
+                erb_escape(&sr_ignore),
             ));
         }
         for (i, r) in submitting_rows.iter().enumerate() {
@@ -3693,10 +3869,10 @@ pub(crate) async fn teacher_todo_and_coming_up(
             let sr_ignore = format!("Ignore {title}");
             out.push_str(&format!(
                 "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n              class=\"item\"\n              href=\"{href}\"\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs submitting\"\n            >\n              <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n              <div class=\"todo-details\">\n                  <b  class=\"todo-details__title\">{}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore this assignment\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
-                html_escape_attr(&action_str),
+                erb_escape(&action_str),
                 ctx_arg(show_context, ctx_sn),
-                html_escape_attr(due_lbl),
-                html_escape_attr(&sr_ignore),
+                erb_escape(due_lbl),
+                erb_escape(&sr_ignore),
             ));
         }
         let hidden_count = grading_rows.len().saturating_sub(visible_limit)
@@ -3852,9 +4028,9 @@ pub(crate) async fn teacher_todo_and_coming_up(
                     let dt_str = event_string(*start_at);
                     out.push_str(&format!(
                         "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"Event\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {}\n      </p>\n    </div>\n  </a>\n</li>\n",
-                        html_escape_attr(title),
+                        erb_escape(title),
                         ctx_arg(show_context, ctx_name),
-                        html_escape_attr(&dt_str),
+                        erb_escape(&dt_str),
                     ));
                 }
                 UpcomingItem::Asg { id, title, course_id, ctx_name, points_possible, submission_types, due_label, grade, .. } => {
@@ -3866,7 +4042,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
                         _ => ("Assignment", "icon-assignment"),
                     };
                     let pts_html = if let Some(g) = grade {
-                        format!("{}\n            &bullet;\n          ", html_escape_attr(g))
+                        format!("{}\n            &bullet;\n          ", erb_escape(g))
                     } else if let Some(pp) = points_possible {
                         let pts_txt = if (*pp - 1.0).abs() < 1e-9 {
                             "1 point".to_string()
@@ -3879,9 +4055,9 @@ pub(crate) async fn teacher_todo_and_coming_up(
                     };
                     out.push_str(&format!(
                         "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {pts_html}{}\n      </p>\n    </div>\n  </a>\n</li>\n",
-                        html_escape_attr(title),
+                        erb_escape(title),
                         ctx_arg(show_context, ctx_name),
-                        html_escape_attr(due_label),
+                        erb_escape(due_label),
                     ));
                 }
             }

@@ -234,6 +234,17 @@ impl KalturaConfig {
             Some(_) => return Err(Fallback("Kaltura setting of another type")),
         })
     }
+
+    /// `CanvasKaltura::ClientV3#thumbnail_url` (`vid_sec` 5).
+    pub(crate) fn thumbnail_url(&self, entry: &str, width: i128, height: i128, bgcolor: &str, kind: i128) -> Result<String, Fallback> {
+        let clean: String = entry.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+        let bgcolor: String = bgcolor.chars().filter(char::is_ascii_hexdigit).collect();
+        Ok(format!(
+            "https://{}/p/{}/thumbnail/entry_id/{clean}/width/{width}/height/{height}/bgcolor/{bgcolor}/type/{kind}/vid_sec/5",
+            self.interp("resource_domain")?,
+            self.interp("partner_id")?,
+        ))
+    }
 }
 
 pub(crate) async fn kaltura_config(pool: &canvas_db::PgPool) -> Result<Option<KalturaConfig>, Fallback> {
@@ -1270,13 +1281,7 @@ async fn thumbnail_action(
         }
         _ => 2,
     };
-    // `CanvasKaltura::ClientV3#thumbnail_url`
-    let clean: String = entry.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-    let url = format!(
-        "https://{}/p/{}/thumbnail/entry_id/{clean}/width/{width}/height/{height}/bgcolor/ffffff/type/{kind}/vid_sec/5",
-        config.interp("resource_domain")?,
-        config.interp("partner_id")?,
-    );
+    let url = config.thumbnail_url(&entry, width, height, "ffffff", kind)?;
     let mut res = crate::redirect::found(&url);
     *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
     Ok(res)

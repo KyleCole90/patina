@@ -18,7 +18,7 @@ use chrono::{Duration, NaiveDateTime};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Outcome, Perm, decode_prefs_hash, fmt_time, parse_local_id, parse_user_param,
+    Outcome, Perm, decode_prefs_hash, fmt_time,
     read_all_nicknames, require_user, ruby_array, unauthorized, value_to_bool,
 };
 use crate::AppState;
@@ -47,7 +47,7 @@ async fn course_stream_summary_action(call: Call, raw_cid: String) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let cid = parse_local_id(&raw_cid)?;
+    let cid = super::api_find_course(&call, &raw_cid).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some((_, _, _, _, _, ws)) = db::course_basic_info(pool, &[cid]).await?.pop() else {
         return Ok(call.error(ApiError::NotFound));
@@ -204,6 +204,32 @@ fn context_plural_path(ct: &str) -> Option<&'static str> {
     }
 }
 
+/// How Rails quotes `params[:submission_user_id]` into
+/// `submissions.user_id=?`: a list is its items joined by commas, which is
+/// a syntax error past one item, and a hash can't be quoted.
+fn submission_user_sql(raw: &crate::api::Param) -> Result<Option<(String, db::LiteralCast)>, Fallback> {
+    use crate::api::Param;
+    Ok(match raw {
+        Param::Str(s) => Some((s.clone(), db::LiteralCast::Bigint)),
+        Param::Num(n) => Some((n.clone(), db::LiteralCast::Numeric)),
+        Param::Bool(b) => Some((b.to_string(), db::LiteralCast::Boolean)),
+        Param::Null => None,
+        Param::List(items) => match items.as_slice() {
+            [] => None,
+            [one @ (Param::Str(_) | Param::Num(_) | Param::Bool(_) | Param::Null)] => return submission_user_sql(one),
+            _ => {
+                return Err(Fallback::raised(
+                    "ActiveRecord::StatementInvalid",
+                    "PG::SyntaxError: ERROR:  syntax error at or near \",\"".into(),
+                ));
+            }
+        },
+        Param::Hash(_) => {
+            return Err(Fallback::raised("TypeError", "can't quote ActionController::Parameters".into()));
+        }
+    })
+}
+
 pub(crate) async fn render_activity_stream(
     call: &Call,
     me: i64,
@@ -295,9 +321,11 @@ pub(crate) async fn render_activity_stream(
     // A scalar Submission joins submissions before pagination. For an
     // array Rails uses a left join until the user predicate is present.
     let submission_filter = if asset_types.as_ref().is_some_and(|types| types.iter().any(|s| s == "Submission")) {
-        match call.params.get("submission_user_id") {
-            Some(raw) => Some(Some(super::parse_local_id(raw)?)),
-            None if call.params.get("asset_type") == Some("Submission") => Some(None),
+        // `where("submissions.user_id=?", params[:submission_user_id])`
+        // quotes the raw value, which Postgres casts (or fails to)
+        match call.params.value("submission_user_id") {
+            Some(raw) => Some(db::SubmissionUser::Is(submission_user_sql(raw)?)),
+            None if call.params.get("asset_type") == Some("Submission") => Some(db::SubmissionUser::Any),
             None => None,
         }
     } else {
@@ -326,10 +354,14 @@ pub(crate) async fn render_activity_stream(
     crate::after_write::note_link(&link);
 
     // Drop dangling stream_item_instances (where LEFT JOIN stream_items returned NULL)
-    let rows: Vec<db::StreamItemPageRow> = raw_rows
+    // (a stream item's data is NOT NULL, so data marks the joined rows)
+    let (rows, datas): (Vec<db::StreamItemPageRow>, Vec<String>) = raw_rows
         .into_iter()
-        .filter(|r| r.stream_item_id.is_some())
-        .collect();
+        .filter_map(|mut r| {
+            let data = r.data.take()?;
+            Some((r, data))
+        })
+        .unzip();
 
     // Check for unsupported asset types & parse YAML upfront
     let mut parsed_data: Vec<canvas_core::yaml::Value> = Vec::with_capacity(rows.len());
@@ -339,12 +371,11 @@ pub(crate) async fn render_activity_stream(
     let mut de_user_ids: Vec<i64> = Vec::new();
     let mut sub_ids: Vec<i64> = Vec::new();
 
-    for r in &rows {
+    for (r, raw_yaml) in rows.iter().zip(&datas) {
         let at = r.asset_type.as_deref().unwrap_or("");
         if at == "Submission" {
             sub_ids.push(r.asset_id.ok_or_else(|| Fallback::nil_method("assignment"))?);
         }
-        let raw_yaml = r.data.as_deref().ok_or(Fallback("activity_stream empty data"))?;
         let yv = crate::api::raised::yaml(raw_yaml)?;
         if at == "Conversation" {
             if let Some(aid) = r.asset_id {
@@ -798,9 +829,12 @@ async fn ignore_stream_item_action(call: Call, raw_id: String) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let sid = parse_local_id(&raw_id)?;
+    // `where(stream_item_id: Shard.relative_id_for(params[:id], ..))`: an id
+    // that isn't integral is nil, and one past bigint matches no row
     let pool = call.ctx.app.db.default_pool();
-    db::hide_stream_item(pool, me, sid).await?;
+    if let Ok(Some(sid)) = crate::api::find::find_id(&raw_id) {
+        db::hide_stream_item(pool, me, sid).await?;
+    }
     Ok(call.json(json!({ "hidden": true })))
 }
 
@@ -836,7 +870,7 @@ async fn missing_submissions_action(call: Call, raw_uid: String) -> Outcome {
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    let req_uid = parse_user_param(&raw_uid, me)?;
+    let req_uid = super::api_find_user(&call, &raw_uid).await?;
     if db::user_prefs(pool, req_uid).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }
@@ -858,10 +892,9 @@ async fn missing_submissions_action(call: Call, raw_uid: String) -> Outcome {
     let mut included_cids: Vec<i64> = Vec::new();
     for raw in &raw_cids {
         // `api_find_all` drops an id that matches no lookup (`course_ids[]=`)
-        if !raw.contains(':') && canvas_core::id::GlobalId::parse(raw.trim()).is_none() {
-            continue;
+        if let Some(cid) = crate::api::find::course_id(&call, raw).await? {
+            included_cids.push(cid);
         }
-        included_cids.push(parse_local_id(raw.trim())?);
     }
     if !included_cids.is_empty() {
         let existing: HashSet<i64> = db::course_basic_info(pool, &included_cids)
@@ -877,11 +910,15 @@ async fn missing_submissions_action(call: Call, raw_uid: String) -> Outcome {
         if included_cids.is_empty() {
             return Ok(unauthorized(&call));
         }
-        let obs_id = parse_local_id(obs_str)?;
+        let obs_id = super::api_find_user(&call, obs_str).await?;
         if db::user_prefs(pool, obs_id).await?.is_none() {
             return Ok(call.error(ApiError::NotFound));
         }
-        let valid_obs: HashSet<i64> = db::observer_course_ids(pool, me, obs_id).await?.into_iter().collect();
+        // `where(associated_user_id: params[:observed_user_id])` casts the raw param
+        let valid_obs: HashSet<i64> = match crate::api::find::where_id(obs_str) {
+            Some(obs) => db::observer_course_ids(pool, me, obs).await?.into_iter().collect(),
+            None => HashSet::new(),
+        };
         included_cids.retain(|id| valid_obs.contains(id));
         if included_cids.is_empty() {
             return Ok(unauthorized(&call));
@@ -1156,7 +1193,7 @@ async fn todo_items_action(call: Call, jsonapi: bool) -> Outcome {
         Err(res) => return Ok(res),
     };
     let base_url = format!("{}/api/v1/users/self/todo", call.origin);
-    render_todo_items_with(&call, me, None, &base_url, true, Some(jsonapi)).await
+    render_todo_items_with(&call, me, None, &base_url, true, jsonapi).await
 }
 
 /// `todo_items` for a fixed course, knowing whether the request `accepts_jsonapi?`.
@@ -1168,18 +1205,18 @@ pub(crate) async fn render_todo_items_jsonapi(
     include_checkpoints: bool,
     jsonapi: bool,
 ) -> Outcome {
-    render_todo_items_with(call, me, fixed_course_id, base_url, include_checkpoints, Some(jsonapi)).await
+    render_todo_items_with(call, me, fixed_course_id, base_url, include_checkpoints, jsonapi).await
 }
 
-/// `todo_items` knowing whether the request `accepts_jsonapi?`
-/// (`None`: unknown, so ungraded quizzes stay with Rails).
+/// `todo_items` knowing whether the request `accepts_jsonapi?`, which
+/// `quiz_json` reads.
 async fn render_todo_items_with(
     call: &Call,
     me: i64,
     fixed_course_id: Option<i64>,
     base_url: &str,
     include_checkpoints: bool,
-    jsonapi: Option<bool>,
+    jsonapi: bool,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
@@ -1253,9 +1290,6 @@ async fn render_todo_items_with(
     } else {
         vec![]
     };
-    if !quizzes.is_empty() && jsonapi != Some(false) {
-        return Err(Fallback("todo_items ungraded_quizzes quiz_json"));
-    }
 
     let due_after = now - Duration::days(28);
     let due_before = now + Duration::days(7);
@@ -1403,18 +1437,26 @@ async fn render_todo_items_with(
                 continue;
             }
             let a = rows.assignments.get(&item.id).ok_or(Fallback("todo grading assignment row"))?;
-            if a.moderated_grading && a.grades_published_at.is_none() {
-                return Err(Fallback("todo_items grading_counts moderated assignment"));
-            }
             let vis = db::user_course_section_visibilities(pool, me, item.context_id).await?;
-            if vis.iter().any(|v| v.2) {
-                return Err(Fallback("todo_items grading_counts temporary enrollment"));
-            }
             // `visibility_limited_to_course_sections?`: every visibility is limited
             let sections: Option<Vec<i64>> = (!vis.is_empty() && vis.iter().all(|v| v.1))
                 .then(|| vis.iter().map(|v| v.0).collect());
-            let m = db::teacher_todo_metrics(pool, item.id, item.context_id, sections.as_deref(), a.has_sub_assignments)
-                .await?;
+            // `exclude_resolved_by_other_graders`. A grader always has an
+            // admin right, so the `sections_limited` section skip can't apply.
+            let resolved = if a.moderated_grading && a.grades_published_at.is_none() {
+                db::moderated_resolved_submission_ids(pool, item.id, me).await?
+            } else {
+                vec![]
+            };
+            let m = db::teacher_todo_metrics(
+                pool,
+                item.id,
+                item.context_id,
+                sections.as_deref(),
+                a.has_sub_assignments,
+                &resolved,
+            )
+            .await?;
             metrics.insert(item.id, m);
         }
     }
@@ -1515,7 +1557,7 @@ async fn render_todo_items_with(
     }
     for q in &quizzes {
         let dt = Some(super::planner::fmt_bookmark_dt(q.due_at.unwrap_or(q.created_at)));
-        keyed.push((4, dt, q.id, ungraded_quiz_todo_json(call, me, q).await?));
+        keyed.push((4, dt, q.id, ungraded_quiz_todo_json(call, me, q, jsonapi).await?));
     }
     // `MergeProxy#execute_pager`: collections up to the bookmark's resume after its
     // leaf, later ones at it
@@ -1551,6 +1593,7 @@ async fn ungraded_quiz_todo_json(
     call: &Call,
     me: i64,
     q: &db::UngradedQuizTodoRow,
+    jsonapi: bool,
 ) -> Result<Value, Fallback> {
     use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow};
     use crate::routes::quizzes::common::{
@@ -1603,9 +1646,12 @@ async fn ungraded_quiz_todo_json(
         can_unpub,
         mod_ids.contains(&quiz.id),
         in_paced,
-        &QuizJsonOpts::default(),
+        // `Quizzes::QuizApiSerializer` adds `question_types`
+        &QuizJsonOpts { jsonapi, include_question_types: jsonapi, ..QuizJsonOpts::default() },
     )
     .await?;
+    // `Canvas::APIArraySerializer` with `root: :quizzes`
+    let quiz_json = if jsonapi { json!({ "quizzes": [quiz_json] }) } else { quiz_json };
     let (name, short_name) = canvas_db::calendar_feed_rows::course_names(pool, &[course.id])
         .await?
         .pop()
@@ -2111,20 +2157,18 @@ async fn ignore_item_action(call: Call, asset_string: String, purpose: String) -
             json!({ "ignored": false }),
         )));
     }
-    let (asset_type, raw_id) = if let Some(id) = asset_string.strip_prefix("assignment_") {
-        ("Assignment", id)
-    } else if let Some(id) = asset_string.strip_prefix("assessment_request_") {
-        ("AssessmentRequest", id)
-    } else if let Some(id) = asset_string.strip_prefix("quiz_") {
-        ("Quizzes::Quiz", id)
-    } else if let Some(id) = asset_string.strip_prefix("sub_assignment_") {
-        ("SubAssignment", id)
-    } else if let Some(id) = asset_string.strip_prefix("peer_review_sub_assignment_") {
-        ("PeerReviewSubAssignment", id)
-    } else {
-        return Err(Fallback::nil_method("ignores"));
+    // `find_by_asset_string(params[:asset_string], [...])`: nil (and
+    // `nil.ignores`) for another class or an id no row has
+    let (class, id) = super::parse_asset_string(&asset_string);
+    let asset_type = match class.as_str() {
+        "Assignment" => "Assignment",
+        "AssessmentRequest" => "AssessmentRequest",
+        "Quizzes::Quiz" => "Quizzes::Quiz",
+        "SubAssignment" => "SubAssignment",
+        "PeerReviewSubAssignment" => "PeerReviewSubAssignment",
+        _ => return Err(Fallback::nil_method("ignores")),
     };
-    let aid = parse_local_id(raw_id)?;
+    let aid = super::asset_id(id.ok_or_else(|| Fallback::nil_method("ignores"))?)?;
     let pool = call.ctx.app.db.default_pool();
     if !db::asset_exists_for_ignore(pool, asset_type, aid).await? {
         return Err(Fallback::nil_method("ignores"));
@@ -2162,7 +2206,7 @@ async fn history_index_action(call: Call, raw_uid: String) -> Outcome {
     {
         return Err(Fallback("pv4 page views service"));
     }
-    let target_id = parse_user_param(&raw_uid, me)?;
+    let target_id = super::api_find_user(&call, &raw_uid).await?;
     if db::user_prefs(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }

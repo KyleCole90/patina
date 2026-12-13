@@ -26,11 +26,11 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Outcome, Perm, check_limited_access_for_students, decode_prefs_hash, fmt_time, opt_time,
-    parse_local_id, parse_planner_date_in_tz, read_all_nicknames, require_user,
+    parse_planner_date_in_tz, read_all_nicknames, require_user,
     resolve_course_image, ruby_array, unauthorized, value_to_bool,
 };
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::policy_flags::PolicyFlags;
 use crate::routes::calendar::assignments_cal::{CwCalPerm, encryption_key, jwt_encryption_key};
 use crate::routes::calendar::json::calendar_url_for;
@@ -459,7 +459,7 @@ async fn planner_items_action(
         if !has_context_codes && !include_all_courses {
             return Ok(unauthorized(&call));
         }
-        let obs_id = parse_local_id(obs_str)?;
+        let obs_id = super::api_find_user(&call, obs_str).await?;
         if db::user_prefs(pool, obs_id).await?.is_none() {
             return Ok(call.error(ApiError::NotFound));
         }
@@ -469,10 +469,11 @@ async fn planner_items_action(
             let me = me_opt.ok_or_else(|| Fallback::no_method_on(
                 "observer_enrollments", &crate::api::Param::Null,
             ))?;
-            let valid_course_ids: HashSet<i64> = db::observer_course_ids(pool, me, obs_id)
-                .await?
-                .into_iter()
-                .collect();
+            // `where(associated_user_id: params[:observed_user_id])` casts the raw param
+            let valid_course_ids: HashSet<i64> = match crate::api::find::where_id(obs_str) {
+                Some(obs) => db::observer_course_ids(pool, me, obs).await?.into_iter().collect(),
+                None => HashSet::new(),
+            };
             let mut narrowed = Vec::with_capacity(raw_context_codes.len());
             // `type, id = code.split("_", 2)`, kept when `valid_course_ids.include?(id.to_i)`
             for code in raw_context_codes {
@@ -571,6 +572,10 @@ async fn planner_items_action(
             raw_context_codes.extend(courses.into_iter().map(|id| format!("course_{id}")));
             let groups = db::group_ids_for_todo_lists(pool, uid).await?;
             raw_context_codes.extend(groups.into_iter().map(|id| format!("group_{id}")));
+            raw_context_codes.push(format!("user_{uid}"));
+        } else if !has_context_codes {
+            // `@contexts` is never set
+            return Err(Fallback::nil_method("partition"));
         }
         return planner_all_ungraded_action(
             &call,
@@ -615,15 +620,20 @@ async fn planner_items_action(
         let mut req_groups = Vec::new();
         let mut req_users = Vec::new();
         let mut req_accounts = Vec::new();
+        // `parse_asset_string_list`: an empty id matches no row
         for code in &raw_context_codes {
-            if let Some(rest) = code.strip_prefix("course_") {
-                req_courses.push(parse_local_id(rest)?);
-            } else if let Some(rest) = code.strip_prefix("group_") {
-                req_groups.push(parse_local_id(rest)?);
-            } else if let Some(rest) = code.strip_prefix("user_") {
-                req_users.push(parse_local_id(rest)?);
-            } else if let Some(rest) = code.strip_prefix("account_") {
-                req_accounts.push(parse_local_id(rest)?);
+            let (class, id) = super::parse_asset_string(code);
+            let Some(id) = id else { continue };
+            if !matches!(class.as_str(), "Course" | "Group" | "User" | "Account") {
+                continue;
+            }
+            let id = super::asset_id(id)?;
+            match class.as_str() {
+                "Course" => req_courses.push(id),
+                "Group" => req_groups.push(id),
+                "User" => req_users.push(id),
+                "Account" => req_accounts.push(id),
+                _ => {}
             }
         }
         let allowed_acct_set: HashSet<i64> = if req_accounts.is_empty() {
@@ -730,7 +740,7 @@ async fn planner_items_action(
                     })
                     .await?;
                 if !ok {
-                    return Ok(unauthorized(&call));
+                    return Ok(super::json_unauthorized(&call));
                 }
                 if !has_observed_user {
                     valid_courses.extend(ex_c);
@@ -1636,16 +1646,17 @@ async fn planner_items_action(
                         Some(t) => flag_env.feature_enabled(&t, "assignments_2_student").await?,
                         None => false,
                     };
-                let anon = if r.anonymous_peer_reviews == Some(true) {
-                    Some(
-                        r.asset_anonymous_id
-                            .as_deref()
-                            .ok_or(Fallback("anonymous peer review without anonymous_id"))?,
-                    )
+                let html_url = if r.anonymous_peer_reviews == Some(true) {
+                    match (r.asset_anonymous_id.as_deref(), a2) {
+                        (Some(id), _) => peer_review_path(r.course_id, r.assignment_id, r.user_id, a2, Some(id)),
+                        // `anonymous_asset_id: nil` drops out of the query
+                        (None, true) => format!("/courses/{}/assignments/{}", r.course_id, r.assignment_id),
+                        // `context_assignment_anonymous_submission_url` with a nil id
+                        (None, false) => return Err(Fallback("anonymous peer review without anonymous_id")),
+                    }
                 } else {
-                    None
+                    peer_review_path(r.course_id, r.assignment_id, r.user_id, a2, None)
                 };
-                let html_url = peer_review_path(r.course_id, r.assignment_id, r.user_id, a2, anon);
                 let date = r.peer_reviews_due_at.or(r.assessor_cached_due_date);
                 let mut item = Map::new();
                 item.insert("context_type".into(), json!("Course"));
@@ -2211,24 +2222,29 @@ async fn planner_all_ungraded_action(
     image_origin: &str,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
-    if raw_context_codes.is_empty() {
-        let page = current.map_or("first", |bm| bm.page.as_str());
-        let link = build_planner_link(base, &call.params, page, None, per_page);
-        return Ok(api::with_link(call.json(json!([])), &link));
-    }
-
     let mut req_courses = Vec::new();
     let mut req_groups = Vec::new();
     let mut req_accounts = Vec::new();
+    let mut req_users = Vec::new();
+    let mut req_sections = Vec::new();
+    // `Context.find_all_by_asset_string`: `Context::CONTEXT_TYPES`, an empty id matching no row
     for code in raw_context_codes {
-        if let Some(rest) = code.strip_prefix("course_") {
-            req_courses.push(parse_local_id(rest)?);
-        } else if let Some(rest) = code.strip_prefix("group_") {
-            req_groups.push(parse_local_id(rest)?);
-        } else if let Some(rest) = code.strip_prefix("account_") {
-            req_accounts.push(parse_local_id(rest)?);
-        }
+        let (class, id) = super::parse_asset_string(code);
+        let Some(id) = id else { continue };
+        let list = match class.as_str() {
+            "Course" => &mut req_courses,
+            "Group" => &mut req_groups,
+            "Account" => &mut req_accounts,
+            "User" => &mut req_users,
+            "CourseSection" => &mut req_sections,
+            _ => continue,
+        };
+        list.push(super::asset_id(id)?);
     }
+    // a user context other than the viewer must grant `read` or `read_syllabus`
+    let check_users: Vec<i64> = req_users.iter().copied().filter(|&u| Some(u) != target_user_opt).collect();
+    let (_, _, ex_users, _) = db::existing_context_ids_for_planner(pool, &[], &[], &req_users, &[]).await?;
+    let check_users: Vec<i64> = check_users.into_iter().filter(|u| ex_users.contains(u)).collect();
     // Accounts hold no ungraded items; one outside the user's account calendars must
     // still grant `read` or `read_syllabus` (`contexts_to_check_permissions`).
     let allowed_accounts: HashSet<i64> = match target_user_opt {
@@ -2241,15 +2257,23 @@ async fn planner_all_ungraded_action(
         req_accounts.iter().copied().filter(|a| !allowed_accounts.contains(a)).collect();
     let (_, _, _, check_accounts) =
         db::existing_context_ids_for_planner(pool, &[], &[], &[], &missing_accounts).await?;
+    let (_, ex_groups, _, ex_accounts) =
+        db::existing_context_ids_for_planner(pool, &[], &req_groups, &[], &req_accounts).await?;
 
     let cinfo_vec = db::course_basic_info(pool, &req_courses).await?;
+    // no context found: `BookmarkedCollection.merge` with no collections
+    let no_contexts = cinfo_vec.is_empty()
+        && ex_groups.is_empty()
+        && ex_accounts.is_empty()
+        && ex_users.is_empty()
+        && !db::any_course_section(pool, &req_sections).await?;
     let existing_courses: Vec<i64> = cinfo_vec
         .iter()
         .filter(|(_, _, _, _, _, ws)| ws != "deleted")
         .map(|(id, ..)| *id)
         .collect();
     let scope = GroupScope {
-        users: target_user_opt.map(UserId).into_iter().collect(),
+        users: target_user_opt.into_iter().chain(check_users.iter().copied()).map(UserId).collect(),
         courses: existing_courses.iter().copied().map(CourseId).collect(),
         groups: req_groups.clone(),
         accounts: check_accounts.iter().copied().map(AccountId).collect(),
@@ -2259,6 +2283,14 @@ async fn planner_all_ungraded_action(
     let (auth_ok, pub_courses, unpub_courses, unpub_groups) = perm
         .ask(|p| {
             let u = target_user_opt.map(UserId);
+            for &uid in &check_users {
+                let Some(usr) = p.facts.users.get(&UserId(uid)) else {
+                    return (false, vec![], vec![], vec![]);
+                };
+                if !p.grants(usr, u, "read") && !p.grants(usr, u, "read_syllabus") {
+                    return (false, vec![], vec![], vec![]);
+                }
+            }
             for &cid in &existing_courses {
                 let Some(c) = p.facts.courses.get(&CourseId(cid)) else {
                     return (false, vec![], vec![], vec![]);
@@ -2300,7 +2332,10 @@ async fn planner_all_ungraded_action(
         })
         .await?;
     if !auth_ok {
-        return Ok(unauthorized(call));
+        return Ok(super::json_unauthorized(call));
+    }
+    if no_contexts {
+        return Err(Fallback::nil_method("+"));
     }
 
     let pages = db::planner_wiki_pages(
@@ -2844,10 +2879,10 @@ async fn notes_index_action(call: Call) -> Outcome {
         for code in &raw_codes {
             if code == &my_code {
                 include_null = true;
-            } else if let Some(rest) = code.strip_prefix("course_") {
-                if let Ok(cid) = parse_local_id(rest) {
-                    cids.push(cid);
-                }
+            } else if let (class, Some(cid)) = super::parse_asset_string(code)
+                && class == "Course"
+            {
+                cids.push(super::asset_id(cid)?);
             }
         }
         let accessible = if cids.is_empty() {
@@ -2874,6 +2909,8 @@ async fn notes_index_action(call: Call) -> Outcome {
             })
             .await?
         };
+        // `accessible_courses.any?`: a lone `nil` (the user's own code) is falsy
+        let include_null = include_null && !accessible.is_empty();
         Some((accessible, include_null))
     } else {
         None
@@ -2909,7 +2946,7 @@ async fn notes_show_action(call: Call, raw_id: String) -> Outcome {
     if let Some(res) = check_limited_access_for_students(&call, me).await? {
         return Ok(res);
     }
-    let id = parse_local_id(&raw_id)?;
+    let id = super::find_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(note) = db::find_planner_note(pool, me, id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -3020,11 +3057,16 @@ async fn notes_create_action(call: Call) -> Outcome {
     let tz = resolve_planner_tz(&call, Some(me)).await?;
     let pool = call.ctx.app.db.default_pool();
 
-    let course_id = match param_opt_str(&call, "course_id") {
+    // `if (course_id = create_params.delete(:course_id))`: `permit` drops a
+    // list or hash, and a blank string is truthy, so `Course.find("")` 404s
+    let course_param = match call.params.value("course_id") {
+        None | Some(Param::Null | Param::Bool(false) | Param::List(_) | Param::Hash(_)) => None,
+        Some(p) => p.text(),
+    };
+    let course_id = match course_param {
         None => None,
-        Some(s) if s.trim().is_empty() => None,
         Some(s) => {
-            let cid = parse_local_id(&s)?;
+            let cid = super::find_id(s)?;
             let Some((_, _, _, _, _, ws)) = db::course_basic_info(pool, &[cid]).await?.pop() else {
                 return Ok(call.error(ApiError::NotFound));
             };
@@ -3123,25 +3165,33 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
         return Ok(res);
     }
     let tz = resolve_planner_tz(&call, Some(me)).await?;
-    let id = parse_local_id(&raw_id)?;
+    let id = super::find_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(note) = db::find_planner_note(pool, me, id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 
     let mut course_id = note.course_id;
-    if has_param(&call, "course_id") {
-        let new_cid_str = param_opt_str(&call, "course_id");
-        let new_cid = match new_cid_str.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(s) => Some(parse_local_id(s)?),
-            None => None,
+    // `params.permit(:course_id)` keeps only a scalar
+    let course_param = call.params.value("course_id").filter(|p| !matches!(p, Param::List(_) | Param::Hash(_)));
+    if let Some(raw) = course_param {
+        // `note.course_id != course_id`: a String param never equals the
+        // Integer column, a JSON number does by value
+        let unchanged = match raw {
+            Param::Num(n) => note.course_id.is_some_and(|c| n.parse::<f64>().is_ok_and(|n| n == c as f64)),
+            Param::Null => note.course_id.is_none(),
+            _ => false,
         };
-        if note.linked_object_id.is_some() && note.course_id != new_cid {
+        if note.linked_object_id.is_some() && !unchanged {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
                 json!({ "message": "course_id cannot be changed for linked planner notes" }),
             )));
         }
+        let new_cid = match raw.text().filter(|_| !raw.blank() && *raw != Param::Bool(false)) {
+            Some(s) => Some(super::find_id(s)?),
+            None => None,
+        };
         if let Some(cid) = new_cid {
             let Some((_, _, _, _, _, ws)) = db::course_basic_info(pool, &[cid]).await?.pop() else {
                 return Ok(call.error(ApiError::NotFound));
@@ -3190,6 +3240,14 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
         return Ok(res);
     }
     let todo_date = todo_date.expect("checked above");
+    // `note.update` with no changed attribute writes nothing
+    if note.title.as_deref() == Some(title.as_str())
+        && note.details == details
+        && note.course_id == course_id
+        && note.todo_date == Some(todo_date)
+    {
+        return Ok(call.json(planner_note_json(&note, &call.origin)?));
+    }
 
     let updated = db::update_planner_note(
         pool,
@@ -3234,7 +3292,7 @@ async fn notes_destroy_action(call: Call, raw_id: String) -> Outcome {
     if let Some(res) = check_limited_access_for_students(&call, me).await? {
         return Ok(res);
     }
-    let id = parse_local_id(&raw_id)?;
+    let id = super::find_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_planner_note(pool, me, id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -3286,7 +3344,8 @@ async fn overrides_show_action(call: Call, raw_id: String) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let id = parse_local_id(&raw_id)?;
+    // a relation `find` casts the id like `where(id:)` ("1abc" is 1)
+    let id = crate::routes::users::where_id(&raw_id);
     let pool = call.ctx.app.db.default_pool();
     let Some(ov) = db::find_planner_override(pool, me, id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -3297,6 +3356,40 @@ async fn overrides_show_action(call: Call, raw_id: String) -> Outcome {
         .map(|m| (m.json_type_override.as_deref(), m.associated_assignment_id))
         .unwrap_or((None, None));
     Ok(call.json(planner_override_json(&ov, type_ov, assign_id)))
+}
+
+/// `PlannerApiHelper#sync_module_requirement_done(item, user, complete)`:
+/// only for a `ContextModuleItem` with exactly one must_mark_done tag.
+async fn sync_module_requirement_done(
+    call: &Call,
+    ruby_class: &str,
+    id: i64,
+    me: i64,
+    complete: bool,
+) -> Result<(), Fallback> {
+    // assignment subclasses tag as `Assignment` (`AbstractAssignment.polymorphic_name`)
+    let content_type = match ruby_class {
+        "Assignment" | "SubAssignment" | "PeerReviewSubAssignment" => "Assignment",
+        "DiscussionTopic" | "Announcement" => "DiscussionTopic",
+        "WikiPage" | "Quizzes::Quiz" => ruby_class,
+        _ => return Ok(()),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let mut doneable = Vec::new();
+    for (tag_id, cm_id, reqs) in db::module_tags_with_requirements(pool, content_type, id).await? {
+        let Some(cm_id) = cm_id else {
+            return Err(Fallback::nil_method("completion_requirements"));
+        };
+        let reqs = canvas_db::modules_rows::parse_completion_requirements(reqs.as_deref())
+            .map_err(api::raised::stored_yaml)?;
+        if reqs.iter().any(|r| r.id == tag_id && r.kind == "must_mark_done") {
+            doneable.push((cm_id, tag_id));
+        }
+    }
+    let [(cm_id, tag_id)] = doneable[..] else {
+        return Ok(());
+    };
+    crate::routes::modules::progression::sync_module_requirement_done(call, cm_id, tag_id, me, complete).await
 }
 
 pub async fn overrides_create(State(app): State<AppState>, req: Request) -> Response {
@@ -3320,16 +3413,14 @@ async fn overrides_create_action(call: Call) -> Outcome {
             None => return Err(Fallback::NOT_FOUND),
         },
     };
-    let pid = parse_local_id(&pid_str)?;
+    let pid = super::find_id(&pid_str)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(meta) = db::resolve_plannable_for_override(pool, ruby_class, pid).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if meta.has_module_tag {
-        return Err(Fallback("planner_override sync_module_requirement_done"));
-    }
     let marked_complete = value_to_bool(&call.params, "marked_complete");
     let dismissed = value_to_bool(&call.params, "dismissed");
+    sync_module_requirement_done(&call, ruby_class, pid, me, marked_complete).await?;
     let now = call.ctx.clock.now_naive();
     match db::create_planner_override(
         pool,
@@ -3349,7 +3440,7 @@ async fn overrides_create_action(call: Call) -> Outcome {
         // write-safety: the failed insert wrote nothing; matches Rails uniqueness validation 400
         Err(canvas_db::Error::Database(e)) if e.is_unique_violation() => Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
-            json!({ "plannable_id": ["has already been taken"] }),
+            crate::api::error::record_errors(&[("plannable_id", "has already been taken", "taken")]),
         ))),
         Err(e) => Err(e.into()),
     }
@@ -3364,18 +3455,26 @@ async fn overrides_update_action(call: Call, raw_id: String) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let id = parse_local_id(&raw_id)?;
+    let id = crate::routes::users::where_id(&raw_id);
     let pool = call.ctx.app.db.default_pool();
     let Some(ov) = db::find_planner_override(pool, me, id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     let meta = db::resolve_plannable_for_override(pool, &ov.plannable_type, ov.plannable_id).await?;
-    if meta.as_ref().is_some_and(|m| m.has_module_tag) {
-        return Err(Fallback("planner_override sync_module_requirement_done"));
-    }
     let marked_complete = value_to_bool(&call.params, "marked_complete");
     let dismissed = value_to_bool(&call.params, "dismissed");
-    let updated = db::update_planner_override(pool, id, marked_complete, dismissed, call.ctx.clock.now_naive()).await?;
+    sync_module_requirement_done(&call, &ov.plannable_type, ov.plannable_id, me, marked_complete).await?;
+    // `save` with nothing changed (the `link_to_*` callbacks included) writes nothing
+    let unchanged = ov.marked_complete == Some(marked_complete)
+        && ov.dismissed == Some(dismissed)
+        && meta
+            .as_ref()
+            .is_some_and(|m| m.canonical_type == ov.plannable_type && m.canonical_id == ov.plannable_id);
+    let updated = if unchanged {
+        ov
+    } else {
+        db::update_planner_override(pool, id, marked_complete, dismissed, call.ctx.clock.now_naive()).await?
+    };
     let (type_ov, assign_id) = meta
         .as_ref()
         .map(|m| (m.json_type_override.as_deref(), m.associated_assignment_id))
@@ -3392,7 +3491,7 @@ async fn overrides_destroy_action(call: Call, raw_id: String) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let id = parse_local_id(&raw_id)?;
+    let id = crate::routes::users::where_id(&raw_id);
     let pool = call.ctx.app.db.default_pool();
     let Some(ov) = db::find_planner_override(pool, me, id).await? else {
         return Ok(call.error(ApiError::NotFound));

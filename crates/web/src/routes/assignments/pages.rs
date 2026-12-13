@@ -4240,7 +4240,7 @@ fn submission_is_late(sub: &store::StudentSubmissionPageRow, now: NaiveDateTime)
 }
 
 /// `AbstractAssignment#score_to_grade(score, grade, force_letter_grade: true)`.
-fn forced_letter_grade(
+pub(crate) fn forced_letter_grade(
     score: Option<f64>,
     given_grade: Option<&str>,
     points_possible: Option<f64>,

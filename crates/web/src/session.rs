@@ -199,8 +199,9 @@ pub struct Session {
     /// `browser_supported`, truthy or not, when the key is there.
     pub browser_supported: Option<bool>,
     /// `enrollment_uuid`: an invitation the session accepted the link to,
-    /// which the dashboard lists with the user's own.
-    pub enrollment_uuid: bool,
+    /// which the dashboard lists with the user's own (a String, as
+    /// `courses#show` stores it).
+    pub enrollment_uuid: Option<String>,
     /// `session[:brand_config]` as `{md5:, type:}` (a theme editor preview):
     /// `Some(md5)`, the md5 itself nil for the default theme.
     pub brand_config: Option<Option<String>>,
@@ -483,7 +484,7 @@ pub fn read_with_expiry(
         locale: get("locale").and_then(text),
         browser_key: get("browser_key").and_then(Value::as_i64),
         browser_supported: get("browser_supported").map(|v| !matches!(v, Value::Nil | Value::Bool(false))),
-        enrollment_uuid: get("enrollment_uuid").is_some_and(|v| *v != Value::Nil),
+        enrollment_uuid: get("enrollment_uuid").and_then(text),
         reported_avatars: hash
             .entries
             .iter()

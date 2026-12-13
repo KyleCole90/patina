@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Outcome, Perm, ascii_natural_cmp, check_limited_access_for_students, course_friendly_name,
-    decode_prefs_hash, parse_local_id, parse_user_param, pref_hash_get, pref_hash_set,
-    read_all_nicknames, read_pref_map, require_user, role_label, ruby_array, unauthorized,
+    decode_prefs_hash, pref_hash_get, pref_hash_set,
+    read_all_nicknames, read_pref_map, require_user, ruby_array, unauthorized,
     value_to_bool,
 };
 use crate::AppState;
@@ -40,26 +40,11 @@ pub(crate) async fn load_menu_courses(
     observee_user_id: Option<i64>,
     limit_override: Option<usize>,
 ) -> Result<(Vec<MenuCourseRow>, HashSet<i64>), Fallback> {
-    // the API callers pass no enrollment_uuid and never read the session's page state
     menu_courses(&call.ctx, user_id, observee_user_id, limit_override).await
 }
 
-/// [`load_menu_courses`] for an HTML page, which goes to Rails while the
-/// session holds page state the port doesn't render.
-pub(crate) async fn load_menu_courses_from_ctx(
-    ctx: &crate::ctx::Ctx,
-    user_id: i64,
-    observee_user_id: Option<i64>,
-    limit_override: Option<usize>,
-) -> Result<(Vec<MenuCourseRow>, HashSet<i64>), Fallback> {
-    if ctx.session.as_ref().is_some_and(|s| s.unported_page_state) {
-        return Err(Fallback("session enrollment_uuid"));
-    }
-    menu_courses(ctx, user_id, observee_user_id, limit_override).await
-}
-
 /// `User#menu_courses(nil, observee_user:, limit:)`.
-async fn menu_courses(
+pub(crate) async fn menu_courses(
     ctx: &crate::ctx::Ctx,
     user_id: i64,
     observee_user_id: Option<i64>,
@@ -250,6 +235,7 @@ pub(crate) async fn map_courses_for_menu(
 ) -> Result<Vec<Value>, Fallback> {
     map_courses_for_menu_parts(
         &call.ctx.app,
+        "en",
         call.ctx.domain_root_account.id,
         call.ctx.clock.now_naive(),
         pages_origin,
@@ -264,6 +250,7 @@ pub(crate) async fn map_courses_for_menu(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn map_courses_for_menu_parts(
     app: &AppState,
+    l: &str,
     domain_root_id: i64,
     now: chrono::NaiveDateTime,
     origin: &str,
@@ -353,12 +340,17 @@ pub(crate) async fn map_courses_for_menu_parts(
             Some(name) => Value::String(name.to_string()),
         };
 
+        // `before_label("#shared.menu_enrollment.labels.invited_as", "invited as")`
         let label_prefix = if c.primary_enrollment_state == "invited" {
-            "invited as:"
+            crate::i18n::t(l, "shared.menu_enrollment.labels.invited_as", "invited as", &[])
         } else {
-            "enrolled as:"
+            crate::i18n::t(l, "shared.menu_enrollment.labels.enrolled_as", "enrolled as", &[])
         };
-        let subtitle = format!("{label_prefix} {}", role_label(c.primary_enrollment_role_name.as_deref()));
+        let subtitle = format!(
+            "{} {}",
+            crate::i18n::before_label(l, &label_prefix),
+            super::role_label_in(l, c.primary_enrollment_role_name.as_deref())
+        );
 
         let color = if elementary {
             settings
@@ -548,6 +540,8 @@ pub async fn dashboard_cards(State(app): State<AppState>, req: Request) -> Respo
 }
 
 async fn dashboard_cards_action(call: Call, test_host: Option<String>) -> Outcome {
+    // the cards' role labels and tabs are English only
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::None).await?;
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -588,7 +582,7 @@ async fn get_dashboard_positions_action(call: Call, raw_id: String) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&raw_id, me)?;
+    let target_id = super::api_find_user(&call, &raw_id).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::user_prefs(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -622,7 +616,7 @@ async fn set_dashboard_positions_action(call: Call, raw_id: String) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&raw_id, me)?;
+    let target_id = super::api_find_user(&call, &raw_id).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::user_prefs(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -873,7 +867,7 @@ async fn nicknames_show_action(call: Call, raw_cid: String) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let cid = parse_local_id(&raw_cid)?;
+    let cid = super::api_find_course(&call, &raw_cid).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some((_, name, _, _, _, ws)) = db::course_basic_info(pool, &[cid]).await?.pop() else {
         return Ok(call.error(ApiError::NotFound));
@@ -916,7 +910,7 @@ async fn nicknames_update_action(call: Call, raw_cid: String) -> Outcome {
     if let Some(res) = check_limited_access_for_students(&call, me).await? {
         return Ok(res);
     }
-    let cid = parse_local_id(&raw_cid)?;
+    let cid = super::api_find_course(&call, &raw_cid).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some((_, name, _, _, _, ws)) = db::course_basic_info(pool, &[cid]).await?.pop() else {
         return Ok(call.error(ApiError::NotFound));
@@ -991,7 +985,7 @@ async fn nicknames_delete_action(call: Call, raw_cid: String) -> Outcome {
     if let Some(res) = check_limited_access_for_students(&call, me).await? {
         return Ok(res);
     }
-    let cid = parse_local_id(&raw_cid)?;
+    let cid = super::api_find_course(&call, &raw_cid).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some((_, name, _, _, _, ws)) = db::course_basic_info(pool, &[cid]).await?.pop() else {
         return Ok(call.error(ApiError::NotFound));
@@ -1201,7 +1195,7 @@ async fn add_favorite_course_action(call: Call, raw_id: String) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let cid = parse_local_id(&raw_id)?;
+    let cid = super::api_find_course(&call, &raw_id).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some((_, _, _, _, root_account_id, ws)) = db::course_basic_info(pool, &[cid]).await?.pop() else {
         return Ok(call.error(ApiError::NotFound));
@@ -1237,7 +1231,7 @@ async fn remove_favorite_course_action(call: Call, raw_id: String) -> Outcome {
             let _ = db::create_or_find_favorite(pool, me, "Course", c.id, c.root_account_id, now).await?;
         }
     }
-    let cid = parse_local_id(&raw_id)?;
+    let cid = super::api_find_course(&call, &raw_id).await?;
     let Some((_, _, _, _, _, ws)) = db::course_basic_info(pool, &[cid]).await?.pop() else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -1315,7 +1309,7 @@ async fn add_favorite_groups_action(call: Call, raw_id: String) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let gid = parse_local_id(&raw_id)?;
+    let gid = super::api_find_group(&call, &raw_id).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(group) = db::find_group(pool, gid).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -1339,7 +1333,7 @@ async fn remove_favorite_groups_action(call: Call, raw_id: String) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let gid = parse_local_id(&raw_id)?;
+    let gid = super::api_find_group(&call, &raw_id).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(_) = db::find_group(pool, gid).await? else {
         return Ok(call.error(ApiError::NotFound));
