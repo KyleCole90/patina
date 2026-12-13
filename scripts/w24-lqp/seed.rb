@@ -114,6 +114,33 @@ rel = lambda do |ctx, prefer_1_1|
 end
 out.merge!(lc_sql: rel.(lc, false), tc_sql: rel.(tc, true), dom_sql: rel.(dom, true), dom_legacy: dom_legacy.map(&:id))
 
+# 1.1 assignments and module items a client-id install migrates
+uc = mkc.("w24 upgrade")
+old = uc.context_external_tools.create!(name: "up legacy", url: "https://tie.example/launch", consumer_key: "u", shared_secret: "s")
+direct = uc.assignments.create!(title: "w24 up direct", points_possible: 5, submission_types: "external_tool",
+                                external_tool_tag_attributes: { url: "https://tie.example/launch", content: old })
+direct.grade_student(s, grade: 4, grader: t)
+indirect = uc.assignments.create!(title: "w24 up indirect", points_possible: 5, submission_types: "external_tool",
+                                  external_tool_tag_attributes: { url: "https://tie.example/launch?i=1", content: old })
+indirect.external_tool_tag.update_column(:content_id, nil)
+mod = uc.context_modules.create!(name: "w24 up module")
+mod.add_item(type: "context_external_tool", id: old.id, url: "https://tie.example/launch?m=1", title: "w24 up item")
+loose = mod.add_item(type: "context_external_tool", id: old.id, url: "https://tie.example/launch?m=2", title: "w24 up loose")
+loose.update_columns(content_id: nil, title: nil, comments: "Comments")
+bad = mod.add_item(type: "context_external_tool", id: old.id, url: "https://tie.example/launch?m=3", title: "w24 up bad")
+bad.update_column(:url, "https://tie.example/launch?m=3 x")
+# from_url bound these to the account's 1.3 tool: point them back at the
+# 1.1 tool, without the 1.3 links and line items that binding made
+Lti::Result.where(lti_line_item_id: Lti::LineItem.where(assignment: [direct, indirect]).select(:id)).delete_all
+Lti::LineItem.where(assignment: [direct, indirect]).delete_all
+Lti::ResourceLink.where(context: [direct, indirect]).delete_all
+links = ContentTag.where(context: uc, associated_asset_type: "Lti::ResourceLink").pluck(:associated_asset_id)
+ContentTag.where(context: uc).update_all(associated_asset_type: nil, associated_asset_id: nil)
+Lti::ResourceLink.where(id: links).delete_all
+ContentTag.where(id: [direct.external_tool_tag.id] + mod.content_tags.where.not(id: loose.id).pluck(:id)).update_all(content_id: old.id)
+direct.grade_student(s, grade: 3, grader: t) if direct.submissions.where(user: s).where.not(score: nil).none?
+out[:uc] = uc.id
+
 # developer key URLs saved before validates_as_url
 jk = DeveloperKey.new(account: nil, is_lti_key: true, name: "w24 jwk #{tag}", scopes: all, redirect_uris: ["https://jwk.example/launch"])
 jk.generate_rsa_keypair!

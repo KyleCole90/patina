@@ -75,6 +75,17 @@ def ties(s):
     ]
 
 
+def upgrade(s):
+    return [
+        Case("install migrates 1.1 content", f"/api/v1/courses/{s['uc']}/external_tools", "admin", "POST",
+             json_body={"client_id": str(s["dk"])}, write=True),
+        Case("install upgrade student", f"/api/v1/courses/{s['uc']}/external_tools", "s", "POST",
+             json_body={"client_id": str(s["dk"])}, write=True),
+        Case("install upgrade logged out", f"/api/v1/courses/{s['uc']}/external_tools", None, "POST",
+             json_body={"client_id": str(s["dk"])}, write=True),
+    ]
+
+
 def jwk(s):
     bearer = {"Authorization": "Bearer " + s["jk_tok"]}
     path = "/api/lti/developer_key/update_public_jwk"
@@ -114,5 +125,5 @@ def names(s):
     ]
 
 
-SETS = {"take": take, "paced": paced, "ties": ties, "jwk": jwk, "rereg": rereg, "names": names}
-SETS["all"] = lambda s: take(s) + paced(s) + ties(s) + jwk(s) + rereg(s) + names(s)
+SETS = {"take": take, "paced": paced, "ties": ties, "jwk": jwk, "rereg": rereg, "names": names, "upgrade": upgrade}
+SETS["all"] = lambda s: take(s) + paced(s) + ties(s) + jwk(s) + rereg(s) + names(s) + upgrade(s)

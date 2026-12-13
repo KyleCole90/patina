@@ -2755,10 +2755,60 @@ pub async fn upgrade_candidates(
                     WHEN $3::bigint = $4::bigint THEN root_account_id = $4
                     ELSE course_id IN (SELECT c.id FROM course_account_associations ca
                        JOIN courses c ON c.id = ca.course_id WHERE ca.account_id = $3 AND c.workflow_state <> 'deleted') END
-         ORDER BY kind, direct DESC, id",
+         ORDER BY CASE kind WHEN 'assignment' THEN 0 WHEN 'module' THEN 1 ELSE 2 END, direct DESC, id",
     )
     .bind(legacy).bind(course).bind(account).bind(root)
     .fetch_all(pool).await
+}
+
+/// `migrate_to_1_3_if_needed!` reads `external_tool?` off the assignment.
+pub async fn assignment_submission_types(pool: &PgPool, assignment: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT submission_types FROM public.assignments WHERE id = $1")
+        .bind(assignment)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+/// A module item as `ContentTag#migrate_to_1_3_if_needed!` reads it.
+#[derive(Clone, Debug, FromRow)]
+pub struct ModuleTagMigration {
+    pub url: Option<String>,
+    pub content_type: Option<String>,
+    pub context_module_id: Option<i64>,
+    pub migration_id: Option<String>,
+    /// `associated_asset_lti_resource_link&.lti_1_1_id`
+    pub link_lti_1_1_id: Option<String>,
+}
+
+pub async fn module_tag_migration(pool: &PgPool, tag: i64) -> Result<Option<ModuleTagMigration>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT t.url, t.content_type, t.context_module_id, t.migration_id,
+                (SELECT l.lti_1_1_id FROM public.lti_resource_links l
+                  WHERE t.associated_asset_type = 'Lti::ResourceLink' AND l.id = t.associated_asset_id) AS link_lti_1_1_id
+         FROM public.content_tags t WHERE t.id = $1",
+    )
+    .bind(tag)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `update!(associated_asset: rl, content: tool)` with `default_values`
+/// and the URL `validates_as_url` keeps.
+pub async fn migrate_module_tag(
+    pool: &PgPool, tag: i64, link: i64, tool: i64, tool_name: &str, url: Option<&str>, now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.content_tags SET associated_asset_type = 'Lti::ResourceLink', associated_asset_id = $2,
+                content_type = 'ContextExternalTool', content_id = $3, url = $4, title = COALESCE(title, $5),
+                comments = CASE WHEN comments IS NULL OR comments = 'Comments' THEN '' ELSE comments END,
+                updated_at = $6
+         WHERE id = $1",
+    )
+    .bind(tag).bind(link).bind(tool).bind(url).bind(tool_name).bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn set_collaboration_lookup(
