@@ -99,8 +99,9 @@ pub async fn index(
         let lang = accept_language(&req);
         api::serve(app, req, move |call| index_json_action(call, account_id, lang)).await
     } else {
+        let headers = req.headers().clone();
         crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
-            index_html_page(req, account_id)
+            index_html_page(req, account_id, headers)
         })
         .await
     }
@@ -142,7 +143,7 @@ pub async fn destroy(
     api::serve(app, req, move |call| destroy_action(call, account_id, id, lang)).await
 }
 
-async fn index_html_page(mut req: Req, account_id_raw: String) -> Result<Response, Fallback> {
+async fn index_html_page(mut req: Req, account_id_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let l = shell.locale.as_str();
@@ -190,37 +191,11 @@ async fn index_html_page(mut req: Req, account_id_raw: String) -> Result<Respons
         })
         .await?;
     if !can_manage_acct {
-        // the 401 page for `self` or a padded id differs from Rails' (title, cache headers)
-        if account_id_raw != account.id.to_string() {
-            return Err(Fallback("rate_limiting unauthorized for a non-canonical account id"));
-        }
-        let title = crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[]);
-        let h1 = crate::redirect::html_escape(&crate::i18n::t_inferred(l, "Access Denied", &[]));
-        let msg = crate::redirect::html_escape(&crate::i18n::t_inferred(l, "You don't have access to view this resource.", &[]));
-        let acct_shell = AccountShell::load(&req, &shell, account.id, &[]).await?;
-        let mut p = acct_shell.page(HtmlPage {
-            title: Some(title),
-            body_classes: vec!["full-width"],
-            js_env_from_view: true,
-            content: format!(
-                "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n\
-                 <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n\
-                 <h1>{h1}</h1>\n\
-                 <p>{msg}</p>\n\
-                 </div>"
-            ),
-            ..HtmlPage::default()
-        });
-        p.crumbs.clear();
-        p.crumb_ids.clear();
-        p.tabs = None;
-        let mut res = page::render(&req, &shell, p).await?;
-        *res.status_mut() = StatusCode::UNAUTHORIZED;
-        res.headers_mut().insert(
-            axum::http::header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("no-store"),
-        );
-        return Ok(res);
+        // require_account_management halts the filter chain before
+        // cache_buster and set_frame_ancestors_header.
+        let mut res = page::error_pages::render_unauthorized(req, &headers, ErrorAt::new("Account", account.id, None)).await?;
+        res.headers_mut().remove(axum::http::header::CONTENT_SECURITY_POLICY);
+        return Ok(crate::routes::auth::login_redirect::halted_before_cache_buster(res));
     }
     if !can_manage_rl {
         return Ok(redirect::found(&format!("{}/accounts/{}", req.base_url(), account.id)));

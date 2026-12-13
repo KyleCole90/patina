@@ -1002,6 +1002,24 @@ async fn manually_created_courses_account_action(call: Call, lang: Option<String
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
 
+    let mcc = manual_course_account(&call, &root).await?;
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(mcc.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await.map_err(Fallback::after_write)?;
+    let can_read = perm
+        .ask(|p| p.grants(p.account(AccountId(mcc.id)), Some(UserId(me)), "read"))
+        .await.map_err(Fallback::after_write)?;
+
+    let mut list = render_accounts_list(&call, &[mcc.id], &[], !can_read).await.map_err(Fallback::after_write)?;
+    Ok(call.json(list.pop().unwrap_or(Value::Null)))
+}
+
+pub(super) async fn manual_course_account(call: &Call, root: &AccountRow) -> Result<AccountRow, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
     let mut parsed_settings = parse_settings_entries(root.settings.as_deref())?;
     let setting_id = find_setting(&parsed_settings, "manually_created_courses_account_id")
         .and_then(Yaml::as_i64);
@@ -1053,20 +1071,7 @@ async fn manually_created_courses_account_action(call: Call, lang: Option<String
         mcc = Some(acct);
     }
 
-    let mcc = mcc.unwrap();
-    let me = call.ctx.login.as_ref().unwrap().user.id;
-    let scope = GroupScope {
-        users: vec![UserId(me)],
-        accounts: vec![AccountId(mcc.id)],
-        ..Default::default()
-    };
-    let mut perm = Perm::load(&call, &scope).await?;
-    let can_read = perm
-        .ask(|p| p.grants(p.account(AccountId(mcc.id)), Some(UserId(me)), "read"))
-        .await?;
-
-    let mut list = render_accounts_list(&call, &[mcc.id], &[], !can_read).await?;
-    Ok(call.json(list.pop().unwrap_or(Value::Null)))
+    mcc.ok_or(Fallback::AFTER_WRITE)
 }
 
 // ============================================================================
@@ -1133,6 +1138,7 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         Ok(a) => a,
         Err(res) => return Ok(res),
     };
+    crate::after_write::note_context("Account", account.id);
     english_account(&call, account.id).await?;
 
     let pool = call.ctx.app.db.default_pool();
@@ -1166,66 +1172,22 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         _ => None,
     };
 
-    // Complex features in `update_api` that have dedicated Ruby services / jobs / cache invalidators:
-    // hand off cleanly to Rails while handling the core 90% in Rust.
-    // `account[services]`: `set_service_availability` for each key
-    // `services_exposed_to_ui_hash` lists (google_drive and diigo have no
-    // config under test), then the response includes "services".
     let mut new_allowed_services = account.allowed_services.clone();
     let mut services_json: Option<Map<String, Value>> = None;
-    if let Some(sp) = account_map.and_then(|m| m.get("services")) {
-        let Param::Hash(smap) = sp else {
-            return Err(Fallback("update_api account[services]"));
-        };
+    if let Some(services) = account_map.and_then(|m| m.get("services")) {
         if !can_manage_settings {
-            return Err(Fallback("update_api account[services] unauthorized"));
+            return Ok(unauthorized(&call));
         }
         let can_site = perm
             .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_site_settings"))
             .await?;
-        let mut exposed = vec!["google_docs_previews", "avatars"];
-        if can_site {
-            exposed.push("account_survey_notifications");
-        }
-        for (k, v) in smap {
-            if !exposed.contains(&k.as_str()) {
-                if k == "account_survey_notifications" {
-                    continue; // sliced away for a user without manage_site_settings
-                }
-                return Err(Fallback("update_api account[services] unknown service"));
-            }
-            // Canvas `value_to_boolean`; anything else is nil, which disables
-            let enable = match v {
-                Param::Bool(b) => *b,
-                other => other
-                    .text()
-                    .is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "yes" | "true" | "on" | "1")),
-            };
-            new_allowed_services =
-                super::web_update::apply_service_availability(new_allowed_services.as_deref(), k, enable);
-        }
-        services_json = Some(
-            exposed
-                .iter()
-                .map(|&k| {
-                    let on = super::settings_page::service_enabled(new_allowed_services.as_deref(), k);
-                    (k.to_string(), Value::Bool(on))
-                })
-                .collect(),
-        );
+        let exposed = super::web_update::apply_exposed_services(&mut new_allowed_services, services, can_site, true)?;
+        services_json = Some(exposed.into_iter().map(|k| {
+            let on = super::settings_page::service_enabled(new_allowed_services.as_deref(), k);
+            (k.to_string(), Value::Bool(on))
+        }).collect());
     }
-    if let Some(m) = account_map {
-        if let Some(Param::Hash(sm)) = m.get("settings") {
-            if sm.contains_key("horizon_account") {
-                return Err(Fallback("update_api horizon_account delayed jobs"));
-            }
-            if sm.get("force_default_dashboard_view").is_some_and(|v| {
-                param_to_bool(Some(v)).unwrap_or(true)
-            }) {
-                return Err(Fallback("update_api force_default_dashboard_view"));
-            }
-        }
-    }
+    let force_dashboards = param_to_bool(call.params.value("account[settings][force_default_dashboard_view]"))?;
 
     let override_sis_stickiness = if call.params.has("override_sis_stickiness") {
         param_to_bool(call.params.value("override_sis_stickiness"))?
@@ -1267,6 +1229,9 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
     let mut new_template_id = account.course_template_id;
     let mut new_parent_id: Option<i64> = None;
     let mut settings_entries = parse_settings_entries(account.settings.as_deref())?;
+    let old_settings = settings_entries.clone();
+    let mut horizon_change = None;
+    let mut tenant_job = None;
     let mut settings_changed = false;
     let mut k5_changed: Option<(bool, bool)> = None;
 
@@ -1354,13 +1319,13 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
                     .ask(|p| p.grants(p.account(AccountId(dest.id)), Some(UserId(me)), "manage_account_settings"))
                     .await?
                 {
-                    // `@account.parent_account = new_parent_account`; its
-                    // after_save callbacks only matter with courses, user
-                    // associations or LTI context controls below it
-                    if xdb::reparent_has_side_effects(pool, account.id, dest.id).await? {
-                        return Err(Fallback("update_api parent_account_id reparenting"));
+                    if adb::account_chain(pool, dest.id).await?.iter().any(|a| a.id == account.id) {
+                        let source = account.sis_source_id.clone().unwrap_or_else(|| account.id.to_string());
+                        let parent = dest.sis_source_id.clone().unwrap_or_else(|| dest.id.to_string());
+                        add_err("parent_account_id", &format!("Setting account {source}'s parent to {parent} would create a loop"));
+                    } else if account.parent_account_id != Some(dest.id) {
+                        new_parent_id = Some(dest.id);
                     }
-                    new_parent_id = Some(dest.id);
                 } else {
                     add_err("unauthorized", "You are not authorized to manage the destination parent account.");
                     unauthorized_flag = true;
@@ -1606,6 +1571,37 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
                                 }
                                 k5_changed = Some((enable_k5, use_classic));
                                 settings_changed = true;
+                            }
+                        }
+
+                        super::check_hash_dig(sm.get("horizon_account"))?;
+                        if let Some(value) = sm.get("horizon_account").and_then(|p| p.get("value"))
+                            .filter(|v| !matches!(v, Param::Null))
+                        {
+                            let enabled = param_to_bool(Some(value))?;
+                            let root = adb::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
+                            let root_settings = parse_settings_entries(root.settings.as_deref())?;
+                            let count = match find_setting(&root_settings, "horizon_account_ids") {
+                                Some(Yaml::Array(ids)) => ids.len(),
+                                _ => 0,
+                            };
+                            if enabled && count >= 100 {
+                                add_err("horizon_account", "You cannot enable horizon_account on more than 100 accounts");
+                            } else {
+                                tenant_job = match (enabled, count) {
+                                    (true, 0) => Some("provision_horizon_tenants"),
+                                    (false, 1) => Some("delete_horizon_tenants"),
+                                    _ => None,
+                                };
+                                let next = Yaml::Hash(vec![
+                                    (Yaml::Symbol("locked".into()), Yaml::Bool(enabled)),
+                                    (Yaml::Symbol("value".into()), Yaml::Bool(enabled)),
+                                ]);
+                                if find_setting(&settings_entries, "horizon_account") != Some(&next) {
+                                    set_setting(&mut settings_entries, "horizon_account", next);
+                                    horizon_change = Some(enabled);
+                                    settings_changed = true;
+                                }
                             }
                         }
 
@@ -1933,9 +1929,14 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         }
     }
 
-    if new_parent_id.is_some() && k5_changed.is_some() {
-        return Err(Fallback("update_api reparenting with k5 changes"));
-    }
+    let domain_id = call.ctx.domain_root_account.id;
+    let tenant_task = if let Some(method) = tenant_job {
+        let uuid = canvas_db::accounts::uuid(pool, domain_id).await?.unwrap_or_default();
+        let shard = canvas_db::default_shard_id(pool).await?;
+        Some((method, uuid, shard))
+    } else {
+        None
+    };
     let now = call.ctx.clock.now_naive();
     if let Some((enable_k5, use_classic)) = k5_changed {
         let desc_ids = adb::all_sub_accounts_recursive_ids(pool, account.id).await?;
@@ -1958,8 +1959,38 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         }
     }
 
+    if let Some((method, uuid, shard)) = tenant_task {
+        use canvas_core::yaml::RubyValue;
+        use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions};
+        let job = PerformableMethod::on_record("Account", account.id, method)
+            .arg(RubyValue::ActiveRecord { class: "Account".into(), id: domain_id })
+            .arg(RubyValue::ActiveRecord { class: "User".into(), id: me })
+            .sender(ruby::Sender::Other);
+        let options = RubyOptions {
+            singleton: Some(format!("{method}:{uuid}")),
+            shard_id: ruby::shard_id_from_default(shard),
+            ..Default::default()
+        };
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+        ruby::enqueue(&mut conn, &RubyJob::PerformableMethod(job), &options, now).await.map_err(Fallback::after_write)?;
+    }
+    if let Some(enabled) = horizon_change {
+        if account.is_root() {
+            update_id_set_setting(&mut settings_entries, "horizon_account_ids", account.id, enabled);
+        } else {
+            let root = adb::find_account(pool, root_id).await.map_err(Fallback::after_write)?
+                .ok_or_else(|| Fallback::after_write("account root missing"))?;
+            let mut settings = parse_settings_entries(root.settings.as_deref()).map_err(Fallback::after_write)?;
+            update_id_set_setting(&mut settings, "horizon_account_ids", account.id, enabled);
+            adb::update_account_settings(pool, root_id, &yaml::encode(&Yaml::Hash(settings)), now)
+                .await.map_err(Fallback::after_write)?;
+        }
+        if !enabled {
+            xdb::disable_horizon_courses(pool, account.id).await.map_err(Fallback::after_write)?;
+        }
+    }
     let encoded_settings = if settings_changed {
-        Some(yaml::encode(&Yaml::Hash(settings_entries)))
+        Some(yaml::encode(&Yaml::Hash(settings_entries.clone())))
     } else {
         account.settings.clone()
     };
@@ -1978,14 +2009,23 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         new_template_id,
         now,
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
 
     if let Some(parent) = new_parent_id {
-        xdb::set_parent_account(pool, account.id, parent).await?;
+        xdb::set_parent_account(pool, account.id, parent, now).await.map_err(Fallback::after_write)?;
+        super::invalidate_inherited_caches_on_create(pool, account.id, now).await.map_err(Fallback::after_write)?;
+    } else {
+        super::web_update::invalidate_inherited_caches(
+            pool, account.id, new_default_quota != account.default_storage_quota,
+            new_group_quota != account.default_group_storage_quota, &old_settings, &settings_entries, now,
+        ).await.map_err(Fallback::after_write)?;
+    }
+    if force_dashboards {
+        super::web_update::enqueue_update_user_dashboards(pool, account.id, now).await.map_err(Fallback::after_write)?;
     }
 
     let includes = ruby_array(&call.params, "includes").unwrap_or_default();
-    let mut list = render_accounts_list(&call, &[account.id], &includes, false).await?;
+    let mut list = render_accounts_list(&call, &[account.id], &includes, false).await.map_err(Fallback::after_write)?;
     let mut body = list.pop().unwrap_or(Value::Null);
     if let (Some(services), Value::Object(h)) = (services_json, &mut body) {
         // account_json puts "services" right after "course_template_id"
@@ -2058,21 +2098,29 @@ async fn create_sub_account_action(
         Some(p @ (Param::Bool(true) | Param::List(_) | Param::Hash(_))) => {
             return Err(Fallback::no_method_on("to_i", p));
         }
-        Some(Param::Num(n)) if n.contains(['e', 'E']) => {
-            return Err(Fallback("sub_accounts#create parent_account_id Float#to_i"));
+        Some(Param::Num(n)) if n.contains(['.', 'e', 'E']) => {
+            let value = n.parse::<f64>().map_err(api::raised::db_err)?.trunc();
+            api::find::associated_id(&format!("{value:.0}"))?.unwrap_or(0)
         }
-        Some(Param::Num(n) | Param::Str(n)) if n.contains('_') => {
-            return Err(Fallback("sub_accounts#create parent_account_id with underscores"));
+        Some(Param::Num(n) | Param::Str(n)) => {
+            // String#to_i consumes a signed decimal prefix with single
+            // underscores between digits. Keep arbitrary precision for
+            // ActiveModel's range error, which prints the complete integer.
+            let n = n.trim_start();
+            let digits = n.strip_prefix(['+', '-']).unwrap_or(n);
+            let mut chars = digits.chars().peekable();
+            let mut value = String::new();
+            while let Some(ch) = chars.next() {
+                if ch.is_ascii_digit() {
+                    value.push(ch);
+                } else if ch != '_' || value.is_empty() || !chars.peek().is_some_and(char::is_ascii_digit) {
+                    break;
+                }
+            }
+            let value = value.trim_start_matches('0');
+            let sign = if n.starts_with('-') { "-" } else { "" };
+            api::find::associated_id(&format!("{sign}{value}"))?.unwrap_or(0)
         }
-        Some(Param::Num(n) | Param::Str(n)) => match crate::api::paginate::ruby_to_i128(n) {
-            i128::MIN | i128::MAX => return Err(Fallback("sub_accounts#create parent_account_id past i128")),
-            id => i64::try_from(id).map_err(|_| {
-                Fallback::raised(
-                    "ActiveModel::RangeError",
-                    format!("{id} is out of range for ActiveModel::Type::Integer with limit 8 bytes"),
-                )
-            })?,
-        },
     };
 
     let parent = if parent_id == account.id {
@@ -2267,17 +2315,7 @@ async fn destroy_sub_account_action(
 // YAML & Param helpers
 // ============================================================================
 
-fn parse_settings_entries(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
-    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
-        return Ok(vec![]);
-    };
-    let val = crate::api::raised::yaml(s)?;
-    match val {
-        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
-        Yaml::Nil => Ok(vec![]),
-        _ => Err(Fallback("account settings yaml not a hash")),
-    }
-}
+use super::web_update::parse_settings_entries;
 
 fn find_setting<'a>(entries: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
     entries.iter().find_map(|(k, v)| match k {

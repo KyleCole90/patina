@@ -13,7 +13,7 @@ use crate::page::error_pages::ErrorAt;
 use crate::page::{self, AccountShell, Page, Req, Shell};
 
 pub async fn index(State(app): State<AppState>, Path(account_id): Path<String>, req: Request) -> Response {
-    page::serve(app, req, move |req| index_page(req, account_id)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| index_page(req, account_id)).await
 }
 
 pub async fn index_path(
@@ -21,7 +21,7 @@ pub async fn index_path(
     Path((account_id, _path)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| index_page(req, account_id)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| index_page(req, account_id)).await
 }
 
 async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
@@ -31,27 +31,12 @@ async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallb
     let account_id = crate::api::find::account_id(&req.ctx, &account_raw)
         .await?
         .ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
-    if account_id == shell.site_admin {
-        return Err(Fallback("apps on site_admin"));
-    }
-    let ctx = AccountShell::load_any_root(&req, &shell, account_id, &["manage_lti_registrations"]).await?;
-    // `require_root_account_instrumented_or_sub_account_and_feature_flag`
-    if ctx.account.root_account_id.is_some_and(|r| r != 0 && r != account_id) {
-        return Err(Fallback("apps on a sub-account"));
-    }
-    if !ctx.can("manage_lti_registrations") {
-        return Err(Fallback("apps unauthorized"));
-    }
     let pool = req.ctx.app.db.default_pool();
-    let root = canvas_db::accounts_rows::find_account(pool, account_id)
+    let account = canvas_db::accounts_rows::find_account(pool, account_id)
         .await?
-        .ok_or(Fallback("apps missing account"))?;
-    if canvas_db::accounts_ext_rows::setting_get(pool, "lti_discover_page_dyn_reg_url")
-        .await?
-        .is_some_and(|v| !v.is_empty())
-    {
-        return Err(Fallback("apps dynamic registration url setting"));
-    }
+        .filter(|account| account.workflow_state != "deleted")
+        .ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
+    let root_id = account.resolved_root_account_id();
     let fenv = Env {
         pool,
         registry: &req.ctx.app.flags,
@@ -59,7 +44,30 @@ async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallb
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let target = Target::account(&fenv, account_id).await.map_err(crate::api::raised::db_err)?;
+    let target = Target::account(&fenv, root_id).await.map_err(crate::api::raised::db_err)?;
+    // `require_root_account_instrumented_or_sub_account_and_feature_flag`
+    // runs before the permission check, even for users outside the account.
+    if root_id != account_id && !fenv.feature_enabled(&target, "canvas_apps_sub_account_access").await? {
+        return Err(Fallback::not_found_at(ErrorAt::new("Account", account_id, None)));
+    }
+    let rights = &["manage_lti_registrations"];
+    let ctx = if account_id == shell.site_admin {
+        AccountShell::load_site_admin(&req, &shell, rights).await?
+    } else {
+        AccountShell::load_any_root(&req, &shell, account_id, rights).await?
+    };
+    if !ctx.can("manage_lti_registrations") {
+        if !req.html_format {
+            return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
+        }
+        let msg = crate::i18n::t(&shell.locale, "application.errors.permission_denied", "You don't have permission to access that page", &[]);
+        return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &format!("{}/", req.base_url()), "error", &msg, false);
+    }
+    let root = if root_id == account_id {
+        account
+    } else {
+        canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?
+    };
     let mut flags = Map::new();
     for name in [
         "lti_usage_premium",
@@ -74,17 +82,6 @@ async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallb
         flags.insert(name.into(), Value::Bool(on));
     }
     let on = |name: &str| flags[name].clone();
-    // `turnitinAPClientId` only when `turnitin_asset_processor_client_id`
-    // (the root's setting, else the Setting) is present
-    if on("lti_asset_processor_tii_migration") == Value::Bool(true)
-        && (root.settings.as_deref().is_some_and(|s| s.contains("turnitin_asset_processor_client_id"))
-            || canvas_db::accounts_ext_rows::setting_get(pool, "turnitin_asset_processor_client_id")
-                .await?
-                .is_some_and(|v| !v.is_empty()))
-    {
-        return Err(Fallback("apps turnitin asset processor client id"));
-    }
-
     let l = shell.locale.as_str();
     let mut env = Map::new();
     env.insert(
@@ -95,7 +92,7 @@ async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallb
             "canvasBaseUrl": shell.base_url,
             "firstName": shell.user.short_name(),
             "locale": l,
-            "rootAccountId": account_id,
+            "rootAccountId": root_id,
             "rootAccountUuid": root.uuid,
             "isPremiumAccount": on("lti_usage_premium"),
             "flags": {
@@ -105,11 +102,31 @@ async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallb
             },
         }),
     );
+    if let Some(url) = canvas_db::accounts_ext_rows::setting_get(pool, "lti_discover_page_dyn_reg_url")
+        .await?
+        .filter(|s| !s.trim().is_empty())
+    {
+        env.insert("dynamicRegistrationUrl".into(), json!(url));
+    }
+    if on("lti_asset_processor_tii_migration") == Value::Bool(true) {
+        let setting = "turnitin_asset_processor_client_id";
+        let settings = canvas_policy::facts::Settings::parse(root.settings.as_deref());
+        let id = if let Some(s) = settings.str(setting).filter(|s| !s.trim().is_empty()) {
+            Some(json!(s))
+        } else if let Some(n) = settings.int(setting) {
+            Some(json!(n))
+        } else {
+            canvas_db::accounts_ext_rows::setting_get(pool, setting).await?.filter(|s| !s.trim().is_empty()).map(Value::String)
+        };
+        if let Some(id) = id {
+            env.insert("turnitinAPClientId".into(), id);
+        }
+    }
     env.insert("LTI_REGISTRATIONS_HISTORY".into(), on("lti_registrations_history"));
     env.insert("LTI_DR_REGISTRATIONS_UPDATE".into(), on("lti_dr_registrations_update"));
     env.insert("LTI_EDIT_JSON".into(), on("lti_edit_json"));
     env.insert("ACCOUNT_GLOBAL_ID".into(), json!(shell.shard * canvas_core::id::IDS_PER_SHARD + account_id));
-    env.insert("ACCOUNT_IS_SITE_ADMIN".into(), json!(false));
+    env.insert("ACCOUNT_IS_SITE_ADMIN".into(), json!(account_id == shell.site_admin));
 
     let page = ctx.page(Page {
         title: Some(crate::i18n::t(l, "lti.registrations.index.title", "Apps", &[])),

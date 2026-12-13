@@ -359,37 +359,37 @@ pub async fn soft_delete_oauth_client_config(
 
 // ---- Batch 3: accounts_extra.rs, providers_extra.rs, saml.rs ----
 
+/// User.course_creating_{student,teacher}_enrollment_accounts. The
+/// controller concatenates the student accounts before the teacher ones.
 pub async fn enrolled_course_accounts_for_creation(
     pool: &PgPool,
     user_id: i64,
-) -> Result<Vec<(i64, String)>, sqlx::Error> {
+) -> Result<Vec<(i64, i64, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT DISTINCT c.account_id, e.type
-         FROM enrollments e
-         JOIN courses c ON c.id = e.course_id
-         WHERE e.user_id = $1
-           AND e.workflow_state = 'active'
-           AND e.type IN ('StudentEnrollment', 'TeacherEnrollment')
-           AND c.workflow_state <> 'deleted'",
+        "SELECT DISTINCT c.account_id, e.root_account_id, e.type IN ('TeacherEnrollment','DesignerEnrollment') AS teacher
+         FROM enrollments e JOIN courses c ON c.id = e.course_id
+         JOIN accounts r ON r.id = e.root_account_id
+         WHERE e.user_id = $1 AND e.workflow_state = 'active'
+           AND ((e.type IN ('StudentEnrollment','ObserverEnrollment') AND r.settings LIKE '%students_can_create_courses: true%')
+             OR (e.type IN ('TeacherEnrollment','DesignerEnrollment') AND r.settings LIKE '%teachers_can_create_courses: true%'))
+         ORDER BY teacher, c.account_id",
     )
     .bind(user_id)
     .fetch_all(pool)
     .await
 }
 
-pub async fn root_settings_for_account_ids(
-    pool: &PgPool,
-    account_ids: &[i64],
-) -> Result<Vec<Option<String>>, sqlx::Error> {
+pub async fn self_creation_roots_without_enrollments(
+    pool: &PgPool, user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT DISTINCT r.settings
-         FROM accounts a
-         JOIN accounts r ON r.id = COALESCE(a.root_account_id, a.id)
-         WHERE a.id = ANY($1)",
+        "SELECT a.id FROM users u JOIN accounts a ON a.id = ANY(u.root_account_ids)
+          WHERE u.id = $1 AND a.settings LIKE '%no_enrollments_can_create_courses: true%'
+            AND NOT EXISTS (SELECT 1 FROM enrollments e WHERE e.user_id = u.id
+                             AND e.root_account_id = a.id AND e.workflow_state = 'active')
+          ORDER BY a.id",
     )
-    .bind(account_ids)
-    .fetch_all(pool)
-    .await
+    .bind(user_id).fetch_all(pool).await
 }
 
 pub async fn course_account_id_by_uuid(

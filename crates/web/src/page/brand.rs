@@ -85,7 +85,6 @@ pub(crate) async fn resolve(
     // active_brand_config selects BrandConfig.k12_config even for a
     // blank theme-editor preview. LoadInitialData installs this theme.
     if theme.active.is_none() && k12 {
-        const MD5_OF_K12_CONFIG: &str = "a1f113321fa024e7a14cb0948597a2a4";
         theme = load(pool, Some(MD5_OF_K12_CONFIG.to_string())).await?;
         if theme.active.is_none() {
             return Err(Fallback::NOT_FOUND);
@@ -100,6 +99,13 @@ pub(crate) async fn resolve(
         theme.active = None;
     }
     Ok(theme)
+}
+
+const MD5_OF_K12_CONFIG: &str = "a1f113321fa024e7a14cb0948597a2a4";
+
+/// `BrandConfig.k12_config`, which uses `find`: a missing row is a 404.
+pub(crate) async fn k12(pool: &canvas_db::PgPool) -> Result<ActiveBrand, Fallback> {
+    load(pool, Some(MD5_OF_K12_CONFIG.to_string())).await?.active.ok_or(Fallback::NOT_FOUND)
 }
 
 async fn load(pool: &canvas_db::PgPool, mut md5: Option<String>) -> Result<Theme, Fallback> {

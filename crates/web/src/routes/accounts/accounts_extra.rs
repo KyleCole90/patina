@@ -98,9 +98,8 @@ pub async fn acceptable_use_policy_web(State(app): State<AppState>, req: Request
     page::serve(app, req, acceptable_use_policy_html).await
 }
 
-async fn acceptable_use_policy_html(req: Req) -> Result<Response, Fallback> {
-    let pool = req.ctx.app.db.default_pool();
-    let root_id = req.ctx.domain_root_account.id;
+async fn root_terms(ctx: &crate::ctx::Ctx, root_id: i64) -> Result<Option<adb::TosRow>, Fallback> {
+    let pool = ctx.app.db.default_pool();
     let mut tos = adb::find_terms_of_service(pool, root_id).await?;
     if tos.is_none() && root_id != 0 {
         let terms_req = canvas_db::settings::get(pool, "terms_required")
@@ -116,10 +115,17 @@ async fn acceptable_use_policy_html(req: Req) -> Result<Response, Fallback> {
             .unwrap_or(true);
         let passive = !(terms_req == "true" && acct_terms_req);
         // write-safety: ON CONFLICT DO NOTHING; Rails' rerun finds it
-        adb::create_default_terms_of_service(pool, root_id, passive, req.ctx.clock.now_naive())
+        adb::create_default_terms_of_service(pool, root_id, passive, ctx.clock.now_naive())
             .await?;
         tos = adb::find_terms_of_service(pool, root_id).await?;
     }
+    Ok(tos)
+}
+
+async fn acceptable_use_policy_html(req: Req) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let root_id = req.ctx.domain_root_account.id;
+    let tos = root_terms(&req.ctx, root_id).await?;
     if !req.ctx.app.test_mode
         && let Some(ref row) = tos
         && let Some(kind) = row.terms_type.strip_prefix("built_in:")
@@ -208,10 +214,13 @@ async fn course_creation_accounts_action(call: Call, lang: Option<String>) -> Ou
                     .collect()
             })
             .await?;
-        for aid in granted {
+        // `accounts.pluck(:id)` first, then every sub-account list
+        for &aid in &granted {
             if seen.insert(aid) {
                 ids.push(aid);
             }
+        }
+        for aid in granted {
             for sub in adb::all_sub_accounts_recursive_ids(pool, aid).await? {
                 if seen.insert(sub) {
                     ids.push(sub);
@@ -220,51 +229,42 @@ async fn course_creation_accounts_action(call: Call, lang: Option<String>) -> Ou
         }
     }
 
-    // Check enrollment-based course creation accounts (student/teacher enrollments)
-    let enrolled_accounts =
-        canvas_db::auth_admin_rows::enrolled_course_accounts_for_creation(pool, me).await?;
-    if !enrolled_accounts.is_empty() {
-        // Check if any enrolled root account allows student/teacher course creation
-        let enr_acct_ids: Vec<i64> = enrolled_accounts.iter().map(|(a, _)| *a).collect();
-        let root_settings =
-            canvas_db::auth_admin_rows::root_settings_for_account_ids(pool, &enr_acct_ids).await?;
-        let any_self_create = root_settings.iter().any(|raw| {
-            let s = canvas_policy::facts::Settings::parse(raw.as_deref());
-            s.truthy("teachers_can_create_courses")
-                || s.truthy("students_can_create_courses")
-                || s.truthy("enable_elementary_theming")
-        });
-        if any_self_create {
-            return Err(Fallback("course_creation_accounts enrollment self-create"));
-        }
-        // Still check `manage_courses_admin` / `create_courses` on enrolled accounts
-        let scope = GroupScope {
-            users: vec![UserId(me)],
-            accounts: enr_acct_ids.iter().copied().map(AccountId).collect(),
-            ..Default::default()
-        };
-        let mut perm = Perm::load(&call, &scope).await?;
-        let extra: Vec<i64> = perm
-            .ask(|p| {
-                enr_acct_ids
-                    .iter()
-                    .copied()
-                    .filter(|&aid| {
-                        let a = p.account(AccountId(aid));
-                        p.grants(a, Some(UserId(me)), "manage_courses_admin")
-                            || p.grants(a, Some(UserId(me)), "create_courses")
-                    })
-                    .collect()
-            })
-            .await?;
-        for aid in extra {
-            if seen.insert(aid) {
-                ids.push(aid);
+    let enrolled = canvas_db::auth_admin_rows::enrolled_course_accounts_for_creation(pool, me).await?;
+    let without = canvas_db::auth_admin_rows::self_creation_roots_without_enrollments(pool, me).await?;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: enrolled.iter().flat_map(|&(a, r, _)| [AccountId(a), AccountId(r)]).collect(),
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let include_here: Vec<bool> = perm.ask(|p| {
+        enrolled.iter().map(|&(id, root, teacher)| {
+            let setting = if teacher { "teachers_can_create_courses_anywhere" } else { "students_can_create_courses_anywhere" };
+            let account = p.account(AccountId(id));
+            p.account(AccountId(root)).settings.not_false(setting)
+                || p.active_k5_enrollments(UserId(me))
+                || p.grants(account, Some(UserId(me)), "manage_courses_admin")
+                || p.grants(account, Some(UserId(me)), "create_courses")
+        }).collect()
+    }).await?;
+    let site = crate::site_admin::id(&call.ctx).await?;
+    let enhanced = perm.feature_enabled_account(site, "enhanced_course_creation_account_fetching").await?;
+    let mut roots = HashSet::new();
+    for ((account, root, _), here) in enrolled.into_iter().zip(include_here)
+        .chain(without.into_iter().map(|root| ((root, root, false), false)))
+    {
+        if roots.insert(root) {
+            let row = adb::find_account(pool, root).await?.ok_or(Fallback::NOT_FOUND)?;
+            let manual = accounts_api::manual_course_account(&call, &row).await.map_err(Fallback::after_write)?;
+            if seen.insert(manual.id) {
+                ids.push(manual.id);
             }
+        }
+        if here && seen.insert(account) {
+            ids.push(account);
         }
     }
 
-    ids.sort_unstable();
     let Some(page) = Page::from_params(&call.params, ids.len()) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
@@ -273,7 +273,12 @@ async fn course_creation_accounts_action(call: Call, lang: Option<String>) -> Ou
         &format!("{}/api/v1/course_creation_accounts", call.origin),
         &call.params,
     );
-    let body = accounts_api::render_accounts_list(&call, slice, &[], false).await?;
+    let mut body = accounts_api::render_accounts_list(&call, slice, &[], false).await.map_err(Fallback::after_write)?;
+    if enhanced {
+        for (value, id) in body.iter_mut().zip(slice) {
+            value["adminable"] = json!(adminable.contains(id));
+        }
+    }
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
 
@@ -509,12 +514,9 @@ async fn terms_of_service_action(call: Call, raw_account: String, lang: Option<S
     };
     let pool = call.ctx.app.db.default_pool();
     let root_id = account.resolved_root_account_id();
-    let Some(tos) = adb::find_terms_of_service(pool, root_id).await? else {
-        return Err(Fallback("terms_of_service missing row"));
-    };
-    let Some(tos_full) = adb::find_terms_of_service_full(pool, root_id).await? else {
-        return Err(Fallback("terms_of_service missing full row"));
-    };
+    let tos = adb::find_terms_of_service(pool, root_id).await?.ok_or_else(|| Fallback::nil_method("attributes"))?;
+    let tos_full = adb::find_terms_of_service_full(pool, root_id).await?
+        .ok_or_else(|| Fallback::nil_method("attributes"))?;
 
     // `account.self_registration_type` = `canvas_authentication_provider.try(:self_registration)`
     let canvas_ap = canvas_db::auth_admin_rows::canvas_auth_self_registration(pool, account.id).await?;
@@ -799,8 +801,9 @@ pub async fn turnitin_confirmation(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let xhr = page::error_pages::is_xhr(req.headers());
     api::serve(app, req, move |call| {
-        turnitin_confirmation_action(call, account_id, lang)
+        turnitin_confirmation_action(call, account_id, lang, xhr)
     })
     .await
 }
@@ -809,10 +812,11 @@ async fn turnitin_confirmation_action(
     call: Call,
     raw_account: String,
     lang: Option<String>,
+    xhr: bool,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
+    if call.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let account = match resolve_account(&call, &raw_account).await? {
         Ok(a) => a,
@@ -834,25 +838,51 @@ async fn turnitin_confirmation_action(
             )
         })
         .await?;
+    crate::after_write::note_error_at(page::error_pages::ErrorAt::new("Account", account.id, None));
     if !allowed {
-        return Ok(unauthorized(&call));
+        return Err(Fallback::UNAUTHORIZED);
     }
 
-    let host_raw = call.params.get("turnitin_host").unwrap_or("").trim();
-    if host_raw.is_empty()
-        || !matches!(
-            host_raw.to_ascii_lowercase().as_str(),
-            "api.turnitin.com"
-                | "api.turnitinuk.com"
-                | "sandbox.turnitin.com"
-                | "www.turnitin.com"
-                | "www.turnitinuk.com"
-        )
-    {
-        return Ok(call.json(json!({ "success": false })));
+    let host = match call.params.get("turnitin_host").filter(|v| !v.trim().is_empty()) {
+        Some(raw) => crate::ruby_uri::validated_host(raw).ok_or_else(|| crate::ruby_uri::invalid_host_error(raw))?,
+        None => "api.turnitin.com".to_owned(),
+    };
+    let success = match (call.params.get("turnitin_account_id"), call.params.get("turnitin_shared_secret")) {
+        (Some(id), Some(secret)) => {
+            let path = test_settings_path(id, secret, call.ctx.clock.now_naive());
+            crate::canvas_http::verified_get(&host, &path).await.is_ok_and(|body| turnitin_success(&body))
+        }
+        _ => false,
+    };
+    Ok(crate::routes::auth::login_redirect::cache_buster(xhr, call.json(json!({ "success": success }))))
+}
+
+/// Turnitin::Client#testSettings sends createTeacher for the test user.
+/// The digest covers unescaped values in Turnitin's fixed key order.
+fn test_settings_path(account: &str, secret: &str, now: chrono::NaiveDateTime) -> String {
+    let gmtime = now.format("%Y%m%d%H%M").to_string();
+    let time = &gmtime[..11];
+    let uid = format!("{account}_admin_test");
+    let email = "admin_test@null.instructure.example.com";
+    let signed = format!("{account}1021{time}{email}Admin{uid}Test2{secret}");
+    let digest = crate::file_store::md5_hex(signed.as_bytes());
+    let mut path = String::from("/api.asp?");
+    for (key, value) in [
+        ("utp", "2"), ("gmtime", time), ("fid", "1"), ("fcmd", "2"), ("encrypt", "0"),
+        ("aid", account), ("src", "15"), ("dis", "1"), ("uid", &uid), ("uem", email),
+        ("ufn", "Admin"), ("uln", "Test"), ("md5", &digest),
+    ] {
+        path.push_str(&format!("&{key}={}", api::params::cgi_escape(value)));
     }
-    // Live Turnitin API calls stay on Rails
-    Err(Fallback("turnitin_confirmation live request"))
+    path
+}
+
+fn turnitin_success(body: &[u8]) -> bool {
+    let Ok(xml) = std::str::from_utf8(body) else { return false; };
+    let Ok(document) = roxmltree::Document::parse(xml) else { return false; };
+    let root = document.root_element();
+    root.has_tag_name("returndata") && root.children().find(|node| node.has_tag_name("rcode"))
+        .and_then(|node| node.text()).is_some_and(|s| (1..=99).contains(&api::paginate::ruby_to_i(s)))
 }
 
 // ============================================================================
@@ -976,7 +1006,7 @@ async fn statistics_graph_action(
         .await?;
     if !allowed {
         return Ok(if is_csv {
-            plain_401("Unauthorized")
+            crate::routes::auth::login_redirect::cache_buster(false, plain_401("Unauthorized"))
         } else {
             unauthorized(&call)
         });
@@ -997,7 +1027,7 @@ async fn statistics_graph_action(
 
     if is_csv {
         let Some(rows) = items else {
-            return Err(Fallback("statistics_graph csv with nil snapshot"));
+            return Err(Fallback::nil_method("each"));
         };
         let mut out = String::from("Timestamp,Value\n");
         for (ts, val) in rows {
@@ -1057,6 +1087,58 @@ pub async fn confirm_delete_user(
     .await
 }
 
+pub(super) async fn can_remove_user(
+    ctx: &crate::ctx::Ctx,
+    site_admin: i64,
+    account_id: i64,
+    me: i64,
+    target_uid: i64,
+    pseudonyms: &[edb::RemovePseudonym],
+) -> Result<bool, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    // User#allows_user_to_remove_from_account? checks the first visible
+    // pseudonym by position/id, or builds an unsaved one for this account.
+    let check = pseudonyms.first();
+    let login_account = check.map_or(account_id, |ps| ps.account_id);
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(target_uid)],
+        accounts: vec![
+            AccountId(login_account),
+            AccountId(site_admin),
+            AccountId(ctx.domain_root_account.id),
+        ],
+        ..Default::default()
+    };
+    let facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
+    let mut flags = crate::policy_flags::PolicyFlags::new(&ctx.app.flags);
+    let flag_env = FlagEnv {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let now = ctx.clock.now_naive();
+    let (update, manage_sis) = flags
+        .settle(&flag_env, |features| {
+            let p = canvas_policy::Policy::new(&facts, features, now);
+            let a = p.account(AccountId(login_account));
+            let logins = p.grants(a, Some(UserId(me)), "manage_user_logins");
+            let subset =
+                p.has_subset_of_account_permissions(UserId(target_uid), Some(UserId(me)), AccountId(login_account));
+            let read = p
+                .facts
+                .users
+                .get(&UserId(target_uid))
+                .is_some_and(|u| p.grants(u, Some(UserId(me)), "read"));
+            let upd = logins && subset && read;
+            (upd, upd && p.grants(a, Some(UserId(me)), "manage_sis"))
+        })
+        .await?;
+    let delete = if check.is_some_and(|ps| ps.sis_user_id.is_some()) { manage_sis } else { update };
+    Ok(delete && (manage_sis || !edb::has_active_sis_pseudonym(pool, account_id, me).await?))
+}
+
 async fn confirm_delete_user_page(
     req: Req,
     account_raw: String, headers: axum::http::HeaderMap,
@@ -1069,97 +1151,51 @@ async fn confirm_delete_user_page(
     };
     let account_id = acct.id;
     let pool = req.ctx.app.db.default_pool();
-    if !acct.is_root() {
-        let mut res = page::render(
-            &req,
-            &shell,
-            HtmlPage {
-                title: Some("Page Not Found".into()),
-                js_bundles: vec!["not_found_index"],
-                css_bundles: vec!["not_found_index"],
-                content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>\n".into(),
-                ..HtmlPage::default()
-            },
-        )
-        .await?;
-        *res.status_mut() = StatusCode::NOT_FOUND;
-        return Ok(res);
-    }
-
+    let ctx = AccountShell::load(&req, &shell, account_id, &[]).await?;
     let me = shell.user.id;
-    let target_uid = crate::api::find::user_id(pool, req.ctx.domain_root_account.id, Some(me), &user_raw)
-        .await?
-        .ok_or(Fallback("confirm_delete_user user not found"))?;
-    let Some(user) = canvas_db::users::profile(pool, target_uid).await? else {
-        return Err(Fallback("confirm_delete_user user not found"));
+    let target = if acct.is_root() {
+        crate::api::find::user_id(pool, req.ctx.domain_root_account.id, Some(me), &user_raw).await?
+    } else {
+        None
+    };
+    let user = match target {
+        Some(uid) => canvas_db::users::profile(pool, uid).await?,
+        None => None,
+    };
+    let (Some(target_uid), Some(user)) = (target, user) else {
+        return page::error_pages::not_found_in_context(&req, &shell, &headers, ctx.page(HtmlPage::default())).await;
     };
     if !edb::user_associated_with_account(pool, account_id, target_uid).await? {
         return Ok(redirect::found(&format!("{}/accounts/{account_id}", req.base_url())));
     }
 
     let pseudonyms = edb::active_pseudonyms_for_user(pool, target_uid).await?;
-    if pseudonyms.iter().any(|p| p.account_id != account_id) {
-        return Err(Fallback("confirm_delete_user multi-account pseudonyms"));
-    }
-    let Some(check) = pseudonyms.first() else {
-        return Err(Fallback("confirm_delete_user no pseudonym"));
-    };
-    let scope = GroupScope {
-        users: vec![UserId(me), UserId(target_uid)],
-        accounts: vec![
-            AccountId(account_id),
-            AccountId(shell.site_admin),
-            AccountId(shell.root.id),
-        ],
-        ..Default::default()
-    };
-    let facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
-    let mut flags = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags);
-    let flag_env = FlagEnv {
-        pool,
-        registry: &req.ctx.app.flags,
-        site_admin_id: Some(shell.site_admin),
-        domain_root_account_id: Some(shell.root.id),
-        local: req.ctx.app.test_mode,
-    };
-    let now = req.ctx.clock.now_naive();
-    let (update, manage_sis) = flags
-        .settle(&flag_env, |features| {
-            let p = canvas_policy::Policy::new(&facts, features, now);
-            let a = p.account(AccountId(account_id));
-            let logins = p.grants(a, Some(UserId(me)), "manage_user_logins");
-            let subset =
-                p.has_subset_of_account_permissions(UserId(target_uid), Some(UserId(me)), AccountId(account_id));
-            let read = p
-                .facts
-                .users
-                .get(&UserId(target_uid))
-                .is_some_and(|u| p.grants(u, Some(UserId(me)), "read"));
-            let upd = logins && subset && read;
-            (upd, upd && p.grants(a, Some(UserId(me)), "manage_sis"))
-        })
-        .await?;
-    let delete = if check.sis_user_id.is_some() { manage_sis } else { update };
-    let allowed = delete && (manage_sis || !edb::has_active_sis_pseudonym(pool, account_id, me).await?);
+    let allowed = can_remove_user(&req.ctx, shell.site_admin, account_id, me, target_uid, &pseudonyms).await?;
     if !allowed {
-        return render_unauthorized_html(&req, &shell, AccountShell::load(&req, &shell, account_id, &[]).await?).await;
+        // nothing called `js_env` before the 401
+        let wrap = Box::new(move |p: HtmlPage| HtmlPage { js_env_from_view: true, ..ctx.page(p) });
+        return crate::routes::groups_collab::pages::render_unauthorized_page(&req, &shell, &headers, wrap, None, None, false)
+            .await;
     }
-
-    let ctx = AccountShell::load(&req, &shell, account_id, &[]).await?;
     let acct_name = html_esc(acct.name.as_deref().unwrap_or(""));
     let user_name = html_esc(user.name.as_deref().unwrap_or(""));
-    let mut csrf_pad = [0u8; canvas_core::csrf::TOKEN_LEN];
-    let _ = getrandom::fill(&mut csrf_pad);
-    let csrf = html_esc(&canvas_core::csrf::mask(&req.ctx.csrf.token, csrf_pad));
+    // `form_for` emits a token only while forgery protection is on
+    let csrf_input = if req.ctx.csrf.protect {
+        let token = crate::session::masked_csrf_token(&req.ctx.csrf.token);
+        format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, html_esc(&token))
+    } else {
+        String::new()
+    };
     let action_url = format!("{}/accounts/{account_id}/users/{target_uid}", req.base_url());
     let cancel_url = format!("{}/accounts/{account_id}", req.base_url());
     let content = format!(
         "<h2>Confirm Delete {user_name} from {acct_name}</h2>\n\n\
          <form action=\"{action_url}\" accept-charset=\"UTF-8\" method=\"post\">\
+         <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\
          <input type=\"hidden\" name=\"_method\" value=\"delete\" autocomplete=\"off\" />\
-         <input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf}\" autocomplete=\"off\" />\n\
+         {csrf_input}\n\
            Are you sure you want to delete this user from the account {acct_name}?\n\
-           This will remove the user's data (including grades) from all\n\
+           This will remove the user&#39;s data (including grades) from all\n\
            courses and groups.  This process cannot be undone.\n\n\
            <div class=\"form-actions\">\n\
              <a href=\"{cancel_url}\" class=\"btn\">Cancel</a>\n\
@@ -1169,6 +1205,7 @@ async fn confirm_delete_user_page(
     );
     let page = ctx.page(HtmlPage {
         title: Some("Confirm Delete".into()),
+        js_env_from_view: true,
         crumbs: vec![Crumb::text("Confirm Delete")],
         content,
         ..HtmlPage::default()
@@ -1487,6 +1524,23 @@ async fn restore_user_action(
         &[],
     )
     .await.map_err(Fallback::after_write)?
-    .ok_or_else(|| Fallback::after_write(Fallback("restore_user missing user json")))?;
+    .ok_or_else(|| Fallback::after_write(canvas_db::Error::RowNotFound))?;
     Ok(call.json(val))
+}
+
+#[cfg(test)]
+mod turnitin_table_tests {
+    use super::*;
+
+    #[test]
+    fn signed_teacher_test_request() {
+        // Turnitin::Client#request_md5 with the gmtime field fixed.
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap().and_hms_opt(7, 31, 0).unwrap();
+        let path = test_settings_path("123", "fixture", now);
+        assert!(path.ends_with("&md5=4122f9c1f026aeb9d16281176ef27f57"));
+        assert!(!path.contains("fixture"));
+        assert!(turnitin_success(b"<returndata><rcode>1</rcode></returndata>"));
+        assert!(!turnitin_success(b"<returndata><rcode>100</rcode></returndata>"));
+        assert!(!turnitin_success(b"<other><rcode>1</rcode></other>"));
+    }
 }

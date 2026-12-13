@@ -211,7 +211,7 @@ async fn user_index_inner(
     } else {
         let domain_root = adb::find_account(pool, call.ctx.domain_root_account.id)
             .await?
-            .ok_or(Fallback("missing domain root account"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let list =
             notifications_for_user_and_account(&call.ctx, me, &domain_root, include_near_past).await?;
         (list, false)
@@ -265,7 +265,7 @@ async fn show_inner(
     let pool = call.ctx.app.db.default_pool();
     let domain_root = adb::find_account(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("missing domain root account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let notifications = notifications_for_user_and_account(&call.ctx, me, &domain_root, false).await?;
 
     let Some(target) = edb::find_active_notification(pool, nid).await? else {
@@ -357,7 +357,7 @@ async fn create_inner(
         .and_then(Param::text)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let months_in_display_cycle = parse_opt_i32(an_map.get("months_in_display_cycle"))?;
+    let months_in_display_cycle = an_map.get("months_in_display_cycle").and_then(api::raised::ar_integer);
     let domain_specific = param_to_bool(an_map.get("domain_specific"))?;
     let send_message = param_to_bool(an_map.get("send_message"))?;
 
@@ -391,12 +391,6 @@ async fn create_inner(
     let end_at = end_at.unwrap();
 
     let pool = call.ctx.app.db.default_pool();
-    if start_at <= now
-        && edb::has_observer_alert_thresholds_for_announcement(pool, account.id).await?
-    {
-        return Err(Fallback("account_notification observer alerts"));
-    }
-
     let role_ids =
         resolve_notification_roles(pool, &account, call.params.value("account_notification_roles"))
             .await?;
@@ -411,7 +405,7 @@ async fn create_inner(
             start_at,
             end_at,
             required_account_service,
-            months_in_display_cycle,
+            months_in_display_cycle: months_in_display_cycle.and_then(|m| i32::try_from(m).ok()),
             domain_specific,
             send_message,
         },
@@ -537,8 +531,9 @@ async fn update_inner(
         None => existing.required_account_service.clone(),
     };
     let months_in_display_cycle = match an_map.get("months_in_display_cycle") {
-        Some(p) => parse_opt_i32(Some(p))?,
-        None => existing.months_in_display_cycle,
+        Some(Param::List(_) | Param::Hash(_)) => existing.months_in_display_cycle.map(i128::from),
+        Some(p) => api::raised::ar_integer(p),
+        None => existing.months_in_display_cycle.map(i128::from),
     };
     let domain_specific = match an_map.get("domain_specific") {
         Some(p) => param_to_bool(Some(p))?,
@@ -583,12 +578,6 @@ async fn update_inner(
     let start_at = start_at.unwrap();
     let end_at = end_at.unwrap();
 
-    if start_at <= now
-        && edb::has_observer_alert_thresholds_for_announcement(pool, account.id).await?
-    {
-        return Err(Fallback("account_notification observer alerts"));
-    }
-
     let existing_roles = edb::load_notification_roles(pool, &[existing.id]).await?;
     let existing_rids: Vec<Option<i64>> = existing_roles.iter().map(|r| r.role_id).collect();
     let requested_rids =
@@ -622,7 +611,7 @@ async fn update_inner(
             start_at,
             end_at,
             required_account_service,
-            months_in_display_cycle,
+            months_in_display_cycle: months_in_display_cycle.and_then(|m| i32::try_from(m).ok()),
             domain_specific,
             send_message,
             messages_sent_at,
@@ -897,7 +886,7 @@ async fn enqueue_notification_jobs(
     } else {
         default_shard * 10_000_000_000_000 + notif_id
     };
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db acquire"))?;
+    let mut conn = pool.acquire().await.map_err(api::raised::db_err)?;
     if need_alert_job {
         let pm = PerformableMethod::on_record("AccountNotification", notif_id, "create_alert")
             .sender(rjob::Sender::SelfObject);
@@ -958,24 +947,6 @@ fn parse_datetime_opt(zone: &CalTz, raw: Option<&str>, now: NaiveDateTime) -> Op
     raw.and_then(|s| crate::time_parse::ar_cast(zone, s, now))
 }
 
-fn parse_opt_i32(p: Option<&Param>) -> Result<Option<i32>, Fallback> {
-    let Some(p) = p else {
-        return Ok(None);
-    };
-    if matches!(p, Param::Null) {
-        return Ok(None);
-    }
-    let Some(t) = p.text().map(str::trim) else {
-        return Err(Fallback("non-scalar months_in_display_cycle"));
-    };
-    if t.is_empty() {
-        return Ok(None);
-    }
-    t.parse::<i32>()
-        .map(Some)
-        .map_err(|_| Fallback("non-integer months_in_display_cycle"))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn validate_notification(
     subject: &str,
@@ -983,7 +954,7 @@ fn validate_notification(
     start_at: Option<NaiveDateTime>,
     end_at: Option<NaiveDateTime>,
     required_service: Option<&str>,
-    months: Option<i32>,
+    months: Option<i128>,
     send_message: bool,
     is_site_admin: bool,
     errors: &mut Map<String, Value>,
@@ -1037,6 +1008,7 @@ fn validate_notification(
             add("required_account_service", "inclusion", "is not included in the list");
         }
     }
+    // Inclusion is checked before Active Record serializes the integer.
     if let Some(m) = months {
         if !(1..=48).contains(&m) {
             add("months_in_display_cycle", "inclusion", "is not included in the list");
@@ -1528,7 +1500,10 @@ async fn save_closed_notification_ids(
         Some(s) if !s.trim().is_empty() => match crate::api::raised::yaml(&s)? {
             YVal::Hash(h) | YVal::HashWithIndifferentAccess(h) => h,
             YVal::Nil => Vec::new(),
-            _ => return Err(Fallback("unparseable user preferences yaml")),
+            YVal::Array(_) | YVal::Str(_) => return Err(Fallback::raised("TypeError",
+                "no implicit conversion of Symbol into Integer".into())),
+            other => return Err(Fallback::raised("NoMethodError",
+                format!("undefined method '[]=' for {}", api::raised::yaml_key(&other)?))),
         },
         _ => Vec::new(),
     };

@@ -716,6 +716,41 @@ pub async fn destroy_sub_account(
 // `accounts#courses_api` query builder
 // ============================================================================
 
+/// Source class and destination association from CopiedAssets.
+#[derive(Clone, Copy, Debug)]
+pub enum CopiedAsset {
+    Page,
+    Assignment,
+    Tool,
+    File,
+    ModuleItem,
+}
+
+impl CopiedAsset {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Page => "wiki_pages",
+            Self::Assignment => "assignments",
+            Self::Tool => "context_external_tools",
+            Self::File => "attachments",
+            Self::ModuleItem => "content_tags",
+        }
+    }
+
+    pub async fn exists(self, pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM public.{} WHERE id = $1)", self.table()))
+            .bind(id).fetch_one(pool).await
+    }
+}
+
+pub async fn course_passback_status(
+    pool: &PgPool, course_id: i64,
+) -> Result<Option<crate::enrollments_store::PassbackStatusRow>, sqlx::Error> {
+    sqlx::query_as("SELECT id, course_id, course_section_id, status, message, grades_posted_at
+                    FROM public.sis_post_grades_statuses WHERE course_id = $1 ORDER BY id DESC LIMIT 1")
+        .bind(course_id).fetch_optional(pool).await
+}
+
 #[derive(Clone, Debug)]
 pub struct CoursesApiFilter {
     pub account_id: i64,
@@ -740,6 +775,7 @@ pub struct CoursesApiFilter {
     pub search_by_teacher: bool,
     pub search_can_read_sis: bool,
     pub search_id: Option<i64>,
+    pub copied_asset: Option<(CopiedAsset, String)>,
     pub sort: Option<String>,
     pub order_desc: Option<bool>,
     pub now: NaiveDateTime,
@@ -747,6 +783,14 @@ pub struct CoursesApiFilter {
 
 fn push_courses_from_and_where(qb: &mut QueryBuilder<'_, sqlx::Postgres>, f: &CoursesApiFilter) {
     qb.push(" FROM public.courses");
+    if let Some((kind, key)) = &f.copied_asset {
+        qb.push(" INNER JOIN public.").push(kind.table())
+            .push(" AS copied ON copied.context_id = public.courses.id AND copied.context_type = 'Course' AND copied.migration_id = ")
+            .push_bind(key.clone());
+        if matches!(kind, CopiedAsset::ModuleItem) {
+            qb.push(" AND copied.tag_type = 'context_module'");
+        }
+    }
     if f.completed.is_some() || f.starts_before.is_some() || f.ends_after.is_some() {
         qb.push(" INNER JOIN public.enrollment_terms ON public.enrollment_terms.id = public.courses.enrollment_term_id");
     }
@@ -958,6 +1002,21 @@ pub async fn query_account_courses(
     push_courses_from_and_where(&mut qb, f);
 
     let order_expr = match f.sort.as_deref() {
+        Some("a11y_active_issue_count") => {
+            "(SELECT CASE acs.workflow_state WHEN 'active' THEN 1 WHEN 'in_progress' THEN 2
+               WHEN 'queued' THEN 3 WHEN 'failed' THEN 4 ELSE 5 END
+               FROM public.accessibility_course_statistics acs
+               WHERE acs.course_id = public.courses.id AND acs.workflow_state <> 'deleted' LIMIT 1),
+             (SELECT COALESCE(acs.active_issue_count, 0) FROM public.accessibility_course_statistics acs
+               WHERE acs.course_id = public.courses.id AND acs.workflow_state = 'active' LIMIT 1)"
+        }
+        Some("a11y_resolved_issue_count") => {
+            "(SELECT CASE WHEN acs.resolved_issue_count IS NULL THEN 1 ELSE 0 END
+               FROM public.accessibility_course_statistics acs
+               WHERE acs.course_id = public.courses.id AND acs.workflow_state <> 'deleted' LIMIT 1),
+             (SELECT COALESCE(acs.resolved_issue_count, 0) FROM public.accessibility_course_statistics acs
+               WHERE acs.course_id = public.courses.id AND acs.workflow_state <> 'deleted' LIMIT 1)"
+        }
         Some("course_status") => {
             "(CASE WHEN public.courses.workflow_state = 'available' THEN 1 WHEN public.courses.workflow_state = 'completed' THEN 2 ELSE 0 END)"
         }

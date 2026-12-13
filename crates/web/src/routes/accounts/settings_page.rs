@@ -293,6 +293,9 @@ fn render_inheritable_rows(
     let val_name = format!("account[settings][{key}][value]");
     let val_id = format!("account_settings_{key}_value");
     let _ = write!(out, "<tr{cls}>\n  <td colspan=\"2\">");
+    if !include_lock {
+        out.push('\n');
+    }
     render_checkbox(out, &val_name, &val_id, st.value, disabled, "");
     let _ = write!(
         out,
@@ -319,7 +322,7 @@ fn render_inheritable_rows(
             st.locked
         };
         let lock_disabled = rqd_mode && !st.value;
-        let _ = write!(out, "<tr{cls}>\n  <td colspan=\"2\" class=\"sub_checkbox\">");
+        let _ = writeln!(out, "<tr{cls}>\n  <td colspan=\"2\" class=\"sub_checkbox\">");
         render_checkbox(out, &lock_name, &lock_id, lock_checked, lock_disabled, "");
         let _ = write!(
             out,
@@ -366,7 +369,7 @@ fn role_label(r: &rdb::RoleRow) -> String {
 /// `will_paginate(@announcements, params: {anchor: "tab-announcements"})`
 /// with `WillPaginateHelper::AccessibleLinkRenderer` (inner window 4,
 /// outer window 1); empty for a single page.
-fn announcements_will_paginate(account_raw: &str, current: i64, total: i64) -> String {
+fn announcements_will_paginate(account_raw: &str, current: i64, total: i64, query: &str) -> String {
     if total <= 1 {
         return String::new();
     }
@@ -398,7 +401,10 @@ fn announcements_will_paginate(account_raw: &str, current: i64, total: i64) -> S
     // `url_for` keeps the route defaults `context_id` and `context_type`
     let raw = html_escape(account_raw);
     let href = |p: i64| {
-        format!("/accounts/{raw}/settings?context_id={raw}&amp;context_type=Account&amp;page={p}#tab-announcements")
+        let mut pairs = vec![format!("context_id={raw}"), "context_type=Account".into(), format!("page={p}")];
+        pairs.extend(query.split('&').filter(|s| !s.is_empty()).map(str::to_owned));
+        pairs.sort_by(|a, b| a.split('=').next().cmp(&b.split('=').next()));
+        format!("/accounts/{raw}/settings?{}#tab-announcements", pairs.join("&amp;"))
     };
     let rel = |p: i64| match (p == current - 1, p == current + 1, p == 1) {
         (true, _, true) => " rel=\"prev start\"",
@@ -437,20 +443,7 @@ fn announcements_will_paginate(account_raw: &str, current: i64, total: i64) -> S
 }
 
 async fn settings_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    // `paginate(page: params[:page], per_page: 10)` on the announcements;
-    // links carry only `page`, so another query param stays with Rails
-    let query = req.fullpath.split_once('?').map_or("", |(_, q)| q);
-    let page_no: i64 = match req.params.get("page").filter(|p| !p.is_empty()) {
-        None => 1,
-        Some(p) => match p.parse::<i64>() {
-            Ok(n) if n >= 1 && p.bytes().all(|b| b.is_ascii_digit()) => n,
-            _ => return Err(Fallback("accounts#settings paginated announcements")),
-        },
-    };
-    // the links' own `context_id`/`context_type` are route defaults, so a
-    // followed link gives the same links back
-    let only_page_query = query.is_empty()
-        || query.split('&').all(|kv| ["page=", "context_id=", "context_type="].iter().any(|k| kv.starts_with(k)));
+    let query = req.params.to_query(&["page", "context_id", "context_type"]);
     let shell = Shell::load_k5_any_services(&req).await?;
     let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
         Ok(id) => id,
@@ -482,30 +475,35 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         "manage_internal_settings",
     ];
     let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, EXTRA_RIGHTS).await?;
+    crate::after_write::note_error_at(crate::page::error_pages::ErrorAt::new("Account", account_id, Some("settings")));
     let pool = req.ctx.app.db.default_pool();
-    // The settings filter initializes the editor before the action's
-    // authorization check. Its configuration survives a 401.
-    let rce = crate::page::rce::RceInputs {
-        pool,
-        test_mode: req.ctx.app.test_mode,
-        domain: &req.host,
-        has_user: true,
-        context: crate::page::rce::RceContext::Account {
-            account_id,
-            can_upload_files: ctx.can("manage_files_add"),
-            can_edit_files: ctx.can("manage_files_edit"),
+    let mut env = Map::new();
+    crate::page::rce::insert_rce_js_env(
+        &mut env,
+        &crate::page::rce::RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &req.host,
+            has_user: true,
+            context: crate::page::rce::RceContext::Account {
+                account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+            },
+            account_chain: None,
         },
-        account_chain: None,
-    };
+    )
+    .await?;
+
     if !ctx.can("read_as_admin") {
-        let mut env = Map::new();
-        crate::page::rce::insert_rce_js_env(&mut env, &rce).await?;
-        return super::pages::render_unauthorized_html_with_env(&req, &shell, ctx, env).await;
+        return crate::routes::groups_collab::pages::render_unauthorized_in_account_env(
+            &req, &shell, &headers, ctx, env, None,
+        ).await;
     }
 
     let chain = adb::account_chain(pool, account_id).await?;
     let Some(account) = chain.first() else {
-        return Err(Fallback("accounts#settings missing account"));
+        return Err(Fallback::NOT_FOUND);
     };
     let _root_account = chain.last().unwrap_or(account);
     let root_id = account.resolved_root_account_id();
@@ -528,12 +526,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     // Rights come from `ExternalIntegrationKey.key_type` registrations, and
     // nothing in this app registers one (only specs, in their own process),
     // so stored keys grant nothing and the fieldset never renders.
-    if extras.has_nav_links {
-        return Err(Fallback("accounts#settings nav_menu_links"));
-    }
-    if ybool(yget(acct_settings, "enable_turnitin"), false) {
-        return Err(Fallback("accounts#settings enable_turnitin"));
-    }
+
 
     // Evaluate feature flags
     let env_flags = Env {
@@ -566,13 +559,6 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         }
     };
 
-    // The New Quizzes separators fieldset reads `settings[:provision]` only
-    // behind this flag (and names `Account::SERVICE_IDS`, which Rails lacks)
-    if !site_admin && yget(root_settings, "provision").is_some_and(|v| !matches!(v, Yaml::Nil))
-        && fe(sa_target.clone(), "new_quizzes_separators").await?
-    {
-        return Err(Fallback("accounts#settings provisioned services"));
-    }
     let ms_sync_ff = is_root && fe(acct_target.clone(), "microsoft_group_enrollments_syncing").await?;
     let csp_ff = fe(root_target.clone(), "javascript_csp").await?;
     let sis_grade_export = crate::page::sis_grade_export_enabled(&req, &shell, None, account_id).await?;
@@ -584,32 +570,6 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     let obs_appt_ff = fe(sa_target.clone(), "observer_appointment_groups").await?;
     let gb_names_ff = fe(sa_target.clone(), "gradebook_show_first_last_names").await?;
     let slack_ff = !site_admin && primary_settings_root && fe(acct_target.clone(), "slack_notifications").await?;
-    // `slack_api_key[0..3]` then a `*` per further character, else "****"
-    let slack_masked = match yget(root_settings, "encrypted_slack_key") {
-        Some(Yaml::Str(secret)) if slack_ff => {
-            let salt = match yget(root_settings, "encrypted_slack_key_salt") {
-                Some(Yaml::Str(s)) => s.as_str(),
-                _ => return Err(Fallback("accounts#settings encrypted_slack_key")),
-            };
-            let key = canvas_core::security::decrypt_password(
-                secret,
-                salt,
-                "instructure_slack_encrypted_key",
-                &req.ctx.app.encryption_keys,
-            )
-            .ok_or(Fallback("accounts#settings encrypted_slack_key"))?;
-            let chars: Vec<char> = key.chars().collect();
-            if chars.len() > 4 {
-                let shown: String = chars[..4].iter().collect();
-                html_escape(&format!("{shown}{}", "*".repeat(chars.len() - 4)))
-            } else {
-                "****".to_string()
-            }
-        }
-        None | Some(Yaml::Nil) => "****".to_string(),
-        Some(_) if !slack_ff => "****".to_string(),
-        Some(_) => return Err(Fallback("accounts#settings encrypted_slack_key")),
-    };
     let gdocs_ff = !site_admin && primary_settings_root
         && fe(acct_target.clone(), "google_docs_domain_restriction").await?;
     let limited_access_ff = fe(root_target.clone(), "allow_limited_access_for_students").await?;
@@ -647,13 +607,19 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         .map_err(crate::routes::courses::flag_error)?;
     // `sa_manage` controls the Impact settings fieldset rendered below.
 
-    // Load announcements (if > 10, fall back for will_paginate)
+    let page_no = match req.params.value("page") {
+        None => Some(1),
+        Some(crate::api::Param::Str(raw)) if raw.is_empty() => Some(1),
+        Some(crate::api::Param::Str(raw)) => raw.parse::<i64>().ok(),
+        _ => None,
+    };
     let all_announcements = edb::account_settings_announcements_full(pool, account_id, i64::MAX).await?;
     let total_pages = (all_announcements.len() as i64 + 9) / 10;
-    if (total_pages > 1 && !only_page_query) || (page_no > 1 && page_no > total_pages) {
-        return Err(Fallback("accounts#settings paginated announcements"));
-    }
-    let pagination = announcements_will_paginate(&account_raw, page_no, total_pages);
+    let Some(page_no) = page_no.filter(|n| (1..=total_pages.max(1)).contains(n)) else {
+        let page = ctx.page(Page { env, ..Default::default() });
+        return page::error_pages::not_found_in_context(&req, &shell, &headers, page).await;
+    };
+    let pagination = announcements_will_paginate(&account_raw, page_no, total_pages, &query);
     let announcements: Vec<_> =
         all_announcements.into_iter().skip(((page_no - 1) * 10) as usize).take(10).collect();
     let ann_ids: Vec<i64> = announcements.iter().map(|a| a.id).collect();
@@ -808,7 +774,6 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         .map(|r| json!({ "id": r.id.to_string(), "label": role_label(r) }))
         .collect();
 
-    let mut env = Map::new();
     env.insert(
         "APP_CENTER".into(),
         json!({ "enabled": app_center_enabled, "can_set_token": can_set_token }),
@@ -879,7 +844,11 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         json!({ "data": alerts_data, "account_roles": account_roles_json }),
     );
     if nav_menu_ff {
-        env.insert("NAV_MENU_LINKS".into(), json!([]));
+        let links: Vec<_> = extras.nav_links.iter().map(|(id, label, url, course, account, user)| {
+            json!({"type":"existing", "id":id, "label":label, "url":url,
+                "placements":{"course_nav":course, "account_nav":account, "user_nav":user}})
+        }).collect();
+        env.insert("NAV_MENU_LINKS".into(), json!(links));
     }
 
     if account_id == shell.root.id {
@@ -974,8 +943,53 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         // `shared/_locale_warning`, inside the settings form
         env.insert("crowdsourced_locales".into(), json!(CROWDSOURCED_LOCALES));
     }
-    crate::page::rce::insert_rce_js_env(&mut env, &rce).await?;
-
+    let mut js_bundles = vec!["account_settings"];
+    if can_manage_settings {
+        js_bundles.push("locale");
+    }
+    let mut css_bundles = vec!["account_settings", "reports", "tinymce"];
+    if can_manage_settings {
+        css_bundles.push("locale");
+    }
+    // `slack_api_key[0..3]` then a `*` per further character, else "****"
+    let slack_masked = (|| Ok(match yget(root_settings, "encrypted_slack_key") {
+        Some(Yaml::Str(secret)) if slack_ff => {
+            let salt = match yget(root_settings, "encrypted_slack_key_salt") {
+                Some(Yaml::Str(s)) => s.as_str(),
+                _ => return Err(Fallback::raised("ActionView::Template::Error", "iv must be 16 bytes caused by iv must be 16 bytes".into())),
+            };
+            let key = canvas_core::security::decrypt_password(
+                secret,
+                salt,
+                "instructure_slack_encrypted_key",
+                &req.ctx.app.encryption_keys,
+            )
+            .ok_or_else(|| Fallback::raised("ActionView::Template::Error", "iv must be 16 bytes caused by iv must be 16 bytes".into()))?;
+            let chars: Vec<char> = key.chars().collect();
+            if chars.len() > 4 {
+                let shown: String = chars[..4].iter().collect();
+                html_escape(&format!("{shown}{}", "*".repeat(chars.len() - 4)))
+            } else {
+                "****".to_string()
+            }
+        }
+        None | Some(Yaml::Nil) => "****".to_string(),
+        Some(_) if !slack_ff => "****".to_string(),
+        Some(_) => return Err(Fallback::raised("ActionView::Template::Error", "iv must be 16 bytes caused by iv must be 16 bytes".into())),
+    }))();
+    let slack_masked = match slack_masked {
+        Ok(value) => value,
+        Err(e) => {
+            crate::after_write::note_page(Page { env, js_bundles, css_bundles, ..Default::default() });
+            return Err(e);
+        }
+    };
+    if can_manage_settings && primary_settings_root && !site_admin {
+        js_bundles.push("available_pronouns_list");
+    }
+    if can_manage_settings && !site_admin && is_root && can_manage_site {
+        js_bundles.push("terms_of_service_modal");
+    }
     if can_manage_settings && primary_settings_root && !site_admin {
         let pronouns: Vec<String> = match yget(acct_settings, "pronouns") {
             Some(Yaml::Array(arr)) if !arr.is_empty() => arr
@@ -991,6 +1005,14 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         env.insert("PRONOUNS_LIST".into(), json!(pronouns));
     }
 
+    // The New Quizzes separators fieldset reads `settings[:provision]` only
+    // behind this flag (and names `Account::SERVICE_IDS`, which Rails lacks)
+    if !site_admin && ctx.can("manage_account_settings") && yget(root_settings, "provision").is_some_and(|v| !matches!(v, Yaml::Nil))
+        && fe(sa_target.clone(), "new_quizzes_separators").await?
+    {
+        crate::after_write::note_page(Page { env, js_bundles, css_bundles, ..Default::default() });
+        return Err(Fallback::raised("ActionView::Template::Error", "uninitialized constant Account::SERVICE_IDS caused by uninitialized constant Account::SERVICE_IDS".into()));
+    }
     // ---- Build Tabs list ----
     let mut tabs: Vec<Value> = Vec::new();
     if can_manage_settings {
@@ -1209,11 +1231,11 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 r#"          <tr>
             <td><label for="account_default_time_zone">Default Time Zone:</label></td>
             <td>
-              <select name="account[default_time_zone]" id="account_default_time_zone">
-"#,
+              <select name="account[default_time_zone]" id="account_default_time_zone">"#,
             );
             for &(val, label, is_sep) in TIME_ZONES {
                 if is_sep {
+                    out.pop(); // separator follows the last preferred zone directly
                     out.push_str(r#"<option value="" disabled="disabled">-------------</option>"#);
                     out.push('\n');
                 } else {
@@ -1230,6 +1252,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     );
                 }
             }
+            out.pop();
             out.push_str("</select>\n            </td>\n          </tr>\n");
 
             if can_manage_site {
@@ -1238,8 +1261,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     r#"          <tr>
             <td><label for="account_settings_mfa_settings">Multi-Factor Authentication:</label></td>
             <td>
-              <select name="account[settings][mfa_settings]" id="account_settings_mfa_settings">
-"#,
+              <select name="account[settings][mfa_settings]" id="account_settings_mfa_settings">"#,
                 );
                 for &(val, lbl) in &[
                     ("disabled", "Disabled"),
@@ -1250,7 +1272,8 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     let sel = if mfa == val { r#" selected="selected""# } else { "" };
                     let _ = writeln!(out, r#"<option{sel} value="{val}">{lbl}</option>"#);
                 }
-                out.push_str("</select>\n              <p>");
+                out.pop();
+                out.push_str("</select>\n              <p>\n");
                 render_checkbox(
                     &mut out,
                     "account[settings][mobile_qr_login_is_enabled]",
@@ -1259,7 +1282,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     false,
                     "",
                 );
-                out.push_str(r#" <label for="account_settings_mobile_qr_login_is_enabled">Allow logins to the mobile apps via the use of QR codes</label></p></td></tr>"#);
+                out.push_str(r#" <label for="account_settings_mobile_qr_login_is_enabled">Allow logins to the mobile apps via the use of QR codes</label> </p> </td> </tr>"#);
                 out.push('\n');
             }
 
@@ -1270,8 +1293,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 r#"          <tr>
             <td><label for="account_settings_self_enrollment">Allow Self-Enrollment:</label></td>
             <td>
-              <select name="account[settings][self_enrollment]" id="account_settings_self_enrollment">
-"#,
+              <select name="account[settings][self_enrollment]" id="account_settings_self_enrollment">"#,
             );
             for &(val, lbl) in &[
                 ("", "Never"),
@@ -1281,6 +1303,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 let sel = if self_enr == Some(val) { r#" selected="selected""# } else { "" };
                 let _ = writeln!(out, r#"<option{sel} value="{val}">{lbl}</option>"#);
             }
+            out.pop();
             out.push_str("</select>\n            </td>\n          </tr>\n");
 
             // Trusted referers
@@ -1306,8 +1329,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 r#"          <tr>
             <td><label for="account_settings_default_dashboard_view">Default View for Dashboard:</label></td>
             <td>
-              <select name="account[settings][default_dashboard_view]" id="account_settings_default_dashboard_view">
-"#,
+              <select name="account[settings][default_dashboard_view]" id="account_settings_default_dashboard_view">"#,
             );
             for &(val, lbl) in &[
                 ("cards", "Card View"),
@@ -1317,6 +1339,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 let sel = if dash_view == Some(val) { r#" selected="selected""# } else { "" };
                 let _ = writeln!(out, r#"<option{sel} value="{val}">{lbl}</option>"#);
             }
+            out.pop();
             out.push_str("</select>\n              <p class=\"aside\">");
             render_checkbox(
                 &mut out,
@@ -1342,12 +1365,12 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             ] {
                 let name = format!("account[settings][{key}]");
                 let id = format!("account_settings_{key}");
-                out.push_str("          <tr><td colspan=\"2\">");
+                out.push_str("          <tr> <td colspan=\"2\">");
                 render_checkbox(&mut out, &name, &id, ybool(yget(acct_settings, key), default), false, "");
-                let _ = writeln!(out, r#" <label for="{id}">{}</label></td></tr>"#, html_esc(label));
+                let _ = writeln!(out, r#" <label for="{id}">{}</label> </td> </tr>"#, html_esc(label));
             }
             if can_manage_site {
-                out.push_str("          <tr><td colspan=\"2\">");
+                out.push_str("          <tr> <td colspan=\"2\">");
                 render_checkbox(
                     &mut out,
                     "account[settings][include_students_in_global_survey]",
@@ -1356,10 +1379,10 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     false,
                     "",
                 );
-                out.push_str(r#" <label for="account_settings_include_students_in_global_survey">Include students in global surveys</label></td></tr>"#);
+                out.push_str(r#" <label for="account_settings_include_students_in_global_survey">Include students in global surveys</label> </td> </tr>"#);
                 out.push('\n');
             }
-            out.push_str("          <tr><td colspan=\"2\">");
+            out.push_str("          <tr> <td colspan=\"2\">");
             render_checkbox(
                 &mut out,
                 "account[settings][restrict_quiz_questions]",
@@ -1368,7 +1391,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_settings_restrict_quiz_questions">Restrict students from viewing quiz questions after course end date</label></td></tr>"#);
+            out.push_str(r#" <label for="account_settings_restrict_quiz_questions">Restrict students from viewing quiz questions after course end date</label> </td> </tr>"#);
             out.push('\n');
             }
         }
@@ -1481,7 +1504,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         );
         if obs_appt_ff {
             let st1 = resolve_inheritable_bool(&chain_settings, "allow_observers_in_appointment_groups", false);
-            out.push_str("          <tr><td colspan=\"2\">");
+            out.push_str("          <tr> <td colspan=\"2\">\n");
             render_checkbox(
                 &mut out,
                 "account[settings][allow_observers_in_appointment_groups][value]",
@@ -1490,10 +1513,10 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_settings_allow_observers_in_appointment_groups_value">Allow observers to sign-up for appointments when enabled by the teacher</label></td></tr>"#);
+            out.push_str(r#" <label for="account_settings_allow_observers_in_appointment_groups_value">Allow observers to sign-up for appointments when enabled by the teacher</label> </td> </tr>"#);
             out.push('\n');
             let st2 = resolve_inheritable_bool(&chain_settings, "default_allow_observer_signup", false);
-            out.push_str("          <tr><td colspan=\"2\" class=\"sub_checkbox\">");
+            out.push_str("          <tr> <td colspan=\"2\" class=\"sub_checkbox\">\n");
             render_checkbox(
                 &mut out,
                 "account[settings][default_allow_observer_signup][value]",
@@ -1502,12 +1525,12 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_settings_default_allow_observer_signup_value">Check &#39;Allow observers to sign-up&#39; by default when creating new appointment groups</label></td></tr>"#);
+            out.push_str(r#" <label for="account_settings_default_allow_observer_signup_value">Check &#39;Allow observers to sign-up&#39; by default when creating new appointment groups</label> </td> </tr>"#);
             out.push('\n');
         }
         if gb_names_ff {
             let st = resolve_inheritable_bool(&chain_settings, "allow_gradebook_show_first_last_names", false);
-            out.push_str("          <tr><td colspan=\"2\">");
+            out.push_str("          <tr> <td colspan=\"2\">\n");
             render_checkbox(
                 &mut out,
                 "account[settings][allow_gradebook_show_first_last_names][value]",
@@ -1516,7 +1539,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_settings_allow_gradebook_show_first_last_names_value">Allow gradebook users to view and export student first and last names in separate columns</label></td></tr>"#);
+            out.push_str(r#" <label for="account_settings_allow_gradebook_show_first_last_names_value">Allow gradebook users to view and export student first and last names in separate columns</label> </td> </tr>"#);
             out.push('\n');
         }
         if primary_settings_root {
@@ -1528,9 +1551,9 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             ] {
                 let name = format!("account[settings][{key}]");
                 let id = format!("account_settings_{key}");
-                out.push_str("          <tr><td colspan=\"2\">");
+                out.push_str("          <tr> <td colspan=\"2\">\n");
                 render_checkbox(&mut out, &name, &id, ybool(yget(acct_settings, key), default), false, "");
-                let _ = writeln!(out, r#" <label for="{id}">{}</label></td></tr>"#, html_esc(label));
+                let _ = writeln!(out, r#" <label for="{id}">{}</label> </td> </tr>"#, html_esc(label));
             }
         }
         }
@@ -1553,7 +1576,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         if primary_settings_root {
             out.push_str("      <fieldset>\n        <legend>Personal Profile Settings</legend>\n");
             if can_manage_site {
-                out.push_str("        <div>");
+                out.push_str("        <div>\n");
                 render_checkbox(
                     &mut out,
                     "account[settings][enable_profiles]",
@@ -1562,12 +1585,12 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     false,
                     "",
                 );
-                out.push_str(r#" <label for="account_settings_enable_profiles">Enable Profiles</label></div>"#);
+                out.push_str(r#" <label for="account_settings_enable_profiles">Enable Profiles</label> </div>"#);
                 out.push('\n');
             }
             if !site_admin && is_root {
                 let en_pron = ybool(yget(acct_settings, "enable_name_pronunciation"), false);
-                out.push_str("        <div>");
+                out.push_str("        <div>\n");
                 render_checkbox(
                     &mut out,
                     "account[settings][enable_name_pronunciation]",
@@ -1591,9 +1614,9 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 ] {
                     let name = format!("account[settings][{key}]");
                     let id = format!("account_settings_{key}");
-                    out.push_str("            <div>");
+                    out.push_str("            <div>\n");
                     render_checkbox(&mut out, &name, &id, ybool(yget(acct_settings, key), false), false, "");
-                    let _ = writeln!(out, r#" <label for="{id}">{}</label></div>"#, html_esc(label));
+                    let _ = writeln!(out, r#" <label for="{id}">{}</label> </div>"#, html_esc(label));
                 }
                 out.push_str("          </div>\n        </div>\n");
             }
@@ -1612,7 +1635,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 out,
                 r#" <label for="account_settings_can_add_pronouns">Enable Personal Pronouns</label>
         <div id="personal_pronouns_options" {}>
-          <div id="change_personal_pronouns">"#,
+          <div id="change_personal_pronouns"> "#,
                 if can_add_pron { "" } else { "style='display:none;'" }
             );
             render_checkbox(
@@ -1624,13 +1647,13 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 "",
             );
             out.push_str(
-                r#" <label for="account_settings_can_change_pronouns">Allow users to change their pronouns in Canvas</label></div>
+                r#" <label for="account_settings_can_change_pronouns">Allow users to change their pronouns in Canvas</label> </div>
         </div>
 "#,
             );
 
             }
-            out.push_str("        <div>");
+            out.push_str("        <div>\n");
             render_checkbox(
                 &mut out,
                 "account[settings][users_can_edit_name]",
@@ -1639,11 +1662,11 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_settings_users_can_edit_name">Users can edit their name</label></div>"#);
+            out.push_str(r#" <label for="account_settings_users_can_edit_name">Users can edit their name</label> </div>"#);
             out.push('\n');
 
             let edit_prof = ybool(yget(acct_settings, "users_can_edit_profile"), true);
-            out.push_str("        <div>");
+            out.push_str("        <div>\n");
             render_checkbox(
                 &mut out,
                 "account[settings][users_can_edit_profile]",
@@ -1666,9 +1689,9 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             ] {
                 let name = format!("account[settings][{key}]");
                 let id = format!("account_settings_{key}");
-                out.push_str("            <div>");
+                out.push_str("            <div>\n");
                 render_checkbox(&mut out, &name, &id, ybool(yget(acct_settings, key), true), false, "");
-                let _ = writeln!(out, r#" <label for="{id}">{}</label></div>"#, html_esc(label));
+                let _ = writeln!(out, r#" <label for="{id}">{}</label> </div>"#, html_esc(label));
             }
             // Rails' template leaves the outer users_can_edit_profile <div> unclosed
             out.push_str("          </div>\n      </fieldset>\n");
@@ -1697,8 +1720,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 r#"      <fieldset>
         <legend>Acceptable Use Policy</legend>
         <label for="account_terms_of_service_terms_type">License Type</label>
-        <select name="account[terms_of_service][terms_type]" id="account_terms_of_service_terms_type">
-"#,
+        <select name="account[terms_of_service][terms_type]" id="account_terms_of_service_terms_type">"#,
             );
             for &(val, lbl) in &[
                 ("default", "Default"),
@@ -1708,6 +1730,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 let sel = if tos_type == val { r#" selected="selected""# } else { "" };
                 let _ = writeln!(out, r#"<option{sel} value="{val}">{lbl}</option>"#);
             }
+            out.pop();
             out.push_str("</select>\n        <br>\n");
             render_checkbox(
                 &mut out,
@@ -1873,7 +1896,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         let diff_tags =
             resolve_inheritable_bool(&chain_settings, "allow_assign_to_differentiation_tags", false);
         let diff_disabled = diff_tags.locked && diff_tags.inherited;
-        out.push_str("        <div>");
+        out.push_str("        <div>\n");
         render_checkbox(
             &mut out,
             "account[settings][allow_assign_to_differentiation_tags][value]",
@@ -1899,7 +1922,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             diff_tags.value
         );
         if !diff_disabled {
-            out.push_str("          <div class=\"sub_checkbox\" style=\"margin-left: 20px;\">");
+            out.push_str("          <div class=\"sub_checkbox\" style=\"margin-left: 20px;\">\n");
             render_checkbox(
                 &mut out,
                 "account[settings][allow_assign_to_differentiation_tags][locked]",
@@ -1908,14 +1931,14 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_settings_allow_assign_to_differentiation_tags_locked">Lock this setting for sub-accounts and courses</label></div>"#);
+            out.push_str(r#" <label for="account_settings_allow_assign_to_differentiation_tags_locked">Lock this setting for sub-accounts and courses</label> </div>"#);
             out.push('\n');
         }
         out.push_str("        </div>\n");
         }
 
         if limited_access_ff {
-            out.push_str("        <div>");
+            out.push_str("        <div>\n");
             render_checkbox(
                 &mut out,
                 "account[settings][enable_limited_access_for_students]",
@@ -1924,7 +1947,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_settings_enable_limited_access_for_students">Enable Limited Access for Students for this account</label></div>"#);
+            out.push_str(r#" <label for="account_settings_enable_limited_access_for_students">Enable Limited Access for Students for this account</label> </div>"#);
             out.push('\n');
         }
 
@@ -1940,11 +1963,11 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     }
                     let name = format!("account[settings][{key}]");
                     let id = format!("account_settings_{key}");
-                    out.push_str("        <div>");
+                    out.push_str("        <div>\n");
                     render_checkbox(&mut out, &name, &id, ybool(yget(acct_settings, key), default), false, "");
-                    let _ = writeln!(out, r#" <label for="{id}">{}</label></div>"#, html_esc(label));
+                    let _ = writeln!(out, r#" <label for="{id}">{}</label> </div>"#, html_esc(label));
                     if key == "admins_can_view_notifications" {
-                        out.push_str("        <!-- The 'Prefer Office 365 file viewer' setting is disabled until we can get it working. See Content team. -->\n        <!-- <div>");
+                        out.push_str("        <!-- The 'Prefer Office 365 file viewer' setting is disabled until we can get it working. See Content team. -->\n        <!-- <div>\n");
                         render_checkbox(
                             &mut out,
                             "account[settings][canvadocs_prefer_office_online]",
@@ -1957,7 +1980,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     }
                 }
                 if !site_admin && !new_sis_ff {
-                    out.push_str("        <div id=\"old_sis_integrations\">");
+                    out.push_str("        <div id=\"old_sis_integrations\">\n");
                     render_checkbox(
                         &mut out,
                         "account[allow_sis_import]",
@@ -1966,8 +1989,8 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                         false,
                         "",
                     );
-                    out.push_str(r#" <label for="account_allow_sis_import">SIS imports</label></div>"#);
-                    out.push_str("\n        <div>");
+                    out.push_str(r#" <label for="account_allow_sis_import">SIS imports</label> </div>"#);
+                    out.push_str("\n        <div>\n");
                     render_checkbox(
                         &mut out,
                         "account[settings][include_integration_ids_in_gradebook_exports]",
@@ -1976,7 +1999,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                         false,
                         "",
                     );
-                    out.push_str(r#" <label for="account_settings_include_integration_ids_in_gradebook_exports">Include Integration IDs in the gradebook exports</label></div>"#);
+                    out.push_str(r#" <label for="account_settings_include_integration_ids_in_gradebook_exports">Include Integration IDs in the gradebook exports</label> </div>"#);
                     out.push('\n');
                 }
                 for &(key, default, label) in &[
@@ -1988,11 +2011,11 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     }
                     let name = format!("account[settings][{key}]");
                     let id = format!("account_settings_{key}");
-                    out.push_str("        <div>");
+                    out.push_str("        <div>\n");
                     render_checkbox(&mut out, &name, &id, ybool(yget(acct_settings, key), default), false, "");
-                    let _ = writeln!(out, r#" <label for="{id}">{}</label></div>"#, html_esc(label));
+                    let _ = writeln!(out, r#" <label for="{id}">{}</label> </div>"#, html_esc(label));
                 }
-                out.push_str("        <div id=\"global_includes_warning_message_wrapper\">");
+                out.push_str("        <div id=\"global_includes_warning_message_wrapper\">\n");
                 render_checkbox(
                     &mut out,
                     "account[settings][global_includes]",
@@ -2016,17 +2039,17 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     let name = format!("account[settings][{key}]");
                     let id = format!("account_settings_{key}");
                     if let Some(wid) = wrapper_id {
-                        let _ = write!(out, "        <div id=\"{wid}\">");
+                        let _ = writeln!(out, "        <div id=\"{wid}\">");
                     } else {
-                        out.push_str("        <div>");
+                        out.push_str("        <div>\n");
                     }
                     render_checkbox(&mut out, &name, &id, ybool(yget(acct_settings, key), default), false, "");
-                    let _ = writeln!(out, r#" <label for="{id}">{}</label></div>"#, html_esc(label));
+                    let _ = writeln!(out, r#" <label for="{id}">{}</label> </div>"#, html_esc(label));
                 }
             }
 
             // sub_account_includes
-            out.push_str("        <div>");
+            out.push_str("        <div>\n");
             render_checkbox(
                 &mut out,
                 "account[settings][sub_account_includes]",
@@ -2035,11 +2058,11 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_settings_sub_account_includes">Let sub-accounts use the Theme Editor to customize their own branding</label></div>"#);
+            out.push_str(r#" <label for="account_settings_sub_account_includes">Let sub-accounts use the Theme Editor to customize their own branding</label> </div>"#);
             out.push('\n');
 
             if has_canvas_auth {
-                out.push_str("        <div>");
+                out.push_str("        <div>\n");
                 render_checkbox(
                     &mut out,
                     "account[settings][open_registration]",
@@ -2056,13 +2079,13 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                         base_url = html_esc(&base_url)
                     );
                 }
-                out.push_str("</div>\n");
+                out.push_str(" </div>\n");
             }
 
             if inbox_settings_ff {
                 let sig_on = ybool(yget(acct_settings, "enable_inbox_signature_block"), false);
                 let auto_on = ybool(yget(acct_settings, "enable_inbox_auto_response"), false);
-                out.push_str("        <table><tr><td colspan=\"2\">");
+                out.push_str("        <table><tr> <td colspan=\"2\">");
                 render_checkbox(
                     &mut out,
                     "account[settings][enable_inbox_signature_block]",
@@ -2071,7 +2094,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     false,
                     "",
                 );
-                out.push_str(r#" <label for="account_settings_enable_inbox_signature_block">Enable Inbox Signature Block</label></td></tr><tr><td colspan="2" class="sub_checkbox">"#);
+                out.push_str(r#" <label for="account_settings_enable_inbox_signature_block">Enable Inbox Signature Block</label> </td> </tr><tr> <td colspan="2" class="sub_checkbox">"#);
                 render_checkbox(
                     &mut out,
                     "account[settings][disable_inbox_signature_block_for_students]",
@@ -2080,7 +2103,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     !sig_on,
                     "",
                 );
-                out.push_str(r#" <label for="account_settings_disable_inbox_signature_block_for_students">Disable Inbox Signature Block for Students</label></td></tr><tr><td colspan="2">"#);
+                out.push_str(r#" <label for="account_settings_disable_inbox_signature_block_for_students">Disable Inbox Signature Block for Students</label> </td> </tr><tr> <td colspan="2">"#);
                 render_checkbox(
                     &mut out,
                     "account[settings][enable_inbox_auto_response]",
@@ -2089,7 +2112,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     false,
                     "",
                 );
-                out.push_str(r#" <label for="account_settings_enable_inbox_auto_response">Enable Inbox Auto Response</label></td></tr><tr><td colspan="2" class="sub_checkbox">"#);
+                out.push_str(r#" <label for="account_settings_enable_inbox_auto_response">Enable Inbox Auto Response</label> </td> </tr><tr> <td colspan="2" class="sub_checkbox">"#);
                 render_checkbox(
                     &mut out,
                     "account[settings][disable_inbox_auto_response_for_students]",
@@ -2098,7 +2121,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     !auto_on,
                     "",
                 );
-                out.push_str(r#" <label for="account_settings_disable_inbox_auto_response_for_students">Disable Inbox Auto Response for Students</label></td></tr></table>"#);
+                out.push_str(r#" <label for="account_settings_disable_inbox_auto_response_for_students">Disable Inbox Auto Response for Students</label> </td> </tr></table>"#);
                 out.push('\n');
             }
 
@@ -2115,14 +2138,14 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 }
                 let name = format!("account[settings][{key}]");
                 let id = format!("account_settings_{key}");
-                out.push_str("        <div>");
+                out.push_str("        <div>\n");
                 render_checkbox(&mut out, &name, &id, ybool(yget(acct_settings, key), default), false, "");
-                let _ = writeln!(out, r#" <label for="{id}">{}</label></div>"#, html_esc(label));
+                let _ = writeln!(out, r#" <label for="{id}">{}</label> </div>"#, html_esc(label));
             }
         }
 
         if can_manage_site {
-            out.push_str("        <div>");
+            out.push_str("        <div>\n");
             render_checkbox(
                 &mut out,
                 "account[settings][enable_turnitin]",
@@ -2131,13 +2154,13 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_settings_enable_turnitin">Turnitin</label></div>"#);
+            out.push_str(r#" <label for="account_settings_enable_turnitin">Turnitin</label> </div>"#);
             out.push('\n');
         }
 
         // Services exposed as :setting (avatars, and account_survey_notifications if manage_site_settings)
         if can_manage_site {
-            out.push_str("        <div>");
+            out.push_str("        <div>\n");
             render_checkbox(
                 &mut out,
                 "account[services][account_survey_notifications]",
@@ -2146,10 +2169,10 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_services_account_survey_notifications">Account Surveys </label></div>"#);
+            out.push_str(r#" <label for="account_services_account_survey_notifications">Account Surveys </label> </div>"#);
             out.push('\n');
         }
-        out.push_str("        <div>");
+        out.push_str("        <div>\n");
         render_checkbox(
             &mut out,
             "account[services][avatars]",
@@ -2158,14 +2181,14 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             false,
             "",
         );
-        out.push_str(r#" <label for="account_services_avatars">User Avatars </label></div>"#);
+        out.push_str(r#" <label for="account_services_avatars">User Avatars </label> </div>"#);
         out.push('\n');
         if primary_settings_root {
-            out.push_str(r#"        <div id="account_settings_gravatar_checkbox"><input type="hidden" name="account[settings][enable_gravatar]" id="hidden_account_settings_enable_gravatar" value="0" autocomplete="off" />"#);
+            out.push_str(r#"        <div id="account_settings_gravatar_checkbox"> <input type="hidden" name="account[settings][enable_gravatar]" id="hidden_account_settings_enable_gravatar" value="0" autocomplete="off" /> "#);
             let grav = ybool(yget(acct_settings, "enable_gravatar"), true);
             let _ = write!(
                 out,
-                r#"<input type="checkbox" name="account[settings][enable_gravatar]" id="account_settings_enable_gravatar" value="1"{} /> <label for="account_settings_enable_gravatar">Enable Gravatar</label></div>"#,
+                r#"<input type="checkbox" name="account[settings][enable_gravatar]" id="account_settings_enable_gravatar" value="1"{} /> <label for="account_settings_enable_gravatar">Enable Gravatar</label> </div>"#,
                 if grav { r#" checked="checked""# } else { "" }
             );
             out.push('\n');
@@ -2238,7 +2261,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_allow_sis_import">SIS imports</label></div><div>"#);
+            out.push_str(r#" <label for="account_allow_sis_import">SIS imports</label> </div><div>"#);
             render_checkbox(
                 &mut out,
                 "account[settings][include_integration_ids_in_gradebook_exports]",
@@ -2247,11 +2270,11 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_settings_include_integration_ids_in_gradebook_exports">Include Integration IDs in the gradebook exports.</label></div>"#);
+            out.push_str(r#" <label for="account_settings_include_integration_ids_in_gradebook_exports">Include Integration IDs in the gradebook exports.</label> </div>"#);
             if post_grades_allowed {
                 let sis_sync = resolve_inheritable_bool(&chain_settings, "sis_syncing", false);
                 let sync_locked_subs = sis_sync.locked && sis_sync.inherited;
-                out.push_str("        <div>");
+                out.push_str("        <div>\n");
                 render_checkbox(
                     &mut out,
                     "account[settings][sis_syncing][value]",
@@ -2261,7 +2284,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     r#" aria-controls="account_settings_sis_syncing_value_settings""#,
                 );
                 out.push_str(
-                    r#" <label for="account_settings_sis_syncing_value">SIS syncing</label></div>
+                    r#" <label for="account_settings_sis_syncing_value">SIS syncing</label> </div>
         <fieldset id="account_settings_sis_syncing_value_settings" class="nested" style="display: none;">
           <legend class="screenreader-only">Additional settings for SIS syncing</legend>
           <div>"#,
@@ -2274,12 +2297,12 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     sync_locked_subs,
                     "",
                 );
-                out.push_str(r#" <label for="account_settings_sis_syncing_locked">Lock this setting for sub-accounts</label></div>"#);
+                out.push_str(r#" <label for="account_settings_sis_syncing_locked">Lock this setting for sub-accounts</label> </div>"#);
                 // `Assignment.sis_grade_export_enabled?(@account)`
                 if sis_grade_export {
                     let def_exp = resolve_inheritable_bool(&chain_settings, "sis_default_grade_export", false);
                     let def_dis = sync_locked_subs || (def_exp.locked && def_exp.inherited);
-                    out.push_str("          <div>");
+                    out.push_str("          <div>\n");
                     render_checkbox(
                         &mut out,
                         "account[settings][sis_default_grade_export][value]",
@@ -2288,11 +2311,11 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                         def_dis,
                         r#" aria-controls="account_settings_sis_default_grade_export_value_settings""#,
                     );
-                    out.push_str(r#" <label for="account_settings_sis_default_grade_export_value">Default SIS Sync for assignments, quizzes, grade discussion</label></div>"#);
+                    out.push_str(r#" <label for="account_settings_sis_default_grade_export_value">Default SIS Sync for assignments, quizzes, grade discussion</label> </div>"#);
 
                     let req_due = resolve_inheritable_bool(&chain_settings, "sis_require_assignment_due_date", false);
                     let req_dis = sync_locked_subs || (req_due.locked && req_due.inherited);
-                    out.push_str("          <div>");
+                    out.push_str("          <div>\n");
                     render_checkbox(
                         &mut out,
                         "account[settings][sis_require_assignment_due_date][value]",
@@ -2301,12 +2324,12 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                         req_dis,
                         "",
                     );
-                    out.push_str(r#" <label for="account_settings_sis_require_assignment_due_date_value">Require assignment due date</label></div>"#);
+                    out.push_str(r#" <label for="account_settings_sis_require_assignment_due_date_value">Require assignment due date</label> </div>"#);
 
                     let name_len = resolve_inheritable_bool(&chain_settings, "sis_assignment_name_length", false);
                     let nl_dis = sync_locked_subs || (name_len.locked && name_len.inherited);
                     let (nl_input, _, _) = resolve_inheritable_str(&chain_settings, "sis_assignment_name_length_input");
-                    out.push_str("          <div>");
+                    out.push_str("          <div>\n");
                     render_checkbox(
                         &mut out,
                         "account[settings][sis_assignment_name_length][value]",
@@ -2317,7 +2340,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     );
                     let _ = write!(
                         out,
-                        r#" <label for="account_settings_sis_assignment_name_length_value">Limit assignment names lengths (max 255)</label></div>
+                        r#" <label for="account_settings_sis_assignment_name_length_value">Limit assignment names lengths (max 255)</label> </div>
           <fieldset id="account_settings_sis_assignment_name_length_value_settings" class="nested sis_name_length_nested_cleanup">
             <div class="name-length-wrapper">
               <label for="account_settings_sis_assignment_name_length_input_value">Characters</label>
@@ -2346,8 +2369,8 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         <legend>SIS Agent Token Authentication</legend>
         <p style="font-size: 0.9em;">This will allow you to authenticate Canvas for posting grades to SIS</p>
         <table class="formtable">
-          <tr><td><label for="account_settings_sis_app_token">SIS Agent Token:</label></td><td><input {tok_attr}type="text" name="account[settings][sis_app_token]" id="account_settings_sis_app_token" /></td></tr>
-          <tr><td><label for="account_settings_sis_app_url">SIS App URL:</label></td><td><input {url_attr}type="text" name="account[settings][sis_app_url]" id="account_settings_sis_app_url" /></td></tr>
+          <tr> <td><label for="account_settings_sis_app_token">SIS Agent Token:</label></td> <td><input {tok_attr}type="text" name="account[settings][sis_app_token]" id="account_settings_sis_app_token" /></td> </tr>
+          <tr> <td><label for="account_settings_sis_app_url">SIS App URL:</label></td> <td><input {url_attr}type="text" name="account[settings][sis_app_url]" id="account_settings_sis_app_url" /></td> </tr>
         </table>
       </fieldset>"#,
                 );
@@ -2378,8 +2401,8 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         <legend>SIS Agent Token Authentication</legend>
         <p style="font-size: 0.9em;">This will allow you to authenticate Canvas for posting grades to SIS</p>
         <table class="formtable">
-          <tr><td><label for="account_settings_sis_app_token">SIS Agent Token:</label></td><td><input value="{}" type="text" name="account[settings][sis_app_token]" id="account_settings_sis_app_token" /></td></tr>
-          <tr><td><label for="account_settings_sis_app_url">SIS App URL:</label></td><td><input value="{}" type="text" name="account[settings][sis_app_url]" id="account_settings_sis_app_url" /></td></tr>
+          <tr> <td><label for="account_settings_sis_app_token">SIS Agent Token:</label></td> <td><input value="{}" type="text" name="account[settings][sis_app_token]" id="account_settings_sis_app_token" /></td> </tr>
+          <tr> <td><label for="account_settings_sis_app_url">SIS App URL:</label></td> <td><input value="{}" type="text" name="account[settings][sis_app_url]" id="account_settings_sis_app_url" /></td> </tr>
         </table>
       </fieldset>"#,
                 html_esc(tok),
@@ -2417,24 +2440,41 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
           <tr>
             <td><label for="account_turnitin_originality">Students can see originality score</label></td>
             <td>
-              <select name="account[turnitin_originality]" id="account_turnitin_originality">
-"#,
+              <select name="account[turnitin_originality]" id="account_turnitin_originality">"#,
             html_esc(pledge)
         );
+        let mut choices = Vec::new();
         if !is_root {
-            let sel = if orig == Some("") { r#" selected="selected""# } else { "" };
-            let _ = writeln!(out, r#"<option{sel} value="">Use parent account setting</option>"#);
+            choices.push(("", "Use parent account setting"));
         }
-        for &(val, lbl) in &[
+        choices.extend([
             ("immediate", "Immediately"),
             ("after_grading", "After the assignment is graded"),
             ("after_due_date", "After the Due Date"),
             ("never", "Never"),
-        ] {
+        ]);
+        let options = choices.iter().map(|&(val, lbl)| {
             let sel = if orig == Some(val) { r#" selected="selected""# } else { "" };
-            let _ = writeln!(out, r#"<option{sel} value="{val}">{lbl}</option>"#);
+            format!(r#"<option{sel} value="{val}">{lbl}</option>"#)
+        }).collect::<Vec<_>>().join("\n");
+        out.push_str(&options);
+        out.push_str("</select>\n            </td>\n          </tr>\n        </table>\n      </fieldset>\n");
+        if ybool(yget(acct_settings, "enable_turnitin"), false) {
+            let full = adb::find_account_full(pool, account_id).await?.ok_or(Fallback::NOT_FOUND)?;
+            let secret = match (full.turnitin_crypted_secret, full.turnitin_salt) {
+                (Some(ciphertext), Some(salt)) => Some(canvas_core::security::decrypt_password(
+                    &ciphertext, &salt, "instructure_turnitin_secret_shared", &req.ctx.app.encryption_keys,
+                ).ok_or_else(|| Fallback::raised("ActionView::Template::Error", "bad decrypt".into()))?),
+                _ => None,
+            };
+            let input_value = |text: Option<&str>| text.map(|v| format!(r#" value="{}""#, html_esc(v))).unwrap_or_default();
+            let _ = write!(out, include_str!("turnitin_settings.html"),
+                account_param = account_param, options = options,
+                account_id_value = input_value(full.turnitin_account_id.as_deref()),
+                host_value = input_value(full.turnitin_host.as_deref()),
+                secret_value = input_value(secret.as_deref()),
+                comments = html_esc(full.turnitin_comments.as_deref().unwrap_or_default()));
         }
-        out.push_str("              </select>\n            </td>\n          </tr>\n        </table>\n      </fieldset>\n");
         }
 
         if emoji_allowed {
@@ -2447,7 +2487,8 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 r#"      <fieldset>
         <h2 class="screenreader-only">Enabled Web Services</h2>
         <legend>Enabled Web Services</legend>
-        <div>"#,
+        <div>
+"#,
             );
             render_checkbox(
                 &mut out,
@@ -2458,7 +2499,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 "",
             );
             out.push_str(
-                r#" <label for="account_services_google_docs_previews">Google Docs Preview </label></div>
+                r#" <label for="account_services_google_docs_previews">Google Docs Preview </label> </div>
             <div style="display:none;">
               <!-- put all of the helpful dialogs describing what each service does in here
                    the magic is in giving it an id of "<name_of_service>_help_dialog" and class="service_help_dialog" -->
@@ -2489,8 +2530,7 @@ acknowledge that you have read and agreed to the
             r#"      <fieldset>
         <h2 class="screenreader-only">Course Template</h2>
         <legend>Course Template</legend>
-        <select name="account[course_template_id]" id="account_course_template_id">
-"#,
+        <select name="account[course_template_id]" id="account_course_template_id">"#,
         );
         if is_root {
             let dis = if account.course_template_id.is_some() && !can_del_or_edit_tpl {
@@ -2540,6 +2580,7 @@ acknowledge that you have read and agreed to the
                 html_esc(tname)
             );
         }
+        out.pop();
         out.push_str(
             r#"</select>
         <p><label for="account_course_template_id">The selected course template will be used for all new courses</label></p>
@@ -2566,9 +2607,9 @@ acknowledge that you have read and agreed to the
                 ] {
                     let name = format!("account[settings][{key}]");
                     let id = format!("account_settings_{key}");
-                    out.push_str("        <div>");
+                    out.push_str("        <div>\n");
                     render_checkbox(&mut out, &name, &id, ybool(yget(acct_settings, key), false), false, "");
-                    let _ = writeln!(out, r#" <label for="{id}">{label}</label></div>"#);
+                    let _ = writeln!(out, r#" <label for="{id}">{label}</label> </div>"#);
                 }
             }
             out.push_str("      </fieldset>\n");
@@ -2588,6 +2629,7 @@ acknowledge that you have read and agreed to the
                 let sel = if thresh == v { r#" selected="selected""# } else { "" };
                 let _ = writeln!(out, r#"<option{sel} value="{v}">{v}</option>"#);
             }
+            out.pop();
             out.push_str("</select></td></tr></table>\n      </fieldset>\n");
         }
 
@@ -2721,10 +2763,10 @@ acknowledge that you have read and agreed to the
           </div>
           <div id="user_list_parsed" style="z-index: 1; display:none;">
             <div class="ui-helper-reset" id="user_lists_processed_people">
-              <div id="user_list_duplicates_found" class="ui-widget"><div class="ui-state-highlight ui-corner-all"><p><span style="float: left; margin-right: 0 0.3em;" class="ui-icon ui-icon-info"></span><strong>Notice:</strong> <span class="message_content"></span></p></div></div>
-              <div id="user_list_no_valid_users" class="ui-widget" aria-live="polite"><div class="ui-state-highlight ui-corner-all"><p><span style="float: left; margin-right: 0 0.3em;" class="ui-icon ui-icon-info"></span><strong>Sorry,</strong> it does not seem as if there were any valid email addresses or login IDs typed in, please go back and try again.</p></div></div>
-              <div id="user_list_with_errors" class="ui-widget"><div class="ui-state-highlight ui-corner-all"><p><span style="float: left; margin-right: 0 0.3em;" class="ui-icon ui-icon-alert"></span><strong>Alert:</strong> <span class="message_content"></span></p></div></div>
-              <div class="person ui-helper-reset ui-state-default ui-corner-all" id="user_lists_processed_person_template" title="New user" style="display:none;" tabindex="0"><div class="name"></div><div class="address"></div></div>
+              <div id="user_list_duplicates_found" class="ui-widget"> <div class="ui-state-highlight ui-corner-all"> <p> <span style="float: left; margin-right: 0 0.3em;" class="ui-icon ui-icon-info"></span> <strong>Notice:</strong> <span class="message_content"></span> </p> </div> </div>
+              <div id="user_list_no_valid_users" class="ui-widget" aria-live="polite"> <div class="ui-state-highlight ui-corner-all"> <p><span style="float: left; margin-right: 0 0.3em;" class="ui-icon ui-icon-info"></span> <strong>Sorry,</strong> it does not seem as if there were any valid email addresses or login IDs typed in, please go back and try again.</p> </div> </div>
+              <div id="user_list_with_errors" class="ui-widget"> <div class="ui-state-highlight ui-corner-all"> <p> <span style="float: left; margin-right: 0 0.3em;" class="ui-icon ui-icon-alert"></span> <strong>Alert:</strong> <span class="message_content"></span> </p> </div> </div>
+              <div class="person ui-helper-reset ui-state-default ui-corner-all" id="user_lists_processed_person_template" title="New user" style="display:none;" tabindex="0"> <div class="name"></div> <div class="address"></div> </div>
             </div>
           </div>
         </div>
@@ -2914,9 +2956,20 @@ acknowledge that you have read and agreed to the
     out.push('\n');
     for ann in &announcements {
         let ann_roles = ann_roles_by_id.get(&ann.id).map(Vec::as_slice).unwrap_or(&[]);
+        let origin = req.base_url();
+        let content = crate::user_content::Req {
+            ctx: &req.ctx, origin: &origin, no_verifiers: req.params.has("no_verifiers"),
+        };
+        let safe_msg = crate::user_content::rewrite_html(&content, ann.message.as_deref().unwrap_or(""),
+            &crate::user_content::Content {
+                ctx_type: "Account", ctx_id: account_id, media_ctx: None,
+                location: Some(&format!("account_notification_{}", ann.id)),
+                viewer: req.ctx.login.as_ref().map(|l| l.user.id), is_public: false,
+            }).await?;
         render_announcement_item(
             &mut out,
             ann,
+            &safe_msg,
             ann_roles,
             account_id,
             account.name.as_deref().unwrap_or(""),
@@ -2954,16 +3007,6 @@ acknowledge that you have read and agreed to the
     }
     out.push_str("</div>\n\n<div id=\"rqd_mount\"></div>\n");
 
-    let mut js_bundles = vec!["account_settings"];
-    if can_manage_settings {
-        js_bundles.push("locale");
-    }
-    if can_manage_settings && primary_settings_root && !site_admin {
-        js_bundles.push("available_pronouns_list");
-    }
-    if can_manage_settings && !site_admin && is_root && can_manage_site {
-        js_bundles.push("terms_of_service_modal");
-    }
     if !available_roles_for_add.is_empty() {
         js_bundles.push("user_lists");
     }
@@ -2972,10 +3015,6 @@ acknowledge that you have read and agreed to the
         js_bundles.push("horizon_toggle");
     }
 
-    let mut css_bundles = vec!["account_settings", "reports", "tinymce"];
-    if can_manage_settings {
-        css_bundles.push("locale");
-    }
     if !available_roles_for_add.is_empty() {
         css_bundles.push("user_list_boxes");
     }
@@ -3046,28 +3085,6 @@ fn datetime_string_utc(dt: chrono::NaiveDateTime, now: chrono::NaiveDateTime) ->
     format!("{date_s} at {}", present_time_utc(dt))
 }
 
-fn announcement_message_safe(msg: &str) -> Result<&str, Fallback> {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("/files")
-        || lower.contains("/courses/")
-        || lower.contains("media_attachments_iframe")
-        || lower.contains("$canvas")
-        || lower.contains("verifier=")
-        || lower.contains("instructure_inline_media_comment")
-        || lower.contains("equation_image")
-        || lower.contains("youtube")
-        || lower.contains("youtu.be")
-        || lower.contains("<a ")
-        || lower.contains("<img")
-        || lower.contains("<iframe")
-        || msg.contains('\r')
-        || msg.contains('\u{a0}')
-    {
-        return Err(Fallback("accounts#settings announcement user_content rewrite"));
-    }
-    Ok(msg)
-}
-
 fn notification_icon_type(icon: Option<&str>) -> &str {
     match icon {
         Some("help") => "warning",
@@ -3111,6 +3128,7 @@ fn accessible_message_icon_text(icon_type: &str) -> &'static str {
 fn render_announcement_item(
     out: &mut String,
     ann: &edb::AccountSettingsAnnouncementRow,
+    safe_msg: &str,
     ann_roles: &[edb::NotificationRoleRow],
     account_id: i64,
     account_name: &str,
@@ -3124,7 +3142,6 @@ fn render_announcement_item(
     tz: &crate::routes::calendar::tz::CalTz,
 ) -> Result<(), Fallback> {
     let raw_msg = ann.message.as_deref().unwrap_or("");
-    let safe_msg = announcement_message_safe(raw_msg)?;
     let subj = ann.subject.as_deref().unwrap_or("");
     let subj_esc = html_esc(subj);
     let icon_type = notification_icon_type(ann.icon.as_deref());

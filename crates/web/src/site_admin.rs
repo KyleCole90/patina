@@ -21,15 +21,7 @@ pub async fn id(ctx: &Ctx) -> Result<i64, Fallback> {
 
 /// [`account`] for code that holds the app and the request's time, not a `Ctx`.
 pub async fn account_at(app: &AppState, now: NaiveDateTime) -> Result<Account, Fallback> {
-    special_at(
-        app,
-        now,
-        "site_admin",
-        "Site Admin",
-        Fallback("Account.site_admin nil in production"),
-        Fallback("site_admin_account_id names a missing account"),
-    )
-    .await
+    special_at(app, now, "site_admin", "Site Admin").await
 }
 
 pub async fn id_at(app: &AppState, now: NaiveDateTime) -> Result<i64, Fallback> {
@@ -48,15 +40,7 @@ pub async fn default_id(ctx: &Ctx) -> Result<i64, Fallback> {
 
 /// [`default_account`] for code that holds the app and the request's time.
 pub async fn default_at(app: &AppState, now: NaiveDateTime) -> Result<Account, Fallback> {
-    special_at(
-        app,
-        now,
-        "default",
-        "Default Account",
-        Fallback("Account.default nil in production"),
-        Fallback("default_account_id names a missing account"),
-    )
-    .await
+    special_at(app, now, "default", "Default Account").await
 }
 
 async fn special_at(
@@ -64,17 +48,24 @@ async fn special_at(
     now: NaiveDateTime,
     kind: &str,
     name: &str,
-    in_production: Fallback,
-    names_missing: Fallback,
 ) -> Result<Account, Fallback> {
     let pool = app.db.default_pool();
     if let Some(a) = accounts::special(pool, kind).await? {
         return Ok(a);
     }
     if !app.test_mode {
-        return Err(in_production);
+        // Account.find_cached converts a stale setting to AccountCacheError.
+        // Without a setting get_special_account returns nil and the caller
+        // cannot resolve the account id.
+        if let Some(id) = canvas_db::settings::get(pool, &format!("{kind}_account_id")).await? {
+            return Err(Fallback::raised(
+                "Canvas::AccountCacheError",
+                format!("Couldn't find Account with 'id'={id}"),
+            ));
+        }
+        return Err(Fallback::nil_method("id"));
     }
     accounts::ensure_special(pool, kind, name, &random_alnum(40), &random_alnum(40), now)
         .await?
-        .ok_or(names_missing)
+        .ok_or_else(|| Fallback::nil_method("id"))
 }

@@ -133,9 +133,8 @@ pub async fn remove_user(
     Path((account_id, user_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let al = accept_language(&req);
     let headers = req.headers().clone();
-    api::serve(app, req, move |call| remove_user_inner(call, account_id, user_id, al, headers, false)).await
+    api::serve(app, req, move |call| remove_user_inner(call, account_id, user_id, headers, false)).await
 }
 
 pub async fn remove_user_web(
@@ -143,14 +142,13 @@ pub async fn remove_user_web(
     Path((account_id, user_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let al = accept_language(&req);
     let headers = req.headers().clone();
     let wants_json = req.uri().path().ends_with(".json")
         || headers
             .get(axum::http::header::ACCEPT)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|a| a.contains("application/json") && !a.contains("text/html"));
-    api::serve(app, req, move |call| remove_user_inner(call, account_id, user_id, al, headers, !wants_json)).await
+    api::serve(app, req, move |call| remove_user_inner(call, account_id, user_id, headers, !wants_json)).await
 }
 
 // ===========================================================================
@@ -162,6 +160,9 @@ async fn available_reports_inner(
     account_id: String,
     al: Option<String>,
 ) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
     english(&call, al.as_deref()).await?;
 
     let account = match resolve_account(&call, &account_id).await? {
@@ -188,29 +189,13 @@ async fn available_reports_inner(
     // `add_description_partials`: Rails reads only these two includes
     let want_desc = includes.iter().any(|i| i == "description_html");
     let want_params = includes.iter().any(|i| i == "parameters_html");
-    let mut terms = None;
-    if want_desc || want_params {
-        // the partials as the captured reports tab renders them: no plugin
-        // report settings or institutional tags
-        let pool = call.ctx.app.db.default_pool();
-        let root_id = account.resolved_root_account_id();
-        if canvas_db::outcomes_rubrics_rows::plugin_settings_by_name(pool, "account_reports").await?.is_some() {
-            return Err(Fallback("available_reports html partials plugin settings"));
-        }
-        let t = edb::term_select(pool, root_id, call.ctx.clock.now_naive()).await?;
-        if t.default.is_none() {
-            // `default_enrollment_term` would create it
-            return Err(Fallback("available_reports html partials without a default term"));
-        }
-        terms = Some(t);
-        if perm.feature_enabled_account(root_id, "institutional_tags").await? {
-            return Err(Fallback("available_reports html partials institutional tags"));
-        }
-    }
-
-    let meta = metadata();
-    let keys: Vec<String> = meta.reports.keys().cloned().collect();
     let pool = call.ctx.app.db.default_pool();
+    let root_id = account.resolved_root_account_id();
+    let enabled = super::pages::enabled_reports(pool).await?;
+    let tags = want_params && perm.feature_enabled_account(root_id, "institutional_tags").await?;
+    let meta = metadata();
+    let keys: Vec<String> = meta.reports.keys()
+        .filter(|key| enabled.as_ref().is_none_or(|set| set.contains(*key))).cloned().collect();
     let last_rows = edb::last_reports_for_account(pool, account.id, &keys).await?;
     let atts = load_report_attachments(&call, last_rows.iter()).await?;
     let user_ids: Vec<i64> = last_rows.iter().map(|r| r.user_id).collect();
@@ -221,8 +206,16 @@ async fn available_reports_inner(
         .collect();
 
     let now = call.ctx.clock.now_naive();
-    let mut results: Vec<(String, Value)> = Vec::with_capacity(meta.reports.len());
+    let terms = if want_desc || want_params {
+        Some(super::pages::report_terms(pool, root_id, now).await?)
+    } else {
+        None
+    };
+    let mut results: Vec<(String, Value)> = Vec::with_capacity(keys.len());
     for (key, rmeta) in &meta.reports {
+        if !keys.contains(key) {
+            continue;
+        }
         let last_run = match last_by_type.get(key.as_str()) {
             Some(row) => Value::Object(account_report_json(row, user_map.get(&row.user_id), &atts, &call.origin, now)?),
             None => Value::Null,
@@ -249,7 +242,9 @@ async fn available_reports_inner(
         obj.insert("last_run".into(), last_run);
         if let Some(terms) = &terms {
             let (desc, params) = super::pages::report_partials(key);
-            let fill = |t: &str| super::pages::fill_terms(&t.replace("%%ACCOUNT%%", &account.id.to_string()), terms);
+            let fill = |t: &str| super::pages::with_institutional_tags(
+                super::pages::fill_terms(&t.replace("%%ACCOUNT%%", &account.id.to_string()), terms), tags,
+            );
             if want_desc && let Some(d) = desc {
                 obj.insert("description_html".into(), fill(d).into());
             }
@@ -275,6 +270,9 @@ async fn reports_index_inner(
     report_raw: String,
     al: Option<String>,
 ) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
     english(&call, al.as_deref()).await?;
 
     let account = match resolve_account(&call, &account_id).await? {
@@ -299,8 +297,8 @@ async fn reports_index_inner(
     let report_type = strip_json(&report_raw);
     let pool = call.ctx.app.db.default_pool();
     let probe = Page::from_params(&call.params, usize::MAX)
-        .ok_or(Fallback("invalid pagination params"))?;
-    let offset = (probe.current.saturating_sub(1) * i128::from(probe.per_page)) as i64;
+        .ok_or(Fallback::INVALID_PAGE)?;
+    let offset = i64::try_from(probe.current.saturating_sub(1).saturating_mul(i128::from(probe.per_page))).unwrap_or(i64::MAX);
     let (rows, total) = edb::list_account_reports(
         pool,
         account.id,
@@ -311,7 +309,7 @@ async fn reports_index_inner(
     .await?;
     let atts = load_report_attachments(&call, rows.iter()).await?;
     let page = Page::from_params(&call.params, total as usize)
-        .ok_or(Fallback("invalid pagination params"))?;
+        .ok_or(Fallback::INVALID_PAGE)?;
     let user_ids: Vec<i64> = rows.iter().map(|r| r.user_id).collect();
     let user_map = load_user_displays(&call, &user_ids).await?;
     let now = call.ctx.clock.now_naive();
@@ -336,6 +334,9 @@ async fn reports_create_inner(
     report_raw: String,
     al: Option<String>,
 ) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
     english(&call, al.as_deref()).await?;
 
     let account = match resolve_account(&call, &account_id).await? {
@@ -362,7 +363,9 @@ async fn reports_create_inner(
 
     let report_type = strip_json(&report_raw);
     let meta = metadata();
-    if !meta.reports.contains_key(report_type) {
+    if !meta.reports.contains_key(report_type)
+        || super::pages::enabled_reports(call.ctx.app.db.default_pool()).await?.is_some_and(|set| !set.contains(report_type))
+    {
         return Ok(call.error(ApiError::NotFound));
     }
 
@@ -370,13 +373,7 @@ async fn reports_create_inner(
     let params_hash = match call.params.value("parameters") {
         Some(Param::Hash(map)) => Some(map),
         Some(Param::Null) | None => None,
-        Some(Param::Str(_)) => {
-            return Err(Fallback::raised("NoMethodError", "undefined method 'to_unsafe_h' for an instance of String".into()));
-        }
-        Some(Param::List(_)) => {
-            return Err(Fallback::raised("NoMethodError", "undefined method 'to_unsafe_h' for an instance of Array".into()));
-        }
-        Some(_) => return Err(Fallback("non-hash account_report parameters")),
+        Some(v) => return Err(Fallback::no_method_on("to_unsafe_h", v)),
     };
 
     if let Some(map) = params_hash {
@@ -511,6 +508,9 @@ async fn reports_show_inner(
     id_raw: String,
     al: Option<String>,
 ) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
     english(&call, al.as_deref()).await?;
 
     let account = match resolve_account(&call, &account_id).await? {
@@ -560,6 +560,9 @@ async fn reports_transition(
     only_running: bool,
     al: Option<String>,
 ) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
     english(&call, al.as_deref()).await?;
 
     let account = match resolve_account(&call, &account_id).await? {
@@ -654,7 +657,7 @@ async fn load_user_displays(
         Ok::<_, canvas_serializers::Unported>(map)
     })
     .await?
-    .map_err(|u| Fallback(u.0))
+    .map_err(Fallback::from)
 }
 
 fn account_report_json(
@@ -742,13 +745,19 @@ async fn load_report_attachments<'a>(
     call: &Call,
     rows: impl Iterator<Item = &'a AccountReportRow>,
 ) -> Result<HashMap<i64, Value>, Fallback> {
+    report_attachments_by_id(call, rows.filter_map(|row| row.attachment_id).collect()).await
+}
+
+pub(super) async fn report_attachments_by_id(
+    call: &Call,
+    ids: Vec<i64>,
+) -> Result<HashMap<i64, Value>, Fallback> {
     use canvas_flags::Env as FlagEnv;
     use canvas_policy::Policy;
     use canvas_policy::files_facts::load_files;
     use canvas_serializers::Unported;
     use canvas_serializers::attachment::{AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json};
 
-    let ids: Vec<i64> = rows.filter_map(|r| r.attachment_id).collect();
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -761,9 +770,8 @@ async fn load_report_attachments<'a>(
         domain_root,
     )
     .await?;
-    if ids.iter().any(|id| !arows.attachments.contains_key(id)) {
-        return Err(Fallback("account_report attachment row missing"));
-    }
+    // A dangling belongs_to is nil, just like an absent attachment id.
+    let ids: Vec<_> = ids.into_iter().filter(|id| arows.attachments.contains_key(id)).collect();
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let mut fscope = arows.policy_scope(me, domain_root);
     fscope.accounts.push(AccountId(site_admin));
@@ -1105,18 +1113,17 @@ fn yval_scalar_str(v: &YVal) -> Option<String> {
 }
 
 // ===========================================================================
-// AccountsController#remove_user (404 / 403 fast-paths; fallback for full removal)
+// AccountsController#remove_user
 // ===========================================================================
 
 async fn remove_user_inner(
     call: Call,
     account_id: String,
     user_id_raw: String,
-    al: Option<String>,
     headers: axum::http::HeaderMap,
     web_html: bool,
 ) -> Outcome {
-    english(&call, al.as_deref()).await?;
+    let locale = api::locale::infer(&call.ctx, api::locale::Context::None).await?;
 
     let account = match resolve_account(&call, &account_id).await? {
         Ok(a) => a,
@@ -1152,92 +1159,71 @@ async fn remove_user_inner(
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
 
-    // `allows_user_to_remove_from_account?`: the first visible pseudonym by
-    // [position, id] grants :delete, and :manage_sis or the remover has no
-    // SIS login in the account
-    let pseudonyms = edb::active_pseudonyms_for_user(pool, target_uid).await?;
-    if pseudonyms.iter().any(|p| p.account_id != account.id) {
-        return Err(Fallback("accounts#remove_user pseudonyms in another account"));
-    }
-    let Some(check) = pseudonyms.first() else {
-        return Err(Fallback("accounts#remove_user without a pseudonym"));
-    };
-    let scope = GroupScope {
-        users: vec![UserId(me), UserId(target_uid)],
-        accounts: vec![AccountId(account.id)],
-        ..Default::default()
-    };
-    let mut perm = Perm::load(&call, &scope).await?;
-    let (update, manage_sis) = perm
-        .ask(|p| {
-            let acct = p.account(AccountId(account.id));
-            let logins = p.grants(acct, Some(UserId(me)), "manage_user_logins");
-            let subset = p.has_subset_of_account_permissions(UserId(target_uid), Some(UserId(me)), AccountId(account.id));
-            let read = p.facts.users.get(&UserId(target_uid)).is_some_and(|u| p.grants(u, Some(UserId(me)), "read"));
-            let update = logins && subset && read;
-            (update, update && p.grants(acct, Some(UserId(me)), "manage_sis"))
-        })
-        .await?;
-    let delete = if check.sis_user_id.is_some() { manage_sis } else { update };
-    let allowed = delete && (manage_sis || !edb::has_active_sis_pseudonym(pool, account.id, me).await?);
+    let mut pseudonyms = edb::active_pseudonyms_for_user(pool, target_uid).await?;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
+    let allowed = super::accounts_extra::can_remove_user(
+        &call.ctx, site_admin, account.id, me, target_uid, &pseudonyms,
+    ).await?;
+    pseudonyms.retain(|p| p.account_id == account.id);
     if !allowed {
         if web_html {
-            let mut res = axum::response::IntoResponse::into_response((
-                StatusCode::UNAUTHORIZED,
-                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                "<h1>Access Denied</h1>",
-            ));
-            res.headers_mut().insert(
-                axum::http::header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            );
-            return Ok(res);
+            return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account.id, None)));
         }
-        return Ok(unauthorized(&call));
+        return api::locale::localized(unauthorized(&call), Some(&locale)).await;
     }
 
-    // `remove_from_root_account`: only what the Rails measurement covers
     let rs = edb::remove_scope(pool, account.id, target_uid).await?;
-    if rs.other_rows {
-        return Err(Fallback("User#remove_from_root_account full cascade"));
-    }
-    for (_, course_id, _) in &rs.enrollments {
-        if canvas_db::enrollments_store::has_enrollment_write_side_effects(pool, *course_id, target_uid).await? {
-            return Err(Fallback("User#remove_from_root_account full cascade"));
-        }
-    }
+    let root_settings = canvas_db::feature_flag_writes::account_settings(pool, root).await?;
+    let pronouns = canvas_policy::facts::Settings::parse(root_settings.as_deref()).truthy("can_add_pronouns");
     let Some(user_row) = edb::user_json_row(pool, target_uid).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     // fail before writing if the answer can't be printed
-    user_to_json(&user_row, call.ctx.clock.now_naive())?;
+    user_to_json(&user_row, pronouns, &locale)?;
 
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
     {
         use canvas_db::enrollments_store as es;
-        for (eid, course_id, _) in &rs.enrollments {
+        for (i, (eid, course_id, _)) in rs.enrollments.iter().enumerate() {
             es::update_enrollment_workflow_state(&mut tx, *eid, "deleted", None, now).await?;
             es::upsert_enrollment_state(&mut tx, *eid, account.id, "deleted", None, None, false, now).await?;
             es::delete_student_allocation_rules(&mut tx, target_uid, *course_id).await?;
             es::soft_delete_enrollment_scores(&mut tx, *eid, now).await?;
+            // Enrollment#destroy recalculates the user's remaining scores
+            // before destroying the next enrollment in the same course.
+            let remaining: Vec<_> = rs.enrollments[i + 1..].iter()
+                .filter_map(|(other, cid, _)| (cid == course_id).then_some(*other))
+                .collect();
+            if !remaining.is_empty() {
+                canvas_db::grade_calculator::recompute_remaining(
+                    pool, &mut tx, target_uid, *course_id, &remaining, now,
+                ).await?;
+            }
         }
     }
+    let mut courses: Vec<_> = rs.enrollments.iter().map(|(_, id, _)| *id).collect();
+    courses.sort_unstable();
+    courses.dedup();
+    canvas_db::fuc_tail3_rows::delete_submission_and_group_rows(
+        &mut tx, target_uid, courses, Some(account.id), now,
+    ).await?;
+    edb::remove_user_links(&mut tx, target_uid, now).await?;
     for p in &pseudonyms {
-        let mut raw = [0u8; 15];
-        getrandom::fill(&mut raw).map_err(|_| Fallback("random token"))?;
-        let token = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw);
+        let token = crate::ctx::random_alnum(20);
         edb::delete_pseudonym_for_removal(&mut tx, p.id, &token, now).await?;
     }
     if !rs.other_roots {
         edb::retire_user_channels(&mut tx, target_uid, now).await?;
     }
     edb::delete_root_user_associations(&mut tx, account.id, target_uid).await?;
-    canvas_db::enrollments_store::touch_user(&mut tx, target_uid, now).await?;
-    tx.commit().await?;
+    if !rs.enrollments.is_empty() {
+        canvas_db::enrollments_store::touch_user(&mut tx, target_uid, now).await?;
+    }
+    tx.commit().await.map_err(Fallback::after_write)?;
 
     // auditors, after the rows they name (as Rails' after_save hooks)
-    if canvas_db::settings::get(pool, "pseudonym_auditor_killswitch").await?.as_deref() != Some("true") {
+    if canvas_db::settings::get(pool, "pseudonym_auditor_killswitch").await.map_err(Fallback::after_write)?.as_deref() != Some("true") {
         let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "rust".to_string());
         let pid = std::process::id().to_string();
         for p in &pseudonyms {
@@ -1245,41 +1231,44 @@ async fn remove_user_inner(
             canvas_db::auth_rows::insert_pseudonym_audit(
                 pool, p.id, account.id, 0, "deleted", &hostname, &pid, &crate::page::uuid_v4(), None, now,
             )
-            .await?;
+            .await.map_err(Fallback::after_write)?;
         }
     }
     for au in &rs.account_user_ids {
         canvas_db::accounts_roles_rows::soft_delete_account_user(pool, *au, target_uid, account.id, me, false, &crate::page::uuid_v4(), now)
-            .await?;
+            .await.map_err(Fallback::after_write)?;
     }
 
-    let row = edb::user_json_row(pool, target_uid).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
+    let row = edb::user_json_row(pool, target_uid).await.map_err(Fallback::after_write)?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut res = if web_html {
-        crate::redirect::found(&format!("{}/accounts/{}/users", call.origin, account.id))
+        let res = crate::redirect::found(&format!("{}/accounts/{}/users", call.origin, account.id));
+        let res = crate::routes::auth::login_redirect::cache_buster(crate::page::error_pages::is_xhr(&headers), res);
+        crate::page::frame_ancestors(res, &crate::routes::modules::default_host(&call.ctx).unwrap_or_default())
     } else {
         let body =
-            json!({ "user": user_to_json(&row, now).map_err(crate::api::Fallback::after_write)? });
+            json!({ "user": user_to_json(&row, pronouns, &locale).map_err(crate::api::Fallback::after_write)? });
         call.json(body)
     };
     if let (Some(name), crate::auth::Source::Session) =
         (row.name.as_deref(), &call.ctx.login.as_ref().unwrap().source)
     {
         // `flash[:notice]` in the session
-        add_flash_cookie(&call, &headers, &mut res, "notice", &format!("{name} successfully deleted"));
+        let message = crate::i18n::t(
+            &locale, "accounts.user_deleted_message", "%{username} successfully deleted", &[("username", name)],
+        );
+        add_flash_cookie(&call, &headers, &mut res, "notice", &message);
     }
     Ok(res)
 }
 
 /// `User#to_json`: every column but `serialization_excludes`, through the
 /// readers `User` overrides.
-fn user_to_json(u: &edb::UserJsonRow, _now: chrono::NaiveDateTime) -> Result<Value, Fallback> {
+fn user_to_json(u: &edb::UserJsonRow, show_pronouns: bool, locale: &str) -> Result<Value, Fallback> {
     let t = |d: Option<chrono::NaiveDateTime>| d.map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string());
-    if u.time_zone.is_some() || u.locale.is_some() || u.pronouns.is_some() {
-        return Err(Fallback("remove_user user json time zone, locale or pronouns"));
-    }
-    let Some(sortable) = u.sortable_name.clone() else {
-        return Err(Fallback("remove_user user json sortable_name"));
-    };
+    let sortable = u.sortable_name.clone().unwrap_or_else(||
+        canvas_serializers::user::last_name_first(u.name.as_deref(), None, false)
+    );
+    let pronouns = u.pronouns.as_deref().filter(|_| show_pronouns).map(|v| crate::i18n::pronouns(locale, v));
     // `self["preferences"] ||= {}`, then the hash's own `as_json`
     let preferences = match u.preferences.as_deref().map(str::trim) {
         None | Some("") => json!({}),
@@ -1298,7 +1287,7 @@ fn user_to_json(u: &edb::UserJsonRow, _now: chrono::NaiveDateTime) -> Result<Val
         "name": u.name,
         "sortable_name": sortable,
         "workflow_state": u.workflow_state,
-        "time_zone": null,
+        "time_zone": u.time_zone,
         "created_at": t(Some(u.created_at)),
         "updated_at": t(Some(u.updated_at)),
         "avatar_image_url": u.avatar_image_url,
@@ -1316,7 +1305,7 @@ fn user_to_json(u: &edb::UserJsonRow, _now: chrono::NaiveDateTime) -> Result<Val
         "subscribe_to_emails": u.subscribe_to_emails,
         "preferences": preferences,
         "avatar_state": avatar_state,
-        "locale": null,
+        "locale": u.locale.as_deref().filter(|v| crate::api::locale::available(v)),
         "browser_locale": u.browser_locale,
         "unread_conversations_count": u.unread_conversations_count,
         "stuck_sis_fields": stuck,
@@ -1327,7 +1316,7 @@ fn user_to_json(u: &edb::UserJsonRow, _now: chrono::NaiveDateTime) -> Result<Val
         "lti_context_id": u.lti_context_id,
         "turnitin_id": u.turnitin_id,
         "lti_id": u.lti_id,
-        "pronouns": null,
+        "pronouns": pronouns,
         "root_account_ids": u.root_account_ids.clone().unwrap_or_default(),
         "merged_into_user_id": u.merged_into_user_id,
         "instructure_identity_id": u.instructure_identity_id,

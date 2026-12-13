@@ -7,9 +7,7 @@
 //! - `POST /accounts/:id/brand_configs/save_to_user_session` and `save_to_account`
 //!
 //! Every action runs `require_account_context`, `require_account_management`
-//! and (but `destroy`) `require_account_branding`; the refusals stay in Rails.
-//! Configs with a parent (a branded parent account), image uploads and
-//! sanitized textarea values stay in Rails too.
+//! and (except `destroy`) `require_account_branding`.
 
 use crate::page::error_pages::ErrorAt;
 use axum::extract::{Path, Request, State};
@@ -32,26 +30,38 @@ use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_sym_h
 const OVERRIDES: [&str; 4] = ["js_overrides", "css_overrides", "mobile_js_overrides", "mobile_css_overrides"];
 
 pub async fn show(State(app): State<AppState>, Path(account_id): Path<String>, req: Request) -> Response {
-    page::serve(app, req, move |req| preview_page(req, account_id)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| preview_page(req, account_id)).await
 }
 
 pub async fn index(State(app): State<AppState>, Path(account_id): Path<String>, req: Request) -> Response {
-    page::serve(app, req, move |req| index_page(req, account_id)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| index_page(req, account_id)).await
 }
 
 pub async fn create(State(app): State<AppState>, Path(account_id): Path<String>, req: Request) -> Response {
-    let headers = req.headers().clone();
+    let (mut parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     api::serve_json(app, req, move |call| async move {
-        // the theme editor's Cancel submits a form with `_method=delete`
-        // (`Rack::MethodOverride`)
-        if call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("delete")) {
-            return session_action(call, account_id, headers, Action::Destroy).await;
-        }
-        if call.params.get("_method").is_some() {
-            return Err(Fallback("brand_configs _method override"));
+        // Rack::MethodOverride reads POST form data, not a JSON attribute.
+        let headers = &parts.headers;
+        let form = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/x-www-form-urlencoded") || v.starts_with("multipart/form-data"));
+        if form && let Some(method) = call.params.get("_method") {
+            match method.to_ascii_uppercase().as_str() {
+                "DELETE" => return session_action(call, account_id, parts.headers, Action::Destroy).await,
+                "GET" | "HEAD" => {
+                    parts.method = axum::http::Method::GET;
+                    return index_page(Req::from_parts(call.ctx, &parts), account_id).await;
+                }
+                "PUT" | "PATCH" | "OPTIONS" | "LINK" | "UNLINK" => return Err(Fallback::NO_ROUTE),
+                _ => {}
+            }
         }
         let lang = headers.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()).map(str::to_string);
-        create_action(call, account_id, lang).await
+        let xhr = headers.get("x-requested-with").and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+        create_action(call, account_id, lang).await.map(|res| {
+            crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res)
+        })
     })
     .await
 }
@@ -63,7 +73,7 @@ pub async fn destroy(State(app): State<AppState>, Path(account_id): Path<String>
 
 pub async fn save_to_user_session(State(app): State<AppState>, Path(account_id): Path<String>, req: Request) -> Response {
     let headers = req.headers().clone();
-    api::serve(app, req, move |call| session_action(call, account_id, headers, Action::SaveToUserSession)).await
+    api::serve_json(app, req, move |call| session_action(call, account_id, headers, Action::SaveToUserSession)).await
 }
 
 pub async fn save_to_account(State(app): State<AppState>, Path(account_id): Path<String>, req: Request) -> Response {
@@ -82,29 +92,18 @@ async fn page_gate(
     shell: &Shell,
     raw: &str,
 ) -> Result<Result<(AccountShell, canvas_db::accounts_rows::AccountRow), Response>, Fallback> {
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
-    // `require_account_context`: `api_find(Account.active, id)`
-    let account_id = if raw == "self" {
-        shell.root.id
-    } else {
-        let pool = req.ctx.app.db.default_pool();
-        match crate::api::find::plain_id(raw)? {
-            Some(id) if canvas_db::accounts_rows::find_account(pool, id).await?.is_some_and(|a| a.workflow_state != "deleted") => id,
-            _ => return Err(Fallback::not_found_at(ErrorAt::default())),
-        }
-    };
-    if account_id == shell.site_admin {
-        return Err(Fallback("brand_configs on site_admin"));
-    }
-    let ctx = AccountShell::load(req, shell, account_id, &["manage_account_settings"]).await?;
+    let account_id = crate::api::find::account_id(&req.ctx, raw)
+        .await?
+        .ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
+    let pool = req.ctx.app.db.default_pool();
+    let account = canvas_db::accounts_rows::find_account(pool, account_id)
+        .await?
+        .filter(|a| a.workflow_state != "deleted")
+        .ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
+    let ctx = AccountShell::load_or_site_admin(req, shell, account_id, &["manage_account_settings"]).await?;
     if !ctx.can("manage_account_settings") {
         return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account_id, None) }));
     }
-    let pool = req.ctx.app.db.default_pool();
-    // the row `require_account_context` just found
-    let account = canvas_db::accounts_rows::find_account(pool, account_id).await?.ok_or(Fallback::NOT_FOUND)?;
     if !branding_allowed(pool, &account).await? {
         return branding_refused(&req.ctx, &req.base_url(), account.id, &shell.locale).map(Err);
     }
@@ -132,13 +131,32 @@ pub(super) fn branding_refused(ctx: &crate::ctx::Ctx, origin: &str, account_id: 
     crate::routes::auth::session_cookie::flash_redirect(ctx, &format!("{origin}/accounts/{account_id}"), "error", &msg, false)
 }
 
-/// `first_parent_brand_config`: any branded account above this one.
-pub(super) async fn no_parent_config(pool: &canvas_db::PgPool, account_id: i64) -> Result<(), Fallback> {
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-    if bdb::parent_chain_has_brand_config(pool, account_id, site_admin).await? {
-        return Err(Fallback("brand_configs parent brand config"));
+pub(super) async fn parent_config(ctx: &crate::ctx::Ctx, account_id: i64) -> Result<Option<Value>, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let site_admin = crate::site_admin::id(ctx).await?;
+    bdb::parent_config(pool, account_id, site_admin).await?.as_deref().map(config_json).transpose()
+}
+
+/// `active_brand_config(ignore_parents: true)` still honors a preview
+/// selected in the session and the K–12 default.
+pub(super) async fn active_config(
+    req: &Req,
+    shell: &Shell,
+    account: &canvas_db::accounts_rows::AccountRow,
+) -> Result<Option<Value>, Fallback> {
+    if shell.flag(Owner::User, "high_contrast") {
+        return Ok(None);
     }
-    Ok(())
+    let pool = req.ctx.app.db.default_pool();
+    let md5 = req.ctx.session.as_ref().and_then(|s| s.brand_config.as_ref())
+        .unwrap_or(&account.brand_config_md5);
+    if let Some(md5) = md5 && let Some(raw) = bdb::config_json(pool, md5).await? {
+        return config_json(&raw).map(Some);
+    }
+    if shell.k12() {
+        return Ok(Some(page::brand::k12(pool).await?.json));
+    }
+    Ok(None)
 }
 
 /// `show`: the static sample page in the account's layout.
@@ -171,6 +189,70 @@ fn base_variables() -> &'static Value {
     fixture(include_str!("brand_base_variables.json"), &V)
 }
 
+/// `BrandableCSS.all_brand_variable_values`. The default fixture already
+/// contains the resolved asset URLs. Follow references before computing
+/// shades so an inherited primary color also changes the primary button.
+fn brand_values(config: Option<&Value>) -> Value {
+    let mut values = base_variables().clone();
+    let Some(vars) = config.and_then(|c| c["variables"].as_object()) else {
+        return values;
+    };
+    let definitions = variables_map().as_object().expect("brand variable map");
+    for (key, definition) in definitions {
+        let source = definition["default"].as_str().and_then(|s| s.strip_prefix('$'));
+        if let Some(value) = vars.get(key).filter(|v| !v.as_str().is_some_and(|s| s.trim().is_empty())) {
+            values[key] = value.clone();
+        } else if let Some(source) = source {
+            values[key] = values[source].clone();
+        }
+    }
+    for key in base_variables().as_object().expect("brand base variables").keys() {
+        if definitions.contains_key(key) {
+            continue;
+        }
+        let Some((name, percent)) = key.rsplit_once('-') else { continue };
+        let Some((name, operation)) = name.rsplit_once('-') else { continue };
+        let amount = percent.parse::<f64>().expect("computed color percentage") / 100.0;
+        values[key] = json!(shade(&values[name], operation == "lightened", amount));
+    }
+    values
+}
+
+/// `CanvasColor::Color.parse`, `lighten` and `darken`. The adjustment
+/// truncates each channel's delta before applying it. Alpha is unchanged.
+fn shade(color: &Value, lighten: bool, amount: f64) -> String {
+    static COLORS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let named = fixture(include_str!("brand_named_colors.json"), &COLORS);
+    let mut rgba = [255u8; 4];
+    if let Some(gray) = color.as_i64() {
+        rgba[..3].fill(gray.clamp(0, 255) as u8);
+    } else if let Some(s) = color.as_str() {
+        let s = named.get(s).and_then(Value::as_str).unwrap_or(s);
+        let hex = s.split(|c: char| !c.is_ascii_hexdigit()).find(|part| part.len() >= 3).unwrap_or("");
+        let len = hex.len().min(8);
+        let width = if len <= 4 { 1 } else { 2 };
+        if matches!(len, 3 | 4 | 6 | 8) {
+            for (i, channel) in rgba.iter_mut().take(len / width).enumerate() {
+                let n = u8::from_str_radix(&hex[i * width..(i + 1) * width], 16).expect("hex channel");
+                *channel = if width == 1 { n * 17 } else { n };
+            }
+        }
+    }
+    for channel in &mut rgba[..3] {
+        if lighten {
+            *channel += (f64::from(255 - *channel) * amount) as u8;
+        } else {
+            *channel -= (f64::from(*channel) * amount) as u8;
+        }
+    }
+    let [r, g, b, a] = rgba;
+    let mut result = format!("#{r:02X}{g:02X}{b:02X}");
+    if a != 255 {
+        result.push_str(&format!("{a:02X}"));
+    }
+    result
+}
+
 /// `BrandableCSS.variables_map`, dumped from Rails.
 fn variables_map() -> &'static Value {
     static V: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
@@ -185,19 +267,15 @@ pub(super) fn config_json(raw: &str) -> Result<Value, Fallback> {
         // `serialize :variables, type: Hash` loads nil as `{}`
         None => Value::Object(Map::new()),
         Some(y) => {
-            let (Yaml::Hash(h) | Yaml::HashWithIndifferentAccess(h)) =
-                crate::api::raised::yaml(y)?
-            else {
-                return Err(Fallback("brand variables shape"));
-            };
-            let mut m = Map::new();
-            for (k, v) in h {
-                let ((Yaml::Str(k) | Yaml::Symbol(k)), Yaml::Str(v)) = (k, v) else {
-                    return Err(Fallback("brand variable value"));
-                };
-                m.insert(k, Value::String(v));
+            let value = api::raised::yaml(y)?;
+            match value {
+                Yaml::Nil => json!({}),
+                Yaml::Hash(_) | Yaml::HashWithIndifferentAccess(_) => api::raised::yaml_as_json(&value)?,
+                _ => return Err(Fallback::raised(
+                    "ActiveRecord::SerializationTypeMismatch",
+                    "Attribute was supposed to be a Hash".into(),
+                )),
             }
-            Value::Object(m)
         }
     };
     row.insert("variables".into(), vars);
@@ -210,7 +288,7 @@ pub(super) fn config_json(raw: &str) -> Result<Value, Fallback> {
     Ok(Value::Object(row))
 }
 
-/// `index`: the Themes page, for an account with no branded parent.
+/// `index`: the Themes page.
 async fn index_page(mut req: Req, raw: String) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
@@ -219,23 +297,12 @@ async fn index_page(mut req: Req, raw: String) -> Result<Response, Fallback> {
         Err(res) => return Ok(res),
     };
     let pool = req.ctx.app.db.default_pool();
-    no_parent_config(pool, account.id).await?;
-    if shell.k12() {
-        return Err(Fallback("brand_configs k12 base config"));
-    }
-    // `active_brand_config(ignore_parents: true)`
-    let active_md5 = match req.ctx.session.as_ref().and_then(|s| s.brand_config.clone()) {
-        Some(md5) => md5,
-        None if shell.flag(Owner::User, "high_contrast") => None,
-        None => account.brand_config_md5.clone(),
+    let base = match parent_config(&req.ctx, account.id).await? {
+        Some(config) => Some(config),
+        None if shell.k12() => Some(page::brand::k12(pool).await?.json),
+        None => None,
     };
-    let active = match &active_md5 {
-        Some(md5) if !shell.flag(Owner::User, "high_contrast") => match bdb::config_json(pool, md5).await? {
-            Some(raw) => config_json(&raw)?,
-            None => Value::Null,
-        },
-        _ => Value::Null,
-    };
+    let active = active_config(&req, &shell, &account).await?;
     let mut shared = vec![];
     for (row, bc) in bdb::visible_shared(pool, account.id).await? {
         let mut m = Map::new();
@@ -252,7 +319,7 @@ async fn index_page(mut req: Req, raw: String) -> Result<Response, Fallback> {
     env.insert(
         "brandConfigStuff".into(),
         json!({
-            "baseBrandableVariables": base_variables(),
+            "baseBrandableVariables": brand_values(base.as_ref()),
             "brandableVariableDefaults": variables_map(),
             "accountID": account.id.to_string(),
             "sharedBrandConfigs": shared,
@@ -291,10 +358,6 @@ async fn call_gate(
         Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
     };
     let pool = call.ctx.app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-    if site_admin == Some(account.id) {
-        return Err(Fallback("brand_configs on site_admin"));
-    }
     let me = login.user.id;
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -312,16 +375,49 @@ async fn call_gate(
     Ok(Ok((account, me)))
 }
 
-/// Ruby's `String#inspect` for the strings it leaves unescaped; `None` otherwise.
-fn inspect(s: &str) -> Option<String> {
-    let b = s.as_bytes();
-    let plain = b.iter().enumerate().all(|(i, &c)| {
-        (0x20..0x7f).contains(&c)
-            && c != b'"'
-            && c != b'\\'
-            && !(c == b'#' && matches!(b.get(i + 1), Some(b'{' | b'$' | b'@')))
-    });
-    plain.then(|| format!("\"{s}\""))
+/// `process_variables` filters out unknown and blank values before validating
+/// textarea content. The editor also sends image URLs as ordinary strings.
+fn process_variables(input: Option<&Param>) -> Result<Param, Fallback> {
+    let mut vars = indexmap::IndexMap::new();
+    let values = match input {
+        None | Some(Param::Null | Param::Bool(false)) => return Ok(Param::Hash(vars)),
+        Some(Param::Hash(values)) => values,
+        Some(other) => return Err(Fallback::no_method_on("to_unsafe_h", other)),
+    };
+    for (key, value) in values {
+        if value.blank() || matches!(value, Param::Bool(false)) {
+            continue;
+        }
+        let Some(conf) = variables_map().get(key) else { continue };
+        let clean = if conf["type"] == "textarea" {
+            let Param::Str(text) = value else {
+                return Err(Fallback::no_method_on("match?", value));
+            };
+            if text.bytes().any(|b| matches!(b, 0..=8 | 11 | 12 | 14..=31 | 127)) {
+                return Err(Fallback::raised("ActionController::BadRequest", format!("{key} contains invalid characters")));
+            }
+            if text.chars().count() > 500 {
+                return Err(Fallback::raised("ActionController::BadRequest", format!("{key} cannot exceed 500 characters")));
+            }
+            Param::Str(crate::user_content::sanitize_default(text)?)
+        } else {
+            value.clone()
+        };
+        vars.insert(key.clone(), clean);
+    }
+    Ok(Param::Hash(vars))
+}
+
+/// `BrandConfig.for` applies `with_indifferent_access` recursively, including
+/// to hashes nested inside an array.
+fn indifferent_yaml(value: &Param) -> Yaml {
+    match value {
+        Param::Hash(values) => Yaml::HashWithIndifferentAccess(
+            values.iter().map(|(k, v)| (Yaml::Str(k.clone()), indifferent_yaml(v))).collect(),
+        ),
+        Param::List(values) => Yaml::Array(values.iter().map(indifferent_yaml).collect()),
+        _ => crate::routes::gradebook::json_to_yaml(&value.to_json()),
+    }
 }
 
 /// `create`: `process_variables`, `BrandConfig.for`, and for a new config its
@@ -333,40 +429,17 @@ async fn create_action(call: Call, raw: String, lang: Option<String>) -> Outcome
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    no_parent_config(pool, account.id).await?;
-    let map = variables_map().as_object().expect("brand_variable_defaults.json is an object");
-    let mut vars: Vec<(String, String)> = vec![];
-    match call.params.value("brand_config").and_then(|b| b.get("variables")) {
-        None | Some(Param::Null) => {}
-        Some(Param::Hash(h)) => {
-            for (k, v) in h {
-                let Some(conf) = map.get(k) else { continue };
-                let v = match v {
-                    Param::Str(s) => s.clone(),
-                    Param::Null => continue,
-                    _ => return Err(Fallback("brand_configs variable shape")),
-                };
-                if v.is_empty() {
-                    continue;
-                }
-                if conf["type"] == "textarea" {
-                    return Err(Fallback("brand_configs sanitized textarea"));
-                }
-                vars.push((k.clone(), v));
-            }
-        }
-        Some(_) => return Err(Fallback("brand_configs variables shape")),
-    }
-    let mut overrides: Vec<Option<String>> = vec![];
-    for k in OVERRIDES {
-        overrides.push(match call.params.value(k) {
-            None | Some(Param::Null) => None,
-            Some(Param::Str(s)) => Some(s.clone()),
-            Some(_) => return Err(Fallback("brand_configs override upload")),
-        });
-    }
-    let variables = (call.params.value("brand_config").and_then(|b| b.get("variables")).is_some()).then_some(&vars);
-    let default = vars.is_empty() && overrides.iter().all(|o| o.as_deref().is_none_or(|s| s.trim().is_empty()));
+    let parent = parent_config(&call.ctx, account.id).await?;
+    let parent_md5 = parent.as_ref().and_then(|p| p["md5"].as_str());
+    crate::after_write::note_error_at(ErrorAt::new("Account", account.id, Some("brand_configs")));
+    let variables = process_variables(call.params.value("brand_config").and_then(|b| b.get("variables")))?;
+    // ActiveRecord casts the four override columns to strings before hashing.
+    let overrides = OVERRIDES.map(|k| match call.params.value(k) {
+        None | Some(Param::Null) => None,
+        Some(Param::Bool(b)) => Some(if *b { "t" } else { "f" }.to_string()),
+        Some(v) => Some(v.ruby_to_s()),
+    });
+    let default = variables.blank() && overrides.iter().flatten().all(|s| s.trim().is_empty());
     let empty_config = json!({
         "md5": null, "variables": {}, "share": false, "name": null, "created_at": null,
         "js_overrides": null, "css_overrides": null, "mobile_js_overrides": null,
@@ -376,40 +449,33 @@ async fn create_action(call: Call, raw: String, lang: Option<String>) -> Outcome
         // `BrandConfig.default`: a new, empty config
         return Ok(call.json(json!({ "brand_config": empty_config })));
     }
-    if overrides.iter().any(|o| o.as_deref().is_some_and(|s| !s.is_empty())) {
-        return Err(Fallback("brand_configs css/js overrides"));
+    // `BrandConfig.md5_for` removes Ruby 3.4's spaces around hash arrows
+    // from each attribute, including any inside a quoted string.
+    let mut digest = variables.ruby_to_s().replace(" => ", "=>");
+    digest.push_str(parent_md5.unwrap_or_default());
+    for value in overrides.iter().flatten() {
+        digest.push_str(&value.replace(" => ", "=>"));
     }
-    // `md5_for`: `variables.to_s` (no spaces around `=>`), parent and overrides
-    let vars_s = match variables {
-        None => String::new(),
-        Some(v) => {
-            let mut parts = vec![];
-            for (k, val) in v {
-                parts.push(format!("{}=>{}", inspect(k).ok_or(Fallback("brand_configs inspect"))?, inspect(val).ok_or(Fallback("brand_configs inspect"))?));
-            }
-            format!("{{{}}}", parts.join(", "))
-        }
-    };
-    let md5 = crate::file_store::md5_hex(vars_s.as_bytes());
+    let md5 = crate::file_store::md5_hex(digest.as_bytes());
     if let Some(existing) = bdb::config_json(pool, &md5).await? {
         return Ok(call.json(json!({ "brand_config": config_json(&existing)? })));
     }
     let mut json_cfg = empty_config.clone();
     json_cfg["md5"] = json!(md5);
-    json_cfg["variables"] = Value::Object(vars.iter().map(|(k, v)| (k.clone(), json!(v))).collect());
+    json_cfg["variables"] = variables.to_json();
+    json_cfg["parent_md5"] = json!(parent_md5);
     for (k, o) in OVERRIDES.iter().zip(&overrides) {
         json_cfg[*k] = json!(o);
     }
-    let yaml_vars = variables.map(|v| {
-        // `BrandConfig.for` takes `attrs.with_indifferent_access`
-        yaml::encode(&Yaml::HashWithIndifferentAccess(v.iter().map(|(k, val)| (Yaml::Str(k.clone()), Yaml::Str(val.clone()))).collect()))
-    });
+    let yaml_vars = (!variables.blank()).then(|| yaml::encode(&indifferent_yaml(&variables)));
+    let shard = canvas_db::default_shard_id(pool).await?;
     let now = call.ctx.clock.now_naive();
     let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
-    bdb::insert_config(&mut conn, &md5, yaml_vars.as_deref(), &overrides, now).await?;
-    let id = bdb::create_progress(&mut conn, me, "User", me, "brand_config_save_and_sync_to_s3", None, now).await?;
+    bdb::insert_config(&mut conn, &md5, yaml_vars.as_deref(), parent_md5, &overrides, now).await.map_err(Fallback::after_write)?;
+    let id = bdb::create_progress(&mut conn, me, "User", me, "brand_config_save_and_sync_to_s3", None, now)
+        .await
+        .map_err(Fallback::after_write)?;
     let progress = progress_row(&mut conn, id).await.map_err(crate::api::Fallback::after_write)?;
-    let shard = canvas_db::default_shard_id(pool).await?;
     let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
     opts.priority = canvas_jobs::queue::priority::HIGH;
     ruby::progress_process_job(
@@ -429,7 +495,7 @@ async fn create_action(call: Call, raw: String, lang: Option<String>) -> Outcome
 }
 
 async fn progress_row(conn: &mut canvas_db::PgConnection, id: i64) -> Result<canvas_jobs::progress::Progress, Fallback> {
-    canvas_jobs::progress::find(conn, id).await.map_err(Fallback::after_write)?.ok_or(Fallback("progress row"))
+    canvas_jobs::progress::find(conn, id).await.map_err(Fallback::after_write)?.ok_or_else(|| Fallback::after_write("progress row disappeared"))
 }
 
 fn progress_json(p: &canvas_jobs::progress::Progress, origin: &str) -> Value {
@@ -456,15 +522,30 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
+    crate::after_write::note_error_at(ErrorAt::new("Account", account.id, Some("brand_configs")));
     let (mut session, before) = load_session(&call).await?;
     let old = session.delete("brand_config");
     let old_md5 = match &old {
         None | Some(SessionVal::Nil) => None,
         Some(h @ SessionVal::Hash(..)) => match sym_get(h, "md5") {
             Some(SessionVal::Nil) | None => None,
-            Some(v) => Some(v.as_str().ok_or(Fallback("brand_configs session shape"))?),
+            Some(SessionVal::Int(n)) => Some(n.to_string()),
+            Some(SessionVal::Bool(b)) => Some(b.to_string()),
+            Some(SessionVal::Symbol(s)) => Some(s.clone()),
+            Some(v) => v.as_str(),
         },
-        Some(_) => return Err(Fallback("brand_configs session shape")),
+        Some(SessionVal::Str(..) | SessionVal::Array(_) | SessionVal::Int(_)) => {
+            return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()));
+        }
+        Some(SessionVal::Symbol(_)) => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
+        Some(value) => {
+            let receiver = match value {
+                SessionVal::Bool(true) => "true",
+                SessionVal::Bool(false) => "false",
+                _ => "an instance of Time",
+            };
+            return Err(Fallback::raised("NoMethodError", format!("undefined method '[]' for {receiver}")));
+        }
     };
     let old_type = old.as_ref().and_then(|h| sym_get(h, "type")).cloned();
     match action {
@@ -480,18 +561,28 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
         Action::SaveToUserSession => {
             let new = match call.params.value("brand_config_md5") {
                 Some(Param::Str(s)) if s.is_empty() => {
-                    no_parent_config(pool, account.id).await?;
-                    Some((None, "default"))
+                    let parent = parent_config(&call.ctx, account.id).await?;
+                    Some((parent.and_then(|p| p["md5"].as_str().map(str::to_owned)), "default"))
                 }
-                Some(Param::Str(s)) => {
-                    // `BrandConfig.find` raises for an unknown md5
-                    if bdb::config_json(pool, s).await?.is_none() {
-                        return Err(Fallback("brand_configs unknown md5"));
+                None | Some(Param::Null | Param::Bool(false)) => None,
+                Some(param) => {
+                    let ids = match param {
+                        Param::List(ids) => ids.as_slice(),
+                        id => std::slice::from_ref(id),
+                    };
+                    for id in ids {
+                        if matches!(id, Param::Hash(_)) {
+                            return Err(Fallback::raised("TypeError", "can't quote ActionController::Parameters".into()));
+                        }
+                        if bdb::config_json(pool, &id.ruby_to_s()).await?.is_none() {
+                            return Err(Fallback::not_found_at(ErrorAt::new("Account", account.id, Some("brand_configs"))));
+                        }
                     }
-                    Some((Some(s.clone()), "base"))
+                    if matches!(param, Param::List(_)) {
+                        return Err(Fallback::no_method_on("md5", param));
+                    }
+                    Some((Some(param.ruby_to_s()), "base"))
                 }
-                None | Some(Param::Null) => None,
-                Some(_) => return Err(Fallback("brand_configs md5 shape")),
             };
             let new_md5 = new.as_ref().and_then(|(m, _)| m.clone());
             match &new {
@@ -524,7 +615,7 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
             if let Some(md5) = &new_md5
                 && bdb::config_json(pool, md5).await?.is_none()
             {
-                return Err(Fallback("brand_configs unknown md5"));
+                return Err(Fallback::not_found_at(ErrorAt::new("Account", account.id, Some("brand_configs"))));
             }
             let now = call.ctx.clock.now_naive();
             let shard = canvas_db::default_shard_id(pool).await?;
@@ -554,7 +645,7 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
                 .await
                 .map_err(crate::api::Fallback::after_write)?;
             if let Some(md5) = &account.brand_config_md5 {
-                bdb::destroy_if_unused(pool, md5).await?;
+                bdb::destroy_if_unused(pool, md5).await.map_err(Fallback::after_write)?;
             }
             let body = json!({ "subAccountProgresses": [progress_json(&progress, &call.origin)] });
             let mut res = call.json(body);
@@ -603,5 +694,5 @@ fn redirect(call: &Call, session: SessionHash, before: Entries, to: &str) -> Out
     // an action's redirect: `cache_buster` runs
     let mut res = crate::routes::modules::redirect_302(to, true)?;
     write_session(call, &mut res, session, before);
-    Ok(res)
+    Ok(page::frame_ancestors(res, &crate::routes::modules::default_host(&call.ctx).unwrap_or_default()))
 }

@@ -303,7 +303,9 @@ async fn web_update_action(
     // `before_action :require_user`
     if call.ctx.login.is_none() {
         if is_json {
-            return Ok(call.error(ApiError::Unauthenticated));
+            let mut res = call.error(ApiError::Unauthenticated);
+            res.headers_mut().remove(axum::http::header::WWW_AUTHENTICATE);
+            return Ok(res);
         }
         return Err(Fallback::LOGIN_REQUIRED);
     }
@@ -392,9 +394,9 @@ async fn web_update_action(
     }
 
     // a nil `params[:account]`: `[:terms_of_service]` on a root, else `.delete`
+    crate::after_write::note_context("Account", account.id);
+    crate::after_write::note_error_at(ErrorAt { before_format: true, ..ErrorAt::new("Account", account.id, None) });
     let Some(Param::Hash(orig_acct_map)) = call.params.value("account") else {
-        crate::after_write::note_context("Account", account.id);
-        crate::after_write::note_error_at(ErrorAt { before_format: true, ..ErrorAt::new("Account", account.id, None) });
         return Err(Fallback::nil_method(if account.is_root() { "[]" } else { "delete" }));
     };
 
@@ -403,14 +405,28 @@ async fn web_update_action(
     let mut settings_params: Option<IndexMap<String, Param>> = match acct_params.shift_remove("settings") {
         Some(Param::Hash(m)) => Some(m),
         None | Some(Param::Null) => None,
-        _ => return Err(Fallback("accounts#update non-hash settings")),
+        Some(p @ Param::Bool(false)) => return Err(Fallback::no_method_on("delete", &p)),
+        Some(p @ Param::Bool(true)) => return Err(Fallback::no_method_on("[]", &p)),
+        Some(_) => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
     };
     // `Account#settings=` (which prunes nils) runs only for `account[settings]`
     let settings_assigned = settings_params.is_some();
 
-    // Bail out early on rare features we don't port here
-    if acct_params.contains_key("parent_account") {
-        return Err(Fallback("accounts#update parent_account"));
+    if let Some(parent) = acct_params.get("parent_account") {
+        let class = match parent {
+            Param::Str(_) => Some("String"),
+            Param::Num(n) if n.contains(['.', 'e', 'E']) => Some("Float"),
+            Param::Num(_) => Some("Integer"),
+            Param::Bool(true) => Some("TrueClass"),
+            Param::Bool(false) => Some("FalseClass"),
+            _ => None,
+        };
+        if let Some(class) = class {
+            // ActiveRecord also prints the Ruby process's class object ids.
+            return Err(Fallback::raised("ActiveRecord::AssociationTypeMismatch", format!(
+                "Account expected, got {} which is an instance of {class}", parent.ruby_inspect()
+            )));
+        }
     }
     // `turnitin_shared_secret=`: skipped when blank, else encrypted
     let turnitin_secret = match acct_params.get("turnitin_shared_secret") {
@@ -428,17 +444,17 @@ async fn web_update_action(
             ))
         }
         // `cipher.update(42)` raises TypeError
-        Some(_) => return Err(Fallback("accounts#update non-string turnitin_shared_secret")),
-    };
-    if let Some(p) = acct_params.get("external_integration_keys") {
-        match p {
-            // `process_external_integration_keys`: no key type is registered,
-            // so no key grants `:write` and a hash changes nothing
-            Param::Null | Param::Bool(false) | Param::Hash(_) => {}
-            // `params_keys.key?` raises only when the account has keys
-            _ => return Err(Fallback("accounts#update non-hash external_integration_keys")),
+        Some(value) => {
+            let kind = match value {
+                Param::Bool(true) => "true",
+                Param::Num(n) if n.contains(['.', 'e', 'E']) => "Float",
+                _ => "Integer",
+            };
+            return Err(Fallback::raised("TypeError", format!("no implicit conversion of {kind} into String")));
         }
-    }
+    };
+    // process_external_integration_keys iterates registered key types. The
+    // registry is empty, so it never calls key? on the supplied value.
     // `update_user_dashboards` after the save
     let force_dashboards = match settings_params.as_ref().and_then(|sm| sm.get("force_default_dashboard_view")) {
         Some(v) => param_to_bool(Some(v))?,
@@ -481,12 +497,7 @@ async fn web_update_action(
                     .get("content")
                     .and_then(Param::text)
                     .map(str::to_string);
-                // If custom content has complex HTML that needs CanvasSanitize or LinkedAttachmentHandler, fallback
-                if let Some(ref c) = content {
-                    if !c.is_empty() && !is_safe_simple_tos_html(c) {
-                        return Err(Fallback("accounts#update custom tos html sanitize"));
-                    }
-                }
+                let content = content.as_deref().map(crate::user_content::sanitize).transpose()?;
                 pending_tos = Some((terms_type, passive, content));
             }
         }
@@ -533,8 +544,8 @@ async fn web_update_action(
                     }
                     set_setting(&mut settings_entries, "pronouns", Yaml::Array(out));
                 }
-                Param::Null => {}
-                _ => return Err(Fallback("accounts#update non-array pronouns")),
+                Param::Null | Param::Bool(false) => {}
+                other => return Err(Fallback::no_method_on("map", &other)),
             }
         }
     }
@@ -563,8 +574,8 @@ async fn web_update_action(
                 );
                 help_links_updated = true;
             }
-            Param::Null => {}
-            _ => return Err(Fallback("accounts#update non-hash custom_help_links")),
+            Param::Null | Param::Bool(false) => {}
+            other => return Err(Fallback::no_method_on("to_unsafe_h", &other)),
         }
     }
 
@@ -576,11 +587,9 @@ async fn web_update_action(
             p if p.blank() => Param::Null,
             Param::Str(raw) => match crate::ruby_uri::validated_host(raw) {
                 Some(h) => Param::Str(h),
-                None => return Err(Fallback("accounts#update invalid turnitin_host")),
+                None => return Err(crate::ruby_uri::invalid_host_error(raw)),
             },
             other => {
-                crate::after_write::note_context("Account", account.id);
-                crate::after_write::note_error_at(ErrorAt { before_format: true, ..ErrorAt::new("Account", account.id, None) });
                 return Err(Fallback::no_method_on("strip", other));
             }
         };
@@ -600,30 +609,10 @@ async fn web_update_action(
 
     // 6. Services
     let mut new_allowed_services = full.allowed_services.clone();
-    if let Some(services_param) = acct_params.shift_remove("services") {
-        if let Param::Hash(smap) = services_param {
-            // Check for any dynamically registered / non-built-in / config-gated service keys
-            for k in smap.keys() {
-                if !matches!(
-                    k.as_str(),
-                    "google_docs_previews" | "avatars" | "account_survey_notifications"
-                ) {
-                    return Err(Fallback("accounts#update unknown or plugin service"));
-                }
-            }
-            for (k, v) in &smap {
-                let allowed = match k.as_str() {
-                    "google_docs_previews" | "avatars" => true,
-                    "account_survey_notifications" => can_manage_site_settings,
-                    _ => false,
-                };
-                if allowed {
-                    let enable = v.text() == Some("1");
-                    new_allowed_services =
-                        apply_service_availability(new_allowed_services.as_deref(), k, enable);
-                }
-            }
-        }
+    if let Some(services) = acct_params.shift_remove("services")
+        && !matches!(services, Param::Null | Param::Bool(false))
+    {
+        apply_exposed_services(&mut new_allowed_services, &services, can_manage_site_settings, false)?;
     }
 
     // 7. outgoing_email_default_name_option
@@ -996,10 +985,7 @@ async fn web_update_action(
                 };
                 let Some(cid) = found else {
                     // Rails' web 404 (the XHR body; other formats go to Rails)
-                    if is_json {
-                        return Err(Fallback::not_found_at(ErrorAt::default()));
-                    }
-                    return Err(Fallback("accounts#update template not found HTML"));
+                    return Err(Fallback::not_found_at(ErrorAt::new("Account", account.id, None)));
                 };
                 let ok = if full.course_template_id.is_none() {
                     can_add_template || can_edit_template
@@ -1015,25 +1001,15 @@ async fn web_update_action(
 
     // 24. nav_menu_links
     let mut nav_menu_links_success = true;
-    if let Some(nav_param) = acct_params.shift_remove("nav_menu_links") {
-        if !matches!(nav_param, Param::Null)
-            && can_manage_nav_links
-            && perm.feature_enabled_account(root_id, "nav_menu_links").await?
-        {
-            let raw_json = nav_param.text().unwrap_or("");
-            match serde_json::from_str::<Value>(raw_json) {
-                Ok(Value::Array(arr)) if arr.is_empty() => {
-                    let extras = canvas_db::accounts_ext_rows::account_settings_extras(
-                        pool, account.id, root_id,
-                    )
-                    .await?;
-                    if extras.has_nav_links {
-                        return Err(Fallback("accounts#update nav_menu_links"));
-                    }
-                }
-                Ok(_) => return Err(Fallback("accounts#update nav_menu_links")),
-                Err(_) => nav_menu_links_success = false,
-            }
+    let mut menu_links = None;
+    if let Some(nav) = acct_params.shift_remove("nav_menu_links")
+        && !matches!(nav, Param::Null | Param::Bool(false))
+        && can_manage_nav_links
+        && perm.feature_enabled_account(root_id, "nav_menu_links").await?
+    {
+        match serde_json::from_str::<Value>(nav.text().unwrap_or("")) {
+            Ok(value) => menu_links = Some(parse_menu_links(value)?),
+            Err(_) => nav_menu_links_success = false,
         }
     }
 
@@ -1501,6 +1477,11 @@ async fn web_update_action(
         }
     }
 
+    if let Some((keep, new)) = menu_links {
+        canvas_db::accounts_ext_rows::sync_menu_links(pool, account.id, root_id, &keep, &new, now)
+            .await.map_err(Fallback::after_write)?;
+    }
+
     if !nav_menu_links_success || !validation_errors.is_empty() {
         if is_json {
             return Ok(status_json(
@@ -1605,7 +1586,7 @@ async fn web_update_action(
 }
 
 /// `handle_asynchronously :update_user_dashboards, priority: LOW, max_attempts: 1`
-async fn enqueue_update_user_dashboards(
+pub(super) async fn enqueue_update_user_dashboards(
     pool: &canvas_db::PgPool,
     account_id: i64,
     now: NaiveDateTime,
@@ -1754,20 +1735,60 @@ async fn apply_terms_of_service(
     Ok(true)
 }
 
-/// Only allow plain text or simple `<p>...</p>` with no attributes or embedded tags
-/// so we never diverge from `CanvasSanitize::SANITIZE` or `LinkedAttachmentHandler`.
-fn is_safe_simple_tos_html(s: &str) -> bool {
-    let trimmed = s.trim();
-    if !trimmed.contains('<') && !trimmed.contains('>') {
-        return true;
+/// `JSON.parse(...).map(&:with_indifferent_access)` followed by
+/// NavMenuLink's presence, URL and placement validations.
+fn parse_menu_links(value: Value) -> Result<(Vec<String>, Vec<canvas_db::accounts_ext_rows::MenuLink>), Fallback> {
+    use crate::ruby_uri::{Checked, validate_url};
+    let params = api::Params::from_query("").with_json(Map::from_iter([("links".into(), value)]));
+    let links = match params.value("links") {
+        Some(Param::List(links)) => links,
+        Some(Param::Hash(map)) if map.is_empty() => return Ok((Vec::new(), Vec::new())),
+        Some(Param::Hash(_)) => return Err(Fallback::no_method_on("with_indifferent_access", &Param::List(Vec::new()))),
+        Some(other) => return Err(Fallback::no_method_on("map", other)),
+        None => return Err(Fallback::nil_method("map")),
+    };
+    let mut keep = Vec::new();
+    let mut new = Vec::new();
+    for link in links {
+        let Param::Hash(attrs) = link else {
+            return Err(Fallback::no_method_on("with_indifferent_access", link));
+        };
+        if let Some(id) = attrs.get("id").filter(|id| !matches!(id, Param::Null)) {
+            keep.push(id.ruby_to_s());
+        }
+        if attrs.get("type").and_then(Param::text) != Some("new") {
+            continue;
+        }
+        let placements = attrs.get("placements").filter(|p| !matches!(p, Param::Bool(false)));
+        super::check_hash_dig(placements)?;
+        let placed = |name| placements.and_then(|p| p.get(name)).and_then(Param::ar_bool).unwrap_or(false);
+        let course_nav = placed("course_nav");
+        let account_nav = placed("account_nav");
+        let user_nav = placed("user_nav");
+        let label = attrs.get("label").map(Param::ruby_to_s).unwrap_or_default();
+        let raw = attrs.get("url").map(Param::ruby_to_s).unwrap_or_default();
+        if !(course_nav || account_nav || user_nav) || label.trim().is_empty() || label.chars().count() > 255
+            || raw.trim().is_empty() || raw.chars().count() > 2048
+        {
+            return Err(Fallback::RECORD_INVALID);
+        }
+        let relative = raw.starts_with('/') && !raw.starts_with("//");
+        let absolute = if raw.starts_with("//") {
+            format!("https:{raw}")
+        } else if relative {
+            format!("https://canvas.instructure.com{raw}")
+        } else {
+            raw
+        };
+        let url = match validate_url(&absolute) {
+            Checked::Valid(url) if relative => url.strip_prefix("https://canvas.instructure.com")
+                .ok_or(Fallback::RECORD_INVALID)?.to_owned(),
+            Checked::Valid(url) => url,
+            Checked::Invalid | Checked::Unported(_) => return Err(Fallback::RECORD_INVALID),
+        };
+        new.push(canvas_db::accounts_ext_rows::MenuLink { label, url, course_nav, account_nav, user_nav });
     }
-    if let Some(inner) = trimmed
-        .strip_prefix("<p>")
-        .and_then(|r| r.strip_suffix("</p>"))
-    {
-        return !inner.contains('<') && !inner.contains('>');
-    }
-    false
+    Ok((keep, new))
 }
 
 fn untranslate_pronoun(s: &str) -> &str {
@@ -1807,7 +1828,11 @@ fn process_custom_help_links(
     let mut indexed: Vec<(i64, IndexMap<String, Param>)> = Vec::new();
     for (k, v) in map {
         let Param::Hash(mut h) = v else {
-            return Err(Fallback("accounts#update non-hash help link item"));
+            return Err(match v {
+                Param::Num(_) | Param::List(_) => Fallback::raised("TypeError", "no implicit conversion of String into Integer".into()),
+                Param::Str(_) => Fallback::no_method_on("to_hash", &v),
+                _ => Fallback::no_method_on("[]", &v),
+            });
         };
         let state = h.shift_remove("state");
         if matches!(state.as_ref().and_then(Param::text), Some("deleted" | "new")) {
@@ -1815,7 +1840,10 @@ fn process_custom_help_links(
         }
         for hk in h.keys() {
             if !VALID_KEYS.contains(&hk.as_str()) {
-                return Err(Fallback("accounts#update invalid help link key"));
+                let keys = VALID_KEYS.iter().map(|k| api::params::ruby_str_inspect(k)).collect::<Vec<_>>().join(", ");
+                return Err(Fallback::raised("ArgumentError", format!(
+                    "Unknown key: {}. Valid keys are: {keys}", api::params::ruby_str_inspect(hk),
+                )));
             }
         }
         let idx = crate::api::paginate::ruby_to_i(&k);
@@ -1969,6 +1997,40 @@ fn process_custom_help_links(
         out.push(Yaml::HashWithIndifferentAccess(entries));
     }
     Ok(out)
+}
+
+/// `services_exposed_to_ui_hash` limits which keys survive `slice`.
+/// The web form uses a checkbox string and the API uses value_to_boolean.
+pub(super) fn apply_exposed_services(
+    current: &mut Option<String>,
+    services: &Param,
+    site_settings: bool,
+    api: bool,
+) -> Result<Vec<&'static str>, Fallback> {
+    let mut exposed = vec!["google_docs_previews", "avatars"];
+    if site_settings {
+        exposed.push("account_survey_notifications");
+    }
+    let Param::Hash(map) = services else {
+        return Err(match services {
+            Param::List(_) | Param::Str(_) if exposed.len() > 2 => Fallback::raised(
+                "ArgumentError", format!("wrong number of arguments (given {}, expected 1..2)", exposed.len()),
+            ),
+            Param::List(_) | Param::Str(_) => Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()),
+            _ => Fallback::no_method_on("slice", services),
+        });
+    };
+    for key in &exposed {
+        if let Some(value) = map.get(*key) {
+            let enable = if api {
+                value.text().is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "yes" | "true" | "on" | "1"))
+            } else {
+                matches!(value, Param::Str(v) if v == "1")
+            };
+            *current = apply_service_availability(current.as_deref(), key, enable);
+        }
+    }
+    Ok(exposed)
 }
 
 pub(super) fn apply_service_availability(current: Option<&str>, service: &str, enable: bool) -> Option<String> {

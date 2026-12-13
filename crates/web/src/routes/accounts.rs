@@ -305,12 +305,12 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/v1/accounts/{account_id}/learn_platform/filters", ported(get(learn_platform::filters)))
         .route("/api/v1/accounts/{account_id}/learn_platform/products", ported(get(learn_platform::index)))
-        .route("/api/v1/accounts/{account_id}/learn_platform/products/{id}", ported(get(learn_platform::other)))
+        .route("/api/v1/accounts/{account_id}/learn_platform/products/{id}", ported(get(learn_platform::show)))
         .route(
             "/api/v1/accounts/{account_id}/learn_platform/organizations/{organization_salesforce_id}/products",
-            ported(get(learn_platform::other)),
+            ported(get(learn_platform::organization)),
         )
-        .route("/api/v1/accounts/{account_id}/learn_platform/custom_filters", ported(get(learn_platform::other)))
+        .route("/api/v1/accounts/{account_id}/learn_platform/custom_filters", ported(get(learn_platform::custom_filters)))
         // ---- brand_configs_api, app_center ----
         .route("/api/v1/brand_variables", ported(get(misc_api::brand_variables)))
         .route("/api/v1/accounts/{account_id}/brand_variables", ported(get(misc_api::account_brand_variables)))
@@ -796,7 +796,8 @@ pub(crate) fn param_to_bool(val: Option<&Param>) -> Result<bool, Fallback> {
         Some(Param::Bool(b)) => Ok(*b),
         Some(Param::Str(s)) => Ok(words(s.as_str())),
         Some(Param::Num(n)) if !n.contains(['.', 'e', 'E']) => Ok(words(n.as_str())),
-        Some(_) => Err(Fallback("non-scalar boolean param")),
+        // Canvas::Plugin.value_to_boolean returns nil for arrays, hashes and floats.
+        Some(_) => Ok(false),
     }
 }
 
@@ -1025,9 +1026,17 @@ pub(crate) async fn page_account(
     if shell.fake_student() {
         return crate::routes::users::reject_student_view_page(req, shell, headers).await.map(Err);
     }
+    account_before_layout(req, raw, headers).await
+}
+
+async fn account_before_layout(
+    req: &crate::page::Req,
+    raw: &str,
+    headers: &axum::http::HeaderMap,
+) -> Result<Result<adb::AccountRow, Response>, Fallback> {
     // `api_find(Account, "self")` is `@domain_root_account`, whatever its state
     let (id, any_state) = match raw {
-        "self" => (Some(shell.root.id), true),
+        "self" => (Some(req.ctx.domain_root_account.id), true),
         _ => (crate::api::find::account_id(&req.ctx, raw).await?, false),
     };
     if let Some(id) = id
@@ -1043,7 +1052,11 @@ pub(crate) async fn page_account(
 /// `params.dig(:account, :event)`: a non-hash `account` param raises there,
 /// before the action and its authorization.
 pub(crate) fn account_param_dig(params: &Params) -> Result<(), Fallback> {
-    let on = match params.value("account") {
+    check_hash_dig(params.value("account"))
+}
+
+fn check_hash_dig(value: Option<&Param>) -> Result<(), Fallback> {
+    let on = match value {
         None | Some(Param::Null | Param::Hash(_)) => return Ok(()),
         Some(Param::List(_)) => {
             return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()));

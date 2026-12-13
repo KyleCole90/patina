@@ -148,29 +148,16 @@ fn permitted_parameters(raw: Option<&Param>) -> Result<Vec<(Yaml, Yaml)>, Fallba
     let h = match raw {
         Some(Param::Hash(h)) => h,
         None | Some(Param::Null) => return Err(Fallback::nil_method("permit")),
-        Some(_) => return Err(Fallback("course report parameters not a hash")),
+        Some(other) => return Err(Fallback::no_method_on("permit", other)),
     };
     let mut out = vec![];
     for key in ["enrollment_ids", "section_ids"] {
         let Some(Param::List(items)) = h.get(key) else {
-            if matches!(h.get(key), Some(Param::Hash(_))) {
-                return Err(Fallback("course report parameters hash value"));
-            }
             continue;
         };
-        let mut vals = vec![];
-        let mut scalars = true;
-        for v in items {
-            match v {
-                Param::Str(s) => vals.push(Yaml::Str(s.clone())),
-                Param::Num(n) => vals.push(Yaml::Int(n.parse().map_err(|_| Fallback("course report parameters float"))?)),
-                Param::Bool(b) => vals.push(Yaml::Bool(*b)),
-                Param::Null => vals.push(Yaml::Nil),
-                Param::List(_) | Param::Hash(_) => scalars = false,
-            }
-        }
-        if scalars {
-            out.push((Yaml::Str(key.into()), Yaml::Array(vals)));
+        if items.iter().all(|v| !matches!(v, Param::List(_) | Param::Hash(_))) {
+            let values = items.iter().map(|v| crate::routes::gradebook::json_to_yaml(&v.to_json())).collect();
+            out.push((Yaml::Str(key.into()), Yaml::Array(values)));
         }
     }
     Ok(out)
@@ -178,9 +165,6 @@ fn permitted_parameters(raw: Option<&Param>) -> Result<Vec<(Yaml, Yaml)>, Fallba
 
 /// `course_report_json`.
 async fn report_json(call: &Call, r: &CourseReport) -> Result<Value, Fallback> {
-    if r.attachment_id.is_some() {
-        return Err(Fallback("course report with an attachment"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let iso = |t: Option<chrono::NaiveDateTime>| t.map(|t| crate::time_parse::oj_time(&zone, t));
@@ -203,7 +187,18 @@ async fn report_json(call: &Call, r: &CourseReport) -> Result<Value, Fallback> {
     m.insert("created_at".into(), json!(iso(Some(r.created_at))));
     m.insert("started_at".into(), json!(iso(r.start_at)));
     m.insert("ended_at".into(), json!(iso(r.end_at)));
-    m.insert("file_url".into(), Value::Null);
+    let mut file_url = Value::Null;
+    if let Some(id) = r.attachment_id
+        && let Some(file) = super::reports_misc::report_attachments_by_id(call, vec![id]).await?.remove(&id)
+    {
+        let user = call.ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?;
+        let payload = json!({"id": id, "ctx": format!("course_{}", r.course_id), "user_id": user.user.id});
+        let key = crate::security_yml::jwt_encryption_key()?;
+        let verifier = crate::page::services_jwt::sign_hs256_jws(&payload, key.as_bytes());
+        file_url = json!(format!("{}/files/{id}/download?verifier={verifier}", call.origin));
+        m.insert("attachment".into(), file);
+    }
+    m.insert("file_url".into(), file_url);
     m.insert("progress".into(), progress);
     Ok(Value::Object(m))
 }

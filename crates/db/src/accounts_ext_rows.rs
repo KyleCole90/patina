@@ -227,23 +227,45 @@ pub async fn user_active_account_roles(
     .await?)
 }
 
-pub async fn has_observer_alert_thresholds_for_announcement(
-    pool: &PgPool,
-    account_id: i64,
-) -> Result<bool, DbError> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS( \
-             SELECT 1 FROM observer_alert_thresholds oat \
-             JOIN user_account_associations uaa ON uaa.user_id = oat.observer_id \
-             WHERE oat.workflow_state = 'active' \
-               AND oat.alert_type = 'institution_announcement' \
-               AND uaa.account_id = $1 \
-         )",
+/// AccountNotification#create_alert runs inside the notification save,
+/// after its role links have been persisted. ObserverAlert validates the
+/// student link again even if a matching threshold already exists.
+async fn insert_announcement_alerts(
+    conn: &mut sqlx::PgConnection,
+    notification_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO public.observer_alerts
+           (observer_alert_threshold_id, context_type, context_id, alert_type, workflow_state,
+            action_date, title, created_at, updated_at, user_id, observer_id)
+         SELECT t.id, 'AccountNotification', n.id, t.alert_type, 'unread',
+                n.start_at, n.subject, $2, $2, t.user_id, t.observer_id
+           FROM public.account_notifications n
+           JOIN public.user_account_associations a ON a.account_id = n.account_id
+           JOIN public.observer_alert_thresholds t ON t.observer_id = a.user_id
+          WHERE n.id = $1 AND n.start_at <= $2
+            AND t.workflow_state <> 'deleted' AND t.alert_type = 'institution_announcement'
+            AND (NOT EXISTS (SELECT 1 FROM public.account_notification_roles r
+                              WHERE r.account_notification_id = n.id AND r.workflow_state <> 'deleted')
+                 OR EXISTS (SELECT 1 FROM public.account_notification_roles r
+                             JOIN public.roles role ON role.id = r.role_id
+                            WHERE r.account_notification_id = n.id AND r.workflow_state <> 'deleted'
+                              AND role.name IN ('StudentEnrollment', 'ObserverEnrollment')))
+            AND (EXISTS (SELECT 1 FROM public.user_observers l
+                          WHERE l.observer_id = t.observer_id AND l.user_id = t.user_id AND l.workflow_state <> 'deleted')
+                 OR EXISTS (SELECT 1 FROM public.enrollments e
+                             WHERE e.user_id = t.observer_id AND e.associated_user_id = t.user_id AND e.workflow_state = 'active'))
+            AND NOT EXISTS (SELECT 1 FROM public.observer_alerts x
+                             WHERE x.context_type = 'AccountNotification' AND x.context_id = n.id
+                               AND x.observer_alert_threshold_id = t.id)
+          ORDER BY t.id",
     )
-    .bind(account_id)
-    .fetch_one(pool)
+    .bind(notification_id)
+    .bind(now)
+    .execute(conn)
     .await?;
-    Ok(exists)
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -303,6 +325,7 @@ pub async fn insert_notification(
         .await?;
     }
 
+    insert_announcement_alerts(&mut tx, id, now).await?;
     sqlx::query("UPDATE accounts SET updated_at = $2 WHERE id = $1")
         .bind(args.account_id)
         .bind(now)
@@ -423,6 +446,7 @@ pub async fn update_notification(
         }
     }
 
+    insert_announcement_alerts(&mut tx, args.id, now).await?;
     sqlx::query("UPDATE accounts SET updated_at = $2 WHERE id = $1")
         .bind(args.account_id)
         .bind(now)
@@ -1065,12 +1089,14 @@ pub struct AccountAvatarCounts {
     pub reported: i64,
     pub re_reported: i64,
     pub submitted: i64,
+    pub selected: i64,
 }
 
 /// Counts of users with non-null `avatar_image_url` in an account, by avatar state.
 pub async fn account_avatar_counts(
     pool: &PgPool,
     account_id: i64,
+    selected: &str,
 ) -> Result<AccountAvatarCounts, DbError> {
     let rows: Vec<(Option<String>, i64)> = sqlx::query_as(
         "SELECT u.avatar_state, COUNT(DISTINCT u.id)
@@ -1079,7 +1105,6 @@ pub async fn account_avatar_counts(
          WHERE uaa.account_id = $1
            AND u.avatar_image_url IS NOT NULL
            AND u.avatar_state IS NOT NULL
-           AND u.avatar_state <> 'none'
          GROUP BY u.avatar_state",
     )
     .bind(account_id)
@@ -1087,13 +1112,21 @@ pub async fn account_avatar_counts(
     .await?;
     let mut counts = AccountAvatarCounts::default();
     for (state, n) in rows {
-        counts.all += n;
+        if state.as_deref() != Some("none") {
+            counts.all += n;
+        }
+        if state.as_deref() == Some(selected) {
+            counts.selected = n;
+        }
         match state.as_deref() {
             Some("reported") => counts.reported = n,
             Some("re_reported") => counts.re_reported = n,
             Some("submitted") => counts.submitted = n,
             _ => {}
         }
+    }
+    if selected == "any" {
+        counts.selected = counts.all;
     }
     Ok(counts)
 }
@@ -1162,7 +1195,7 @@ pub async fn list_account_avatar_users(
 pub struct AccountSettingsExtras {
     pub has_alerts: bool,
     pub has_ext_keys: bool,
-    pub has_nav_links: bool,
+    pub nav_links: Vec<(i64, String, String, bool, bool, bool)>,
     pub turnitin_pledge: Option<String>,
     pub turnitin_originality: Option<String>,
     pub template_courses: Vec<(i64, String)>,
@@ -1189,12 +1222,12 @@ pub async fn account_settings_extras(
     .fetch_one(pool)
     .await?;
 
-    let has_nav_links: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.nav_menu_links \
-         WHERE account_id = $1 AND workflow_state = 'active')",
+    let nav_links = sqlx::query_as(
+        "SELECT id, label, url, course_nav, account_nav, user_nav FROM public.nav_menu_links
+         WHERE account_id = $1 AND workflow_state = 'active' ORDER BY id",
     )
     .bind(account_id)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await?;
 
     let turnitin: Option<(Option<String>, Option<String>)> = sqlx::query_as(
@@ -1217,7 +1250,7 @@ pub async fn account_settings_extras(
     Ok(AccountSettingsExtras {
         has_alerts,
         has_ext_keys,
-        has_nav_links,
+        nav_links,
         turnitin_pledge,
         turnitin_originality,
         template_courses,
@@ -1379,7 +1412,7 @@ pub async fn insert_alert(
     context_id: i64,
     recipients_yaml: &str,
     repetition: Option<i32>,
-    criteria: &[(String, f64)],
+    criteria: &[(Option<String>, f64)],
     now: NaiveDateTime,
 ) -> Result<(AlertRow, Vec<AlertCriterionRow>), DbError> {
     let mut tx = pool.begin().await?;
@@ -1420,7 +1453,7 @@ pub async fn update_alert(
     id: i64,
     recipients_yaml: &str,
     repetition: Option<i32>,
-    criteria: Option<&[(String, f64)]>,
+    criteria: Option<&[(Option<String>, f64)]>,
     now: NaiveDateTime,
 ) -> Result<(AlertRow, Vec<AlertCriterionRow>), DbError> {
     let mut tx = pool.begin().await?;
@@ -1528,14 +1561,14 @@ pub async fn account_settings_announcements_full(
     .await?)
 }
 
-/// `@account.report_snapshots.detailed.exists?` (accounts#statistics).
-pub async fn account_has_detailed_snapshot(pool: &PgPool, account_id: i64) -> Result<bool, DbError> {
+/// `report_snapshots.detailed.order(:created_at).last.try(:data)`.
+pub async fn detailed_snapshot(pool: &PgPool, account_id: i64) -> Result<Option<String>, DbError> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.report_snapshots
-                        WHERE account_id = $1 AND report_type = 'counts_detailed')",
+        "SELECT COALESCE(data, '{}') FROM public.report_snapshots
+          WHERE account_id = $1 AND report_type = 'counts_detailed' ORDER BY created_at DESC LIMIT 1",
     )
     .bind(account_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?)
 }
 
@@ -1546,7 +1579,8 @@ pub struct StatsCourseRow {
     pub created_at: NaiveDateTime,
     pub start_at: Option<NaiveDateTime>,
     pub conclude_at: Option<NaiveDateTime>,
-    pub teacher_count: i64,
+    pub teacher_id: Option<i64>,
+    pub teacher_name: Option<String>,
 }
 
 /// `@account.associated_courses.active.recently_{created,started,ended}`:
@@ -1573,10 +1607,14 @@ pub async fn account_recent_courses(
     };
     let sql = format!(
         "SELECT c.id, c.name, c.created_at, c.start_at, c.conclude_at,
-                (SELECT COUNT(*) FROM public.enrollments e
-                 WHERE e.course_id = c.id AND e.type = 'TeacherEnrollment'
-                   AND e.workflow_state NOT IN ('rejected', 'deleted')) AS teacher_count
+                teacher.id AS teacher_id, teacher.name AS teacher_name
          FROM public.courses c
+         LEFT JOIN LATERAL (
+            SELECT u.id, u.name FROM public.users u
+              JOIN public.enrollments e ON e.user_id = u.id
+             WHERE e.course_id = c.id AND e.type = 'TeacherEnrollment'
+               AND e.workflow_state NOT IN ('rejected', 'deleted') ORDER BY e.id LIMIT 1
+         ) teacher ON true
          WHERE {scope} AND c.workflow_state <> 'deleted'
            AND c.{col} BETWEEN $2 - interval '1 month' AND $2
          ORDER BY c.{order} DESC LIMIT {limit}"
@@ -1592,22 +1630,26 @@ pub struct StatsLoginRow {
     pub last_login_at: Option<NaiveDateTime>,
 }
 
-/// `@account.all_users.recently_logged_in` (eager-loaded pseudonyms whose
-/// `current_login_at` is within a month, newest first, 25 users): one row per
-/// matching pseudonym, so callers can detect users with several.
+/// ActiveRecord limits the distinct id + sort-column pairs before
+/// eager-loading the pseudonyms. The template displays the maximum of
+/// both login timestamps over the resulting user's matching logins.
 pub async fn account_recent_logins(
     pool: &PgPool,
     account_id: i64,
     now: NaiveDateTime,
 ) -> Result<Vec<StatsLoginRow>, DbError> {
     Ok(sqlx::query_as(
-        "SELECT u.id, u.name, p.current_login_at, p.last_login_at
-         FROM public.users u
-         JOIN public.pseudonyms p ON p.user_id = u.id
-         WHERE EXISTS (SELECT 1 FROM public.user_account_associations uaa
-                       WHERE uaa.account_id = $1 AND uaa.user_id = u.id)
-           AND p.current_login_at > $2 - interval '1 month'
-         ORDER BY p.current_login_at DESC LIMIT 26",
+        "WITH recent AS (
+            SELECT DISTINCT p.current_login_at, u.id FROM public.users u
+              JOIN public.user_account_associations a ON a.user_id = u.id
+              JOIN public.pseudonyms p ON p.user_id = u.id
+             WHERE a.account_id = $1 AND p.current_login_at > $2 - interval '1 month'
+             ORDER BY p.current_login_at DESC LIMIT 25
+         )
+         SELECT u.id, u.name, p.current_login_at, p.last_login_at
+           FROM public.users u JOIN public.pseudonyms p ON p.user_id = u.id
+          WHERE u.id IN (SELECT id FROM recent) AND p.current_login_at > $2 - interval '1 month'
+          ORDER BY p.current_login_at DESC",
     )
     .bind(account_id)
     .bind(now)
@@ -1701,37 +1743,106 @@ pub async fn last_complete_reports_for_account(
     .await?)
 }
 
-/// Whether moving `account_id` to another parent touches more than its own
-/// row: `update_account_associations` has courses (in its subtree or
-/// associated) or user associations to rebuild, or LTI context control
-/// paths name it. `dest` inside the subtree is `account_chain_loop`.
-pub async fn reparent_has_side_effects(pool: &PgPool, account_id: i64, dest: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "WITH RECURSIVE sub(id) AS (
-             SELECT $1::bigint
-             UNION SELECT a.id FROM public.accounts a JOIN sub ON a.parent_account_id = sub.id
-         )
-         SELECT EXISTS (SELECT 1 FROM sub WHERE id = $2)
-             OR EXISTS (SELECT 1 FROM public.courses WHERE account_id IN (SELECT id FROM sub))
-             OR EXISTS (SELECT 1 FROM public.course_account_associations WHERE account_id IN (SELECT id FROM sub))
-             OR EXISTS (SELECT 1 FROM public.user_account_associations WHERE account_id IN (SELECT id FROM sub))
-             OR EXISTS (SELECT 1 FROM public.lti_context_controls WHERE path LIKE '%a' || $1::text || '.%')",
+/// Account#denormalize_horizon_account_if_changed on disabling Horizon.
+pub async fn disable_horizon_courses(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.courses SET horizon_course = false
+          WHERE workflow_state <> 'deleted' AND id IN
+                (SELECT course_id FROM public.course_account_associations WHERE account_id = $1)",
     )
-    .bind(account_id)
-    .bind(dest)
-    .fetch_one(pool)
-    .await
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
-/// `accounts.parent_account_id`, for a reparent `reparent_has_side_effects`
-/// found to need nothing else.
-pub async fn set_parent_account(pool: &PgPool, account_id: i64, parent: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.accounts SET parent_account_id = $2 WHERE id = $1")
+/// Account#update_account_associations and ContextControl.update_paths_for_reparent.
+/// Keep existing association ids and timestamps when only the depth changes.
+pub async fn set_parent_account(pool: &PgPool, account_id: i64, parent: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let paths: (String, String) = sqlx::query_as(
+        "WITH RECURSIVE chain(leaf, id, path, parent_id) AS (
+            SELECT id, id, 'a' || id || '.', parent_account_id FROM public.accounts WHERE id IN ($1,$2)
+            UNION ALL
+            SELECT leaf, a.id, 'a' || a.id || '.' || path, a.parent_account_id
+              FROM chain JOIN public.accounts a ON a.id = parent_id
+         )
+         SELECT max(path) FILTER (WHERE leaf = $1), max(path) FILTER (WHERE leaf = $2) || 'a' || $1 || '.'
+           FROM chain WHERE parent_id IS NULL",
+    )
+    .bind(account_id)
+    .bind(parent)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE public.accounts SET parent_account_id = $2, updated_at = $3 WHERE id = $1")
         .bind(account_id)
         .bind(parent)
-        .execute(pool)
+        .bind(now)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    sqlx::query("UPDATE public.lti_context_controls SET path = replace(path, $1, $2) WHERE path LIKE '%' || $1 || '%'")
+        .bind(&paths.0)
+        .bind(&paths.1)
+        .execute(&mut *tx)
+        .await?;
+    let courses: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.courses WHERE account_id = $1
+         UNION SELECT course_id FROM public.course_account_associations WHERE account_id = $1 ORDER BY 1",
+    )
+    .bind(account_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    // For each active section include the original and cross-listed courses'
+    // chains, keeping the shortest distance to any common ancestor.
+    sqlx::query(
+        "WITH RECURSIVE starting AS (
+            SELECT c.id AS course_id, c.root_account_id, NULL::bigint AS section_id, c.account_id
+              FROM public.courses c WHERE c.id = ANY($1)
+            UNION
+            SELECT c.id, c.root_account_id, s.id, source.account_id
+              FROM public.courses c JOIN public.course_sections s ON s.course_id = c.id
+              JOIN public.courses source ON source.id IN (c.id, s.nonxlist_course_id)
+             WHERE c.id = ANY($1) AND s.workflow_state = 'active'
+         ), chain AS (
+            SELECT *, 0 AS depth FROM starting
+            UNION ALL
+            SELECT c.course_id, c.root_account_id, c.section_id, a.parent_account_id, c.depth + 1
+              FROM chain c JOIN public.accounts a ON a.id = c.account_id
+             WHERE a.parent_account_id IS NOT NULL AND c.depth < 64
+         ), desired AS (
+            SELECT course_id, root_account_id, section_id, account_id, min(depth) AS depth
+              FROM chain GROUP BY course_id, root_account_id, section_id, account_id
+         ), matched AS (
+            SELECT d.*, old.id AS old_id, old.depth AS old_depth
+              FROM desired d LEFT JOIN public.course_account_associations old
+                ON old.course_id = d.course_id AND old.account_id = d.account_id
+               AND old.course_section_id IS NOT DISTINCT FROM d.section_id
+         ), prune AS (
+            DELETE FROM public.course_account_associations
+             WHERE course_id = ANY($1) AND id NOT IN (SELECT old_id FROM matched WHERE old_id IS NOT NULL)
+         ), update_depth AS (
+            UPDATE public.course_account_associations a SET depth = m.depth FROM matched m
+             WHERE a.id = m.old_id AND m.old_depth <> m.depth
+         )
+         INSERT INTO public.course_account_associations
+            (course_id, root_account_id, course_section_id, account_id, depth, created_at, updated_at)
+         SELECT course_id, root_account_id, section_id, account_id, depth, $2, $2 FROM matched
+          WHERE old_id IS NULL ORDER BY course_id, section_id NULLS LAST, depth, account_id",
+    )
+    .bind(&courses)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    let users: Vec<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM public.user_account_associations WHERE account_id = $1
+         UNION SELECT user_id FROM public.enrollments WHERE course_id = ANY($2)",
+    )
+    .bind(account_id)
+    .bind(&courses)
+    .fetch_all(&mut *tx)
+    .await?;
+    crate::courses_rows::rebuild_account_associations(&mut tx, &users, Some(now)).await?;
+    tx.commit().await
 }
 
 /// `api_find(User, "sis_user_id:…")`: users joined to an active pseudonym
@@ -1786,8 +1897,6 @@ pub struct RemoveScope {
     pub enrollments: Vec<(i64, i64, String)>,
     /// active account_users on the root's accounts
     pub account_user_ids: Vec<i64>,
-    /// group memberships, observation links or eportfolios to destroy
-    pub other_rows: bool,
     /// `associated_accounts.where.not(id: root)`
     pub other_roots: bool,
 }
@@ -1810,19 +1919,17 @@ pub async fn remove_scope(pool: &PgPool, root_id: i64, user_id: i64) -> Result<R
     .bind(root_id)
     .fetch_all(pool)
     .await?;
-    let (other_rows, other_roots): (bool, bool) = sqlx::query_as(
-        "SELECT
-           EXISTS (SELECT 1 FROM public.group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted')
-           OR EXISTS (SELECT 1 FROM public.user_observers WHERE (user_id = $1 OR observer_id = $1) AND workflow_state <> 'deleted')
-           OR EXISTS (SELECT 1 FROM public.eportfolios WHERE user_id = $1 AND workflow_state <> 'deleted'),
-           EXISTS (SELECT 1 FROM public.user_account_associations uaa JOIN public.accounts a ON a.id = uaa.account_id
-                   WHERE uaa.user_id = $1 AND a.id <> $2 AND COALESCE(a.root_account_id, 0) <> $2)",
+    // associated_accounts includes subaccounts. Rails samples this
+    // before removing any enrollments or logins.
+    let other_roots: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.user_account_associations uaa
+          JOIN public.accounts a ON a.id = uaa.account_id WHERE uaa.user_id = $1 AND a.id <> $2)",
     )
     .bind(user_id)
     .bind(root_id)
     .fetch_one(pool)
     .await?;
-    Ok(RemoveScope { enrollments, account_user_ids, other_rows, other_roots })
+    Ok(RemoveScope { enrollments, account_user_ids, other_roots })
 }
 
 /// `Pseudonym#destroy`: deleted, `deleted_at`, and Authlogic's new
@@ -1943,7 +2050,7 @@ pub async fn has_account_reports(pool: &PgPool, account_id: i64) -> Result<bool,
 pub async fn sis_import_state(pool: &PgPool, account_id: i64, user_id: i64) -> Result<(Option<i64>, i64, bool), sqlx::Error> {
     sqlx::query_as(
         "SELECT a.current_sis_batch_id,
-                (SELECT COUNT(*) FROM public.sis_batches b WHERE b.account_id = a.id),
+                (SELECT COUNT(*) FROM public.sis_batches b WHERE b.account_id = a.id AND b.workflow_state = 'created'),
                 EXISTS (SELECT 1 FROM public.account_users au
                         WHERE au.account_id = a.id AND au.user_id = $2 AND au.workflow_state = 'active')
          FROM public.accounts a WHERE a.id = $1",
@@ -2046,4 +2153,103 @@ pub async fn all_accounts_name_like(
     .bind(limit)
     .fetch_all(pool)
     .await
+}
+
+pub struct MenuLink {
+    pub label: String,
+    pub url: String,
+    pub course_nav: bool,
+    pub account_nav: bool,
+    pub user_nav: bool,
+}
+
+/// NavMenuLink.sync_with_link_objects. Existing links are retained by id
+/// only. A missing id soft-deletes the old link in the same transaction.
+pub async fn sync_menu_links(
+    pool: &PgPool,
+    account: i64,
+    root: i64,
+    keep: &[String],
+    new: &[MenuLink],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.nav_menu_links
+          WHERE account_id = $1 AND workflow_state = 'active' AND id::text <> ALL($2) FOR UPDATE",
+    )
+    .bind(account)
+    .bind(keep)
+    .fetch_all(&mut *tx)
+    .await?;
+    for link in new {
+        sqlx::query(
+            "INSERT INTO public.nav_menu_links
+                (account_id, root_account_id, label, url, course_nav, account_nav, user_nav, workflow_state, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$8)",
+        )
+        .bind(account)
+        .bind(root)
+        .bind(&link.label)
+        .bind(&link.url)
+        .bind(link.course_nav)
+        .bind(link.account_nav)
+        .bind(link.user_nav)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !ids.is_empty() {
+        sqlx::query("UPDATE public.nav_menu_links SET workflow_state = 'deleted', updated_at = $2 WHERE id = ANY($1)")
+            .bind(&ids)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
+/// UserObservationLink#destroy and Eportfolio#destroy run even when
+/// another login remains on this shard.
+pub async fn remove_user_links(
+    conn: &mut sqlx::PgConnection,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let pairs: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "UPDATE public.user_observers SET workflow_state = 'deleted', updated_at = $2
+          WHERE (user_id = $1 OR observer_id = $1) AND workflow_state <> 'deleted'
+          RETURNING observer_id, user_id, root_account_id",
+    )
+    .bind(user_id)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (observer, student, root) in pairs {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "UPDATE public.enrollments SET workflow_state = 'deleted', updated_at = $4
+              WHERE user_id = $1 AND associated_user_id = $2 AND root_account_id = $3
+                AND type = 'ObserverEnrollment' AND workflow_state <> 'deleted' RETURNING id",
+        )
+        .bind(observer)
+        .bind(student)
+        .bind(root)
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await?;
+        for id in ids {
+            crate::enrollments_store::upsert_enrollment_state(conn, id, root, "deleted", None, None, false, now).await?;
+        }
+        crate::courses_rows::rebuild_account_associations(conn, &[observer], Some(now)).await?;
+        crate::enrollments_store::touch_user(conn, observer, now).await?;
+    }
+    sqlx::query(
+        "UPDATE public.eportfolios SET workflow_state = 'deleted', updated_at = $2, deleted_at = $2
+         WHERE user_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
 }

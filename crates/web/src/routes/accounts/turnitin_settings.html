@@ -1,0 +1,39 @@
+            <fieldset id="turnitin_settings">
+              <legend>Turnitin Settings</legend>
+              <table class="formtable narrow">
+                <tr>
+                  <td><label for="account_turnitin_account_id">Turnitin Account ID:</label></td>
+                  <td><input class="turnitin_account_settings" type="text"{account_id_value} name="account[turnitin_account_id]" id="account_turnitin_account_id" /></td>
+                </tr>
+                <tr>
+                  <td><label for="account_turnitin_shared_secret">Turnitin Shared Secret:</label></td>
+                  <td><input class="turnitin_account_settings" type="text"{secret_value} name="account[turnitin_shared_secret]" id="account_turnitin_shared_secret" /></td>
+                </tr>
+                <tr>
+                  <td><label for="account_turnitin_host">Turnitin Host:</label></td>
+                  <td><input class="turnitin_account_settings" placeholder="api.turnitin.com" type="text"{host_value} name="account[turnitin_host]" id="account_turnitin_host" /></td>
+                </tr>
+                <tr>
+                  <td>&nbsp;</td>
+                  <td>
+                    <a href="/accounts/{account_param}/turnitin_confirmation" class="confirm_turnitin_settings_link Button">
+                      confirm Turnitin settings
+                    </a>
+                  </td>
+                </tr>
+                <tr>
+                  <td><label for="account_turnitin_comments">Submission Comments:</label></td>
+                  <td>
+                    <span style="font-size: 0.9em;">these comments will be shown to students when submitting a Turnitin-enabled assignment</span>
+                    <textarea style="width: 90%; height: 50px;" name="account[turnitin_comments]" id="account_turnitin_comments">
+{comments}</textarea>
+                  </td>
+                </tr>
+                <tr>
+                  <td><label for="account_originality_report_visibility">Students can see the originality report:</label></td>
+                  <td>
+                    <select name="account[turnitin_originality]" id="account_turnitin_originality">{options}</select>
+                  </td>
+                </tr>
+              </table>
+            </fieldset>

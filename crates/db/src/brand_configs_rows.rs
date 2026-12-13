@@ -15,22 +15,25 @@ pub async fn config_json(pool: &PgPool, md5: &str) -> Result<Option<String>, DbE
         .await?)
 }
 
-/// `first_parent_brand_config` is non-nil: an account above this one has a config.
-/// The site admin account counts as every root account's parent.
-pub async fn parent_chain_has_brand_config(pool: &PgPool, account_id: i64, site_admin_id: Option<i64>) -> Result<bool, DbError> {
+/// `first_parent_brand_config`: the nearest account with a digest, with
+/// Site Admin last. A dangling digest returns nil, even if a higher
+/// ancestor has a valid config.
+pub async fn parent_config(pool: &PgPool, account_id: i64, site_admin_id: i64) -> Result<Option<String>, DbError> {
     Ok(sqlx::query_scalar(
-        "WITH RECURSIVE chain(id, parent, depth) AS ( \
-           SELECT id, parent_account_id, 0 FROM public.accounts WHERE id = $1 \
-           UNION ALL SELECT a.id, a.parent_account_id, c.depth + 1 FROM public.accounts a \
-           JOIN chain c ON a.id = c.parent WHERE c.depth < 50) \
-         SELECT EXISTS (SELECT 1 FROM chain JOIN public.accounts a ON a.id = chain.id \
-           WHERE chain.depth > 0 AND a.brand_config_md5 IS NOT NULL) \
-         OR EXISTS (SELECT 1 FROM public.accounts sa WHERE sa.brand_config_md5 IS NOT NULL \
-           AND sa.id = $2 AND sa.id <> $1)",
+        "WITH RECURSIVE chain AS (
+           SELECT id, parent_account_id, brand_config_md5, 0 AS depth FROM public.accounts WHERE id = $1
+           UNION ALL SELECT a.id, a.parent_account_id, a.brand_config_md5, c.depth + 1 FROM public.accounts a
+           JOIN chain c ON a.id = c.parent_account_id WHERE c.depth < 50
+         ), parents AS (
+           SELECT brand_config_md5, depth FROM chain WHERE depth > 0
+           UNION ALL SELECT brand_config_md5, 51 FROM public.accounts WHERE id = $2 AND id <> $1
+         )
+         SELECT row_to_json(b)::text FROM public.brand_configs b
+         WHERE md5 = (SELECT brand_config_md5 FROM parents WHERE brand_config_md5 IS NOT NULL ORDER BY depth LIMIT 1)",
     )
     .bind(account_id)
     .bind(site_admin_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?)
 }
 
@@ -57,12 +60,13 @@ pub async fn insert_config(
     conn: &mut PgConnection,
     md5: &str,
     variables: Option<&str>,
+    parent_md5: Option<&str>,
     overrides: &[Option<String>],
     now: NaiveDateTime,
 ) -> Result<(), DbError> {
     sqlx::query(
         "INSERT INTO public.brand_configs (md5, variables, share, created_at, js_overrides, css_overrides, \
-         mobile_js_overrides, mobile_css_overrides) VALUES ($1, $2, false, $3, $4, $5, $6, $7)",
+         mobile_js_overrides, mobile_css_overrides, parent_md5) VALUES ($1, $2, false, $3, $4, $5, $6, $7, $8)",
     )
     .bind(md5)
     .bind(variables)
@@ -71,6 +75,7 @@ pub async fn insert_config(
     .bind(overrides.get(1).cloned().flatten())
     .bind(overrides.get(2).cloned().flatten())
     .bind(overrides.get(3).cloned().flatten())
+    .bind(parent_md5)
     .execute(conn)
     .await?;
     Ok(())

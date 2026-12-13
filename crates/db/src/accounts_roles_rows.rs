@@ -190,8 +190,9 @@ pub async fn create_or_reactivate_account_user(
     account_chain_ids: &[i64],
     user_workflow_state: &str,
     now: NaiveDateTime,
-) -> Result<i64, sqlx::Error> {
+) -> Result<(i64, bool), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let mut root_changed = false;
     let existing: Option<(i64, String)> = sqlx::query_as(
         "SELECT id, workflow_state FROM public.account_users
          WHERE account_id = $1 AND user_id = $2 AND role_id = $3
@@ -214,7 +215,7 @@ pub async fn create_or_reactivate_account_user(
             .await?;
             // `update_account_associations_later` (inline outside production):
             // the account chain joins the user's associations
-            insert_chain_associations(&mut tx, user_id, root_account_id, account_chain_ids, user_workflow_state, now).await?;
+            root_changed = insert_chain_associations(&mut tx, user_id, root_account_id, account_chain_ids, user_workflow_state, now).await?;
             sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
                 .bind(user_id)
                 .bind(now)
@@ -237,7 +238,7 @@ pub async fn create_or_reactivate_account_user(
         .fetch_one(&mut *tx)
         .await?;
 
-        insert_chain_associations(&mut tx, user_id, root_account_id, account_chain_ids, user_workflow_state, now).await?;
+        root_changed = insert_chain_associations(&mut tx, user_id, root_account_id, account_chain_ids, user_workflow_state, now).await?;
         sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
             .bind(user_id)
             .bind(now)
@@ -247,7 +248,7 @@ pub async fn create_or_reactivate_account_user(
     };
 
     tx.commit().await?;
-    Ok(id)
+    Ok((id, root_changed))
 }
 
 /// `user.update_account_associations` with the account chain precalculated:
@@ -259,19 +260,33 @@ async fn insert_chain_associations(
     account_chain_ids: &[i64],
     user_workflow_state: &str,
     now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     if user_workflow_state == "creation_pending" || user_workflow_state == "deleted" {
-        return Ok(());
+        return Ok(false);
     }
+    let mut root_changed = false;
     for (depth, &aid) in account_chain_ids.iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO public.user_account_associations
-                 (user_id, account_id, depth, root_account_id, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $5)
-             ON CONFLICT (user_id, account_id) DO UPDATE
-             SET depth = EXCLUDED.depth, updated_at = EXCLUDED.updated_at
-             WHERE public.user_account_associations.depth > EXCLUDED.depth",
+        // Rails inserts only the missing rows: an `ON CONFLICT` insert would
+        // still take a sequence value for each existing one.
+        let current: Option<i32> = sqlx::query_scalar(
+            "SELECT depth FROM public.user_account_associations WHERE user_id = $1 AND account_id = $2",
         )
+        .bind(user_id)
+        .bind(aid)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let written = match current {
+            None => sqlx::query(
+                "INSERT INTO public.user_account_associations
+                     (user_id, account_id, depth, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $5)",
+            ),
+            Some(d) if d > depth as i32 => sqlx::query(
+                "UPDATE public.user_account_associations SET depth = $3, updated_at = $5
+                  WHERE user_id = $1 AND account_id = $2 AND $4::bigint IS NOT NULL",
+            ),
+            Some(_) => continue,
+        }
         .bind(user_id)
         .bind(aid)
         .bind(depth as i32)
@@ -279,8 +294,9 @@ async fn insert_chain_associations(
         .bind(now)
         .execute(&mut **tx)
         .await?;
+        root_changed |= aid == root_account_id && written.rows_affected() != 0;
     }
-    Ok(())
+    Ok(root_changed)
 }
 
 pub async fn soft_delete_account_user(

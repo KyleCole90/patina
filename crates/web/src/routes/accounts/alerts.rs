@@ -14,13 +14,22 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Outcome, Perm, accept_language, english, english_account, require_user, resolve_account,
+    Outcome, Perm, accept_language, english, english_account, resolve_account,
     status_json, strip_json, unauthorized,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::page::error_pages::ErrorAt;
-use crate::routes::auth::login_redirect::cache_buster_after_action;
+use crate::routes::auth::login_redirect::{cache_buster, cache_buster_after_action};
+
+fn alert_response(xhr: bool, res: Response) -> Response {
+    // Validation errors are rendered by the action, after cache_buster.
+    if res.status() == StatusCode::BAD_REQUEST {
+        cache_buster(xhr, res)
+    } else {
+        cache_buster_after_action(xhr, res)
+    }
+}
 
 pub async fn account_create(
     State(app): State<AppState>,
@@ -31,7 +40,7 @@ pub async fn account_create(
     let xhr = crate::routes::inbox::is_xhr(&req);
     let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        create_inner(call, AlertCtx::Account(account_id), al, html).await.map(|res| cache_buster_after_action(xhr, res))
+        create_inner(call, AlertCtx::Account(account_id), al, html).await.map(|res| alert_response(xhr, res))
     })
     .await
 }
@@ -45,7 +54,7 @@ pub async fn account_update(
     let xhr = crate::routes::inbox::is_xhr(&req);
     let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        update_inner(call, AlertCtx::Account(account_id), id, al, html).await.map(|res| cache_buster_after_action(xhr, res))
+        update_inner(call, AlertCtx::Account(account_id), id, al, html).await.map(|res| alert_response(xhr, res))
     })
     .await
 }
@@ -59,7 +68,7 @@ pub async fn account_destroy(
     let xhr = crate::routes::inbox::is_xhr(&req);
     let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        destroy_inner(call, AlertCtx::Account(account_id), id, al, html).await.map(|res| cache_buster_after_action(xhr, res))
+        destroy_inner(call, AlertCtx::Account(account_id), id, al, html).await.map(|res| alert_response(xhr, res))
     })
     .await
 }
@@ -73,7 +82,7 @@ pub async fn course_create(
     let xhr = crate::routes::inbox::is_xhr(&req);
     let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        create_inner(call, AlertCtx::Course(course_id), al, html).await.map(|res| cache_buster_after_action(xhr, res))
+        create_inner(call, AlertCtx::Course(course_id), al, html).await.map(|res| alert_response(xhr, res))
     })
     .await
 }
@@ -87,7 +96,7 @@ pub async fn course_update(
     let xhr = crate::routes::inbox::is_xhr(&req);
     let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        update_inner(call, AlertCtx::Course(course_id), id, al, html).await.map(|res| cache_buster_after_action(xhr, res))
+        update_inner(call, AlertCtx::Course(course_id), id, al, html).await.map(|res| alert_response(xhr, res))
     })
     .await
 }
@@ -101,7 +110,7 @@ pub async fn course_destroy(
     let xhr = crate::routes::inbox::is_xhr(&req);
     let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        destroy_inner(call, AlertCtx::Course(course_id), id, al, html).await.map(|res| cache_buster_after_action(xhr, res))
+        destroy_inner(call, AlertCtx::Course(course_id), id, al, html).await.map(|res| alert_response(xhr, res))
     })
     .await
 }
@@ -125,10 +134,10 @@ async fn resolve_and_authorize(
     ctx_kind: AlertCtx,
     html: bool,
 ) -> Result<Result<ResolvedCtx, Response>, Fallback> {
-    if let Some(r) = require_user(call)? {
-        return Ok(Err(r));
-    }
-    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let Some(login) = call.ctx.login.as_ref().filter(|l| l.pseudonym.is_some()) else {
+        return Err(Fallback::LOGIN_REQUIRED);
+    };
+    let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
     match ctx_kind {
         AlertCtx::Account(raw) => {
@@ -225,7 +234,7 @@ async fn load_account_roles_for_ctx(
 struct ParsedAlertInput {
     recipients_yaml: String,
     repetition: Option<Option<i32>>,
-    criteria: Option<Vec<(String, f64)>>,
+    criteria: Option<Vec<(Option<String>, f64)>>,
     errors: Map<String, Value>,
 }
 
@@ -235,10 +244,10 @@ fn alert_hash(call: &Call) -> Result<&indexmap::IndexMap<String, Param>, Fallbac
         Some(Param::Hash(m)) => Ok(m),
         None | Some(Param::Null) => Err(Fallback::nil_method("[]")),
         // `String#[]` / `Array#[]` with a Symbol
-        Some(Param::Str(_) | Param::List(_)) => {
+        Some(Param::Str(_) | Param::List(_) | Param::Num(_)) => {
             Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()))
         }
-        Some(_) => Err(Fallback("non-hash alert param")),
+        Some(other) => Err(Fallback::no_method_on("[]", other)),
     }
 }
 
@@ -254,25 +263,27 @@ fn parse_alert_params(
     // Recipients (`convert_recipients`)
     let mut yaml_recipients: Vec<Yaml> = Vec::new();
     if let Some(rec_param) = alert_map.get("recipients") {
-        let items: Vec<&Param> = match rec_param {
-            Param::List(list) => list.iter().collect(),
-            Param::Null => Vec::new(),
-            other => vec![other],
+        let items = match rec_param {
+            Param::List(list) => list.as_slice(),
+            Param::Null => &[],
+            other => return Err(Fallback::no_method_on("to_a", other)),
         };
         for item in items {
-            let Some(s) = item.text() else {
-                return Err(Fallback("non-scalar alert recipient"));
-            };
-            if let Some(sym) = s.strip_prefix(':') {
+            if let Param::Str(s) = item
+                && let Some(sym) = s.strip_prefix(':')
+            {
                 yaml_recipients.push(Yaml::Symbol(sym.to_string()));
-            } else if let Ok(rid) = s.parse::<i64>() {
-                if let Some(role) = roles.iter().find(|r| r.id == rid) {
-                    yaml_recipients.push(Yaml::Hash(vec![(
-                        Yaml::Symbol("role_id".into()),
-                        Yaml::Int(role.id),
-                    )]));
-                }
+                continue;
             }
+            let role_id = match item {
+                Param::List(list) => list.first(),
+                _ => Some(item),
+            }.and_then(Param::text).and_then(|id| id.parse::<i64>().ok());
+            let recipient = roles.iter().find(|role| Some(role.id) == role_id)
+                .map(|role| Yaml::HashWithIndifferentAccess(vec![(
+                    Yaml::Str("role_id".into()), Yaml::Int(role.id),
+                )])).unwrap_or(Yaml::Nil);
+            yaml_recipients.push(recipient);
         }
     }
     if yaml_recipients.is_empty() {
@@ -284,60 +295,48 @@ fn parse_alert_params(
 
     // Repetition (`infer_defaults`: blank -> nil)
     let repetition = match alert_map.get("repetition") {
-        None => None,
-        Some(Param::Null) => Some(None),
-        Some(p) => {
-            let s = p.text().unwrap_or("").trim();
-            if s.is_empty() {
-                Some(None)
-            } else {
-                Some(Some(
-                    s.parse::<i32>()
-                        .map_err(|_| Fallback("non-integer alert repetition"))?,
-                ))
-            }
-        }
+        None | Some(Param::List(_) | Param::Hash(_)) => None,
+        Some(value) => Some(api::raised::ar_integer(value)
+            .map(api::raised::int4).transpose().map_err(api::raised::before_write)?),
     };
 
-    // Criteria
-    let mut bad_threshold = false;
-    let criteria = if let Some(crit_param) = alert_map.get("criteria") {
-        let mut list_out: Vec<(String, f64)> = Vec::new();
+    // Strong parameters discard scalar entries from the criteria array.
+    let criteria = if let Some(crit_param @ (Param::List(_) | Param::Hash(_))) = alert_map.get("criteria") {
+        let mut list_out = Vec::new();
         let list = match crit_param {
-            Param::List(l) => l.as_slice(),
-            Param::Null => &[],
-            _ => return Err(Fallback("non-list alert criteria")),
-        };
-        for item in list {
-            let Param::Hash(m) = item else {
-                return Err(Fallback("non-hash alert criterion"));
-            };
-            let ctype = m
-                .get("criterion_type")
-                .and_then(Param::text)
-                .unwrap_or("")
-                .to_string();
-            let thresh_str = m.get("threshold").and_then(Param::text).unwrap_or("");
-            let thresh = thresh_str.trim().parse::<f64>().unwrap_or(-1.0);
-            if !thresh.is_finite() || thresh < 0.0 {
-                bad_threshold = true;
+            Param::List(l) => l,
+            Param::Hash(h) => {
+                if let Some((key, value)) = h.iter().find(|(k, v)| k.parse::<i64>().is_ok() && matches!(v, Param::Hash(_))) {
+                    let pair = Param::List(vec![Param::Str(key.clone()), value.clone()]);
+                    return Err(Fallback::raised("ActiveRecord::AssociationTypeMismatch",
+                        format!("AlertCriterion expected, got {} which is an instance of Array", pair.ruby_inspect())));
+                }
+                return Err(Fallback::raised("TypeError",
+                    "no implicit conversion of ActiveSupport::HashWithIndifferentAccess into Array".into()));
             }
-            list_out.push((ctype, thresh));
+            _ => unreachable!(),
+        };
+        let mut invalid = Vec::new();
+        for item in list {
+            let Param::Hash(m) = item else { continue };
+            let ctype = m.get("criterion_type").and_then(Param::text).map(str::to_owned);
+            let thresh = m.get("threshold").and_then(Param::text)
+                .and_then(|s| s.trim().parse::<f64>().ok()).filter(|x| x.is_finite());
+            let error = match thresh {
+                None => Some(("not_a_number", "is not a number")),
+                Some(n) if n < 0.0 => Some(("greater_than_or_equal_to", "must be greater than or equal to 0")),
+                _ => None,
+            };
+            if let Some((kind, message)) = error {
+                invalid.push(json!({"attribute":"criteria.threshold", "type":kind, "message":message}));
+            }
+            list_out.push((ctype, thresh.unwrap_or_default()));
         }
         if list_out.is_empty() {
-            errors.insert(
-                "criteria".into(),
-                json!([{ "attribute": "criteria", "type": "blank", "message": "can't be blank" }]),
-            );
-        } else if bad_threshold {
-            errors.insert(
-                "criteria.threshold".into(),
-                json!([{
-                    "attribute": "criteria.threshold",
-                    "type": "greater_than_or_equal_to",
-                    "message": "must be greater than or equal to 0"
-                }]),
-            );
+            errors.insert("criteria".into(), json!([{ "attribute": "criteria", "type": "blank", "message": "can't be blank" }]));
+        } else if !invalid.is_empty() {
+            errors.insert("criteria.threshold".into(), Value::Array(invalid));
+            errors.insert("criteria".into(), json!([{ "attribute":"criteria", "type":"invalid", "message":"is invalid" }]));
         }
         Some(list_out)
     } else {
@@ -369,7 +368,15 @@ pub(crate) fn alert_as_json(
     let rec_list = match raw_rec {
         Yaml::Array(a) => a,
         Yaml::Nil => Vec::new(),
-        _ => return Err(Fallback("unexpected alert recipients yaml shape")),
+        Yaml::Hash(h) | Yaml::HashWithIndifferentAccess(h) => h.into_iter()
+            .map(|(k, v)| Yaml::Array(vec![k, v])).collect(),
+        other => return Err(Fallback::raised("NoMethodError", format!(
+            "undefined method 'to_a' for an instance of {}", match other {
+                Yaml::Bool(true) => "TrueClass", Yaml::Bool(false) => "FalseClass",
+                Yaml::Int(_) => "Integer", Yaml::Float(_) => "Float",
+                Yaml::Symbol(_) => "Symbol", _ => "String",
+            }
+        ))),
     };
     let mut converted: Vec<Value> = Vec::with_capacity(rec_list.len());
     for r in rec_list {
@@ -379,18 +386,14 @@ pub(crate) fn alert_as_json(
                 let role = roles
                     .iter()
                     .find(|ro| ro.name == role_name)
-                    .ok_or(Fallback("alert recipient role_name missing"))?;
+                    .ok_or_else(|| Fallback::nil_method("id"))?;
                 converted.push(json!(role.id));
             }
-            Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
-                let rid = entries.iter().find_map(|(k, v)| match (k, v) {
-                    (Yaml::Symbol(s) | Yaml::Str(s), Yaml::Int(n)) if s == "role_id" => Some(*n),
-                    _ => None,
-                });
-                let rid = rid.ok_or(Fallback("alert recipient hash missing role_id"))?;
-                converted.push(json!(rid));
+            Yaml::Hash(_) | Yaml::HashWithIndifferentAccess(_) => {
+                converted.push(r.get("role_id").map(api::raised::yaml_as_json).transpose()?.unwrap_or(Value::Null));
             }
-            _ => return Err(Fallback("unsupported alert recipient yaml item")),
+            Yaml::Array(_) => converted.push(json!(format!(":{}", api::raised::yaml_as_json(&r)?))),
+            other => converted.push(json!(format!(":{}", api::raised::yaml_key(&other)?))),
         }
     }
     let crit_json: Vec<Value> = criteria
@@ -420,6 +423,7 @@ async fn create_inner(call: Call, ctx_kind: AlertCtx, al: Option<String>, html: 
     };
     let pool = call.ctx.app.db.default_pool();
     let roles = load_account_roles_for_ctx(pool, ctx.account_id, ctx.root_account_id).await?;
+    crate::after_write::note_error_at(ErrorAt::new(ctx.context_type, ctx.context_id, None));
     let parsed = parse_alert_params(&call, &roles, true)?;
     if !parsed.errors.is_empty() {
         return Ok(status_json(
@@ -473,6 +477,7 @@ async fn update_inner(
         return Ok(call.error(ApiError::NotFound));
     };
     let roles = load_account_roles_for_ctx(pool, ctx.account_id, ctx.root_account_id).await?;
+    crate::after_write::note_error_at(ErrorAt::new(ctx.context_type, ctx.context_id, None));
     let parsed = parse_alert_params(&call, &roles, false)?;
     if !parsed.errors.is_empty() {
         return Ok(status_json(

@@ -258,6 +258,50 @@ pub(crate) fn role_label(role: &RoleRow) -> &str {
     }
 }
 
+/// CanvasCareer::Constants::Overrides, applied only for an account
+/// context. Custom role names and the underlying role ids never change.
+fn enrollment_label<'a>(career: bool, name: &str, label: &'a str) -> &'a str {
+    match (career, name) {
+        (true, "StudentEnrollment" | "StudentViewEnrollment") => "Learner",
+        (true, "TeacherEnrollment") => "Instructor",
+        (true, "TaEnrollment") => "Facilitator",
+        _ => label,
+    }
+}
+
+fn permission_label<'a>(career: bool, name: &str, label: &'a str) -> &'a str {
+    if !career {
+        return label;
+    }
+    match name {
+        "manage_students" => "Manage learners for the course",
+        "add_student_to_course" => "Add Learners to courses",
+        "remove_student_from_course" => "Remove Learners from courses",
+        "add_teacher_to_course" => "Add Instructors to courses",
+        "remove_teacher_from_course" => "Remove Instructors from courses",
+        "add_ta_to_course" => "Add Facilitators to courses",
+        "remove_ta_from_course" => "Remove Facilitators from courses",
+        "view_group_pages" => "View the group pages of all learner groups",
+        "view_students_in_need" => "Learners in Need of Attention",
+        "view_students_in_need_in_course" => "Intelligent Insights - Learners in Need of Attention - Course Level",
+        "generate_observer_pairing_code" => "Users - generate observer pairing codes for learners",
+        "proxy_assignment_submission" => "Instructors can submit on behalf of learners",
+        "create_collaborations" => "Create learner collaborations",
+        _ => label,
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    #[test]
+    fn permissions_cover_registry() {
+        let metadata = super::metadata();
+        for permission in super::PERMISSIONS {
+            assert!(metadata.permissions.contains_key(permission.name), "{}", permission.name);
+        }
+    }
+}
+
 fn base_role_type_label(base: &str) -> Option<&'static str> {
     Some(match base {
         "StudentEnrollment" => "Student",
@@ -513,13 +557,9 @@ pub(crate) async fn render_roles_json(
     scope.accounts.push(AccountId(account.resolved_root_account_id()));
     let mut perm = Perm::load(call, &scope).await?;
 
-    // Check Horizon/Career label overrides (if horizon_account enabled on chain, fallback for label parity)
     let is_horizon = perm
         .ask(|p| p.horizon_account(AccountId(account.id)))
         .await?;
-    if is_horizon {
-        return Err(Fallback("role_json horizon account label overrides"));
-    }
 
     let chain_ids: Vec<i64> = perm
         .ask(|p| p.chain_with_site_admin(AccountId(account.id)).into_iter().map(|a| a.0).collect())
@@ -542,7 +582,7 @@ pub(crate) async fn render_roles_json(
                 let mut m = Map::new();
                 m.insert("id".into(), role.id.into());
                 m.insert("role".into(), role.name.clone().into());
-                m.insert("label".into(), role_label(role).into());
+                m.insert("label".into(), enrollment_label(is_horizon && role.is_built_in(), &role.name, role_label(role)).into());
                 m.insert("last_updated_at".into(), time(Some(role.updated_at)));
                 let brt = if role.is_built_in() && role.is_account_role() {
                     "AccountMembership"
@@ -574,7 +614,7 @@ pub(crate) async fn render_roles_json(
                 }
                 if let Some(base) = add_base_label_for_base {
                     if let Some(lbl) = base_role_type_label(base) {
-                        m.insert("base_role_type_label".into(), lbl.into());
+                        m.insert("base_role_type_label".into(), enrollment_label(is_horizon, base, lbl).into());
                     }
                 }
                 Ok(Value::Object(m))
@@ -1237,9 +1277,7 @@ async fn manageable_permissions_action(
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    if perm.ask(|p| p.horizon_account(AccountId(account.id))).await? {
-        return Err(Fallback("manageable_permissions horizon label overrides"));
-    }
+    let is_horizon = perm.ask(|p| p.horizon_account(AccountId(account.id))).await?;
     let plugins = rdb::enabled_plugins(pool).await?;
     let manageable: Vec<&'static PermissionDef> = perm
         .ask(|p| {
@@ -1259,10 +1297,8 @@ async fn manageable_permissions_action(
 
     let mut out = Vec::new();
     for pd in manageable {
-        let Some(pm) = meta.permissions.get(pd.name) else {
-            return Err(Fallback("permission missing from metadata.json"));
-        };
-        let label = pm.label.as_deref().unwrap_or("");
+        let pm = &meta.permissions[pd.name];
+        let label = permission_label(is_horizon, pd.name, pm.label.as_deref().unwrap_or(""));
         let group_label = pm
             .group
             .as_deref()
@@ -1504,9 +1540,6 @@ pub(crate) async fn build_permissions_page_env(
         })
         .await
         .map_err(crate::routes::courses::flag_error)?;
-    if is_horizon {
-        return Err(Fallback("permissions page horizon account label overrides"));
-    }
 
     let role_ids: Vec<i64> = all_roles.iter().map(|r| r.id).collect();
     let override_rows = rdb::load_role_overrides(pool, &policy_chain_ids, &role_ids).await?;
@@ -1537,7 +1570,7 @@ pub(crate) async fn build_permissions_page_env(
                         let mut m = Map::new();
                         m.insert("id".into(), role.id.into());
                         m.insert("role".into(), role.name.clone().into());
-                        m.insert("label".into(), role_label(role).into());
+                        m.insert("label".into(), enrollment_label(is_horizon && role.is_built_in(), &role.name, role_label(role)).into());
                         m.insert("last_updated_at".into(), time(Some(role.updated_at)));
                         let brt = if role.is_built_in() && role.is_account_role() {
                             "AccountMembership"
@@ -1588,10 +1621,8 @@ pub(crate) async fn build_permissions_page_env(
                 if !is_manageable_perm(&p, acct_id, pdef, None, &plugins) {
                     continue;
                 }
-                let Some(pm) = meta.permissions.get(pdef.name) else {
-                    return Err(Fallback("permission missing from metadata.json"));
-                };
-                let label = pm.label.as_deref().unwrap_or("");
+                let pm = &meta.permissions[pdef.name];
+                let label = permission_label(is_horizon, pdef.name, pm.label.as_deref().unwrap_or(""));
                 let make_entry = || {
                     let mut h = Map::new();
                     h.insert("label".into(), label.into());
@@ -1664,7 +1695,7 @@ pub(crate) async fn build_permissions_page_env(
                 crs_groups.push(json!({ "group_name": "Course & Account Permissions", "group_permissions": crs_co, "context_type": "Course" }));
             }
 
-            Ok((acc_r, crs_r, acc_groups, crs_groups))
+            Ok::<_, Fallback>((acc_r, crs_r, acc_groups, crs_groups))
         })
         .await
         .map_err(crate::routes::courses::flag_error)??;
@@ -1672,7 +1703,13 @@ pub(crate) async fn build_permissions_page_env(
     let mut permission_groups = Map::new();
     for (k, gm) in &meta.groups {
         let mut g = Map::new();
-        g.insert("label".into(), gm.label.clone().map_or(Value::Null, Value::String));
+        let label = match (is_horizon, k.as_str()) {
+            (true, "manage_course_student_enrollments") => Some("Users - Learners"),
+            (true, "manage_course_teacher_enrollments") => Some("Users - Instructors"),
+            (true, "manage_course_ta_enrollments") => Some("Users - Facilitators"),
+            _ => gm.label.as_deref(),
+        };
+        g.insert("label".into(), json!(label));
         g.insert("subtitle".into(), gm.subtitle.clone().map_or(Value::Null, Value::String));
         if let Some(ref cs) = gm.course_subtitle {
             g.insert("course_subtitle".into(), Value::String(cs.clone()));

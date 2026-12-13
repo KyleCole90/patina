@@ -84,16 +84,41 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
 
     let params = &call.params;
 
-    // Fallback on a11y sorts or copied_asset (rare)
-    if matches!(
-        params.get("sort"),
-        Some("a11y_active_issue_count" | "a11y_resolved_issue_count")
-    ) {
-        return Err(Fallback("courses_api a11y sort"));
+    let mut sort = params.get("sort");
+    if matches!(sort, Some("a11y_active_issue_count" | "a11y_resolved_issue_count")) {
+        let site = crate::site_admin::id(&call.ctx).await?;
+        if !(perm.feature_enabled_account(site, "a11y_checker_account_statistics").await?
+            && (perm.feature_enabled_account(account.id, "a11y_checker").await?
+                || perm.feature_enabled_account(site, "a11y_checker_ga2_features").await?))
+        {
+            sort = Some("id");
+        }
     }
-    if params.has("copied_asset") {
-        return Err(Fallback("courses_api copied_asset"));
-    }
+    let copied_asset = if let Some(asset) = params.value("copied_asset")
+        && !matches!(asset, api::Param::Null | api::Param::Bool(false))
+        && perm.ask(|p| p.horizon_account(AccountId(account.id))).await?
+    {
+        use adb::CopiedAsset as Asset;
+        let api::Param::Str(asset) = asset else {
+            return Err(Fallback::no_method_on("rpartition", asset));
+        };
+        let (kind, raw) = asset.rsplit_once('_').unwrap_or(("", asset));
+        let (source, key) = match kind {
+            "page" => (Asset::Page, "wiki_page"),
+            "assignment" => (Asset::Assignment, "assignment"),
+            "external_tool" => (Asset::Tool, "context_external_tool"),
+            "file" => (Asset::File, "attachment"),
+            "module_item" => (Asset::ModuleItem, "content_tag"),
+            _ => return Err(Fallback::nil_method("[]")),
+        };
+        let id = api::find::find_id(raw)?.ok_or(Fallback::NOT_FOUND)?;
+        if !source.exists(pool, id).await? {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        Some((source, crate::routes::migrations::cc_create_key(&format!("{key}_{id}"), "", true)))
+    } else {
+        None
+    };
 
     // Parse starts_before / ends_after (`CanvasTime.try_parse`)
     let starts_before = crate::time_parse::param_try_parse(&call.ctx, params.get("starts_before")).await?;
@@ -268,10 +293,8 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
         Some(crate::api::Param::List(list)) => {
             let mut ids = Vec::with_capacity(list.len());
             for p in list {
-                let raw = match p {
-                    crate::api::Param::Str(s) => s.as_str(),
-                    _ => return Err(Fallback("courses_api non-string by_teachers")),
-                };
+                let raw = p.ruby_to_s();
+                let raw = raw.as_str();
                 if raw == "self" {
                     ids.push(me);
                 } else if !raw.contains(':') {
@@ -313,10 +336,8 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
         Some(crate::api::Param::List(list)) => {
             let mut ids = Vec::with_capacity(list.len());
             for p in list {
-                let raw = match p {
-                    crate::api::Param::Str(s) => s.as_str(),
-                    _ => return Err(Fallback("courses_api non-string by_subaccounts")),
-                };
+                let raw = p.ruby_to_s();
+                let raw = raw.as_str();
                 if !raw.contains(':') {
                     ids.extend(crate::api::find::plain_id(raw)?);
                 } else if let Some((kind, val)) = raw.split_once(':') {
@@ -358,39 +379,18 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
             params.value("enrollment_term_id"),
             Some(crate::api::Param::List(_))
         );
+        let can_sis = raw_terms.iter().any(|t| t.contains(':')) && perm
+            .ask(|p| {
+                let r = p.account(AccountId(root_id));
+                p.grants(r, Some(UserId(me)), "read_sis")
+                    || p.grants(r, Some(UserId(me)), "manage_sis")
+            })
+            .await?;
         let mut numeric_ids = Vec::new();
-        let mut sis_ids = Vec::new();
         for t in &raw_terms {
-            if let Some(sis) = t.strip_prefix("sis_term_id:") {
-                sis_ids.push(sis.to_string());
-            } else if matches!(t.as_str(), "default" | "current") {
-                return Err(Fallback("enrollment_term_id default or current"));
-            } else {
-                // another shard's id or a non-id finds no term
-                numeric_ids.extend(crate::api::find::plain_id(t)?);
-            }
+            numeric_ids.extend(api::find::enrollment_term_id(&call.ctx, root_id, t, can_sis).await?);
         }
-        let mut resolved = Vec::new();
-        if !numeric_ids.is_empty() {
-            let found = adb::find_enrollment_terms(pool, root_id, &numeric_ids).await?;
-            resolved.extend(found);
-        }
-        if !sis_ids.is_empty() {
-            let can_sis = perm
-                .ask(|p| {
-                    let r = p.account(AccountId(root_id));
-                    p.grants(r, Some(UserId(me)), "read_sis")
-                        || p.grants(r, Some(UserId(me)), "manage_sis")
-                })
-                .await?;
-            if can_sis {
-                for sis in &sis_ids {
-                    if let Some(tid) = adb::find_enrollment_term_by_sis(pool, root_id, sis).await? {
-                        resolved.push(tid);
-                    }
-                }
-            }
-        }
+        let resolved = adb::find_enrollment_terms(pool, root_id, &numeric_ids).await?;
         if !is_array && resolved.is_empty() {
             return Ok(call.error(ApiError::NotFound));
         }
@@ -440,19 +440,12 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
             "permissions" | "sections" | "needs_grading_count" | "total_scores"
         )
     });
-    for unported in [
-        "course_progress",
-        "passback_status",
-        "favorites",
-        "tabs",
-        "post_manually",
-        "html_url",
-        "access_restricted_by_date",
-    ] {
-        if includes.iter().any(|i| i == unported) {
-            return Err(Fallback("courses_api unported include"));
-        }
-    }
+    // No enrollment list is passed here, so access_restricted_by_date cannot
+    // shorten this response. These computed fields are added after course_json.
+    let has = |name: &str| includes.iter().any(|s| s == name);
+    let json_includes: Vec<_> = includes.iter().filter(|s| !matches!(s.as_str(),
+        "course_progress" | "passback_status" | "favorites" | "post_manually" | "access_restricted_by_date"
+    )).cloned().collect();
 
     let filter = CoursesApiFilter {
         account_id: account.id,
@@ -477,7 +470,8 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
         search_by_teacher: params.get("search_by") == Some("teacher"),
         search_can_read_sis,
         search_id,
-        sort: params.get("sort").map(str::to_string),
+        copied_asset,
+        sort: sort.map(str::to_string),
         order_desc: params.get("order").map(|o| o == "desc"),
         now: call.ctx.clock.now_naive(),
     };
@@ -523,6 +517,34 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
     let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
     apply_test_mode_default_tz(&call, &mut rows);
     crate::routes::courses::load_course_json_flags(&call, &mut rows, &includes).await?;
+    if has("html_url") {
+        rows.context_origin = Some(format!("http://{}", call.ctx.test_host.as_deref().unwrap_or("localhost")));
+    }
+    let mut extras = std::collections::HashMap::new();
+    let favorites = if has("favorites") {
+        Some(canvas_db::courses_rows::user_favorite_course_ids(pool, me).await?)
+    } else { None };
+    for &cid in &page_course_ids {
+        let mut extra = serde_json::Map::new();
+        if let Some(ids) = &favorites {
+            extra.insert("is_favorite".into(), json!(ids.contains(&cid)));
+        }
+        if has("tabs") && let Some(course) = canvas_db::courses_rows::course_by_id(pool, cid).await? {
+            let tabs = crate::routes::courses::tabs::course_tabs_values(&call, &course).await?;
+            rows.course_tabs.insert(cid, json!(tabs.unwrap_or_default()));
+        }
+        if has("post_manually") {
+            extra.insert("post_manually".into(), json!(canvas_db::gradebook_rows::course_post_manually(pool, cid).await?));
+        }
+        if has("passback_status") {
+            let status = adb::course_passback_status(pool, cid).await?.map(|st| json!({
+                "id": st.id, "course_id": st.course_id, "course_section_id": st.course_section_id,
+                "status": st.status, "message": st.message, "grades_posted_at": canvas_serializers::time(st.grades_posted_at),
+            }));
+            extra.insert("passback_status".into(), json!(status));
+        }
+        extras.insert(cid, extra);
+    }
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(Some(me), call.ctx.domain_root_account.id),
@@ -540,7 +562,7 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
     let no_avatar_fallback = param_to_bool(params.value("no_avatar_fallback"))?;
     let fallback_avatar_url = format!("{}/images/messages/avatar-50.png", call.origin);
 
-    let body = perm
+    let mut body = perm
         .ask(|p| {
             let v = view(&call, p, &rows);
             page_course_ids
@@ -548,10 +570,11 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
                 .map(|cid| {
                     let mut obj = v.course_json(&CourseArgs {
                         course: *cid,
-                        includes: &includes,
+                        includes: &json_includes,
                         enrollments: None,
                         prefer_friendly_name: false,
                     })?;
+                    obj.extend(extras[cid].clone());
                     if no_avatar_fallback {
                         if let Some(Value::Array(list)) = obj.get_mut("teachers") {
                             for t in list {
@@ -582,6 +605,12 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
         })
         .await??;
 
+    if has("course_progress") {
+        for (obj, &cid) in body.iter_mut().zip(&page_course_ids) {
+            obj["course_progress"] = crate::routes::courses::course_progress_evaluated(&call, cid, me)
+                .await.map_err(Fallback::after_write)?;
+        }
+    }
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
 

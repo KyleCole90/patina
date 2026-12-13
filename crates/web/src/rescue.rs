@@ -99,7 +99,8 @@ fn path_suffix<'a>(f: &'a RequestFacts, act: &Action<'_>) -> Option<&'a str> {
 
 fn request_format(f: &RequestFacts, act: &Action<'_>) -> Result<&'static str, Fallback> {
     use crate::api::format::{self, Format};
-    let path = if let Some((_, ext)) = act.path_params.iter().find(|(k, _)| *k == "format") {
+    // a nil `format` path parameter leaves the format to Accept
+    let path = if let Some((_, ext)) = act.path_params.iter().find(|(k, v)| *k == "format" && *v != crate::api::error_report::NIL) {
         Format::Other(ext)
     } else if act.format_json {
         Format::Other("json")

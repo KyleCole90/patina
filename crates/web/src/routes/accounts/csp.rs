@@ -1003,14 +1003,13 @@ fn url_host(s: &str) -> Result<Option<String>, Fallback> {
     }
     // `normalized_host`: unencode, IDNA, one trailing dot off, then
     // `normalize_component` (unencode again, encode outside the HOST class)
-    let mut first = unencode(&host.trim().to_lowercase());
+    let Some(mut first) = crate::ruby_uri::ascii_host(&crate::ruby_uri::unencode(&host.trim().to_lowercase())) else {
+        return Ok(None);
+    };
     if first.len() > 1 && first.ends_with('.') && !first.ends_with("..") {
         first.pop();
     }
-    let h = unencode(&first);
-    if !first.is_ascii() || !h.is_ascii() {
-        return Err(Fallback("csp_settings tool url with an IDNA host"));
-    }
+    let h = crate::ruby_uri::unencode(&first);
     let mut out = String::with_capacity(h.len());
     for b in h.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=[:]".contains(&b) {
@@ -1020,22 +1019,4 @@ fn url_host(s: &str) -> Result<Option<String>, Fallback> {
         }
     }
     Ok(Some(out))
-}
-
-/// `Addressable::URI.unencode_component`: each `%XX` to its byte.
-fn unencode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
-            let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("00");
-            out.push(u8::from_str_radix(hex, 16).unwrap_or(0));
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
