@@ -857,9 +857,9 @@ async fn render_preview(
             // but the template tests the raw processed column for image.id.
             if !url_has_image {
                 if portfolio {
-                    // Rails' error page here keeps the js_env built before
-                    // the portfolio set @context; nothing is written yet.
-                    return Err(Fallback("eportfolio submission url snapshot"));
+                    // The rescue page keeps the portfolio controller's
+                    // `rce_js_env` and `@headers = false`; nothing is written yet.
+                    crate::after_write::note_page(Page { env: portfolio_env.clone(), no_headers: true, ..Page::default() });
                 }
                 crate::after_write::note_context("Course", cid);
                 crate::after_write::note_error_at(crate::page::error_pages::ErrorAt::new("Course", cid, None));
