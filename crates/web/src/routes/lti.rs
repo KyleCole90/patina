@@ -62,7 +62,7 @@ pub(crate) use external_tools::serialize_tools;
 pub(super) use launches::public_jwk_validation_errors;
 pub(super) use schema::receiver as json_receiver;
 pub(super) use tool_configurations_api::canvas_configuration_for;
-pub(crate) use launches::{AssignmentLaunchArgs, TagLaunch, assignment_launch, assignment_launch_borderless, eula_launch_urls, new_quiz_fields, tag_launch};
+pub(crate) use launches::{AssignmentLaunchArgs, TagFrame, TagLaunch, assignment_launch, assignment_launch_borderless, eula_launch_urls, new_quiz_fields, tag_launch};
 pub(crate) use lti_apps::lti1_launch_definition;
 mod originality_reports;
 mod progress;

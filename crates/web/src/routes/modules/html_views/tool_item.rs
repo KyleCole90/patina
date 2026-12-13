@@ -13,7 +13,7 @@ use crate::api::Fallback;
 use crate::page::error_pages::ErrorAt;
 use crate::page::nav::Crumb;
 use crate::page::{self, CourseShell, Page, Req, Shell};
-use crate::routes::lti::{TagLaunch, tag_launch};
+use crate::routes::lti::{TagFrame, TagLaunch, tag_launch};
 
 const RIGHTS: &[&str] = &["read", "read_as_admin"];
 
@@ -31,9 +31,6 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
     } else {
         Shell::load_anonymous(&req).await?
     };
-    if req.params.get("display").is_some() {
-        return Err(Fallback("item_redirect external tool display param"));
-    }
     let pool = req.ctx.app.db.default_pool();
     let ctx = CourseShell::load(&req, &shell, cid, RIGHTS).await?;
     // `authorized_action(@context, :read)`, then `find(params[:id])`
@@ -120,6 +117,7 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
             tab: "modules",
         },
         None,
+        TagFrame::Display(req.params.get("display")),
     )
     .await?;
     // `tag.context_module_action(@current_user, :read)`
@@ -141,10 +139,18 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
     )
     .await;
 
+    // `Lti::AppUtil.display_template(external_tool_redirect_display_type)`
+    let display = launch.display_type.as_str();
+    let in_rce = display == "in_rce";
     let mut content = launch.html.clone();
-    content.push_str("<!--Show partial rubrics ERB if enhanced_rubrics_assignments is not enabled or in Student View-->\n");
-    content.push_str(&footer);
-    content.push_str("<div id=\"module_sequence_footer\"></div>\n");
+    if !in_rce {
+        content.push_str("<!--Show partial rubrics ERB if enhanced_rubrics_assignments is not enabled or in Student View-->\n");
+        // `render_external_tool_append_template?`: `context_modules/tool_sequence_footer`
+        if !matches!(display, "full_width" | "borderless" | "full_width_with_nav") {
+            content.push_str(&footer);
+        }
+        content.push_str("<div id=\"module_sequence_footer\"></div>\n");
+    }
     let mut env = serde_json::Map::new();
     if !launch.new_tab {
         env.insert("redirect_return_success_url".into(), json!(launch.success_url));
@@ -154,16 +160,28 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
     if let Some(delay) = &launch.form_submit_delay {
         env.insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
     }
+    // `in_rce_launch` renders `lti/_launch_iframe` without `_lti_message`
     let mut js_bundles = vec!["external_tools_show"];
-    if !launch.new_tab {
-        js_bundles.push("external_tool_redirect");
+    if !in_rce {
+        if !launch.new_tab {
+            js_bundles.push("external_tool_redirect");
+        }
+        js_bundles.push("edit_rubric");
+        if !matches!(display, "full_width" | "borderless" | "full_width_with_nav") {
+            js_bundles.push("module_sequence_footer");
+        }
     }
-    js_bundles.push("edit_rubric");
-    js_bundles.push("module_sequence_footer");
-    let page = ctx.page(Page {
-        title: Some(title.clone()),
+    let body_class = match display {
+        "in_rce" | "borderless" => None,
+        "full_width" => Some("full-width ic-no-flex-layout ic-full-screen-lti-tool"),
+        "full_width_in_context" | "in_nav_context" => Some("full-width"),
+        "full_width_with_nav" => Some("full-width ic-full-screen-lti-tool ic-full-width-with-nav"),
+        _ => Some("ic-framed-lti-tool"),
+    };
+    let mut page = ctx.page(Page {
+        title: (!in_rce).then(|| title.clone()),
         js_bundles,
-        body_classes: vec!["ic-framed-lti-tool"],
+        body_classes: body_class.into_iter().collect(),
         env,
         crumbs: vec![
             Crumb::link("Modules", format!("/courses/{cid}/modules")),
@@ -174,5 +192,24 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
         content,
         ..Page::default()
     });
+    match display {
+        "in_rce" => {
+            page.in_rce_lti = true;
+            page.css_bundles = vec!["external_tool_full_width"];
+        }
+        "borderless" => page.borderless_lti = true,
+        "full_width" => {
+            page.tabs = None;
+            page.crumbs.clear();
+            page.css_bundles.push("external_tool_full_width");
+        }
+        "full_width_in_context" | "in_nav_context" => {
+            page.css_bundles.push("external_tool_full_width_in_context");
+        }
+        "full_width_with_nav" => {
+            page.css_bundles.push("external_tool_full_width_with_nav");
+        }
+        _ => {}
+    }
     page::render(&req, &shell, page).await
 }

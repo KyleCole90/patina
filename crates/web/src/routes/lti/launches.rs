@@ -3779,7 +3779,25 @@ pub(crate) struct AssignmentLaunch {
     pub form_submit_delay: Option<String>,
     /// The insecure-content notice and `lti/_launch_iframe`
     pub html: String,
+    /// The `Lti::AppUtil::TOOL_DISPLAY_TEMPLATES` key rendered
+    pub display_type: String,
 }
+
+/// How `content_tag_redirect` renders a tag launch.
+#[derive(Clone, Copy)]
+pub(crate) enum TagFrame<'a> {
+    /// `lti/framed_launch`
+    Framed,
+    /// `lti/unframed_launch` (`assignments#tool_launch` with `display=borderless`)
+    Borderless,
+    /// A module item: `params[:display]` when present, else the tool's
+    /// `assignment_selection` display_type
+    Display(Option<&'a str>),
+}
+
+/// `Lti::AppUtil::TOOL_DISPLAY_TEMPLATES`' keys
+const TOOL_DISPLAY_TYPES: &[&str] =
+    &["borderless", "in_rce", "full_width", "in_context", "in_nav_context", "default", "full_width_in_context", "full_width_with_nav"];
 
 /// `ApplicationController#content_tag_redirect` for an assignment's LTI 1.1
 /// tool tag: `LtiOutboundAdapter#generate_post_payload_for_assignment`.
@@ -3788,7 +3806,7 @@ pub(crate) async fn assignment_launch(
     shell: &Shell,
     a: &AssignmentLaunchArgs<'_>,
 ) -> Result<Result<AssignmentLaunch, Response>, Fallback> {
-    assignment_launch_inner(req, shell, a, false).await
+    assignment_launch_inner(req, shell, a, TagFrame::Framed).await
 }
 
 /// Like [`assignment_launch`], rendered with `lti/unframed_launch` for
@@ -3798,14 +3816,14 @@ pub(crate) async fn assignment_launch_borderless(
     shell: &Shell,
     a: &AssignmentLaunchArgs<'_>,
 ) -> Result<Result<AssignmentLaunch, Response>, Fallback> {
-    assignment_launch_inner(req, shell, a, true).await
+    assignment_launch_inner(req, shell, a, TagFrame::Borderless).await
 }
 
 async fn assignment_launch_inner(
     req: &page::Req,
     shell: &Shell,
     a: &AssignmentLaunchArgs<'_>,
-    borderless: bool,
+    frame: TagFrame<'_>,
 ) -> Result<Result<AssignmentLaunch, Response>, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let Some(tag) = db::find_assignment_external_tool_tag(pool, a.assignment_id).await? else {
@@ -3831,7 +3849,7 @@ async fn assignment_launch_inner(
         title: a.title,
         tab: "assignments",
     };
-    tag_launch_inner(req, shell, &tag, Some(a), borderless).await
+    tag_launch_inner(req, shell, &tag, Some(a), frame).await
 }
 
 /// A content tag `content_tag_redirect` launches: an assignment's tool tag,
@@ -3855,8 +3873,9 @@ pub(crate) async fn tag_launch(
     shell: &Shell,
     tag: &TagLaunch<'_>,
     assignment: Option<&AssignmentLaunchArgs<'_>>,
+    frame: TagFrame<'_>,
 ) -> Result<Result<AssignmentLaunch, Response>, Fallback> {
-    tag_launch_inner(req, shell, tag, assignment, false).await
+    tag_launch_inner(req, shell, tag, assignment, frame).await
 }
 
 async fn tag_launch_inner(
@@ -3864,7 +3883,7 @@ async fn tag_launch_inner(
     shell: &Shell,
     tag: &TagLaunch<'_>,
     assignment: Option<&AssignmentLaunchArgs<'_>>,
-    borderless: bool,
+    frame: TagFrame<'_>,
 ) -> Result<Result<AssignmentLaunch, Response>, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let (url, new_tab) = (tag.url.to_string(), tag.new_tab);
@@ -3895,7 +3914,7 @@ async fn tag_launch_inner(
         return Ok(Err(crate::redirect::found(&to)));
     }
     if tool.lti_version == "1.3" {
-        return lti13_tag_launch(req, shell, &course, &tool, tag, assignment, borderless).await.map(Ok);
+        return lti13_tag_launch(req, shell, &course, &tool, tag, assignment, frame).await.map(Ok);
     }
     let settings = parse_settings(tool.settings.as_deref())?;
     let tz_iana = preflight_custom_fields_ctx(&req.ctx, &settings, None, true).await?;
@@ -4030,7 +4049,7 @@ async fn tag_launch_inner(
         url
     };
 
-    tag_form(req, shell, tag, &tool, &settings, success_url, &url, oauth_body_order(&signed), borderless).await.map(Ok)
+    tag_form(req, shell, tag, &tool, &settings, success_url, &url, oauth_body_order(&signed), frame).await.map(Ok)
 }
 
 fn encrypted_sourcedid(req: &page::Req, tool: i64, course: i64, assignment: i64, user: i64) -> Result<String, Fallback> {
@@ -4062,7 +4081,7 @@ async fn tag_form<'a>(
     success_url: String,
     url: &str,
     ordered: impl IntoIterator<Item = (&'a str, &'a str)>,
-    borderless: bool,
+    frame: TagFrame<'_>,
 ) -> Result<AssignmentLaunch, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let new_tab = tag.new_tab;
@@ -4071,16 +4090,34 @@ async fn tag_form<'a>(
         .tool_id
         .clone()
         .unwrap_or_else(|| host_of_url(&url).unwrap_or_else(|| "unknown".into()));
+    // `external_tool_redirect_display_type`, then `Lti::AppUtil.display_template`
+    let display_type = match frame {
+        TagFrame::Framed => "default".to_string(),
+        TagFrame::Borderless => "borderless".to_string(),
+        TagFrame::Display(param) => param
+            .filter(|d| !d.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                settings
+                    .get("assignment_selection")
+                    .and_then(|p| p.get("display_type"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default(),
+    };
+    let display_type = if TOOL_DISPLAY_TYPES.contains(&display_type.as_str()) { display_type } else { "default".into() };
     let launch_type_attr = if new_tab {
         "window"
-    } else if borderless {
+    } else if display_type == "borderless" {
         "self"
     } else {
         ""
     };
     // The assignment and module views append their own rubric and
-    // sequence footer after the iframe in both layouts.
-    let html = render_launch_iframe_html(
+    // sequence footer after the iframe in both layouts; `in_rce_launch`
+    // renders the iframe alone.
+    let html = render_launch_iframe_inner(
         &url,
         ordered,
         Some(&tool_form_id),
@@ -4092,6 +4129,7 @@ async fn tag_form<'a>(
         tag.title,
         "100%",
         "100%",
+        display_type != "in_rce",
     );
     let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
     let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?.filter(|s| !s.is_empty());
@@ -4105,6 +4143,7 @@ async fn tag_form<'a>(
         tool_form_id,
         form_submit_delay,
         html,
+        display_type,
     })
 }
 
@@ -4117,7 +4156,7 @@ async fn lti13_tag_launch(
     tool: &ExternalToolRow,
     tag: &TagLaunch<'_>,
     assignment: Option<&AssignmentLaunchArgs<'_>>,
-    borderless: bool,
+    frame: TagFrame<'_>,
 ) -> Result<AssignmentLaunch, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let settings = parse_settings(tool.settings.as_deref())?;
@@ -4174,7 +4213,7 @@ async fn lti13_tag_launch(
     let form = resource_link::course_login(req, shell, course, tool, &settings, spec).await
         .map_err(|err| if migrated { Fallback::after_write(err) } else { err })?;
     tag_form(req, shell, tag, tool, &settings, success_url, &form.action,
-        form.params.iter().map(|(k, v)| (k.as_str(), v.as_str())), borderless).await
+        form.params.iter().map(|(k, v)| (k.as_str(), v.as_str())), frame).await
 }
 
 struct ComputedLtiRoles {
