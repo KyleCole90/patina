@@ -790,10 +790,6 @@ async fn course_rubrics_page(
     }
     let fenv = flag_env(&req, &shell);
     let enhanced = flag_on(&fenv, ContextRef::Course(course_id), "enhanced_rubrics").await?;
-    // the legacy view's criterion and rating labels aren't translated here
-    if !enhanced && shell.locale != "en" {
-        return Err(Fallback("legacy rubrics HTML in non-English locale"));
-    }
     let rubric_id_num: Option<i64> = match (&rubric_id_opt, enhanced) {
         (Some(raw), false) => Some(legacy_rubric_id(
             raw,
@@ -945,10 +941,6 @@ async fn account_rubrics_page(
     }
     let fenv = flag_env(&req, &shell);
     let enhanced = flag_on(&fenv, ContextRef::Account(account_id), "enhanced_rubrics").await?;
-    // the legacy view's criterion and rating labels aren't translated here
-    if !enhanced && shell.locale != "en" {
-        return Err(Fallback("legacy rubrics HTML in non-English locale"));
-    }
     let rubric_id_num: Option<i64> = match (&rubric_id_opt, enhanced) {
         (Some(raw), false) => Some(legacy_rubric_id(
             raw,
@@ -1475,6 +1467,10 @@ fn render_legacy_rubric_criterion(
     let label_points = escape_html(&crate::i18n::t_inferred(locale, "Points", &[]));
     let label_range = escape_html(&crate::i18n::t_inferred(locale, "Range", &[]));
     let range_to = escape_html(&crate::i18n::t_inferred(locale, "to", &[]));
+    let threshold_label = escape_html(&crate::i18n::before_label(
+        locale,
+        &crate::i18n::t(locale, "shared.rubric_criterion.labels.threshold", "threshold", &[]),
+    ));
     let pts_label = escape_html(&crate::i18n::t_inferred(locale, "pts", &[]));
     let cid_owned = criterion.and_then(|c| c.get("id")).and_then(erb_scalar);
     let cid = cid_owned.as_deref();
@@ -1555,8 +1551,8 @@ fn render_legacy_rubric_criterion(
                    <span class=\"criterion_id\" style=\"display: none;\">{}</span>\n\
                    <div class=\"long_description small_description\">{long_desc}</div>\n\
                    <div role=\"text\" class=\"threshold toggle_for_hide_points \">\n\
-                     threshold:\n\
-                     <span class=\"mastery_points\">{}</span> {pts_label}\n\
+                     {threshold_label}\n\
+                     {}\n\
                    </div>\n\
                  </span>\n\
                  <div class=\"hide_when_learning_outcome {range_vis_cls}\">\n\
@@ -1573,7 +1569,11 @@ fn render_legacy_rubric_criterion(
         learning_outcome_id.is_none(),
         escape_html(desc),
         escape_html(cid_str),
-        mastery_pts.map(format_criterion_number).unwrap_or_default(),
+        span_points(
+            locale,
+            "shared.rubric_criterion.points",
+            &format!("<span class=\"mastery_points\">{}</span>", mastery_pts.map(format_criterion_number).unwrap_or_default()),
+        ),
     );
     if learning_outcome_id.is_none() {
         let _ = write!(
@@ -1671,6 +1671,16 @@ fn render_legacy_rubric_criterion(
     }
     let custom_style = if free_form { "" } else { "display: none;" };
     let pts_rounded = round_if_whole(crit_pts);
+    let edit_points = span_points(
+        locale,
+        "shared.rubric_criterion.points",
+        &format!("<input type=\"text\" aria-label=\"{label_points}\" value=\"{pts_rounded}\" class=\"criterion_points span1 no-margin-bottom\" />"),
+    );
+    let display_points = span_points(
+        locale,
+        "shared.rubric_criterion.points",
+        &format!("<span class=\"display_criterion_points\">{pts_rounded}</span>"),
+    );
     let _ = write!(
         out,
         "    </div>\n\
@@ -1681,7 +1691,7 @@ fn render_legacy_rubric_criterion(
            <td class=\"nobr points_form toggle_for_hide_points \" aria-label=\"{label_criterion_points}\">\n\
              <div class=\"editing\" style=\"white-space: normal\">\n\
                <span style=\"white-space: nowrap; font-size: 0.8em\">\n\
-                 <input type=\"text\" aria-label=\"{label_points}\" value=\"{pts_rounded}\" class=\"criterion_points span1 no-margin-bottom\" /> pts\n\
+                 {edit_points}\n\
                </span><br />\n\
              </div>\n\
              <div class=\"displaying\" role=\"text\">\n\
@@ -1689,7 +1699,7 @@ fn render_legacy_rubric_criterion(
                  <span class=\"criterion_rating_points_holder\" style=\"display: none;\">\n\
                    <span class=\"criterion_rating_points\">&nbsp;</span> /\n\
                  </span>\n\
-                 <span class=\"display_criterion_points\">{pts_rounded}</span> {pts_label}<br />\n\
+                 {display_points}<br />\n\
                </span>\n\
              </div>\n\
              <div class=\"ignoring\">\n\
@@ -1771,11 +1781,9 @@ fn render_legacy_rubric_partial(
         "Delete Rubric",
         &[],
     ));
-    let label_total_points = escape_html(&crate::i18n::t(
+    let label_total_points = escape_html(&crate::i18n::before_label(
         locale,
-        "shared.rubric.labels.total_points",
-        "Total Points:",
-        &[],
+        &crate::i18n::t(locale, "shared.rubric.labels.total_points", "Total Points", &[]),
     ));
     let label_create_rubric = escape_html(&crate::i18n::t(
         locale,
@@ -1824,6 +1832,15 @@ fn render_legacy_rubric_partial(
     let hide_score = rubric.and_then(|r| r.hide_score_total).unwrap_or(false);
     let locked_span_style = if editable { "display: none;" } else { "" };
     let total_pts = round_if_whole(rubric.and_then(|r| r.points_possible).unwrap_or(5.0));
+    // `ot(:out_of, "%{points} *out of %{total}*", points: capture {..}, wrapper:)`
+    let out_of = crate::i18n::t_wrapped(
+        locale,
+        "shared.rubric.out_of",
+        "%{points} *out of %{total}*",
+        &[("points", "\u{E000}"), ("total", total_pts.as_str())],
+        &["<span class=\"assessing\">\\1</span>"],
+    )
+    .replace('\u{E000}', &format!("<span class=\"rubric_total\">{total_pts}</span>"));
 
     let _ = write!(
         out,
@@ -1940,7 +1957,7 @@ fn render_legacy_rubric_partial(
              </div>\n\
              <div class=\"total_points_holder toggle_for_hide_points \" style=\"\">\n\
                <span role=\"text\">{label_total_points}\n\
-                 <span class=\"rubric_total\">{total_pts}</span> <span class=\"assessing\">out of {total_pts}</span>\n\
+                 {out_of}\n\
                </span>\n\
              </div>\n\
            </div>\n\
@@ -2010,7 +2027,15 @@ fn render_find_outcome_partial(locale: &str, out: &mut String, ctx_prefix: &str)
         "Select and Add Criterion",
         &[],
     ));
-    let label_criterion_ratings = escape_html(&crate::i18n::t_inferred(locale, "Criterion Ratings:", &[]));
+    let label_criterion_ratings = escape_html(&crate::i18n::before_label(
+        locale,
+        &crate::i18n::t(locale, "shared.find_outcome.labels.criterion_ratings", "Criterion Ratings", &[]),
+    ));
+    let rating_points = span_points(locale, "shared.find_outcome.points", "<span class=\"points\"></span>");
+    let threshold_points = {
+        let text = escape_html(&crate::i18n::t(locale, "shared.find_outcome.points_threshold", "threshold: %{points} pts", &[("points", "\u{E000}")]));
+        text.replace('\u{E000}', "<span class=\"mastery_points\">&nbsp;</span>")
+    };
     let label_add_outcome = escape_html(&crate::i18n::t(
         locale,
         "shared.find_outcome.buttons.add_outcome",
@@ -2046,12 +2071,12 @@ fn render_find_outcome_partial(locale: &str, out: &mut String, ctx_prefix: &str)
                          <td class=\"rating blank\" style=\"display: none; padding: 2px 5px;\">\n\
                            <div class=\"description\"></div>\n\
                            <div class=\"long_description\" style=\"font-size: 0.8em;\"></div>\n\
-                           <div><span class=\"points\"></span> pts</div>\n\
+                           <div>{rating_points}</div>\n\
                          </td>\n\
                        </tr>\n\
                      </table>\n\
                      <div style=\"font-size: 0.8em; margin-bottom: 10px;\">\n\
-                       threshold: <span class=\"mastery_points\">&nbsp;</span> pts\n\
+                       {threshold_points}\n\
                      </div>\n\
                      <div class=\"button-container\">\n\
                        <button type=\"button\" class=\"btn select_outcome_link\" style=\"float: right; margin: 0 0.5em 0.5em 0.5em;\">{label_add_outcome}</button>\n\
@@ -2490,6 +2515,12 @@ async fn build_legacy_rubrics_page(
     }
 }
 
+/// `t(key, "%{points} pts", points: html)`: the translation escaped, with
+/// the html_safe `html` in place of `%{points}`.
+fn span_points(locale: &str, key: &str, html: &str) -> String {
+    escape_html(&crate::i18n::t(locale, key, "%{points} pts", &[("points", "\u{E000}")])).replace('\u{E000}', html)
+}
+
 fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -2842,7 +2873,10 @@ fn rubric_criterion_dialog(locale: &str) -> String {
         escape_html(&crate::i18n::t_inferred(locale, "Please include a rating title", &[]));
     let label_please_include_a_description =
         escape_html(&crate::i18n::t_inferred(locale, "Please include a description", &[]));
-    let label_additional_comments = escape_html(&crate::i18n::t_inferred(locale, "Additional Comments:", &[]));
+    let label_additional_comments = escape_html(&crate::i18n::before_label(
+        locale,
+        &crate::i18n::t(locale, "shared.rubric_criterion_dialog.labels.additional_comments", "Additional Comments", &[]),
+    ));
     let label_rating_description = escape_html(&crate::i18n::t_inferred(locale, "Rating Description", &[]));
     let label_long_description = escape_html(&crate::i18n::t_inferred(locale, "Long Description", &[]));
     let label_update_criterion = escape_html(&crate::i18n::t_inferred(locale, "Update Criterion", &[]));
