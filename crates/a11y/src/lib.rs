@@ -27,6 +27,52 @@ pub struct Issue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unsupported(pub &'static str);
 
+/// Gumbo's `max_tree_depth` limit: Nokogiri raises this `ArgumentError`.
+pub const TREE_TOO_DEEP: Unsupported = Unsupported("Document tree depth limit exceeded");
+/// Gumbo's `max_attributes` limit (400): Nokogiri raises this `ArgumentError`.
+pub const TOO_MANY_ATTRIBUTES: Unsupported = Unsupported("Attributes per element limit exceeded");
+
+/// `Float#to_i` on an infinite `String#to_f`: Ruby raises `FloatDomainError`.
+pub const FLOAT_INFINITY: Unsupported = Unsupported("Infinity");
+pub const FLOAT_NEG_INFINITY: Unsupported = Unsupported("-Infinity");
+
+impl Unsupported {
+    /// The exception class and message Rails raises on the same input, if it does.
+    pub fn rails_raises(self) -> Option<(&'static str, &'static str)> {
+        if self == TREE_TOO_DEEP || self == TOO_MANY_ATTRIBUTES {
+            Some(("ArgumentError", self.0))
+        } else if self == FLOAT_INFINITY || self == FLOAT_NEG_INFINITY {
+            Some(("FloatDomainError", self.0))
+        } else {
+            None
+        }
+    }
+}
+
+/// `Nokogiri::HTML5.fragment(html, max_tree_depth:)`'s limits over the
+/// parsed nodes: more than `max_depth` nested elements, or an element with
+/// more than 400 attributes, raise before anything walks the tree.
+pub(crate) fn gumbo_limits(roots: &[markup5ever_rcdom::Handle], max_depth: usize) -> Result<(), Unsupported> {
+    use markup5ever_rcdom::NodeData;
+    let mut stack: Vec<_> = roots.iter().map(|h| (h.clone(), 1usize)).collect();
+    while let Some((h, depth)) = stack.pop() {
+        if let NodeData::Element { attrs, template_contents, .. } = &h.data {
+            if depth > max_depth {
+                return Err(TREE_TOO_DEEP);
+            }
+            if attrs.borrow().len() > 400 {
+                return Err(TOO_MANY_ATTRIBUTES);
+            }
+            let kids = match &*template_contents.borrow() {
+                Some(c) => c.children.borrow().clone(),
+                None => h.children.borrow().clone(),
+            };
+            stack.extend(kids.into_iter().map(|k| (k, depth + 1)));
+        }
+    }
+    Ok(())
+}
+
 /// `check_content_accessibility(html)[:issues]`: after `process_issues` dedupe, same order as Ruby.
 /// `form` is `rule.form(element).to_h` as Ruby's `to_json` would write it.
 pub fn check_content(html: &str) -> Result<Vec<Issue>, Unsupported> {
@@ -65,6 +111,6 @@ pub(crate) fn ruby_strip(s: &str) -> &str {
 }
 
 /// ActiveSupport `String#blank?`.
-pub(crate) fn ruby_blank(s: &str) -> bool {
+pub fn ruby_blank(s: &str) -> bool {
     s.chars().all(char::is_whitespace)
 }

@@ -1,8 +1,7 @@
 //! `Nokogiri::HTML5.fragment(html).to_html` parity for the parse and
 //! serialize `api_user_content` and `process_incoming` run: every case in
 //! fixtures/fragment_corpus.json (built by scripts/html-b/fragment_corpus.rb
-//! from Rails) must match byte for byte, or be refused as `<select>` input
-//! (Gumbo's old select content model) or as over the depth limit.
+//! from Rails) must match byte for byte, or be refused as over the depth limit.
 
 use canvas_a11y::user_content::fragment_to_html;
 use serde_json::Value;
@@ -18,7 +17,7 @@ fn rails_corpus() {
         let got = fragment_to_html(input);
         let ok = match (&case["out"], &got) {
             (Value::String(want), Ok(got)) => want == got,
-            (_, Err(e)) if matches!(e.0, "select-element" | "fragment-too-deep") => {
+            (_, Err(e)) if e.0 == "fragment-too-deep" => {
                 refused += 1;
                 true
             }

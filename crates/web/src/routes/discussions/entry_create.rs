@@ -278,30 +278,32 @@ pub(crate) async fn save_entry(
     module_contents.extend(module_assignment.map(|a| ("Assignment", a)));
     let module_tags = canvas_db::discussions_store::context_module_tags_for_contents(pool, &module_contents).await?;
     let module_course = super::module_action::context_course_id(ctx);
-    if !mentioned_user_ids.is_empty()
-        && gw7::has_any_notification(pool, &["New Discussion Entry", "Announcement Reply", "Discussion Mention"]).await?
-    {
-        return Err(Fallback("discussion_entry#add_entry mention notification"));
-    }
     // Pre-check outgoing `api_user_content` rewrite before any write so response serialization never falls back.
     super::topics::resolve_disc_api_user_content(call, ctx, me, Some(&message), "discussion_entry_0").await?;
-    let broadcast = crate::notifications::plan_entry(
-        pool,
-        &crate::notifications::EntryFacts {
-            topic_id: topic.id,
-            topic_user_id: topic.user_id,
-            title: topic.title.as_deref().unwrap_or(""),
-            is_announcement: topic.is_announcement(),
-            anonymous: topic.anonymous_state.is_some(),
-            context_type: ctx_type,
-            context_id: ctx_id,
-            graded: assignment_id.is_some(),
-            root_account_id: topic.root_account_id,
-            author: me,
-            message: &message,
-        },
-    )
-    .await?;
+    let entry_facts = crate::notifications::EntryFacts {
+        topic_id: topic.id,
+        topic_user_id: topic.user_id,
+        title: topic.title.as_deref().unwrap_or(""),
+        is_announcement: topic.is_announcement(),
+        anonymous: topic.anonymous_state.is_some(),
+        context_type: ctx_type,
+        context_id: ctx_id,
+        graded: assignment_id.is_some(),
+        root_account_id: topic.root_account_id,
+        author: me,
+        message: &message,
+    };
+    let mention_broadcast = if mentioned_user_ids.is_empty() {
+        None
+    } else {
+        let readable = mention_readers(call, ctx, (topic.id, topic.root_topic_id), assignment_id, me, &mentioned_user_ids).await?;
+        crate::notifications::plan_mentions(
+            pool,
+            &crate::notifications::MentionFacts { entry: &entry_facts, mentioned: &mentioned_user_ids, readable: &readable },
+        )
+        .await?
+    };
+    let broadcast = crate::notifications::plan_entry_mentioning(pool, &entry_facts, &mentioned_user_ids).await?;
     let stream_recipients = if root_entry_id.is_none() {
         Some(super::topic_stream::entry_recipients(pool, ctx, &topic, me, now).await?)
     } else {
@@ -442,6 +444,7 @@ pub(crate) async fn save_entry(
                 .await?;
             }
         }
+        // The mentions' stream items, then their broadcasts, one per `Mention`.
         if !mentioned_user_ids.is_empty() {
             upsert_mention_stream_item(
                 pool,
@@ -453,11 +456,18 @@ pub(crate) async fn save_entry(
                 can_see.as_deref(),
                 short_name,
                 &mentioned_user_ids,
-                Some(me),
-                false,
+                // mentions save before the author's entry participant: unread
+                None,
+                EntrySave::Create,
                 now,
             )
             .await?;
+            if let Some(b) = mention_broadcast {
+                let mentions = gw7::entry_mention_users(pool, entry_id).await.map_err(Fallback::after_write)?;
+                b.send(pool, &crate::notifications::base_url(&call.ctx), entry_id, &mentions, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
         }
     }
 
@@ -762,6 +772,40 @@ pub(crate) async fn enqueue_create_materialized_view(
         .map_err(Fallback::after_write)
 }
 
+/// `discussion_entry.grants_right?(user, :read)` for each mentioned user, on
+/// the entry before it is saved (`Mention#message`).
+/// The mentioned users `entry.grants_right?(user, :read)` for an entry
+/// by `author` in `topic_id` (the entry need not be saved yet).
+pub(super) async fn mention_readers(
+    call: &Call,
+    ctx: &ResolvedContext,
+    (topic_id, root_topic_id): (i64, Option<i64>),
+    assignment_id: Option<i64>,
+    author: i64,
+    users: &[i64],
+) -> Result<std::collections::HashSet<i64>, Fallback> {
+    let mut scope = context_base_scope(ctx, Some(author));
+    scope.users.extend(users.iter().copied().map(UserId));
+    let mut topics = vec![topic_id];
+    topics.extend(root_topic_id);
+    let cw = CourseworkScope {
+        discussion_topics: topics,
+        assignments: assignment_id.into_iter().collect(),
+        ..CourseworkScope::default()
+    };
+    let mut perm = DiscPerm::load(call, &scope, &cw, &FilesScope::default()).await?;
+    perm.ask(|p| {
+        let draft = PolicyEntry {
+            id: 0,
+            discussion_topic_id: topic_id,
+            user_id: Some(UserId(author)),
+            workflow_state: "active".into(),
+        };
+        users.iter().copied().filter(|&u| p.grants(&draft, Some(UserId(u)), "read")).collect()
+    })
+    .await
+}
+
 /// `Nokogiri::HTML.fragment(message).search("[data-mention]").pluck("data-mention")`,
 /// cast as `User.where(id:)` (`ActiveModel::Type::Integer`).
 pub(super) fn extract_data_mention_ids(sanitized_html: &str) -> Result<Vec<i64>, Fallback> {
@@ -769,7 +813,7 @@ pub(super) fn extract_data_mention_ids(sanitized_html: &str) -> Result<Vec<i64>,
         return Ok(Vec::new());
     }
     let values = canvas_a11y::user_content::attribute_values(sanitized_html, "data-mention")
-        .map_err(|_| Fallback("discussion_entry mention parse"))?;
+        .map_err(crate::user_content::gumbo_limit)?;
     let mut ids = Vec::new();
     for v in values {
         if let Some(uid) = crate::api::find::where_id(&v) {
@@ -779,6 +823,17 @@ pub(super) fn extract_data_mention_ids(sanitized_html: &str) -> Result<Vec<i64>,
         }
     }
     Ok(ids)
+}
+
+/// Which save serializes the entry into its `StreamItem`; the attribute order
+/// follows what that save wrote.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum EntrySave {
+    Create,
+    /// The API update, which writes `discussion_topic_id` first.
+    ApiUpdate,
+    /// `DiscussionEntriesController#update`, which leaves it in place.
+    WebUpdate,
 }
 
 /// `Mention`'s `on_create_send_to_streams { user }`: creates/updates the
@@ -795,28 +850,31 @@ pub(super) async fn upsert_mention_stream_item(
     context_short_name: &str,
     mentioned_user_ids: &[i64],
     read_user_id: Option<i64>,
-    is_update: bool,
+    save: EntrySave,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let Some(se) = gw7::stream_entry_by_id(pool, entry_id).await? else {
         return Ok(());
     };
-    let entry_yaml = build_entry_stream_item_yaml(zone, &se, topic_title, user_ids_can_see, context_short_name, is_update);
+    let entry_yaml = build_entry_stream_item_yaml(zone, &se, topic_title, user_ids_can_see, context_short_name, save);
     let mut read_states = std::collections::HashMap::new();
     if let Some(uid) = read_user_id {
         read_states.insert(uid, "read".to_string());
     }
-    gw7::upsert_discussion_entry_stream_item(
-        pool,
-        entry_id,
-        context_type,
-        context_id,
-        &entry_yaml,
-        mentioned_user_ids,
-        &read_states,
-        now,
-    )
-    .await?;
+    // one `generate_all` per `Mention`, in creation order
+    for &user in mentioned_user_ids {
+        gw7::upsert_discussion_entry_stream_item(
+            pool,
+            entry_id,
+            context_type,
+            context_id,
+            &entry_yaml,
+            &[user],
+            &read_states,
+            now,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -930,13 +988,15 @@ fn build_entry_stream_item_yaml(
     topic_title: Option<&str>,
     user_ids_can_see: Option<&[i64]>,
     context_short_name: &str,
-    is_update: bool,
+    save: EntrySave,
 ) -> String {
     let mut tz = TwzBuilder::new(zone);
     let msg = entry.message.as_deref().map(truncate_4k_bytes);
     let mut pairs: Vec<(R, R)> = Vec::with_capacity(32);
-    if is_update {
-        pairs.push((rs("discussion_topic_id"), ropt_i64(entry.discussion_topic_id)));
+    if save != EntrySave::Create {
+        if save == EntrySave::ApiUpdate {
+            pairs.push((rs("discussion_topic_id"), ropt_i64(entry.discussion_topic_id)));
+        }
         pairs.push((rs("attachment_id"), ropt_i64(entry.attachment_id)));
         pairs.push((rs("editor_id"), ropt_i64(entry.editor_id)));
         pairs.push((rs("message"), ropt_str(msg)));
@@ -944,6 +1004,9 @@ fn build_entry_stream_item_yaml(
         pairs.push((rs("lti_id"), ropt_str(entry.lti_id.as_deref())));
         pairs.push((rs("edited_at"), tz.time(entry.edited_at)));
         pairs.push((rs("id"), R::Int(entry.id)));
+        if save == EntrySave::WebUpdate {
+            pairs.push((rs("discussion_topic_id"), ropt_i64(entry.discussion_topic_id)));
+        }
         pairs.push((rs("user_id"), ropt_i64(entry.user_id)));
         pairs.push((rs("parent_id"), ropt_i64(entry.parent_id)));
         pairs.push((rs("created_at"), tz.time(Some(entry.created_at))));

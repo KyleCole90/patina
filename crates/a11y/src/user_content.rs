@@ -34,8 +34,8 @@ const IGNORE_CLOSING_TAGS: &[&str] = &[
 
 const FILES_LOCATIONS_PREFIXES: &[&str] = &["users", "assessment_questions", "groups", "folders"];
 
-const MAX_ATTRIBUTES: usize = 400;
-const MAX_DEPTH: usize = 1000;
+/// `CanvasSanitize::SANITIZE[:parser_options]`'s `max_tree_depth`.
+const MAX_DEPTH: usize = 10_000;
 
 /// A Canvas file/media URL match found by `UserContent::HtmlRewriter`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,11 +83,13 @@ impl Frag {
     /// `Nokogiri::HTML5.fragment(html)`: Gumbo parses with scripting off and
     /// keeps a template's contents as its children.
     fn parse(html: &str) -> Result<Frag, Unsupported> {
-        let check_select = crate::sanitize::has_select(html);
-        if check_select && !crate::sanitize::select_raw_safe(html) {
-            return Err(Unsupported("select-element"));
-        }
-        let context_name = QualName::new(None, Namespace::from(HTML_NS), LocalName::from("body"));
+        Frag::parse_in(html, "body")
+    }
+
+    /// [`Frag::parse`] with `context` as the context element, as
+    /// `node.inner_html = html` parses for an HTML element `node`.
+    fn parse_in(html: &str, context: &str) -> Result<Frag, Unsupported> {
+        let context_name = QualName::new(None, Namespace::from(HTML_NS), LocalName::from(context));
         let opts = html5ever::ParseOpts {
             tree_builder: html5ever::tree_builder::TreeBuilderOpts {
                 scripting_enabled: false,
@@ -103,11 +105,7 @@ impl Frag {
             .borrow()
             .iter()
             .find(|c| matches!(&c.data, NodeData::Element { name, .. } if &*name.local == "html"))
-            .cloned()
-            .ok_or(Unsupported("fragment-no-html"))?;
-        if check_select && !crate::sanitize::select_dom_safe(&html_el.children.borrow()) {
-            return Err(Unsupported("select-element"));
-        }
+            .cloned();
         let mut frag = Frag {
             nodes: vec![FNode {
                 kind: FKind::Element {
@@ -119,11 +117,13 @@ impl Frag {
             }],
             root: 0,
         };
-        let mut stack = vec![(html_el, 0usize, 0usize)];
-        while let Some((handle, id, depth)) = stack.pop() {
-            if depth > MAX_DEPTH {
-                return Err(Unsupported("fragment-too-deep"));
-            }
+        // `parse_fragment` always builds the `html` element.
+        let Some(html_el) = html_el else {
+            return Ok(frag);
+        };
+        crate::gumbo_limits(&html_el.children.borrow(), MAX_DEPTH)?;
+        let mut stack = vec![(html_el, 0usize)];
+        while let Some((handle, id)) = stack.pop() {
             let kids = match &handle.data {
                 NodeData::Element {
                     template_contents, ..
@@ -134,27 +134,24 @@ impl Frag {
                 _ => handle.children.borrow().clone(),
             };
             for kid in kids {
-                if let Some(kid_id) = frag.push(&kid)? {
+                if let Some(kid_id) = frag.push(&kid) {
                     frag.nodes[id].children.push(kid_id);
-                    stack.push((kid, kid_id, depth + 1));
+                    stack.push((kid, kid_id));
                 }
             }
         }
         Ok(frag)
     }
 
-    fn push(&mut self, handle: &Handle) -> Result<Option<usize>, Unsupported> {
+    fn push(&mut self, handle: &Handle) -> Option<usize> {
         let kind = match &handle.data {
             NodeData::Element { name, attrs, .. } => {
                 let html = match &*name.ns {
                     HTML_NS => true,
-                    "http://www.w3.org/1998/Math/MathML" | "http://www.w3.org/2000/svg" => false,
-                    _ => return Err(Unsupported("fragment-foreign-ns")),
+                    // html5ever builds only HTML, MathML and SVG elements
+                    _ => false,
                 };
                 let attrs = attrs.borrow();
-                if attrs.len() > MAX_ATTRIBUTES {
-                    return Err(Unsupported("fragment-too-many-attrs"));
-                }
                 let mut pairs = Vec::with_capacity(attrs.len());
                 for a in attrs.iter() {
                     let prefix = match &*a.name.ns {
@@ -163,7 +160,8 @@ impl Frag {
                         "http://www.w3.org/XML/1998/namespace" => "xml:",
                         "http://www.w3.org/2000/xmlns/" if &*a.name.local != "xmlns" => "xmlns:",
                         "http://www.w3.org/2000/xmlns/" => "",
-                        _ => return Err(Unsupported("fragment-namespaced-attr")),
+                        // html5ever puts attributes in no other namespace
+                        _ => continue,
                     };
                     pairs.push((format!("{prefix}{}", a.name.local), a.value.to_string()));
                 }
@@ -175,16 +173,38 @@ impl Frag {
             }
             NodeData::Text { contents } => FKind::Text(contents.borrow().to_string()),
             NodeData::Comment { contents } => FKind::Comment(contents.to_string()),
-            NodeData::Document | NodeData::Doctype { .. } | NodeData::ProcessingInstruction { .. } => {
-                return Err(Unsupported("fragment-non-html-node"));
-            }
+            // A fragment parse makes none of these.
+            NodeData::Document | NodeData::Doctype { .. } | NodeData::ProcessingInstruction { .. } => return None,
         };
         let id = self.nodes.len();
         self.nodes.push(FNode {
             kind,
             children: vec![],
         });
-        Ok(Some(id))
+        Some(id)
+    }
+
+    /// `node.inner_html = html`: `html` parsed in `node`'s context replaces its children.
+    fn set_inner_html(&mut self, node: usize, context: &str, html: &str) -> Result<(), Unsupported> {
+        let other = Frag::parse_in(html, context)?;
+        let offset = self.nodes.len();
+        let kids = other.nodes[other.root].children.iter().map(|k| k + offset).collect();
+        self.nodes.extend(other.nodes.into_iter().map(|mut n| {
+            for c in &mut n.children {
+                *c += offset;
+            }
+            n
+        }));
+        self.nodes[node].children = kids;
+        Ok(())
+    }
+
+    fn inner_html(&self, node: usize) -> String {
+        let mut out = String::new();
+        for &c in &self.nodes[node].children {
+            self.write_node(c, &mut out);
+        }
+        out
     }
 
     fn to_html(&self) -> String {
@@ -390,30 +410,21 @@ fn prepare_api_user_content_inner(
 
     // Check for unsupported constructs and add `loading="lazy"` (`add_lazy_loading`).
     for node in &mut frag.nodes {
-        if let FKind::Element { name, attrs, html } = &mut node.kind {
+        if let FKind::Element { name, attrs, .. } = &mut node.kind {
             if name == "a" && has_class(attrs, "instructure_inline_media_comment") {
-                // `as_html5_node` would put an HTML `<video>` inside MathML or SVG
-                if !allow_media || !*html {
+                if !allow_media {
                     return Err(Unsupported("api_user_content media comment"));
                 }
-                if let Some(id_val) = get_attr(attrs, "id") {
-                    if let Some(mid) = id_val.strip_prefix("media_comment_").filter(|s| !s.is_empty()) {
-                        if !mid
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                        {
-                            return Err(Unsupported("api_user_content media comment id"));
-                        }
-                        let mtype = if has_class(attrs, "audio_comment") {
-                            "audio"
-                        } else {
-                            "video"
-                        };
-                        media_refs.push(MediaCommentRef {
-                            media_id: mid.to_string(),
-                            media_type: mtype.to_string(),
-                        });
-                    }
+                if let Some(mid) = anchor_media_id(get_attr(attrs, "id")) {
+                    let mtype = if has_class(attrs, "audio_comment") {
+                        "audio"
+                    } else {
+                        "video"
+                    };
+                    media_refs.push(MediaCommentRef {
+                        media_id: mid,
+                        media_type: mtype.to_string(),
+                    });
                 }
             }
             if !allow_equation_image && name == "img" && has_class(attrs, "equation_image") {
@@ -794,9 +805,9 @@ fn precise_translate(
     replace: &dyn Fn(&str) -> String,
 ) -> Result<String, Unsupported> {
     let mut frag = Frag::parse(stage1)?;
-    let mut anchors_with_text_url = Vec::new();
-    for (idx, node) in frag.nodes.iter_mut().enumerate() {
-        let FKind::Element { name, attrs, .. } = &mut node.kind else {
+    // `css(...)` lists the elements in document order before any rewrite.
+    for idx in descendants(&frag, frag.root) {
+        let FKind::Element { name, .. } = &frag.nodes[idx].kind else {
             continue;
         };
         if !matches!(
@@ -806,15 +817,32 @@ fn precise_translate(
             continue;
         }
         let is_a = name == "a";
+        let mut rewrites = 0;
         for attr in ["value", "href", "longdesc", "src", "srcset", "title"] {
+            let FKind::Element { attrs, .. } = &frag.nodes[idx].kind else {
+                continue;
+            };
             let Some(val) = get_attr(attrs, attr).map(str::to_string) else {
                 continue;
             };
             if !re.is_match(&val) {
                 continue;
             }
-            if is_a && get_attr(attrs, "href").is_some() {
-                anchors_with_text_url.push(idx);
+            // `e.inner_html = e.inner_html.gsub(...)` when the link text holds
+            // the current href.
+            if let Some(href) = get_attr(attrs, "href").filter(|_| is_a) {
+                let inner = frag.inner_html(idx);
+                if crate::ruby_strip(&inner.replace('\n', "")).contains(crate::ruby_strip(href)) {
+                    rewrites += 1;
+                    // A second pass would rewrite links the first one produced.
+                    if rewrites > 1 && re.is_match(&inner) {
+                        return Err(Unsupported("api_user_content precise anchor text twice"));
+                    }
+                    let out = re
+                        .replace_all(&inner, |caps: &regex::Captures<'_>| replace(caps.get(0).unwrap().as_str()))
+                        .into_owned();
+                    frag.set_inner_html(idx, "a", &out)?;
+                }
             }
             let out = re
                 .replace_all(&val, |caps: &regex::Captures<'_>| {
@@ -822,18 +850,8 @@ fn precise_translate(
                     replace(&full.replace('&', "&amp;"))
                 })
                 .into_owned();
-            set_attr(attrs, attr, out);
-        }
-    }
-    if !anchors_with_text_url.is_empty() {
-        // `e.inner_html = e.inner_html.gsub(...)` when the link text holds the href.
-        for idx in anchors_with_text_url {
-            let mut text = String::new();
-            for &c in &frag.nodes[idx].children {
-                frag.write_node(c, &mut text);
-            }
-            if re.is_match(&text) {
-                return Err(Unsupported("api_user_content precise anchor text"));
+            if let FKind::Element { attrs, .. } = &mut frag.nodes[idx].kind {
+                set_attr(attrs, attr, out);
             }
         }
     }
@@ -860,73 +878,66 @@ fn finish_rewritten(
 ) -> Result<String, Unsupported> {
     let mut frag = Frag::parse(substituted)?;
     if let Some((m_table, m_id)) = media_ctx {
-        let count = frag.nodes.len();
-        for idx in 0..count {
-            let rewritten = if let FKind::Element { name, attrs, .. } = &mut frag.nodes[idx].kind {
-                if name == "a" && has_class(attrs, "instructure_inline_media_comment") {
-                    let mid = get_attr(attrs, "id")
-                        .and_then(|s| s.strip_prefix("media_comment_"))
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    if let Some(media_id) = mid {
-                        let media_type = if has_class(attrs, "audio_comment") {
-                            "audio"
-                        } else {
-                            "video"
-                        };
-                        let data_alt = get_attr(attrs, "data-alt").map(str::to_string);
-                        *name = media_type.to_string();
-                        let mut new_attrs = Vec::with_capacity(8);
-                        new_attrs.push(("preload".into(), "none".into()));
-                        new_attrs.push(("class".into(), "instructure_inline_media_comment".into()));
-                        new_attrs.push(("data-media_comment_id".into(), media_id.clone()));
-                        new_attrs.push(("data-media_comment_type".into(), media_type.into()));
-                        new_attrs.push(("controls".into(), "controls".into()));
-                        if media_type == "video" {
-                            new_attrs.push((
-                                "poster".into(),
-                                format!(
-                                    "{origin}/media_objects/{media_id}/thumbnail?height=448&type=3&width=550"
-                                ),
-                            ));
-                        }
-                        new_attrs.push((
-                            "src".into(),
-                            format!(
-                                "{origin}/{m_table}/{m_id}/media_download?entryId={media_id}&media_type={media_type}&redirect=1"
-                            ),
-                        ));
-                        new_attrs.push(("data-alt".into(), data_alt.unwrap_or_default()));
-                        *attrs = new_attrs;
-                        Some(media_id)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
+        // `MediaTag#as_html5_node` replaces each anchor, in document order.
+        for idx in descendants(&frag, frag.root) {
+            let FKind::Element { name, attrs, html } = &mut frag.nodes[idx].kind else {
+                continue;
             };
-            if let Some(media_id) = rewritten {
-                if let Some(tracks) = media_tracks.get(&media_id) {
-                    for t in tracks {
-                        let tid = frag.nodes.len();
-                        frag.nodes.push(FNode {
-                            kind: FKind::Element {
-                                name: "track".into(),
-                                attrs: vec![
-                                    ("kind".into(), t.kind.clone()),
-                                    ("srclang".into(), t.locale.clone()),
-                                    ("src".into(), t.src.clone()),
-                                    ("label".into(), t.label.clone()),
-                                ],
-                                html: true,
-                            },
-                            children: vec![],
-                        });
-                        frag.nodes[idx].children.push(tid);
-                    }
+            if name != "a" || !has_class(attrs, "instructure_inline_media_comment") {
+                continue;
+            }
+            let Some(media_id) = anchor_media_id(get_attr(attrs, "id")) else {
+                continue;
+            };
+            let media_type = if has_class(attrs, "audio_comment") { "audio" } else { "video" };
+            let data_alt = get_attr(attrs, "data-alt").map(str::to_string);
+            // `Nokogiri::XML::Node.new` makes an HTML element, even inside MathML or SVG.
+            *name = media_type.to_string();
+            *html = true;
+            let mut new_attrs = Vec::with_capacity(8);
+            new_attrs.push(("preload".into(), "none".into()));
+            new_attrs.push(("class".into(), "instructure_inline_media_comment".into()));
+            new_attrs.push(("data-media_comment_id".into(), media_id.clone()));
+            new_attrs.push(("data-media_comment_type".into(), media_type.into()));
+            new_attrs.push(("controls".into(), "controls".into()));
+            if media_type == "video" {
+                new_attrs.push((
+                    "poster".into(),
+                    format!(
+                        "{origin}/media_objects/{}/thumbnail?height=448&type=3&width=550",
+                        escape_segment(&media_id)
+                    ),
+                ));
+            }
+            new_attrs.push((
+                "src".into(),
+                format!(
+                    "{origin}/{m_table}/{m_id}/media_download?entryId={}&media_type={media_type}&redirect=1",
+                    cgi_escape(&media_id)
+                ),
+            ));
+            new_attrs.push(("data-alt".into(), data_alt.unwrap_or_default()));
+            *attrs = new_attrs;
+            // `n.inner_html = tag.inner_html`
+            let inner = frag.inner_html(idx);
+            frag.set_inner_html(idx, media_type, &inner)?;
+            if let Some(tracks) = media_tracks.get(&media_id) {
+                for t in tracks {
+                    let tid = frag.nodes.len();
+                    frag.nodes.push(FNode {
+                        kind: FKind::Element {
+                            name: "track".into(),
+                            attrs: vec![
+                                ("kind".into(), t.kind.clone()),
+                                ("srclang".into(), t.locale.clone()),
+                                ("src".into(), t.src.clone()),
+                                ("label".into(), t.label.clone()),
+                            ],
+                            html: true,
+                        },
+                        children: vec![],
+                    });
+                    frag.nodes[idx].children.push(tid);
                 }
             }
         }
@@ -1298,48 +1309,114 @@ fn ruby_split(s: &str, sep: char) -> Vec<&str> {
     parts
 }
 
-/// `UserContent.css_size(val)`.
+/// `UserContent.css_size(val)`: `TextHelper.round_if_whole(val.to_f)`, then
+/// the `"#{to_f}"` comparisons. An infinite `to_f` raises in `Float#to_i`.
 fn css_size(val: Option<&str>) -> Result<Option<String>, Unsupported> {
     let Some(val) = val else {
         return Ok(None);
     };
-    // `String#to_f` on the leading `[+-]digits[.digits]`; exponents and
-    // underscores are where it gets subtle, so they aren't modeled.
-    let t = val.trim_start();
-    let num_end = t
-        .char_indices()
-        .take_while(|&(i, c)| c.is_ascii_digit() || c == '.' || (i == 0 && (c == '-' || c == '+')))
-        .map(|(i, c)| i + c.len_utf8())
-        .last()
-        .unwrap_or(0);
-    let rest = &t[num_end..];
-    let exp = rest.strip_prefix(['e', 'E']).map(|r| r.trim_start_matches(['+', '-']));
-    if rest.starts_with('_') || exp.is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())) {
-        return Err(Unsupported("css_size exponent"));
+    let f = ruby_to_f(val);
+    if f.is_infinite() {
+        return Err(if f > 0.0 { crate::FLOAT_INFINITY } else { crate::FLOAT_NEG_INFINITY });
     }
-    let mut num = &t[..num_end];
-    if num.matches('.').count() > 1 {
-        let second = num.match_indices('.').nth(1).unwrap().0;
-        num = &num[..second];
-    }
-    let num = num.trim_end_matches('.');
-    let f: f64 = num.parse().unwrap_or(0.0);
     if f == 0.0 {
         return Ok(None);
     }
-    let whole = f.fract() == 0.0 && f.abs() < 1e15;
-    if !whole && !(1e-4..1e15).contains(&f.abs()) {
-        return Err(Unsupported("css_size float format"));
-    }
-    let fmt = |x: f64| if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") };
-    let to_f = fmt(f);
+    let whole = f.fract() == 0.0;
+    // `round_if_whole` makes a whole float an Integer, which prints exactly.
+    let to_s = |x: f64, whole: bool| if whole { format!("{x:.0}") } else { ruby_float_to_s(x) };
+    let to_f = to_s(f, whole);
     if val == format!("{to_f}%") || val == format!("{to_f}px") {
         return Ok(Some(val.to_string()));
     }
     if to_f == val {
-        return Ok(Some(format!("{}px", fmt(f + 10.0))));
+        // Integer + 10 stays an Integer; Float + 10 prints as a Float.
+        let sum = f + 10.0;
+        let sum = if whole { format!("{sum:.0}") } else { ruby_float_to_s(sum) };
+        return Ok(Some(format!("{sum}px")));
     }
     Ok(Some(to_f))
+}
+
+/// Ruby `String#to_f`: leading whitespace, a sign, digits with single `_`
+/// between them, an optional fraction and exponent; anything else ends it.
+fn ruby_to_f(s: &str) -> f64 {
+    let b = s.trim_start_matches([' ', '\t', '\n', '\x0B', '\x0C', '\r']).as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    if let Some(&c @ (b'+' | b'-')) = b.first() {
+        out.push(c as char);
+        i = 1;
+    }
+    // Digits with an `_` allowed only between two digits.
+    let digits = |i: &mut usize, out: &mut String| -> usize {
+        let start = out.len();
+        while *i < b.len() {
+            match b[*i] {
+                c @ b'0'..=b'9' => {
+                    out.push(c as char);
+                    *i += 1;
+                }
+                b'_' if out.len() > start && b.get(*i + 1).is_some_and(u8::is_ascii_digit) => *i += 1,
+                _ => break,
+            }
+        }
+        out.len() - start
+    };
+    let int = digits(&mut i, &mut out);
+    let mut frac = 0;
+    if b.get(i) == Some(&b'.') {
+        let mut j = i + 1;
+        let mut tail = String::from(".");
+        frac = digits(&mut j, &mut tail);
+        if frac > 0 {
+            out.push_str(&tail);
+        }
+        if frac > 0 || int > 0 {
+            i = j;
+        }
+    }
+    if int == 0 && frac == 0 {
+        return 0.0;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        let mut exp = String::from("e");
+        if let Some(&c @ (b'+' | b'-')) = b.get(j) {
+            exp.push(c as char);
+            j += 1;
+        }
+        if digits(&mut j, &mut exp) > 0 {
+            out.push_str(&exp);
+        }
+    }
+    out.parse().unwrap_or(0.0)
+}
+
+/// Ruby `Float#to_s` for a finite float: the shortest round-trip digits, in
+/// fixed notation when the decimal point falls within -4..=16, else
+/// `d.ddde+XX`.
+fn ruby_float_to_s(x: f64) -> String {
+    let sci = format!("{:e}", x.abs());
+    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let digits: String = mant.chars().filter(char::is_ascii_digit).collect();
+    let decpt = exp.parse::<i32>().unwrap_or(0) + 1;
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    if (-3..=16).contains(&decpt) {
+        let body = if decpt <= 0 {
+            format!("0.{}{digits}", "0".repeat((-decpt) as usize))
+        } else if digits.len() as i32 <= decpt {
+            format!("{digits}{}.0", "0".repeat((decpt - digits.len() as i32) as usize))
+        } else {
+            let (a, b) = digits.split_at(decpt as usize);
+            format!("{a}.{b}")
+        };
+        return format!("{sign}{body}");
+    }
+    let (first, rest) = digits.split_at(1);
+    let rest = if rest.is_empty() { "0" } else { rest };
+    let e = decpt - 1;
+    format!("{sign}{first}.{rest}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
 }
 
 /// `Base64.encode64(s).delete("\n")`.
@@ -1570,6 +1647,11 @@ pub fn incoming_needs_modification(html: &str, host: Option<&str>) -> bool {
     re.is_match(html) || host.is_some_and(|h| html.contains(h))
 }
 
+/// `Api::Html::Content#validate_is_parsable!`: the fragment parse alone.
+pub fn validate_parsable(html: &str) -> Result<(), Unsupported> {
+    Frag::parse(html).map(drop)
+}
+
 /// Attachment ids `Api::Html::Link` looks up for the `href`/`src` links in `html`.
 pub fn incoming_attachment_ids(html: &str) -> Result<Vec<i64>, Unsupported> {
     let frag = Frag::parse(html)?;
@@ -1609,17 +1691,27 @@ pub fn incoming_media_comment_ids(html: &str) -> Result<Vec<String>, Unsupported
             if has_av_comment_class(class) {
                 continue;
             }
-            if let Some(mid) = get_attr(attrs, "id")
-                .and_then(|s| s.strip_prefix("media_comment_"))
-                .filter(|s| !s.is_empty())
-            {
-                if !ids.iter().any(|x| x == mid) {
-                    ids.push(mid.to_string());
+            if let Some(mid) = anchor_media_id(get_attr(attrs, "id")) {
+                if !ids.contains(&mid) {
+                    ids.push(mid);
                 }
             }
         }
     }
     Ok(ids)
+}
+
+/// `MediaTag#media_id` for an anchor: its `id` with the first
+/// `/^media_comment_/` match (at a line start) removed, if that leaves
+/// something present.
+fn anchor_media_id(id: Option<&str>) -> Option<String> {
+    const PREFIX: &str = "media_comment_";
+    let id = id?;
+    let at = std::iter::once(0)
+        .chain(id.match_indices('\n').map(|(i, _)| i + 1))
+        .find(|&i| id[i..].starts_with(PREFIX))?;
+    let out = format!("{}{}", &id[..at], &id[at + PREFIX.len()..]);
+    (!crate::ruby_blank(&out)).then_some(out)
 }
 
 fn has_av_comment_class(class: &str) -> bool {
@@ -1682,11 +1774,7 @@ pub fn process_incoming_with_media(
             continue;
         };
         if name == "a" {
-            let Some(mid) = get_attr(attrs, "id")
-                .and_then(|s| s.strip_prefix("media_comment_"))
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-            else {
+            let Some(mid) = anchor_media_id(get_attr(attrs, "id")) else {
                 continue;
             };
             let class = get_attr(attrs, "class").unwrap_or("").to_string();
@@ -1699,7 +1787,7 @@ pub fn process_incoming_with_media(
             node.children.clear();
         } else {
             let Some(mid) = get_attr(attrs, "data-media_comment_id")
-                .filter(|s| !s.is_empty())
+                .filter(|s| !crate::ruby_blank(s))
                 .map(str::to_string)
             else {
                 continue;
@@ -2261,5 +2349,59 @@ mod endpoint_tests {
         let nested = r#"<span data-mention="7"><b>@Inner</b>@First</span>"#;
         let out2 = rewrite_discussion_mentions(nested, |id| (id == 7).then_some("Bob"));
         assert_eq!(out2, r#"<span data-mention="7"><b>@Inner</b>@Bob</span>"#);
+    }
+}
+
+#[cfg(test)]
+mod css_size_tests {
+    use super::*;
+
+    /// `UserContent.css_size` outputs from Rails (wave 24).
+    #[test]
+    fn css_size_matches_rails() {
+        let cases: Vec<(&str, Result<Option<String>, Unsupported>)> = vec![
+            ("1e3", Ok(Some("1000".to_string()))),
+            ("1E3px", Ok(Some("1000".to_string()))),
+            ("1e3%", Ok(Some("1000".to_string()))),
+            ("1_000", Ok(Some("1000".to_string()))),
+            ("1_000px", Ok(Some("1000".to_string()))),
+            ("1__0", Ok(Some("1".to_string()))),
+            ("2.5e-5", Ok(Some("2.5e-05".to_string()))),
+            ("1e-7", Ok(Some("1.0e-07".to_string()))),
+            ("1e20", Ok(Some("100000000000000000000".to_string()))),
+            ("1e400", Err(crate::FLOAT_INFINITY)),
+            ("1e400px", Err(crate::FLOAT_INFINITY)),
+            ("-1e3", Ok(Some("-1000".to_string()))),
+            ("0.00001", Ok(Some("1.0e-05".to_string()))),
+            ("0.0001", Ok(Some("10.0001px".to_string()))),
+            ("0.0001px", Ok(Some("0.0001px".to_string()))),
+            ("12345678901234567", Ok(Some("12345678901234568".to_string()))),
+            ("1.5e16", Ok(Some("15000000000000000".to_string()))),
+            ("1.0e+16", Ok(Some("10000000000000000".to_string()))),
+            ("1e", Ok(Some("1".to_string()))),
+            ("1e+", Ok(Some("1".to_string()))),
+            ("5e2px", Ok(Some("500".to_string()))),
+            (" 10", Ok(Some("10".to_string()))),
+            ("10 ", Ok(Some("10".to_string()))),
+            ("1.e3", Ok(Some("1000".to_string()))),
+            (".5", Ok(Some("0.5".to_string()))),
+            ("+5", Ok(Some("5".to_string()))),
+            ("1_0.5_5", Ok(Some("10.55".to_string()))),
+            ("3e1_0", Ok(Some("30000000000".to_string()))),
+            ("0x10", Ok(None)),
+            ("1e-400", Ok(None)),
+            ("100.0", Ok(Some("100".to_string()))),
+            ("100.50px", Ok(Some("100.5".to_string()))),
+            ("1.23456789012345678", Ok(Some("1.2345678901234567".to_string()))),
+            ("-5px", Ok(Some("-5px".to_string()))),
+            ("NaN", Ok(None)),
+            ("Infinity", Ok(None)),
+            ("1e15", Ok(Some("1000000000000000".to_string()))),
+            ("1e16", Ok(Some("10000000000000000".to_string()))),
+            ("9999999999999999", Ok(Some("10000000000000000".to_string()))),
+        ];
+        for (input, want) in cases {
+            assert_eq!(css_size(Some(input)), want, "{input:?}");
+        }
     }
 }

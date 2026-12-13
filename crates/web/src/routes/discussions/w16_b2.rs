@@ -353,7 +353,7 @@ pub(crate) async fn web_entry_update(
     if !perm.ask(|p| p.grants(&p.facts.coursework.discussion_entries[&entry.id], Some(UserId(me)), "update")).await? {
         return refuse_write(&call, wants_json, &ctx, false);
     }
-    let out = match super::entries::apply_entry_update(&call, &ctx, &topic, &entry, me).await? {
+    let out = match super::entries::apply_entry_update(&call, &ctx, &topic, &entry, me, super::entry_create::EntrySave::WebUpdate).await? {
         Ok(out) => out,
         // `respond_to_bad_request(format, "edit")`
         Err(errors) if wants_json => {

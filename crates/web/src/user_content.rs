@@ -100,23 +100,16 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
         local: app.test_mode,
     };
     let root_target = Target::account(&fenv, domain_root_id).await?;
-    let ctx_table = match c.ctx_type {
-        "Course" => "courses",
-        "Group" => "groups",
-        "User" => "users",
-        "Account" => "accounts",
-        "CourseSection" => "course_sections",
-        "AppointmentGroup" => "appointment_groups",
-        _ => return Err(Fallback("api_user_content unknown context")),
-    };
+    let ctx_table = &tableize(c.ctx_type);
+    let ctx_table = ctx_table.as_str();
 
     let (stage1, file_matches, media_refs) = if html_mode {
         let (s1, fm) = prepare_html_user_content(html, ctx_table, c.ctx_id, true)
-            .map_err(|_| Fallback("user_content HTML rewrite"))?;
+            .map_err(|u| html_error(u, "user_content HTML rewrite"))?;
         (s1, fm, Vec::new())
     } else {
         prepare_api_user_content_with_media(html, ctx_table, c.ctx_id)
-            .map_err(|_| Fallback("api_user_content HTML rewrite"))?
+            .map_err(|u| html_error(u, "api_user_content HTML rewrite"))?
     };
 
     let mut media_ctx = c.media_ctx;
@@ -207,7 +200,7 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
             signer.as_ref().map(|f| f as &dyn Fn(&str) -> String),
             Some(&uuid_gen),
         )
-        .map_err(|_| Fallback("user_content HTML rewrite"));
+        .map_err(|u| html_error(u, "user_content HTML rewrite"));
     }
     let media_ctx = media_ctx.filter(|_| !media_refs.is_empty());
     let out = finish_api_user_content_with_tracks(
@@ -221,7 +214,7 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
         precise,
         signer.as_ref().map(|f| f as &dyn Fn(&str) -> String),
     )
-    .map_err(|_| Fallback("api_user_content HTML rewrite"))?;
+    .map_err(|u| html_error(u, "api_user_content HTML rewrite"))?;
     let mut out = match mobile {
         Some((css, js)) => add_overrides_to_html(&out, &css, &js),
         None => out,
@@ -231,7 +224,7 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
     if call.ctx.native_app && out.contains("youtube") && !out.contains(MESSAGE)
         && fenv.feature_enabled(&root_target, "youtube_overlay").await?
         && canvas_a11y::user_content::has_youtube_embed(&out)
-            .map_err(|_| Fallback("api_user_content HTML rewrite"))?
+            .map_err(|u| html_error(u, "api_user_content HTML rewrite"))?
     {
         // The service's static alert after Nokogiri::HTML5.fragment serialization.
         out.insert_str(0, include_str!("user_content/youtube_banner.html"));
@@ -868,10 +861,14 @@ pub async fn process_incoming(req: &Req<'_>, html: &str) -> Result<String, Fallb
     use canvas_a11y::user_content as uc;
     let (host, port) = host_and_port(req.origin);
     let pool = req.ctx.app.db.default_pool();
+    if canvas_a11y::ruby_blank(html) {
+        return Ok(html.to_string());
+    }
+    uc::validate_parsable(html).map_err(|u| unparsable(u, "process_incoming_html_content parse"))?;
     if !uc::incoming_needs_modification(html, Some(host)) {
         return Ok(html.to_string());
     }
-    let ids = uc::incoming_attachment_ids(html).map_err(|_| Fallback("process_incoming_html_content rewrite"))?;
+    let ids = uc::incoming_attachment_ids(html).map_err(|u| unparsable(u, "process_incoming_html_content rewrite"))?;
     let mut atts = HashMap::new();
     for id in ids {
         if let Some(a) = store::find(pool, id).await? {
@@ -879,7 +876,7 @@ pub async fn process_incoming(req: &Req<'_>, html: &str) -> Result<String, Fallb
         }
     }
     let media_ids = uc::incoming_media_comment_ids(html)
-        .map_err(|_| Fallback("process_incoming_html_content rewrite"))?;
+        .map_err(|u| unparsable(u, "process_incoming_html_content rewrite"))?;
     let mut media_types = HashMap::new();
     for mid in media_ids {
         if let Some(mo) = store::find_active_media_object(pool, &mid).await? {
@@ -889,7 +886,7 @@ pub async fn process_incoming(req: &Req<'_>, html: &str) -> Result<String, Fallb
         }
     }
     uc::process_incoming_with_media(html, Some(host), port, &atts, &media_types)
-        .map_err(|_| Fallback("process_incoming_html_content rewrite"))
+        .map_err(|u| unparsable(u, "process_incoming_html_content rewrite"))
 }
 
 /// `request.host` and `request.port` from the request origin.
@@ -965,7 +962,7 @@ pub async fn plan_associations(
     };
     let links = match html {
         Some(h) if !h.is_empty() => {
-            canvas_a11y::user_content::associable_links(h).map_err(|_| Fallback("attachment association links"))?
+            canvas_a11y::user_content::associable_links(h).map_err(|u| unparsable(u, "attachment association links"))?
         }
         _ => Vec::new(),
     };
@@ -1116,20 +1113,67 @@ pub(crate) async fn attachments_granting(req: &Req<'_>, ids: &[i64], user: i64, 
     Ok(allowed.into_iter().collect())
 }
 
+/// `context.class.name.tableize`: `underscore` then ActiveSupport's
+/// plural rules for the endings a Canvas class name has.
+fn tableize(class: &str) -> String {
+    let word = crate::inflector::underscore(class);
+    let consonant_y = word.strip_suffix('y').filter(|w| !w.ends_with(['a', 'e', 'i', 'o', 'u']));
+    if let Some(stem) = consonant_y {
+        format!("{stem}ies")
+    } else if word.ends_with(['s', 'x']) || word.ends_with("ch") || word.ends_with("sh") {
+        if word.ends_with('s') && !word.ends_with("ss") {
+            word
+        } else {
+            format!("{word}es")
+        }
+    } else {
+        format!("{word}s")
+    }
+}
+
+/// The `ArgumentError` Nokogiri raises when a parse passes Gumbo's limits,
+/// the only error the sanitizers and a bare fragment parse return.
+pub(crate) fn gumbo_limit(u: canvas_a11y::Unsupported) -> Fallback {
+    html_error(u, "Nokogiri HTML5 fragment parse")
+}
+
+/// [`html_error`] behind `validate_is_parsable!`, which re-raises the parse's
+/// `ArgumentError` as `Api::Html::UnparsableContentError`.
+fn unparsable(u: canvas_a11y::Unsupported, reason: &'static str) -> Fallback {
+    match u.rails_raises() {
+        Some(("ArgumentError", m)) => {
+            Fallback::raised("Api::Html::UnparsableContentError", format!("{m} caused by {m}"))
+        }
+        _ => html_error(u, reason),
+    }
+}
+
+/// An HTML rewrite the a11y port refused: the exception Rails raises on the
+/// same input, else `reason` for a case the port doesn't model.
+pub(crate) fn html_error(u: canvas_a11y::Unsupported, reason: &'static str) -> Fallback {
+    match u.rails_raises() {
+        Some((class, message)) => Fallback::raised(class, message.to_string()),
+        None => {
+            tracing::info!(why = u.0, reason, "HTML rewrite not ported");
+            Fallback(reason)
+        }
+    }
+}
+
 /// `Sanitize.clean(html, CanvasSanitize::SANITIZE)`.
 pub fn sanitize(html: &str) -> Result<String, Fallback> {
-    canvas_a11y::sanitize::clean_canvas(html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))
+    canvas_a11y::sanitize::clean_canvas(html).map_err(gumbo_limit)
 }
 
 /// `Sanitize.clean(html, DiscussionEntry.sanitize_config)`: strips `id`
 /// everywhere except `a.instructure_inline_media_comment`.
 pub fn sanitize_entry(html: &str) -> Result<String, Fallback> {
-    canvas_a11y::sanitize::clean_discussion_entry(html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))
+    canvas_a11y::sanitize::clean_discussion_entry(html).map_err(gumbo_limit)
 }
 
 /// `Sanitize.clean(html)` with `Sanitize::Config::DEFAULT` (text only).
 pub fn sanitize_default(html: &str) -> Result<String, Fallback> {
-    canvas_a11y::sanitize::clean_default(html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))
+    canvas_a11y::sanitize::clean_default(html).map_err(gumbo_limit)
 }
 
 /// `Api::V1::PreviewHtml#render_preview_html`: `process_incoming_html_content`,

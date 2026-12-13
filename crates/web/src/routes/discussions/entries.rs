@@ -966,7 +966,7 @@ pub(crate) async fn update_entry(
         return Ok(unauthorized(&call));
     }
 
-    match apply_entry_update(&call, &ctx, &topic, &entry, me).await? {
+    match apply_entry_update(&call, &ctx, &topic, &entry, me, super::entry_create::EntrySave::ApiUpdate).await? {
         Ok(out) => Ok(call.json(out)),
         // `render json: @entry.errors, status: :bad_request`
         Err(errors) => Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errors }))),
@@ -1019,6 +1019,7 @@ pub(crate) async fn apply_entry_update(
     topic: &ddb::TopicRow,
     entry: &ddb::EntryRow,
     me: i64,
+    save: super::entry_create::EntrySave,
 ) -> Result<Result<serde_json::Value, serde_json::Value>, Fallback> {
     let attachment = entry_upload(call)?;
     let pool = call.ctx.app.db.default_pool();
@@ -1051,11 +1052,45 @@ pub(crate) async fn apply_entry_update(
     } else {
         Vec::new()
     };
-    if !new_mention_user_ids.is_empty()
-        && canvas_db::graphql_wave7::has_any_notification(pool, &["Discussion Mention"]).await?
-    {
-        return Err(Fallback("discussion_entry#update mention notification"));
-    }
+    let mention_broadcast = if new_mention_user_ids.is_empty() {
+        None
+    } else {
+        // `discussion_entry.user.short_name` on a user-less entry
+        let Some(author) = entry.user_id else {
+            return Err(Fallback::raised("NoMethodError", "undefined method 'short_name' for nil".into()));
+        };
+        let readable = super::entry_create::mention_readers(
+            call,
+            ctx,
+            (topic.id, topic.root_topic_id),
+            topic.assignment_id,
+            author,
+            &new_mention_user_ids,
+        )
+        .await?;
+        let entry_facts = crate::notifications::EntryFacts {
+            topic_id: topic.id,
+            topic_user_id: topic.user_id,
+            title: topic.title.as_deref().unwrap_or(""),
+            is_announcement: topic.is_announcement(),
+            anonymous: topic.anonymous_state.is_some(),
+            context_type: ctx.context_type(),
+            context_id: ctx.id(),
+            graded: topic.assignment_id.is_some(),
+            root_account_id: topic.root_account_id,
+            author,
+            message: clean_msg.as_deref().unwrap_or(""),
+        };
+        crate::notifications::plan_mentions(
+            pool,
+            &crate::notifications::MentionFacts {
+                entry: &entry_facts,
+                mentioned: &new_mention_user_ids,
+                readable: &readable,
+            },
+        )
+        .await?
+    };
 
     let rewritten_msg: Option<Option<String>> = if let Some(ref cm) = clean_msg {
         Some(
@@ -1110,6 +1145,14 @@ pub(crate) async fn apply_entry_update(
     if let Some(a) = &associations {
         a.apply(&ucreq, entry.id).await?;
     }
+    // `context_module_action_later` on the save (inline outside production)
+    if let (Some(course_id), Some(author)) = (super::module_action::context_course_id(ctx), entry.user_id) {
+        super::module_action::topic_module_action(&call.ctx, course_id, author, &topic, super::module_action::ModuleAction::Contributed)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    // `update_discussion`'s view job, then `parse_and_create_mentions`
+    super::entry_create::enqueue_create_materialized_view(pool, topic.id, now).await?;
     if !new_mention_user_ids.is_empty() {
         canvas_db::graphql_wave7::insert_mentions(
             pool,
@@ -1151,19 +1194,18 @@ pub(crate) async fn apply_entry_update(
             &short_name,
             &new_mention_user_ids,
             entry.user_id,
-            true,
+            save,
             now,
         )
         .await
         .map_err(Fallback::after_write)?;
+        if let Some(b) = mention_broadcast {
+            let mentions = canvas_db::graphql_wave7::entry_mention_users(pool, entry.id).await.map_err(Fallback::after_write)?;
+            b.send(pool, &crate::notifications::base_url(&call.ctx), entry.id, &mentions, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
     }
-    // `context_module_action_later` on the save (inline outside production)
-    if let (Some(course_id), Some(author)) = (super::module_action::context_course_id(ctx), entry.user_id) {
-        super::module_action::topic_module_action(&call.ctx, course_id, author, &topic, super::module_action::ModuleAction::Contributed)
-            .await
-            .map_err(Fallback::after_write)?;
-    }
-    super::entry_create::enqueue_create_materialized_view(pool, topic.id, now).await?;
 
     if let Some(data) = attachment {
         return Err(super::entry_create::upload_error(call, data));
@@ -1451,7 +1493,7 @@ fn include_mobile_overrides(v: &mut Value, css: &[String], js: &[String]) -> Res
             if let Some(Value::String(m)) = entry.get_mut("message") {
                 if !m.chars().all(char::is_whitespace) {
                     let frag = canvas_a11y::user_content::fragment_to_html(m)
-                        .map_err(|_| Fallback("api_user_content HTML rewrite"))?;
+                        .map_err(crate::user_content::gumbo_limit)?;
                     *m = crate::user_content::add_overrides_to_html(&frag, css, js);
                 }
             }

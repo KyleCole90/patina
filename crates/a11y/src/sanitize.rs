@@ -3,8 +3,8 @@
 //!
 //! Designed to be reusable across route groups (`calendar`, `users`, `pages`,
 //! `discussions`, `eportfolios`, `groups`, `outcomes_rubrics`, `dashboard`).
-//! Any input whose HTML/CSS edge cases might diverge from Ruby's Nokogiri/Crass
-//! returns `Err(Unsupported(...))` so callers can safely fall back to Rails.
+//! Input over Gumbo's limits returns the `Unsupported` Rails raises on
+//! ([`crate::TREE_TOO_DEEP`], [`crate::TOO_MANY_ATTRIBUTES`]).
 
 use std::sync::LazyLock;
 
@@ -15,8 +15,10 @@ use regex::Regex;
 
 use crate::Unsupported;
 
-const MAX_TREE_DEPTH: usize = 10_000;
-const MAX_ATTRIBUTES: usize = 400;
+/// `CanvasSanitize::SANITIZE[:parser_options]`'s `max_tree_depth`.
+const CANVAS_TREE_DEPTH: usize = 10_000;
+/// Nokogiri's default `max_tree_depth`, for configs without `parser_options`.
+const DEFAULT_TREE_DEPTH: usize = 400;
 
 /// Canvas's customized `Sanitize::Transformers::CleanElement::REGEX_DATA_ATTR`.
 /// Note: Rust's `regex` crate does not support lookahead, so the forbidden prefixes
@@ -1112,14 +1114,10 @@ enum OutNode {
 
 fn sanitize_children(
     kids: &[Handle],
-    depth: usize,
     out: &mut Vec<OutNode>,
     strip_all: bool,
     drop_non_media_ids: bool,
 ) -> Result<(), Unsupported> {
-    if depth > MAX_TREE_DEPTH {
-        return Err(Unsupported("html-tree-too-deep"));
-    }
     for kid in kids {
         match &kid.data {
             NodeData::Text { contents } => {
@@ -1130,7 +1128,7 @@ fn sanitize_children(
             }
             NodeData::Document => {
                 let inner = kid.children.borrow().clone();
-                sanitize_children(&inner, depth + 1, out, strip_all, drop_non_media_ids)?;
+                sanitize_children(&inner, out, strip_all, drop_non_media_ids)?;
             }
             NodeData::Element {
                 name,
@@ -1144,12 +1142,6 @@ fn sanitize_children(
                     None => kid.children.borrow().clone(),
                 };
                 let el_ns = &*name.ns;
-                if el_ns != "http://www.w3.org/1999/xhtml"
-                    && el_ns != "http://www.w3.org/1998/Math/MathML"
-                    && el_ns != "http://www.w3.org/2000/svg"
-                {
-                    return Err(Unsupported("unknown-namespace"));
-                }
                 let raw_name = name.local.to_string();
                 let lower = raw_name.to_ascii_lowercase();
                 if el_ns == "http://www.w3.org/2000/svg" {
@@ -1163,7 +1155,7 @@ fn sanitize_children(
                         out.push(OutNode::Text(" ".to_string()));
                     }
                     if REMOVE_CONTENTS.binary_search(&lower.as_str()).is_err() && !inner.is_empty() {
-                        sanitize_children(&inner, depth + 1, out, strip_all, drop_non_media_ids)?;
+                        sanitize_children(&inner, out, strip_all, drop_non_media_ids)?;
                     }
                     if is_ws && !inner.is_empty() {
                         out.push(OutNode::Text(" ".to_string()));
@@ -1172,9 +1164,6 @@ fn sanitize_children(
                 }
 
                 let borrowed_attrs = attrs.borrow();
-                if borrowed_attrs.len() > MAX_ATTRIBUTES {
-                    return Err(Unsupported("too-many-attributes"));
-                }
                 let el_specific = element_attrs(&lower);
                 let is_media_anchor = drop_non_media_ids
                     && lower == "a"
@@ -1195,7 +1184,8 @@ fn sanitize_children(
                         "http://www.w3.org/XML/1998/namespace" => "xml:",
                         "http://www.w3.org/2000/xmlns/" if &*attr.name.local != "xmlns" => "xmlns:",
                         "http://www.w3.org/2000/xmlns/" => "",
-                        _ => return Err(Unsupported("namespaced-attribute")),
+                        // html5ever puts attributes in no other namespace
+                        _ => continue,
                     };
                     let attr_name = (&*attr.name.local).to_lowercase();
                     if drop_non_media_ids && attr_name == "id" && !is_media_anchor {
@@ -1241,7 +1231,7 @@ fn sanitize_children(
                 let mut clean_children = Vec::new();
                 if lower != "iframe" {
                     let inner = children_of();
-                    sanitize_children(&inner, depth + 1, &mut clean_children, strip_all, drop_non_media_ids)?;
+                    sanitize_children(&inner, &mut clean_children, strip_all, drop_non_media_ids)?;
                 }
                 out.push(OutNode::Element {
                     name: lower,
@@ -1367,14 +1357,10 @@ fn basic_protocol_allows(el: &str, attr: &str, proto: Option<&str>) -> bool {
 
 fn sanitize_basic_children(
     kids: &[Handle],
-    depth: usize,
     out: &mut Vec<OutNode>,
     announcement_tags: bool,
     base_url: &str,
 ) -> Result<(), Unsupported> {
-    if depth > MAX_TREE_DEPTH {
-        return Err(Unsupported("html-tree-too-deep"));
-    }
     for kid in kids {
         match &kid.data {
             NodeData::Text { contents } => {
@@ -1383,7 +1369,7 @@ fn sanitize_basic_children(
             NodeData::Comment { .. } | NodeData::Doctype { .. } | NodeData::ProcessingInstruction { .. } => {}
             NodeData::Document => {
                 let inner = kid.children.borrow().clone();
-                sanitize_basic_children(&inner, depth + 1, out, announcement_tags, base_url)?;
+                sanitize_basic_children(&inner, out, announcement_tags, base_url)?;
             }
             NodeData::Element {
                 name,
@@ -1396,12 +1382,6 @@ fn sanitize_basic_children(
                     None => kid.children.borrow().clone(),
                 };
                 let el_ns = &*name.ns;
-                if el_ns != "http://www.w3.org/1999/xhtml"
-                    && el_ns != "http://www.w3.org/1998/Math/MathML"
-                    && el_ns != "http://www.w3.org/2000/svg"
-                {
-                    return Err(Unsupported("unknown-namespace"));
-                }
                 let lower = name.local.to_string().to_ascii_lowercase();
                 if el_ns == "http://www.w3.org/2000/svg" {
                     continue;
@@ -1415,7 +1395,7 @@ fn sanitize_basic_children(
                         out.push(OutNode::Text(" ".to_string()));
                     }
                     if REMOVE_CONTENTS.binary_search(&lower.as_str()).is_err() && !inner.is_empty() {
-                        sanitize_basic_children(&inner, depth + 1, out, announcement_tags, base_url)?;
+                        sanitize_basic_children(&inner, out, announcement_tags, base_url)?;
                     }
                     if is_ws && !inner.is_empty() {
                         out.push(OutNode::Text(" ".to_string()));
@@ -1424,9 +1404,6 @@ fn sanitize_basic_children(
                 }
 
                 let borrowed_attrs = attrs.borrow();
-                if borrowed_attrs.len() > MAX_ATTRIBUTES {
-                    return Err(Unsupported("too-many-attributes"));
-                }
                 let el_specific = basic_element_attrs(&lower, announcement_tags);
                 let mut clean_attrs: Vec<(String, String)> = Vec::with_capacity(borrowed_attrs.len() + 1);
                 for attr in borrowed_attrs.iter() {
@@ -1468,7 +1445,7 @@ fn sanitize_basic_children(
                 }
                 let mut clean_children = Vec::new();
                 let inner = children_of();
-                sanitize_basic_children(&inner, depth + 1, &mut clean_children, announcement_tags, base_url)?;
+                sanitize_basic_children(&inner, &mut clean_children, announcement_tags, base_url)?;
                 out.push(OutNode::Element {
                     name: lower,
                     html: el_ns == "http://www.w3.org/1999/xhtml",
@@ -1485,9 +1462,6 @@ fn sanitize_basic_children(
 pub fn html_to_simple_html(html: &str, announcement_tags: bool, base_url: &str) -> Result<String, Unsupported> {
     if html.chars().all(is_ruby_space) {
         return Ok(String::new());
-    }
-    if !select_raw_safe(html) {
-        return Err(Unsupported("select-element"));
     }
     let pre = preprocess(html);
     let opts = html5ever::ParseOpts {
@@ -1517,190 +1491,17 @@ pub fn html_to_simple_html(html: &str, announcement_tags: bool, base_url: &str) 
             vec![]
         }
     };
+    crate::gumbo_limits(&root_kids, DEFAULT_TREE_DEPTH)?;
     let mut cleaned = Vec::new();
-    sanitize_basic_children(&root_kids, 0, &mut cleaned, announcement_tags, base_url)?;
+    sanitize_basic_children(&root_kids, &mut cleaned, announcement_tags, base_url)?;
     let mut out = String::with_capacity(pre.len());
     serialize_nodes(&cleaned, &mut out);
     Ok(out)
 }
 
-/// html5ever 0.40 follows the customizable `<select>` content model (keeping
-/// `<a>`, `<div>`, `<textarea>`, etc. inside a `<select>`); Gumbo's `InSelect`
-/// mode drops arbitrary tags and closes `<select>` on `<textarea>`/`<keygen>`/table tags.
-pub(crate) fn has_select(html: &str) -> bool {
-    html.len() >= 7 && html.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"<select"))
-}
-
-/// True iff every `<select>...</select>` span in raw `html` contains only tags
-/// (`option`, `optgroup`, `hr`, comments, and closing `select`) where html5ever
-/// and Gumbo build identical DOM trees.
-pub(crate) fn select_raw_safe(html: &str) -> bool {
-    if !has_select(html) {
-        return true;
-    }
-    let b = html.as_bytes();
-    let len = b.len();
-    let mut i = 0usize;
-    let mut in_select = false;
-    while i < len {
-        if b[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if b[i..].starts_with(b"<!--") {
-            match html[i + 4..].find("-->") {
-                Some(rel) => i = i + 4 + rel + 3,
-                None => return !in_select,
-            }
-            continue;
-        }
-        if i + 1 >= len {
-            return !in_select;
-        }
-        let next = b[i + 1];
-        if next == b'!' || next == b'?' {
-            if in_select {
-                return false;
-            }
-            match html[i + 2..].find('>') {
-                Some(rel) => i = i + 2 + rel + 1,
-                None => return true,
-            }
-            continue;
-        }
-        let (is_close, name_start) = if next == b'/' { (true, i + 2) } else { (false, i + 1) };
-        let mut name_end = name_start;
-        while name_end < len && b[name_end].is_ascii_alphabetic() {
-            name_end += 1;
-        }
-        while name_end < len
-            && (b[name_end].is_ascii_alphanumeric() || b[name_end] == b'-' || b[name_end] == b'_')
-        {
-            name_end += 1;
-        }
-        if name_end == name_start {
-            i += 1;
-            continue;
-        }
-        if name_end < len
-            && !b[name_end].is_ascii_whitespace()
-            && b[name_end] != b'>'
-            && b[name_end] != b'/'
-        {
-            i += 1;
-            continue;
-        }
-        let tag = &html[name_start..name_end];
-        // Advance to end of tag, respecting quoted attribute values.
-        let mut j = name_end;
-        let mut quote: Option<u8> = None;
-        while j < len {
-            let ch = b[j];
-            if let Some(q) = quote {
-                if ch == q {
-                    quote = None;
-                }
-            } else if ch == b'"' || ch == b'\'' {
-                quote = Some(ch);
-            } else if ch == b'>' {
-                break;
-            }
-            j += 1;
-        }
-        if j >= len {
-            return !in_select;
-        }
-        let tag_end = j + 1;
-        if !in_select {
-            if !is_close && tag.eq_ignore_ascii_case("select") {
-                in_select = true;
-            } else if !is_close
-                && matches!(
-                    tag.to_ascii_lowercase().as_str(),
-                    "script" | "style" | "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
-                )
-            {
-                let close = format!("</{}", tag.to_ascii_lowercase());
-                let mut k = tag_end;
-                let mut found = None;
-                while k + close.len() <= len {
-                    if b[k..k + close.len()].eq_ignore_ascii_case(close.as_bytes()) {
-                        if let Some(gt) = html[k + close.len()..].find('>') {
-                            found = Some(k + close.len() + gt + 1);
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-                i = found.unwrap_or(len);
-                continue;
-            }
-        } else if is_close && tag.eq_ignore_ascii_case("select") {
-            in_select = false;
-        } else if tag.eq_ignore_ascii_case("option")
-            || tag.eq_ignore_ascii_case("optgroup")
-            || (!is_close && tag.eq_ignore_ascii_case("hr"))
-        {
-            // Allowed inside <select> in both Gumbo and html5ever.
-        } else {
-            return false;
-        }
-        i = tag_end;
-    }
-    true
-}
-
-/// Verifies every `<select>` element in an html5ever DOM contains only nodes
-/// Gumbo's `InSelect` mode also produces (no reconstructed formatting elements
-/// or foreign namespaces).
-pub(crate) fn select_dom_safe(handles: &[Handle]) -> bool {
-    fn check_in_select(h: &Handle, parent: &str) -> bool {
-        match &h.data {
-            NodeData::Text { .. } | NodeData::Comment { .. } => true,
-            NodeData::Element { name, .. } => {
-                if &*name.ns != "http://www.w3.org/1999/xhtml" {
-                    return false;
-                }
-                let tag = &*name.local;
-                let ok = match parent {
-                    "select" => matches!(tag, "option" | "optgroup" | "hr"),
-                    "optgroup" => matches!(tag, "option" | "hr"),
-                    _ => false,
-                };
-                if !ok {
-                    return false;
-                }
-                h.children.borrow().iter().all(|c| check_in_select(c, tag))
-            }
-            _ => false,
-        }
-    }
-    fn walk(h: &Handle) -> bool {
-        if let NodeData::Element { name, template_contents, .. } = &h.data {
-            if &*name.local == "select" {
-                if &*name.ns != "http://www.w3.org/1999/xhtml" {
-                    return false;
-                }
-                return h.children.borrow().iter().all(|c| check_in_select(c, "select"));
-            }
-            if let Some(tc) = &*template_contents.borrow() {
-                if !tc.children.borrow().iter().all(walk) {
-                    return false;
-                }
-            }
-        }
-        h.children.borrow().iter().all(walk)
-    }
-    handles.iter().all(walk)
-}
-
 fn clean_with(html: &str, strip_all: bool, drop_non_media_ids: bool) -> Result<String, Unsupported> {
     if html.is_empty() {
         return Ok(String::new());
-    }
-    let check_select = has_select(html);
-    if check_select && !select_raw_safe(html) {
-        return Err(Unsupported("select-element"));
     }
     let pre = preprocess(html);
     // Gumbo parses with scripting off: `<noscript>` content is markup.
@@ -1733,11 +1534,9 @@ fn clean_with(html: &str, strip_all: bool, drop_non_media_ids: bool) -> Result<S
             vec![]
         }
     };
-    if check_select && !select_dom_safe(&root_kids) {
-        return Err(Unsupported("select-element"));
-    }
+    crate::gumbo_limits(&root_kids, if strip_all { DEFAULT_TREE_DEPTH } else { CANVAS_TREE_DEPTH })?;
     let mut cleaned = Vec::new();
-    sanitize_children(&root_kids, 0, &mut cleaned, strip_all, drop_non_media_ids)?;
+    sanitize_children(&root_kids, &mut cleaned, strip_all, drop_non_media_ids)?;
     let mut out = String::with_capacity(pre.len());
     serialize_nodes(&cleaned, &mut out);
     Ok(out)
@@ -2057,10 +1856,10 @@ mod tests {
             clean_canvas(r#"<select><option>a</option><hr><option>b</option></select>"#).unwrap(),
             "a<hr>b"
         );
-        // Malformed / customizable <select> stays Unsupported.
-        assert!(clean_canvas(r#"<select><div>hi</div><option>a</option></select>"#).is_err());
-        assert!(clean_canvas(r#"<select><option><b>bold</b></option></select>"#).is_err());
-        assert!(clean_canvas(r#"<select><textarea>t</textarea></select>"#).is_err());
+        // Gumbo's `InSelect` mode (html5ever 0.36, before the customizable select).
+        assert_eq!(clean_canvas(r#"<select><div>hi</div><option>a</option></select>"#).unwrap(), "hia");
+        assert_eq!(clean_canvas(r#"<select><option><b>bold</b></option></select>"#).unwrap(), "bold");
+        assert_eq!(clean_canvas(r#"<select><textarea>t</textarea></select>"#).unwrap(), "t");
         // NUL bytes match Rails Sanitize.clean.
         assert_eq!(clean_canvas("<p>a\0b</p>").unwrap(), "<p>ab</p>");
         assert_eq!(clean_canvas("<p title=\"a\0b\">x</p>").unwrap(), "<p title=\"a\u{fffd}b\">x</p>");
