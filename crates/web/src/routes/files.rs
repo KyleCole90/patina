@@ -31,6 +31,7 @@ mod inline_view;
 mod verifier;
 mod quiz_access;
 mod media_objects;
+pub(crate) use media_objects::kaltura_config;
 mod media_player;
 mod media_tracks;
 mod rce_linked;

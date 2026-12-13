@@ -1836,7 +1836,10 @@ fn build_entry_stream_item_yaml(
     topic_title: Option<&str>,
     user_ids_can_see: Option<&[i64]>,
     context_short_name: &str,
+    times: StreamTimes<'_>,
 ) -> String {
+    let shared_stamp = Some(entry.created_at).filter(|c| *c == entry.updated_at);
+    let mut tw = TimeWriter { style: times, zone_written: false, shared_stamp, anchors: 0, zone_anchor: 0, stamp_anchor: 0 };
     let mut out = String::with_capacity(1024);
     out.push_str("---\n");
     let _ = writeln!(out, "id: {}", entry.id);
@@ -1845,8 +1848,8 @@ fn build_entry_stream_item_yaml(
     push_yaml_opt_i64(&mut out, "", "discussion_topic_id", entry.discussion_topic_id);
     push_yaml_opt_i64(&mut out, "", "user_id", entry.user_id);
     push_yaml_opt_i64(&mut out, "", "parent_id", entry.parent_id);
-    push_yaml_opt_dt(&mut out, "", "created_at", Some(entry.created_at));
-    push_yaml_opt_dt(&mut out, "", "updated_at", Some(entry.updated_at));
+    tw.push(&mut out, "", "created_at", Some(entry.created_at));
+    tw.push(&mut out, "", "updated_at", Some(entry.updated_at));
     push_yaml_opt_i64(&mut out, "", "attachment_id", entry.attachment_id);
     push_yaml_opt_str(&mut out, "", "workflow_state", entry.workflow_state.as_deref());
     push_yaml_opt_dt(&mut out, "", "deleted_at", entry.deleted_at);
@@ -1979,10 +1982,20 @@ fn push_yaml_opt_str(out: &mut String, indent: &str, key: &str, val: Option<&str
         None => {
             let _ = writeln!(out, "{indent}{key}: ");
         }
-        Some(s) => {
-            let _ = writeln!(out, "{indent}{key}: {}", yaml_quote_str(s));
-        }
+        Some(s) => out.push_str(&yaml_keyed_str(indent, key, s)),
     }
+}
+
+/// `key: s` as Psych writes it in a block mapping at `indent` (two spaces
+/// a level), a long plain value folded at libyaml's width.
+fn yaml_keyed_str(indent: &str, key: &str, s: &str) -> String {
+    use canvas_core::yaml::Value;
+    let depth = indent.len() / 2;
+    let mut v = Value::Hash(vec![(Value::Str(key.to_string()), Value::Str(s.to_string()))]);
+    for _ in 0..depth {
+        v = Value::Hash(vec![(Value::Str("p".to_string()), v)]);
+    }
+    canvas_core::yaml::encode(&v).split_inclusive('\n').skip(1 + depth).collect()
 }
 
 fn push_yaml_opt_i64(out: &mut String, indent: &str, key: &str, val: Option<i64>) {
@@ -2867,9 +2880,12 @@ async fn create_discussion_entry_as(
             let modules = canvas_db::modules_rows::context_modules_by_ids(pool, &module_ids)
                 .await
                 .map_err(db_err)?;
+            // `completion_event_callbacks`: `publish_final_grades` (an SIS
+            // grade export request) only with the `grade_export` plugin on
             if modules
                 .iter()
                 .any(|m| m.completion_events.as_deref().is_some_and(|e| e.split(',').any(|e| e == "publish_final_grade")))
+                && canvas_db::gradebook_rows::plugin_setting_enabled(pool, "grade_export").await.map_err(db_err)?
             {
                 return Err(Fallback("graphql: CreateDiscussionEntry module tag"));
             }
@@ -2880,32 +2896,32 @@ async fn create_discussion_entry_as(
     } else {
         None
     };
-    // `subscribers - [user] - mentioned_users` and Discussion Mention aren't
-    // modeled in shared `notifications::plan_entry`
-    if !mentioned_user_ids.is_empty()
-        && gw7::has_any_notification(pool, &["New Discussion Entry", "Announcement Reply", "Discussion Mention"])
-            .await
-            .map_err(db_err)?
-    {
-        return Err(Fallback("graphql: CreateDiscussionEntry mention notification"));
-    }
-    let broadcast = crate::notifications::plan_entry(
-        pool,
-        &crate::notifications::EntryFacts {
-            topic_id: topic.id,
-            topic_user_id: topic.user_id,
-            title: topic.title.as_deref().unwrap_or(""),
-            is_announcement: topic.is_announcement(),
-            anonymous: topic.anonymous_state.is_some(),
-            context_type: &topic.context_type,
-            context_id: topic.context_id,
-            graded: effective_assignment_id.is_some(),
-            root_account_id: topic.root_account_id,
-            author: req.user_id,
-            message: &cleaned_message,
-        },
-    )
-    .await?;
+    let entry_facts = crate::notifications::EntryFacts {
+        topic_id: topic.id,
+        topic_user_id: topic.user_id,
+        title: topic.title.as_deref().unwrap_or(""),
+        is_announcement: topic.is_announcement(),
+        anonymous: topic.anonymous_state.is_some(),
+        context_type: &topic.context_type,
+        context_id: topic.context_id,
+        graded: effective_assignment_id.is_some(),
+        root_account_id: topic.root_account_id,
+        author: req.user_id,
+        message: &cleaned_message,
+    };
+    // each `Mention`'s `Discussion Mention`, then `subscribers - [user] - mentioned_users`
+    let mention_broadcast = if mentioned_user_ids.is_empty() {
+        None
+    } else {
+        let readable = mention_readers(req, &topic, &ctx, &mentioned_user_ids).await?;
+        crate::notifications::plan_mentions(
+            pool,
+            &crate::notifications::MentionFacts { entry: &entry_facts, mentioned: &mentioned_user_ids, readable: &readable },
+        )
+        .await?
+    };
+    let broadcast = crate::notifications::plan_entry_mentioning(pool, &entry_facts, &mentioned_user_ids).await?;
+    let zone = crate::time_parse::request_zone(&req.call.ctx).await?;
 
     // Compute StreamItem recipients for top-level entries (`root_entry_id.is_none()`),
     // matching `DiscussionEntry` `on_create_send_to_streams` +
@@ -3031,19 +3047,9 @@ async fn create_discussion_entry_as(
         None
     };
 
-    // `submit_homework`'s own fallbacks (notifications, the grade change audit
-    // partition, conditional release), checked before the entry is written
-    let submit_ids = first_submission_assignment
-        .iter()
-        .map(|(aid, _)| *aid)
-        .chain(checkpoint_submits.iter().map(|(aid, _, _)| *aid));
-    for aid in submit_ids {
-        // (its submit runs the module actions: `submit_first_discussion_entry`)
-        canvas_db::module_events::collect(sg::submit_homework_precheck(pool, aid, req.user_id, now))
-            .await
-            .0
-            .map_err(|_| Fallback("graphql: CreateDiscussionEntry graded topic submit_homework"))?;
-    }
+    // `submit_homework_precheck` refuses only asset processors on a
+    // non-discussion assignment: a topic's (sub)assignments submit as
+    // `discussion_topic`, so the submit below can't need Rails
     if first_submission_assignment.is_some() || !checkpoint_submits.is_empty() {
         crate::routes::submissions::sub_encryption_key(&req.call)?;
         flag_env(&req.call).await?;
@@ -3189,30 +3195,6 @@ async fn create_discussion_entry_as(
         None
     };
 
-    if !mentioned_user_ids.is_empty() {
-        if let Some(se) = gw7::stream_entry_by_id(pool, entry_id).await.map_err(db_err)? {
-            let entry_yaml = build_entry_stream_item_yaml(
-                &se,
-                topic.title.as_deref(),
-                user_ids_can_see.as_deref(),
-                ctx_short_name,
-            );
-            let mut read_states = std::collections::HashMap::new();
-            read_states.insert(req.user_id, "read".to_string());
-            gw7::upsert_discussion_entry_stream_item(
-                pool,
-                entry_id,
-                &topic.context_type,
-                topic.context_id,
-                &entry_yaml,
-                &mentioned_user_ids,
-                &read_states,
-                now,
-            )
-            .await
-            .map_err(db_err)?;
-        }
-    }
 
     if let Some(recips) = stream_recipients {
         if !recips.is_empty() {
@@ -3262,6 +3244,33 @@ async fn create_discussion_entry_as(
             }
         }
     }
+    // `on_create_send_to_streams` runs after the topic's stream update
+    if !mentioned_user_ids.is_empty() {
+        if let Some(se) = gw7::stream_entry_by_id(pool, entry_id).await.map_err(db_err)? {
+            let entry_yaml = build_entry_stream_item_yaml(
+                &se,
+                topic.title.as_deref(),
+                user_ids_can_see.as_deref(),
+                ctx_short_name,
+                // the entry Rails just saved, in the request's zone
+                StreamTimes::Fresh(&zone),
+            );
+            // a self-mention stays unread
+            let read_states = std::collections::HashMap::new();
+            gw7::upsert_discussion_entry_stream_item(
+                pool,
+                entry_id,
+                &topic.context_type,
+                topic.context_id,
+                &entry_yaml,
+                &mentioned_user_ids,
+                &read_states,
+                now,
+            )
+            .await
+            .map_err(db_err)?;
+        }
+    }
 
     if let Some(course_id) = module_action_course {
         for content in &module_contents {
@@ -3277,7 +3286,14 @@ async fn create_discussion_entry_as(
         }
     }
 
-    // `has_a_broadcast_policy`'s `after_transaction_commit`
+    // `has_a_broadcast_policy`'s `after_transaction_commit`: the mentions,
+    // saved in the entry's `after_save`, registered theirs first
+    if let Some(mb) = mention_broadcast {
+        let mentions = gw7::entry_mention_users(pool, entry_id).await.map_err(db_err)?;
+        mb.send(pool, &crate::notifications::base_url(&req.call.ctx), entry_id, &mentions, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
+    }
     if let Some(b) = broadcast {
         b.send(pool, &crate::notifications::base_url(&req.call.ctx), entry_id, now)
             .await
@@ -3318,6 +3334,45 @@ async fn create_discussion_entry_as(
     let mut data = Map::new();
     data.insert("createDiscussionEntry".into(), Value::Object(payload));
     Ok(req.call.json(data_response(data)))
+}
+
+/// The mentioned users a new entry by the requester `grants_right?(:read)`
+/// (`Mention#message`): the entry rules, for an active entry of the topic.
+async fn mention_readers(
+    req: &GqlRequest,
+    topic: &gdisc::DiscussionTopicFullRow,
+    ctx: &super::ops_discussions::ResolvedContext,
+    mentioned: &[i64],
+) -> Result<std::collections::HashSet<i64>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let scope = GroupScope {
+        users: mentioned.iter().map(|u| UserId(*u)).collect(),
+        courses: ctx.course.iter().map(|c| CourseId(c.id)).collect(),
+        groups: ctx.group.iter().map(|g| g.id).collect(),
+        accounts: vec![AccountId(ctx.root_account_id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope).await.map_err(db_err)?;
+    let cw_scope = CourseworkScope { discussion_topics: vec![topic.id], ..Default::default() };
+    coursework_facts::load(pool, &mut facts, &cw_scope).await.map_err(db_err)?;
+    // the entry isn't saved yet: rules read only its topic, author and state
+    facts.coursework.discussion_entries.insert(0, PolicyEntry {
+        id: 0,
+        discussion_topic_id: topic.id,
+        user_id: Some(UserId(req.user_id)),
+        workflow_state: "active".into(),
+    });
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let e = &facts.coursework.discussion_entries[&0];
+            mentioned.iter().copied().filter(|u| p.grants(e, Some(UserId(*u)), "read")).collect()
+        })
+        .await
+        .map_err(db_err)
 }
 
 /// `DiscussionTopic#ensure_particular_submission` for a student's first entry:
@@ -3376,7 +3431,7 @@ async fn submit_first_discussion_entry(
     };
     let res = crate::routes::modules::module_action::with_module_actions(&req.call.ctx, sg::submit_homework(pool, assignment_id, req.user_id, &opts, now))
         .await?
-        .map_err(|_| Fallback::after_write(Fallback("graphql: CreateDiscussionEntry graded topic submit_homework")))?;
+        .map_err(Fallback::after_write)?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course.id, &res.all_sub_ids, now).await
 }
 
@@ -3501,6 +3556,17 @@ async fn my_sub_assignment_submissions(
 
 #[cfg(test)]
 mod mention_tests {
+    #[test]
+    fn keyed_str_folds_as_psych() {
+        // a stream item Rails wrote for an entry mentioning two users
+        let msg = r#"<p>hello <span class="mceNonEditable mention" data-mention="26589">@x</span> <span class="mceNonEditable mention" data-mention="26586">@x</span> there</p>"#;
+        let first = r#"<p>hello <span class="mceNonEditable mention" data-mention="26589">@x</span>"#;
+        let rest = r#"<span class="mceNonEditable mention" data-mention="26586">@x</span> there</p>"#;
+        assert_eq!(super::yaml_keyed_str("", "message", msg), format!("message: {first}\n  {rest}\n"));
+        assert_eq!(super::yaml_keyed_str("  ", "message", msg), format!("  message: {first}\n    {rest}\n"));
+        assert_eq!(super::yaml_keyed_str("  ", "lti_id", "abc"), "  lti_id: abc\n");
+    }
+
     use super::ruby_integer_cast;
 
     #[test]

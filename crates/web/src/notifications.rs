@@ -365,6 +365,25 @@ pub(crate) async fn plan(
     }
 }
 
+/// [`plan`] for a caller that writes the summaries and dashboard items too.
+pub(crate) async fn plan_feed(
+    pool: &canvas_db::PgPool,
+    name: &str,
+    users: &[i64],
+    root_account_id: i64,
+) -> Result<Option<(Notification, Plan)>, crate::api::Fallback> {
+    let Some(n) = ns::notification_by_name(pool, name).await? else {
+        return Ok(None);
+    };
+    if suppressed(pool, root_account_id, n.category.as_deref().unwrap_or("")).await? {
+        return Ok(None);
+    }
+    match ns::plan_with(pool, &n, users, ns::PlanOpts { summaries: true, dashboard: true }).await? {
+        Ok(p) => Ok(Some((n, p))),
+        Err(why) => Err(crate::api::Fallback(why)),
+    }
+}
+
 /// `Account#suppress_notification?(notification)` for the root account.
 pub(crate) async fn suppressed(
     pool: &canvas_db::PgPool,
@@ -1287,6 +1306,7 @@ pub(crate) struct EntryBroadcast {
     context_type: String,
     context_id: i64,
     context_name: String,
+    context_short_name: String,
     author: i64,
     author_name: String,
     author_email: Option<String>,
@@ -1303,13 +1323,21 @@ pub(crate) async fn plan_entry(
     pool: &canvas_db::PgPool,
     f: &EntryFacts<'_>,
 ) -> Result<Option<EntryBroadcast>, crate::api::Fallback> {
+    plan_entry_mentioning(pool, f, &[]).await
+}
+
+/// [`plan_entry`] for an entry that mentions `mentioned` (`mentioned_users`).
+pub(crate) async fn plan_entry_mentioning(
+    pool: &canvas_db::PgPool,
+    f: &EntryFacts<'_>,
+    mentioned: &[i64],
+) -> Result<Option<EntryBroadcast>, crate::api::Fallback> {
     if !canvas_db::calendar_rows::has_any_notification(pool, &ENTRY_NOTIFICATIONS).await? {
         return Ok(None);
     }
-    // `discussion_topic.subscribers - [user] - mentioned_users` (the caller refuses
-    // mentions)
+    // `discussion_topic.subscribers - [user] - mentioned_users`
     let mut subscribers = ns::topic_subscriber_ids(pool, f.topic_id, f.context_type, f.context_id).await?;
-    subscribers.retain(|u| *u != f.author);
+    subscribers.retain(|u| *u != f.author && !mentioned.contains(u));
     if f.graded && !subscribers.is_empty() {
         let course_id = if f.context_type == "Course" {
             Some(f.context_id)
@@ -1324,11 +1352,11 @@ pub(crate) async fn plan_entry(
         }
     }
     let mut items = Vec::new();
-    if let Some(p) = plan(pool, ENTRY_NOTIFICATIONS[0], &subscribers, f.root_account_id).await? {
+    if let Some(p) = plan_feed(pool, ENTRY_NOTIFICATIONS[0], &subscribers, f.root_account_id).await? {
         items.push(p);
     }
     if let Some(owner) = f.topic_user_id.filter(|_| f.is_announcement) {
-        if let Some(p) = plan(pool, ENTRY_NOTIFICATIONS[1], &[owner], f.root_account_id).await? {
+        if let Some(p) = plan_feed(pool, ENTRY_NOTIFICATIONS[1], &[owner], f.root_account_id).await? {
             items.push(p);
         }
     }
@@ -1336,7 +1364,7 @@ pub(crate) async fn plan_entry(
     let mut avatar_enabled = false;
     let mut author_avatar_url = None;
     let mut author_email = None;
-    if items.iter().any(|(_, p)| !p.deliveries.is_empty()) {
+    if items.iter().any(|(_, p)| renders(p)) {
         let (services, settings) = ns::account_services_and_settings(pool, f.root_account_id).await?;
         avatar_enabled = canvas_serializers::submissions_ext::avatars_service_enabled(services.as_deref());
         if avatar_enabled {
@@ -1351,10 +1379,15 @@ pub(crate) async fn plan_entry(
         }
         validate_simple_html(f.message, false)?;
     }
-    let table = if f.context_type == "Group" { "groups" } else { "courses" };
-    let context_name = ns::names(pool, table, &[f.context_id]).await?.pop().unwrap_or_default();
+    let (context_name, context_short_name) = if f.context_type == "Group" {
+        let name = ns::names(pool, "groups", &[f.context_id]).await?.pop().unwrap_or_default();
+        (name.clone(), name)
+    } else {
+        ns::course_names(pool, f.context_id).await?
+    };
     Ok(Some(EntryBroadcast {
         items,
+        context_short_name,
         topic_id: f.topic_id,
         title: f.title.to_string(),
         context_type: f.context_type.to_string(),
@@ -1371,6 +1404,11 @@ pub(crate) async fn plan_entry(
     }))
 }
 
+/// A plan whose messages render the entry's templates (email or dashboard).
+fn renders(p: &Plan) -> bool {
+    !p.deliveries.is_empty() || !p.dashboard.is_empty()
+}
+
 impl EntryBroadcast {
     pub(crate) async fn send(
         mut self,
@@ -1378,8 +1416,8 @@ impl EntryBroadcast {
         base: &str,
         entry_id: i64,
         now: chrono::NaiveDateTime,
-    ) -> Result<(), canvas_db::Error> {
-        if self.anonymous && self.items.iter().any(|(_, p)| !p.deliveries.is_empty()) {
+    ) -> Result<(), crate::api::Fallback> {
+        if self.anonymous && self.items.iter().any(|(_, p)| renders(p)) {
             let course_id = (self.context_type == "Course").then_some(self.context_id);
             self.author_name = ns::anonymous_entry_author_name(pool, self.topic_id, course_id, self.author).await?;
         }
@@ -1388,30 +1426,282 @@ impl EntryBroadcast {
             "{base}/{seg}/{}/discussion_topics/{}?entry_id={entry_id}#entry-{entry_id}",
             self.context_id, self.topic_id
         );
+        let shard_id = canvas_db::default_shard_id(pool).await?;
+        let stream = ns::StreamCtx {
+            context_type: &self.context_type,
+            context_id: self.context_id,
+            short_name: &self.context_short_name,
+        };
+        let ctx = ns::WriteCtx { delayed: ("DiscussionEntry", entry_id), asset_has_context: true };
         for (n, p) in &self.items {
-            let rendered = if p.deliveries.is_empty() {
-                Vec::new()
+            let entry = n.name == ENTRY_NOTIFICATIONS[0];
+            let r = if !renders(p) {
+                None
+            } else if entry {
+                Some(new_discussion_entry(base, &link, &self))
             } else {
-                let r = if n.name == ENTRY_NOTIFICATIONS[0] {
-                    new_discussion_entry(base, &link, &self)
-                } else {
-                    announcement_reply(base, &link, &self)
-                };
-                vec![r; p.deliveries.len()]
+                Some(announcement_reply(base, &link, &self))
             };
-            ns::write(pool, n, p, "DiscussionEntry", entry_id, Some(self.root_account_id), &rendered, now).await?;
+            let email: Vec<Rendered> = p.deliveries.iter().filter_map(|_| r.clone()).collect();
+            let dashboard: Vec<Rendered> = p.dashboard.iter().filter_map(|_| r.clone()).collect();
+            // `*.summary.erb`
+            let subject = if entry {
+                format!("New Comment for {}: {}", self.title, self.context_name)
+            } else {
+                format!("New Comment on Announcement: {}: {}", self.title, self.context_name)
+            };
+            let body = format!(
+                "\n{}\n",
+                truncate_text(&canvas_a11y::html_text::html_to_text(&self.message).unwrap_or_default(), 200)
+            );
+            let mut summaries = Vec::with_capacity(p.summaries.len());
+            for s in &p.summaries {
+                summaries.push(ns::SummaryText {
+                    subject: subject.clone(),
+                    url: Some(link.clone()),
+                    body: body.clone(),
+                    send_at: summary_send_at(s, shard_id, now)?,
+                });
+            }
+            ns::write_full_ctx(
+                pool,
+                n,
+                p,
+                "DiscussionEntry",
+                entry_id,
+                Some(self.root_account_id),
+                &email,
+                &summaries,
+                &dashboard,
+                &stream,
+                &ctx,
+                now,
+            )
+            .await?;
         }
         Ok(())
     }
 }
 
+/// `Discussion Mention`: each new `Mention` of an entry broadcasts to its
+/// user (but the entry's author), planned before the entry's writes. The
+/// mentions' commit callbacks run before the entry's own broadcast.
+pub(crate) struct MentionBroadcast {
+    n: Notification,
+    /// `(mentioned user, plan)` in mention creation order.
+    plans: Vec<(i64, Plan)>,
+    /// Mentioned users the new entry `grants_right?(:read)` (`Mention#message`).
+    readable: std::collections::HashSet<i64>,
+    topic_id: i64,
+    title: String,
+    context_type: String,
+    context_id: i64,
+    context_name: String,
+    context_short_name: String,
+    /// `discussion_entry.user.short_name` (the subject and intro).
+    author_short_name: String,
+    /// `discussion_entry.author_name` (`from_name`).
+    author_name: String,
+    anonymous: bool,
+    author: i64,
+    avatar_enabled: bool,
+    email_in_notifications: bool,
+    /// `Message#author` of a `Mention` is its own user: per recipient,
+    /// `(short_name, avatar_url, email)`.
+    recipients: std::collections::HashMap<i64, (String, Option<String>, Option<String>)>,
+    root_account_id: i64,
+    message: String,
+}
+
+/// What [`plan_mentions`] needs beyond the entry's [`EntryFacts`].
+pub(crate) struct MentionFacts<'a> {
+    pub entry: &'a EntryFacts<'a>,
+    /// The users `parse_and_create_mentions` creates mentions for, in order.
+    pub mentioned: &'a [i64],
+    /// Those the new entry `grants_right?(user, :read)`.
+    pub readable: &'a std::collections::HashSet<i64>,
+}
+
+pub(crate) async fn plan_mentions(
+    pool: &canvas_db::PgPool,
+    m: &MentionFacts<'_>,
+) -> Result<Option<MentionBroadcast>, crate::api::Fallback> {
+    let f = m.entry;
+    let Some(n) = ns::notification_by_name(pool, "Discussion Mention").await? else {
+        return Ok(None);
+    };
+    if suppressed(pool, f.root_account_id, n.category.as_deref().unwrap_or("")).await? {
+        return Ok(None);
+    }
+    let mut plans = Vec::new();
+    for &uid in m.mentioned.iter().filter(|u| **u != f.author) {
+        match ns::plan_full(pool, &n, &[uid], true, true, false, false).await? {
+            Ok(p) => plans.push((uid, p)),
+            Err(why) => return Err(crate::api::Fallback(why)),
+        }
+    }
+    let sends = plans.iter().any(|(_, p)| !p.deliveries.is_empty() || !p.summaries.is_empty() || !p.dashboard.is_empty());
+    let mut avatar_enabled = false;
+    let mut email_in_notifications = false;
+    let mut recipients = std::collections::HashMap::new();
+    if sends {
+        let (services, settings) = ns::account_services_and_settings(pool, f.root_account_id).await?;
+        avatar_enabled = canvas_serializers::submissions_ext::avatars_service_enabled(services.as_deref());
+        email_in_notifications = canvas_policy::facts::Settings::parse(settings.as_deref()).truthy("author_email_in_notifications");
+        for (uid, _) in &plans {
+            let name = ns::user_short_name(pool, *uid).await?;
+            let avatar = if avatar_enabled { ns::user_avatar_url(pool, *uid).await? } else { None };
+            let email = if email_in_notifications { ns::user_primary_email(pool, *uid).await? } else { None };
+            recipients.insert(*uid, (name, avatar, email));
+        }
+        validate_simple_html(f.message, false)?;
+    }
+    let (context_name, context_short_name) = if f.context_type == "Group" {
+        let name = ns::names(pool, "groups", &[f.context_id]).await?.pop().unwrap_or_default();
+        (name.clone(), name)
+    } else {
+        ns::course_names(pool, f.context_id).await?
+    };
+    Ok(Some(MentionBroadcast {
+        n,
+        plans,
+        readable: m.readable.clone(),
+        topic_id: f.topic_id,
+        title: f.title.to_string(),
+        context_type: f.context_type.to_string(),
+        context_id: f.context_id,
+        context_name,
+        context_short_name,
+        author_short_name: ns::user_short_name(pool, f.author).await?,
+        author_name: String::new(),
+        anonymous: f.anonymous,
+        author: f.author,
+        avatar_enabled,
+        email_in_notifications,
+        recipients,
+        root_account_id: f.root_account_id,
+        message: f.message.to_string(),
+    }))
+}
+
+impl MentionBroadcast {
+    /// `mentions`: the saved `(mention id, user id)` rows of the entry.
+    pub(crate) async fn send(
+        mut self,
+        pool: &canvas_db::PgPool,
+        base: &str,
+        entry_id: i64,
+        mentions: &[(i64, i64)],
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), crate::api::Fallback> {
+        let sends = self.plans.iter().any(|(_, p)| !p.deliveries.is_empty() || !p.summaries.is_empty() || !p.dashboard.is_empty());
+        if sends {
+            self.author_name = if self.anonymous {
+                let course_id = (self.context_type == "Course").then_some(self.context_id);
+                ns::anonymous_entry_author_name(pool, self.topic_id, course_id, self.author).await?
+            } else {
+                self.author_short_name.clone()
+            };
+        }
+        let seg = if self.context_type == "Group" { "groups" } else { "courses" };
+        let link = format!(
+            "{base}/{seg}/{}/discussion_topics/{}?entry_id={entry_id}#entry-{entry_id}",
+            self.context_id, self.topic_id
+        );
+        let shard_id = canvas_db::default_shard_id(pool).await?;
+        let stream = ns::StreamCtx {
+            context_type: &self.context_type,
+            context_id: self.context_id,
+            short_name: &self.context_short_name,
+        };
+        for (uid, p) in &self.plans {
+            if p.policies.is_empty() && p.deliveries.is_empty() && p.summaries.is_empty() && p.dashboard.is_empty() {
+                continue;
+            }
+            let Some(&(mention_id, _)) = mentions.iter().find(|(_, u)| u == uid) else {
+                continue;
+            };
+            let message = if self.readable.contains(uid) {
+                self.message.clone()
+            } else {
+                "Message not included, login to view the message.".to_string()
+            };
+            let r = discussion_mention(base, &link, &self, *uid, &message);
+            let email: Vec<Rendered> = p.deliveries.iter().map(|_| r.clone()).collect();
+            let mut summaries = Vec::with_capacity(p.summaries.len());
+            for s in &p.summaries {
+                summaries.push(ns::SummaryText {
+                    subject: format!("You have been mentioned in {}: {}", self.title, self.context_name),
+                    url: r.url.clone(),
+                    body: format!(
+                        "\n{}\n",
+                        truncate_text(&canvas_a11y::html_text::html_to_text(&message).unwrap_or_default(), 200)
+                    ),
+                    send_at: summary_send_at(s, shard_id, now)?,
+                });
+            }
+            let dashboard: Vec<Rendered> = p.dashboard.iter().map(|_| r.clone()).collect();
+            let ctx = ns::WriteCtx { delayed: ("Mention", mention_id), asset_has_context: true };
+            ns::write_full_ctx(
+                pool,
+                &self.n,
+                p,
+                "Mention",
+                mention_id,
+                Some(self.root_account_id),
+                &email,
+                &summaries,
+                &dashboard,
+                &stream,
+                &ctx,
+                now,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// `discussion_mention.email.erb` and `.email.html.erb`, with reply-by-email
+/// on. `Message#author` of a `Mention` is the mentioned user, so the author
+/// block shows the recipient.
+fn discussion_mention(base: &str, link: &str, m: &MentionBroadcast, recipient: i64, message: &str) -> Rendered {
+    let intro = format!("{} mentioned you in {}, {}", m.author_short_name, m.title, m.context_name);
+    let text = canvas_a11y::html_text::html_to_text(message).unwrap_or_default();
+    let simple = canvas_a11y::sanitize::html_to_simple_html(message, false, base).unwrap_or_default();
+    let body = format!(
+        "\n{intro}:\n\n{text}\n\n  Comment by replying to this message, or join the conversation using this link: {link}. When allowed, if you need to include an attachment, please log in to Canvas and reply to the discussion.\n"
+    );
+    let (name, avatar, email) = m.recipients.get(&recipient).cloned().unwrap_or_default();
+    let author = author_block(base, m.avatar_enabled, &name, avatar.as_deref(), email.as_deref());
+    let inner = format!(
+        "\n{author}\n{intro}:\n\n<p>\n{simple}\n</p>\n\n  <p>\n    Comment by replying to this message, or join the conversation using the link below. When allowed, if you need to include an attachment, please log in to Canvas and reply to the discussion.\n  </p>\n\n",
+        intro = html_escape(&intro),
+    );
+    let footer = format!("<a href=\"{}\">\n    Click here to join the conversation\n  </a>", html_escape(link));
+    let from = truncate_text(&m.author_name, 50);
+    Rendered {
+        subject: intro,
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link.to_string()),
+        reply_to_name: Some(format!("{from} via Canvas Notifications")),
+        from_name: Some(from),
+    }
+}
+
 /// The author block both entry templates show, with or without avatars and email.
 fn entry_author_block(base: &str, e: &EntryBroadcast) -> String {
-    let name = html_escape(&e.author_name);
-    let email = e.author_email.as_deref().unwrap_or("");
+    author_block(base, e.avatar_enabled, &e.author_name, e.author_avatar_url.as_deref(), e.author_email.as_deref())
+}
+
+/// The `avatar_enabled?` author table, or the plain name and email.
+fn author_block(base: &str, avatar_enabled: bool, author_name: &str, avatar_url: Option<&str>, email: Option<&str>) -> String {
+    let name = html_escape(author_name);
+    let email = email.unwrap_or("");
     let email_esc = html_escape(email);
-    if e.avatar_enabled {
-        let avatar_src = match e.author_avatar_url.as_deref() {
+    if avatar_enabled {
+        let avatar_src = match avatar_url {
             Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.to_string(),
             Some(u) if u.starts_with('/') => format!("{base}{u}"),
             Some(u) => format!("{base}/{u}"),

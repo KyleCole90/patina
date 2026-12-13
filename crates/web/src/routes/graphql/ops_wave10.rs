@@ -1275,8 +1275,11 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         .await
         .map_err(super::raised::db_err)?;
 
-    // Check site_admin a11y_checker_additional_resources flag (rare, triggers scan job).
-    if let Some(sa_id) = env.site_admin_id {
+    // `Accessibility::Scannable`'s scan job: only a course in a root account
+    // with automatic scanning, and the site admin's additional resources flag
+    if context_type == "Course" && automatic_scanning(&env, root_account_id).await?
+        && let Some(sa_id) = env.site_admin_id
+    {
         let sa_target = Target::account(&env, sa_id)
             .await
             .map_err(super::raised::db_err)?;
@@ -1600,15 +1603,8 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     } else {
         return Err(Fallback("graphql: CreateDiscussionTopic broadcast notification"));
     };
-    if is_announcement
-        && context_type == "Course"
-        && final_ws == "active"
-        && gw10::course_has_active_assigned_observers(pool, context_id)
-            .await
-            .map_err(db_err)?
-    {
-        return Err(Fallback("graphql: CreateDiscussionTopic observer alerts"));
-    }
+    // `Announcement#create_observer_alerts_job` (after the save)
+    let observer_alerts = is_announcement && context_type == "Course" && final_ws == "active";
 
     // 9. Compute stream & announcement participant recipients BEFORE writing.
     let effective_published = is_announcement || final_ws != "unpublished";
@@ -1815,6 +1811,9 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         .await
         .map_err(crate::api::Fallback::after_write)?;
 
+    if observer_alerts {
+        crate::routes::discussions::enqueue_observer_alerts(pool, context_id, topic_id, now).await?;
+    }
     if let Some(run_at) = delayed_post_at {
         enqueue_delayed_post_job(pool, is_announcement, topic_id, run_at, now).await?;
         if graded.is_some() && effective_published {
@@ -3566,7 +3565,9 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     };
 
     // a11y scan job (same guard as create)
-    if let Some(sa_id) = env.site_admin_id {
+    if automatic_scanning(&env, topic.root_account_id).await?
+        && let Some(sa_id) = env.site_admin_id
+    {
         let sa_target = Target::account(&env, sa_id)
             .await
             .map_err(super::raised::db_err)?;
@@ -4383,4 +4384,10 @@ pub(crate) async fn regenerate_topic_stream_item(
         times,
     );
     gw10::update_topic_stream_item_data(pool, topic_id, &yaml, now).await
+}
+
+/// `root_account.feature_enabled?(:accessibility_automatic_scanning)`.
+async fn automatic_scanning(env: &canvas_flags::Env<'_>, root_account_id: i64) -> Result<bool, Fallback> {
+    let target = Target::account(env, root_account_id).await.map_err(super::raised::db_err)?;
+    Ok(env.feature_enabled(&target, "accessibility_automatic_scanning").await.unwrap_or(false))
 }

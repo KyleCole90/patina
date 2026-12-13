@@ -5746,6 +5746,91 @@ fn simple_val_opt_str(pairs: &[(String, SimpleVal)], key: &str) -> Option<String
     })
 }
 
+/// `Submission#rubric_assessments_for_attempt`: self assessments and those for
+/// `effective_attempt` as they are, else the latest version whose model is for
+/// it (`assessment.versions.find { |v| v.model.artifact_attempt == attempt }`).
+async fn rubric_assessments_for_attempt(
+    pool: &canvas_db::PgPool,
+    ras: &[ggdb::RubricAssessmentRow],
+    effective_attempt: Option<i32>,
+) -> Result<Vec<ggdb::RubricAssessmentRow>, Fallback> {
+    let stale: Vec<i64> = ras
+        .iter()
+        .filter(|ra| ra.artifact_attempt != effective_attempt && ra.assessment_type.as_deref() != Some("self_assessment"))
+        .map(|ra| ra.id)
+        .collect();
+    let versions = ggdb::rubric_assessment_version_yamls(pool, &stale).await.map_err(super::raised::db_err)?;
+    let mut out = Vec::with_capacity(ras.len());
+    let mut from_versions = Vec::new();
+    for ra in ras {
+        if !stale.contains(&ra.id) {
+            out.push(ra.clone());
+            continue;
+        }
+        for (_, raw) in versions.iter().filter(|(id, _)| *id == ra.id) {
+            let model = version_model(raw)?;
+            if model.artifact_attempt == effective_attempt {
+                from_versions.push(out.len());
+                out.push(model);
+                break;
+            }
+        }
+    }
+    // a version model loads its `assessor` by id
+    let assessor_ids: Vec<i64> = from_versions.iter().filter_map(|&i| out[i].assessor_id).collect();
+    let names = ggdb::user_names(pool, &assessor_ids).await.map_err(super::raised::db_err)?;
+    for &i in &from_versions {
+        if let Some((_, name, short)) = names.iter().find(|(id, _, _)| Some(*id) == out[i].assessor_id) {
+            out[i].assessor_name = name.clone();
+            out[i].assessor_short_name = short.clone();
+        }
+    }
+    Ok(out)
+}
+
+/// `SimplyVersioned::Version#model` of a `RubricAssessment`: a new record
+/// given each attribute the version's YAML stored.
+fn version_model(raw: &str) -> Result<ggdb::RubricAssessmentRow, Fallback> {
+    let unmodeled = |what: &str| crate::api::raised::yaml_err(yaml::Error::Unsupported(what.into()));
+    let doc = crate::api::raised::yaml(raw)?;
+    let int = |key: &str| -> Result<Option<i64>, Fallback> {
+        match doc.get(key) {
+            None | Some(Yaml::Nil) => Ok(None),
+            Some(Yaml::Int(n)) => Ok(Some(*n)),
+            Some(_) => Err(unmodeled(key)),
+        }
+    };
+    let text = |key: &str| -> Result<Option<String>, Fallback> {
+        match doc.get(key) {
+            None | Some(Yaml::Nil) => Ok(None),
+            Some(Yaml::Str(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(unmodeled(key)),
+        }
+    };
+    let score = match doc.get("score") {
+        None | Some(Yaml::Nil) => None,
+        Some(v) => Some(v.as_f64().ok_or_else(|| unmodeled("score"))?),
+    };
+    let data = match doc.get("data") {
+        None | Some(Yaml::Nil) => None,
+        Some(v @ Yaml::Array(_)) => Some(yaml::encode(v)),
+        Some(_) => return Err(unmodeled("data")),
+    };
+    Ok(ggdb::RubricAssessmentRow {
+        id: int("id")?.ok_or_else(|| unmodeled("id"))?,
+        user_id: int("user_id")?,
+        rubric_id: int("rubric_id")?,
+        rubric_association_id: int("rubric_association_id")?,
+        score,
+        data,
+        assessment_type: text("assessment_type")?,
+        assessor_id: int("assessor_id")?,
+        assessor_name: None,
+        assessor_short_name: None,
+        artifact_attempt: int("artifact_attempt")?.map(|n| n as i32),
+    })
+}
+
 fn build_assessment_ratings_json(
     ra: &ggdb::RubricAssessmentRow,
     criterion_ids: &HashSet<String>,
@@ -5756,7 +5841,7 @@ fn build_assessment_ratings_json(
         return Ok(Value::Null);
     }
     let parsed = submissions_rows::parse_rubric_assessment_data(ra.data.as_deref())
-        .map_err(|_| Fallback("graphql: rubric assessment YAML decode"))?;
+        .map_err(|e| crate::api::raised::yaml_err(canvas_core::yaml::Error::Unsupported(e)))?;
     let mut out = Vec::with_capacity(parsed.len());
     for item in parsed {
         let crit_val = match item.criterion_id.as_deref() {
@@ -6143,17 +6228,69 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         )
     };
 
+    // `AssignmentType#description`: `low_level_locked_for?(check_policies: true)`
+    let me = Some(UserId(req.user_id));
+    let (read_as_admin, paces, unlock_at, lock_at, could_be_locked) = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let c = facts.courses.get(&CourseId(asgn.context_id));
+            let (u, l, cbl) = match facts.coursework.assignments.get(&asgn.id) {
+                Some(a) => {
+                    let (u, l, _) = p.assignment_overridden_dates(a, me);
+                    (u, l, a.could_be_locked)
+                }
+                None => (asgn.unlock_at, asgn.lock_at, false),
+            };
+            (
+                c.is_some_and(|c| p.grants(c, me, "read_as_admin")),
+                c.is_some_and(|c| c.settings.truthy("enable_course_paces")),
+                u,
+                l,
+                cbl,
+            )
+        })
+        .await
+        .map_err(super::raised::db_err)?;
+    let mut touch_unlock = None;
     let desc_val = match asgn.description.as_deref() {
         None => Value::Null,
         Some(d) if d.trim().is_empty() => Value::Null,
         Some(d) => {
-            if html_needs_user_content_rewrite(d)
-                || asgn.unlock_at.is_some()
-                || asgn.lock_at.is_some()
-            {
-                return Err(Fallback("graphql: peer review assignment description rewrite or lock"));
+            let hidden = if read_as_admin {
+                false
+            } else {
+                touch_unlock = unlock_at.filter(|u| *u > now && *u < now + chrono::TimeDelta::hours(1));
+                if !paces && unlock_at.is_some_and(|u| u > now) {
+                    true
+                } else if could_be_locked
+                    && super::ops_reads::assignment_module_locked(req, asgn.context_id, asgn.id, req.user_id).await?
+                {
+                    true
+                } else if !paces && lock_at.is_some_and(|l| l < now) {
+                    false
+                } else if matches!(
+                    asgn.submission_types.as_deref(),
+                    Some("discussion_topic" | "online_quiz" | "wiki_page")
+                ) {
+                    return Err(Fallback("graphql: peer review description submittable lock"));
+                } else {
+                    false
+                }
+            };
+            if hidden {
+                Value::Null
+            } else {
+                let location = format!("assignment_{}", asgn.id);
+                let c = crate::user_content::Content {
+                    ctx_type: "Course",
+                    ctx_id: asgn.context_id,
+                    media_ctx: Some(("courses", asgn.context_id)),
+                    location: Some(&location),
+                    viewer: Some(req.user_id),
+                    is_public: false,
+                };
+                Value::String(crate::user_content::rewrite(&req.call, d, &c).await?)
             }
-            Value::String(d.to_string())
         }
     };
 
@@ -6624,6 +6761,10 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         a_obj.insert("__typename".into(), Value::String("Assignment".into()));
     }
 
+    // `touch_on_unlock_if_necessary`, after every read
+    if let Some(u) = touch_unlock {
+        super::ops_reads::touch_on_unlock(pool, asgn.id, u, now).await?;
+    }
     let mut data = Map::new();
     data.insert("assignment".into(), Value::Object(a_obj));
     Ok(req.call.json(data_response(data)))
@@ -6771,15 +6912,8 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
 
     // filter: {forAttempt: 0} -> effective_attempt = None
-    let mut matched_ras: Vec<&ggdb::RubricAssessmentRow> = Vec::new();
-    for ra in &ras {
-        if ra.artifact_attempt.is_none() || ra.assessment_type.as_deref() == Some("self_assessment")
-        {
-            matched_ras.push(ra);
-        } else {
-            return Err(Fallback("graphql: rubric assessment version lookup"));
-        }
-    }
+    let matched_owned = rubric_assessments_for_attempt(pool, &ras, None).await?;
+    let matched_ras: Vec<&ggdb::RubricAssessmentRow> = matched_owned.iter().collect();
 
     let page = paginate_connection(&matched_ras, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
     let mut ra_nodes = Vec::with_capacity(page.edges.len());
@@ -6925,19 +7059,18 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
         let rows = ggdb::comment_attachments_for_assignment(pool, sub.assignment_id, &all_att_ids)
             .await
             .map_err(super::raised::db_err)?;
-        for att in &rows {
-            if att.locked == Some(true)
-                || att.file_state.as_deref() == Some("hidden")
-                || att.unlock_at.is_some_and(|u| u > now)
-                || att.lock_at.is_some_and(|l| l < now)
-            {
-                return Err(Fallback("graphql: student comment locked attachment"));
-            }
-        }
         rows.into_iter().map(|a| (a.id, a)).collect()
     } else {
         HashMap::new()
     };
+    // `FileType#url`: nil when `attachment_access_blocked?(comment)`, that is
+    // `locked_for?(current_user, check_policies: true)`
+    let mut blocked_atts: HashSet<i64> = HashSet::new();
+    for id in att_map.keys() {
+        if super::ops_discussions::attachment_locked_for_user(req, *id, now).await? {
+            blocked_atts.insert(*id);
+        }
+    }
 
     let disable_verifier = if !att_map.is_empty() {
         let acct_target = Target::account(&env, sub.root_account_id)
@@ -7076,7 +7209,10 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
                                 .to_string(),
                             ),
                         );
-                        fm.insert("url".into(), Value::String(url));
+                        fm.insert(
+                            "url".into(),
+                            if blocked_atts.contains(&att.id) { Value::Null } else { Value::String(url) },
+                        );
                         if with_typename {
                             fm.insert("__typename".into(), Value::String("File".into()));
                         }
@@ -8387,16 +8523,8 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
         } else {
             Some(sub_attempt as i32)
         };
-        let mut matched: Vec<&ggdb::RubricAssessmentRow> = Vec::new();
-        for ra in &ras {
-            if ra.artifact_attempt == effective_attempt
-                || ra.assessment_type.as_deref() == Some("self_assessment")
-            {
-                matched.push(ra);
-            } else {
-                return Err(Fallback("graphql: rubric assessment version lookup"));
-            }
-        }
+        let matched_owned = rubric_assessments_for_attempt(pool, &ras, effective_attempt).await?;
+        let matched: Vec<&ggdb::RubricAssessmentRow> = matched_owned.iter().collect();
 
         let page = paginate_connection(&matched, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
         let assessor_ids: Vec<i64> = page

@@ -648,21 +648,7 @@ pub async fn upsert_discussion_topic_stream_item(
     if user_ids.is_empty() {
         return Ok(());
     }
-    let stream_item_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.stream_items \
-         (asset_type, asset_id, context_type, context_id, data, created_at, updated_at) \
-         VALUES ('DiscussionTopic', $1, $2, $3, $4, $5, $5) \
-         ON CONFLICT (asset_type, asset_id) \
-         DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at \
-         RETURNING id",
-    )
-    .bind(topic_id)
-    .bind(context_type)
-    .bind(context_id)
-    .bind(data_yaml)
-    .bind(now)
-    .fetch_one(pool)
-    .await?;
+    let stream_item_id = save_stream_item(pool, "DiscussionTopic", topic_id, context_type, context_id, data_yaml, now).await?;
 
     let mut sorted = user_ids.to_vec();
     sorted.sort_unstable();
@@ -738,6 +724,14 @@ pub async fn insert_mentions(
     .execute(pool)
     .await
     .map(drop)
+}
+
+/// An entry's `(mention id, user id)` rows, in creation order.
+pub async fn entry_mention_users(pool: &PgPool, entry_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, user_id FROM public.mentions WHERE discussion_entry_id = $1 ORDER BY id")
+        .bind(entry_id)
+        .fetch_all(pool)
+        .await
 }
 
 /// `DiscussionEntry#parse_and_create_mentions` (`mentions.find_or_create_by!(user:, root_account_id:)`).
@@ -825,21 +819,7 @@ pub async fn upsert_discussion_entry_stream_item(
     if user_ids.is_empty() {
         return Ok(());
     }
-    let stream_item_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.stream_items \
-         (asset_type, asset_id, context_type, context_id, data, created_at, updated_at) \
-         VALUES ('DiscussionEntry', $1, $2, $3, $4, $5, $5) \
-         ON CONFLICT (asset_type, asset_id) \
-         DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at \
-         RETURNING id",
-    )
-    .bind(entry_id)
-    .bind(context_type)
-    .bind(context_id)
-    .bind(data_yaml)
-    .bind(now)
-    .fetch_one(pool)
-    .await?;
+    let stream_item_id = save_stream_item(pool, "DiscussionEntry", entry_id, context_type, context_id, data_yaml, now).await?;
 
     let mut sorted = user_ids.to_vec();
     sorted.sort_unstable();
@@ -1238,5 +1218,44 @@ pub async fn submission_cached_due_date(
     .bind(assignment_id)
     .bind(user_id)
     .fetch_optional(pool)
+    .await
+}
+
+/// `StreamItem.generate_or_update`: update the asset's item, else create
+/// it. An upsert would spend a `stream_items` id on every update.
+async fn save_stream_item(
+    pool: &PgPool,
+    asset_type: &str,
+    asset_id: i64,
+    context_type: &str,
+    context_id: i64,
+    data_yaml: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let updated: Option<i64> = sqlx::query_scalar(
+        "UPDATE public.stream_items SET data = $3, updated_at = $4 \
+         WHERE asset_type = $1 AND asset_id = $2 RETURNING id",
+    )
+    .bind(asset_type)
+    .bind(asset_id)
+    .bind(data_yaml)
+    .bind(now)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(id) = updated {
+        return Ok(id);
+    }
+    sqlx::query_scalar(
+        "INSERT INTO public.stream_items \
+         (asset_type, asset_id, context_type, context_id, data, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING id",
+    )
+    .bind(asset_type)
+    .bind(asset_id)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(data_yaml)
+    .bind(now)
+    .fetch_one(pool)
     .await
 }

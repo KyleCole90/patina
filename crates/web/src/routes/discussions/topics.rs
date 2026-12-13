@@ -1298,9 +1298,19 @@ async fn observer_alerts(
     topic_id: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
-    use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, RubyValue, Sender};
     let ResolvedContext::Course(c) = ctx else { return Ok(()) };
-    if !ddb::course_has_linked_observers(pool, c.id).await? {
+    enqueue_observer_alerts(pool, c.id, topic_id, now).await
+}
+
+/// [`observer_alerts`] for a course announcement.
+pub(crate) async fn enqueue_observer_alerts(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    topic_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, RubyValue, Sender};
+    if !ddb::course_has_linked_observers(pool, course_id).await? {
         return Ok(());
     }
     let job = RubyJob::PerformableMethod(

@@ -32,7 +32,8 @@ pub struct ModuleItemFileRow {
     pub visibility_level: String,
     pub migration_id: Option<String>,
     pub instfs_uuid: Option<String>,
-    pub has_media: bool,
+    /// `attachment.media_object&.media_id` (`has_one`, no order).
+    pub media_id: Option<String>,
     pub thumb_id: Option<i64>,
     pub thumb_uuid: Option<String>,
 }
@@ -49,7 +50,7 @@ pub async fn module_item_files(
                 a.file_state, COALESCE(a.locked, false) AS locked,
                 a.lock_at, a.unlock_at, a.visibility_level, a.migration_id,
                 a.instfs_uuid, th.id AS thumb_id, th.uuid AS thumb_uuid,
-                EXISTS (SELECT 1 FROM public.media_objects mo WHERE mo.attachment_id = a.id AND mo.media_id IS NOT NULL) AS has_media
+                (SELECT mo.media_id FROM public.media_objects mo WHERE mo.attachment_id = a.id LIMIT 1) AS media_id
          FROM attachments a
          LEFT JOIN LATERAL (
            SELECT id, uuid FROM public.thumbnails WHERE parent_id = a.id AND thumbnail = 'thumb' ORDER BY id LIMIT 1

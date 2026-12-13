@@ -2004,7 +2004,8 @@ pub(super) async fn module_file_content(
         );
         let thumbnail = if blocked {
             Value::Null
-        } else if f.instfs_uuid.is_some() {
+        } else if f.instfs_uuid.is_some() && canvas_serializers::attachment::is_thumbnailable(f.content_type.as_deref()) {
+            // `FileAuthenticator#thumbnail_url`: `InstFS.authenticated_thumbnail_url`
             return Err(Fallback("graphql: module file InstFS thumbnail"));
         } else if let Some(id) = f.thumb_id {
             let host = crate::routes::modules::default_host(&req.call.ctx).unwrap_or_default();
@@ -2014,8 +2015,8 @@ pub(super) async fn module_file_content(
                 url.push_str(f.thumb_uuid.as_deref().unwrap_or_default());
             }
             Value::String(url)
-        } else if f.has_media {
-            return Err(Fallback("graphql: module file Kaltura thumbnail"));
+        } else if let Some(media_id) = f.media_id.as_deref() {
+            Value::String(kaltura_thumbnail_url(req, media_id).await?)
         } else {
             Value::Null
         };
@@ -2024,6 +2025,22 @@ pub(super) async fn module_file_content(
         out.insert(f.id, m);
     }
     Ok(out)
+}
+
+/// `CanvasKaltura::ClientV3.new.thumbnail_url(media_id, width: 140,
+/// height: 100, vid_sec: 5)`: `new` reads `config["domain"]` off a nil
+/// config when Kaltura isn't configured.
+async fn kaltura_thumbnail_url(req: &GqlRequest, media_id: &str) -> Result<String, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(config) = crate::routes::files::kaltura_config(pool).await? else {
+        return Err(Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()));
+    };
+    let entry: String = media_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    Ok(format!(
+        "https://{}/p/{}/thumbnail/entry_id/{entry}/width/140/height/100/bgcolor/ffffff/type/2/vid_sec/5",
+        config.interp("resource_domain")?,
+        config.interp("partner_id")?,
+    ))
 }
 
 /// ModuleItemType#content returns the tag itself for nil/zero IDs. Only

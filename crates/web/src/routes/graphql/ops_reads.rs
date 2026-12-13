@@ -1923,7 +1923,7 @@ async fn resolve_student_assignment_node(
         Some(false) // locked, description hidden
     } else {
         let is_mod_locked = if a.could_be_locked == Some(true) {
-            module_locked(req, a, me).await?
+            assignment_module_locked(req, a.context_id, a.id, me).await?
         } else {
             false
         };
@@ -2150,30 +2150,7 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
 
     // `AbstractAssignment#touch_on_unlock_if_necessary` (after all reads so write-safety holds).
     if let Some((touch_aid, unlock_at)) = pending_unlock_touch {
-        use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions};
-        let default_shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
-        let global_id = if default_shard > 0 {
-            default_shard * 10_000_000_000_000 + touch_aid
-        } else {
-            touch_aid
-        };
-        let singleton = format!(
-            "touch_on_unlock_assignment_{global_id}_{} UTC",
-            unlock_at.format("%Y-%m-%d %H:%M:%S")
-        );
-        let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
-            "Assignment",
-            touch_aid,
-            "touch_assignment_and_submittable",
-        ));
-        let opts = RubyOptions {
-            singleton: Some(singleton),
-            run_at: Some(unlock_at),
-            shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard),
-            ..RubyOptions::default()
-        };
-        let mut conn = pool.acquire().await.map_err(db_err)?;
-        let _ = canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now).await;
+        touch_on_unlock(pool, touch_aid, unlock_at, now).await?;
     }
 
     let mut data = Map::new();
@@ -2191,19 +2168,54 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
     Ok(req.call.json(Value::Object(root)))
 }
 
+/// `AbstractAssignment#touch_on_unlock_if_necessary`, for an unlock_at
+/// within the next hour.
+pub(super) async fn touch_on_unlock(
+    pool: &canvas_db::PgPool,
+    touch_aid: i64,
+    unlock_at: chrono::NaiveDateTime,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions};
+    let default_shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
+    let global_id = if default_shard > 0 {
+        default_shard * 10_000_000_000_000 + touch_aid
+    } else {
+        touch_aid
+    };
+    let singleton = format!(
+        "touch_on_unlock_assignment_{global_id}_{} UTC",
+        unlock_at.format("%Y-%m-%d %H:%M:%S")
+    );
+    let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
+        "Assignment",
+        touch_aid,
+        "touch_assignment_and_submittable",
+    ));
+    let opts = RubyOptions {
+        singleton: Some(singleton),
+        run_at: Some(unlock_at),
+        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard),
+        ..RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    let _ = canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now).await;
+    Ok(())
+}
+
 /// `ContextModuleItem#locked_by_module_item?(user)` for an assignment.
-async fn module_locked(req: &GqlRequest, a: &rdb::StudentAsgRow, me: i64) -> Result<bool, Fallback> {
+pub(super) async fn assignment_module_locked(req: &GqlRequest, course_id: i64, asgn_id: i64, me: i64) -> Result<bool, Fallback> {
     use canvas_policy::module_lock::{ModuleLockOutcome, load_module_locks};
     let pool = req.call.ctx.app.db.default_pool();
     let scope = GroupScope {
         users: vec![UserId(me)],
-        courses: vec![CourseId(a.context_id)],
+        courses: vec![CourseId(course_id)],
         ..Default::default()
     };
     let mut facts = load_groups(pool, &scope)
         .await
         .map_err(super::raised::db_err)?;
-    facts.wiki.module_locks = load_module_locks(pool, &[("Assignment", a.id)], &[UserId(me)])
+    facts.wiki.module_locks = load_module_locks(pool, &[("Assignment", asgn_id)], &[UserId(me)])
         .await
         .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
@@ -2212,19 +2224,31 @@ async fn module_locked(req: &GqlRequest, a: &rdb::StudentAsgRow, me: i64) -> Res
     let outcome = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
-            p.item_locked_by_module(&facts.wiki.module_locks, "Assignment", a.id, Some(UserId(me)), false)
+            p.item_locked_by_module(&facts.wiki.module_locks, "Assignment", asgn_id, Some(UserId(me)), false)
         })
         .await
         .map_err(super::raised::db_err)?;
     match outcome {
         ModuleLockOutcome::Unlocked => Ok(false),
-        ModuleLockOutcome::Locked(_) => Ok(true),
+        ModuleLockOutcome::Locked(_) => {
+            // `available_for?` creates the user's progressions on the way
+            crate::routes::modules::progression::item_locked(
+                &req.call.ctx,
+                &facts.wiki.module_locks,
+                "Assignment",
+                asgn_id,
+                me,
+                false,
+            )
+            .await?;
+            Ok(true)
+        }
         ModuleLockOutcome::NeedsEvaluation => Ok(
             crate::routes::modules::progression::item_locked_deep(
                 &req.call.ctx,
                 &facts.wiki.module_locks,
                 "Assignment",
-                a.id,
+                asgn_id,
                 me,
             )
             .await?

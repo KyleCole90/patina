@@ -1357,6 +1357,35 @@ pub struct RubricAssessmentRow {
     pub artifact_attempt: Option<i32>,
 }
 
+/// `rubric_assessment.versions` (`order(number: :desc)`): `(versionable_id, yaml)`.
+pub async fn rubric_assessment_version_yamls(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT versionable_id, COALESCE(yaml, '') FROM public.versions
+         WHERE versionable_type = 'RubricAssessment' AND versionable_id = ANY($1)
+         ORDER BY versionable_id, number DESC",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `(name, short_name)` of each user in `ids`.
+pub async fn user_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT id, name, COALESCE(short_name, name) FROM public.users WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
 pub async fn rubric_assessments_by_ids(
     pool: &PgPool,
     ids: &[i64],
@@ -1367,7 +1396,7 @@ pub async fn rubric_assessments_by_ids(
     sqlx::query_as(
         "SELECT ra.id, ra.user_id, ra.rubric_id, ra.rubric_association_id,
                 ra.score, ra.data, ra.assessment_type, ra.assessor_id,
-                u.name AS assessor_name, u.short_name AS assessor_short_name,
+                u.name AS assessor_name, COALESCE(u.short_name, u.name) AS assessor_short_name,
                 ra.artifact_attempt
          FROM rubric_assessments ra
          LEFT JOIN users u ON u.id = ra.assessor_id
@@ -1385,7 +1414,7 @@ pub async fn rubric_assessments_for_submission(
     sqlx::query_as(
         "SELECT ra.id, ra.user_id, ra.rubric_id, ra.rubric_association_id,
                 ra.score, ra.data, ra.assessment_type, ra.assessor_id,
-                u.name AS assessor_name, u.short_name AS assessor_short_name,
+                u.name AS assessor_name, COALESCE(u.short_name, u.name) AS assessor_short_name,
                 ra.artifact_attempt
          FROM rubric_assessments ra
          LEFT JOIN users u ON u.id = ra.assessor_id

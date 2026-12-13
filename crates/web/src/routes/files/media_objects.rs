@@ -220,11 +220,11 @@ pub(super) async fn kaltura_configured(pool: &canvas_db::PgPool) -> Result<bool,
 }
 
 /// [`kaltura_configured`]'s settings, `with_indifferent_access`.
-pub(super) struct KalturaConfig(Vec<(String, canvas_core::yaml::Value)>);
+pub(crate) struct KalturaConfig(Vec<(String, canvas_core::yaml::Value)>);
 
 impl KalturaConfig {
     /// `"#{config[key]}"`: `to_s` of a string or a number, `""` for nil.
-    fn interp(&self, key: &str) -> Result<String, Fallback> {
+    pub(crate) fn interp(&self, key: &str) -> Result<String, Fallback> {
         use canvas_core::yaml::Value;
         Ok(match self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
             None | Some(Value::Nil) => String::new(),
@@ -236,7 +236,7 @@ impl KalturaConfig {
     }
 }
 
-pub(super) async fn kaltura_config(pool: &canvas_db::PgPool) -> Result<Option<KalturaConfig>, Fallback> {
+pub(crate) async fn kaltura_config(pool: &canvas_db::PgPool) -> Result<Option<KalturaConfig>, Fallback> {
     use canvas_core::yaml::Value;
     let Some(raw) = canvas_db::graphql_w12_inbox::kaltura_plugin_settings(pool).await? else {
         return Ok(None);

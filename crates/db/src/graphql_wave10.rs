@@ -4,24 +4,6 @@
 use chrono::NaiveDateTime;
 use sqlx::PgPool;
 
-/// Returns true if the course has any active observer enrollment with an
-/// associated student (`Announcement#create_observer_alerts_job` check).
-pub async fn course_has_active_assigned_observers(
-    pool: &PgPool,
-    course_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS( \
-           SELECT 1 FROM public.enrollments \
-           WHERE course_id = $1 AND workflow_state = 'active' \
-             AND type = 'ObserverEnrollment' AND associated_user_id IS NOT NULL \
-         )",
-    )
-    .bind(course_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// Returns the subset of `section_ids` that exist in `course_sections`.
 pub async fn existing_course_section_ids(
     pool: &PgPool,
