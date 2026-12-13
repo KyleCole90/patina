@@ -4,18 +4,17 @@
 
 use std::collections::HashMap;
 
-use canvas_db::modules_html_rows as mhdb;
+use super::publication::{self, Decision};
 use canvas_db::modules_rows::{self as mdb, ContentTagRow, CourseRow, Prerequisite, uniq_i64};
-use canvas_db::pages_store::{self as pdb, UpdateWikiPage, WikiPageRow};
+use canvas_db::pages_store::{self as pdb, WikiPageRow};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{CourseId, UserId};
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 
 use super::api_modules::render_single_module_json;
-use super::update_item::encode_wiki_version_yaml;
 use super::{
-    ModPerm, Outcome, bad_request_msg, check_english, course_has_course_paces_setting, find_course,
+    ModPerm, Outcome, bad_request_msg, check_english, find_course,
     is_horizon_course, parse_id, require_user, unauthorized,
 };
 use crate::api::params::Param;
@@ -263,16 +262,16 @@ pub(super) enum TagPublishOp {
         tag_id: i64,
         state: &'static str,
     },
-    Assignment {
+    Asset {
         tag_id: i64,
         tag_state: &'static str,
-        asg_id: i64,
-        asg_state: &'static str,
+        plan: publication::Plan,
     },
     WikiPage {
         tag_id: i64,
         tag_state: &'static str,
         page: WikiPageRow,
+        assignment_shard: Option<i64>,
     },
     WarnOnly {
         tag_id: i64,
@@ -296,7 +295,7 @@ pub(super) async fn update_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -435,29 +434,40 @@ pub(super) async fn update_action(
     let mut publish_warning = false;
     let mut publish_warning_items: Vec<Value> = Vec::new();
     let mut unpublish_warning = false;
+    let mut stream_topics = Vec::new();
 
     if has_published_param {
         let tags = mdb::module_non_deleted_tags(pool, cm.id).await?;
-        // Active DiscussionTopic tags trigger stream item callbacks on module state change.
-        if new_wf_state != cm.workflow_state
-            && tags
-                .iter()
-                .any(|t| t.content_type_str() == "DiscussionTopic" && t.active())
-        {
-            return Err(Fallback("context_modules_api update discussion stream items"));
+        if new_wf_state != cm.workflow_state {
+            stream_topics = uniq_i64(
+                tags.iter()
+                    .filter(|t| t.content_type_str() == "DiscussionTopic" && t.active())
+                    .filter_map(|t| t.content_id),
+            );
         }
         if !skip_tags {
-            let planned = plan_module_tags_publish(pool, &perm, &course, &tags, want_pub).await?;
+            let planned = plan_module_tags_publish(&call, &mut perm, &course, &tags, want_pub).await?;
             tag_ops = planned;
             if want_pub {
-                for op in &tag_ops {
-                    if let TagPublishOp::WarnOnly { tag_id, title, reason } = op {
+                let warned: HashMap<i64, (&String, &str)> = tag_ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        TagPublishOp::WarnOnly { tag_id, title, reason } => Some((*tag_id, (title, *reason))),
+                        _ => None,
+                    })
+                    .collect();
+                // `tag.unpublished? || reason != "unknown"`, in tag order
+                for tag in &tags {
+                    let item = match warned.get(&tag.id) {
+                        Some((title, reason)) => Some(json!({ "id": tag.id, "title": title, "reason": reason })),
+                        None if tag.active() => super::publication::published_attachment_warning(&call, &course, tag)
+                            .await?
+                            .map(|reason| json!({ "id": tag.id, "title": tag.title, "reason": reason })),
+                        None => None,
+                    };
+                    if let Some(item) = item {
                         publish_warning = true;
-                        publish_warning_items.push(json!({
-                            "id": tag_id,
-                            "title": title,
-                            "reason": reason,
-                        }));
+                        publish_warning_items.push(item);
                     }
                 }
             } else if tag_ops
@@ -505,7 +515,7 @@ pub(super) async fn update_action(
     if wf_changed {
         mdb::update_module_workflow_state(&mut tx, cm.id, &new_wf_state, now).await?;
     }
-    let saved_tags = apply_tag_publish_ops(&mut *tx, &course, Some(me_id), tag_ops, now).await?;
+    let (saved_tags, effects) = apply_tag_publish_ops(&mut *tx, &course, Some(me_id), tag_ops, now).await?;
 
     // 2. Apply module attribute updates
     let attrs_changed = name != cm.name
@@ -535,6 +545,12 @@ pub(super) async fn update_action(
     }
     mdb::touch_course_conn(&mut tx, course.id, now).await?;
     tx.commit().await?;
+    effects.finish(&call, &course, now).await?;
+    if !stream_topics.is_empty() {
+        update_topic_streams(&call, course.id, &stream_topics, want_pub, false, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     if !saved_tags.is_empty() {
         super::course_paces::after_tag_saves(pool, &course, &saved_tags, now).await?;
     }
@@ -639,14 +655,120 @@ pub(super) async fn update_action(
     Ok(call.json(val))
 }
 
+/// ContextModule's after-save callbacks for active discussion tags.
+pub(super) async fn update_topic_streams(
+    call: &Call,
+    course_id: i64,
+    ids: &[i64],
+    publish: bool,
+    edited: bool,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::discussions_store as topics;
+    use crate::routes::discussions::{ResolvedContext, clear_topic_stream_items, topic_stream};
+
+    let pool = call.ctx.app.db.default_pool();
+    if !publish {
+        for &id in ids {
+            clear_topic_stream_items(call, pool, id, now).await?;
+        }
+        return Ok(());
+    }
+    let Some(course) = canvas_db::serializer_rows::courses(pool, &[course_id]).await?.pop() else {
+        return Ok(());
+    };
+    let ctx = ResolvedContext::Course(course);
+    let unpublished = mdb::unpublished_topic_ids(pool, ids).await?;
+    for &id in ids {
+        let Some(topic) = topics::find_topic(pool, "Course", course_id, id, true).await? else { continue };
+        if !topic.published() || topic.delayed_post_at.is_some_and(|t| t > now)
+            || topic.cloned_item_id.is_some() || (topic.root_topic_id.is_some() && topic.group_category_id.is_some())
+            || unpublished.contains(&id) || topics::topic_locked_by_module(pool, id, now).await?
+        {
+            continue;
+        }
+        let sections = if topic.is_section_specific {
+            Some(topics::topic_section_visibility_ids(pool, id).await?)
+        } else {
+            None
+        };
+        let mut users =
+            topic_stream::topic_active_participants(pool, &ctx, topic.user_id.unwrap_or(0), sections.as_deref(), now)
+                .await?;
+        users.retain(|&uid| uid != 0);
+        if topic.assignment_id.is_some() || topics::topics_have_overrides(pool, &[id]).await? {
+            let admins = canvas_db::assignments_submittable::course_participating_admin_ids(pool, course_id).await?;
+            let mut visible = Vec::new();
+            for uid in users {
+                if admins.contains(&uid) {
+                    visible.push(uid);
+                    continue;
+                }
+                let assignments = mdb::visible_assignment_ids_for_students(pool, course_id, &[uid]).await?;
+                if mdb::visible_discussion_ids_for_students(pool, course_id, &[uid], &assignments)
+                    .await?
+                    .contains(&id)
+                {
+                    visible.push(uid);
+                }
+            }
+            users = visible;
+        }
+        if users.is_empty() {
+            continue;
+        }
+        if call.ctx.app.test_mode {
+            if edited {
+                let zone = crate::time_parse::request_zone(&call.ctx).await?;
+                let times = crate::routes::graphql::StreamTimes::Fresh(&zone);
+                // A non-announcement update leads with context_id, unlock_at, lock_at.
+                let update = crate::api::Params::default();
+                topic_stream::upsert_topic_stream_item_as(pool, &ctx, id, &users, now, times, Some(&update))
+                    .await
+                    .map_err(Fallback::after_write)?;
+            } else {
+                topic_stream::upsert_topic_stream_item_as(
+                    pool,
+                    &ctx,
+                    id,
+                    &users,
+                    now,
+                    crate::routes::graphql::StreamTimes::Loaded,
+                    None,
+                )
+                .await
+                .map_err(Fallback::after_write)?;
+            }
+        } else {
+            use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions};
+            let class = if topic.is_announcement() {
+                "Announcement"
+            } else {
+                "DiscussionTopic"
+            };
+            let job = RubyJob::PerformableMethod(PerformableMethod::on_record(class, id, "create_stream_items"));
+            let opts = RubyOptions {
+                priority: 20,
+                shard_id: ruby::shard_id_from_default(canvas_db::default_shard_id(pool).await?),
+                ..Default::default()
+            };
+            let mut conn = pool.acquire().await?;
+            ruby::enqueue(&mut conn, &job, &opts, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn apply_tag_publish_ops(
     tx: &mut canvas_db::PgConnection,
     course: &CourseRow,
     me_id: Option<i64>,
     tag_ops: Vec<TagPublishOp>,
     now: NaiveDateTime,
-) -> Result<Vec<super::course_paces::SavedTag>, Fallback> {
-    let mut extra_touched_mods: Vec<i64> = Vec::new();
+) -> Result<(Vec<super::course_paces::SavedTag>, publication::Effects), Fallback> {
+    let mut effects = publication::Effects::default();
     let mut saved_tags: Vec<super::course_paces::SavedTag> = Vec::new();
     for op in tag_ops {
         match op {
@@ -658,24 +780,13 @@ pub(super) async fn apply_tag_publish_ops(
                     position_changed: false,
                 });
             }
-            TagPublishOp::Assignment {
+            TagPublishOp::Asset {
                 tag_id,
                 tag_state,
-                asg_id,
-                asg_state,
+                plan,
             } => {
                 mdb::update_tag_workflow_state(tx, tag_id, tag_state, now).await?;
-                mdb::update_assignment_workflow_state_conn(tx, asg_id, asg_state, now).await?;
-                let touched = mdb::sync_content_tags_workflow_state_conn(
-                    tx,
-                    "Assignment",
-                    asg_id,
-                    tag_id,
-                    tag_state,
-                    now,
-                )
-                .await?;
-                extra_touched_mods.extend(touched);
+                effects.apply(tx, course, tag_id, tag_state, plan, now).await?;
                 saved_tags.push(super::course_paces::SavedTag {
                     id: tag_id,
                     deleted: false,
@@ -686,40 +797,22 @@ pub(super) async fn apply_tag_publish_ops(
                 tag_id,
                 tag_state,
                 page,
+                assignment_shard,
             } => {
                 mdb::update_tag_workflow_state(tx, tag_id, tag_state, now).await?;
                 if page.workflow_state != tag_state {
-                    let saved = pdb::update_wiki_page(
+                    super::api_items_writes::apply_wiki_publish(
                         tx,
-                        &UpdateWikiPage {
-                            id: page.id,
-                            title: page.title.as_deref().unwrap_or(""),
-                            url: page.url.as_deref().unwrap_or(""),
-                            body: page.body.as_deref(),
-                            workflow_state: tag_state,
-                            user_id: me_id.or(page.user_id),
-                            editing_roles: page.editing_roles.as_deref(),
-                            revised_at: Some(now),
-                            todo_date: page.todo_date,
-                            publish_at: page.publish_at,
-                            now,
-                        },
-                    )
-                    .await?;
-                    let yaml = encode_wiki_version_yaml(&saved);
-                    pdb::insert_version(tx, saved.id, &yaml, now).await?;
-                    pdb::touch_wiki_and_context(tx, saved.wiki_id, "Course", course.id, now)
-                        .await?;
-                    let touched = mdb::sync_content_tags_workflow_state_conn(
-                        tx,
-                        "WikiPage",
-                        page.id,
+                        course.id,
+                        me_id,
+                        &page,
                         tag_id,
                         tag_state,
+                        assignment_shard,
+                        true,
                         now,
                     )
                     .await?;
-                    extra_touched_mods.extend(touched);
                 }
                 saved_tags.push(super::course_paces::SavedTag {
                     id: tag_id,
@@ -730,50 +823,21 @@ pub(super) async fn apply_tag_publish_ops(
             TagPublishOp::WarnOnly { .. } | TagPublishOp::UnpublishBlocked => {}
         }
     }
-    if !extra_touched_mods.is_empty() {
-        mdb::touch_context_modules_conn(tx, &uniq_i64(extra_touched_mods), now).await?;
-    }
-    Ok(saved_tags)
+    Ok((saved_tags, effects))
 }
 
 pub(super) async fn plan_module_tags_publish(
-    pool: &canvas_db::PgPool,
-    perm: &ModPerm<'_>,
+    call: &Call,
+    perm: &mut ModPerm<'_>,
     course: &CourseRow,
     tags: &[ContentTagRow],
     want_pub: bool,
 ) -> Result<Vec<TagPublishOp>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
     let sched_pub = perm
         .account_feature_enabled(course.root_account_id, "scheduled_page_publication")
         .await?;
     let mut ops = Vec::with_capacity(tags.len());
-    let asg_ids = uniq_i64(
-        tags.iter()
-            .filter(|t| t.content_type_str() == "Assignment")
-            .filter_map(|t| t.content_id),
-    );
-    let asgs = mdb::assignments_basic_meta(pool, &asg_ids).await?;
-    let asg_subs = if !want_pub && !asg_ids.is_empty() {
-        mdb::assignment_ids_with_submissions(pool, &asg_ids).await?
-    } else {
-        Default::default()
-    };
-    let att_ids = uniq_i64(
-        tags.iter()
-            .filter(|t| t.content_type_str() == "Attachment")
-            .filter_map(|t| t.content_id),
-    );
-    let atts = mdb::attachments_meta(pool, &att_ids).await?;
-    let folder_ids = uniq_i64(atts.values().filter_map(|a| a.folder_id));
-    let folders: HashMap<i64, mhdb::FolderStateRow> = if folder_ids.is_empty() {
-        HashMap::new()
-    } else {
-        mhdb::folders_by_ids(pool, &folder_ids)
-            .await?
-            .into_iter()
-            .map(|f| (f.id, f))
-            .collect()
-    };
     let front_page = if !want_pub {
         if let Some(wid) = course.wiki_id {
             mdb::wiki_front_page_url(pool, wid).await?
@@ -788,58 +852,6 @@ pub(super) async fn plan_module_tags_publish(
         let ct = tag.content_type_str();
         let target_state = if want_pub { "active" } else { "unpublished" };
         match ct {
-            "ContextModuleSubHeader" | "ExternalUrl" | "ContextExternalTool" => {
-                if tag.workflow_state != target_state {
-                    ops.push(TagPublishOp::TagOnly {
-                        tag_id: tag.id,
-                        state: target_state,
-                    });
-                }
-            }
-            "Assignment" => {
-                let Some(aid) = tag.content_id else {
-                    continue;
-                };
-                let Some(a) = asgs.get(&aid) else {
-                    continue;
-                };
-                if a.has_sub_assignments
-                    || a.submission_types.as_deref().is_some_and(|s| {
-                        s.contains("online_quiz")
-                            || s.contains("discussion_topic")
-                            || s.contains("wiki_page")
-                    })
-                {
-                    return Err(Fallback("context_modules_api publish complex assignment"));
-                }
-                if want_pub {
-                    if !matches!(a.workflow_state.as_str(), "unpublished" | "published") {
-                        ops.push(TagPublishOp::WarnOnly {
-                            tag_id: tag.id,
-                            title: tag.title.clone().unwrap_or_default(),
-                            reason: "unpublishable",
-                        });
-                    } else if tag.unpublished() || a.workflow_state != "published" {
-                        ops.push(TagPublishOp::Assignment {
-                            tag_id: tag.id,
-                            tag_state: "active",
-                            asg_id: aid,
-                            asg_state: "published",
-                        });
-                    }
-                } else if asg_subs.contains(&aid) {
-                    if tag.active() {
-                        ops.push(TagPublishOp::UnpublishBlocked);
-                    }
-                } else if tag.active() || a.workflow_state == "published" {
-                    ops.push(TagPublishOp::Assignment {
-                        tag_id: tag.id,
-                        tag_state: "unpublished",
-                        asg_id: aid,
-                        asg_state: "unpublished",
-                    });
-                }
-            }
             "WikiPage" => {
                 let Some(wid) = course.wiki_id else {
                     continue;
@@ -850,17 +862,22 @@ pub(super) async fn plan_module_tags_publish(
                 let Some(page) = pdb::find_page_by_id(pool, wid, pid, true).await? else {
                     continue;
                 };
-                if page.assignment_id.is_some() {
-                    return Err(Fallback("context_modules_api publish graded wiki_page"));
-                }
+                let assignment_shard = super::update_item::wiki_assignment_shard(perm, course, &page).await?;
                 if want_pub {
-                    if sched_pub && page.publish_at.is_some() {
-                        return Err(Fallback("context_modules_api publish scheduled wiki_page"));
+                    if sched_pub && page.publish_at.is_some() && tag.unpublished() {
+                        // trigger_publish! leaves the tag unpublished until the scheduled date.
+                        ops.push(TagPublishOp::WarnOnly {
+                            tag_id: tag.id,
+                            title: tag.title.clone().unwrap_or_default(),
+                            reason: "unknown",
+                        });
+                        continue;
                     }
                     if tag.unpublished() || page.workflow_state != "active" {
                         ops.push(TagPublishOp::WikiPage {
                             tag_id: tag.id,
                             tag_state: "active",
+                            assignment_shard,
                             page,
                         });
                     }
@@ -872,34 +889,33 @@ pub(super) async fn plan_module_tags_publish(
                     ops.push(TagPublishOp::WikiPage {
                         tag_id: tag.id,
                         tag_state: "unpublished",
+                        assignment_shard,
                         page,
                     });
                 }
             }
-            "Attachment" if want_pub => {
-                let Some(att_id) = tag.content_id else {
-                    continue;
-                };
-                let Some(att) = atts.get(&att_id) else {
-                    continue;
-                };
-                let folder_hidden = att
-                    .folder_id
-                    .and_then(|fid| folders.get(&fid))
-                    .is_some_and(|f| f.hidden == Some(true));
-                if folder_hidden {
+            _ => match publication::plan(call, course, tag, want_pub, true).await? {
+                Decision::TagOnly if tag.workflow_state != target_state => {
+                    ops.push(TagPublishOp::TagOnly {
+                        tag_id: tag.id,
+                        state: target_state,
+                    });
+                }
+                Decision::Change(plan) => ops.push(TagPublishOp::Asset {
+                    tag_id: tag.id,
+                    tag_state: target_state,
+                    plan,
+                }),
+                Decision::Blocked(reason) if want_pub && tag.unpublished() => {
                     ops.push(TagPublishOp::WarnOnly {
                         tag_id: tag.id,
                         title: tag.title.clone().unwrap_or_default(),
-                        reason: "file_in_hidden_folder",
+                        reason,
                     });
-                } else {
-                    return Err(Fallback("context_modules_api publish attachment"));
                 }
-            }
-            _ => {
-                return Err(Fallback("context_modules_api publish/unpublish other asset"));
-            }
+                Decision::Blocked(_) if !want_pub && tag.active() => ops.push(TagPublishOp::UnpublishBlocked),
+                _ => {}
+            },
         }
     }
     Ok(ops)

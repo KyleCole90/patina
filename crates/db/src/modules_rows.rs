@@ -540,6 +540,20 @@ pub struct AttachmentMeta {
     pub tag_positions: Vec<Option<i32>>,
 }
 
+impl AttachmentMeta {
+    /// Attachment#can_unpublish? only permits a simple published file.
+    pub fn can_unpublish(&self) -> bool {
+        self.locked != Some(true)
+            && self.file_state.as_deref() == Some("available")
+            && self.lock_at.is_none()
+            && self.unlock_at.is_none()
+            && self
+                .visibility_level
+                .as_deref()
+                .is_none_or(|v| v.is_empty() || v == "inherit")
+    }
+}
+
 #[derive(Clone, Debug, FromRow)]
 pub struct QuizMeta {
     pub id: i64,
@@ -976,21 +990,6 @@ pub async fn visible_module_ids_for_students(
 
 /// Checks if a course has any active `assignment_overrides` on modules, assignments,
 /// wiki pages, quizzes, or discussions (fast-path check for DA filtering).
-/// Whether any of `user_ids` has the student enrollment the
-/// `visible_*_ids_for_students` queries see: without one, nothing is visible.
-pub async fn any_visibility_student(pool: &PgPool, course_id: i64, user_ids: &[i64]) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.enrollments e
-                        WHERE e.course_id = $1 AND e.user_id = ANY($2)
-                          AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
-                          AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive'))",
-    )
-    .bind(course_id)
-    .bind(user_ids)
-    .fetch_one(pool)
-    .await
-}
-
 pub async fn course_has_selective_release_overrides(
     pool: &PgPool,
     course_id: i64,
@@ -4212,13 +4211,42 @@ pub async fn module_tag_positions(pool: &PgPool, module_id: i64) -> Result<Vec<i
     .await
 }
 
+/// `ContextModule#batch_load_unpublished_topic_ids` after the module state change.
+pub async fn unpublished_topic_ids(pool: &PgPool, topic_ids: &[i64]) -> Result<HashSet<i64>, sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT t.content_id FROM public.content_tags t
+         LEFT JOIN public.context_modules m ON t.context_module_id = m.id
+         WHERE t.content_type = 'DiscussionTopic' AND t.content_id = ANY($1)
+           AND (t.workflow_state = 'unpublished' OR
+                (t.workflow_state <> 'deleted' AND m.workflow_state = 'unpublished'))",
+    )
+    .bind(topic_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// `Lti::MessageHandler.for_context` after resolving the active tool proxies.
+pub async fn module_message_handler(pool: &PgPool, id: i64, proxy_ids: &[i64]) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT mh.id FROM public.lti_message_handlers mh
+         JOIN public.lti_resource_handlers rh ON rh.id = mh.resource_handler_id
+         WHERE mh.id = $1 AND rh.tool_proxy_id = ANY($2)",
+    )
+    .bind(id)
+    .bind(proxy_ids)
+    .fetch_optional(pool)
+    .await
+}
+
 /// New module item row, as `ContextModule#add_item` saves it.
 pub struct NewModuleTag<'a> {
     pub course_id: i64,
     pub root_account_id: i64,
     pub module_id: i64,
-    pub content_id: i64,
-    pub content_type: &'a str,
+    pub content_id: Option<i64>,
+    pub content_type: Option<&'a str>,
+    pub resource_link_id: Option<i64>,
     pub title: &'a str,
     pub url: Option<&'a str>,
     pub new_tab: Option<bool>,
@@ -4232,28 +4260,8 @@ pub async fn insert_module_tag(
     t: &NewModuleTag<'_>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "INSERT INTO public.content_tags \
-           (content_id, content_type, context_id, context_type, title, url, created_at, updated_at, \
-            comments, tag_type, context_module_id, position, indent, context_code, workflow_state, \
-            new_tab, root_account_id) \
-         VALUES ($1, $2, $3, 'Course', $4, $5, $6, $6, '', 'context_module', $7, $8, $9, \
-                 'course_' || $3::text, $10, $11, $12) RETURNING id",
-    )
-    .bind(t.content_id)
-    .bind(t.content_type)
-    .bind(t.course_id)
-    .bind(t.title)
-    .bind(t.url)
-    .bind(now)
-    .bind(t.module_id)
-    .bind(t.position)
-    .bind(t.indent)
-    .bind(t.workflow_state)
-    .bind(t.new_tab)
-    .bind(t.root_account_id)
-    .fetch_one(pool)
-    .await
+    let mut conn = pool.acquire().await?;
+    insert_module_tag_conn(&mut conn, t, now).await
 }
 
 /// Raw `users.preferences` YAML.
@@ -4439,6 +4447,7 @@ pub struct AssetForRename {
     pub is_announcement: bool,
     pub wiki_id: Option<i64>,
     pub quiz_type: Option<String>,
+    pub could_be_locked: Option<bool>,
 }
 
 /// Loads the asset backing a module item when it belongs to `course_id` (`asset_context_matches?`).
@@ -4450,7 +4459,7 @@ pub async fn load_asset_for_rename(
 ) -> Result<Option<AssetForRename>, sqlx::Error> {
     let sql = match content_type {
         "Assignment" => {
-            "SELECT id, title, NULL::bigint AS assignment_id, submission_types, \
+            "SELECT id, title, could_be_locked, NULL::bigint AS assignment_id, submission_types, \
                     COALESCE(has_sub_assignments, FALSE) AS has_sub_assignments, \
                     NULL::bigint AS group_category_id, NULL::bigint AS root_topic_id, \
                     FALSE AS is_announcement, NULL::bigint AS wiki_id, NULL::text AS quiz_type \
@@ -4458,7 +4467,7 @@ pub async fn load_asset_for_rename(
              WHERE context_type = 'Course' AND context_id = $1 AND id = $2 LIMIT 1"
         }
         "Quizzes::Quiz" => {
-            "SELECT id, title, assignment_id, NULL::text AS submission_types, \
+            "SELECT id, title, could_be_locked, assignment_id, NULL::text AS submission_types, \
                     FALSE AS has_sub_assignments, NULL::bigint AS group_category_id, \
                     NULL::bigint AS root_topic_id, FALSE AS is_announcement, \
                     NULL::bigint AS wiki_id, quiz_type \
@@ -4466,7 +4475,7 @@ pub async fn load_asset_for_rename(
              WHERE context_type = 'Course' AND context_id = $1 AND id = $2 LIMIT 1"
         }
         "DiscussionTopic" => {
-            "SELECT id, title, assignment_id, NULL::text AS submission_types, \
+            "SELECT id, title, could_be_locked, assignment_id, NULL::text AS submission_types, \
                     FALSE AS has_sub_assignments, group_category_id, root_topic_id, \
                     COALESCE(type = 'Announcement', FALSE) AS is_announcement, NULL::bigint AS wiki_id, \
                     NULL::text AS quiz_type \
@@ -4474,7 +4483,7 @@ pub async fn load_asset_for_rename(
              WHERE context_type = 'Course' AND context_id = $1 AND id = $2 LIMIT 1"
         }
         "WikiPage" => {
-            "SELECT id, title, assignment_id, NULL::text AS submission_types, \
+            "SELECT id, title, could_be_locked, assignment_id, NULL::text AS submission_types, \
                     FALSE AS has_sub_assignments, NULL::bigint AS group_category_id, \
                     NULL::bigint AS root_topic_id, FALSE AS is_announcement, \
                     wiki_id, NULL::text AS quiz_type \
@@ -4494,31 +4503,71 @@ pub async fn update_assignment_title(
     pool: &PgPool,
     id: i64,
     title: &str,
+    loaded_lock: Option<Option<bool>>,
     now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.assignments SET title = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
-        .bind(title)
-        .bind(now)
-        .execute(pool)
-        .await
-        .map(drop)
+) -> Result<(), crate::assignment_versions::VersionError> {
+    use crate::assignment_versions as av;
+    let mut tx = pool.begin().await?;
+    let row: Option<Option<i64>> = sqlx::query_scalar(
+        "UPDATE public.assignments SET title = $2, updated_at = $3
+         WHERE id = $1 AND title IS DISTINCT FROM $2 RETURNING assignment_group_id",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(group) = row {
+        let mut attrs = av::load_row_attrs(&mut tx, "assignments", id).await?;
+        // ContentTag saves with update_all after it loaded the assignment.
+        // Its in-memory copy still has the previous value when versioned.
+        if let Some(value) = loaded_lock {
+            use canvas_core::yaml::Value;
+            attrs.set("could_be_locked", value.map_or(Value::Nil, Value::Bool));
+        }
+        av::insert_version(&mut tx, id, &attrs.version_yaml(&["title"]), now).await?;
+        if let Some(group) = group {
+            sqlx::query("UPDATE public.assignment_groups SET updated_at = $2 WHERE id = $1")
+                .bind(group)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn update_quiz_title(
     pool: &PgPool,
     id: i64,
     title: &str,
+    from_assignment: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let before = crate::quiz_versions::snapshot(pool, id).await?;
-    sqlx::query("UPDATE public.quizzes SET title = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query("UPDATE public.quizzes SET title = $2, updated_at = $3, last_assignment_id = COALESCE(assignment_id, last_assignment_id) WHERE id = $1")
         .bind(id)
         .bind(title)
         .bind(now)
         .execute(pool)
         .await?;
-    crate::quiz_versions::after_save(pool, Some(&before), id, now).await?;
+    let leading: &[&str] = if from_assignment {
+        &[
+            "assignment_id",
+            "title",
+            "description",
+            "due_at",
+            "unlock_at",
+            "lock_at",
+            "points_possible",
+            "assignment_group_id",
+            "workflow_state",
+        ]
+    } else {
+        &[]
+    };
+    crate::quiz_versions::after_save_leading(pool, Some(&before), id, now, leading).await?;
     Ok(())
 }
 
@@ -4551,7 +4600,10 @@ pub async fn sync_content_tags_title(
 ) -> Result<Vec<i64>, sqlx::Error> {
     let ids: Vec<Option<i64>> = sqlx::query_scalar(
         "UPDATE public.content_tags \
-         SET title = $3, updated_at = $4 \
+         SET title = $3, updated_at = $4, \
+             workflow_state = CASE WHEN content_type = 'Assignment' THEN COALESCE( \
+                 (SELECT CASE a.workflow_state WHEN 'published' THEN 'active' WHEN 'unpublished' THEN 'unpublished' END \
+                    FROM public.assignments a WHERE a.id = $2), workflow_state) ELSE workflow_state END \
          WHERE content_type = $1 AND content_id = $2 \
            AND workflow_state <> 'deleted' \
            AND COALESCE(tag_type, '') <> 'learning_outcome_association' \
@@ -4647,9 +4699,9 @@ pub async fn insert_module_tag_conn(
         "INSERT INTO public.content_tags \
            (content_id, content_type, context_id, context_type, title, url, created_at, updated_at, \
             comments, tag_type, context_module_id, position, indent, context_code, workflow_state, \
-            new_tab, root_account_id) \
+            new_tab, root_account_id, associated_asset_id, associated_asset_type) \
          VALUES ($1, $2, $3, 'Course', $4, $5, $6, $6, '', 'context_module', $7, $8, $9, \
-                 'course_' || $3::text, $10, $11, $12) RETURNING id",
+                 'course_' || $3::text, $10, $11, $12, $13, CASE WHEN $13::bigint IS NULL THEN NULL ELSE 'Lti::ResourceLink' END) RETURNING id",
     )
     .bind(t.content_id)
     .bind(t.content_type)
@@ -4663,6 +4715,7 @@ pub async fn insert_module_tag_conn(
     .bind(t.workflow_state)
     .bind(t.new_tab)
     .bind(t.root_account_id)
+    .bind(t.resource_link_id)
     .fetch_one(conn)
     .await
 }
@@ -4874,21 +4927,201 @@ pub async fn update_content_tag_full(
     .map(drop)
 }
 
+/// `Submittable#sync_assignment` after saving a conditional release page.
+pub async fn sync_wiki_assignment(
+    conn: &mut PgConnection,
+    course_id: i64,
+    assignment_id: i64,
+    title: Option<&str>,
+    published: bool,
+    publishing: bool,
+    now: NaiveDateTime,
+) -> Result<bool, crate::assignment_versions::VersionError> {
+    use crate::assignment_versions as av;
+    use sqlx::Connection;
+
+    let mut tx = conn.begin().await?;
+    let state_changed: Option<bool> = sqlx::query_scalar(
+        "WITH old AS (SELECT id, workflow_state FROM public.assignments
+          WHERE id = $1 AND context_type = 'Course' AND context_id = $2 FOR UPDATE)
+         UPDATE public.assignments a SET title = $3, workflow_state = $4, submission_types = 'wiki_page', updated_at = $5
+         FROM old WHERE a.id = old.id
+           AND (a.title, a.workflow_state, a.submission_types) IS DISTINCT FROM ($3, $4, 'wiki_page')
+         RETURNING old.workflow_state IS DISTINCT FROM $4",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .bind(title)
+    .bind(if published { "published" } else { "unpublished" })
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if state_changed.is_some() {
+        let attrs = av::load_row_attrs(&mut tx, "assignments", assignment_id).await?;
+        let mut leading = vec![
+            "title",
+            "submission_types",
+            "workflow_state",
+            "points_possible",
+            "final_grader_id",
+            "grader_count",
+            "grader_names_visible_to_final_grader",
+            "grader_comments_visible_to_graders",
+            "graders_anonymous_to_graders",
+            "grading_type",
+        ];
+        if !publishing {
+            leading.extend([
+                "group_category_id",
+                "turnitin_enabled",
+                "vericite_enabled",
+                "anonymous_grading",
+                "moderated_grading",
+                "lti_context_id",
+                "peer_review_count",
+                "peer_reviews",
+                "context_type",
+            ]);
+        }
+        let yaml = attrs.version_yaml(&leading);
+        av::insert_version(&mut tx, assignment_id, &yaml, now).await?;
+    }
+    tx.commit().await?;
+    Ok(state_changed.unwrap_or(false))
+}
+
+/// Publish the assignment and its checkpoints, keeping each save and
+/// its simply_versioned snapshot on the caller's transaction.
 pub async fn update_assignment_workflow_state_conn(
     conn: &mut PgConnection,
+    course_id: i64,
     assignment_id: i64,
     workflow_state: &str,
     now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE public.assignments SET workflow_state = $2, updated_at = $3 WHERE id = $1",
+) -> Result<bool, crate::assignment_versions::VersionError> {
+    use crate::assignment_versions as av;
+    use sqlx::Connection;
+    let mut tx = conn.begin().await?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "UPDATE public.assignments SET workflow_state = $2, updated_at = $3
+          WHERE (id = $1 OR parent_assignment_id = $1) AND workflow_state <> $2
+            AND context_type = 'Course' AND context_id = $4 AND workflow_state <> 'deleted'
+          RETURNING id",
     )
     .bind(assignment_id)
     .bind(workflow_state)
     .bind(now)
+    .bind(course_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for &id in &ids {
+        let attrs = av::load_row_attrs(&mut tx, "assignments", id).await?;
+        let yaml = attrs.version_yaml(&["workflow_state", "context_type", "title", "points_possible"]);
+        av::insert_version(&mut tx, id, &yaml, now).await?;
+    }
+    if !ids.is_empty() {
+        sqlx::query(
+            "UPDATE public.assignment_groups SET updated_at = $2 WHERE id IN
+                     (SELECT assignment_group_id FROM public.assignments WHERE id = ANY($1))",
+        )
+        .bind(&ids)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(!ids.is_empty())
+}
+
+/// Attachment#publish! or the bulk trigger's explicit lock. Saving a
+/// text attachment without an encoding also schedules infer_encoding.
+pub async fn publish_attachment(
+    conn: &mut PgConnection,
+    id: i64,
+    course_id: i64,
+    publish: bool,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let infer: Option<bool> = sqlx::query_scalar(
+        "UPDATE public.attachments SET locked = $2, updated_at = $3
+          WHERE id = $1 AND context_type = 'Course' AND context_id = $4
+          RETURNING encoding IS NULL AND COALESCE(content_type LIKE '%text%', false)",
+    )
+    .bind(id)
+    .bind(!publish)
+    .bind(now)
+    .bind(course_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(infer.unwrap_or(false))
+}
+
+pub async fn publish_topic(
+    conn: &mut PgConnection,
+    id: i64,
+    course_id: i64,
+    publish: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.discussion_topics
+            SET workflow_state = CASE WHEN NOT $2 THEN 'unpublished'
+                                      WHEN delayed_post_at > $3 THEN 'post_delayed' ELSE 'active' END,
+                last_reply_at = CASE WHEN $2 THEN $3 ELSE last_reply_at END,
+                posted_at = CASE WHEN $2 THEN $3 ELSE posted_at END, updated_at = $3
+          WHERE id = $1 AND context_type = 'Course' AND context_id = $4",
+    )
+    .bind(id)
+    .bind(publish)
+    .bind(now)
+    .bind(course_id)
     .execute(conn)
-    .await
-    .map(drop)
+    .await?;
+    Ok(())
+}
+
+pub async fn publish_classic_quiz(
+    conn: &mut PgConnection,
+    id: i64,
+    course_id: i64,
+    data: Option<(String, Option<f64>, i32)>,
+    now: NaiveDateTime,
+) -> Result<(), crate::assignment_versions::VersionError> {
+    use crate::assignment_versions as av;
+    use sqlx::Connection;
+    let mut tx = conn.begin().await?;
+    if let Some((yaml, points, count)) = data {
+        sqlx::query(
+            "UPDATE public.quizzes SET workflow_state = 'available', published_at = $2,
+                    updated_at = $2, quiz_data = $3, points_possible = $4, question_count = $5,
+                    unpublished_question_count = $5, last_assignment_id = COALESCE(assignment_id, last_assignment_id)
+              WHERE id = $1 AND context_type = 'Course' AND context_id = $6",
+        )
+        .bind(id)
+        .bind(now)
+        .bind(yaml)
+        .bind(points)
+        .bind(count)
+        .bind(course_id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE public.quizzes SET workflow_state = 'unpublished', updated_at = $2,
+                    last_assignment_id = COALESCE(assignment_id, last_assignment_id)
+              WHERE id = $1 AND context_type = 'Course' AND context_id = $3",
+        )
+        .bind(id)
+        .bind(now)
+        .bind(course_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let attrs = av::load_row_attrs(&mut tx, "quizzes", id).await?;
+    let yaml = attrs.version_yaml(&["workflow_state"]);
+    av::insert_typed_version(&mut tx, "Quizzes::Quiz", id, &yaml, i32::MAX, now).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn sync_content_tags_workflow_state_conn(
@@ -6855,31 +7088,147 @@ pub struct PlainCheckpoint {
     pub lock_at: Option<NaiveDateTime>,
 }
 
-/// A checkpointed parent's `sub_assignments`, or `None` when the parent or a
-/// child carries what the copy doesn't model (overrides, a peer review sub, an
-/// estimated duration, other children).
-pub async fn plain_checkpoints(pool: &PgPool, parent_id: i64) -> Result<Option<Vec<PlainCheckpoint>>, sqlx::Error> {
-    let blocked: bool = sqlx::query_scalar(
-        "SELECT NOT COALESCE((SELECT has_sub_assignments FROM public.assignments WHERE id = $1), false)
-           OR EXISTS (SELECT 1 FROM public.assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted'
-                      AND (type <> 'SubAssignment' OR sub_assignment_tag NOT IN ('reply_to_topic', 'reply_to_entry')))
-           OR EXISTS (SELECT 1 FROM public.assignment_overrides WHERE workflow_state = 'active' AND assignment_id IN
-                      (SELECT id FROM public.assignments WHERE id = $1 OR parent_assignment_id = $1))
-           OR EXISTS (SELECT 1 FROM public.estimated_durations WHERE assignment_id IN
-                      (SELECT id FROM public.assignments WHERE id = $1 OR parent_assignment_id = $1))",
+/// AbstractAssignment#duplicate passes only the active SubAssignment
+/// rows' everyone dates to the discussion checkpoint creator. Neither
+/// overrides nor child estimated durations are part of that input.
+pub async fn discussion_checkpoints_to_copy(
+    pool: &PgPool,
+    parent_id: i64,
+) -> Result<Option<Vec<PlainCheckpoint>>, sqlx::Error> {
+    let parent: bool = sqlx::query_scalar(
+        "SELECT COALESCE(has_sub_assignments, false) FROM public.assignments WHERE id = $1",
     )
     .bind(parent_id)
     .fetch_one(pool)
     .await?;
-    if blocked {
+    if !parent {
         return Ok(None);
     }
     let rows = sqlx::query_as(
         "SELECT id, sub_assignment_tag AS tag, points_possible, due_at, unlock_at, lock_at FROM public.assignments
-         WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+         WHERE parent_assignment_id = $1 AND type = 'SubAssignment' AND workflow_state <> 'deleted'",
     )
     .bind(parent_id)
     .fetch_all(pool)
     .await?;
     Ok(Some(rows))
+}
+
+/// Local module items of affected assignments, including their quiz, page
+/// and discussion tags. The response preserves assignment and item order.
+pub async fn cr_affected_tags(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+) -> Result<Vec<(i64, i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, m.id, t.id
+           FROM public.content_tags t
+           JOIN public.context_modules m ON m.id = t.context_module_id
+           LEFT JOIN public.discussion_topics d ON t.content_type = 'DiscussionTopic' AND d.id = t.content_id
+           LEFT JOIN public.quizzes q ON t.content_type IN ('Quizzes::Quiz','Quiz') AND q.id = t.content_id
+           LEFT JOIN public.wiki_pages w ON t.content_type = 'WikiPage' AND w.id = t.content_id
+           JOIN public.assignments a ON a.id = CASE WHEN t.content_type = 'Assignment' THEN t.content_id
+               ELSE COALESCE(d.assignment_id, q.assignment_id, w.assignment_id) END
+          WHERE m.context_type = 'Course' AND m.context_id = $1 AND m.workflow_state = 'active'
+            AND a.id = ANY($2) AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+          ORDER BY m.position, t.position, t.id",
+    )
+    .bind(course_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// ContextModuleProgression#mark_as_outdated! uses update_all, including
+/// when current is already false. Reload the optimistic lock for evaluate.
+pub async fn cr_mark_outdated(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.context_module_progressions SET current = FALSE, lock_version = COALESCE(lock_version, 0) + 1 WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// ConditionalRelease::AssignmentSetAction.create_from_sets: repeating the
+/// same choice touches the matching action instead of inserting a duplicate.
+pub async fn cr_record_selection(
+    pool: &PgPool,
+    student: i64,
+    chosen: i64,
+    previous: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for &set in std::iter::once(&chosen).chain(previous) {
+        let action = if set == chosen { "assign" } else { "unassign" };
+        sqlx::query(
+            "WITH touched AS (
+               UPDATE public.conditional_release_assignment_set_actions SET updated_at = $4
+                WHERE assignment_set_id = $1 AND actor_id = $2 AND student_id = $2
+                  AND action = $3 AND source = 'select_assignment_set' AND deleted_at IS NULL RETURNING id
+             ) INSERT INTO public.conditional_release_assignment_set_actions
+                   (assignment_set_id, actor_id, student_id, action, source, root_account_id, created_at, updated_at)
+               SELECT id, $2, $2, $3, 'select_assignment_set', root_account_id, $4, $4
+                 FROM public.conditional_release_assignment_sets
+                WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM touched)",
+        )
+        .bind(set)
+        .bind(student)
+        .bind(action)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
+/// ContextModule#duplicate_content_tag_base_model. Copy the fields Rails
+/// whitelists, including NULL content ids and outcome alignment metadata.
+/// Files and tools keep their reference. A deep copy supplies its new id
+/// and title instead.
+pub async fn duplicate_module_tag(
+    pool: &PgPool,
+    source_id: i64,
+    module_id: i64,
+    copy: Option<(i64, &str)>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO content_tags
+           (content_id, content_type, context_id, context_type, url, new_tab, title, tag_type,
+            position, indent, learning_outcome_id, context_code, mastery_score, workflow_state,
+            comments, context_module_id, root_account_id, created_at, updated_at)
+         SELECT COALESCE($3, content_id), content_type, context_id, context_type, url, new_tab,
+                COALESCE($4, title), tag_type, position, indent, learning_outcome_id, context_code,
+                mastery_score, 'unpublished', '', $2, root_account_id, $5, $5
+         FROM content_tags WHERE id = $1 RETURNING id",
+    )
+    .bind(source_id)
+    .bind(module_id)
+    .bind(copy.map(|c| c.0))
+    .bind(copy.map(|c| c.1))
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// ContentTag#duplicate_able? for the Assignment content type.
+pub async fn assignment_can_duplicate(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM assignments a WHERE a.id = $1
+             AND 'online_quiz' <> ALL(string_to_array(COALESCE(a.submission_types, ''), ','))
+             AND NOT ('external_tool' = ANY(string_to_array(a.submission_types, ',')) AND EXISTS (
+                SELECT 1 FROM content_tags t
+                LEFT JOIN context_external_tools et ON et.id = t.content_id
+                WHERE t.context_type = 'Assignment' AND t.context_id = a.id
+                  AND t.content_type = 'ContextExternalTool' AND t.workflow_state <> 'deleted'
+                  AND et.tool_id IS DISTINCT FROM 'Quizzes 2'
+             ))
+        )",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
 }

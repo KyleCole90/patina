@@ -339,34 +339,27 @@ fn json_yaml(text: &str) -> Option<Yaml> {
 /// Load an assignment's attributes for its version yaml, with its
 /// `attachment_associations` (`versioned_associations`). Falls back on
 /// `settings` values that aren't plain JSON shapes.
-pub async fn load_attrs<'e, E>(exec: E, assignment_id: i64) -> Result<AssignmentAttrs, VersionError>
-where
-    E: sqlx::Executor<'e, Database = Postgres> + Copy,
-{
-    load_row_attrs(exec, "assignments", assignment_id).await
+pub async fn load_attrs(pool: &PgPool, assignment_id: i64) -> Result<AssignmentAttrs, VersionError> {
+    load_row_attrs(&mut *pool.acquire().await?, "assignments", assignment_id).await
 }
 
 /// [`load_attrs`] for an `assignment_overrides` row.
-pub async fn load_override_attrs<'e, E>(exec: E, override_id: i64) -> Result<RowAttrs, VersionError>
-where
-    E: sqlx::Executor<'e, Database = Postgres> + Copy,
-{
-    load_row_attrs(exec, "assignment_overrides", override_id).await
+pub async fn load_override_attrs(pool: &PgPool, override_id: i64) -> Result<RowAttrs, VersionError> {
+    load_row_attrs(&mut *pool.acquire().await?, "assignment_overrides", override_id).await
 }
 
 /// Any table's row as Ruby would load it, for a `simply_versioned` model
 /// whose columns are all plain types.
-pub async fn load_table_attrs<'e, E>(exec: E, table: &'static str, id: i64) -> Result<RowAttrs, VersionError>
-where
-    E: sqlx::Executor<'e, Database = Postgres> + Copy,
-{
-    load_row_attrs(exec, table, id).await
+pub async fn load_table_attrs(pool: &PgPool, table: &'static str, id: i64) -> Result<RowAttrs, VersionError> {
+    load_row_attrs(&mut *pool.acquire().await?, table, id).await
 }
 
-async fn load_row_attrs<'e, E>(exec: E, table: &'static str, id: i64) -> Result<RowAttrs, VersionError>
-where
-    E: sqlx::Executor<'e, Database = Postgres> + Copy,
-{
+/// Read the values being versioned on the connection that saved them.
+pub(crate) async fn load_row_attrs(
+    conn: &mut sqlx::PgConnection,
+    table: &'static str,
+    id: i64,
+) -> Result<RowAttrs, VersionError> {
     let assignment_id = id;
     let is_assignment = table == "assignments";
     let context_type = attachment_context(table).unwrap_or("");
@@ -375,7 +368,7 @@ where
          WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position",
     )
     .bind(table)
-    .fetch_all(exec)
+    .fetch_all(&mut *conn)
     .await?;
     if cols.is_empty() {
         return Err(VersionError::Unsupported("assignment version columns"));
@@ -388,7 +381,7 @@ where
     ))
     .bind(assignment_id)
     .bind(context_type)
-    .fetch_optional(exec)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some((values, has_associations)) = row else {
         return Err(VersionError::Unsupported("assignment version row"));
@@ -413,8 +406,8 @@ where
                 json_yaml(s).ok_or(bad("assignment version settings"))?
             }
             ("settings", _, _) if is_assignment => return Err(bad("assignment version settings")),
-            // `RubricAssessment` `serialize :data`
-            ("data", _, Some(s)) if table == "rubric_assessments" => {
+            // Rubric and RubricAssessment serialize :data
+            ("data", _, Some(s)) if matches!(table, "rubrics" | "rubric_assessments") => {
                 yaml::decode(s).map_err(|_| bad("rubric assessment version data"))?
             }
             (_, "timestamp", Some(s)) => NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
@@ -443,7 +436,7 @@ where
     let associations = match context_type {
         "" => None,
         _ if !has_associations => Some(vec![]),
-        _ => Some(attachment_association_rows(exec, context_type, assignment_id).await?),
+        _ => Some(attachment_association_rows(conn, context_type, assignment_id).await?),
     };
     Ok(RowAttrs { id: assignment_id, table, attrs, raw, associations, same_time: None, zone: None, virtuals: Vec::new() })
 }

@@ -23,6 +23,7 @@ use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 
 use super::html_views::datetime_string_in;
+use super::mastery_paths::Placeholder;
 use super::{ModPerm, da_filter_user_ids};
 use crate::api::Fallback;
 
@@ -75,6 +76,7 @@ fn format_criterion_num(v: f64) -> String {
 
 /// Preloaded metadata for rendering module items (`_module_item_next`, `_context_module_next`, `items_html`).
 pub(super) struct FragmentData {
+    mastery_paths: HashMap<i64, Placeholder>,
     pub assignments: HashMap<i64, AssignmentBasicMeta>,
     pub quizzes: HashMap<i64, QuizMeta>,
     pub discussions: HashMap<i64, DiscussionMeta>,
@@ -391,7 +393,16 @@ pub(super) async fn load_fragment_data(
         })
         .await?;
 
+    let mastery_paths = if let Some(user) = me
+        && !assignments.is_empty()
+        && super::course_conditional_release_enabled(perm, course).await?
+    {
+        super::mastery_paths::placeholders(pool, course.id, user, is_student).await?
+    } else {
+        HashMap::new()
+    };
     Ok(FragmentData {
+        mastery_paths,
         assignments,
         quizzes,
         discussions,
@@ -667,19 +678,7 @@ pub(super) fn item_unpublishable(tag: Option<&ContentTagRow>, data: &FragmentDat
             true
         }
         "Attachment" => {
-            if let Some(a) = data.attachments.get(&cid) {
-                if a.locked == Some(true) {
-                    return false;
-                }
-                let has_complex = a.file_state.as_deref() != Some("available")
-                    || a.lock_at.is_some()
-                    || a.unlock_at.is_some()
-                    || a.visibility_level
-                        .as_deref()
-                        .is_some_and(|v| !v.is_empty() && v != "inherit");
-                return !has_complex;
-            }
-            true
+            data.attachments.get(&cid).is_none_or(|a| a.can_unpublish())
         }
         _ => true,
     }
@@ -710,7 +709,7 @@ pub(super) fn item_cyoe_able(tag: &ContentTagRow, data: &FragmentData) -> bool {
         "Assignment" => tag
             .content_id
             .and_then(|id| data.assignments.get(&id))
-            .is_some_and(|a| a.submission_types.as_deref() != Some("not_graded")),
+            .is_some_and(|a| !matches!(a.submission_types.as_deref(), Some("not_graded" | "wiki_page"))),
         "Quizzes::Quiz" | "Quiz" => tag
             .content_id
             .and_then(|id| data.quizzes.get(&id))
@@ -1294,6 +1293,10 @@ pub(super) fn render_module_item_next(
 ) -> Result<(), Fallback> {
     let data = fc.data;
     let abs_ctx_url = fc.abs_ctx_url;
+    let path = item
+        .and_then(|t| item_assignment(t, data))
+        .and_then(|a| data.mastery_paths.get(&a.id))
+        .copied();
     let criterion = item.and_then(|t| completion_criteria.iter().find(|c| c.id == t.id));
     let is_published = item.is_some_and(|t| t.workflow_state == "active");
     let pub_status = if is_published { "published" } else { "unpublished" };
@@ -1437,9 +1440,13 @@ pub(super) fn render_module_item_next(
                 t.id
             );
         } else if !is_sub_header {
+            let lock_desc = match path {
+                Some(Placeholder::Locked) => format!(" aria-describedby=\"module-item-locked-{}\"", t.id),
+                _ => String::new(),
+            };
             let _ = write!(
                 out,
-                "<a title=\"{title_esc}\" class=\"ig-title title item_link\" href=\"{abs_ctx_url}/modules/items/{}\" aria-describedby=\"module-item-{}-details\">{title_esc}</a>\n",
+                "<a title=\"{title_esc}\" class=\"ig-title title item_link\" href=\"{abs_ctx_url}/modules/items/{}\" aria-describedby=\"module-item-{}-details\"{lock_desc}>{title_esc}</a>\n",
                 t.id, t.id
             );
             if !title_raw.is_empty() && item_restrictions {
@@ -1983,7 +1990,65 @@ pub(super) fn render_module_item_next(
         }
     }
 
+    if fc.is_student
+        && let (Some(tag), Some(path)) = (item, path)
+    {
+        render_conditional_item(out, fc, tag, path);
+    }
     Ok(())
+}
+
+/// `_module_item_conditional_next.html.erb`, after the item and its peer reviews.
+fn render_conditional_item(out: &mut String, fc: &FragmentCtx<'_>, tag: &ContentTagRow, path: Placeholder) {
+    let id = tag.id;
+    let indent = tag.indent.unwrap_or(0);
+    let (label, icon, kind) = match path {
+        Placeholder::Locked => ("Locked Content", "lock", "Locked"),
+        Placeholder::Choice(_) => ("Content Choice", "unlock", "Choice"),
+        Placeholder::Processing => ("Mastery path processing", "lock", "Locked"),
+    };
+    let _ = write!(
+        out,
+        r#"<li id="context_module_item_{id}" class="context_module_item context_module_item_conditional_info indent_{indent}">
+<div class="ig-row mastery_path_row">
+<span class="type_icon" title="{label}"><span class="ig-type-icon">
+<i class="icon-{icon}" aria-label="Item type: {kind}"></i>
+</span></span>
+<div class="ig-info"><div class="module-item-title">
+"#
+    );
+    if let Placeholder::Choice(count) = path {
+        let url = fc.abs_ctx_url;
+        let plural = if count == 1 { "" } else { "s" };
+        let _ = write!(
+            out,
+            r#"<span class="item_name">
+<a href="{url}/modules/items/{id}/choose" title="Choose Assignment Group" class="ig-title">Choose Assignment Group</a>
+</span>
+<span class='conditional_options_count'>{count} Option{plural}</span>
+"#
+        );
+    } else {
+        // Rails uses the underlying content title even if the tag has been renamed.
+        let data = fc.data;
+        let title = tag.content_id.and_then(|cid| match tag.content_type_str() {
+            "Quizzes::Quiz" | "Quiz" => data.quizzes.get(&cid)?.title.as_deref(),
+            "DiscussionTopic" => data.discussions.get(&cid)?.title.as_deref(),
+            "WikiPage" => data.wiki_pages.get(&cid)?.title.as_deref(),
+            _ => data.assignments.get(&cid)?.title.as_deref(),
+        });
+        let title = html_escape(title.unwrap_or(""));
+        let message = if matches!(path, Placeholder::Locked) {
+            format!("Locked until &quot;{title}&quot; is graded")
+        } else {
+            format!("Locked until mastery path is processed for &quot;{title}&quot;")
+        };
+        let _ = writeln!(
+            out,
+            r#"<span class="item_name" id="module-item-locked-{id}"><em class="ig-title">{message}</em></span>"#
+        );
+    }
+    out.push_str("</div></div>\n</div>\n</li>\n");
 }
 
 fn render_item_menu_tools(

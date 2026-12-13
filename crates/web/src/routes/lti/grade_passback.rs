@@ -703,6 +703,7 @@ async fn replace_result(
 pub(super) fn grade_err(e: sg::GradeError) -> Fallback {
     match e {
         sg::GradeError::Fallback(why) => Fallback(why),
+        sg::GradeError::NilMethod(method) => Fallback::nil_method(method),
         sg::GradeError::Db(e) => Fallback::from(e),
         sg::GradeError::NotFound => Fallback::NOT_FOUND,
         sg::GradeError::BadRequest(msg) | sg::GradeError::Forbidden(msg) => Fallback::raised("Assignment::GradeError", msg),

@@ -22,6 +22,136 @@ pub fn validate_url(raw: &str) -> Checked {
     check(raw, true)
 }
 
+/// The second parse in CanvasHttp.validate_url, when URI.parse raises
+/// "URI must be ascii only". Addressable normalizes each decoded component
+/// independently. In particular the host is never percent-encoded.
+pub async fn validate_url_with_encoding(
+    pool: &canvas_db::PgPool,
+    raw: &str,
+) -> Result<Option<String>, canvas_db::Error> {
+    let raw = ruby_strip(raw);
+    let encoded;
+    let value = if raw.is_ascii() {
+        raw
+    } else {
+        let Some(url) = normalized_encode(pool, raw).await? else {
+            return Ok(None);
+        };
+        encoded = url;
+        encoded.strip_suffix('/').unwrap_or(&encoded)
+    };
+    Ok(match validate_url(value) {
+        Checked::Valid(v) => Some(v),
+        _ => None,
+    })
+}
+
+fn unescape_component(raw: &str) -> Vec<u8> {
+    let mut bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    while let Some((&byte, rest)) = bytes.split_first() {
+        if byte == b'%'
+            && rest.len() >= 2
+            && let (Some(hi), Some(lo)) = ((rest[0] as char).to_digit(16), (rest[1] as char).to_digit(16))
+        {
+            out.push((hi * 16 + lo) as u8);
+            bytes = &rest[2..];
+            continue;
+        }
+        out.push(byte);
+        bytes = rest;
+    }
+    out
+}
+
+async fn encode_component(
+    pool: &canvas_db::PgPool,
+    out: &mut String,
+    raw: &str,
+    allowed: impl Fn(u8) -> bool,
+) -> Result<(), canvas_db::Error> {
+    use std::fmt::Write;
+    let mut bytes = unescape_component(raw);
+    // Addressable leaves malformed UTF-8 bytes untouched. NUL can't be
+    // passed to a PostgreSQL text parameter and breaks normalization runs.
+    if let Ok(text) = std::str::from_utf8(&bytes)
+        && !text.is_ascii()
+    {
+        let mut parts = Vec::new();
+        for part in text.split('\0') {
+            parts.push(canvas_db::normalize_nfc(pool, part).await?);
+        }
+        bytes = parts.join("\0").into_bytes();
+    }
+    for byte in bytes {
+        if allowed(byte) {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    Ok(())
+}
+
+async fn normalized_encode(pool: &canvas_db::PgPool, raw: &str) -> Result<Option<String>, canvas_db::Error> {
+    let (raw, fragment) = raw.split_once('#').map_or((raw, None), |(v, f)| (v, Some(f)));
+    let (raw, query) = raw.split_once('?').map_or((raw, None), |(v, q)| (v, Some(q)));
+    let mut out = String::new();
+    let mut scheme = String::new();
+    let mut path = raw;
+    if let Some((prefix, rest)) = raw.split_once(':')
+        && !prefix.contains('/')
+    {
+        scheme = prefix.to_ascii_lowercase();
+        out.push_str(&scheme);
+        out.push(':');
+        path = rest;
+    }
+    if let Some(rest) = path.strip_prefix("//") {
+        let (mut authority, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        path = tail;
+        out.push_str("//");
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            let unreserved = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
+            let (user, password) = userinfo.split_once(':').map_or((userinfo, None), |(u, p)| (u, Some(p)));
+            encode_component(pool, &mut out, user, unreserved).await?;
+            if let Some(password) = password {
+                out.push(':');
+                encode_component(pool, &mut out, password, unreserved).await?;
+            }
+            out.push('@');
+            authority = host;
+        }
+        let (host, port) = authority
+            .rsplit_once(':')
+            .filter(|(_, p)| !p.contains(']'))
+            .map_or((authority, None), |(h, p)| (h, Some(p)));
+        let host = unescape_component(host);
+        if !host.is_ascii() || host.iter().any(|b| b"/?#@".contains(b)) {
+            return Ok(None);
+        }
+        out.extend(host.into_iter().map(char::from));
+        if let Some(port) = port.filter(|p| !p.is_empty()) {
+            if !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(None);
+            }
+            let digits = port.trim_start_matches('0');
+            if !matches!((scheme.as_str(), digits), ("http", "80") | ("https", "443")) {
+                out.push(':');
+                out.push_str(if digits.is_empty() { "0" } else { digits });
+            }
+        }
+    }
+    encode_component(pool, &mut out, path, is_seg).await?;
+    for (delimiter, component) in [('?', query), ('#', fragment)] {
+        if let Some(value) = component {
+            out.push(delimiter);
+            encode_component(pool, &mut out, value, |b| b == b'?' || is_seg(b)).await?;
+        }
+    }
+    Ok(Some(out))
+}
+
 /// `CanvasHttp.validate_url(value, allowed_schemes: nil)`: any scheme, but
 /// still a host (`validates_as_url ..., allowed_schemes: nil`).
 pub fn validate_url_any_scheme(raw: &str) -> Checked {

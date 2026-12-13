@@ -260,7 +260,7 @@ pub(super) async fn check_pre_processing_timeout(
     Ok(())
 }
 
-async fn serialize_content_migrations(
+pub(super) async fn serialize_content_migrations(
     call: &Call,
     perm: &mut Perm<'_>,
     migrations: &[ContentMigrationRow],

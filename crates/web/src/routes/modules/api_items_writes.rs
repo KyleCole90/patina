@@ -14,10 +14,10 @@ use canvas_serializers::context_module::{ModuleItemArgs, ModuleNeed, ModuleRows,
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
-use super::update_item::{apply_asset_rename, encode_wiki_version_yaml, plan_asset_rename};
+use super::update_item::{apply_asset_rename, plan_asset_rename, publish_version_fields};
 use super::course_paces::SavedTag;
 use super::{
-    ModPerm, Outcome, bad_request_msg, check_english, course_has_course_paces_setting, find_course,
+    ModPerm, Outcome, bad_request_msg, check_english, find_course,
     parse_id, require_user, unauthorized,
 };
 use crate::api::params::Param;
@@ -179,11 +179,13 @@ enum CreatePlan {
     /// The tag fails `validates_as_url :url` and isn't saved.
     InvalidUrl {
         index: usize,
+        position: Option<i32>,
     },
     Insert {
         content_type: &'static str,
         asset_table: Option<&'static str>,
-        content_id: i64,
+        content_id: Option<i64>,
+        create_resource_link: bool,
         title: String,
         url: Option<String>,
         new_tab: Option<bool>,
@@ -210,7 +212,7 @@ pub(super) async fn create_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -293,10 +295,8 @@ pub(super) async fn create_action(
             "sub_header" => "context_module_sub_header".to_string(),
             other => other.to_string(),
         };
-        if kind == "lti/message_handler" {
-            return Err(Fallback("module_items_api create lti message handler"));
-        }
-        let is_tool = matches!(kind.as_str(), "context_external_tool" | "external_tool");
+        let is_message = kind == "lti/message_handler";
+        let is_tool = is_message || matches!(kind.as_str(), "context_external_tool" | "external_tool");
 
         let resolved_asset = if is_page_api_type {
             match item.get("page_url").and_then(Param::text).filter(|s| !s.is_empty()) {
@@ -373,6 +373,7 @@ pub(super) async fn create_action(
             "discussion_topic" => ("DiscussionTopic", Some("discussion_topics")),
             "external_url" => ("ExternalUrl", None),
             "context_module_sub_header" => ("ContextModuleSubHeader", None),
+            "lti/message_handler" => ("Lti::MessageHandler", None),
             _ if is_tool => ("ContextExternalTool", None),
             _ => return Ok(bad_request_msg(&call, "Could not find content")),
         };
@@ -382,7 +383,7 @@ pub(super) async fn create_action(
             let u = match item.get("external_url") {
                 None | Some(Param::Null) => None,
                 Some(Param::Str(s) | Param::Num(s)) => {
-                    let v = super::add_item::validated_url(s)?;
+                    let v = crate::ruby_uri::validate_url_with_encoding(pool, s).await?;
                     invalid_url = v.is_none();
                     v
                 }
@@ -436,9 +437,9 @@ pub(super) async fn create_action(
         };
 
         // `Lti::ToolFinder.from_url(url, context, preferred_tool_id: content_id.to_i)`.
-        let tool = if is_tool {
+        let tool = if is_tool && !is_message {
             let pref = item.get("content_id").and_then(Param::text).map(ruby_to_i).filter(|n| *n != 0);
-            super::add_item::tool_from_url_simple(pool, &course, url.as_deref(), pref).await?
+            super::add_item::tool_from_url(&perm, &course, url.as_deref(), pref).await?
         } else {
             None
         };
@@ -499,10 +500,8 @@ pub(super) async fn create_action(
         };
         if invalid_url {
             // `add_item` resolves a position conflict before the save fails
-            if matches!(explicit_position, Some(Ok(p)) if p > 0) {
-                return Err(Fallback("module_items_api invalid url at a position"));
-            }
-            plans.push(CreatePlan::InvalidUrl { index });
+            let position = explicit_position.and_then(Result::ok).filter(|&p| p > 0);
+            plans.push(CreatePlan::InvalidUrl { index, position });
             continue;
         }
         // A raise rolls back the whole `ContextModule.transaction`, so nothing
@@ -521,14 +520,23 @@ pub(super) async fn create_action(
 
         let comp_req = parse_comp_req(item.get("completion_requirement"))?;
         if let (Some(a), "discussion_topic") = (&resolved_asset, kind.as_str()) {
-            if super::add_item::topic_stream_clear(&call, &cm, workflow_state).await? {
+            if super::add_item::topic_stream_clear(&cm, workflow_state) {
                 clear_topics.push(a.id);
             }
         }
+        let content_id = if is_message {
+            super::add_item::message_handler(pool, &course, item.get("content_id").and_then(Param::text)).await?
+        } else {
+            Some(
+                tool.as_ref()
+                    .map_or_else(|| resolved_asset.as_ref().map_or(0, |a| a.id), |t| t.id),
+            )
+        };
         plans.push(CreatePlan::Insert {
             content_type,
             asset_table: table,
-            content_id: tool.as_ref().map_or_else(|| resolved_asset.as_ref().map_or(0, |a| a.id), |t| t.id),
+            content_id,
+            create_resource_link: tool.is_some_and(|t| t.lti_version == "1.3"),
             title,
             url,
             new_tab,
@@ -556,7 +564,10 @@ pub(super) async fn create_action(
             CreatePlan::Err { index, message } => {
                 errors.push(json!({ "index": index, "message": message }));
             }
-            CreatePlan::InvalidUrl { index } => {
+            CreatePlan::InvalidUrl { index, position } => {
+                if let Some(pos) = position {
+                    mdb::resolve_tag_position_conflicts(&mut tx, cm.id, pos).await?;
+                }
                 invalid_url = true;
                 errors.push(json!({ "index": index, "message": "Url is not a valid URL" }));
             }
@@ -564,6 +575,7 @@ pub(super) async fn create_action(
                 content_type,
                 asset_table: tbl,
                 content_id,
+                create_resource_link,
                 title,
                 url,
                 new_tab,
@@ -581,6 +593,15 @@ pub(super) async fn create_action(
                     }
                     None => mdb::max_tag_position_conn(&mut tx, cm.id).await? + 1,
                 };
+                let resource_link_id = if let Some(tid) = content_id.filter(|_| create_resource_link) {
+                    Some(
+                        super::add_item::module_resource_link(&mut tx, &course, tid, url.as_deref(), None, None, now)
+                            .await
+                            .map_err(Fallback::after_write)?,
+                    )
+                } else {
+                    None
+                };
                 let tag_id = mdb::insert_module_tag_conn(
                     &mut tx,
                     &NewModuleTag {
@@ -588,7 +609,8 @@ pub(super) async fn create_action(
                         root_account_id: course.root_account_id,
                         module_id: cm.id,
                         content_id,
-                        content_type,
+                        content_type: content_id.map(|_| content_type),
+                        resource_link_id,
                         title: &title,
                         url: url.as_deref(),
                         new_tab,
@@ -603,7 +625,7 @@ pub(super) async fn create_action(
                     mdb::set_tag_link_settings_conn(&mut tx, tag_id, ls).await?;
                 }
                 pace_saves.push(SavedTag { id: tag_id, deleted: workflow_state == "deleted", position_changed: true });
-                if let Some(t) = tbl {
+                if let (Some(t), Some(content_id)) = (tbl, content_id) {
                     mdb::mark_could_be_locked_conn(&mut tx, t, &[content_id]).await?;
                 }
                 if let Some(pos) = explicit_position {
@@ -640,7 +662,9 @@ pub(super) async fn create_action(
     tx.commit().await?;
     super::course_paces::after_tag_saves(pool, &course, &pace_saves, now).await?;
     for topic_id in clear_topics {
-        canvas_db::discussions_store::delete_topic_stream_items(pool, topic_id).await?;
+        crate::routes::discussions::clear_topic_stream_items(&call, pool, topic_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
     }
     if let Some(r) = recompute {
         r.run(&call, course.id, course.root_account_id).await?;
@@ -687,11 +711,7 @@ pub(super) async fn create_action(
 enum PublishPlan {
     None,
     TagOnly { target_state: &'static str },
-    Assignment {
-        target_state: &'static str,
-        asg_id: i64,
-        asg_state: &'static str,
-    },
+    Asset { target_state: &'static str, plan: super::publication::Plan },
     WikiPage {
         target_state: &'static str,
         page: WikiPageRow,
@@ -713,7 +733,7 @@ pub(super) async fn update_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let tag_id = parse_id(&raw_id)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -771,16 +791,18 @@ pub(super) async fn update_action(
     };
 
     let mut reassociated_tool: Option<i64> = None;
+    let mut invalid_url = false;
     let new_url = if matches!(ct, "ExternalUrl" | "ContextExternalTool") {
         match mi.get("external_url") {
             None | Some(Param::Null) | Some(Param::Bool(false)) => tag.url.clone(),
-            Some(Param::Str(u) | Param::Num(u)) => {
-                let Some(normalized) = super::add_item::validated_url(u)? else {
-                    // a move or a publish writes before the save fails
-                    if mi.contains_key("module_id") || mi.contains_key("published") {
-                        return Err(Fallback("module_items_api update invalid url with a move or publish"));
+            Some(value) => {
+                let raw = value.ruby_to_s();
+                let normalized = match crate::ruby_uri::validate_url_with_encoding(pool, &raw).await? {
+                    Some(u) if matches!(value, Param::Str(_) | Param::Num(_)) => u,
+                    _ => {
+                        invalid_url = true;
+                        raw
                     }
-                    return Ok(call.enc.render(axum::http::StatusCode::BAD_REQUEST, super::add_item::invalid_url_errors()));
                 };
                 if ct == "ContextExternalTool" {
                     fn host_of(s: &str) -> Option<&str> {
@@ -800,19 +822,13 @@ pub(super) async fn update_action(
                         // `associate_external_tool` with `reassociate_external_tool`: a tool
                         // found for the new URL replaces the content; none keeps it.
                         if let Some(t) =
-                            super::add_item::tool_from_url_simple(pool, &course, Some(&normalized), None).await?
+                            super::add_item::tool_from_url(&perm, &course, Some(&normalized), None).await?
                         {
                             reassociated_tool = Some(t.id);
                         }
                     }
                 }
                 Some(normalized)
-            }
-            Some(Param::Bool(true) | Param::List(_) | Param::Hash(_)) => {
-                if mi.contains_key("module_id") || mi.contains_key("published") {
-                    return Err(Fallback("module_items_api update invalid url with a move or publish"));
-                }
-                return Ok(call.enc.render(axum::http::StatusCode::BAD_REQUEST, super::add_item::invalid_url_errors()));
             }
         }
     } else {
@@ -868,10 +884,17 @@ pub(super) async fn update_action(
     };
     let moving_module = target_cm_id != old_cm_id;
 
+    if invalid_url && !moving_module && !mi.contains_key("published") {
+        return Ok(call.enc.render(
+            axum::http::StatusCode::BAD_REQUEST,
+            super::add_item::invalid_url_errors(),
+        ));
+    }
+
     // Published plan check (before any DB writes)
     let pub_plan = if let Some(pub_val) = mi.get("published") {
         let want_pub = value_to_bool(pub_val);
-        plan_publish(pool, &course, &tag, want_pub).await?
+        plan_publish(&call, &course, &tag, want_pub).await?
     } else {
         Ok(PublishPlan::None)
     };
@@ -899,12 +922,9 @@ pub(super) async fn update_action(
         None
     };
 
-    if title_param.is_some() && mi.contains_key("published") && ct == "WikiPage" {
-        return Err(Fallback("module_items_api update wiki_page title and published"));
-    }
-    let rename_plan = plan_asset_rename(
+    let mut rename_plan = plan_asset_rename(
         pool,
-        &perm,
+        &mut perm,
         &course,
         &tag,
         title_param,
@@ -912,13 +932,24 @@ pub(super) async fn update_action(
     )
     .await?;
 
+    // The API renders @tag, not a tag reloaded after the page callbacks.
+    let page_response = match &rename_plan {
+        super::update_item::AssetRenamePlan::WikiPage { .. } => Some((new_title.clone(), None)),
+        super::update_item::AssetRenamePlan::RejectedWiki { url } => Some((new_title.clone(), Some(url.clone()))),
+        _ => None,
+    };
+    let assignment_shard = match &pub_plan {
+        PublishPlan::WikiPage { page, .. } => super::update_item::wiki_assignment_shard(&mut perm, &course, page).await?,
+        _ => None,
+    };
+
     let now = call.ctx.clock.now_naive();
     let mut cur_position = tag.position;
     let mut need_reval_mods: Vec<i64> = Vec::new();
     let new_wf_state = match &pub_plan {
         PublishPlan::None => tag.workflow_state.clone(),
         PublishPlan::TagOnly { target_state }
-        | PublishPlan::Assignment { target_state, .. }
+        | PublishPlan::Asset { target_state, .. }
         | PublishPlan::WikiPage { target_state, .. } => (*target_state).to_string(),
     };
 
@@ -1013,6 +1044,44 @@ pub(super) async fn update_action(
         return Err(Fallback::after_write(e));
     }
 
+    if invalid_url {
+        // remove_from_list and workflow transitions save pending attributes without
+        // validation. The ordinary save then fails before insert_at or renaming.
+        let transition = new_wf_state != tag.workflow_state;
+        if transition || (moving_module && tag.position.is_some()) {
+            let saved_module = if transition { target_cm_id } else { old_cm_id };
+            mdb::update_content_tag_full(
+                &mut tx,
+                tag.id,
+                new_title.as_deref(),
+                new_url.as_deref(),
+                new_indent,
+                new_tab,
+                saved_module,
+                &new_wf_state,
+                now,
+            )
+            .await?;
+            if let Some(tid) = reassociated_tool {
+                mdb::set_tag_content_id_conn(&mut tx, tag.id, tid).await?;
+            }
+        }
+        if mi.contains_key("published") {
+            mdb::touch_context_modules_conn(&mut tx, &[target_cm_id], now).await?;
+            mdb::touch_course_conn(&mut tx, course.id, now).await?;
+        }
+        tx.commit().await.map_err(Fallback::after_write)?;
+        for mid in uniq_i64(need_reval_mods) {
+            reevaluate_stale_progressions(pool, &mut perm, &course, mid, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+        return Ok(call.enc.render(
+            axum::http::StatusCode::BAD_REQUEST,
+            super::add_item::invalid_url_errors(),
+        ));
+    }
+
     let tag_changed = new_title != tag.title
         || new_url != tag.url
         || new_indent != tag.indent
@@ -1041,25 +1110,12 @@ pub(super) async fn update_action(
     }
     mdb::touch_context_modules_conn(&mut tx, &[target_cm_id], now).await?;
 
+    let mut effects = super::publication::Effects::default();
     // Sync published/unpublished state to asset & sibling tags
     match pub_plan {
         PublishPlan::None | PublishPlan::TagOnly { .. } => {}
-        PublishPlan::Assignment {
-            target_state,
-            asg_id,
-            asg_state,
-        } => {
-            mdb::update_assignment_workflow_state_conn(&mut tx, asg_id, asg_state, now).await?;
-            let touched = mdb::sync_content_tags_workflow_state_conn(
-                &mut tx,
-                "Assignment",
-                asg_id,
-                tag.id,
-                target_state,
-                now,
-            )
-            .await?;
-            mdb::touch_context_modules_conn(&mut tx, &touched, now).await?;
+        PublishPlan::Asset { target_state, plan } => {
+            effects.apply(&mut tx, &course, tag.id, target_state, plan, now).await?;
             need_reval_mods.push(target_cm_id);
         }
         PublishPlan::WikiPage {
@@ -1067,8 +1123,17 @@ pub(super) async fn update_action(
             page,
         } => {
             if page.workflow_state != target_state {
-                apply_wiki_publish(&mut tx, course.id, Some(me_id), &page, tag.id, target_state, now)
+                apply_wiki_publish(&mut tx, course.id, Some(me_id), &page, tag.id, target_state, assignment_shard, false, now)
                     .await?;
+                // Rails renames the very same page instance after publishing it.
+                if let super::update_item::AssetRenamePlan::WikiPage {
+                    page, published_first, ..
+                } = &mut rename_plan
+                {
+                    *published_first = true;
+                    page.workflow_state = target_state.into();
+                    page.publish_at = None;
+                }
             }
             need_reval_mods.push(target_cm_id);
         }
@@ -1088,6 +1153,7 @@ pub(super) async fn update_action(
     }
 
     tx.commit().await?;
+    effects.finish(&call, &course, now).await?;
     super::course_paces::after_tag_saves(pool, &course, &pace_saves, now).await?;
     if let Some(r) = recompute {
         r.run(&call, course.id, course.root_account_id).await?;
@@ -1126,7 +1192,9 @@ pub(super) async fn update_action(
 
     // Apply asset rename after commit (matches Rails `@tag.update_asset_name!(@current_user)`).
     if title_param.is_some() {
-        apply_asset_rename(pool, &course, me_id, rename_plan, now).await?;
+        apply_asset_rename(&call, &course, me_id, rename_plan, now)
+            .await
+            .map_err(Fallback::after_write)?;
     }
     if let Some(tid) = recalc_discussion_id {
         super::web_writes::recalculate_discussion_progressions(&call, &course, &[tid], now).await?;
@@ -1140,9 +1208,23 @@ pub(super) async fn update_action(
 
     let mut items =
         render_module_items_json(&call, &course, target_cm_id, &[tag.id], me, now).await.map_err(Fallback::after_write)?;
-    let obj = items
+    let mut obj = items
         .pop()
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
+    // ContentTag.update_for bulk-updates the database while the controller
+    // serializes the tag it saved before calling update_asset_name!.
+    if title_param.is_some() && obj.get("published").is_some() {
+        obj["published"] = json!(new_wf_state == "active");
+    }
+    if let Some((title, url)) = page_response {
+        if let Some(title) = title {
+            obj["title"] = json!(title);
+        }
+        if let Some(url) = url {
+            obj["page_url"] = json!(url);
+            obj["url"] = json!(format!("{}/api/v1/courses/{}/pages/{url}", call.origin, course.id));
+        }
+    }
     Ok(call.json(obj))
 }
 
@@ -1155,6 +1237,8 @@ pub(super) async fn apply_wiki_publish(
     page: &WikiPageRow,
     exclude_tag_id: i64,
     target_state: &str,
+    assignment_shard: Option<i64>,
+    bulk: bool,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let saved = pdb::update_wiki_page(
@@ -1169,13 +1253,24 @@ pub(super) async fn apply_wiki_publish(
             editing_roles: page.editing_roles.as_deref(),
             revised_at: Some(now),
             todo_date: page.todo_date,
-            publish_at: page.publish_at,
+            // An explicit workflow state change cancels scheduled publication.
+            publish_at: None,
             now,
         },
     )
     .await?;
-    let yaml = encode_wiki_version_yaml(&saved);
+    let leading = publish_version_fields(&saved, bulk);
+    let yaml = crate::routes::pages::json::page_version_yaml(
+        tx,
+        &saved,
+        false,
+        &leading,
+        &crate::routes::calendar::tz::CalTz::utc(),
+    )
+    .await
+    .map_err(Fallback::after_write)?;
     pdb::insert_version(&mut *tx, saved.id, &yaml, now).await?;
+    super::update_item::sync_wiki_assignment(tx, &saved, assignment_shard, true, now).await?;
     pdb::touch_wiki_and_context(&mut *tx, saved.wiki_id, "Course", course_id, now).await?;
     let touched = mdb::sync_content_tags_workflow_state_conn(
         &mut *tx,
@@ -1191,61 +1286,15 @@ pub(super) async fn apply_wiki_publish(
 }
 
 async fn plan_publish(
-    pool: &canvas_db::PgPool,
+    call: &Call,
     course: &CourseRow,
     tag: &ContentTagRow,
     want_pub: bool,
 ) -> Result<Result<PublishPlan, (axum::http::StatusCode, &'static str)>, Fallback> {
-    let ct = tag.content_type_str();
+    use super::publication::{self, Decision};
+    let pool = call.ctx.app.db.default_pool();
     let target_state = if want_pub { "active" } else { "unpublished" };
-    match ct {
-        "ContextModuleSubHeader" | "ExternalUrl" | "ContextExternalTool" => {
-            Ok(Ok(PublishPlan::TagOnly { target_state }))
-        }
-        "Assignment" => {
-            let Some(aid) = tag.content_id else {
-                return Ok(Ok(PublishPlan::TagOnly { target_state }));
-            };
-            let meta = mdb::assignments_basic_meta(pool, &[aid]).await?;
-            let Some(a) = meta.get(&aid) else {
-                return Ok(Ok(PublishPlan::TagOnly { target_state }));
-            };
-            if a.has_sub_assignments
-                || a.submission_types.as_deref().is_some_and(|s| {
-                    s.contains("online_quiz")
-                        || s.contains("discussion_topic")
-                        || s.contains("wiki_page")
-                })
-            {
-                return Err(Fallback("module_items_api update publish complex assignment"));
-            }
-            if want_pub {
-                if !matches!(a.workflow_state.as_str(), "unpublished" | "published") {
-                    return Ok(Err((
-                        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                        "item can't be published",
-                    )));
-                }
-                Ok(Ok(PublishPlan::Assignment {
-                    target_state: "active",
-                    asg_id: aid,
-                    asg_state: "published",
-                }))
-            } else {
-                let subs = mdb::assignment_ids_with_submissions(pool, &[aid]).await?;
-                if subs.contains(&aid) {
-                    return Ok(Err((
-                        axum::http::StatusCode::FORBIDDEN,
-                        "item can't be unpublished",
-                    )));
-                }
-                Ok(Ok(PublishPlan::Assignment {
-                    target_state: "unpublished",
-                    asg_id: aid,
-                    asg_state: "unpublished",
-                }))
-            }
-        }
+    match tag.content_type_str() {
         "WikiPage" => {
             let Some(wid) = course.wiki_id else {
                 return Ok(Ok(PublishPlan::TagOnly { target_state }));
@@ -1256,9 +1305,6 @@ async fn plan_publish(
             let Some(page) = pdb::find_page_by_id(pool, wid, pid, true).await? else {
                 return Ok(Ok(PublishPlan::TagOnly { target_state }));
             };
-            if page.publish_at.is_some() || page.assignment_id.is_some() {
-                return Err(Fallback("module_items_api update publish complex wiki_page"));
-            }
             if !want_pub {
                 let front = mdb::wiki_front_page_url(pool, wid).await?;
                 if front.is_some() && front == page.url {
@@ -1270,7 +1316,15 @@ async fn plan_publish(
             }
             Ok(Ok(PublishPlan::WikiPage { target_state, page }))
         }
-        _ => Err(Fallback("module_items_api update publish asset")),
+        _ => match publication::plan(call, course, tag, want_pub, false).await? {
+            Decision::TagOnly => Ok(Ok(PublishPlan::TagOnly { target_state })),
+            Decision::Change(plan) => Ok(Ok(PublishPlan::Asset { target_state, plan })),
+            Decision::Blocked(_) if want_pub => Ok(Err((
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "item can't be published",
+            ))),
+            Decision::Blocked(_) => Ok(Err((axum::http::StatusCode::FORBIDDEN, "item can't be unpublished"))),
+        },
     }
 }
 
@@ -1364,7 +1418,7 @@ async fn reevaluate_stale_progressions(
     Ok(())
 }
 
-async fn render_module_items_json(
+pub(super) async fn render_module_items_json(
     call: &Call,
     course: &CourseRow,
     cm_id: i64,

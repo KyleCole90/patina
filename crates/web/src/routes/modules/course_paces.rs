@@ -18,9 +18,7 @@ pub(crate) struct SavedTag {
     pub position_changed: bool,
 }
 
-/// Before the first write. Deleting a paced item also runs
-/// `assignment_overrides.destroy_all` on its assignment, which isn't ported:
-/// those requests go to Rails while they can.
+/// Quiz deletion also plans unrelated quiz callbacks before writing.
 pub(crate) async fn deletes_need_rails(
     pool: &canvas_db::PgPool,
     course: &CourseRow,
@@ -33,6 +31,80 @@ pub(crate) async fn deletes_need_rails(
         return Ok(false);
     }
     Ok(cpdb::any_tag_assignment_overrides(pool, deleted_tag_ids).await?)
+}
+
+/// A deleted tag only resets overrides if a published pace actually
+/// contains that tag (`cpmi&.module_item&.assignment`). Plan all callbacks
+/// before deleting anything, including the SLM flags needed after commit.
+pub(super) struct OverrideReset {
+    ids: Vec<i64>,
+    recompute: Option<super::slm::Recompute>,
+}
+
+pub(super) async fn deletion_plan(
+    call: &crate::api::Call,
+    course: &CourseRow,
+    deleted_tag_ids: &[i64],
+) -> Result<Vec<OverrideReset>, Fallback> {
+    let mut resets = Vec::new();
+    if deleted_tag_ids.is_empty() || !course_has_course_paces_setting(course) {
+        return Ok(resets);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let paces = cpdb::published_paces(pool, course.id).await?;
+    let mut seen = std::collections::HashSet::new();
+    for &tag in deleted_tag_ids {
+        for &(pace, _) in &paces {
+            if cpdb::find_pace_item(pool, pace, tag).await?.is_none() {
+                continue;
+            }
+            let Some(id) = cpdb::tag_assignment_id(pool, tag).await? else { break };
+            if !seen.insert(id) {
+                break;
+            }
+            let rows = canvas_db::checkpoint_writes::checkpoint_overrides(pool, id).await?;
+            if !rows.is_empty() {
+                let active = canvas_db::checkpoint_writes::active_override_ids(pool, id).await?;
+                let recompute = if active.is_empty() {
+                    None
+                } else {
+                    super::slm::Recompute::plan(call, course.id, vec![id]).await?
+                };
+                resets.push(OverrideReset {
+                    ids: rows.into_iter().map(|r| r.0).collect(),
+                    recompute,
+                });
+            }
+            break;
+        }
+    }
+    Ok(resets)
+}
+
+pub(super) async fn reset_overrides(
+    call: &crate::api::Call,
+    course: &CourseRow,
+    resets: Vec<OverrideReset>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    for reset in resets {
+        for id in reset.ids {
+            crate::routes::assignments::checkpoints::destroy_override(
+                call.ctx.app.db.default_pool(),
+                id,
+                Some("assignment_id"),
+                now,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+        }
+        if let Some(plan) = reset.recompute {
+            plan.due_dates_only()
+                .run(call, course.id, course.root_account_id)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Runs the callback for each tag in save order. Call it after the tags are

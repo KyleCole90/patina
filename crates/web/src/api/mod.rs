@@ -312,6 +312,40 @@ where
     }
 }
 
+/// Actions that also read `request.body` (a CSV or a raw JSON array).
+/// Preserve the complete body for the action and any pre-write handoff.
+/// Rails still parses form fields and JSON parameters for its filters.
+pub(crate) async fn serve_body<F, Fut>(
+    app: AppState,
+    req: Request,
+    limit: usize,
+    field: Option<&'static str>,
+    handler: F,
+) -> Response
+where
+    F: FnOnce(Call, axum::body::Bytes, Option<crate::file_store::UploadedFile>) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = to_bytes(body, limit).await else {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let ct = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let (form, file) = match field.and_then(|name| split_upload(ct, &bytes, &|k| k == name)) {
+        Some((text, file)) => (Body::from(text), Some(file)),
+        None if ct.starts_with("multipart/form-data") || ct.starts_with("application/x-www-form-urlencoded")
+            || ct.starts_with("application/json") => (Body::from(bytes.clone()), None),
+        None => (Body::empty(), None),
+    };
+    run(app, Request::from_parts(parts, form), BodyKind::JsonAny, true, Some(bytes.clone()), move |call| {
+        handler(call, bytes, file)
+    }).await
+}
+
 /// The body without its one file part (named `field`, with a filename), and
 /// the file. `None` when anything else could be a file to Rack: another
 /// `filename=` or a second typed part.
@@ -361,7 +395,9 @@ where
     Fut: Future<Output = Result<Response, Fallback>>,
 {
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+    // An upload's original body has already passed its route's size limit.
+    let limit = original.as_ref().map_or(MAX_BODY, |b| MAX_BODY.max(b.len()));
+    let Ok(bytes) = to_bytes(body, limit).await else {
         return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
     };
     let params = parse_params(&parts, &bytes, json);

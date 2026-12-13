@@ -32,9 +32,9 @@ use super::html_fragments::{
     render_items_html,
 };
 use super::{
-    ModPerm, Outcome, accept_language, check_english, course_conditional_release_enabled,
+    ModPerm, Outcome, accept_language, check_english,
     da_filter_user_ids, find_course, modules_visible_to, parse_id, require_web_user, ruby_array,
-    web_json, web_status_json, web_unauthorized, web_unauthorized_in,
+    web_json, web_status_json, web_unauthorized_in,
 };
 use crate::AppState;
 use crate::api::{self, Call, Fallback, Page as ApiPage};
@@ -50,7 +50,7 @@ use crate::policy_flags::PolicyFlags;
 mod tool_item;
 pub(super) use tool_item::external_tool_item_page;
 
-const PROGRESSIONS_RIGHTS: &[&str] = &["read", "view_all_grades", "use_student_view"];
+const PROGRESSIONS_RIGHTS: &[&str] = &["read", "read_as_admin", "view_all_grades", "use_student_view"];
 
 const INDEX_RIGHTS: &[&str] = &[
     "read",
@@ -106,7 +106,12 @@ pub(super) async fn progressions_html(
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| progressions_page(r, course)).await
+    let cookie = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    page::serve(app, req, move |r| progressions_page(r, course, cookie)).await
 }
 
 pub(super) async fn items_html(
@@ -321,12 +326,19 @@ pub(crate) async fn modal_launch_definitions(
 // GET /courses/:course_id/modules/progressions (HTML view — 19 reqs)
 // ============================================================================
 
-async fn progressions_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
-    let cid = parse_id(&raw_course, "non-numeric course_id")?;
+async fn progressions_page(mut req: Req, raw_course: String, cookie: Option<String>) -> Result<Response, Fallback> {
+    let cid = crate::api::find::course_id_in(&req.ctx, &raw_course)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?;
     req.ctx.localized = true;
-    let shell = Shell::load(&req).await?;
+    if req.ctx.login.is_none() {
+        return login_redirect::anon_course_page(&req, cookie.as_deref(), cid)
+            .await
+            .map(login_redirect::no_cache);
+    }
+    let shell = Shell::load_k5(&req).await?;
     let pool = req.ctx.app.db.default_pool();
-    let ctx = CourseShell::load(&req, &shell, cid, PROGRESSIONS_RIGHTS).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, cid, PROGRESSIONS_RIGHTS).await?;
     if !ctx.can("read") {
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
     }
@@ -362,7 +374,7 @@ async fn progressions_page(mut req: Req, raw_course: String) -> Result<Response,
     } else {
         crate::i18n::join_title(l, &[&prog_title, &course_name])
     };
-    let page = ctx.page(Page {
+    let page = ctx.page_k5_mode(&shell, Page {
         title: Some(title),
         js_bundles: vec!["context_module_progressions"],
         css_bundles: vec!["context_module_progressions"],
@@ -408,7 +420,7 @@ async fn items_html_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -435,10 +447,6 @@ async fn items_html_action(
     let Some(cm) = vis_mods.iter().find(|m| m.id == module_id) else {
         return Err(super::not_found_message(course.id));
     };
-
-    if is_student && course_conditional_release_enabled(&mut perm, &course).await? {
-        return Err(Fallback("items_html student conditional_release"));
-    }
 
     let (mut by_mod, _) =
         load_visible_tags_by_module(pool, &mut perm, &course, &[cm.id], me, can_read_as_admin)
@@ -544,10 +552,6 @@ async fn bulk_items_html_action(
             StatusCode::BAD_REQUEST,
             json!({ "error": "Cannot request more than 40 modules at once" }),
         ));
-    }
-
-    if is_student && course_conditional_release_enabled(&mut perm, &course).await? {
-        return Err(Fallback("bulk_items_html student conditional_release"));
     }
 
     let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
@@ -669,7 +673,7 @@ async fn module_html_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -697,9 +701,6 @@ async fn module_html_action(
         return Err(super::not_found_message(course.id));
     };
 
-    if is_student && course_conditional_release_enabled(&mut perm, &course).await? {
-        return Err(Fallback("module_html student conditional_release"));
-    }
     // module_html never sets @viewable_module_ids, so Rails' prerequisites
     // partial raises (500) for a student when the module has prerequisites.
     if is_student && cm.prerequisites.as_deref().is_some_and(|p| p.contains("id")) {
@@ -768,9 +769,11 @@ async fn index_page(
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
-    let cid = parse_id(&raw_course, "non-numeric course_id")?;
+    let cid = crate::api::find::course_id_in(&req.ctx, &raw_course)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?;
     let shell = if req.ctx.login.is_some() {
-        Shell::load(&req).await?
+        Shell::load_k5(&req).await?
     } else if login_redirect::anon_can_read_course(&req, cid).await? {
         Shell::load_anonymous(&req).await?
     } else {
@@ -781,20 +784,16 @@ async fn index_page(
     let Some(course_row) = mdb::find_course(pool, cid).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    if flag_enabled_on(
-        &req,
-        &shell,
-        ContextRef::Account(course_row.account_id),
-        "canvas_for_elementary",
-    )
-    .await?
-    {
-        return Err(Fallback("context_modules#index k5 subject course"));
-    }
+    let root_account_id = course_row.root_account_id;
     let (page, effects) = match index_build(&req, &shell, cid, course_row, cookie_header.as_deref(), false, false).await? {
         IndexOutcome::Unauthorized => {
             // `authorized_action(@context, @current_user, :read)`
-            let opts = LoadOpts { horizon: true, any_root: true, ..LoadOpts::default() };
+            let opts = LoadOpts {
+                k5: true,
+                horizon: true,
+                any_root: true,
+                ..LoadOpts::default()
+            };
             let ctx = CourseShell::load_opts(&req, &shell, cid, INDEX_RIGHTS, opts).await?;
             let env = pedb::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             let public = env.is_public.unwrap_or(false).then(|| env.name.clone().unwrap_or_default());
@@ -803,7 +802,10 @@ async fn index_page(
                 &shell,
                 &headers,
                 // nothing calls `js_env` before `authorized_action`
-                Box::new(move |p| Page { js_env_from_view: true, ..ctx.page(p) }),
+                Box::new(|p| Page {
+                    js_env_from_view: true,
+                    ..ctx.page_k5_mode(&shell, p)
+                }),
                 public.as_deref(),
                 Some("modules"),
                 false,
@@ -811,12 +813,11 @@ async fn index_page(
             .await;
         }
         IndexOutcome::TabDisabled => {
-            return crate::routes::discussions::pages::redirect_course_tab_disabled(
-                &req,
-                &headers,
-                &shell.base_url,
-                cid,
-            );
+            let response =
+                crate::routes::discussions::pages::redirect_course_tab_disabled(&req, &headers, &shell.base_url, cid)?;
+            // The controller records access before checking the tab.
+            log_modules_access(pool, cid, shell.user.id, root_account_id, req.ctx.clock.now_naive()).await?;
+            return Ok(response);
         }
         IndexOutcome::Page(page, effects) => (page, effects),
     };
@@ -837,6 +838,7 @@ enum IndexOutcome<'a> {
 /// home view is modules (`_content_next` with `course_home: true`).
 pub(crate) struct CourseHomeModules {
     pub env: Map<String, Value>,
+    pub raw_env_paths: Vec<String>,
     pub content: String,
     pub keyboard_navigation: Option<String>,
     pub instui_header: bool,
@@ -894,6 +896,7 @@ async fn course_home_classic_inner(
         instui_header: !page.js_bundles.contains(&"context_modules_publish_menu"),
         can_add_or_edit: page.js_bundles.contains(&"select_content_dialog"),
         env: page.env,
+        raw_env_paths: page.raw_env_paths,
         content: page.content,
         keyboard_navigation: page.keyboard_navigation,
     })
@@ -913,7 +916,12 @@ async fn index_build<'a>(
         CourseShell::load_k5(req, shell, cid, INDEX_RIGHTS).await?
     } else {
         // `get_context` finds courses under any root account
-        let opts = LoadOpts { horizon: !course_home, any_root: true, ..LoadOpts::default() };
+        let opts = LoadOpts {
+            k5: true,
+            horizon: !course_home,
+            any_root: true,
+            ..LoadOpts::default()
+        };
         CourseShell::load_opts(req, shell, cid, INDEX_RIGHTS, opts).await?
     };
     let user_tz = shell.zone()?;
@@ -936,7 +944,8 @@ async fn index_build<'a>(
     }
 
     let can_read_as_admin = ctx.can("read_as_admin");
-    let use_rewrite = if k5_subject_home {
+    // The home caller has already selected the classic renderer.
+    let use_rewrite = if course_home {
         false
     } else if can_read_as_admin {
         flag_enabled_on(
@@ -955,9 +964,6 @@ async fn index_build<'a>(
         )
         .await?
     };
-    if use_rewrite && course_home {
-        return Err(Fallback("courses#show modules V2 via modules"));
-    }
 
     let me = shell.user.id;
     let viewer = (!shell.anonymous).then_some(me);
@@ -1038,9 +1044,6 @@ async fn index_build<'a>(
         .filter(|(_, v)| v.pointer("/content_details/usage_rights").is_some())
         .map(|(k, _)| format!("MODULE_FILE_DETAILS.{k}.content_details.usage_rights"))
         .collect();
-    if course_home && !usage_rights_paths.is_empty() {
-        return Err(Fallback("course home module_file_details usage_rights"));
-    }
 
     let assign_to_tags =
         account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
@@ -1459,10 +1462,6 @@ async fn index_build<'a>(
         )
     } else {
         // Classic ERB view (`index.html.erb` -> `_content_next.html.erb`)
-        if is_student && course_conditional_release_enabled(&mut perm, &course_row).await? {
-            return Err(Fallback("context_modules#index classic student conditional_release"));
-        }
-
         let modules_perf_flag = flag_enabled_on(
             &req,
             &shell,
@@ -1686,12 +1685,21 @@ async fn index_build<'a>(
 
     if course_home {
         return Ok(IndexOutcome::Page(
-            Page { js_bundles, env, content, keyboard_navigation, csp, ..Page::default() },
+            Page {
+                js_bundles,
+                env,
+                content,
+                keyboard_navigation,
+                csp,
+                raw_env_paths: usage_rights_paths,
+                ..Page::default()
+            },
             None,
         ));
     }
     // Side effects run once the page renders (render can still fall back)
     let effects = IndexEffects {
+        ensure_wiki: !use_rewrite && (can_add || can_edit) && course_row.wiki_id.is_none(),
         evaluate: is_student && !modules.is_empty(),
         log: !shell.anonymous,
         perm,
@@ -1705,7 +1713,7 @@ async fn index_build<'a>(
     let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(TAB_MODULES))
         .then(|| format!("/courses/{cid}/student_view/1"));
 
-    let page = ctx.page(Page {
+    let mut page = ctx.page_k5_mode(shell, Page {
         title,
         js_bundles,
         css_bundles,
@@ -1721,11 +1729,16 @@ async fn index_build<'a>(
         raw_env_paths: usage_rights_paths,
         ..Page::default()
     });
+    // The classic ERB view prepends its two bundles to those set by K5Mode.
+    if !use_rewrite && let Some(pos) = page.css_bundles.iter().position(|&name| name == "content_next") {
+        page.css_bundles[..pos + 2].rotate_right(2);
+    }
     Ok(IndexOutcome::Page(page, Some(effects)))
 }
 
 /// `load_modules`' progression evaluation and `log_asset_access`.
 struct IndexEffects<'a> {
+    ensure_wiki: bool,
     evaluate: bool,
     log: bool,
     perm: ModPerm<'a>,
@@ -1743,16 +1756,44 @@ impl IndexEffects<'_> {
             let _ = super::progression::evaluate_for_modules(pool, &mut self.perm, &self.course_row, &self.modules, me, now)
                 .await?;
         }
+        // The classic select-content dialog caches the page list on @context.wiki.
+        if self.ensure_wiki {
+            canvas_db::pages_store::ensure_wiki_for_context(
+                pool,
+                "Course",
+                cid,
+                self.course_row.name.as_deref().unwrap_or_default(),
+                self.course_row.root_account_id,
+                now,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+        }
         // `log_asset_access` needs a user
         if self.log {
-            let mtype = mdb::user_course_membership_type(pool, cid, me).await?;
+            log_modules_access(pool, cid, me, self.course_row.root_account_id, now).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn log_modules_access(
+    pool: &canvas_db::PgPool,
+    cid: i64,
+    me: i64,
+    root_account_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+            let mtype = mdb::user_course_membership_type(pool, cid, me)
+                .await
+                .map_err(Fallback::after_write)?;
             let asset_code = format!("modules:course_{cid}");
-            let _ = mdb::log_asset_access(
+            mdb::log_asset_access(
                 pool,
                 me,
                 "Course",
                 cid,
-                self.course_row.root_account_id,
+                root_account_id,
                 &asset_code,
                 "modules",
                 "other",
@@ -1760,10 +1801,8 @@ impl IndexEffects<'_> {
                 mtype.as_deref(),
                 now,
             )
-            .await;
-        }
-        Ok(())
-    }
+            .await.map_err(Fallback::after_write)?;
+    Ok(())
 }
 
 // ============================================================================
@@ -2217,8 +2256,8 @@ pub(super) async fn external_url_page(
     raw_course: String,
     raw_id: String,
 ) -> Result<Response, Fallback> {
-    let cid = parse_id(&raw_course, "non-numeric course_id")?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let cid = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
+    let tag_id = parse_id(&raw_id)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -2418,37 +2457,53 @@ pub(super) async fn lock_explanation_page(
     footer: &str,
     now: chrono::NaiveDateTime,
 ) -> Result<Response, Fallback> {
-    if shell.locale != "en" {
-        return Err(Fallback("lock_explanation in non-English locale"));
-    }
-    // `context_modules/lock_explanation`
-    let info = canvas_serializers::locked_for::LockInfo {
-        asset_string: format!("content_tag_{}", tag_id),
-        unlock_at: None,
-        lock_at: None,
-        can_view: None,
-        context_module: Some(canvas_serializers::locked_for::ContextModuleLock {
-            id: cm.id,
-            name: cm.name.clone(),
-            context_type: cm.context_type.clone(),
-            context_id: cm.context_id,
-            workflow_state: cm.workflow_state.clone(),
-            unlock_at: cm.unlock_at,
-        }),
-        manually_locked: None,
-        missing_permission: None,
+    use crate::i18n::{datetime_string_event, t, t_wrapped};
+    let locale = shell.locale.as_str();
+    let module = cm.name.as_deref().unwrap_or_default();
+    let mut expl = if cm.unpublished() {
+        t_wrapped(
+            locale,
+            "messages.content_unpublished_module",
+            "This content is part of an unpublished module and is not available yet.",
+            &[],
+            &[],
+        )
+    } else if let Some(unlock) = cm.unlock_at.filter(|time| *time > now) {
+        let zone = crate::time_parse::request_zone(&req.ctx).await?;
+        let time = datetime_string_event(locale, zone.utc_to_local(unlock), zone.utc_to_local(now));
+        t_wrapped(
+            locale,
+            "messages.content_module_time_locked",
+            "This content is part of the module *%{module}*, which is locked until %{time}.",
+            &[("module", module), ("time", &time)],
+            &["<b>\\1</b>"],
+        )
+    } else {
+        t_wrapped(
+            locale,
+            "messages.content_locked_module",
+            "This content is part of the module *%{module}* and hasn't been unlocked yet.",
+            &[("module", module)],
+            &["<b>\\1</b>"],
+        )
     };
-    let expl = canvas_serializers::locked_for::lock_explanation(&info, "", Some(cid), &shell.base_url, now)?;
     let mut js = vec!["module_sequence_footer"];
-    // `lock_explanation` adds `js_bundle :prerequisites_lookup` unless the module is unpublished.
     if !cm.unpublished() {
         js.push("prerequisites_lookup");
+        canvas_serializers::locked_for::append_prerequisites(
+            &mut expl, &shell.base_url, cid, cm.id, &format!("content_tag_{tag_id}"),
+            |wrapper| t_wrapped(locale, "messages.visit_modules_page",
+                "*Visit the course modules page for information on how to unlock this content.*", &[], &[wrapper]),
+        );
     }
     let page = ctx.page(Page {
         title: Some(title.to_string()),
         js_bundles: js,
         crumbs: vec![
-            Crumb::link("Modules", format!("/courses/{cid}/modules")),
+            Crumb::link(
+                t(locale, "crumbs.modules", "Modules", &[]),
+                format!("/courses/{cid}/modules"),
+            ),
             Crumb::link(cm.name.clone().unwrap_or_default(), format!("/courses/{cid}/modules")),
             Crumb::text(title.to_string()),
         ],

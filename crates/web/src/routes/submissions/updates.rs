@@ -243,6 +243,10 @@ fn grade_error_to_outcome(call: &Call, err: GradeError) -> Outcome {
         ))),
         GradeError::NotFound => Ok(call.error(ApiError::NotFound)),
         GradeError::Fallback(r) => Err(Fallback(r)),
+        GradeError::NilMethod(method) => {
+            crate::after_write::note_team("quizzes");
+            Err(Fallback::nil_method(method))
+        }
         GradeError::Db(e) => Err(Fallback::from(e)),
     }
 }
@@ -559,6 +563,34 @@ fn build_api_rubric_ratings(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// SubmissionComment#on_create_send_to_streams sends a student's comment
+/// to Course#instructors_in_charge_of, and anyone else's to the student.
+async fn comment_instructors(call: &Call, course: i64, student: i64) -> Result<Vec<i64>, Fallback> {
+    let ids =
+        canvas_db::graphql_wave6::instructor_candidates_for_student(call.ctx.app.db.default_pool(), course, student)
+            .await?;
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    let scope = GroupScope {
+        users: ids.iter().copied().map(UserId).collect(),
+        courses: vec![CourseId(course)],
+        ..Default::default()
+    };
+    let mut perm = SubPerm::load(call, &scope, &Default::default(), None).await?;
+    perm.ask(|p| {
+        let course = &p.facts.courses[&CourseId(course)];
+        ids.iter()
+            .copied()
+            .filter(|id| {
+                let user = Some(UserId(*id));
+                p.grants(course, user, "view_all_grades") || p.grants(course, user, "manage_grades")
+            })
+            .collect()
+    })
+    .await
+}
+
 async fn api_update_action(
     call: Call,
     raw_course: Option<String>,
@@ -688,6 +720,11 @@ async fn api_update_action(
     };
 
     // Load assignment & existing submission (including deleted!) for visibility + Submission policy
+    let instructors = if comment_param.is_some() && viewer == target_uid {
+        comment_instructors(&call, ctx.course.id, viewer).await?
+    } else {
+        Vec::new()
+    };
     let existing_any = sg::load_submission_any_state(pool, asg.id, target_uid).await?;
     let assigned = existing_any
         .as_ref()
@@ -1100,10 +1137,15 @@ async fn api_update_action(
             discussion_checkpoints_enabled,
             request_id: &call.ctx.request_id(),
         };
-        if let Err(e) =
-            crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::apply_status_and_sticker(pool, asg.id, &all_sub_ids, &ss_opts, now)).await?
+        match crate::routes::modules::module_action::with_module_actions(
+            &call.ctx,
+            sg::apply_status_and_sticker(pool, asg.id, &all_sub_ids, &ss_opts, now),
+        )
+        .await?
         {
-            return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
+            Ok(sg::StatusSave::Saved) => {}
+            Ok(sg::StatusSave::Invalid(errors)) => return Ok(crate::api::error::record_invalid(&call, &errors)),
+            Err(e) => return grade_error_to_outcome(&call, e).map_err(Fallback::after_write),
         }
     }
 
@@ -1142,8 +1184,9 @@ async fn api_update_action(
     {
         use canvas_db::speedgrader_rows as sgdb;
         let sub_for_ra = sg::load_submission_by_id(pool, target_sub_id)
-            .await?
-            .ok_or(Fallback::NOT_FOUND)?;
+            .await
+            .map_err(Fallback::after_write)?
+            .ok_or(Fallback::AFTER_WRITE)?;
         let existing_ra = sgdb::find_rubric_assessment_by_key(
             pool,
             assoc.id,
@@ -1350,7 +1393,7 @@ async fn api_update_action(
                 None
             };
 
-            for sub in comment_targets {
+            for mut sub in comment_targets {
                 let resubmitted =
                     sub.needs_grading() && sub.grade_matches_current_submission == Some(false);
                 let hide_comments = if post_manually {
@@ -1378,6 +1421,7 @@ async fn api_update_action(
                         {
                             return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
                         }
+                        sub.posted_at = Some(now);
                     }
                 }
 
@@ -1435,6 +1479,17 @@ async fn api_update_action(
                     )
                     .await;
                 } else {
+                    let recipients: &[i64] = if viewer == sub.user_id {
+                        &instructors
+                    } else {
+                        std::slice::from_ref(&sub.user_id)
+                    };
+                    // The broadcast sees the touched in-memory submission. Reloading
+                    // here would also pick up the trigger's last_comment_at.
+                    sub.updated_at = Some(now);
+                    canvas_db::submission_callbacks::stream_comment_on_loaded(pool, &sub, recipients, now)
+                        .await
+                        .map_err(Fallback::after_write)?;
                     if !hidden {
                         sdb::refresh_submission_comments_count(pool, sub.id).await?;
                     }
@@ -2605,6 +2660,14 @@ async fn create_submission_action(
     let meta = sg::load_assignment_submit_meta(pool, asg.id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
+    if meta.has_asset_processors
+        && matches!(st_opt, Some("online_upload" | "online_text_entry"))
+        && perm
+            .ask(|p| p.feature_enabled(AccountId(asg.root_account_id), "lti_asset_processor"))
+            .await?
+    {
+        return Err(Fallback("LTI asset processor platform notification"));
+    }
     if !is_api && st_opt == Some("online_upload") {
         let allowed_exts = parse_allowed_extensions(meta.allowed_extensions.as_deref());
         if !allowed_exts.is_empty() {
@@ -2786,6 +2849,9 @@ async fn create_submission_action(
         request_id: &call.ctx.request_id(),
     };
 
+    if !meta.annotation_matches(&submit_opts) {
+        return Err(Fallback::raised("RuntimeError", "Invalid Attachment".into()));
+    }
     let res = match crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, asg.id, submission_uid, &submit_opts, now)).await? {
         Ok(r) => r,
         Err(e) => return grade_error_to_outcome(&call, e).map_err(Fallback::after_write),
@@ -3136,6 +3202,11 @@ async fn web_comment(
     let Some(course) = sgdb::course_by_id(pool, course_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    let instructors = if viewer == uid {
+        comment_instructors(&call, course_id, viewer).await?
+    } else {
+        Vec::new()
+    };
     // Rails' `find_or_create_submission` runs before authorization.
     let sub_id =
         sdb::find_or_create_submission_minimal(pool, course_id, asg.id, uid, asg.root_account_id, now)
@@ -3370,6 +3441,14 @@ async fn web_comment(
                 )
                 .await;
             } else {
+                let recipients: &[i64] = if viewer == t_uid {
+                    &instructors
+                } else {
+                    std::slice::from_ref(&t_uid)
+                };
+                canvas_db::submission_callbacks::send_comment_to_stream_recipients(pool, t_sub_id, recipients, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
                 if !hidden {
                     sdb::refresh_submission_comments_count(pool, t_sub_id).await?;
                 }

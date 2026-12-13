@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ModPerm, Outcome, accept_header, accept_language, check_english, find_course,
     modules_visible_to, no_content, parse_id, redirect_302,
-    require_web_user, wants_json, web_json, web_status_json, web_unauthorized, web_unauthorized_in,
+    require_web_user, wants_json, web_json, web_status_json, web_unauthorized_in,
 };
 use super::web_writes;
 use crate::AppState;
@@ -116,7 +116,7 @@ pub(super) async fn destroy_module_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module id")?;
+    let module_id = parse_id(&raw_module)?;
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let mods = mdb::context_modules_by_ids(pool, &[module_id]).await?;
@@ -198,7 +198,7 @@ pub(super) async fn remove_item_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let tag_id = parse_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
@@ -302,7 +302,7 @@ pub(crate) async fn progressions(
     }
     let lang = accept_language(&req);
     api::serve(app, req, move |call| {
-        progressions_action(call, course, lang, true)
+        progressions_action(call, course, lang)
     })
     .await
 }
@@ -313,7 +313,7 @@ pub(crate) async fn progressions_json(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| progressions_action(call, course, lang, true)).await
+    api::serve(app, req, move |call| progressions_action(call, course, lang)).await
 }
 
 pub(crate) async fn item_redirect(
@@ -340,8 +340,7 @@ pub(crate) async fn item_redirect(
             }
         }
     }
-    let lang = accept_language(&req);
-    api::serve(app, req, move |call| item_redirect_action(call, course, id, lang)).await
+    api::serve(app, req, move |call| item_redirect_action(call, course, id)).await
 }
 
 pub(crate) async fn module_redirect_first(
@@ -383,7 +382,7 @@ async fn show_module_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -467,7 +466,7 @@ async fn toggle_collapse_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -608,11 +607,7 @@ async fn progressions_action(
     call: Call,
     raw_course: String,
     lang: Option<String>,
-    is_json: bool,
 ) -> Outcome {
-    if !is_json {
-        return Err(Fallback("context_modules#progressions HTML view"));
-    }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -638,7 +633,7 @@ async fn progressions_action(
         })
         .await?;
     if !can_read {
-        return web_unauthorized_in(&call, is_json, course.id);
+        return web_unauthorized_in(&call, true, course.id);
     }
 
     let modules_perf = perm
@@ -647,7 +642,7 @@ async fn progressions_action(
     let mut active_mods = mdb::course_modules(pool, course.id, false).await?;
     if modules_perf {
         if let Some(raw_mid) = call.params.get("context_module_id") {
-            let mid = parse_id(raw_mid, "non-numeric context_module_id")?;
+            let mid = parse_id(raw_mid)?;
             active_mods.retain(|m| m.id == mid);
             if active_mods.is_empty() {
                 return Ok(web_status_json(&call, StatusCode::NOT_FOUND, json!([])));
@@ -658,7 +653,7 @@ async fn progressions_action(
     let now = call.ctx.clock.now_naive();
     if can_view_grades {
         if let Some(raw_uid) = call.params.get("user_id") {
-            let target_uid = parse_id(raw_uid, "non-numeric user_id")?;
+            let target_uid = parse_id(raw_uid)?;
             let enrs = mdb::student_enrollment_ids_for_user(pool, course.id, target_uid).await?;
             if enrs.is_empty() {
                 return Ok(call.error(ApiError::NotFound));
@@ -745,14 +740,15 @@ async fn item_redirect_action(
     call: Call,
     raw_course: String,
     raw_id: String,
-    lang: Option<String>,
 ) -> Outcome {
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    if call.ctx.accept_language.is_some() && call.ctx.login.is_some() {
+        crate::api::locale::infer(&call.ctx, crate::api::locale::Context::None).await?;
+    }
+    let tag_id = parse_id(&raw_id)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -849,7 +845,17 @@ async fn item_redirect_action(
             }
         }
         "Attachment" => format!("{}/courses/{}/files/{cid}{suffix}", call.origin, course.id),
-        "Quizzes::Quiz" | "Quiz" => {
+        // reevaluate_modules_if_locked loads tag.content first. There is no
+        // top-level Quiz constant for a pre-namespace polymorphic tag.
+        "Quiz" => {
+            crate::after_write::note_error_at(crate::page::error_pages::ErrorAt::new(
+                "Course",
+                course.id,
+                Some("modules"),
+            ));
+            return Err(Fallback::raised("NameError", "uninitialized constant Quiz".into()));
+        }
+        "Quizzes::Quiz" => {
             format!("{}/courses/{}/quizzes/{cid}{suffix}", call.origin, course.id)
         }
         "DiscussionTopic" => {
@@ -876,7 +882,7 @@ async fn item_redirect_action(
     if let Some(uid) = me {
         let lock = super::redirect_lock::content_locked_for(
             &mut perm,
-            course.id,
+            &course,
             tag.content_type_str(),
             tag.content_id.unwrap_or(0),
             uid,
@@ -915,8 +921,6 @@ async fn item_redirect_action(
             }
         }
     // write-safety-reset: me is None here, so the if-let-Some(uid) write branch did not run
-    } else if tag.content_type_str() == "Quiz" {
-        return Err(Fallback("item_redirect lockable content for nobody"));
     } else if let Some(touch_job) = super::redirect_lock::nobody_touches_on_unlock(
         pool,
         tag.content_type_str(),
@@ -943,7 +947,7 @@ async fn module_redirect_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -990,7 +994,7 @@ async fn module_redirect_action(
         return empty_module_redirect(&call, &headers, course.id, cm.id, cm.name.as_deref().unwrap_or(""));
     };
 
-    item_redirect_action(call, raw_course, tag.id.to_string(), lang).await
+    item_redirect_action(call, raw_course, tag.id.to_string()).await
 }
 
 /// `flash[:notice] = "There are no items in the module ..."` and a redirect to the

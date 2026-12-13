@@ -244,7 +244,7 @@ async fn item_redirect_mastery_paths_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let tid = parse_id(&raw_item, "non-numeric item id")?;
+    let tid = parse_id(&raw_item)?;
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
 

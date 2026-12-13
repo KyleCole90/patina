@@ -8,7 +8,7 @@ use axum::response::Response;
 use canvas_db::files_store::{self as fdb, NewAttachment};
 use canvas_db::rubrics_upload_tail::{self as rdb, RubricAssessmentImportRow};
 use canvas_jobs::queue::Strand;
-use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, enqueue as enqueue_ruby_job, shard_id_from_default};
+use canvas_jobs::ruby::{RubyOptions, enqueue as enqueue_ruby_job, shard_id_from_default};
 use canvas_policy::ids::{CourseId, UserId};
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use serde_json::{Map, Value, json};
@@ -73,7 +73,7 @@ async fn can_view_assessments(call: &Call, ctx: &ContextObj, assoc: (i64, &str, 
     match assoc.1 {
         "Course" => scope.courses.push(CourseId(assoc.2)),
         "Account" => scope.accounts.push(canvas_policy::ids::AccountId(assoc.2)),
-        _ => return Err(Fallback("rubric association outside a course or account")),
+        _ => return Ok(false),
     }
     let or_scope = OutcomesRubricsScope { rubric_associations: vec![assoc.0], ..OutcomesRubricsScope::default() };
     let mut perm = Perm::load(call, scope, &or_scope).await?;
@@ -117,10 +117,7 @@ async fn create_action(call: Call, raw_course: String, raw_assignment: String, f
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let Some(file) = file else {
-        if call.params.has("attachment") {
-            return Err(Fallback("rubric assessment import non-file attachment"));
-        }
+    if file.is_none() && matches!(call.params.value("attachment"), None | Some(api::Param::Null)) {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "message": "No file attached" }))));
     };
     let pool = call.ctx.app.db.default_pool();
@@ -152,7 +149,19 @@ async fn create_action(call: Call, raw_course: String, raw_assignment: String, f
     let root_account_id = canvas_db::courses_rows::course_by_id(pool, course_id)
         .await?
         .map(|c| c.root_account_id)
-        .ok_or(Fallback("assignment course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
+    let now = call.ctx.clock.now_naive();
+    let user_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    let Some(file) = file else {
+        let failure = super::common::invalid_upload(&call, call.params.value("attachment"), false);
+        rdb::create_rubric_assessment_import(pool, root_account_id, user_id, aid, course_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        let mut at = crate::page::error_pages::ErrorAt::new("Course", course_id, None);
+        at.before_format = true;
+        at.no_badge = true;
+        return failure.map_err(|e| crate::after_write::rescue(e, at));
+    };
     let raw_name = file.filename.as_deref().filter(|s| !s.is_empty()).unwrap_or("rubric_assessment_upload.csv").to_string();
     let ctype = file
         .content_type
@@ -161,8 +170,6 @@ async fn create_action(call: Call, raw_course: String, raw_assignment: String, f
         .map(str::to_string)
         .unwrap_or_else(|| file_store::mimetype(&raw_name).to_string());
     let store = LocalStore::from_env(call.ctx.app.test_mode)?;
-    let now = call.ctx.clock.now_naive();
-    let user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let import = rdb::create_rubric_assessment_import(pool, root_account_id, user_id, aid, course_id, now).await?;
 
     let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
@@ -200,7 +207,7 @@ async fn create_action(call: Call, raw_course: String, raw_assignment: String, f
     let import = rdb::finalize_rubric_assessment_import(pool, import.id, att.id, now).await.map_err(Fallback::after_write)?;
 
     // `import.schedule`
-    let job = RubyJob::PerformableMethod(PerformableMethod::on_record("RubricAssessmentImport", import.id, "run"));
+    let job = super::common::import_job(&call, "RubricAssessmentImport", import.id);
     let opts = RubyOptions {
         strand: Strand::N(format!("RubricAssessmentImport::run::{}", gid(root_account_id)), None),
         // an Array singleton, cast to a String column
@@ -209,6 +216,9 @@ async fn create_action(call: Call, raw_course: String, raw_assignment: String, f
         ..RubyOptions::default()
     };
     let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+    if ctype.contains("text") {
+        file_store::enqueue_infer_encoding(&mut conn, att.id, default_shard, now).await?;
+    }
     enqueue_ruby_job(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
     drop(conn);
 
@@ -224,7 +234,13 @@ async fn import_json(
     import: RubricAssessmentImportRow,
     att: (i64, Option<String>, Option<i64>),
 ) -> Result<Value, Fallback> {
-    let error_data: Value = import.error_data_text.as_deref().map(serde_json::from_str).transpose().map_err(|_| Fallback("error_data json"))?.unwrap_or(Value::Null);
+    let error_data: Value = import
+        .error_data_text
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(api::raised::db_err)?
+        .unwrap_or(Value::Null);
     let mut m = Map::new();
     m.insert("id".into(), json!(import.id));
     m.insert("root_account_id".into(), json!(import.root_account_id));

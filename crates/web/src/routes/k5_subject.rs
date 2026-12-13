@@ -836,6 +836,7 @@ async fn course_show_k5_subject(
         right_side: None,
         head_extra,
         keyboard_navigation: m.keyboard_navigation,
+        raw_env_paths: m.raw_env_paths,
         student_view_button,
         no_headers: embed_mode,
         remotes,

@@ -271,19 +271,7 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
 
     let mut sanitized_desc: Option<String> = None;
     if let Some(desc) = call.params.get("description") {
-        let links = |h: &str| h.contains("/files/") || h.contains("instructure_file_link");
-        if outcome.context_type.is_none() && (links(desc) || outcome.description.as_deref().is_some_and(links)) {
-            return Err(Fallback("global outcome description attachment associations"));
-        }
         sanitized_desc = Some(crate::user_content::sanitize(desc)?);
-    }
-
-    // Check side-effect callbacks: propagate_changes_to_rubrics / rollup_calculation
-    if perm
-        .site_admin_feature_enabled("outcomes_rollup_propagation")
-        .await?
-    {
-        return Err(Fallback("LearningOutcome rollup_calculation callback"));
     }
 
     let mut new_title = outcome.short_description.clone();
@@ -327,17 +315,9 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
         new_data = Some(crit.encode_into_data(outcome.data.as_deref())?);
     }
 
-    // Check if propagate_changes_to_rubrics would fire on updateable rubrics
     let content_changed = new_data != outcome.data
         || new_title != outcome.short_description
         || new_description != outcome.description;
-    if content_changed {
-        let updateable = db::updateable_rubrics_outcome_ids(pool, &[outcome.id]).await?;
-        if !updateable.is_empty() {
-            return Err(Fallback("LearningOutcome#propagate_changes_to_rubrics"));
-        }
-    }
-
     // Calculation method & int logic matching before_validation callbacks
     let root_for_ff = match (outcome.context_type.as_deref(), outcome.context_id) {
         (Some("Account"), Some(aid)) => perm
@@ -484,7 +464,17 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
     } else {
         None
     };
-    let updated = writes::update_outcome(
+    let updated = if outcome.short_description == new_title
+        && outcome.display_name == new_display_name
+        && outcome.description == new_description
+        && outcome.vendor_guid == new_vendor_guid
+        && outcome.data == new_data
+        && outcome.calculation_method.as_deref() == Some(calc_method.as_str())
+        && outcome.calculation_int == calc_int
+    {
+        outcome.clone()
+    } else {
+        writes::update_outcome(
         pool,
         &UpdateOutcome {
             id: outcome.id,
@@ -498,12 +488,38 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
             now: call.ctx.clock.now_naive(),
         },
     )
-    .await?;
+    .await?
+    };
     if let Some(a) = assoc {
-        a.apply(&crate::user_content::Req::from(&call), updated.id).await?;
+        a.apply(&crate::user_content::Req::from(&call), updated.id)
+            .await
+            .map_err(Fallback::after_write)?;
     }
 
-    render_single_outcome(&call, &mut perm, &updated, me).await
+    let now = call.ctx.clock.now_naive();
+    if content_changed {
+        super::callbacks::propagate_changes_to_rubrics(&call, &perm, &updated, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    super::callbacks::maybe_rollup_calculation(
+        &call,
+        &perm,
+        outcome.context_type.as_deref().zip(outcome.context_id),
+        outcome.id,
+        outcome.calculation_method.as_deref(),
+        &calc_method,
+        outcome.calculation_int,
+        calc_int,
+        outcome.data.as_deref(),
+        new_data.as_deref(),
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    render_single_outcome(&call, &mut perm, &updated, me)
+        .await
+        .map_err(Fallback::after_write)
 }
 
 async fn alignments_action(call: Call, raw_course_id: String) -> Outcome {

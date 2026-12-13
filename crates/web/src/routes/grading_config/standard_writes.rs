@@ -238,7 +238,7 @@ fn dump_data_fmt(data: &[(String, Num)], bigdecimal: bool) -> String {
         .iter()
         .map(|(name, value)| {
             let num = if bigdecimal {
-                match ruby_bigdecimal(value.v) {
+                match canvas_db::submissions_grading::ruby_bigdecimal(value.v) {
                     Some(bd) => Y::BigDecimal(bd),
                     None => Y::Float(value.v),
                 }
@@ -251,30 +251,6 @@ fn dump_data_fmt(data: &[(String, Num)], bigdecimal: bool) -> String {
         })
         .collect();
     yaml::encode(&Y::Array(rows))
-}
-
-/// Formats a 4-decimal-place rounded finite `f64` as Ruby's `BigDecimal#_dump`
-/// (e.g. `0.9 -> "9:0.9e0"`, `0.0 -> "9:0.0"`, `1.25 -> "18:0.125e1"`).
-fn ruby_bigdecimal(v: f64) -> Option<String> {
-    if !v.is_finite() {
-        return None;
-    }
-    let scaled = (v * 10_000.0).round() as i64;
-    if scaled == 0 {
-        return Some("9:0.0".to_string());
-    }
-    let neg = scaled < 0;
-    let abs = scaled.unsigned_abs();
-    let int_part = abs / 10_000;
-    let frac_part = abs % 10_000;
-    let prec = if int_part > 0 && frac_part > 0 { 18 } else { 9 };
-    let full = format!("{int_part}{frac_part:04}");
-    let trimmed_lead = full.trim_start_matches('0');
-    let lead_zeros = full.len() - trimmed_lead.len();
-    let exp = (full.len() as i32 - 4) - (lead_zeros as i32);
-    let sig = trimmed_lead.trim_end_matches('0');
-    let sign = if neg { "-" } else { "" };
-    Some(format!("{prec}:{sign}0.{sig}e{exp}"))
 }
 
 /// The context a standard belongs to, for `standard.grants_right?(:manage)`.

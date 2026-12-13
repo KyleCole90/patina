@@ -12,6 +12,7 @@ mod conditional;
 pub mod ctx;
 pub mod dynamic_settings;
 pub mod file_store;
+mod html_text;
 pub mod i18n;
 pub mod inflector;
 pub mod inst_access;

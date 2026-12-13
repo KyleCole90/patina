@@ -8,16 +8,15 @@
 //! - `GET  /api/v1/accounts/{account_id}/outcome_imports/{id}/created_group_ids`
 //! - `GET  /api/v1/courses/{course_id}/outcome_imports/{id}/created_group_ids`
 
-use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use canvas_db::files_store::{self as fdb, NewAttachment};
 use canvas_db::outcomes_rubrics_rows::{self as db, OutcomeImportRow};
 use canvas_db::outcomes_rubrics_writes as writes;
 use canvas_jobs::queue::Strand;
 use canvas_jobs::ruby::{
-    PerformableMethod, RubyJob, RubyOptions, enqueue as enqueue_ruby_job, shard_id_from_default,
+    RubyOptions, enqueue as enqueue_ruby_job, shard_id_from_default,
 };
 use canvas_policy::ids::UserId;
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
@@ -27,10 +26,9 @@ use super::common::{
     ContextObj, Outcome, Perm, ScopeKind, iso8601_utc, load_context, opt_time, parse_id,
     scope_for_context, serialize_user_json, serialize_user_json_in_account, unauthorized,
 };
-use crate::api::{self, ApiError, Call, Encoding, Fallback, Params};
-use crate::ctx::{Ctx, CtxError};
+use crate::api::{self, ApiError, Call, Fallback};
 use crate::file_store::{self, LocalStore};
-use crate::{AppState, proxy};
+use crate::AppState;
 
 const MAX_IMPORT_UPLOAD_BODY: usize = 32 * 1024 * 1024;
 
@@ -221,63 +219,27 @@ async fn create_dispatch(
     ctx_id: String,
     group_id: Option<String>,
 ) -> Response {
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, MAX_IMPORT_UPLOAD_BODY).await else {
-        return proxy::forward_parts(&app, parts, Body::empty(), "outcome_import body too large").await;
-    };
-    let ctx = match Ctx::build(&app, &parts).await {
-        Ok(c) => c,
-        Err(CtxError::Unsupported(why)) => {
-            return proxy::forward_parts(&app, parts, Body::from(bytes), why).await;
-        }
-        Err(e) => return e.into_response(),
-    };
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
-        return proxy::forward_parts(&app, parts, Body::from(bytes), "check_pending_otp").await;
+    let (mut parts, body) = req.into_parts();
+    let ct = parts
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    // PreventNonMultipartParse preserves non-JSON, non-multipart
+    // bodies as bytes, including application/x-www-form-urlencoded.
+    let lower = ct.to_ascii_lowercase();
+    if !lower.starts_with("multipart/form-data") && !lower.starts_with("application/json") {
+        parts.headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/octet-stream"),
+        );
     }
-    let enc = Encoding::from_headers(&parts.headers);
-    let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
-    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    let ct = h("content-type").unwrap_or("").to_string();
-    let ct_lower = ct.to_ascii_lowercase();
-    let is_multipart = ct_lower.starts_with("multipart/form-data");
-    let is_json = ct_lower.starts_with("application/json");
-
-    let mut multipart_form = None;
-    if is_json && !bytes.is_empty() {
-        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) {
-            params = params.with_json(map);
-        }
-    } else if is_multipart {
-        if let Some(form) = file_store::parse_multipart(&ct, &bytes) {
-            multipart_form = Some(form);
-        } else {
-            return proxy::forward_parts(
-                &app,
-                parts,
-                Body::from(bytes),
-                "outcome_import multipart parse",
-            )
-            .await;
-        }
-    }
-
-    let form_csrf = multipart_form.as_ref().and_then(|f| f.field("authenticity_token"));
-    let submitted = [params.get("authenticity_token"), form_csrf, h("x-csrf-token")];
-    if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-        return proxy::forward_parts(&app, parts, Body::from(bytes), "CSRF token").await;
-    }
-    let facts = crate::rescue::RequestFacts::new(&parts);
-    let scheme = h("x-forwarded-proto").unwrap_or("http");
-    let host = h("host").unwrap_or("localhost");
-    let call = Call {
-        ctx,
-        params,
-        enc,
-        origin: format!("{scheme}://{host}"),
-    };
-
-    let outcome: Outcome = async {
+    let facts_parts = parts.clone();
+    let req = Request::from_parts(parts, body);
+    api::serve_body(app, req, MAX_IMPORT_UPLOAD_BODY, Some("attachment"), move |call, bytes, file| async move {
+        let parsed_body = if lower.starts_with("application/json") { bytes.as_ref() } else { &[] };
+        let facts = crate::rescue::RequestFacts::with_body(&facts_parts, parsed_body);
         let context = match load_context(&call, scope, Some(&ctx_id)).await? {
             Ok(c) => c,
             Err(res) => return Ok(res),
@@ -290,12 +252,7 @@ async fn create_dispatch(
             return Ok(unauthorized(&call));
         }
 
-        let mp_field = |name: &str| -> Option<&str> {
-            call.params
-                .get(name)
-                .or_else(|| multipart_form.as_ref().and_then(|f| f.field(name)))
-        };
-        let import_type = mp_field("import_type")
+        let import_type = call.params.get("import_type")
             .filter(|s| !s.is_empty())
             .unwrap_or("instructure_csv");
         if import_type != "instructure_csv" {
@@ -321,7 +278,7 @@ async fn create_dispatch(
 
         let learning_outcome_group_id = match group_id
             .as_deref()
-            .or_else(|| mp_field("learning_outcome_group_id"))
+            .or_else(|| call.params.get("learning_outcome_group_id"))
         {
             Some(raw) if !raw.is_empty() => Some(parse_id(raw)?),
             _ => None,
@@ -332,14 +289,17 @@ async fn create_dispatch(
             content_type: String,
             bytes: Vec<u8>,
         }
-        let payload = if is_multipart {
-            let Some(file) = multipart_form
-                .as_ref()
-                .and_then(|f| f.file.as_ref())
-                .filter(|f| f.field_name == "attachment")
-            else {
-                return Err(Fallback("outcome_import non-file multipart attachment"));
-            };
+        let pool = call.ctx.app.db.default_pool();
+        let (ctx_type, ctx_id_num) = context.context_pair().expect("only called for a Course or an Account");
+        let root_account_id = context.root_account_id(call.ctx.domain_root_account.id);
+        let now = call.ctx.clock.now_naive();
+        let user_id = call.ctx.login.as_ref().map(|l| l.user.id);
+
+        let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+        // With an extension, body_file returns the value of its final
+        // set_file_attributes call (the MIME string), not request.body.
+        let mime = call.params.get("extension").map(|ext| api::Param::Str(file_store::mimetype(&format!("outcome_import.{ext}")).to_string()));
+        let payload = if let Some(file) = file {
             let raw_name = file
                 .filename
                 .as_deref()
@@ -357,16 +317,40 @@ async fn create_dispatch(
                 content_type: ctype,
                 bytes: file.bytes.clone(),
             }
-        } else if call.params.has("attachment") {
-            return Err(Fallback("outcome_import non-multipart attachment param"));
-        } else if let Some(ext) = mp_field("extension").filter(|s| !s.is_empty()) {
-            let fname = format!("outcome_import.{ext}");
-            let ctype = file_store::mimetype(&fname).to_string();
-            UploadPayload {
-                raw_filename: fname,
-                content_type: ctype,
-                bytes: bytes.to_vec(),
+        } else if let Some(value) = call.params.value("attachment").or(mime.as_ref()) {
+            crate::after_write::note_context(ctx_type, ctx_id_num);
+            let failure = super::common::invalid_upload(&call, Some(value), true);
+            writes::create_outcome_import(
+                pool,
+                ctx_type,
+                ctx_id_num,
+                learning_outcome_group_id,
+                import_type,
+                user_id,
+                now,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+            if matches!(value, api::Param::Str(s) if !s.trim().is_empty()) {
+                let key = if ctx_type == "Course" { "course_id" } else { "account_id" };
+                let mut pp = vec![(key, ctx_id.as_str())];
+                if let Some(gid) = group_id.as_deref() {
+                    pp.push(("learning_outcome_group_id", gid));
+                }
+                let act = crate::rescue::Action {
+                    controller: "outcome_imports_api",
+                    action: "create",
+                    path_params: &pp,
+                    format_json: true,
+                    context: Some((ctx_type, ctx_id_num)),
+                };
+                let raised = crate::rescue::Raised {
+                    class: "NoMethodError",
+                    message: "undefined method 'rewind' for an instance of String",
+                };
+                return crate::rescue::api_error(&call, &facts, &act, &raised).await.map_err(Fallback::after_write);
             }
+            return failure;
         } else {
             for part in ct.split(';').skip(1) {
                 if let Some((k, v)) = part.trim().split_once('=') {
@@ -403,15 +387,6 @@ async fn create_dispatch(
                 bytes: bytes.to_vec(),
             }
         };
-
-        let store = LocalStore::from_env(call.ctx.app.test_mode)?;
-        let pool = call.ctx.app.db.default_pool();
-        let (ctx_type, ctx_id_num) = context
-            .context_pair()
-            .expect("only called for a Course or an Account");
-        let root_account_id = context.root_account_id(call.ctx.domain_root_account.id);
-        let now = call.ctx.clock.now_naive();
-        let user_id = call.ctx.login.as_ref().map(|l| l.user.id);
 
         let import = writes::create_outcome_import(
             pool,
@@ -464,17 +439,16 @@ async fn create_dispatch(
         let import = writes::finalize_outcome_import(pool, import.id, att.id, now).await?;
 
         let shard_id = shard_id_from_default(default_shard);
-        let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
-            "OutcomeImport",
-            import.id,
-            "run",
-        ));
+        let job = super::common::import_job(&call, "OutcomeImport", import.id);
         let opts = RubyOptions {
             strand: Strand::One(format!("OutcomeImport::run::{root_gid}")),
             shard_id,
             ..RubyOptions::default()
         };
         let mut conn = pool.acquire().await?;
+        if payload.content_type.contains("text") {
+            file_store::enqueue_infer_encoding(&mut conn, att.id, default_shard, now).await?;
+        }
         enqueue_ruby_job(&mut conn, &job, &opts, now)
             .await
             .map_err(Fallback::after_write)?;
@@ -482,13 +456,7 @@ async fn create_dispatch(
 
         let body = serialize_outcome_import(&call, &context, &import).await.map_err(Fallback::after_write)?;
         Ok(call.json(body))
-    }
-    .await;
-
-    match outcome {
-        Ok(res) => res,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
-    }
+    }).await
 }
 
 async fn created_group_ids(

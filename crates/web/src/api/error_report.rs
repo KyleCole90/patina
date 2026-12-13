@@ -513,6 +513,10 @@ fn push_request_env(data: &mut Vec<(Y, Y)>, parts: &Parts, path_parameters: &[(&
             .map(|&(k, v)| match (k, v) {
                 (_, NIL) => format!("{k}: nil"),
                 ("format", CSV_DEFAULT) => "format: :csv".into(),
+                // This route uses a symbol default, unlike ApiRouteSet.
+                ("format", "json") if path_parameters.contains(&("controller", "rubric_assessment_imports")) => {
+                    "format: :json".into()
+                }
                 _ => format!("{k}: {}", ruby_str(v)),
             })
             .collect();
@@ -803,7 +807,7 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
     let mut out = Vec::new();
     // `ApiRouteSet`'s `format: :json` default; `/api/graphql` is routed
     // outside it
-    if api && raw != "/api/graphql" {
+    if (api && raw != "/api/graphql") || controller == "rubric_assessment_imports" {
         let format = match (controller, action) {
             ("group_categories", "export" | "export_tags") => CSV_DEFAULT,
             _ => "json",

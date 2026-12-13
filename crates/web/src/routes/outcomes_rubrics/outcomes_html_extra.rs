@@ -16,8 +16,6 @@ use canvas_core::yaml::{self, RubyValue};
 use canvas_db::outcomes_html_extra as edb;
 use canvas_db::outcomes_rubrics_rows as db;
 use canvas_db::outcomes_rubrics_writes as writes;
-use canvas_jobs::queue::OnConflict;
-use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, enqueue as enqueue_ruby_job, shard_id_from_default};
 use canvas_policy::ids::UserId;
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use serde_json::{Map, Value, json};
@@ -107,32 +105,7 @@ pub async fn enqueue_outcome_rollup_calculation(State(app): State<AppState>, req
                 json!({ "error": "Invalid course or student" }),
             )));
         };
-        let default_shard = canvas_db::default_shard_id(pool).await?;
-        let shard_id = shard_id_from_default(default_shard);
-        let now = call.ctx.clock.now_naive();
-        let run_at = now + chrono::Duration::minutes(1);
-        let job = RubyJob::PerformableMethod(
-            PerformableMethod::on_class(
-                "Outcomes::StudentOutcomeRollupCalculationService",
-                "call",
-            )
-            .kwargs(vec![
-                ("course_id".into(), RubyValue::Int(course.id)),
-                ("student_id".into(), RubyValue::Int(student_id)),
-            ]),
-        );
-        let opts = RubyOptions {
-            singleton: Some(format!("calculate_for_student:{}:{student_id}", course.id)),
-            on_conflict: Some(OnConflict::Overwrite),
-            run_at: Some(run_at),
-            shard_id,
-            ..RubyOptions::default()
-        };
-        let mut conn = pool.acquire().await?;
-        enqueue_ruby_job(&mut conn, &job, &opts, now)
-            .await
-            .map_err(Fallback::after_write)?;
-        drop(conn);
+        super::callbacks::enqueue_student_rollups(pool, course.id, &[student_id], call.ctx.clock.now_naive()).await?;
 
         Ok(call.json(json!({
             "message": format!("Rollup calculation enqueued for student {student_id} in course {}", course.id),
@@ -492,14 +465,24 @@ pub async fn course_outcome_align(
     Path((cid, oid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| align_outcome(call, ScopeKind::Course, cid, oid)).await
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        let res = align_outcome(call, ScopeKind::Course, cid, oid).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+    })
+    .await
 }
 pub async fn account_outcome_align(
     State(app): State<AppState>,
     Path((aid, oid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| align_outcome(call, ScopeKind::Account, aid, oid)).await
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        let res = align_outcome(call, ScopeKind::Account, aid, oid).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+    })
+    .await
 }
 pub async fn course_alignment_redirect(
     State(app): State<AppState>,
@@ -864,6 +847,7 @@ async fn outcome_result_redirect(
         Err(res) => return Ok(res),
     };
     let (ct, cid) = ctx.context_pair().unwrap();
+    crate::after_write::note_error_at(crate::page::error_pages::ErrorAt::new(ct, cid, Some("outcomes")));
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
@@ -880,9 +864,7 @@ async fn outcome_result_redirect(
         return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let Some(rcid) = result.context_id else {
-        // `authorized_action(@result.context, ...)` raises on nil; its 500 page
-        // keeps the outcomes tab, which a raise from a `Call` route doesn't
-        return Err(Fallback("outcome_result missing context"));
+        return Err(Fallback::nil_method("grants_any_right?"));
     };
     let rctx = match load_context(&call, ScopeKind::Course, Some(&rcid.to_string())).await? {
         Ok(c) => c,
@@ -899,8 +881,11 @@ async fn outcome_result_redirect(
             Some((atype, aid)) if atype == "Submission" => Some(aid),
             _ => None,
         },
-        (Some("Quizzes::QuizSubmission"), Some(_)) if result.associated_asset_id.is_some() => {
-            return Err(Fallback("outcome_result quiz submission artifact"));
+        (Some("Quizzes::QuizSubmission"), Some(qsid)) => {
+            if let Some(loc) = quiz_artifact_location(&call, rcid, oid, qsid, &result).await? {
+                return crate::routes::modules::redirect_302(&loc, true);
+            }
+            None
         }
         _ => None,
     };
@@ -924,6 +909,61 @@ async fn outcome_result_redirect(
     };
     let loc = format!("{}/courses/{rcid}/assignments/{asg_id}/submissions/{user_id}", call.origin);
     crate::routes::modules::redirect_302(&loc, true)
+}
+
+async fn quiz_artifact_location(
+    call: &Call,
+    course_id: i64,
+    outcome_id: i64,
+    qsid: i64,
+    result: &edb::LorFullRow,
+) -> Result<Option<String>, Fallback> {
+    use canvas_db::quizzes_store as qdb;
+    let pool=call.ctx.app.db.default_pool();
+    let Some(asset)=result.associated_asset_id else {return Ok(None)};
+    let Some(qs)=qdb::find_quiz_submission(pool,None,qsid,false).await? else {return Ok(None)};
+    let question=match result.associated_asset_type.as_deref() {
+        Some("Quizzes::Quiz") if qdb::find_quiz_by_id(pool,asset).await?.is_some() => {
+            let alignment=match result.content_tag_id {
+                Some(id)=>edb::find_outcome_alignment_by_id(pool,outcome_id,id).await?,
+                None=>None,
+            };
+            match alignment
+                .filter(|a| a.content_type.as_deref() == Some("AssessmentQuestionBank"))
+                .and_then(|a| a.content_id)
+            {
+                Some(bank) => edb::first_question_in_aligned_bank(pool, asset, bank).await?,
+                None => None,
+            }
+        }
+        Some("AssessmentQuestion") if qdb::find_assessment_question(pool,asset).await?.is_some() => {
+            let data=qs.quiz_data.as_deref().map(api::raised::yaml).transpose()?;
+            let found=data.as_ref().and_then(|v|v.as_array()).and_then(|questions|
+                questions.iter().find(|q|q.get("assessment_question_id").and_then(|v|v.as_i64())==Some(asset))
+            );
+            Some(found.and_then(|q|q.get("id")).and_then(|v|v.as_i64()).unwrap_or(asset))
+        }
+        _ => return Ok(None),
+    };
+    let current = qs.attempt.ok_or_else(|| Fallback::nil_method("<="))?;
+    let target = result
+        .attempt
+        .ok_or_else(|| Fallback::raised("ArgumentError", "comparison of Integer with nil failed".into()))?;
+    let version = if current <= target {
+        qdb::version_number(pool, "Quizzes::QuizSubmission", qs.id).await?
+    } else {
+        crate::routes::quizzes::common::load_submitted_attempts(pool, &qs)
+            .await?
+            .into_iter()
+            .find(|(_, row)| row.attempt.is_some_and(|a| a >= target))
+            .map(|(number, _)| number)
+            .ok_or_else(|| Fallback::nil_method("version_number"))?
+    };
+    let anchor = question.map(|id| format!("#question_{id}")).unwrap_or_default();
+    Ok(Some(format!(
+        "{}/courses/{course_id}/quizzes/{}/history?quiz_submission_id={qsid}&version={version}{anchor}",
+        call.origin, qs.quiz_id
+    )))
 }
 
 async fn associated_account_codes(
@@ -1132,6 +1172,9 @@ async fn align_outcome(call: Call, scope: ScopeKind, raw_ctx: String, raw_oid: S
         now,
     )
     .await?;
+    edb::touch_context(pool, ct, cid, now)
+        .await
+        .map_err(Fallback::after_write)?;
     let mut ct_obj = ct_full_json(&ct_row);
     ct_obj.insert("quiz_lti".into(), json!(false));
     ct_obj.insert(
@@ -1147,22 +1190,18 @@ async fn resolve_align_asset(
     cid: i64,
     asset_str: &str,
 ) -> Result<Option<(&'static str, i64, Option<String>, &'static str)>, Fallback> {
-    if asset_str.is_empty() {
-        return Ok(None);
+    let Some((key, raw)) = asset_str.rsplit_once('_') else { return Ok(None) };
+    let aid = crate::api::paginate::ruby_to_i(raw);
+    if key == "context_external_tool" {
+        let tool = canvas_db::lti_rows::find_active_tool_in_context(pool, ct, cid, aid).await?;
+        return Ok(tool.map(|t| ("ContextExternalTool", aid, Some(t.name), "none")));
     }
-    if let Some(rest) = asset_str.strip_prefix("assignment_") {
-        if ct != "Course" {
-            return Ok(None);
-        }
-        let Ok(aid) = parse_id(rest) else {
-            return Ok(None);
-        };
-        if let Some((id, title)) = edb::find_assignment_in_course_for_align(pool, cid, aid).await? {
-            return Ok(Some(("Assignment", id, title, "points")));
-        }
-        return Ok(None);
-    }
-    Err(Fallback("outcomes#align non-assignment asset_string"))
+    let kind = key.to_ascii_lowercase();
+    let found = edb::alignment_asset(pool, ct, cid, &kind, aid).await?;
+    Ok(found.map(|(class, title)| {
+        let mastery = if class == "Assignment" { "points" } else { "none" };
+        (class, aid, Some(title), mastery)
+    }))
 }
 
 async fn alignment_redirect(
@@ -1292,9 +1331,6 @@ async fn account_outcome_show_page(
     let account_id = page::account_id_param(&req, &raw_account).await?;
     // `@context.linked_learning_outcomes.find(params[:id])`
     let outcome_id = api::find::find_id(&raw_outcome)?;
-    if req.params.get("sort").is_some() || req.params.get("page").is_some() {
-        return Err(Fallback("account outcomes#show sort/page"));
-    }
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account_id, ACCOUNT_OUTCOMES_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -1328,49 +1364,26 @@ async fn account_outcome_show_page(
         let gp = crate::routes::groups_collab::pages::render_unauthorized_in_account_env;
         return gp(&req, &shell, &headers, ctx, env, Some("outcomes")).await;
     }
-    let alignments = edb::outcome_active_alignments_for_context(pool, outcome.id, "Account", account_id).await?;
     let codes = if outcome.context_type.as_deref() == Some("Account") && outcome.context_id == Some(account_id) {
         None
     } else {
         let cids = edb::account_all_course_ids(pool, account_id).await?;
         Some(cids.into_iter().map(|id| format!("course_{id}")).collect::<Vec<_>>())
     };
-    let results = edb::outcome_active_results_for_account(pool, outcome.id, codes.as_deref()).await?;
-
-    env.insert(
-        "PERMISSIONS".into(),
-        json!({ "manage_outcomes": ctx.can("manage_outcomes") }),
-    );
-
+    let (content, right_side) = super::html::outcome_show_body(
+        &req,
+        outcome.id,
+        "Account",
+        account_id,
+        &format!("/accounts/{account_id}"),
+        codes.as_deref(),
+    )
+    .await?;
+    env.insert("PERMISSIONS".into(), json!({ "manage_outcomes": true }));
     let short_desc = outcome.short_description.as_deref().unwrap_or("");
-    let short_desc_esc = html_escape(short_desc);
-    let desc_html = outcome.description.as_deref().unwrap_or("");
-    let mut content = String::with_capacity(2048);
-    let _ = write!(
-        content,
-        "<h1>{short_desc_esc}</h1>\n<div class=\"description\">{desc_html}</div>\n"
-    );
-    content.push_str("<ul id=\"outcome_alignments\">\n");
-    for al in &alignments {
-        let t = html_escape(al.title.as_deref().unwrap_or(""));
-        let _ = writeln!(content, "  <li id=\"alignment_{}\">{t}</li>", al.id);
-    }
-    content.push_str("</ul>\n<ul id=\"outcome_results\">\n");
-    for (rid, score, possible, _mastery, _assessed, title, _uid, _uname) in &results {
-        let t = html_escape(title.as_deref().unwrap_or(""));
-        let sc = score.map(|s| format!("{s}")).unwrap_or_default();
-        let po = possible.map(|p| format!("{p}")).unwrap_or_default();
-        let _ = writeln!(content, "  <li id=\"result_{rid}\">{t} ({sc}/{po})</li>");
-    }
-    content.push_str("</ul>\n");
-
-    let right_side = format!(
-        "<a class=\"btn button-sidebar-wide\" href=\"/accounts/{account_id}/outcomes\">\n    <i class=\"icon-arrow-left\"></i>\n    Back to Outcomes\n  </a>\n"
-    );
-
     let page_spec = ctx.page(Page {
         title: Some(short_desc.to_string()),
-        js_bundles: vec!["outcome_details"],
+        js_bundles: vec!["outcome_alignment_v2"],
         css_bundles: vec!["learning_outcomes"],
         env,
         crumbs: vec![

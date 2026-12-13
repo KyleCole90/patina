@@ -159,6 +159,67 @@ fn matching_tool(url: &str, tools: &[Ranked], detect_ties: bool) -> Match {
     Match::None
 }
 
+/// `Lti::ToolFinder.from_url` for content tags. Equal-ranked matches use the
+/// first candidate, preserving the database's id order within each rank.
+pub(crate) async fn course_tag_tool(
+    pool: &canvas_db::PgPool,
+    course: &canvas_db::modules_rows::CourseRow,
+    url: Option<&str>,
+    preferred: Option<i64>,
+    use_controls: bool,
+) -> Result<Option<ExternalToolRow>, Fallback> {
+    let contexts = course_contexts(pool, course.id, course.account_id).await?;
+    let client = match preferred {
+        Some(id) => db::find_external_tool(pool, id).await?.and_then(|t| t.developer_key_id),
+        None => None,
+    };
+    let mut ranked = potential_matching_tools(pool, &contexts, false, preferred, client).await?;
+    ranked.retain(|r| !matches!(r.tool.workflow_state.as_str(), "deleted" | "disabled"));
+    // `available_in_context?` accepts the preferred tool when it has no
+    // registration or no control. The general scope also retains all 1.1s.
+    let mut pref = ranked
+        .iter()
+        .find(|r| Some(r.tool.id) == preferred)
+        .map(|r| r.tool.clone());
+    if use_controls {
+        let ids = contexts
+            .iter()
+            .filter_map(|c| match c {
+                ToolContext::Account(id) => Some(*id),
+                ToolContext::Course(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let paths = super::lti_apps::context_control_paths(&ids, Some(course.id));
+        let available = db::context_control_available_deployment_ids(pool, &paths).await?;
+        if let Some(tool) = &pref
+            && tool.lti_registration_id.is_some()
+            && !available.contains(&tool.id)
+            && canvas_db::lti_gates_rows::active_control_paths(pool, &[tool.id])
+                .await?
+                .iter()
+                .any(|(_, path)| paths.contains(path))
+        {
+            pref = None;
+        }
+        ranked.retain(|r| r.tool.lti_version == "1.1" || available.contains(&r.tool.id));
+    }
+    let pref = pref.as_ref();
+    let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
+        return Ok(pref.cloned());
+    };
+    let matched = match matching_tool(url, &ranked, false) {
+        Match::Tool(t) => Some(*t),
+        Match::None | Match::Ambiguous => None,
+    };
+    if let Some(tool) = pref
+        && super::settings::tool_matches_host(tool, url)
+        && (tool.lti_version == "1.3" || !matched.as_ref().is_some_and(|t| t.lti_version == "1.3"))
+    {
+        return Ok(Some(tool.clone()));
+    }
+    Ok(matched)
+}
+
 /// `Lti::ToolFinder.associated_1_1_tool(tool, context, launch_url)`.
 pub(crate) async fn associated_1_1_tool(
     pool: &canvas_db::PgPool,

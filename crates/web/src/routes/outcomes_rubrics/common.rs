@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 
 use axum::http::StatusCode;
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::outcomes_rubrics_rows::{
     self as db, AccountRow, ContentTagRow, CourseRow, LearningOutcomeGroupRow, LearningOutcomeRow,
@@ -104,7 +103,7 @@ pub fn not_found_in(ctx: &ContextObj, tab: Option<&'static str>) -> crate::api::
 pub fn unauthorized_in(ctx: &ContextObj, tab: Option<&'static str>) -> crate::api::Fallback {
     match ctx.context_pair() {
         Some((kind, id)) => crate::api::Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(kind, id, tab)),
-        None => crate::api::Fallback("unauthorized page without a context"),
+        None => crate::api::Fallback::UNAUTHORIZED,
     }
 }
 
@@ -116,6 +115,9 @@ pub fn unauthorized(call: &Call) -> Response {
     })
 }
 
+#[derive(Clone)]
+pub(super) struct Rejection(pub String);
+
 /// `reject!(cause, status)` (`lib/request_error.rb`).
 pub fn reject(call: &Call, status: StatusCode, message: impl Into<String>) -> Response {
     let status_str = match status {
@@ -126,10 +128,13 @@ pub fn reject(call: &Call, status: StatusCode, message: impl Into<String>) -> Re
         StatusCode::UNPROCESSABLE_ENTITY => "unprocessable_entity",
         _ => "internal_server_error",
     };
-    call.error(ApiError::Json(
+    let message = message.into();
+    let mut response = call.error(ApiError::Json(
         status,
-        json!({ "status": status_str, "message": message.into() }),
-    ))
+        json!({ "status": status_str, "message": message }),
+    ));
+    response.extensions_mut().insert(Rejection(message));
+    response
 }
 
 pub fn iso8601_utc(dt: NaiveDateTime) -> String {
@@ -158,10 +163,7 @@ pub fn opt_time(dt: Option<NaiveDateTime>) -> Value {
 }
 
 pub fn parse_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(id) = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw)) else {
-        return Err(Fallback("non-numeric id"));
-    };
-    Ok(id)
+    Ok(crate::api::find::find_id(raw)?.unwrap_or(crate::api::find::NO_ROW))
 }
 
 /// `get_context` for Account, Course, or Global routes.
@@ -176,12 +178,9 @@ pub async fn load_context(
         ScopeKind::Global => Ok(Ok(ContextObj::Global)),
         ScopeKind::Account => {
             let raw = raw_id.unwrap_or_default();
-            let id = match raw {
-                "self" => call.ctx.domain_root_account.id,
-                "site_admin" => crate::site_admin::id(&call.ctx).await?,
-                "default" => crate::site_admin::default_id(&call.ctx).await?,
-                other => parse_id(other)?,
-            };
+            let id = crate::api::find::account_id(&call.ctx, raw)
+                .await?
+                .ok_or(Fallback::NOT_FOUND)?;
             let Some(acct) = db::find_account(pool, id).await? else {
                 return Err(Fallback::NOT_FOUND);
             };
@@ -693,7 +692,7 @@ impl OutcomeCriterion {
             Some(raw) => match crate::api::raised::yaml(raw)? {
                 Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => entries,
                 Yaml::Nil => vec![],
-                _ => return Err(Fallback("non-hash outcome data YAML")),
+                other => return Err(symbol_key_error(&other)?),
             },
             None => vec![],
         };
@@ -811,7 +810,7 @@ impl ResolvedProficiency {
 
 /// `context.resolved_outcome_proficiency`.
 /// If `account_level_mastery_scales` is enabled and no row exists in the chain, Rails
-/// calls `OutcomeProficiency.find_or_create_default!(root)` (a write on read!), so we fall back.
+/// calls `OutcomeProficiency.find_or_create_default!(root)` (a write on read).
 pub async fn resolved_outcome_proficiency(
     call: &Call,
     perm: &Perm<'_>,
@@ -1162,8 +1161,10 @@ pub fn outcome_link_json(
     };
     let mut h = Map::new();
     // ContentTag#as_json merges methods: :quiz_lti with only: %w[context_type context_id]
-    h.insert("context_type".into(), Value::String(link.context_type.clone()));
-    h.insert("context_id".into(), json!(link.context_id));
+    // Global tags use the group as their database context.
+    let global = link.context_type == "LearningOutcomeGroup";
+    h.insert("context_type".into(), json!((!global).then_some(&link.context_type)));
+    h.insert("context_id".into(), json!((!global).then_some(link.context_id)));
     h.insert("quiz_lti".into(), json!(false));
     h.insert(
         "url".into(),
@@ -1222,4 +1223,44 @@ pub async fn can_edit_outcome(
                 .await
         }
     }
+}
+
+/// A serialized attribute was indexed by a symbol, as in data[:rubric_criterion].
+pub(super) fn symbol_key_error(value: &Yaml) -> Result<Fallback, Fallback> {
+    Ok(match value {
+        Yaml::Array(_) | Yaml::Int(_) => Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()),
+        Yaml::Str(_) | Yaml::Symbol(_) => Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()),
+        other => Fallback::no_method_on("[]", &crate::api::Param::from_json(crate::api::raised::yaml_as_json(other)?)),
+    })
+}
+
+/// Attachment.create_data_attachment runs after the import was saved in its
+/// initializing state. Prepare its terminal response before doing that write.
+pub(super) fn invalid_upload(call: &Call, data: Option<&crate::api::Param>, api: bool) -> Outcome {
+    use crate::api::Param;
+    if let Some(value) = data {
+        if !matches!(value, Param::Null | Param::Bool(false)) && !value.text().is_some_and(|s| s.trim().is_empty()) {
+            return Err(Fallback::no_method_on("rewind", value));
+        }
+    }
+    if !api {
+        return Err(Fallback::RECORD_INVALID);
+    }
+    let message = "File data could not be found";
+    Ok(call.error(ApiError::Json(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({"errors":[{"field":null,"message":message,"error_code":message}]}),
+    )))
+}
+
+/// Import#schedule delays its own run method. Local/test jobs preserve
+/// sender identity.
+pub(super) fn import_job(call: &Call, model: &str, id: i64) -> canvas_jobs::ruby::RubyJob {
+    use canvas_jobs::ruby::{PerformableMethod, RubyJob, Sender};
+    let sender = if call.ctx.app.test_mode {
+        Sender::SelfObject
+    } else {
+        Sender::Bypass
+    };
+    RubyJob::PerformableMethod(PerformableMethod::on_record(model, id, "run").sender(sender))
 }

@@ -150,6 +150,14 @@ pub use shards::{Shard, Shards, default_shard_id};
 pub use sqlx::{Error, PgPool};
 pub use sqlx::PgConnection;
 
+/// Ruby String#unicode_normalize(:nfc), using PostgreSQL's Unicode tables.
+pub async fn normalize_nfc(pool: &PgPool, text: &str) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("SELECT normalize($1, NFC)")
+        .bind(text)
+        .fetch_one(pool)
+        .await
+}
+
 /// `connection.verify!`: one round trip.
 pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1").execute(pool).await.map(drop)

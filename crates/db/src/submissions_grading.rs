@@ -30,6 +30,8 @@ pub enum GradeError {
     Forbidden(String),
     /// Resource not found (e.g. invalid `custom_grade_status_id`) -> HTTP 404
     NotFound,
+    /// A missing quiz attempt or completed score aborts Submission#save.
+    NilMethod(&'static str),
     /// Unported edge case -> caller maps to `Fallback(reason)`
     Fallback(&'static str),
     Db(sqlx::Error),
@@ -103,6 +105,30 @@ fn generate_anonymous_id(existing: &HashSet<String>) -> String {
 // ---------------------------------------------------------------------------
 // Decimal & GradingStandard math (mirrors Ruby BigDecimal + GradingStandard)
 // ---------------------------------------------------------------------------
+
+/// Formats a 4-decimal-place rounded finite `f64` as Ruby's `BigDecimal#_dump`
+/// (e.g. `0.9 -> "9:0.9e0"`, `0.0 -> "9:0.0"`, `1.25 -> "18:0.125e1"`).
+pub fn ruby_bigdecimal(v: f64) -> Option<String> {
+    if !v.is_finite() {
+        return None;
+    }
+    let scaled = (v * 10_000.0).round() as i64;
+    if scaled == 0 {
+        return Some("9:0.0".to_string());
+    }
+    let neg = scaled < 0;
+    let abs = scaled.unsigned_abs();
+    let int_part = abs / 10_000;
+    let frac_part = abs % 10_000;
+    let prec = if int_part > 0 && frac_part > 0 { 18 } else { 9 };
+    let full = format!("{int_part}{frac_part:04}");
+    let trimmed_lead = full.trim_start_matches('0');
+    let lead_zeros = full.len() - trimmed_lead.len();
+    let exp = (full.len() as i32 - 4) - (lead_zeros as i32);
+    let sig = trimmed_lead.trim_end_matches('0');
+    let sign = if neg { "-" } else { "" };
+    Some(format!("{prec}:{sign}0.{sig}e{exp}"))
+}
 
 const SCALE: i128 = 1_000_000;
 
@@ -1179,7 +1205,7 @@ impl SubmissionFullRow {
             (Yaml::Str("excused".into()), opt_bool(self.excused)),
             (Yaml::Str("graded_anonymously".into()), opt_bool(self.graded_anonymously)),
             (Yaml::Str("late_policy_status".into()), opt_str(&self.late_policy_status)),
-            (Yaml::Str("points_deducted".into()), opt_f64(self.points_deducted)),
+            (Yaml::Str("points_deducted".into()), self.points_deducted.and_then(ruby_bigdecimal).map_or(Yaml::Nil, Yaml::BigDecimal)),
             (Yaml::Str("grading_period_id".into()), opt_i64(self.grading_period_id)),
             (Yaml::Str("seconds_late_override".into()), opt_i64(self.seconds_late_override)),
             (Yaml::Str("lti_user_id".into()), opt_str(&self.lti_user_id)),
@@ -1253,85 +1279,15 @@ async fn update_line_item_result(
     Ok(())
 }
 
-async fn check_write_guards(
-    pool: &PgPool,
-    assignment_id: i64,
-    user_ids: &[i64],
-    now: NaiveDateTime,
-) -> Result<(), GradeError> {
-    if crate::speedgrader_rows::any_submission_notifications_exist(pool).await? {
-        return Err(GradeError::Fallback("grade_student notifications exist"));
+/// Submission writes run inside the request's module-action collector.
+/// It drains the conditional-release, progression, notification and observer
+/// callbacks after saving. Preflight-only callers need no collector.
+fn require_module_actions() -> Result<(), GradeError> {
+    if !crate::module_events::active() {
+        return Err(GradeError::Db(sqlx::Error::Protocol(
+            "submission save without a module action collector".into(),
+        )));
     }
-    check_guards_besides_notifications(pool, assignment_id, user_ids, now).await
-}
-
-/// `check_write_guards` without its notification check, for a caller that
-/// knows which `Submission` broadcasts its save can send.
-async fn check_guards_besides_notifications(
-    pool: &PgPool,
-    assignment_id: i64,
-    user_ids: &[i64],
-    now: NaiveDateTime,
-) -> Result<(), GradeError> {
-    let audit_part = auditors::partition("auditor_grade_change_records", now);
-    let mut conn = pool.acquire().await?;
-    if !auditors::partition_exists(&mut conn, &audit_part).await? {
-        return Err(GradeError::Fallback("grade_student missing audit partition"));
-    }
-    drop(conn);
-
-    let has_cr: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.conditional_release_rules
-            WHERE trigger_assignment_id = $1 AND deleted_at IS NULL
-         )",
-    )
-    .bind(assignment_id)
-    .fetch_one(pool)
-    .await?;
-    // the caller queues the handler and runs the module actions when it collects them
-    if has_cr && (!crate::module_events::active() || crate::module_events::conditional_release_tuned(pool).await?) {
-        return Err(GradeError::Fallback("grade_student conditional release"));
-    }
-
-    let has_module_tag: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.content_tags ct
-            INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id
-            WHERE ct.content_type = 'Assignment' AND ct.content_id = $1
-              AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
-              AND cm.workflow_state <> 'deleted'
-              AND cm.completion_requirements IS NOT NULL
-              AND cm.completion_requirements <> ''
-              AND cm.completion_requirements <> E'--- []\\n'
-         )",
-    )
-    .bind(assignment_id)
-    .fetch_one(pool)
-    .await?;
-    // the caller runs the module actions when it collects them (`module_events`)
-    if has_module_tag && !crate::module_events::active() {
-        return Err(GradeError::Fallback("grade_student module completion"));
-    }
-
-    if !user_ids.is_empty() {
-        let has_alerts: bool = sqlx::query_scalar(
-            "SELECT EXISTS(
-                SELECT 1 FROM public.observer_alert_thresholds
-                WHERE user_id = ANY($1)
-                  AND workflow_state = 'active'
-                  AND alert_type IN ('assignment_grade_high', 'assignment_grade_low')
-             )",
-        )
-        .bind(user_ids)
-        .fetch_one(pool)
-        .await?;
-        // with a collector, the save pushes the alerts for the web layer to write
-        if has_alerts && !crate::module_events::active() {
-            return Err(GradeError::Fallback("grade_student observer alerts"));
-        }
-    }
-
     Ok(())
 }
 
@@ -1575,7 +1531,8 @@ async fn insert_grade_change_audit(
     request_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let table = auditors::partition("auditor_grade_change_records", now);
+    let mut tx = pool.begin().await?;
+    let table = auditors::ensure_grade_change_partition(&mut tx, now).await?;
     let uuid = generate_uuid_v4();
     let autograded = sub.grader_id.is_some_and(|g| g < 0);
     let grader_id = if autograded { None } else { sub.grader_id };
@@ -1617,9 +1574,9 @@ async fn insert_grade_change_audit(
     .bind(version_number)
     .bind(created_at)
     .bind(sub.grading_period_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    tx.commit().await
 }
 
 async fn insert_anonymous_or_moderation_event(
@@ -2011,6 +1968,8 @@ enum Versioning {
 
 #[derive(Default)]
 struct SaveOpts<'a> {
+    /// Completing a pending classic quiz invokes grade_submission! within this save.
+    completes_quiz: bool,
     regraded: bool,
     audit_grade_changes: bool,
     versioning: Versioning,
@@ -2493,6 +2452,36 @@ async fn save_submission_with_callbacks(
         None => sub.to_version_yaml(),
     };
 
+    // QuizSubmission#grade_submission! reloads the linked submission.
+    // Its save updates the current version before the outer explicit
+    // version is inserted, and final-score callbacks see a graded row.
+    if opts.completes_quiz {
+        sub.workflow_state = "graded".to_string();
+        sub.graded_at = Some(now);
+        sqlx::query("UPDATE public.submissions SET workflow_state = 'graded', graded_at = $2 WHERE id = $1")
+            .bind(sub.id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        let nested = &[
+            "updated_at",
+            "workflow_state",
+            "body",
+            "excused",
+            "custom_grade_status_id",
+            "late_policy_status",
+            "seconds_late_override",
+        ];
+        crate::submission_callbacks::send_to_stream(pool, sub, nested, now).await?;
+        let current = max_submission_version_number(pool, sub.id).await?;
+        let yaml = sub.to_loaded_version_yaml(nested);
+        if current == 0 {
+            insert_submission_version_and_index(pool, sub, yaml, now).await?;
+        } else {
+            update_current_submission_version(pool, sub, yaml, current).await?;
+        }
+    }
+
     // 8. after_save :aggregate_checkpoint_submissions
     if asg.kind == "SubAssignment" && opts.discussion_checkpoints_enabled {
         if let Some(parent_id) = asg.parent_assignment_id {
@@ -2646,7 +2635,7 @@ async fn save_submission_with_callbacks(
         let was_posted = before.posted_at.is_some();
         let now_posted = sub.posted_at.is_some();
         if now_posted && !was_posted {
-            // write-safety: `skip_updating_timestamp` skips the branch that falls back
+            // handle_posted_at_changed already set posted_at.
             post_submissions(
                 pool,
                 asg.id,
@@ -2655,6 +2644,7 @@ async fn save_submission_with_callbacks(
                 true,
                 true,
                 true,
+                Vec::new(),
                 now,
             )
             .await?;
@@ -2680,6 +2670,24 @@ async fn save_submission_with_callbacks(
             current
         }
     };
+
+    // Auditors::GradeChange.record runs after transaction commit. The
+    // nested quiz callback sees the outer save's final version number.
+    if opts.completes_quiz {
+        insert_grade_change_audit(
+            pool,
+            course,
+            asg,
+            sub,
+            version_number,
+            sub.grade.as_deref(),
+            sub.score,
+            sub.excused_bool(),
+            opts.request_id,
+            now,
+        )
+        .await?;
+    }
 
     // 15. after_save :grade_change_audit
     let audit_grade_changed =
@@ -2812,6 +2820,7 @@ pub async fn save_provisional_grade_submission_as(
             request_id,
             loaded_version_leading: None,
             already_sent_to_stream: false,
+            completes_quiz: false,
             suspend_assignment_callbacks: false,
         },
         now,
@@ -3021,19 +3030,16 @@ async fn grade_student_full(
     };
 
     // Pre-write guards before mutating any row
-    check_guards_besides_notifications(pool, asg.id, &students, now).await?;
+    require_module_actions()?;
 
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
 
-    // Pre-check quiz submissions and grading period lock on existing submissions before writing
+    // Check grading period locks on existing submissions before writing
     let mut existing_subs = Vec::with_capacity(students.len());
     for &uid in &students {
         let sub = load_submission_any_state(pool, asg.id, uid).await?;
         if let Some(ref s) = sub {
-            if let Some(qs_id) = s.quiz_submission_id {
-                check_quiz_sync(pool, qs_id).await?;
-            }
             if s.workflow_state == "deleted" {
                 return Err(GradeError::Forbidden(
                     "Cannot grade this submission at this time: This assignment is not applicable to this student"
@@ -3060,6 +3066,15 @@ async fn grade_student_full(
         &gs,
         opts.prefer_points_over_scheme,
     );
+
+    let mut completed = std::collections::HashSet::new();
+    for (_, existing) in &existing_subs {
+        if let Some(sub) = existing
+            && check_quiz_score(pool, sub, computed_score).await?
+        {
+            completed.insert(sub.id);
+        }
+    }
 
     let planned_notifs = plan_grade_notifications(
         pool,
@@ -3179,13 +3194,14 @@ async fn grade_student_full(
                 request_id: opts.request_id,
                 loaded_version_leading: Some(&leading),
                 already_sent_to_stream: false,
+                completes_quiz: completed.contains(&before.id),
                 suspend_assignment_callbacks: false,
             },
             now,
         )
         .await?;
         // after_save :update_quiz_submission
-        sync_quiz_submission_score(pool, &sub, now).await?;
+        sync_quiz_submission_score(&sub);
 
         if let Some(items) = planned_notifs.get(&uid) {
             let letter_grade = sub
@@ -3212,7 +3228,7 @@ async fn grade_student_full(
                         points_possible: asg.points_possible,
                         excused: sub.excused_bool(),
                         pending_review: sub.workflow_state == "pending_review",
-                        graded_at: sub.graded_at.unwrap_or(now),
+                        graded_at: Some(sub.graded_at.unwrap_or(now)),
                     },
                 )));
             }
@@ -3294,16 +3310,6 @@ async fn plan_grade_notifications(
     }
     if !crate::speedgrader_rows::any_submission_notifications_exist(pool).await? {
         return Ok(out);
-    }
-
-    let plain_grade = did_grade
-        && opts.submission_type.is_none()
-        && opts.url.is_none()
-        && opts.body.is_none()
-        && asg.parent_assignment_id.is_none()
-        && !asg.has_sub_assignments;
-    if !plain_grade || !crate::module_events::active() {
-        return Err(GradeError::Fallback("grade_student notifications exist"));
     }
 
     // `context_sendable?`: course.available? && !course.concluded?
@@ -3456,21 +3462,13 @@ async fn plan_grade_notifications(
             (GradeNotificationKind::GradeChanged, want_changed.then(|| notif_changed.as_ref()).flatten()),
         ] {
             let Some(notif) = maybe_notif else { continue };
-            let plan = match ns::plan_with(
-                pool,
-                notif,
-                &recipients,
-                ns::PlanOpts { summaries: true, dashboard: false },
-            )
+            let plan = match ns::plan_full(pool, notif, &recipients, true, false, true, false)
             .await?
             {
                 Ok(p) => p,
                 Err(why) => return Err(GradeError::Fallback(why)),
             };
             let any = !(plan.deliveries.is_empty() && plan.summaries.is_empty());
-            if any && ns::course_locale_set(pool, course.id).await? {
-                return Err(GradeError::Fallback("notification: submission course locale"));
-            }
             if !plan.policies.is_empty() || any {
                 planned_for_user.push(PlannedGradeNotif {
                     kind,
@@ -3582,21 +3580,21 @@ const QUIZ_COMPLETE_LEADING: &[&str] = &[
 /// What `mark_unread` and the explicit save read first (Rails' version YAML).
 const QUIZ_EXPLICIT_LEADING: &[&str] = &["workflow_state", "grade"];
 
-/// The fallbacks `save_quiz_submission_grade` can raise, checked before the
-/// caller writes anything else.
+/// Validate the assignment before writing the quiz submission. The quiz
+/// callback saves directly and never sets Submission#audit_grade_changes.
 pub async fn quiz_grade_guards(
     pool: &PgPool,
     assignment_id: i64,
-    user_id: i64,
-    now: NaiveDateTime,
+    _user_id: i64,
+    _now: NaiveDateTime,
 ) -> Result<(), GradeError> {
     let asg = load_grading_assignment(pool, assignment_id)
         .await?
         .ok_or(GradeError::NotFound)?;
-    if asg.auditable() || asg.has_sub_assignments {
-        return Err(GradeError::Fallback("quiz grade anonymous or moderated"));
-    }
-    check_write_guards(pool, asg.id, &[user_id], now).await
+    load_grading_course(pool, asg.context_id)
+        .await?
+        .ok_or(GradeError::NotFound)?;
+    Ok(())
 }
 
 /// The assignment submission save a classic quiz completion triggers
@@ -3615,10 +3613,7 @@ pub async fn save_quiz_submission_grade(
     let course = load_grading_course(pool, asg.context_id)
         .await?
         .ok_or(GradeError::NotFound)?;
-    if asg.auditable() || asg.has_sub_assignments {
-        return Err(GradeError::Fallback("quiz grade anonymous or moderated"));
-    }
-    check_write_guards(pool, asg.id, &[user_id], now).await?;
+    require_module_actions()?;
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
     let before =
@@ -3710,11 +3705,15 @@ pub async fn save_quiz_submission_grade(
                 f.instance,
                 QuizSubmissionInstance::AfterExplicitSave { sent_to_stream: true }
             ),
+            completes_quiz: false,
             suspend_assignment_callbacks: false,
         },
         now,
     )
     .await?;
+    // Quiz submissions do not broadcast grades. A changed submitted_at
+    // may still qualify the assignment for a late submission notice.
+    dispatch_instructor_notice(&course, &asg, &before, &sub, None, now);
     Ok(sub)
 }
 
@@ -3829,6 +3828,13 @@ pub struct StatusStickerOpts<'a> {
     pub request_id: &'a str,
 }
 
+/// The API uses save! and reports validation errors. GradebooksController
+/// uses update and ignores an invalid status.
+pub enum StatusSave {
+    Saved,
+    Invalid(Vec<(&'static str, &'static str, &'static str)>),
+}
+
 /// Port of the status / sticker update block in `SubmissionsApiController#update` (lines 959-996).
 pub async fn apply_status_and_sticker(
     pool: &PgPool,
@@ -3836,9 +3842,9 @@ pub async fn apply_status_and_sticker(
     submission_ids: &[i64],
     opts: &StatusStickerOpts<'_>,
     now: NaiveDateTime,
-) -> Result<(), GradeError> {
+) -> Result<StatusSave, GradeError> {
     if submission_ids.is_empty() {
-        return Ok(());
+        return Ok(StatusSave::Saved);
     }
     let parent_asg = load_grading_assignment(pool, assignment_id)
         .await?
@@ -3846,26 +3852,6 @@ pub async fn apply_status_and_sticker(
     let course = load_grading_course(pool, parent_asg.context_id)
         .await?
         .ok_or(GradeError::NotFound)?;
-
-    if opts.has_late_policy_status {
-        if let Some(lps) = opts.late_policy_status.filter(|s| !s.is_empty()) {
-            if !is_valid_late_policy_status(lps) {
-                return Err(GradeError::Fallback("invalid late_policy_status"));
-            }
-        }
-    }
-    if opts.has_sticker {
-        if let Some(st) = opts.sticker.filter(|s| !s.is_empty()) {
-            if !is_valid_sticker(st) {
-                return Err(GradeError::Fallback("invalid sticker"));
-            }
-        }
-    }
-    if let Some(slo) = opts.seconds_late_override {
-        if slo < 0 {
-            return Err(GradeError::Fallback("negative seconds_late_override"));
-        }
-    }
 
     let late_policy = load_late_policy(pool, course.id).await?;
 
@@ -3887,7 +3873,6 @@ pub async fn apply_status_and_sticker(
     let target_asg = checkpoint_asg.as_ref().unwrap_or(&parent_asg);
     let gs = resolve_grading_standard_or_default(pool, target_asg, &course, now).await?;
 
-    let mut user_ids = Vec::with_capacity(submission_ids.len());
     let mut target_subs = Vec::with_capacity(submission_ids.len());
     for &orig_sub_id in submission_ids {
         let Some(orig_sub) = load_submission_by_id(pool, orig_sub_id).await? else {
@@ -3900,24 +3885,17 @@ pub async fn apply_status_and_sticker(
         } else {
             orig_sub
         };
-        if eff_sub.quiz_submission_id.is_some() {
-            return Err(GradeError::Fallback("status update quiz submission"));
-        }
-        user_ids.push(eff_sub.user_id);
         target_subs.push(eff_sub);
     }
 
-    check_write_guards(pool, target_asg.id, &user_ids, now).await?;
+    require_module_actions()?;
 
     for before in target_subs {
         let mut sub = before.clone();
         if let Some(cs_id) = opts.custom_grade_status_id {
             sub.custom_grade_status_id = Some(cs_id);
         } else if opts.has_late_policy_status {
-            sub.late_policy_status = opts
-                .late_policy_status
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            sub.late_policy_status = opts.late_policy_status.map(str::to_string);
         }
         if sub.late_policy_status.as_deref() == Some("late") && opts.has_seconds_late_override {
             if let Some(slo) = opts.seconds_late_override {
@@ -3925,10 +3903,30 @@ pub async fn apply_status_and_sticker(
             }
         }
         if opts.has_sticker {
-            sub.sticker = opts
-                .sticker
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            sub.sticker = opts.sticker.map(str::to_string);
+        }
+        // Validate the applied attributes in Submission's declaration order.
+        // In particular seconds_late_override is ignored unless status is late.
+        let mut errors = Vec::new();
+        if sub.seconds_late_override.is_some_and(|n| n < 0) {
+            errors.push((
+                "seconds_late_override",
+                "must be greater than or equal to 0",
+                "greater_than_or_equal_to",
+            ));
+        }
+        if sub
+            .late_policy_status
+            .as_deref()
+            .is_some_and(|s| !is_valid_late_policy_status(s))
+        {
+            errors.push(("late_policy_status", "is not included in the list", "inclusion"));
+        }
+        if sub.sticker.as_deref().is_some_and(|s| !is_valid_sticker(s)) {
+            errors.push(("sticker", "is not included in the list", "inclusion"));
+        }
+        if !errors.is_empty() {
+            return Ok(StatusSave::Invalid(errors));
         }
         if opts.status_changed {
             sub.grader_id = Some(opts.grader_id);
@@ -3938,6 +3936,24 @@ pub async fn apply_status_and_sticker(
         let previously_graded =
             opts.graded_just_now && (sub.grade.is_some() || sub.excused_bool());
 
+        let completes_quiz = check_quiz_score(pool, &sub, sub.entered_score()).await?;
+        let mut leading = vec!["assignment_id", "user_id"];
+        if opts.custom_grade_status_id.is_some() {
+            leading.push("custom_grade_status_id");
+        } else if opts.has_late_policy_status {
+            leading.push("late_policy_status");
+        }
+        if sub.late_policy_status.as_deref() == Some("late") && opts.has_seconds_late_override {
+            leading.push("seconds_late_override");
+        }
+        if opts.has_sticker {
+            leading.push("sticker");
+        }
+        if opts.status_changed {
+            leading.push("grader_id");
+        }
+        leading.push("workflow_state");
+        leading.push("grade");
         save_submission_with_callbacks(
             pool,
             &course,
@@ -3956,49 +3972,108 @@ pub async fn apply_status_and_sticker(
                 ignore_unposted_anonymous: false,
                 suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
-                loaded_version_leading: None,
+                loaded_version_leading: Some(&leading),
                 already_sent_to_stream: false,
+                completes_quiz,
                 suspend_assignment_callbacks: false,
             },
             now,
         )
         .await?;
+        sync_quiz_submission_score(&sub);
     }
 
-    Ok(())
+    Ok(StatusSave::Saved)
 }
 
-/// The checks [`post_submissions`] makes before its first write, for a
-/// caller that writes before posting every submission of `assignment_id`.
-pub async fn post_submissions_guard(pool: &PgPool, assignment_id: i64) -> Result<(), GradeError> {
-    let user_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.submissions
-         WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+/// Assignment#post_submissions sends Submission Posted only for submissions
+/// whose timestamp is about to change from nil. Plan all deliveries before
+/// unmute! changes the assignment, including those for observing users.
+pub async fn plan_posted_notifications(
+    pool: &PgPool,
+    assignment_id: i64,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<crate::module_events::GradeNotificationEvent>, GradeError> {
+    use crate::module_events::{GradeNotificationEvent, GradeNotificationKind};
+    use crate::notify_store as ns;
+
+    let mut out = Vec::new();
+    let Some(notif) = ns::notification_by_name(pool, "Submission Posted").await? else {
+        return Ok(out);
+    };
+    let course = load_grading_course(pool, course_id)
+        .await?
+        .ok_or(GradeError::NotFound)?;
+    if course.workflow_state != "available" || ns::course_concluded(pool, course_id, now).await? {
+        return Ok(out);
+    }
+    let settings = ns::account_settings(pool, course.root_account_id).await?;
+    if category_suppressed(settings.as_deref(), notif.category.as_deref().unwrap_or("")) {
+        return Ok(out);
+    }
+    let asg = load_grading_assignment(pool, assignment_id)
+        .await?
+        .ok_or(GradeError::NotFound)?;
+    let parent = asg.parent_assignment_id.unwrap_or(assignment_id);
+    let asg = if parent != assignment_id {
+        load_grading_assignment(pool, parent)
+            .await?
+            .ok_or(GradeError::NotFound)?
+    } else {
+        asg
+    };
+    let title: Option<String> = sqlx::query_scalar("SELECT title FROM assignments WHERE id = $1")
+        .bind(parent)
+        .fetch_one(pool)
+        .await?;
+    let (course_name, course_code) = ns::course_names(pool, course_id).await?;
+    let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM submissions WHERE assignment_id = $1 AND workflow_state <> 'deleted' AND posted_at IS NULL",
     )
     .bind(assignment_id)
     .fetch_all(pool)
     .await?;
-    if user_ids.is_empty() {
-        return Ok(());
+    for id in ids {
+        let Some(sub) = load_submission_by_id(pool, id).await? else { continue };
+        let mut recipients = vec![sub.user_id];
+        for obs in ns::observing_students_in_course(pool, &[sub.user_id], &[course_id]).await? {
+            if !recipients.contains(&obs) {
+                recipients.push(obs);
+            }
+        }
+        let plan = ns::plan_full(pool, &notif, &recipients, true, false, true, false)
+            .await?
+            .map_err(GradeError::Fallback)?;
+        if plan.deliveries.is_empty() && plan.summaries.is_empty() && plan.policies.is_empty() {
+            continue;
+        }
+        out.push(GradeNotificationEvent {
+            kind: GradeNotificationKind::Posted,
+            notification: notif.clone(),
+            plan,
+            submission_id: id,
+            assignment_id: parent,
+            assignment_title: title.clone().unwrap_or_default(),
+            course_id,
+            course_account_id: course.account_id,
+            course_name: course_name.clone(),
+            course_code: course_code.clone(),
+            root_account_id: course.root_account_id,
+            student_id: sub.user_id,
+            student_name: String::new(),
+            score: sub.score,
+            letter_grade: sub
+                .score
+                .map(|sc| score_to_grade(sc, sub.grade.as_deref(), asg.points_possible, "letter_grade", &gs)),
+            points_possible: asg.points_possible,
+            excused: sub.excused_bool(),
+            pending_review: sub.workflow_state == "pending_review",
+            graded_at: sub.graded_at,
+        });
     }
-    if sdb::any_notifications_exist(pool).await? {
-        return Err(GradeError::Fallback("post_submissions notifications exist"));
-    }
-    let has_alerts: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.observer_alert_thresholds
-            WHERE user_id = ANY($1)
-              AND workflow_state = 'active'
-              AND alert_type IN ('assignment_grade_high', 'assignment_grade_low')
-         )",
-    )
-    .bind(&user_ids)
-    .fetch_one(pool)
-    .await?;
-    if has_alerts && !crate::module_events::active() {
-        return Err(GradeError::Fallback("post_submissions observer alerts"));
-    }
-    Ok(())
+    Ok(out)
 }
 
 /// `submission.create_alert_on_post if submission.graded?` for each previously
@@ -4051,6 +4126,7 @@ pub async fn post_submissions(
     skip_updating_timestamp: bool,
     skip_muted_changed: bool,
     skip_content_participation_refresh: bool,
+    notifications: Vec<crate::module_events::GradeNotificationEvent>,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
     let recompute = RecomputeOptions::default();
@@ -4063,6 +4139,7 @@ pub async fn post_submissions(
         skip_muted_changed,
         skip_content_participation_refresh,
         recompute,
+        notifications,
         now,
     )
     .await
@@ -4079,6 +4156,7 @@ async fn post_submissions_with(
     _skip_muted_changed: bool,
     skip_content_participation_refresh: bool,
     recompute: RecomputeOptions,
+    notifications: Vec<crate::module_events::GradeNotificationEvent>,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
     let rows: Vec<(i64, i64, Option<NaiveDateTime>)> = if let Some(ids) = submission_ids {
@@ -4118,26 +4196,6 @@ async fn post_submissions_with(
         .collect();
 
     if !skip_updating_timestamp {
-        if sdb::any_notifications_exist(pool).await? {
-            return Err(GradeError::Fallback("post_submissions notifications exist"));
-        }
-        if !user_ids.is_empty() {
-            let has_alerts: bool = sqlx::query_scalar(
-                "SELECT EXISTS(
-                    SELECT 1 FROM public.observer_alert_thresholds
-                    WHERE user_id = ANY($1)
-                      AND workflow_state = 'active'
-                      AND alert_type IN ('assignment_grade_high', 'assignment_grade_low')
-                 )",
-            )
-            .bind(&user_ids)
-            .fetch_one(pool)
-            .await?;
-            // with a collector, `create_alert_on_post` below pushes the alerts
-            if has_alerts && !crate::module_events::active() {
-                return Err(GradeError::Fallback("post_submissions observer alerts"));
-            }
-        }
         sqlx::query(
             "UPDATE public.submissions SET posted_at = $2, updated_at = $2 WHERE id = ANY($1)",
         )
@@ -4145,6 +4203,11 @@ async fn post_submissions_with(
         .bind(now)
         .execute(pool)
         .await?;
+        for event in notifications {
+            if prev_unposted_ids.contains(&event.submission_id) {
+                crate::module_events::push(crate::module_events::ModuleEvent::GradeNotification(Box::new(event)));
+            }
+        }
         if crate::module_events::active() {
             alerts_on_post(pool, assignment_id, course_id, &prev_unposted_ids).await?;
         }
@@ -4312,21 +4375,9 @@ pub async fn post_submission_for_comment(
     submission_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
-    if sdb::any_notifications_exist(pool).await? {
-        return Err(GradeError::Fallback("comment_post notifications exist"));
-    }
-    let has_cr: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.conditional_release_rules
-            WHERE trigger_assignment_id = $1 AND deleted_at IS NULL
-         )",
-    )
-    .bind(assignment_id)
-    .fetch_one(pool)
-    .await?;
-    if has_cr {
-        return Err(GradeError::Fallback("comment_post conditional release"));
-    }
+    // A comment only changes posted_at. grade_change_audit does not
+    // queue a handler without grade_changed or force_audit, and
+    // handle_posted_at_changed skips grade_posting_in_progress broadcasts.
     // `update!(posted_at:)` runs `post_submissions` inside its transaction, and
     // `update_score_statistics` reads on the secondary connection, which
     // sees only committed rows: the statistics of the scores before this request
@@ -4348,7 +4399,7 @@ pub async fn post_submission_for_comment(
         crate::submission_callbacks::touch_user(pool, sub.user_id, now).await?;
     }
 
-    // write-safety: `skip_updating_timestamp` skips the branch that falls back
+    // handle_posted_at_changed already set posted_at.
     post_submissions_with(
         pool,
         assignment_id,
@@ -4358,6 +4409,7 @@ pub async fn post_submission_for_comment(
         true,
         true,
         RecomputeOptions { score_statistics: false, ..RecomputeOptions::default() },
+        Vec::new(),
         now,
     )
     .await
@@ -4470,6 +4522,14 @@ pub struct AssignmentSubmitMeta {
     pub turnitin_enabled: bool,
     pub has_tool_lookup: bool,
     pub has_asset_processors: bool,
+}
+
+impl AssignmentSubmitMeta {
+    pub fn annotation_matches(&self, opts: &SubmitHomeworkOpts<'_>) -> bool {
+        opts.submission_type != Some("student_annotation")
+            || (opts.annotatable_attachment_id.is_some()
+                && opts.annotatable_attachment_id == self.annotatable_attachment_id)
+    }
 }
 
 pub async fn load_assignment_submit_meta(
@@ -4966,6 +5026,49 @@ pub struct SubmitHomeworkResult {
     pub primary_cached_due_date: Option<NaiveDateTime>,
 }
 
+/// BroadcastPolicies::SubmissionPolicy. The group save broadcasts only
+/// for its original submitter. The remaining saves skip broadcasts.
+fn dispatch_instructor_notice(
+    course: &GradingCourseRow,
+    assignment: &GradingAssignmentRow,
+    before: &SubmissionFullRow,
+    sub: &SubmissionFullRow,
+    group: Option<i64>,
+    now: NaiveDateTime,
+) {
+    use crate::module_events::{InstructorNotice, ModuleEvent};
+    if course.workflow_state != "available" || !sub.has_submission() {
+        return;
+    }
+    let submitted = sub.workflow_state == "submitted";
+    let just_submitted = submitted && before.workflow_state != "submitted";
+    let time_changed = before.submitted_at != sub.submitted_at;
+    let new_quiz = assignment.external_tool_tag_has_quiz_lti;
+    let again = if new_quiz {
+        before.url.as_deref().is_some_and(|s| !s.is_empty()) && before.url != sub.url
+    } else {
+        before.submitted_at.is_some() && time_changed
+    };
+    let kind = if sub.late(now, None) {
+        if !submitted || !(just_submitted || time_changed) || assignment.workflow_state == "deleted" {
+            return;
+        }
+        group.map(InstructorNotice::GroupLate).unwrap_or(InstructorNotice::Late)
+    } else if again && (submitted || new_quiz) {
+        InstructorNotice::Resubmitted
+    } else if just_submitted && (!new_quiz || before.workflow_state == "unsubmitted") {
+        InstructorNotice::Submitted
+    } else {
+        return;
+    };
+    crate::module_events::push(ModuleEvent::InstructorNotice {
+        kind,
+        course_id: course.id,
+        submission_id: sub.id,
+        student_id: sub.user_id,
+    });
+}
+
 /// Port of `AbstractAssignment#submit_homework(original_student, opts)`.
 /// The checks [`submit_homework`] makes before it writes, for a caller that
 /// writes something else first (a discussion entry) and must not fall back
@@ -4973,8 +5076,8 @@ pub struct SubmitHomeworkResult {
 pub async fn submit_homework_precheck(
     pool: &PgPool,
     assignment_id: i64,
-    original_student_id: i64,
-    now: NaiveDateTime,
+    _original_student_id: i64,
+    _now: NaiveDateTime,
 ) -> Result<(), GradeError> {
     let Some(asg) = load_grading_assignment(pool, assignment_id).await? else {
         return Err(GradeError::NotFound);
@@ -4985,11 +5088,56 @@ pub async fn submit_homework_precheck(
     let Some(meta) = load_assignment_submit_meta(pool, assignment_id).await? else {
         return Err(GradeError::NotFound);
     };
-    if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
-        return Err(GradeError::Fallback("submit_homework turnitin/tool/asset_processor"));
+    // LTI callers preflight before creating attachments. Discussion
+    // submissions do not pass AssetProcessorNotifier's compatibility test.
+    if meta.has_asset_processors
+        && !asg
+            .submission_types
+            .as_deref()
+            .is_some_and(|s| s.contains("discussion_topic"))
+    {
+        return Err(GradeError::Fallback("LTI asset processor platform notification"));
     }
-    let (_, students) = group_students(pool, asg.context_id, asg.group_category_id, original_student_id).await?;
-    check_write_guards(pool, asg.id, &students, now).await
+    Ok(())
+}
+
+/// AbstractAssignment#submit_homework sets EULA and webhook metadata
+/// before Submission#prep_for_submitting_to_plagiarism. A group sends
+/// only its primary copy, once per attempt.
+fn prepare_plagiarism(
+    sub: &mut SubmissionFullRow,
+    before: &SubmissionFullRow,
+    eula: Option<&str>,
+    webhook: Option<&Yaml>,
+    eligible: bool,
+) -> bool {
+    let mut entries = match sub.turnitin_data.as_deref().and_then(|s| yaml::decode(s).ok()) {
+        Some(Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries)) => entries,
+        _ => Vec::new(),
+    };
+    let original = entries.clone();
+    let key = |s: &str| Yaml::Symbol(s.into());
+    if let Some(eula) = eula.filter(|s| !s.trim().is_empty()) {
+        entries.retain(|(k, _)| *k != key("eula_agreement_timestamp"));
+        entries.push((key("eula_agreement_timestamp"), Yaml::Str(eula.into())));
+    }
+    entries.retain(|(k, _)| *k != key("webhook_info"));
+    if let Some(info) = webhook {
+        entries.push((key("webhook_info"), info.clone()));
+    }
+    let attempt = (before.attempt.unwrap_or(0) + i32::from(before.submitted_at != sub.submitted_at)).max(1);
+    let previous = key("last_processed_attempt");
+    let send = eligible && !entries.iter().any(|(k, v)| {
+        *k == previous && matches!(v, Yaml::Int(n) if *n >= i64::from(attempt))
+    });
+    if send {
+        entries.retain(|(k, _)| *k != previous);
+        entries.push((previous, Yaml::Int(i64::from(attempt))));
+    }
+    if entries != original {
+        sub.turnitin_data = (!entries.is_empty()).then(|| yaml::encode(&Yaml::Hash(entries)));
+    }
+    send
 }
 
 pub async fn submit_homework(
@@ -5008,17 +5156,26 @@ pub async fn submit_homework(
     let Some(meta) = load_assignment_submit_meta(pool, assignment_id).await? else {
         return Err(GradeError::NotFound);
     };
-    if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
-        return Err(GradeError::Fallback("submit_homework turnitin/tool/asset_processor"));
-    }
-
-    if opts.submission_type == Some("student_annotation") {
-        let Some(req_att) = opts.annotatable_attachment_id else {
-            return Err(GradeError::Fallback("submit_homework missing annotatable_attachment_id"));
-        };
-        if meta.annotatable_attachment_id != Some(req_att) {
-            return Err(GradeError::Fallback("submit_homework annotatable_attachment_id mismatch"));
+    let webhook = if meta.has_tool_lookup {
+        crate::turnitin_rows::webhook_info(pool, assignment_id, course.id, course.account_id).await?
+    } else {
+        None
+    };
+    let service = if matches!(opts.submission_type, Some("online_upload" | "online_text_entry")) {
+        use crate::turnitin_rows::{self as tii, Service};
+        match tii::service(pool, course.account_id).await? {
+            Some(Service::Turnitin) if meta.turnitin_enabled => Some(Service::Turnitin),
+            Some(Service::VeriCite) if tii::assignment_vericite_enabled(pool, assignment_id).await? => Some(Service::VeriCite),
+            _ => None,
         }
+    } else {
+        None
+    };
+
+    // The HTTP action raises on a stale tab. Check again here before
+    // writing in case the assignment changed since that lookup.
+    if !meta.annotation_matches(opts) {
+        return Err(GradeError::BadRequest("Invalid Attachment".into()));
     }
 
     // Validate & normalize URL if provided (mirrors `validates_as_url :url`).
@@ -5034,7 +5191,7 @@ pub async fn submit_homework(
 
     let (group_id, students) =
         group_students(pool, asg.context_id, asg.group_category_id, original_student_id).await?;
-    check_write_guards(pool, asg.id, &students, now).await?;
+    require_module_actions()?;
 
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
@@ -5132,27 +5289,15 @@ pub async fn submit_homework(
             sub.real_submitter_id = Some(original_student_id);
         }
 
-        if let Some(eula) = opts.eula_agreement_timestamp.filter(|s| !s.is_empty()) {
-            let mut map = match sub
-                .turnitin_data
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .and_then(|s| yaml::decode(s).ok())
-            {
-                Some(Yaml::Hash(entries)) => entries,
-                _ => vec![],
-            };
-            map.retain(|(k, _)| {
-                !matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "eula_agreement_timestamp")
-            });
-            map.push((
-                Yaml::Symbol("eula_agreement_timestamp".into()),
-                Yaml::Str(eula.to_string()),
-            ));
-            sub.turnitin_data = Some(yaml::encode(&Yaml::Hash(map)));
-        }
+        let eligible = service.filter(|_| group_id.is_none() || is_primary);
+        let submit_to_service = prepare_plagiarism(
+            &mut sub,
+            &before,
+            opts.eula_agreement_timestamp,
+            webhook.as_ref(),
+            eligible.is_some(),
+        );
 
-        // `infer_values` media_object lookup
         let mut found_media = false;
         if let Some(mid) = clean_media_id {
             if let Some(mo) = crate::inbox_store::find_media_object_by_media_id(pool, mid).await? {
@@ -5189,6 +5334,7 @@ pub async fn submit_homework(
                 SUBMIT_LEADING
             }),
             already_sent_to_stream: false,
+            completes_quiz: false,
             suspend_assignment_callbacks: false,
         };
         save_submission_with_callbacks(
@@ -5203,6 +5349,16 @@ pub async fn submit_homework(
             now,
         )
         .await?;
+
+        if let Some(service) = eligible.filter(|_| submit_to_service) {
+            crate::module_events::push(crate::module_events::ModuleEvent::Plagiarism {
+                submission_id: sub.id,
+                service,
+            });
+        }
+        if is_primary {
+            dispatch_instructor_notice(&course, &asg, &before, &sub, group_id, now);
+        }
 
         // `after_save :check_for_media_object`
         if let Some(mid) = clean_media_id {
@@ -5582,194 +5738,69 @@ pub async fn account_limited_access_for_user(
 // `Submission#update_quiz_submission` -> `Quizzes::QuizSubmission#set_final_score`
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, sqlx::FromRow)]
-struct QuizSyncRow {
-    quiz_id: i64,
-    user_id: Option<i64>,
-    kept_score: Option<f64>,
-    workflow_state: String,
-    submission_data: Option<String>,
-    scoring_policy: Option<String>,
-    in_module: bool,
-}
-
-async fn load_quiz_sync(pool: &PgPool, qs_id: i64) -> Result<Option<QuizSyncRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT qs.quiz_id, qs.user_id, qs.kept_score, qs.workflow_state, qs.submission_data,
-                q.scoring_policy,
-                EXISTS(SELECT 1 FROM public.content_tags t
-                        WHERE t.content_type = 'Quizzes::Quiz' AND t.content_id = q.id
-                          AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted') AS in_module
-         FROM public.quiz_submissions qs JOIN public.quizzes q ON q.id = qs.quiz_id
-         WHERE qs.id = $1",
-    )
-    .bind(qs_id)
-    .fetch_optional(pool)
-    .await
-}
-
-/// `Submission#entered_score`.
-fn entered_score(sub: &SubmissionFullRow) -> Option<f64> {
-    sub.score.map(|s| s + sub.points_deducted.unwrap_or(0.0))
-}
-
-/// Refuses, before any write, a quiz submission whose score sync Rust doesn't model:
-/// an attempt in progress (`reload unless completed?`), a quiz in a module
-/// (`context_module_action`), or essay answers `sanitize_responses` could rewrite.
-async fn check_quiz_sync(pool: &PgPool, qs_id: i64) -> Result<(), GradeError> {
-    let Some(qs) = load_quiz_sync(pool, qs_id).await? else {
-        return Err(GradeError::Fallback("grade_student quiz submission missing"));
-    };
-    if !matches!(qs.workflow_state.as_str(), "complete" | "pending_review") {
-        return Err(GradeError::Fallback("grade_student quiz submission in progress"));
-    }
-    if qs.in_module {
-        return Err(GradeError::Fallback("grade_student quiz in a module"));
-    }
-    let data = qs.submission_data.as_deref().unwrap_or("");
-    if data.contains('<') || data.contains('&') || data.contains('>') {
-        return Err(GradeError::Fallback("grade_student quiz essay html"));
-    }
-    // the version YAML [`sync_quiz_submission_score`] rewrites after the grade's writes
-    let versions: Vec<String> = sqlx::query_scalar(
-        "SELECT yaml FROM public.versions
-         WHERE versionable_type = 'Quizzes::QuizSubmission' AND versionable_id = $1
-         ORDER BY number DESC",
-    )
-    .bind(qs_id)
-    .fetch_all(pool)
-    .await?;
-    for (k, y) in versions.iter().enumerate() {
-        let d = canvas_core::yaml::decode(y).map_err(|_| GradeError::Fallback("quiz submission version yaml"))?;
-        if k == 0 && d.get("score").and_then(|v| v.as_f64()).is_none() {
-            return Err(GradeError::Fallback("quiz submission version without score"));
-        }
-    }
-    Ok(())
-}
-
-/// One scalar as Psych writes it after `key:` (nil is `key: `).
-fn psych_scalar(v: &canvas_core::yaml::Value) -> String {
-    if matches!(v, canvas_core::yaml::Value::Nil) {
-        return String::new();
-    }
-    let s = canvas_core::yaml::encode(v);
-    let s = s.strip_prefix("--- ").unwrap_or(&s);
-    s.strip_suffix("\n...\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s).to_string()
-}
-
-/// Replaces top-level `key: value` lines of a version YAML.
-fn replace_top_level(yaml: &str, edits: &[(&str, String)]) -> String {
-    let mut out = String::with_capacity(yaml.len() + 64);
-    for line in yaml.split_inclusive('\n') {
-        let hit = edits.iter().find(|(k, _)| {
-            line.strip_prefix(k).is_some_and(|rest| rest.starts_with(':'))
-        });
-        match hit {
-            Some((k, v)) => {
-                out.push_str(k);
-                out.push_str(": ");
-                out.push_str(v);
-                out.push('\n');
-            }
-            None => out.push_str(line),
-        }
-    }
-    out
-}
-
-/// Ruby `Float#to_s` / `nil.to_s` inside string interpolation.
-fn ruby_to_s(v: Option<f64>) -> String {
-    v.map(|x| psych_scalar(&canvas_core::yaml::Value::Float(x))).unwrap_or_default()
-}
-
-async fn sync_quiz_submission_score(
+/// Submission#update_quiz_submission runs in the submission transaction.
+/// If the linked row is missing, or set_final_score cannot subtract the old
+/// fudge points, Rails rolls the submission and audit rows back together.
+async fn check_quiz_score(
     pool: &PgPool,
     sub: &SubmissionFullRow,
+    entered_score: Option<f64>,
+) -> Result<bool, GradeError> {
+    let Some(id) = sub.quiz_submission_id else { return Ok(false) };
+    let quiz_sub = crate::quizzes_store::find_quiz_submission(pool, None, id, false)
+        .await?
+        .ok_or(GradeError::NilMethod("kept_score"))?;
+    if entered_score.is_none() || entered_score == quiz_sub.kept_score {
+        return Ok(false);
+    }
+    let versions = crate::quizzes_store::quiz_submission_versions_raw(pool, id).await?;
+    if let Some((_, raw)) = versions.last()
+        && let Ok(doc) = yaml::decode(raw)
+        && doc.get("score").and_then(|v| v.as_f64()).is_none()
+    {
+        return Err(GradeError::NilMethod("-"));
+    }
+    Ok(!versions.is_empty() && quiz_sub.workflow_state == "pending_review" && quiz_sub.submission_id == Some(sub.id))
+}
+
+/// The module-action collector performs quiz saves so it can use the
+/// shared HTML sanitizer and evaluate the quiz's module tags.
+fn sync_quiz_submission_score(sub: &SubmissionFullRow) {
+    if let Some(qsid) = sub.quiz_submission_id {
+        crate::module_events::push(crate::module_events::ModuleEvent::QuizScore {
+            qsid,
+            submission_id: sub.id,
+            assignment_id: sub.assignment_id,
+            score: sub.score,
+            entered_score: sub.score.map(|s| s + sub.points_deducted.unwrap_or(0.0)),
+            graded: sub.workflow_state == "graded",
+        });
+    }
+}
+
+/// Quizzes::QuizSubmission#set_final_score reloads an unfinished attempt
+/// before saving, retaining its current score, fudge and manually_scored.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_quiz_final_score(
+    pool: &PgPool,
+    qs: &crate::quizzes_store::QuizSubmissionRow,
+    sub_id: i64,
+    already_graded: bool,
+    final_score: f64,
+    new_fudge: f64,
+    manually_scored: bool,
+    cleaned: Option<&str>,
     now: NaiveDateTime,
-) -> Result<(), GradeError> {
-    use canvas_core::yaml::Value as Y;
-    let Some(qs_id) = sub.quiz_submission_id else {
-        return Ok(());
-    };
-    let Some(qs) = load_quiz_sync(pool, qs_id).await? else {
-        return Ok(());
-    };
-    if entered_score(sub) == qs.kept_score {
-        return Ok(());
-    }
-    let Some(final_score) = sub.score else {
-        return Ok(());
-    };
-    // `versions.current`
-    let versions: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, yaml FROM public.versions
-         WHERE versionable_type = 'Quizzes::QuizSubmission' AND versionable_id = $1
-         ORDER BY number DESC",
-    )
-    .bind(qs_id)
-    .fetch_all(pool)
-    .await?;
-    let Some((version_id, version_yaml)) = versions.first().cloned() else {
-        return Ok(());
-    };
-    // write-safety: `check_quiz_sync` refused this before the first write
-    let doc = canvas_core::yaml::decode(&version_yaml).map_err(|_| GradeError::Fallback("quiz submission version yaml"))?;
-    let num = |d: &Y, k: &str| d.get(k).and_then(|v| v.as_f64());
-    // write-safety: `check_quiz_sync` refused this before the first write
-    let old_score = num(&doc, "score").ok_or(GradeError::Fallback("quiz submission version without score"))?;
-    let old_fudge = num(&doc, "fudge_points").unwrap_or(0.0);
-    let new_fudge = final_score - (old_score - old_fudge);
-
-    // keep_highest: `to_be_kept_score < highest_score_so_far(version.id)`
-    let mut manually_scored = false;
-    if qs.scoring_policy.as_deref() == Some("keep_highest") {
-        // `scores[attempt] = score` (already `final_score`), then the newest version per attempt
-        let attempt: Option<i32> = sqlx::query_scalar("SELECT attempt FROM public.quiz_submissions WHERE id = $1")
-            .bind(qs_id)
-            .fetch_one(pool)
-            .await?;
-        let mut scores: Vec<(i64, f64)> = Vec::new();
-        if let Some(a) = attempt {
-            scores.push((a.into(), final_score));
-        }
-        for (_, y) in versions.iter().filter(|(id, _)| *id != version_id) {
-            // write-safety: `check_quiz_sync` refused this before the first write
-            let d = canvas_core::yaml::decode(y).map_err(|_| GradeError::Fallback("quiz submission version yaml"))?;
-            let a = d.get("attempt").and_then(|v| v.as_i64()).unwrap_or(0);
-            if !scores.iter().any(|(x, _)| *x == a) {
-                scores.push((a, num(&d, "score").unwrap_or(0.0)));
-            }
-        }
-        if scores.iter().map(|(_, s)| *s).fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.max(s))))
-            .is_some_and(|h| final_score < h)
-        {
-            manually_scored = true;
-        }
-    }
-
-    // `update_submission_version(version, %i[score fudge_points manually_scored])`
-    let stamp = now.and_utc().format("%Y-%m-%d %H:%M:%S UTC");
-    let code = format!("was {} until {stamp}", ruby_to_s(Some(old_score)));
-    let new_yaml = replace_top_level(
-        &version_yaml,
-        &[
-            ("temporary_user_code", psych_scalar(&Y::Str(code))),
-            ("score", psych_scalar(&Y::Float(final_score))),
-            ("fudge_points", psych_scalar(&Y::Float(new_fudge))),
-            ("manually_scored", psych_scalar(&Y::Bool(manually_scored))),
-        ],
-    );
-    sqlx::query("UPDATE public.versions SET yaml = $2 WHERE id = $1")
-        .bind(version_id)
-        .bind(&new_yaml)
-        .execute(pool)
-        .await?;
-
+) -> Result<(), sqlx::Error> {
     let completing = qs.workflow_state == "pending_review";
+    let completed = qs.is_completed();
+    let qs_id = qs.id;
     sqlx::query(
         "UPDATE public.quiz_submissions
-         SET score = $2, fudge_points = $3, manually_scored = $4, kept_score = $2,
+         SET score = CASE WHEN $7 THEN $2 ELSE score END,
+             fudge_points = CASE WHEN $7 THEN $3 ELSE fudge_points END,
+             manually_scored = CASE WHEN $7 THEN $4 ELSE manually_scored END, kept_score = $2,
+             submission_data = COALESCE($8, submission_data),
              workflow_state = CASE WHEN $5 THEN 'complete' ELSE workflow_state END,
              has_seen_results = CASE WHEN $5 THEN FALSE ELSE has_seen_results END,
              updated_at = $6
@@ -5781,10 +5812,12 @@ async fn sync_quiz_submission_score(
     .bind(manually_scored)
     .bind(completing)
     .bind(now)
+    .bind(completed)
+    .bind(cleaned)
     .execute(pool)
     .await?;
     // `delete_ignores` (completed)
-    if let Some(uid) = qs.user_id {
+    if let Some(uid) = qs.user_id.filter(|_| completed) {
         sqlx::query(
             "DELETE FROM public.ignores
              WHERE asset_type = 'Quizzes::Quiz' AND asset_id = $1 AND user_id = $2 AND purpose = 'submitting'",
@@ -5795,9 +5828,9 @@ async fn sync_quiz_submission_score(
         .await?;
     }
     // `grade_submission!` when just completed
-    if completing && sub.workflow_state != "graded" {
+    if completing && !already_graded {
         sqlx::query("UPDATE public.submissions SET workflow_state = 'graded', updated_at = $2 WHERE id = $1")
-            .bind(sub.id)
+            .bind(sub_id)
             .bind(now)
             .execute(pool)
             .await?;
@@ -6121,6 +6154,7 @@ pub async fn ags_reset_or_save_submission(
             request_id,
             loaded_version_leading: Some(&["assignment_id", "score", "workflow_state", "grade"]),
             already_sent_to_stream: false,
+            completes_quiz: false,
             suspend_assignment_callbacks: false,
         };
         save_submission_with_callbacks(
@@ -6178,6 +6212,7 @@ pub async fn ags_resave_submission(
         request_id,
         loaded_version_leading,
         already_sent_to_stream,
+        completes_quiz: false,
         suspend_assignment_callbacks: false,
     };
     save_submission_with_callbacks(
@@ -6433,6 +6468,7 @@ async fn late_policy_applicator(
                         &["assignment_id", "points_deducted", "late_policy_status", "score"][..]
                     })
                 },
+                completes_quiz: false,
                 already_sent_to_stream: create_request.is_none() && !quiz,
                 suspend_assignment_callbacks: create_request.is_none() && !quiz,
             };

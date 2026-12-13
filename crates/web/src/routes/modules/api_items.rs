@@ -199,7 +199,6 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
         check_english(&call, lang.as_deref(), Some(&course)).await?;
     }
 
-    let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
         users: me.into_iter().map(UserId).collect(),
@@ -537,7 +536,7 @@ async fn index_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -772,6 +771,56 @@ async fn index_action(
     Ok(api::with_link(call.json(Value::Array(out?)), &link))
 }
 
+/// get_module_item checks visibility for the student being viewed.
+/// A visible item's value is whether that user can see unpublished content.
+async fn item_visibility(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &mdb::CourseRow,
+    target_user: Option<i64>,
+    tag: &mdb::ContentTagRow,
+) -> Result<Option<bool>, Fallback> {
+    let can_read_admin = perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.courses[&CourseId(course.id)],
+                target_user.map(UserId),
+                "read_as_admin",
+            )
+        })
+        .await?;
+    if !can_read_admin {
+        if !tag.active() {
+            return Ok(None);
+        }
+        // `ContentTag#visible_to_user?`: the item's assignment (or quiz) must be visible;
+        // ungraded topics, pages and links always are.
+        let graded = match (tag.content_type_str(), tag.content_id) {
+            ("Assignment" | "Quizzes::Quiz" | "Quiz", _) => true,
+            ("DiscussionTopic", Some(id)) => mdb::discussions_meta(pool, &[id])
+                .await?
+                .get(&id)
+                .is_some_and(|d| d.assignment_id.is_some()),
+            ("WikiPage", Some(id)) => mdb::wiki_pages_meta(pool, &[id])
+                .await?
+                .get(&id)
+                .is_some_and(|w| w.assignment_id.is_some()),
+            _ => false,
+        };
+        if graded && mdb::course_has_selective_release_overrides(pool, course.id).await? {
+            if let Some(users) = da_filter_user_ids(pool, perm, course, target_user, false).await? {
+                let mut one = vec![tag.clone()];
+                super::progression::filter_tags_for_da(pool, course.id, &users, &mut one, false).await?;
+                if one.is_empty() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    Ok(Some(can_read_admin))
+}
+
 /// `ContextModuleItemsApiController#show` (16 reqs).
 async fn show_action(
     call: Call,
@@ -785,13 +834,17 @@ async fn show_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let module_id = parse_id(&raw_module)?;
+    let tag_id = parse_id(&raw_id)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
-        users: me.into_iter().map(UserId).collect(),
+        users: me
+            .into_iter()
+            .chain(call.params.get("student_id").and_then(crate::api::find::where_id))
+            .map(UserId)
+            .collect(),
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
@@ -821,43 +874,9 @@ async fn show_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    let can_read_admin = perm
-        .ask(|p| {
-            p.grants(
-                &p.facts.courses[&CourseId(course.id)],
-                target_user.map(UserId),
-                "read_as_admin",
-            )
-        })
-        .await?;
-    if !can_read_admin {
-        if !tag.active() {
-            return Ok(call.error(ApiError::NotFound));
-        }
-        // `ContentTag#visible_to_user?`: the item's assignment (or quiz) must be visible;
-        // ungraded topics, pages and links always are.
-        let graded = match (tag.content_type_str(), tag.content_id) {
-            ("Assignment" | "Quizzes::Quiz" | "Quiz", _) => true,
-            ("DiscussionTopic", Some(id)) => mdb::discussions_meta(pool, &[id])
-                .await?
-                .get(&id)
-                .is_some_and(|d| d.assignment_id.is_some()),
-            ("WikiPage", Some(id)) => mdb::wiki_pages_meta(pool, &[id])
-                .await?
-                .get(&id)
-                .is_some_and(|w| w.assignment_id.is_some()),
-            _ => false,
-        };
-        if graded && mdb::course_has_selective_release_overrides(pool, course.id).await? {
-            if let Some(users) = da_filter_user_ids(pool, &mut perm, &course, target_user, false).await? {
-                let mut one = vec![tag.clone()];
-                super::progression::filter_tags_for_da(pool, course.id, &users, &mut one, false).await?;
-                if one.is_empty() {
-                    return Ok(call.error(ApiError::NotFound));
-                }
-            }
-        }
-    }
+    let Some(can_read_admin) = item_visibility(pool, &mut perm, &course, target_user, &tag).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
 
     let is_horizon = is_horizon_course(&perm, &course).await?;
     if let (true, Some(uid)) = (is_horizon, me) {
@@ -983,7 +1002,7 @@ async fn destroy_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let tag_id = parse_id(&raw_id)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -1095,9 +1114,7 @@ pub(crate) async fn destroy_tag_db(
     reqs.retain(|r| r.id != tag.id);
     let new_reqs_yaml = (reqs.len() != before).then(|| mdb::dump_completion_requirements(&reqs));
 
-    if super::course_paces::deletes_need_rails(pool, course, &[tag.id]).await? {
-        return Err(Fallback("content_tag destroy paced assignment overrides"));
-    }
+    let resets = super::course_paces::deletion_plan(call, course, &[tag.id]).await?;
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
     let course_gid = default_shard * 10_000_000_000_000 + course.id;
@@ -1110,6 +1127,7 @@ pub(crate) async fn destroy_tag_db(
     // enqueues the SLM recompute.
     tx.commit().await?;
     let saved = [super::course_paces::SavedTag { id: tag.id, deleted: true, position_changed: false }];
+    super::course_paces::reset_overrides(call, course, resets, now).await?;
     super::course_paces::after_tag_saves(pool, course, &saved, now).await?;
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
 
@@ -1161,7 +1179,7 @@ async fn redirect_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let tag_id = parse_id(&raw_id)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -1248,8 +1266,8 @@ async fn progression_item_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let module_id = parse_id(&raw_module)?;
+    let tag_id = parse_id(&raw_id)?;
 
     let pool = call.ctx.app.db.default_pool();
     let Some(uid) = call.ctx.login.as_ref().map(|l| l.user.id) else {
@@ -1330,7 +1348,7 @@ async fn progression_item_action(
                             if other_mod {
                                 let lock = super::redirect_lock::content_locked_for(
                                     &mut perm,
-                                    course.id,
+                                    &course,
                                     ct,
                                     cid,
                                     uid,
@@ -1505,13 +1523,17 @@ async fn select_mastery_path_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let module_id = parse_id(&raw_module)?;
+    let tag_id = parse_id(&raw_id)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
-        users: me.into_iter().map(UserId).collect(),
+        users: me
+            .into_iter()
+            .chain(call.params.get("student_id").and_then(crate::api::find::where_id))
+            .map(UserId)
+            .collect(),
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
@@ -1554,11 +1576,23 @@ async fn select_mastery_path_action(
     else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if !tag.can_have_assignment() {
-        return Ok(bad_request_msg(&call, "requested item is not an assignment"));
+    if item_visibility(pool, &mut perm, &course, student.or(me), &tag)
+        .await?
+        .is_none()
+    {
+        return Ok(call.error(ApiError::NotFound));
     }
-
-    Err(Fallback("select_mastery_path delayed job"))
+    let Some(trigger) = canvas_db::module_course_paces::tag_assignment_id(pool, tag.id).await? else {
+        return Ok(bad_request_msg(&call, "requested item is not an assignment"));
+    };
+    let choice = call
+        .params
+        .get("assignment_set_id")
+        .and_then(crate::api::find::where_id);
+    let (Some(student), Some(viewer), Some(choice)) = (student, me, choice) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    super::mastery_paths::select(&call, &course, module_id, trigger, student, viewer, choice).await
 }
 
 async fn duplicate_action(
@@ -1575,7 +1609,7 @@ async fn duplicate_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let tag_id = parse_id(&raw_id)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -1611,10 +1645,18 @@ async fn duplicate_action(
     }
 
     let me = me.expect("require_user returned without a login");
-    let src_id = tag.content_id.ok_or(Fallback("duplicate tag content"))?;
+    let Some(src_id) = tag.content_id else {
+        return if tag.content_type_str() == "Assignment" {
+            Ok(super::bad_request_msg(&call, "Item cannot be duplicated"))
+        } else {
+            Err(Fallback::nil_method("duplicate"))
+        };
+    };
+    if tag.content_type_str() == "Assignment" && !mdb::assignment_can_duplicate(pool, src_id).await? {
+        return Ok(super::bad_request_msg(&call, "Item cannot be duplicated"));
+    }
     let plan = super::duplicate_content::plan(&call, &course, &mut perm, tag.content_type_str(), src_id, me, lang.as_deref())
-        .await
-        .map_err(|_| Fallback("context_module_items_api duplicate deep copy"))?;
+        .await?;
     // the new tag's `update_module_item_submissions`
     let recompute = if mdb::module_has_active_overrides(pool, cm_id).await? {
         super::slm::plan_item(&call, course.id, tag.content_type_str(), src_id).await?
@@ -1628,7 +1670,7 @@ async fn duplicate_action(
         .ok_or(Fallback::NOT_FOUND)?;
 
     let now = call.ctx.clock.now_naive();
-    let dup = plan.run(&call, &course, me, now).await?;
+    let dup = plan.run(&call, &course, me, false, now).await?;
     let (new_id, title) = (dup.id, dup.title.clone());
     // `context_module.add_item(type:, indent:, id:)`: the copy is unpublished
     let position = mdb::max_tag_position(pool, cm.id).await? + 1;
@@ -1638,8 +1680,9 @@ async fn duplicate_action(
             course_id: course.id,
             root_account_id: course.root_account_id,
             module_id: cm.id,
-            content_id: new_id,
-            content_type: dup.content_type,
+            content_id: Some(new_id),
+            content_type: Some(dup.content_type),
+            resource_link_id: None,
             title: &title,
             url: None,
             new_tab: None,

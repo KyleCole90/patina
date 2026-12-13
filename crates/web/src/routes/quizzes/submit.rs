@@ -1158,6 +1158,7 @@ pub(super) fn grade_fallback(e: GradeError) -> Fallback {
         GradeError::Fallback(reason) => Fallback(reason),
         GradeError::Db(e) => Fallback::from(e),
         GradeError::NotFound => Fallback::NOT_FOUND,
+        GradeError::NilMethod(method) => Fallback::nil_method(method),
         GradeError::Forbidden(msg) | GradeError::BadRequest(msg) => {
             Fallback::raised("Assignment::GradeError", msg)
         }

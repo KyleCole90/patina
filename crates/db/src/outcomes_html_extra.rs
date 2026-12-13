@@ -561,20 +561,68 @@ pub async fn context_short_name(
     }
 }
 
-pub async fn find_assignment_in_course_for_align(
+/// Context.find_asset_by_asset_string. SQL identifiers and expressions
+/// come solely from Context::ASSET_TYPES, never from the request.
+pub async fn alignment_asset(
     pool: &PgPool,
-    course_id: i64,
-    assignment_id: i64,
-) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT id, title FROM public.assignments
-         WHERE id = $1 AND context_type = 'Course' AND context_id = $2 AND workflow_state <> 'deleted'",
-    )
-    .bind(assignment_id)
-    .bind(course_id)
-    .fetch_optional(pool)
-    .await
+    context_type: &str,
+    context_id: i64,
+    kind: &str,
+    id: i64,
+) -> Result<Option<(&'static str, String)>, sqlx::Error> {
+    let (class, table, title, scoped, state) = match kind {
+        "assignment" => ("Assignment", "assignments", "title", true, true),
+        "assignment_group" => ("AssignmentGroup", "assignment_groups", "name", true, true),
+        "assessment_question" => ("AssessmentQuestion", "assessment_questions", "name", true, true),
+        "assessment_question_bank" => (
+            "AssessmentQuestionBank",
+            "assessment_question_banks",
+            "title",
+            true,
+            true,
+        ),
+        "attachment" => ("Attachment", "attachments", "display_name", true, true),
+        "calendar_event" => ("CalendarEvent", "calendar_events", "title", true, true),
+        "collaboration" => ("Collaboration", "collaborations", "title", true, true),
+        "content_tag" => ("ContentTag", "content_tags", "title", true, true),
+        "context_module" => ("ContextModule", "context_modules", "name", true, true),
+        "discussion_entry" => ("DiscussionEntry", "discussion_entries", "NULL", false, true),
+        "discussion_topic" | "announcement" => ("DiscussionTopic", "discussion_topics", "title", true, true),
+        "folder" => ("Folder", "folders", "name", true, true),
+        "learning_outcome" => ("LearningOutcome", "learning_outcomes", "short_description", true, true),
+        "learning_outcome_group" => ("LearningOutcomeGroup", "learning_outcome_groups", "title", true, true),
+        "media_object" => ("MediaObject", "media_objects", "title", true, true),
+        "progress" => ("Progress", "progresses", "NULL", true, true),
+        "quiz" => ("Quizzes::Quiz", "quizzes", "title", true, true),
+        "quiz_group" => ("Quizzes::QuizGroup", "quiz_groups", "name", false, false),
+        "quiz_question" => ("Quizzes::QuizQuestion", "quiz_questions", "NULL", false, true),
+        "quiz_submission" => ("Quizzes::QuizSubmission", "quiz_submissions", "NULL", false, true),
+        "rubric" => ("Rubric", "rubrics", "title", true, true),
+        "rubric_association" => ("RubricAssociation", "rubric_associations", "title", true, true),
+        "submission" => ("Submission", "submissions", "NULL", false, true),
+        "web_conference" => ("WebConference", "web_conferences", "title", true, false),
+        "wiki" => ("Wiki", "wikis", "title", false, false),
+        "wiki_page" => ("WikiPage", "wiki_pages", "title", true, true),
+        "eportfolio" => ("Eportfolio", "eportfolios", "name", false, true),
+        _ => return Ok(None),
+    };
+    let mut sql = format!("SELECT COALESCE({title}, 'No title')::text FROM public.{table} WHERE id = $1");
+    if scoped {
+        sql.push_str(" AND context_type = $2 AND context_id = $3");
+    }
+    if state {
+        sql.push_str(" AND workflow_state IS DISTINCT FROM 'deleted'");
+    }
+    if kind == "announcement" {
+        sql.push_str(" AND type = 'Announcement'");
+    }
+    let mut query = sqlx::query_scalar(&sql).bind(id);
+    if scoped {
+        query = query.bind(context_type).bind(context_id);
+    }
+    Ok(query.fetch_optional(pool).await?.map(|title| (class, title)))
 }
+
 
 pub async fn find_or_create_outcome_alignment(
     pool: &PgPool,
@@ -736,64 +784,21 @@ pub async fn find_account_user_for_outcome_results(
     .await
 }
 
-pub async fn outcome_active_alignments_for_context(
+/// OutcomesController#outcome_result anchors the history link on the
+/// first quiz question in the alignment's bank, including deleted rows.
+pub async fn first_question_in_aligned_bank(
     pool: &PgPool,
-    outcome_id: i64,
-    context_type: &str,
-    context_id: i64,
-) -> Result<Vec<crate::outcomes_rubrics_writes::OutcomeAlignmentDetailRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT ct.id, ct.content_type, ct.content_id, ct.title, ct.context_code,
-                ct.rubric_association_id, a.submission_types AS assignment_submission_types
-         FROM public.content_tags ct
-         LEFT JOIN public.assignments a
-           ON ct.content_type = 'Assignment' AND a.id = ct.content_id
-         WHERE ct.learning_outcome_id = $1 AND ct.tag_type = 'learning_outcome'
-           AND ct.context_type = $2 AND ct.context_id = $3 AND ct.workflow_state = 'active'
-         ORDER BY ct.id ASC",
+    quiz_id: i64,
+    bank_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT qq.id FROM public.quiz_questions qq
+         JOIN public.assessment_questions aq ON aq.id = qq.assessment_question_id
+         WHERE qq.quiz_id = $1 AND aq.assessment_question_bank_id = $2
+         ORDER BY qq.position, qq.id LIMIT 1",
     )
-    .bind(outcome_id)
-    .bind(context_type)
-    .bind(context_id)
-    .fetch_all(pool)
+    .bind(quiz_id)
+    .bind(bank_id)
+    .fetch_optional(pool)
     .await
-}
-
-pub async fn outcome_active_results_for_account(
-    pool: &PgPool,
-    outcome_id: i64,
-    codes: Option<&[String]>,
-) -> Result<Vec<(i64, Option<f64>, Option<f64>, Option<bool>, Option<NaiveDateTime>, Option<String>, Option<i64>, Option<String>)>, sqlx::Error> {
-    match codes {
-        None => {
-            sqlx::query_as(
-                "SELECT lor.id, lor.score, lor.possible, lor.mastery, lor.assessed_at,
-                        lor.title, lor.user_id, u.name
-                 FROM public.learning_outcome_results lor
-                 LEFT JOIN public.users u ON u.id = lor.user_id
-                 WHERE lor.learning_outcome_id = $1 AND lor.workflow_state = 'active'
-                 ORDER BY lor.assessed_at DESC NULLS LAST, lor.id ASC
-                 LIMIT 10",
-            )
-            .bind(outcome_id)
-            .fetch_all(pool)
-            .await
-        }
-        Some(list) => {
-            sqlx::query_as(
-                "SELECT lor.id, lor.score, lor.possible, lor.mastery, lor.assessed_at,
-                        lor.title, lor.user_id, u.name
-                 FROM public.learning_outcome_results lor
-                 LEFT JOIN public.users u ON u.id = lor.user_id
-                 WHERE lor.learning_outcome_id = $1 AND lor.workflow_state = 'active'
-                   AND lor.context_code = ANY($2)
-                 ORDER BY lor.assessed_at DESC NULLS LAST, lor.id ASC
-                 LIMIT 10",
-            )
-            .bind(outcome_id)
-            .bind(list)
-            .fetch_all(pool)
-            .await
-        }
-    }
 }

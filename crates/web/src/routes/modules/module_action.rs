@@ -12,6 +12,8 @@ use super::{ModPerm, course_conditional_release_enabled, progression};
 use crate::api::Fallback;
 use crate::ctx::Ctx;
 
+mod quiz_score;
+
 /// What running module actions needs from the request: the app, its clock and the
 /// domain root account (a `Ctx`, or an LTI service call that has none).
 #[derive(Clone, Copy)]
@@ -102,6 +104,66 @@ async fn run_events_with_base(
                 queue_conditional_release_handler(ctx, *assignment_id, *submission_id, *user_id, *score).await?;
             }
             ModuleEvent::GradeAlert(alert) => create_grade_alerts(ctx, req, alert).await?,
+            ModuleEvent::Plagiarism { submission_id, service } => {
+                let shard = canvas_jobs::ruby::shard_id_from_default(canvas_db::default_shard_id(pool).await?);
+                crate::routes::submissions::turnitin_resubmit::enqueue_plagiarism_job(
+                    pool,
+                    *service,
+                    *submission_id,
+                    shard,
+                    ctx.clock.now_naive(),
+                )
+                .await?;
+            }
+            ModuleEvent::QuizScore {
+                qsid,
+                submission_id,
+                assignment_id,
+                score,
+                entered_score,
+                graded,
+            } => {
+                quiz_score::apply(
+                    ctx,
+                    *qsid,
+                    *submission_id,
+                    *assignment_id,
+                    *score,
+                    *entered_score,
+                    *graded,
+                )
+                .await?;
+            }
+            ModuleEvent::InstructorNotice {
+                kind,
+                course_id,
+                submission_id,
+                student_id,
+            } => {
+                if let Some(notice) = canvas_db::notify_store::notification_by_name(pool, kind.name()).await? {
+                    let candidates =
+                        canvas_db::graphql_wave6::instructor_candidates_for_student(pool, *course_id, *student_id)
+                            .await?;
+                    if candidates.is_empty() {
+                        continue;
+                    }
+                    let course = CourseId(*course_id);
+                    let scope = GroupScope {
+                        courses: vec![course],
+                        users: candidates.iter().copied().map(UserId).collect(),
+                        ..Default::default()
+                    };
+                    let mut perm=ctx.perm(scope,&[]).await?;
+                    let recipients=perm.ask(|p|{
+                        let Some(c)=p.facts.courses.get(&course) else {return vec![]};
+                        candidates.iter().copied().filter(|&id|{
+                            let me=Some(UserId(id));
+                            p.grants(c,me,"view_all_grades") || p.grants(c,me,"manage_grades")
+                        }).collect::<Vec<_>>()
+                    }).await?;
+                    crate::notifications::send_instructor_notice(pool,base,*kind,&notice,*submission_id,&recipients,ctx.clock.now_naive()).await?;
+                }
+            }
             ModuleEvent::GradeNotification(ev) => {
                 crate::notifications::send_grade_notification(
                     ctx.app,
@@ -186,11 +248,20 @@ async fn queue_conditional_release_handler(
     let now = ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let gid = |id: i64| if default_shard == 0 { id } else { default_shard * 10_000_000_000_000 + id };
+    let settings = canvas_db::outcomes_rubrics_rows::plugin_settings_by_name(pool,"conditional_release_tuning")
+        .await?.and_then(|(raw,_)|raw).filter(|raw|!raw.trim().is_empty())
+        .map(|raw|crate::api::raised::yaml(&raw)).transpose()?;
+    let priority = match settings.as_ref().and_then(|s|s.get("priority")).and_then(|v|v.as_str()) {
+        Some("high") => canvas_jobs::queue::priority::HIGH,
+        Some("normal") => canvas_jobs::queue::priority::NORMAL,
+        _ => canvas_jobs::queue::priority::LOW,
+    };
     let mut tx = pool.begin().await?;
     let progress =
         canvas_jobs::progress::create(&mut tx, "conditional_release_handler", "Submission", submission_id, None, now)
             .await?;
     let mut opts = progress_job_options(shard_id_from_default(default_shard));
+    opts.priority = priority;
     opts.strand = Strand::One(format!("conditional_release_grade_change:{}", gid(assignment_id)));
     progress_process_job(
         &mut tx,

@@ -637,7 +637,7 @@ impl<'a> ModuleView<'a> {
         h.insert("title".into(), opt(tag.title.clone()));
         h.insert("indent".into(), tag.indent.unwrap_or(0).into());
         h.insert("quiz_lti".into(), self.tag_quiz_lti(tag).into());
-        h.insert("type".into(), api_data_type(ct).into());
+        h.insert("type".into(), opt(tag.content_type.as_deref().map(api_data_type)));
         h.insert("module_id".into(), mid.into());
 
         // html_url
@@ -1019,7 +1019,10 @@ impl<'a> ModuleView<'a> {
                     .wiki_pages
                     .get(&cid)
                     .ok_or(Unported("wiki_page not loaded"))?;
-                if wp.assignment_id.is_some() || wp.only_visible_to_overrides {
+                // content_details reads the page's attributes, even for a graded page.
+                // The assignment participates only in the non-admin lock check.
+                let admin = self.cm_can(cm.id, "read_as_admin");
+                if (wp.assignment_id.is_some() || wp.only_visible_to_overrides) && !admin {
                     return Err(Unported("content_details wiki_page overrides/graded"));
                 }
                 if let Some(u) = wp.unlock_at {
@@ -1029,7 +1032,7 @@ impl<'a> ModuleView<'a> {
                     details.insert("lock_at".into(), time(Some(l)));
                 }
                 if !for_admin {
-                    let lock_info = if self.cm_can(cm.id, "read_as_admin") {
+                    let lock_info = if admin {
                         None
                     } else if wp.unlock_at.is_some_and(|u| u > self.now)
                         || wp.lock_at.is_some_and(|l| l < self.now)
@@ -1448,18 +1451,7 @@ impl<'a> ModuleView<'a> {
                 let Some(att) = self.rows.attachments.get(&cid) else {
                     return true;
                 };
-                if att.locked == Some(true) {
-                    return false;
-                }
-                let file_state = att.file_state.as_deref().unwrap_or("available");
-                let has_complex = file_state != "available"
-                    || att.lock_at.is_some()
-                    || att.unlock_at.is_some()
-                    || att
-                        .visibility_level
-                        .as_deref()
-                        .is_some_and(|v| !v.is_empty() && v != "inherit");
-                !has_complex
+                att.can_unpublish()
             }
             "DiscussionTopic" => {
                 let Some(dt) = self.rows.discussions.get(&cid) else {

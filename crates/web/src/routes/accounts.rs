@@ -26,6 +26,7 @@ pub(crate) mod pages;
 pub(crate) mod reports_misc;
 mod rate_limiting;
 mod roles;
+pub(crate) use roles::available_roles_json;
 pub(crate) mod settings_data;
 mod settings_page;
 mod web_update;

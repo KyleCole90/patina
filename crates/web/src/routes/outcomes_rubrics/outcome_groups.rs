@@ -49,10 +49,10 @@ pub async fn account_index(State(app): State<AppState>, Path(aid): Path<String>,
 }
 
 pub async fn course_link_index(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
-    api::serve(app, req, move |call| link_index(call, ScopeKind::Course, cid)).await
+    serve_links(app, req, ScopeKind::Course, cid).await
 }
 pub async fn account_link_index(State(app): State<AppState>, Path(aid): Path<String>, req: Request) -> Response {
-    api::serve(app, req, move |call| link_index(call, ScopeKind::Account, aid)).await
+    serve_links(app, req, ScopeKind::Account, aid).await
 }
 
 pub async fn course_show(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
@@ -493,7 +493,18 @@ async fn index(call: Call, scope: ScopeKind, raw_ctx_id: Option<String>) -> Outc
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
-async fn link_index(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outcome {
+// Api.paginate sets Link before serializing. Keep that header even if
+// a missing outcome owner raises and the normal API rescue renders a 500.
+async fn serve_links(app: AppState, req: Request, scope: ScopeKind, id: String) -> Response {
+    let mut link = None;
+    let res = api::serve(app, req, |call| link_index(call, scope, id, &mut link)).await;
+    match link {
+        Some(header) => api::with_link(res, &header),
+        None => res,
+    }
+}
+
+async fn link_index(call: Call, scope: ScopeKind, raw_ctx_id: String, link: &mut Option<String>) -> Outcome {
     let ctx = match load_context(&call, scope, Some(&raw_ctx_id)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -514,15 +525,11 @@ async fn link_index(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outcome
         call.origin,
         ctx.api_segment()
     );
-    let link = page.link_header(&base_url, &call.params);
+    *link = Some(page.link_header(&base_url, &call.params));
     let ostyle = call.params.get("outcome_style").unwrap_or("abbrev");
     let gstyle = call.params.get("outcome_group_style").unwrap_or("abbrev");
-    let out = match build_links_response(&call, &ctx, me, page.slice(&all_links), None, ostyle, gstyle).await {
-        // Rails' 500 keeps the `Link` header `Api.paginate` already set
-        Err(e) if e.0 == Fallback::RAISED.0 => return Err(Fallback("outcome_group_links raise after its Link header")),
-        r => r?,
-    };
-    Ok(api::with_link(call.json(Value::Array(out)), &link))
+    let out = build_links_response(&call, &ctx, me, page.slice(&all_links), None, ostyle, gstyle).await?;
+    Ok(call.json(Value::Array(out)))
 }
 
 async fn show(call: Call, scope: ScopeKind, raw_ctx_id: Option<String>, raw_id: String) -> Outcome {
@@ -1072,9 +1079,6 @@ async fn link(
     // write-safety-reset: the link branch above returns
     // Create new outcome & link into group
     let description_owned: Option<String> = match call.params.get("description") {
-        Some(d) if ctx.context_pair().is_none() && (d.contains("/files/") || d.contains("instructure_file_link")) => {
-            return Err(Fallback("new global outcome description attachment associations"));
-        }
         Some(d) => Some(crate::user_content::sanitize(d)?),
         None => None,
     };
@@ -1442,7 +1446,15 @@ async fn import_group(
 
     if call.params.boolean("async") {
         let Some((ct, cid)) = ctx.context_pair() else {
-            return Err(Fallback("async global outcome_group import"));
+            // Global groups have no @context. Progress.create! validates
+            // both polymorphic columns before process_job is called.
+            return Ok(crate::api::error::record_invalid(
+                &call,
+                &[
+                    ("context_id", "can't be blank", "blank"),
+                    ("context_type", "can't be blank", "blank"),
+                ],
+            ));
         };
         let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
             .await?

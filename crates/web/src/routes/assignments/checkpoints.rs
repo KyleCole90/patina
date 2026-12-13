@@ -763,7 +763,12 @@ async fn check_new_overrides(pool: &canvas_db::PgPool, course_id: i64, inputs: &
 /// `assignment_version` changes. `via` is the association it was loaded
 /// through, whose key leads the version (`assignment_id` from the
 /// checkpoint, `parent_override_id` from a parent, none when found by id).
-async fn destroy_override(pool: &canvas_db::PgPool, override_id: i64, via: Option<&'static str>, now: NaiveDateTime) -> Result<(), Fallback> {
+pub(crate) async fn destroy_override(
+    pool: &canvas_db::PgPool,
+    override_id: i64,
+    via: Option<&'static str>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
     let Some((assignment_id, active, version_was)) = cdb::override_state(pool, override_id).await? else {
         return Ok(());
     };

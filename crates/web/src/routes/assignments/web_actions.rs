@@ -34,9 +34,11 @@ pub async fn toggle_mute(
     Path((course, asg)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let lang = accept_language(&req);
+    let json = respond_to_picks_json(&req);
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     super::super::grading_content::serve_web(app, req, true, move |call| {
-        toggle_mute_action(call, course, asg, lang)
+        toggle_mute_action(call, course, asg, (!json).then_some(parts))
     })
     .await
 }
@@ -274,9 +276,8 @@ async fn toggle_mute_action(
     call: Call,
     raw_course: String,
     raw_asg: String,
-    lang: Option<String>,
+    other_format: Option<axum::http::request::Parts>,
 ) -> Outcome {
-    english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);
     }
@@ -284,7 +285,7 @@ async fn toggle_mute_action(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    english_context(&call, &course).await?;
+
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
@@ -301,7 +302,15 @@ async fn toggle_mute_action(
         })
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        if other_format.is_some() {
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(
+                "Course",
+                course.id,
+                Some("assignments"),
+            )));
+        }
+        let locale = crate::api::locale::course_locale_for(&call, &raw_course).await?;
+        return crate::api::locale::localized(unauthorized(&call), locale.as_deref()).await;
     }
 
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
@@ -316,13 +325,28 @@ async fn toggle_mute_action(
     let toggle_value = call.params.get("status") == Some("true");
     let grades_published = !asg.moderated_grading || asg.grades_published_at.is_some();
     if !toggle_value && !grades_published {
+        if other_format.is_some() {
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(
+                "Course",
+                course.id,
+                Some("assignments"),
+            )));
+        }
         return Ok(unauthorized(&call));
     }
 
-    if toggle_value {
-        return mute(&call, course.id, asg_id).await;
+    let result = if toggle_value {
+        mute(&call, course.id, asg_id).await?
+    } else {
+        unmute(&call, course.id, asg_id, grades_published).await?
+    };
+    if let Some(parts) = other_format {
+        use crate::page::error_pages::{ErrorAt, not_acceptable_after_write};
+        return not_acceptable_after_write(call.ctx, &parts, ErrorAt::new("Course", course.id, Some("assignments")))
+            .await
+            .map_err(Fallback::after_write);
     }
-    unmute(&call, course.id, asg_id, grades_published).await
+    Ok(result)
 }
 
 /// `mute!` (`Mutable#mute!` behind `AbstractAssignment#mute!`):
@@ -401,8 +425,9 @@ async fn unmute(call: &Call, course_id: i64, asg_id: i64, grades_published: bool
         let json = crate::routes::speedgrader::json::assignment_base_as_json(&row);
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "assignment": Value::Object(json) })));
     }
-    canvas_db::submissions_grading::post_submissions_guard(pool, asg_id).await.map_err(|e| match e {
+    let notifications = canvas_db::submissions_grading::plan_posted_notifications(pool, asg_id, course_id, now).await.map_err(|e| match e {
         canvas_db::submissions_grading::GradeError::Fallback(r) => Fallback(r),
+        canvas_db::submissions_grading::GradeError::NilMethod(method) => Fallback::nil_method(method),
         canvas_db::submissions_grading::GradeError::Db(e) => crate::api::raised::db_err(e),
         canvas_db::submissions_grading::GradeError::NotFound => Fallback::NOT_FOUND,
         canvas_db::submissions_grading::GradeError::BadRequest(m)
@@ -421,8 +446,20 @@ async fn unmute(call: &Call, course_id: i64, asg_id: i64, grades_published: bool
     store::touch_assignment_group_of(pool, asg_id, now).await?;
     canvas_db::calendar_rows::touch_context(pool, "Course", course_id, now).await?;
 
-    canvas_db::submissions_grading::post_submissions(pool, asg_id, course_id, None, false, false, true, now)
-        .await
+    crate::routes::modules::module_action::with_module_actions(
+        &call.ctx,
+        canvas_db::submissions_grading::post_submissions(
+            pool,
+            asg_id,
+            course_id,
+            None,
+            false,
+            false,
+            true,
+            notifications,
+            now,
+        ),
+    ).await.map_err(Fallback::after_write)?
         .map_err(Fallback::after_write)?;
     // `ensure_post_policy(post_manually: false)`: anonymous assignments stay manual
     if !meta.anonymous_grading {

@@ -128,6 +128,26 @@ pub fn insert_lock_fields(
     }
 }
 
+/// The same prerequisites lookup is used by the API and localized item page.
+pub fn append_prerequisites(
+    html: &mut String,
+    origin: &str,
+    cid: i64,
+    module_id: i64,
+    asset: &str,
+    translate: impl FnOnce(&str) -> String,
+) {
+    let modules_url = format!("{origin}/courses/{cid}/modules#module_{module_id}");
+    let prereq_path = format!("/courses/{cid}/modules/{module_id}/prerequisites/{asset}");
+    html.push_str("<br><div class=\"spinner\"></div>");
+    html.push_str(&translate(&format!(
+        "<a style='display: none;' class='module_prerequisites_fallback' href='{modules_url}'>\\1</a>"
+    )));
+    html.push_str(&format!(
+        "<a x-canvaslms-trusted-url=\"{prereq_path}\" style=\"display: none;\" id=\"module_prerequisites_lookup_link\">&nbsp;</a>"
+    ));
+}
+
 /// `Canvas::LockExplanation#lock_explanation` in English, its times in the
 /// [`in_zone`] zone.
 pub fn lock_explanation(
@@ -204,19 +224,12 @@ fn explanation(
         };
         if let Some(cid) = course_id {
             if cm.workflow_state != "unpublished" {
-                let modules_url = format!("{origin}/courses/{cid}/modules#module_{}", cm.id);
-                let prereq_path = format!(
-                    "/courses/{cid}/modules/{}/prerequisites/{}",
-                    cm.id, info.asset_string
-                );
-                html.push_str("<br>");
-                html.push_str("<div class=\"spinner\"></div>");
-                html.push_str(&format!(
-                    "<a style='display: none;' class='module_prerequisites_fallback' href='{modules_url}'>Visit the course modules page for information on how to unlock this content.</a>"
-                ));
-                html.push_str(&format!(
-                    "<a x-canvaslms-trusted-url=\"{prereq_path}\" style=\"display: none;\" id=\"module_prerequisites_lookup_link\">&nbsp;</a>"
-                ));
+                append_prerequisites(&mut html, origin, cid, cm.id, &info.asset_string, |wrapper| {
+                    wrapper.replace(
+                        "\\1",
+                        "Visit the course modules page for information on how to unlock this content.",
+                    )
+                });
             }
         }
         return html;

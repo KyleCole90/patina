@@ -168,11 +168,26 @@ pub async fn insert_course_links(pool: &PgPool, course_id: i64, links: &[NewLink
     let mut tx = pool.begin().await?;
     let mut ids = Vec::with_capacity(links.len());
     for l in links {
-        let id: i64 = sqlx::query_scalar(
+        let id = insert_course_link_in(&mut tx, course_id, l, None, now).await?;
+        ids.push(id);
+    }
+    tx.commit().await?;
+    Ok(ids)
+}
+
+/// A link created as part of the caller's transaction (including module item creation).
+pub async fn insert_course_link_in(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    l: &NewLink<'_>,
+    lookup_uuid: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
             "INSERT INTO public.lti_resource_links
                (created_at, updated_at, context_external_tool_id, workflow_state, root_account_id,
                 context_id, context_type, custom, lookup_uuid, resource_link_uuid, url, title)
-             VALUES ($1, $1, $2, 'active', $3, $4, 'Course', $5::jsonb, gen_random_uuid(), gen_random_uuid(), $6, $7)
+             VALUES ($1, $1, $2, 'active', $3, $4, 'Course', $5::jsonb, COALESCE($8::uuid, gen_random_uuid()), gen_random_uuid(), $6, $7)
              RETURNING id",
         )
         .bind(now)
@@ -182,12 +197,9 @@ pub async fn insert_course_links(pool: &PgPool, course_id: i64, links: &[NewLink
         .bind(l.custom)
         .bind(l.url)
         .bind(l.title)
-        .fetch_one(&mut *tx)
-        .await?;
-        ids.push(id);
-    }
-    tx.commit().await?;
-    Ok(ids)
+        .bind(lookup_uuid)
+        .fetch_one(conn)
+        .await
 }
 
 /// Rows by id, in id order.

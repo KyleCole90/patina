@@ -402,12 +402,8 @@ pub(crate) async fn filter_tags_for_da(
     if tags.is_empty() {
         return Ok(());
     }
-    // with no overrides every published item is visible, but only to students
-    if !mdb::course_has_selective_release_overrides(pool, course_id).await?
-        && mdb::any_visibility_student(pool, course_id, da_users).await?
-    {
-        return Ok(());
-    }
+    // An active tag can point at an unpublished assignment. Rails still
+    // checks the asset's visibility in courses without selective release.
     let has_asg = tags.iter().any(|t| t.content_type_str() == "Assignment");
     let has_wp = tags.iter().any(|t| t.content_type_str() == "WikiPage");
     let has_quiz = tags

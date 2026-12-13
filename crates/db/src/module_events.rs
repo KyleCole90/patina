@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 pub enum GradeNotificationKind {
     Graded,
     GradeChanged,
+    Posted,
 }
 
 /// Pre-planned `Submission Graded` / `Submission Grade Changed` notification
@@ -39,12 +40,35 @@ pub struct GradeNotificationEvent {
     pub points_possible: Option<f64>,
     pub excused: bool,
     pub pending_review: bool,
-    pub graded_at: chrono::NaiveDateTime,
+    pub graded_at: Option<chrono::NaiveDateTime>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstructorNotice {
+    Submitted,
+    Resubmitted,
+    Late,
+    GroupLate(i64),
+}
+
+impl InstructorNotice {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Submitted => "Assignment Submitted",
+            Self::Resubmitted => "Assignment Resubmitted",
+            Self::Late => "Assignment Submitted Late",
+            Self::GroupLate(_) => "Group Assignment Submitted Late",
+        }
+    }
 }
 
 /// What a submission write owes the student's module progressions or notifications.
 #[derive(Clone, Debug)]
 pub enum ModuleEvent {
+    Plagiarism {
+        submission_id: i64,
+        service: crate::turnitin_rows::Service,
+    },
     /// `assignment.context_module_action(user, action, points)` for one student.
     Action {
         assignment_id: i64,
@@ -62,6 +86,20 @@ pub enum ModuleEvent {
     ConditionalRelease { assignment_id: i64, submission_id: i64, user_id: i64, score: Option<f64> },
     /// Pre-planned `Submission Graded` or `Submission Grade Changed` notification.
     GradeNotification(Box<GradeNotificationEvent>),
+    QuizScore {
+        qsid: i64,
+        submission_id: i64,
+        assignment_id: i64,
+        score: Option<f64>,
+        entered_score: Option<f64>,
+        graded: bool,
+    },
+    InstructorNotice {
+        kind: InstructorNotice,
+        course_id: i64,
+        submission_id: i64,
+        student_id: i64,
+    },
     /// `Submission#create_alert` or `#create_alert_on_post`: observer grade alerts.
     GradeAlert(Box<crate::observer_grade_alerts::GradeAlert>),
 }
@@ -254,14 +292,6 @@ pub async fn is_trigger_assignment(pool: &sqlx::PgPool, assignment_id: i64) -> R
     .bind(assignment_id)
     .fetch_one(pool)
     .await
-}
-
-/// Whether the `conditional_release_tuning` plugin has settings (a priority this port
-/// doesn't read).
-pub async fn conditional_release_tuned(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.plugin_settings WHERE name = 'conditional_release_tuning')")
-        .fetch_one(pool)
-        .await
 }
 
 pub async fn course_settings_yaml(pool: &sqlx::PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {

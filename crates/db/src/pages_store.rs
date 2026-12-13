@@ -1166,8 +1166,8 @@ pub async fn wiki_page_estimated_duration(
 
 /// `result.assignment = assignment.duplicate(...)` on a duplicated page.
 pub async fn set_wiki_page_assignment(conn: &mut PgConnection, page_id: i64, assignment_id: i64) -> Result<(), sqlx::Error> {
-    // `Submittable#default_submission_values`: `old_assignment_id` follows the assignment
-    sqlx::query("UPDATE public.wiki_pages SET assignment_id = $2, old_assignment_id = $2 WHERE id = $1")
+    // The duplicate's assignment was unsaved when default_submission_values ran.
+    sqlx::query("UPDATE public.wiki_pages SET assignment_id = $2 WHERE id = $1")
         .bind(page_id)
         .bind(assignment_id)
         .execute(conn)

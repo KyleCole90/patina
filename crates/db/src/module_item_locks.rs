@@ -17,6 +17,7 @@ pub struct AssignmentLock {
     pub overridden: bool,
     /// `has_one :quiz`
     pub quiz_id: Option<i64>,
+    pub wiki_page_id: Option<i64>,
     /// `has_one :discussion_topic` (no root topic, oldest first)
     pub topic_id: Option<i64>,
 }
@@ -28,6 +29,7 @@ pub async fn assignment(pool: &PgPool, id: i64) -> Result<Option<AssignmentLock>
                         WHERE o.assignment_id = a.id AND o.workflow_state = 'active'
                         AND (o.unlock_at_overridden OR o.lock_at_overridden)) AS overridden,
                 (SELECT q.id FROM public.quizzes q WHERE q.assignment_id = a.id ORDER BY q.id LIMIT 1) AS quiz_id,
+                (SELECT w.id FROM public.wiki_pages w WHERE w.assignment_id = a.id LIMIT 1) AS wiki_page_id,
                 (SELECT t.id FROM public.discussion_topics t WHERE t.assignment_id = a.id AND t.root_topic_id IS NULL
                  ORDER BY t.created_at, t.id LIMIT 1) AS topic_id
          FROM public.assignments a WHERE a.id = $1",
@@ -44,6 +46,7 @@ pub struct QuizLock {
     pub lock_at: Option<NaiveDateTime>,
     /// `for_assignment?`: the assignment exists and is an `online_quiz`.
     pub assignment_id: Option<i64>,
+    pub only_visible_to_overrides: bool,
     /// An active override on the quiz or its assignment.
     pub overridden: bool,
     /// The user's first quiz submission has `manually_unlocked`.
@@ -52,7 +55,7 @@ pub struct QuizLock {
 
 pub async fn quiz(pool: &PgPool, id: i64, user_id: i64) -> Result<Option<QuizLock>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT q.unlock_at, q.lock_at,
+        "SELECT q.unlock_at, q.lock_at, q.only_visible_to_overrides,
                 (SELECT a.id FROM public.assignments a
                  WHERE a.id = q.assignment_id AND a.submission_types = 'online_quiz') AS assignment_id,
                 EXISTS (SELECT 1 FROM public.assignment_overrides o WHERE o.workflow_state = 'active'
@@ -102,6 +105,8 @@ pub async fn topic(pool: &PgPool, id: i64) -> Result<Option<TopicLock>, sqlx::Er
 /// A `WikiPage`, its dates its assignment's when it has one.
 #[derive(Debug, sqlx::FromRow)]
 pub struct PageLock {
+    pub assignment_id: Option<i64>,
+    pub only_visible_to_overrides: bool,
     pub unlock_at: Option<NaiveDateTime>,
     pub lock_at: Option<NaiveDateTime>,
     pub could_be_locked: bool,
@@ -110,7 +115,8 @@ pub struct PageLock {
 
 pub async fn wiki_page(pool: &PgPool, id: i64) -> Result<Option<PageLock>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT CASE WHEN a.id IS NULL THEN w.unlock_at ELSE a.unlock_at END AS unlock_at,
+        "SELECT a.id AS assignment_id, w.only_visible_to_overrides,
+                CASE WHEN a.id IS NULL THEN w.unlock_at ELSE a.unlock_at END AS unlock_at,
                 CASE WHEN a.id IS NULL THEN w.lock_at ELSE a.lock_at END AS lock_at,
                 w.could_be_locked IS TRUE AS could_be_locked,
                 EXISTS (SELECT 1 FROM public.assignment_overrides o WHERE o.workflow_state = 'active'

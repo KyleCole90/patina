@@ -15,6 +15,7 @@ mod exports_page;
 mod import_page;
 mod master_courses;
 mod migration_issues;
+pub(crate) use migration_issues::migration_with_issues;
 mod user_exports_page;
 mod web_zip_exports;
 

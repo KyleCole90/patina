@@ -391,7 +391,7 @@ pub async fn dialog_assignments(
            AND a.workflow_state NOT IN ('deleted', 'deleting', 'duplicating', 'failed_to_duplicate', 'migrating', 'failed_to_migrate')
            AND a.assignment_group_id IS NOT NULL
            AND a.parent_assignment_id IS NULL
-           AND COALESCE(a.submission_types, '') NOT IN ('online_quiz', 'discussion_topic')
+           AND COALESCE(a.submission_types, '') NOT IN ('online_quiz', 'discussion_topic', 'wiki_page', 'ams')
            AND NOT (
              a.submission_types = 'external_tool'
              AND EXISTS (

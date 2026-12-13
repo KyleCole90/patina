@@ -46,6 +46,7 @@ pub async fn upsert_outcome_proficiency(
     .await?;
 
     let prof: OutcomeProficiencyRow = match existing {
+        Some(p) if p.workflow_state == "active" => p,
         Some(p) => {
             sqlx::query_as(
                 "UPDATE outcome_proficiencies SET workflow_state = 'active', updated_at = $2 \
@@ -434,7 +435,6 @@ pub async fn set_lmgb_outcome_ordering(
     user_id: i64,
     course_id: i64,
     entries: &[(i64, i32)],
-    now: NaiveDateTime,
 ) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM user_lmgb_outcome_orderings WHERE user_id = $1 AND course_id = $2")
@@ -446,7 +446,7 @@ pub async fn set_lmgb_outcome_ordering(
         sqlx::query(
             "INSERT INTO user_lmgb_outcome_orderings \
              (root_account_id, user_id, course_id, learning_outcome_id, position, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $6) \
+             VALUES ($1, $2, $3, $4, $5, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') \
              ON CONFLICT (user_id, course_id, learning_outcome_id) DO NOTHING",
         )
         .bind(root_account_id)
@@ -454,7 +454,6 @@ pub async fn set_lmgb_outcome_ordering(
         .bind(course_id)
         .bind(outcome_id)
         .bind(position)
-        .bind(now)
         .execute(&mut *tx)
         .await?;
     }
@@ -962,10 +961,11 @@ pub async fn find_course_linked_outcome(
         .await
 }
 
-pub async fn outcome_active_alignments_for_course(
+pub async fn outcome_active_alignments_for_context(
     pool: &PgPool,
     outcome_id: i64,
-    course_id: i64,
+    kind: &str,
+    context_id: i64,
 ) -> Result<Vec<OutcomeAlignmentDetailRow>, Error> {
     sqlx::query_as(
         "SELECT ct.id, ct.content_type, ct.content_id, ct.title, ct.context_code, \
@@ -974,35 +974,63 @@ pub async fn outcome_active_alignments_for_course(
          LEFT JOIN public.assignments a ON ct.content_type = 'Assignment' AND a.id = ct.content_id \
          WHERE ct.learning_outcome_id = $1 AND ct.tag_type = 'learning_outcome' \
            AND ct.workflow_state <> 'deleted' \
-           AND ct.context_type = 'Course' AND ct.context_id = $2 \
+           AND ct.context_type = $3 AND ct.context_id = $2 \
          ORDER BY ct.id ASC",
     )
     .bind(outcome_id)
-    .bind(course_id)
+    .bind(context_id)
+    .bind(kind)
     .fetch_all(pool)
     .await
 }
 
-pub async fn outcome_active_results_for_course(
+#[derive(FromRow)]
+pub struct OutcomeArtifact {
+    #[sqlx(flatten)]
+    pub result: LearningOutcomeResultRow,
+    pub attempt: Option<i64>,
+}
+
+/// LearningOutcomeResult.active.for_context_codes(...).custom_ordering
+pub async fn outcome_artifacts(
     pool: &PgPool,
     outcome_id: i64,
-    course_id: i64,
-) -> Result<Vec<LearningOutcomeResultRow>, Error> {
-    let context_code = format!("course_{course_id}");
-    sqlx::query_as(
-        "SELECT id, context_id, context_type, context_code, association_id, association_type, \
-                content_tag_id, learning_outcome_id, mastery, user_id, score, possible, percent, \
-                title, submitted_at, assessed_at, hide_points, hidden, workflow_state, \
-                artifact_id, artifact_type, associated_asset_id, associated_asset_type \
-         FROM public.learning_outcome_results \
-         WHERE learning_outcome_id = $1 AND context_code = $2 \
-           AND workflow_state <> 'deleted' \
-         ORDER BY id ASC",
-    )
-    .bind(outcome_id)
-    .bind(&context_code)
-    .fetch_all(pool)
-    .await
+    codes: Option<&[String]>,
+    sort: Option<&str>,
+    page: i64,
+) -> Result<(Vec<OutcomeArtifact>, i64), Error> {
+    let order = match sort {
+        Some("highest") => "score DESC",
+        Some("oldest") => "score ASC",
+        _ => "assessed_at DESC",
+    };
+    let scope = "FROM public.learning_outcome_results WHERE learning_outcome_id = $1
+                 AND ($2::text[] IS NULL OR context_code = ANY($2))
+                 AND workflow_state = 'active'";
+    let sql = format!(
+        "SELECT id, context_id, context_type, context_code, association_id, association_type,
+                content_tag_id, learning_outcome_id, mastery, user_id, score, possible, percent,
+                title, submitted_at, assessed_at, hide_points, hidden, workflow_state,
+                artifact_id, artifact_type, associated_asset_id, associated_asset_type, attempt::bigint
+         {scope} ORDER BY {order} LIMIT 10 OFFSET $3"
+    );
+    let offset = (page - 1).saturating_mul(10);
+    let rows = sqlx::query_as(&sql)
+        .bind(outcome_id)
+        .bind(codes)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+    let count = if rows.len() < 10 && (offset == 0 || !rows.is_empty()) {
+        offset + rows.len() as i64
+    } else {
+        sqlx::query_scalar(&format!("SELECT COUNT(*) {scope}"))
+            .bind(outcome_id)
+            .bind(codes)
+            .fetch_one(pool)
+            .await?
+    };
+    Ok((rows, (count + 9) / 10))
 }
 
 pub async fn course_user_for_outcome_results(
@@ -1375,7 +1403,61 @@ pub async fn insert_rubric(pool: &PgPool, n: &NewRubric<'_>) -> Result<RubricFul
         .await
 }
 
+/// RubricAssociationsController copies a course rubric into a different
+/// context. Unlike a new, blank rubric, dup keeps the source's settings.
+pub async fn copy_rubric(
+    pool: &PgPool,
+    source: i64,
+    n: &NewRubric<'_>,
+    version: bool,
+) -> Result<RubricFullRow, crate::assignment_versions::VersionError> {
+    let mut tx = pool.begin().await?;
+    let sql = format!(
+        "INSERT INTO public.rubrics
+          (user_id, rubric_id, context_id, context_type, context_code, root_account_id,
+           title, data, points_possible, description, reusable, public, read_only, association_count,
+           free_form_criterion_comments, migration_id, hide_score_total, workflow_state,
+           hide_points, rating_order, button_display, rubric_imports_id, created_at, updated_at)
+         SELECT $2, $3, $4, $5, $6, COALESCE(root_account_id, $7), $8, $9, $10,
+                description, reusable, public, read_only, association_count,
+                free_form_criterion_comments, migration_id, hide_score_total, workflow_state,
+                hide_points, rating_order, button_display, rubric_imports_id, $11, $11
+           FROM public.rubrics WHERE id = $1 RETURNING {RUBRIC_FULL_COLS}"
+    );
+    let row: RubricFullRow = sqlx::query_as(&sql)
+        .bind(source)
+        .bind(n.user_id)
+        .bind(n.rubric_id)
+        .bind(n.context_id)
+        .bind(n.context_type)
+        .bind(n.context_code)
+        .bind(n.root_account_id)
+        .bind(n.title)
+        .bind(n.data)
+        .bind(n.points_possible)
+        .bind(n.now)
+        .fetch_one(&mut *tx)
+        .await?;
+    if version {
+        use crate::assignment_versions as av;
+        let attrs = av::load_row_attrs(&mut tx, "rubrics", row.id).await?;
+        av::insert_typed_version(
+            &mut tx,
+            "Rubric",
+            row.id,
+            &attrs.new_record_version_yaml(),
+            i32::MAX,
+            n.now,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(row)
+}
+
 pub struct UpdateRubric<'a> {
+    pub user_id: Option<i64>,
+    pub creating: bool,
     pub id: i64,
     pub title: &'a str,
     pub data: &'a str,
@@ -1389,15 +1471,19 @@ pub struct UpdateRubric<'a> {
     pub now: NaiveDateTime,
 }
 
-pub async fn update_rubric(pool: &PgPool, u: &UpdateRubric<'_>) -> Result<RubricFullRow, Error> {
+pub async fn update_rubric(
+    pool: &PgPool,
+    u: &UpdateRubric<'_>,
+) -> Result<RubricFullRow, crate::assignment_versions::VersionError> {
+    let mut tx = pool.begin().await?;
     let sql = format!(
         "UPDATE public.rubrics \
          SET title = $2, data = $3, points_possible = $4, free_form_criterion_comments = $5, \
              hide_score_total = $6, hide_points = $7, rating_order = $8, button_display = $9, \
-             workflow_state = $10, updated_at = $11 \
+             workflow_state = $10, updated_at = $11, user_id = $12 \
          WHERE id = $1 RETURNING {RUBRIC_FULL_COLS}"
     );
-    sqlx::query_as(&sql)
+    let row = sqlx::query_as(&sql)
         .bind(u.id)
         .bind(u.title)
         .bind(u.data)
@@ -1409,8 +1495,27 @@ pub async fn update_rubric(pool: &PgPool, u: &UpdateRubric<'_>) -> Result<Rubric
         .bind(u.button_display)
         .bind(u.workflow_state)
         .bind(u.now)
-        .fetch_one(pool)
-        .await
+        .bind(u.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let leading: &[&str] = if u.creating {
+        &[]
+    } else {
+        &[
+            "context_id",
+            "user_id",
+            "hide_score_total",
+            "data",
+            "title",
+            "points_possible",
+            "hide_points",
+            "workflow_state",
+            "context_code",
+        ]
+    };
+    version_rubric(&mut tx, u.id, leading, u.now).await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn sync_content_outcome_alignments(
@@ -1481,10 +1586,10 @@ pub async fn sync_content_outcome_alignments(
         for oid in missing {
             sqlx::query(
                 "INSERT INTO public.content_tags \
-                 (content_id, content_type, context_id, context_type, context_code, title, \
+                 (content_id, content_type, context_id, context_type, context_code, title, tag, comments, \
                   tag_type, learning_outcome_id, root_account_id, workflow_state, \
                   created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, 'learning_outcome', $7, $8, 'active', $9, $9)",
+                 VALUES ($1, $2, $3, $4, $5, COALESCE($6, 'No title'), 'explicit_mastery', '', 'learning_outcome', $7, $8, 'active', $9, $9)",
             )
             .bind(content_id)
             .bind(content_type)
@@ -1596,7 +1701,11 @@ pub async fn upsert_rubric_association(
                  SET rubric_id = $2, context_type = $3, context_id = $4, context_code = $5, \
                      purpose = $6, title = $7, url = $8, use_for_grading = $9, \
                      hide_score_total = $10, hide_points = $11, hide_outcome_results = $12, \
-                     bookmarked = $13, workflow_state = 'active', updated_at = $14 \
+                     bookmarked = $13, workflow_state = 'active', \
+                     updated_at = CASE WHEN (rubric_id, context_type, context_id, context_code, purpose, title, url, \
+                          use_for_grading, hide_score_total, hide_points, hide_outcome_results, bookmarked, workflow_state) \
+                         IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'active') \
+                         THEN $14 ELSE updated_at END \
                  WHERE id = $1 RETURNING {RA_FULL_COLS}"
             );
             sqlx::query_as(&sql)
@@ -1651,6 +1760,44 @@ pub async fn upsert_rubric_association(
     }
 }
 
+/// AbstractAssignment#duplicate clones its grading association, retaining
+/// the rubric and skipping the points update. The new assignment has no
+/// assessments to link and was already touched by its initial insert.
+pub async fn duplicate_assignment_rubric(
+    pool: &PgPool,
+    source: i64,
+    target: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let cloned: Option<(i64, String, i64, i64)> = sqlx::query_as(
+        "INSERT INTO public.rubric_associations
+         (rubric_id, association_id, association_type, use_for_grading, created_at,
+          updated_at, title, summary_data, purpose, url, context_id, context_type,
+          hide_score_total, bookmarked, context_code, hide_points, hide_outcome_results,
+          root_account_id, workflow_state)
+         SELECT rubric_id, $2, association_type, use_for_grading, $3, $3,
+                title, summary_data, purpose, url, context_id, context_type,
+                hide_score_total, COALESCE(bookmarked, TRUE), context_code, hide_points,
+                hide_outcome_results, root_account_id, workflow_state
+         FROM (SELECT * FROM public.rubric_associations
+               WHERE association_type = 'Assignment' AND association_id = $1 AND purpose = 'grading'
+               ORDER BY created_at, id LIMIT 1) original
+         WHERE workflow_state = 'active'
+         RETURNING rubric_id, context_type, context_id, root_account_id",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(now)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((rid, kind, id, root)) = cloned {
+        update_rubric_association_count(pool, rid, now).await?;
+        let outcomes = rubric_aligned_outcome_ids(pool, rid).await?;
+        sync_content_outcome_alignments(pool, "Assignment", target, &kind, id, root, &outcomes, now).await?;
+    }
+    Ok(())
+}
+
 pub async fn update_rubric_association_count(
     pool: &PgPool,
     rubric_id: i64,
@@ -1683,28 +1830,61 @@ pub async fn update_assignment_points_and_touch(
     assignment_id: i64,
     new_points: Option<f64>,
     now: NaiveDateTime,
-) -> Result<(), Error> {
-    match new_points {
-        Some(pts) => {
-            sqlx::query(
-                "UPDATE public.assignments SET points_possible = $2, updated_at = $3 WHERE id = $1",
-            )
+) -> Result<(), crate::assignment_versions::VersionError> {
+    use crate::assignment_versions as av;
+    let Some(pts) = new_points else {
+        sqlx::query("UPDATE public.assignments SET updated_at = $2 WHERE id = $1")
             .bind(assignment_id)
-            .bind(pts)
             .bind(now)
             .execute(pool)
-            .await
-            .map(drop)
-        }
-        None => {
-            sqlx::query("UPDATE public.assignments SET updated_at = $2 WHERE id = $1")
-                .bind(assignment_id)
-                .bind(now)
-                .execute(pool)
-                .await
-                .map(drop)
-        }
-    }
+            .await?;
+        return Ok(());
+    };
+    let mut tx = pool.begin().await?;
+    let course: i64 = sqlx::query_scalar(
+        "UPDATE public.assignments SET points_possible = $2, updated_at = $3
+         WHERE id = $1 RETURNING context_id",
+    )
+    .bind(assignment_id)
+    .bind(pts)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    let attrs = av::load_row_attrs(&mut tx, "assignments", assignment_id).await?;
+    let yaml = attrs.version_yaml(&[
+        "id",
+        "points_possible",
+        "workflow_state",
+        "final_grader_id",
+        "grader_count",
+        "grader_names_visible_to_final_grader",
+        "grader_comments_visible_to_graders",
+        "graders_anonymous_to_graders",
+        "group_category_id",
+        "turnitin_enabled",
+        "vericite_enabled",
+        "anonymous_grading",
+        "moderated_grading",
+        "lti_context_id",
+        "title",
+        "peer_review_count",
+        "peer_reviews",
+        "context_type",
+    ]);
+    av::insert_version(&mut tx, assignment_id, &yaml, now).await?;
+    let users: Vec<i64> = sqlx::query_scalar(
+        "UPDATE public.submissions SET updated_at = $2
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted' RETURNING user_id",
+    )
+    .bind(assignment_id)
+    .bind(now)
+    .fetch_all(&mut *tx)
+    .await?;
+    crate::courses_rows::touch_users(&mut tx, &users, now).await?;
+    tx.commit().await?;
+    crate::assignments_store::touch_assignment_group_of(pool, assignment_id, now).await?;
+    crate::assignments_store::touch_course(pool, course, now).await?;
+    Ok(())
 }
 
 /// `RubricAssociation#link_to_assessments`: an `update_all`, so no timestamps.
@@ -2054,19 +2234,13 @@ pub async fn other_grading_rubric_associations(
 }
 
 /// Whether any `learning_outcome_results` point at these associations.
-pub async fn rubric_associations_have_outcome_results(pool: &PgPool, ids: &[i64]) -> Result<bool, Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.learning_outcome_results \
-         WHERE association_type = 'RubricAssociation' AND association_id = ANY($1))",
-    )
-    .bind(ids)
-    .fetch_one(pool)
-    .await
-}
-
-/// `assert_uniqueness` for one association with no outcome results: unlink
-/// its assessments and requests, then `destroy_permanently!`.
-pub async fn destroy_rubric_association_permanently(pool: &PgPool, id: i64) -> Result<(), Error> {
+/// `assert_uniqueness`: unlink assessments, destroy the outcome
+/// results and return the affected course/student pairs for after_commit.
+pub async fn destroy_rubric_association_permanently(
+    pool: &PgPool,
+    id: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<(i64, i64)>, Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("UPDATE public.rubric_assessments SET rubric_association_id = NULL WHERE rubric_association_id = $1")
         .bind(id)
@@ -2076,11 +2250,33 @@ pub async fn destroy_rubric_association_permanently(pool: &PgPool, id: i64) -> R
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "DELETE FROM public.learning_outcome_question_results q
+         USING public.learning_outcome_results r
+         WHERE r.association_type = 'RubricAssociation' AND r.association_id = $1
+           AND q.learning_outcome_result_id = r.id",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    let pairs = sqlx::query_as(
+        "WITH deleted AS (
+           UPDATE public.learning_outcome_results SET workflow_state = 'deleted', updated_at = $2
+           WHERE association_type = 'RubricAssociation' AND association_id = $1 AND workflow_state <> 'deleted'
+           RETURNING context_id, user_id
+         ) SELECT DISTINCT context_id, user_id FROM deleted
+           WHERE context_id IS NOT NULL AND user_id IS NOT NULL ORDER BY context_id, user_id",
+    )
+    .bind(id)
+    .bind(now)
+    .fetch_all(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM public.rubric_associations WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await
+    tx.commit().await?;
+    Ok(pairs)
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -2288,4 +2484,17 @@ pub async fn find_active_assoc_for_rubric_destroy(
     .bind(context_id)
     .fetch_optional(pool)
     .await
+}
+
+/// Rubric is simply_versioned. The initial shell save skips versioning.
+pub(crate) async fn version_rubric(
+    tx: &mut Transaction<'_, Postgres>,
+    id: i64,
+    leading: &[&str],
+    now: NaiveDateTime,
+) -> Result<(), crate::assignment_versions::VersionError> {
+    use crate::assignment_versions as av;
+    let row = av::load_row_attrs(tx, "rubrics", id).await?;
+    av::insert_typed_version(tx, "Rubric", id, &row.version_yaml(leading), i32::MAX, now).await?;
+    Ok(())
 }

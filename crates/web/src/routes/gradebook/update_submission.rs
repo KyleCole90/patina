@@ -562,6 +562,7 @@ async fn handle_update_submission(
                             GradeError::Fallback(r) => {
                                 return Err(if wrote { Fallback::AFTER_WRITE } else { Fallback(r) });
                             }
+                            GradeError::NilMethod(method) => return Err(Fallback::nil_method(method)),
                             GradeError::Db(err) => return Err(Fallback::after_write(err)),
                             GradeError::BadRequest(msg) => {
                                 grade_err = Some((StatusCode::BAD_REQUEST, msg));
@@ -602,6 +603,7 @@ async fn handle_update_submission(
                         Err(GradeError::Forbidden(msg)) => grade_err = Some((StatusCode::FORBIDDEN, msg)),
                         Err(GradeError::NotFound) => return Ok(not_found(&call)),
                         Err(GradeError::Fallback(r)) => return Err(if wrote { Fallback::AFTER_WRITE } else { Fallback(r) }),
+                        Err(GradeError::NilMethod(method)) => return Err(Fallback::nil_method(method)),
                         Err(GradeError::Db(err)) => return Err(Fallback::after_write(err)),
                     }
                     continue;
@@ -644,6 +646,7 @@ async fn handle_update_submission(
                     }
                     Err(GradeError::NotFound) => return Ok(not_found(&call)),
                     Err(GradeError::Fallback(r)) => return Err(if wrote { Fallback::AFTER_WRITE } else { Fallback(r) }),
+                    Err(GradeError::NilMethod(method)) => return Err(Fallback::nil_method(method)),
                     Err(GradeError::Db(err)) => return Err(Fallback::after_write(err)),
                 }
             }
@@ -855,7 +858,8 @@ async fn handle_update_submission(
                     )
                     .await?
                     {
-                        Ok(()) => {
+                        Ok(sg::StatusSave::Invalid(_)) => {}
+                        Ok(sg::StatusSave::Saved) => {
                             wrote = true;
                             let after = sg::load_submission_by_id(pool, ex.id).await?;
                             let new_lps = after.and_then(|s| s.late_policy_status);
@@ -871,6 +875,7 @@ async fn handle_update_submission(
                         }
                         Err(GradeError::NotFound) => return Ok(not_found(&call)),
                         Err(GradeError::Fallback(r)) => return Err(if wrote { Fallback::AFTER_WRITE } else { Fallback(r) }),
+                        Err(GradeError::NilMethod(method)) => return Err(Fallback::nil_method(method)),
                         Err(GradeError::Db(err)) => return Err(Fallback::after_write(err)),
                     }
                 }

@@ -465,7 +465,9 @@ async fn destroy_action(
     }
     if rollup_enabled && ct == "Course" {
         if let Some(student_id) = ra.user_id {
-            enqueue_student_outcome_rollup(pool, cid, student_id, now).await?;
+            crate::routes::outcomes_rubrics::callbacks::enqueue_student_rollups(pool, cid, &[student_id], now)
+                .await
+                .map_err(Fallback::after_write)?;
         }
     }
 

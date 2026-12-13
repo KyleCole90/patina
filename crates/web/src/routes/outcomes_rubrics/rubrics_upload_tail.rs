@@ -4,7 +4,6 @@
 //! - `POST /api/v1/{courses,accounts}/{id}/rubrics/upload` (`#upload`)
 //! - `POST /{courses,accounts}/{id}/question_banks/{question_bank_id}/reorder` (`QuestionBanksController#reorder`)
 
-use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -12,7 +11,7 @@ use canvas_db::files_store::{self as fdb, NewAttachment};
 use canvas_db::rubrics_upload_tail as rdb;
 use canvas_jobs::queue::Strand;
 use canvas_jobs::ruby::{
-    PerformableMethod, RubyJob, RubyOptions, enqueue as enqueue_ruby_job,
+    RubyOptions, enqueue as enqueue_ruby_job,
     shard_id_from_default,
 };
 use canvas_policy::ids::UserId;
@@ -26,10 +25,8 @@ use super::common::{
 };
 use super::rubrics_api::rubric_json_simple;
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Encoding, Fallback, Params};
-use crate::ctx::{Ctx, CtxError};
+use crate::api::{self, ApiError, Call, Fallback};
 use crate::file_store::{self, LocalStore};
-use crate::proxy;
 
 const MAX_UPLOAD_BODY: usize = 10 * 1024 * 1024;
 
@@ -131,62 +128,7 @@ async fn upload_dispatch(
     scope: ScopeKind,
     ctx_id: String,
 ) -> Response {
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, MAX_UPLOAD_BODY).await else {
-        return proxy::forward_parts(&app, parts, Body::empty(), "rubric_upload body too large").await;
-    };
-    let ctx = match Ctx::build(&app, &parts).await {
-        Ok(c) => c,
-        Err(CtxError::Unsupported(why)) => {
-            return proxy::forward_parts(&app, parts, Body::from(bytes), why).await;
-        }
-        Err(e) => return e.into_response(),
-    };
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
-        return proxy::forward_parts(&app, parts, Body::from(bytes), "check_pending_otp").await;
-    }
-    let enc = Encoding::from_headers(&parts.headers);
-    let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
-    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    let ct = h("content-type").unwrap_or("").to_string();
-    let ct_lower = ct.to_ascii_lowercase();
-    let is_multipart = ct_lower.starts_with("multipart/form-data");
-    let is_json = ct_lower.starts_with("application/json");
-
-    let mut multipart_form = None;
-    if is_json && !bytes.is_empty() {
-        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) {
-            params = params.with_json(map);
-        }
-    } else if is_multipart {
-        if let Some(form) = file_store::parse_multipart(&ct, &bytes) {
-            multipart_form = Some(form);
-        } else {
-            return proxy::forward_parts(
-                &app,
-                parts,
-                Body::from(bytes),
-                "rubric_upload multipart parse",
-            )
-            .await;
-        }
-    }
-
-    let form_csrf = multipart_form.as_ref().and_then(|f| f.field("authenticity_token"));
-    let submitted = [params.get("authenticity_token"), form_csrf, h("x-csrf-token")];
-    if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-        return proxy::forward_parts(&app, parts, Body::from(bytes), "CSRF token").await;
-    }
-    let scheme = h("x-forwarded-proto").unwrap_or("http");
-    let host = h("host").unwrap_or("localhost");
-    let call = Call {
-        ctx,
-        params,
-        enc,
-        origin: format!("{scheme}://{host}"),
-    };
-
-    let outcome: Outcome = async {
+    api::serve_body(app, req, MAX_UPLOAD_BODY, Some("attachment"), move |call, _, file| async move {
         let context = match load_context(&call, scope, Some(&ctx_id)).await? {
             Ok(c) => c,
             Err(res) => return Ok(res),
@@ -199,20 +141,29 @@ async fn upload_dispatch(
             return Ok(unauthorized(&call));
         }
 
-        let Some(file) = multipart_form
-            .as_ref()
-            .and_then(|f| f.file.as_ref())
-            .filter(|f| f.field_name == "attachment")
-        else {
-            if !is_multipart && !call.params.has("attachment") {
-                return Ok(call.error(ApiError::Json(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "message": "No file attached" }),
-                )));
-            }
-            return Err(Fallback("rubric_upload non-file attachment"));
-        };
+            let pool = call.ctx.app.db.default_pool();
+            let (ctx_type, ctx_id_num) = context.context_pair().expect("only called for a Course or an Account");
+            let root_account_id = context.root_account_id(call.ctx.domain_root_account.id);
+            let now = call.ctx.clock.now_naive();
+            let user_id = call.ctx.login.as_ref().map(|l| l.user.id);
 
+        let Some(file) = file else {
+            let data = call.params.value("attachment");
+            let failure = if matches!(data, None | Some(api::Param::Null)) {
+                // `render` does not return. Rails starts the import even
+                // when the response has already been set to a 400.
+                Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({"message": "No file attached"}),
+                )))
+            } else {
+                super::common::invalid_upload(&call, data, true)
+            };
+            rdb::create_rubric_import(pool, root_account_id, ctx_type, ctx_id_num, user_id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            return failure;
+        };
         let raw_name = file
             .filename
             .as_deref()
@@ -227,14 +178,6 @@ async fn upload_dispatch(
             .unwrap_or_else(|| file_store::mimetype(&raw_name).to_string());
 
         let store = LocalStore::from_env(call.ctx.app.test_mode)?;
-        let pool = call.ctx.app.db.default_pool();
-        let (ctx_type, ctx_id_num) = context
-            .context_pair()
-            .expect("only called for a Course or an Account");
-        let root_account_id = context.root_account_id(call.ctx.domain_root_account.id);
-        let now = call.ctx.clock.now_naive();
-        let user_id = call.ctx.login.as_ref().map(|l| l.user.id);
-
         let import = rdb::create_rubric_import(
             pool,
             root_account_id,
@@ -285,17 +228,16 @@ async fn upload_dispatch(
         let import = rdb::finalize_rubric_import(pool, import.id, att.id, now).await?;
 
         let shard_id = shard_id_from_default(default_shard);
-        let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
-            "RubricImport",
-            import.id,
-            "run",
-        ));
+        let job = super::common::import_job(&call, "RubricImport", import.id);
         let opts = RubyOptions {
             strand: Strand::One(format!("RubricImport::run::{root_gid}")),
             shard_id,
             ..RubyOptions::default()
         };
         let mut conn = pool.acquire().await?;
+        if ctype.contains("text") {
+            file_store::enqueue_infer_encoding(&mut conn, att.id, default_shard, now).await?;
+        }
         enqueue_ruby_job(&mut conn, &job, &opts, now)
             .await
             .map_err(Fallback::after_write)?;
@@ -342,13 +284,7 @@ async fn upload_dispatch(
             }),
         );
         Ok(call.json(Value::Object(m)))
-    }
-    .await;
-
-    match outcome {
-        Ok(res) => res,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
-    }
+    }).await
 }
 
 pub async fn course_question_bank_reorder(
@@ -436,7 +372,7 @@ pub async fn root_assessment_questions_no_context(
         .await;
     }
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, 1 << 20).await else {
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     crate::page::serve_error_page(app, parts, bytes, |r| async move {

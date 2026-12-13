@@ -167,16 +167,15 @@ fn rubric_association_json(ra: &RubricAssociationRow) -> Value {
     Value::Object(m)
 }
 
-fn rubric_assoc_full_json(raw: &str, hide_points: Option<bool>) -> Result<Value, Fallback> {
-    let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(raw) else {
-        return Err(Fallback("rubric_assessment_json style=full assoc row json"));
-    };
-    for key in ["created_at", "updated_at"] {
-        if let Some(Value::String(s)) = m.get(key) {
-            let t = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-                .map_err(|_| Fallback("rubric_assessment_json style=full assoc timestamp"))?;
-            m.insert(key.into(), json!(api::json::time(t.and_utc())));
-        }
+fn rubric_assoc_full_json(
+    raw: &str,
+    hide_points: Option<bool>,
+    created_at: Option<NaiveDateTime>,
+    updated_at: Option<NaiveDateTime>,
+) -> Result<Value, Fallback> {
+    let mut m: Map<String, Value> = serde_json::from_str(raw).map_err(api::raised::db_err)?;
+    for (key, value) in [("created_at", created_at), ("updated_at", updated_at)] {
+        m.insert(key.into(), json!(value.map(|t| api::json::time(t.and_utc()))));
     }
     if let Some(Value::String(s)) = m.get("summary_data") {
         m.insert("summary_data".into(), decode_rubric_data(Some(s))?);
@@ -493,11 +492,11 @@ async fn show(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_rubric_id: S
                         }
                     }
                 }
-                for (aid, hp, raw) in
+                for (aid, hp, raw, created, updated) in
                     db::active_rubric_associations_json_by_ids(pool, &assoc_ids).await?
                 {
                     let hp = if restricted.contains(&aid) { Some(true) } else { hp };
-                    assoc_json_map.insert(aid, rubric_assoc_full_json(&raw, hp)?);
+                    assoc_json_map.insert(aid, rubric_assoc_full_json(&raw, hp, created, updated)?);
                 }
             }
         }

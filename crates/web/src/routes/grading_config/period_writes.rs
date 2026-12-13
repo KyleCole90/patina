@@ -63,30 +63,6 @@ impl Recomputes {
         Ok(Self { test_mode, deprioritize, after_commit: false, inline: Vec::new() })
     }
 
-    /// Hands a course to Rails, before any write, when the inline
-    /// `SubmissionLifecycleManager` can't model it.
-    async fn check_courses(&self, pool: &canvas_db::PgPool, course_ids: &[i64]) -> Result<(), Fallback> {
-        if !self.test_mode {
-            return Ok(());
-        }
-        for &cid in course_ids {
-            if canvas_db::modules_rows::module_slm_blockers(pool, cid, &[-1]).await? {
-                return Err(Fallback("grading period test_mode sync SLM edge case"));
-            }
-        }
-        Ok(())
-    }
-
-    async fn check_terms(&self, pool: &canvas_db::PgPool, term_ids: &[i64]) -> Result<(), Fallback> {
-        if !self.test_mode {
-            return Ok(());
-        }
-        for &tid in term_ids {
-            self.check_courses(pool, &rows::term_active_course_ids(pool, tid).await?).await?;
-        }
-        Ok(())
-    }
-
     /// The inline runs, in the order Rails ran them.
     async fn run(self, call: &Call, now: NaiveDateTime) -> Result<(), Fallback> {
         let pool = call.ctx.app.db.default_pool();
@@ -138,7 +114,9 @@ async fn recompute_course_inline(
     if !update_all {
         return Ok(());
     }
-    course_slm_inline(call, course_id, deprioritize, now).await
+    course_slm_inline(call, course_id, deprioritize, now)
+        .await
+        .map_err(Fallback::after_write)
 }
 
 /// `SubmissionLifecycleManager.recompute_course(course)`, run immediately.
@@ -149,17 +127,18 @@ async fn course_slm_inline(call: &Call, course_id: i64, deprioritize: bool, now:
         return Ok(());
     }
     let root_account_id = rows::course_root_account_id(pool, course_id).await?.unwrap_or(0);
-    canvas_db::modules_rows::recompute_slm_for_assignments(
-        pool,
+    use crate::routes::assignments::slm;
+    let checkpoints = slm::checkpoints(call, course_id, &assignment_ids).await?;
+    slm::recompute(pool, &slm::SlmRun {
         course_id,
         root_account_id,
-        &assignment_ids,
-        false,
-        deprioritize,
-        now,
-    )
-    .await?;
-    Ok(())
+        assignment_ids: &assignment_ids,
+        update_grades: false,
+        deprioritize_nonactive: deprioritize,
+        checkpoints,
+        executing_user: call.ctx.login.as_ref().map(|l| l.user.id),
+        late_policy: true,
+    }, now).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -438,7 +417,6 @@ pub async fn sets_create(call: &Call, ctx: &Context) -> Outcome {
     let shard_id = ruby::shard_id_from_default(shard);
     let now = call.ctx.clock.now_naive();
     let mut rec = Recomputes::new(call).await?;
-    rec.check_terms(pool, &term_ids).await?;
     let mut tx = pool.begin().await?;
     let g = rows::insert_group(&mut *tx, account.id, title.as_deref(), weighted, display_totals, now).await?;
     if !term_ids.is_empty() {
@@ -493,7 +471,6 @@ pub async fn sets_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
             let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
             let now = call.ctx.clock.now_naive();
             let mut rec = Recomputes::new(call).await?;
-            rec.check_terms(pool, &[added.as_slice(), removed.as_slice()].concat()).await?;
             let mut tx = pool.begin().await?;
             rows::set_group_terms(&mut *tx, g.id, &removed, &added, now).await?;
             for &tid in &added {
@@ -546,7 +523,6 @@ pub async fn sets_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     let now = call.ctx.clock.now_naive();
     let mut rec = Recomputes::new(call).await?;
     // only the term changes run `SubmissionLifecycleManager`
-    rec.check_terms(pool, &[added.as_slice(), removed.as_slice()].concat()).await?;
     let mut tx = pool.begin().await?;
     rows::set_group_terms(&mut *tx, g.id, &removed, &added, now).await?;
     rows::update_group(&mut *tx, g.id, title.as_deref(), weighted, display_totals, now).await?;
@@ -599,7 +575,6 @@ pub async fn sets_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     if rec.test_mode {
         // `delay_if_production` runs the cleanup inline: the periods, the
         // terms' links, then each term's recompute
-        rec.check_terms(pool, &term_ids).await?;
         rec.after_commit = true;
         let mut tx = pool.begin().await?;
         rows::soft_delete_group(&mut *tx, g.id, now).await?;
@@ -790,12 +765,6 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
     let executing_user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let now = call.ctx.clock.now_naive();
     let mut rec = Recomputes::new(call).await?;
-    if dates_changed {
-        match g.course_id {
-            Some(cid) => rec.check_courses(pool, &[cid]).await?,
-            None => rec.check_terms(pool, &rows::group_active_term_ids(pool, g.id).await?).await?,
-        }
-    }
     let changed = title != p.title
         || start_date != p.start_date
         || end_date != p.end_date
@@ -842,10 +811,6 @@ pub async fn period_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome
     let executing_user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let now = call.ctx.clock.now_naive();
     let mut rec = Recomputes::new(call).await?;
-    match g.course_id {
-        Some(cid) => rec.check_courses(pool, &[cid]).await?,
-        None => rec.check_terms(pool, &rows::group_active_term_ids(pool, g.id).await?).await?,
-    }
     let mut tx = pool.begin().await?;
     rows::soft_delete_period(&mut *tx, p.id, now).await?;
     rows::soft_delete_period_scores(&mut *tx, p.id).await?;
@@ -934,7 +899,6 @@ pub async fn course_batch_update(call: &Call, ctx: &Context) -> Outcome {
         return save_batch(call, &g, &rights, items, Some(course.id)).await;
     }
     let rec = Recomputes::new(call).await?;
-    rec.check_courses(pool, &[course.id]).await?;
     let now = call.ctx.clock.now_naive();
     let shard = canvas_db::default_shard_id(pool).await?;
     let mut tx = pool.begin().await?;
@@ -1172,12 +1136,6 @@ async fn save_batch(call: &Call, g: &Group, rights: &super::periods::GroupRights
     let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
     let executing_user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut rec = Recomputes::new(call).await?;
-    if entries.iter().any(|e| e.dates_or_state_changed) {
-        match g.course_id {
-            Some(cid) => rec.check_courses(pool, &[cid]).await?,
-            None => rec.check_terms(pool, &active_terms).await?,
-        }
-    }
     let mut tx = pool.begin().await?;
     let mut saved = Vec::with_capacity(entries.len());
     for e in entries {

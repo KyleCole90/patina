@@ -219,22 +219,7 @@ pub async fn query_course_people_users(
                 format!("role{order_tail}"),
             )
         }
-        "sis_id" | "login_id" => {
-            let (col, alias, del_filter) = if q.sort_field == "sis_id" {
-                ("sis_user_id", "sis_user_id", "")
-            } else {
-                ("unique_id", "login_id", "AND pseudonyms.workflow_state <> 'deleted' ")
-            };
-            (
-                format!(
-                    ", (SELECT {col} FROM \"public\".\"pseudonyms\" \
-                     WHERE pseudonyms.user_id = users.id {del_filter}AND pseudonyms.account_id = {ra} \
-                     ORDER BY workflow_state, CASE WHEN pseudonyms.sis_user_id IS NOT NULL THEN 0 ELSE 1 END, \
-                     pseudonyms.unique_id COLLATE \"public\".\"und-u-kn-true\", position LIMIT 1) AS {alias}"
-                ),
-                format!("{alias}{order_tail}"),
-            )
-        }
+        "sis_id" | "login_id" => pseudonym_order(q.sort_field, ra, order_tail),
         _ => (
             r#", "users"."sortable_name" COLLATE "public"."und-u-kn-true""#.to_string(),
             r#""users"."sortable_name" COLLATE "public"."und-u-kn-true" ASC, "users"."id" ASC"#.to_string(),
@@ -482,4 +467,36 @@ pub async fn course_people_enrollments(
         .bind(user_ids)
         .fetch_all(pool)
         .await
+}
+
+/// UserSearch.order_scope selects a single login in the resolved root
+/// account. Only login_id filters deleted pseudonyms by default.
+fn pseudonym_order(field: &str, ra: i64, order_tail: &str) -> (String, String) {
+    let (col, alias, del_filter) = match field {
+        "sis_id" => ("sis_user_id", "sis_user_id", ""),
+        "integration_id" => ("integration_id", "integration_id", ""),
+        _ => ("unique_id", "login_id", "AND pseudonyms.workflow_state <> 'deleted' "),
+    };
+    (
+        format!(
+            ", (SELECT {col} FROM \"public\".\"pseudonyms\" \
+             WHERE pseudonyms.user_id = users.id {del_filter}AND pseudonyms.account_id = {ra} \
+             ORDER BY workflow_state, CASE WHEN pseudonyms.sis_user_id IS NOT NULL THEN 0 ELSE 1 END, \
+             pseudonyms.unique_id COLLATE \"public\".\"und-u-kn-true\", position LIMIT 1) AS {alias}"
+        ),
+        format!("{alias}{order_tail}"),
+    )
+}
+
+pub async fn users_in_pseudonym_order(
+    pool: &PgPool,
+    users: &[i64],
+    root_id: i64,
+    field: &str,
+    descending: bool,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let tail = if descending { " DESC NULLS LAST, id DESC" } else { "" };
+    let (select, order) = pseudonym_order(field, root_id, tail);
+    let sql = format!("SELECT users.id{select} FROM users WHERE users.id = ANY($1) ORDER BY {order}");
+    sqlx::query_scalar(&sql).bind(users).fetch_all(pool).await
 }

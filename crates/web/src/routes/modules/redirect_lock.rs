@@ -4,6 +4,7 @@
 //! `deep_check_if_needed`.
 
 use canvas_db::module_item_locks as ldb;
+use canvas_policy::coursework_facts::{self, AvailabilityItem, CourseworkScope};
 use canvas_policy::ids::{CourseId, UserId};
 use canvas_policy::module_lock::{ModuleLockOutcome, load_module_locks};
 use chrono::NaiveDateTime;
@@ -20,18 +21,18 @@ pub(super) struct ContentLock {
     pub touch_on_unlock: Vec<(i64, NaiveDateTime)>,
 }
 
-/// `tag.content.locked_for?(user)` for a tag in course `course_id`. Reads
+/// `tag.content.locked_for?(user)` for a tag in `course`. Reads
 /// only: the caller creates [`ContentLock::created`] and enqueues [`ContentLock::touch_on_unlock`].
 pub(super) async fn content_locked_for(
     perm: &mut ModPerm<'_>,
-    course_id: i64,
+    course: &canvas_db::modules_rows::CourseRow,
     content_type: &str,
     content_id: i64,
     user_id: i64,
 ) -> Result<ContentLock, Fallback> {
     let mut ev = Eval {
         perm,
-        course_id,
+        course,
         user: UserId(user_id),
         created: Vec::new(),
         touch_on_unlock: Vec::new(),
@@ -147,7 +148,7 @@ fn unlocks_within_the_hour(unlock_at: Option<NaiveDateTime>, now: NaiveDateTime)
 
 struct Eval<'p, 'a> {
     perm: &'p mut ModPerm<'a>,
-    course_id: i64,
+    course: &'p canvas_db::modules_rows::CourseRow,
     user: UserId,
     created: Vec<i64>,
     touch_on_unlock: Vec<(i64, NaiveDateTime)>,
@@ -156,7 +157,11 @@ struct Eval<'p, 'a> {
 impl Eval<'_, '_> {
     /// `context.enable_course_paces?`
     fn paced(&self) -> bool {
-        self.perm.facts.courses.get(&CourseId(self.course_id)).is_some_and(|c| c.settings.truthy("enable_course_paces"))
+        self.perm
+            .facts
+            .courses
+            .get(&CourseId(self.course.id))
+            .is_some_and(|c| c.settings.truthy("enable_course_paces"))
     }
 
     /// `locked_by_module_item?(user)`: every module tag of the content locked.
@@ -177,30 +182,67 @@ impl Eval<'_, '_> {
                 self.created.push(m);
             }
         }
-        match outcome {
-            ModuleLockOutcome::Unlocked => Ok(false),
-            ModuleLockOutcome::Locked(_) => Ok(true),
-            ModuleLockOutcome::NeedsEvaluation => Err(Fallback("item_redirect module lock needs evaluation")),
+        // With deep_check_if_needed=false, unavailable tags are locked without evaluation.
+        Ok(!matches!(outcome, ModuleLockOutcome::Unlocked))
+    }
+
+    async fn assignment_dates(&mut self, id: i64) -> Result<(Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
+        if !self.perm.facts.coursework.assignments.contains_key(&id) {
+            let scope = CourseworkScope {
+                assignments: vec![id],
+                ..Default::default()
+            };
+            coursework_facts::load(self.perm.env.pool, &mut self.perm.facts, &scope)
+                .await
+                .map_err(db_err)?;
         }
+        let user = self.user;
+        self.perm
+            .ask(|p| {
+                let a = p.facts.coursework.assignments.get(&id)?;
+                p.facts.courses.get(&a.course_id)?;
+                let (unlock, lock, _) = p.assignment_overridden_dates(a, Some(user));
+                Some((unlock, lock))
+            })
+            .await?
+            .ok_or(Fallback::NOT_FOUND)
+    }
+
+    async fn item_dates(
+        &mut self,
+        item: AvailabilityItem,
+        unlock_at: Option<NaiveDateTime>,
+        lock_at: Option<NaiveDateTime>,
+        only_visible_to_overrides: bool,
+    ) -> Result<(Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
+        coursework_facts::load_availability(self.perm.env.pool, &mut self.perm.facts, item)
+            .await
+            .map_err(db_err)?;
+        let (course, user) = (CourseId(self.course.id), self.user);
+        self.perm
+            .ask(|p| p.item_availability(item, course, user, unlock_at, lock_at, only_visible_to_overrides))
+            .await
     }
 
     /// `AbstractAssignment#low_level_locked_for?`
     async fn assignment(&mut self, id: i64, a: &ldb::AssignmentLock, now: NaiveDateTime) -> Result<bool, Fallback> {
-        if a.overridden {
-            return Err(Fallback("item_redirect lock with overrides"));
-        }
+        let (unlock_at, lock_at) = if a.overridden {
+            self.assignment_dates(id).await?
+        } else {
+            (a.unlock_at, a.lock_at)
+        };
         // `touch_on_unlock_if_necessary` enqueues a job
-        if let Some(u) = a.unlock_at.filter(|&u| unlocks_within_the_hour(Some(u), now)) {
+        if let Some(u) = unlock_at.filter(|&u| unlocks_within_the_hour(Some(u), now)) {
             self.touch_on_unlock.push((id, u));
         }
         let paced = self.paced();
-        if a.unlock_at.is_some_and(|u| u > now) && !paced {
+        if unlock_at.is_some_and(|u| u > now) && !paced {
             return Ok(true);
         }
         if a.could_be_locked && self.module_locked("Assignment", id).await? {
             return Ok(true);
         }
-        if a.lock_at.is_some_and(|l| l < now) && !paced {
+        if lock_at.is_some_and(|l| l < now) && !paced {
             return Ok(true);
         }
         // `each_submission_type`: the submittable's own lock, `skip_assignment`
@@ -220,8 +262,15 @@ impl Eval<'_, '_> {
                 },
                 None => Ok(false),
             },
-            // `wiki_page` only counts under conditional release
-            Some("wiki_page") => Err(Fallback("item_redirect wiki_page assignment lock")),
+            Some("wiki_page") => {
+                if let Some(wid) = a.wiki_page_id
+                    && super::course_conditional_release_enabled(self.perm, self.course).await?
+                    && let Some(w) = ldb::wiki_page(pool, wid).await.map_err(db_err)?
+                {
+                    return self.wiki_page(wid, &w, now).await;
+                }
+                Ok(false)
+            }
             _ => Ok(false),
         }
     }
@@ -231,14 +280,22 @@ impl Eval<'_, '_> {
         if q.manually_unlocked {
             return Ok(false);
         }
-        if q.overridden {
-            return Err(Fallback("item_redirect lock with overrides"));
-        }
+        let (unlock_at, lock_at) = if q.overridden {
+            self.item_dates(
+                AvailabilityItem::Quiz(id),
+                q.unlock_at,
+                q.lock_at,
+                q.only_visible_to_overrides,
+            )
+            .await?
+        } else {
+            (q.unlock_at, q.lock_at)
+        };
         let paced = self.paced();
-        if q.unlock_at.is_some_and(|u| u > now) && !paced {
+        if unlock_at.is_some_and(|u| u > now) && !paced {
             return Ok(true);
         }
-        if q.lock_at.is_some_and(|l| l <= now) && !paced {
+        if lock_at.is_some_and(|l| l <= now) && !paced {
             return Ok(true);
         }
         if let Some(aid) = q.assignment_id.filter(|_| !skip_assignment) {
@@ -252,7 +309,7 @@ impl Eval<'_, '_> {
         if self.module_locked("Quizzes::Quiz", id).await? {
             return Ok(true);
         }
-        let cid = CourseId(self.course_id);
+        let cid = CourseId(self.course.id);
         let user = Some(self.user);
         self.perm
             .ask(|p| {
@@ -264,14 +321,38 @@ impl Eval<'_, '_> {
 
     /// `DiscussionTopic#low_level_locked_for?`
     async fn topic(&mut self, id: i64, t: &ldb::TopicLock, now: NaiveDateTime) -> Result<bool, Fallback> {
-        if t.overridden {
-            return Err(Fallback("item_redirect lock with overrides"));
-        }
+        let (unlock_at, lock_at) = if t.overridden {
+            if !self.perm.facts.coursework.discussion_topics.contains_key(&id) {
+                let scope = CourseworkScope {
+                    discussion_topics: vec![id],
+                    ..Default::default()
+                };
+                coursework_facts::load(self.perm.env.pool, &mut self.perm.facts, &scope)
+                    .await
+                    .map_err(db_err)?;
+            }
+            let user = self.user;
+            self.perm
+                .ask(|p| {
+                    let topic = p.facts.coursework.discussion_topics.get(&id)?;
+                    if let Some(aid) = topic.assignment_id {
+                        let assignment = p.facts.coursework.assignments.get(&aid)?;
+                        p.facts.courses.get(&assignment.course_id)?;
+                    } else if let coursework_facts::TopicContext::Course(cid) = topic.context {
+                        p.facts.courses.get(&cid)?;
+                    }
+                    Some(p.topic_overridden_dates(topic, Some(user)))
+                })
+                .await?
+                .ok_or(Fallback::NOT_FOUND)?
+        } else {
+            (t.unlock_at, t.lock_at)
+        };
         let paced = t.in_course && self.paced();
-        if t.unlock_at.is_some_and(|u| u > now) && !paced {
+        if unlock_at.is_some_and(|u| u > now) && !paced {
             return Ok(true);
         }
-        if t.lock_at.is_some_and(|l| l < now) && !paced {
+        if lock_at.is_some_and(|l| l < now) && !paced {
             return Ok(true);
         }
         if t.could_be_locked && self.module_locked("DiscussionTopic", id).await? {
@@ -291,17 +372,29 @@ impl Eval<'_, '_> {
 
     /// `WikiPage#low_level_locked_for?`
     async fn wiki_page(&mut self, id: i64, w: &ldb::PageLock, now: NaiveDateTime) -> Result<bool, Fallback> {
-        if w.overridden {
-            return Err(Fallback("item_redirect lock with overrides"));
-        }
+        let (unlock_at, lock_at) = if w.overridden {
+            if let Some(aid) = w.assignment_id {
+                self.assignment_dates(aid).await?
+            } else {
+                self.item_dates(
+                    AvailabilityItem::WikiPage(id),
+                    w.unlock_at,
+                    w.lock_at,
+                    w.only_visible_to_overrides,
+                )
+                .await?
+            }
+        } else {
+            (w.unlock_at, w.lock_at)
+        };
         let paced = self.paced();
-        if w.unlock_at.is_some_and(|u| u > now) && !paced {
+        if unlock_at.is_some_and(|u| u > now) && !paced {
             return Ok(true);
         }
         if w.could_be_locked && self.module_locked("WikiPage", id).await? {
             return Ok(true);
         }
-        Ok(w.lock_at.is_some_and(|l| l < now) && !paced)
+        Ok(lock_at.is_some_and(|l| l < now) && !paced)
     }
 
     /// `Attachment#locked_for?`

@@ -639,20 +639,24 @@ async fn resolve_tool_tag_content(
     url: &str,
     content_id: Option<i64>,
 ) -> Result<Option<(i64, String)>, Fallback> {
-    if let Some(id) = content_id {
-        let tool = canvas_db::lti_rows::find_external_tool(pool, id)
+    let tool = if let Some(id) = content_id {
+        canvas_db::lti_rows::find_external_tool(pool, id)
             .await?
-            .ok_or(Fallback("assignment external tool tag missing tool"))?;
-        if tool.lti_version != "1.1" {
-            return Err(Fallback("assignment external tool tag LTI 1.3"));
-        }
-        return Ok(Some((tool.id, tool.name)));
+            .ok_or(Fallback("assignment external tool tag missing tool"))?
+    } else {
+        let course = canvas_db::modules_rows::find_course(pool, course_id)
+            .await?
+            .ok_or(Fallback("assignment external tool tag course"))?;
+        let Some(t) = crate::routes::lti::tool_finder::course_tag_tool(pool, &course, Some(url), None, false).await?
+        else {
+            return Ok(None);
+        };
+        t
+    };
+    if tool.lti_version != "1.1" {
+        return Err(Fallback("assignment external tool tag LTI 1.3"));
     }
-    let course = canvas_db::modules_rows::find_course(pool, course_id)
-        .await?
-        .ok_or(Fallback("assignment external tool tag course"))?;
-    let tool = crate::routes::modules::tool_from_url_simple(pool, &course, Some(url), None).await?;
-    Ok(tool.map(|t| (t.id, t.name)))
+    Ok(Some((tool.id, tool.name)))
 }
 
 pub(super) fn decode_secure_params_lti_id(token: &str) -> Result<Option<String>, Fallback> {
@@ -1332,7 +1336,10 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         let c = canvas_db::modules_rows::find_course(pool, course.id)
             .await?
             .ok_or(Fallback::NOT_FOUND)?;
-        crate::routes::modules::tool_from_url_simple(pool, &c, url, None)
+        let controls = perm
+            .ask(|p| p.feature_enabled(AccountId(c.root_account_id), "lti_registrations_next"))
+            .await?;
+        crate::routes::lti::tool_finder::course_tag_tool(pool, &c, url, None, controls)
             .await?
             .is_some_and(|t| t.tool_id.as_deref() == Some("Quizzes 2"))
     } else {

@@ -7,12 +7,12 @@ use canvas_db::modules_rows::{self as mdb, ContentTagRow, CourseRow};
 use canvas_db::pages_store::{self as pdb, UpdateWikiPage, WikiPageRow};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{CourseId, UserId};
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use chrono::NaiveDateTime;
 
 use super::web_actions::content_tag_as_json;
 use super::{
-    ModPerm, Outcome, check_english, course_has_course_paces_setting, find_course,
-    is_horizon_course, parse_id, require_web_user, wants_json, web_json, web_unauthorized, web_unauthorized_in,
+    ModPerm, Outcome, check_english, find_course, is_horizon_course, parse_id, require_web_user, wants_json, web_json,
+    web_unauthorized_in,
 };
 use crate::api::params::Param;
 use crate::api::{Call, Fallback};
@@ -76,8 +76,14 @@ fn safe_asset_title(title: &str) -> String {
 
 pub(super) enum AssetRenamePlan {
     None,
+    RejectedWiki {
+        url: String,
+    },
     Assignment {
         id: i64,
+        quiz: Option<i64>,
+        could_be_locked: Option<bool>,
+        topic: Option<i64>,
         title: String,
     },
     Quiz {
@@ -92,6 +98,8 @@ pub(super) enum AssetRenamePlan {
     },
     WikiPage {
         page: WikiPageRow,
+        published_first: bool,
+        assignment_shard: Option<i64>,
         title: String,
         base_url: String,
     },
@@ -110,7 +118,7 @@ pub(crate) async fn update_item_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let tag_id = parse_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let Some(tag) = mdb::content_tags_by_ids(pool, &[tag_id])
@@ -187,14 +195,14 @@ pub(crate) async fn update_item_action(
     let new_url: Option<String> = if is_link_item_type(ct) {
         match p("url") {
             None | Some(Param::Null) | Some(Param::Bool(false)) => tag.url.clone(),
-            Some(Param::Str(raw) | Param::Num(raw)) => match super::add_item::validated_url(raw)? {
+            Some(Param::Str(raw) | Param::Num(raw)) => match crate::ruby_uri::validate_url_with_encoding(pool, raw).await? {
                 Some(u) => {
                     if ct == "ContextExternalTool" {
                         let old_host = tag.url.as_deref().and_then(url_host);
                         let new_host = url_host(&u);
                         if old_host != new_host || tag.content_id.is_none() {
                             if let Some(t) =
-                                super::add_item::tool_from_url_simple(pool, &course, Some(&u), None).await?
+                                super::add_item::tool_from_url(&perm, &course, Some(&u), None).await?
                             {
                                 reassociated_tool = Some(t.id);
                             }
@@ -268,7 +276,7 @@ pub(crate) async fn update_item_action(
     } else {
         plan_asset_rename(
             pool,
-            &perm,
+            &mut perm,
             &course,
             &tag,
             title_param,
@@ -388,7 +396,9 @@ pub(crate) async fn update_item_action(
     }
 
     // 4. `@tag.update_asset_name!(@current_user) if params[:content_tag][:title]`
-    apply_asset_rename(pool, &course, me, rename_plan, now).await?;
+    apply_asset_rename(&call, &course, me, rename_plan, now)
+        .await
+        .map_err(Fallback::after_write)?;
 
     // 5. `render json: @tag` (uses `@tag` from step 2, matching Rails' in-memory instance).
     let quiz_lti = if saved_tag.content_type_str() == "Assignment" {
@@ -448,7 +458,7 @@ async fn apply_estimated_duration(
 
 pub(super) async fn plan_asset_rename(
     pool: &canvas_db::PgPool,
-    perm: &ModPerm<'_>,
+    perm: &mut ModPerm<'_>,
     course: &CourseRow,
     tag: &ContentTagRow,
     title_param: Option<&str>,
@@ -479,19 +489,25 @@ pub(super) async fn plan_asset_rename(
             if safe.trim().is_empty() {
                 return Ok(AssetRenamePlan::None);
             }
-            if asset.has_sub_assignments
-                || asset.submission_types.as_deref().is_some_and(|s| {
-                    s.contains("online_quiz")
-                        || s.contains("discussion_topic")
-                        || s.contains("wiki_page")
-                })
-            {
-                return Err(Fallback(
-                    "context_modules#update_item assignment rename edge case",
-                ));
-            }
+            // AbstractAssignment#update_submittable saves the linked
+            // quiz or root topic. Titles are not checkpoint sync attributes.
+            use canvas_db::assignments_submittable as linked;
+            let kinds = asset.submission_types.as_deref().unwrap_or_default();
+            let quiz = if kinds.contains("online_quiz") {
+                linked::quiz_for_assignment(pool, asset.id).await?
+            } else {
+                None
+            };
+            let topic = if kinds.contains("discussion_topic") {
+                linked::topic_for_assignment(pool, asset.id).await?
+            } else {
+                None
+            };
             Ok(AssetRenamePlan::Assignment {
                 id: asset.id,
+                quiz,
+                could_be_locked: asset.could_be_locked,
+                topic,
                 title: safe,
             })
         }
@@ -515,14 +531,6 @@ pub(super) async fn plan_asset_rename(
             if safe.trim().is_empty() {
                 return Ok(AssetRenamePlan::None);
             }
-            if asset.group_category_id.is_some()
-                || asset.root_topic_id.is_some()
-                || asset.is_announcement
-            {
-                return Err(Fallback(
-                    "context_modules#update_item discussion rename edge case",
-                ));
-            }
             Ok(AssetRenamePlan::DiscussionTopic {
                 id: asset.id,
                 title: safe,
@@ -533,11 +541,6 @@ pub(super) async fn plan_asset_rename(
             if safe.trim().is_empty() {
                 return Ok(AssetRenamePlan::None);
             }
-            if asset.assignment_id.is_some() {
-                return Err(Fallback(
-                    "context_modules#update_item wiki_page rename edge case",
-                ));
-            }
             let Some(wiki_id) = asset.wiki_id else {
                 return Ok(AssetRenamePlan::None);
             };
@@ -547,26 +550,37 @@ pub(super) async fn plan_asset_rename(
             if page.workflow_state == "deleted" {
                 return Ok(AssetRenamePlan::None);
             }
-            // a front page renames like any other: its new url leaves
-            // `wikis.front_page_url` behind, as in Rails
-            let base_url = Some(crate::stringex::url_for(&safe))
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or_else(|| page.url.clone().unwrap_or_else(|| "page".to_string()));
             let permanent_links = match perm.env.site_admin_id {
                 Some(sa) => perm.account_feature_enabled(sa, "permanent_page_links").await?,
                 None => false,
             };
-            if !permanent_links {
+            let safe = if permanent_links {
+                safe
+            } else {
                 let mut conn = pool.acquire().await?;
-                if pdb::existing_title_match(&mut conn, "Course", course.id, &safe, Some(page.id))
-                    .await?
-                {
-                    return Err(Fallback(
-                        "context_modules#update_item wiki_page duplicate title",
-                    ));
-                }
-            }
+                let Some(title) = crate::routes::pages::unique_page_title(
+                    &mut conn,
+                    "Course",
+                    course.id,
+                    safe.clone(),
+                    Some(page.id),
+                )
+                .await?
+                else {
+                    // update_asset_name! ignores a failed save, but the in-memory
+                    // page still has the slug built by its validation callbacks.
+                    let base = crate::stringex::url_for(&safe);
+                    let url = wiki_slug(&mut conn, course.id, page.id, base).await?;
+                    return Ok(AssetRenamePlan::RejectedWiki { url });
+                };
+                title
+            };
+            let base_url = Some(crate::stringex::url_for(&safe))
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| page.url.clone().unwrap_or_else(|| "page".to_string()));
             Ok(AssetRenamePlan::WikiPage {
+                published_first: false,
+                assignment_shard: wiki_assignment_shard(perm, course, &page).await?,
                 page,
                 title: safe,
                 base_url,
@@ -576,20 +590,107 @@ pub(super) async fn plan_asset_rename(
     }
 }
 
+/// The page save hooks only synchronize the assignment when Mastery Paths is enabled.
+async fn wiki_slug(
+    conn: &mut canvas_db::PgConnection,
+    course: i64,
+    page: i64,
+    base: String,
+) -> Result<String, Fallback> {
+    let urls = pdb::existing_urls_with_prefix(conn, "Course", course, &base, Some(page)).await?;
+    if !urls.contains(&base) {
+        return Ok(base);
+    }
+    let mut n = 2;
+    while urls.contains(&format!("{base}-{n}")) {
+        n += 1;
+    }
+    Ok(format!("{base}-{n}"))
+}
+
+pub(super) async fn wiki_assignment_shard(
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    page: &WikiPageRow,
+) -> Result<Option<i64>, Fallback> {
+    if page.assignment_id.is_some() && super::course_conditional_release_enabled(perm, course).await? {
+        return Ok(Some(canvas_db::default_shard_id(perm.env.pool).await?));
+    }
+    Ok(None)
+}
+
+pub(super) async fn sync_wiki_assignment(
+    conn: &mut canvas_db::PgConnection,
+    page: &WikiPageRow,
+    assignment_shard: Option<i64>,
+    publishing: bool,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    if let (Some(aid), Some(shard)) = (page.assignment_id, assignment_shard) {
+        let changed_state = mdb::sync_wiki_assignment(
+            conn,
+            page.context_id,
+            aid,
+            page.title.as_deref(),
+            page.workflow_state == "active",
+            publishing,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+        if changed_state {
+            crate::routes::assignments::refresh_participation_counts_in(conn, shard, page.context_id, 1, now).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn rename_topic(
+    call: &Call,
+    course: &CourseRow,
+    id: i64,
+    title: &str,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    mdb::update_discussion_topic_title(call.ctx.app.db.default_pool(), id, title, now).await?;
+    super::api_modules_writes::update_topic_streams(call, course.id, &[id], true, true, now)
+        .await
+        .map_err(Fallback::after_write)
+}
+
 pub(super) async fn apply_asset_rename(
-    pool: &canvas_db::PgPool,
+    call: &Call,
     course: &CourseRow,
     me: i64,
     plan: AssetRenamePlan,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
     match plan {
-        AssetRenamePlan::None => Ok(()),
-        AssetRenamePlan::Assignment { id, title } => {
-            mdb::update_assignment_title(pool, id, &title, now).await?;
+        AssetRenamePlan::None | AssetRenamePlan::RejectedWiki { .. } => Ok(()),
+        AssetRenamePlan::Assignment {
+            id,
+            title,
+            quiz,
+            topic,
+            could_be_locked,
+        } => {
+            mdb::update_assignment_title(pool, id, &title, Some(could_be_locked), now)
+                .await
+                .map_err(Fallback::after_write)?;
             let mid = canvas_db::master_courses::content_migration_id(pool, "Assignment", id).await?;
             crate::master_courses::mark_downstream_if_child(pool, "Assignment", id, mid.as_deref(), canvas_db::master_courses::RestrictedModel::Assignment, &["title"], false, now).await?;
-            let mod_ids = mdb::sync_content_tags_title(pool, "Assignment", id, &title, now).await?;
+            let mut mod_ids = mdb::sync_content_tags_title(pool, "Assignment", id, &title, now).await?;
+            if let Some(qid) = quiz {
+                mdb::update_quiz_title(pool, qid, &title, true, now).await?;
+                mod_ids.extend(mdb::sync_content_tags_title(pool, "Quizzes::Quiz", qid, &title, now).await?);
+            }
+            if let Some(tid) = topic {
+                rename_topic(call, course, tid, &title, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+                mod_ids.extend(mdb::sync_content_tags_title(pool, "DiscussionTopic", tid, &title, now).await?);
+            }
             mdb::touch_context_modules(pool, &mod_ids, now).await?;
             mdb::touch_course(pool, course.id, now).await?;
             Ok(())
@@ -599,13 +700,13 @@ pub(super) async fn apply_asset_rename(
             title,
             sync_assignment_id,
         } => {
-            mdb::update_quiz_title(pool, id, &title, now).await?;
+            mdb::update_quiz_title(pool, id, &title, false, now).await?;
             let mid = canvas_db::master_courses::content_migration_id(pool, "Quizzes::Quiz", id).await?;
             crate::master_courses::mark_downstream_if_child(pool, "Quizzes::Quiz", id, mid.as_deref(), canvas_db::master_courses::RestrictedModel::Quiz, &["title"], false, now).await?;
             let mut mod_ids =
                 mdb::sync_content_tags_title(pool, "Quizzes::Quiz", id, &title, now).await?;
             if let Some(aid) = sync_assignment_id {
-                mdb::update_assignment_title(pool, aid, &title, now).await?;
+                mdb::update_assignment_title(pool, aid, &title, None, now).await.map_err(Fallback::after_write)?;
                 mod_ids
                     .extend(mdb::sync_content_tags_title(pool, "Assignment", aid, &title, now).await?);
             }
@@ -618,13 +719,15 @@ pub(super) async fn apply_asset_rename(
             title,
             sync_assignment_id,
         } => {
-            mdb::update_discussion_topic_title(pool, id, &title, now).await?;
+            rename_topic(call, course, id, &title, now)
+                .await
+                .map_err(Fallback::after_write)?;
             let mid = canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", id).await?;
             crate::master_courses::mark_downstream_if_child(pool, "DiscussionTopic", id, mid.as_deref(), canvas_db::master_courses::RestrictedModel::DiscussionTopic, &["title"], false, now).await?;
             let mut mod_ids =
                 mdb::sync_content_tags_title(pool, "DiscussionTopic", id, &title, now).await?;
             if let Some(aid) = sync_assignment_id {
-                mdb::update_assignment_title(pool, aid, &title, now).await?;
+                mdb::update_assignment_title(pool, aid, &title, None, now).await.map_err(Fallback::after_write)?;
                 mod_ids
                     .extend(mdb::sync_content_tags_title(pool, "Assignment", aid, &title, now).await?);
             }
@@ -634,25 +737,13 @@ pub(super) async fn apply_asset_rename(
         }
         AssetRenamePlan::WikiPage {
             page,
+            published_first,
+            assignment_shard,
             title,
             base_url,
         } => {
             let mut tx = pool.begin().await?;
-            let existing_urls =
-                pdb::existing_urls_with_prefix(&mut tx, "Course", course.id, &base_url, Some(page.id))
-                    .await?;
-            let final_url = if existing_urls.iter().any(|u| u == &base_url) {
-                let mut n = 2u32;
-                loop {
-                    let candidate = format!("{base_url}-{n}");
-                    if !existing_urls.iter().any(|u| u == &candidate) {
-                        break candidate;
-                    }
-                    n += 1;
-                }
-            } else {
-                base_url
-            };
+            let final_url = wiki_slug(&mut tx, course.id, page.id, base_url).await?;
             let mut saved = pdb::update_wiki_page(
                 &mut tx,
                 &UpdateWikiPage {
@@ -681,8 +772,22 @@ pub(super) async fn apply_asset_rename(
             )
             .await?;
             saved.current_lookup_id = Some(lid);
-            let yaml = encode_wiki_version_yaml(&saved);
+            let leading = if published_first {
+                publish_version_fields(&saved, false)
+            } else {
+                vec!["title"]
+            };
+            let yaml = crate::routes::pages::json::page_version_yaml(
+                &mut tx,
+                &saved,
+                false,
+                &leading,
+                &crate::routes::calendar::tz::CalTz::utc(),
+            )
+            .await
+            .map_err(Fallback::after_write)?;
             pdb::insert_version(&mut tx, saved.id, &yaml, now).await?;
+            sync_wiki_assignment(&mut tx, &saved, assignment_shard, published_first, now).await?;
             pdb::touch_wiki_and_context(&mut tx, saved.wiki_id, "Course", course.id, now).await?;
             tx.commit().await?;
             let mid = canvas_db::master_courses::content_migration_id(pool, "WikiPage", saved.id).await?;
@@ -787,86 +892,15 @@ pub(super) async fn update_module_link_default_tab(
     Ok(())
 }
 
-pub(super) fn encode_wiki_version_yaml(page: &WikiPageRow) -> String {
-    let s = |o: &Option<String>| match o {
-        Some(v) => Yaml::Str(v.clone()),
-        None => Yaml::Nil,
-    };
-    let i = |o: Option<i64>| match o {
-        Some(v) => Yaml::Int(v),
-        None => Yaml::Nil,
-    };
-    let b = |o: Option<bool>| match o {
-        Some(v) => Yaml::Bool(v),
-        None => Yaml::Nil,
-    };
-    let tz = |o: Option<NaiveDateTime>| match o {
-        Some(dt) => naive_to_time_with_zone(dt),
-        None => Yaml::Nil,
-    };
-    let pairs = vec![
-        (Yaml::Str("id".into()), Yaml::Int(page.id)),
-        (Yaml::Str("wiki_id".into()), Yaml::Int(page.wiki_id)),
-        (Yaml::Str("title".into()), s(&page.title)),
-        (Yaml::Str("body".into()), s(&page.body)),
-        (Yaml::Str("user_id".into()), i(page.user_id)),
-        (
-            Yaml::Str("created_at".into()),
-            naive_to_time_with_zone(page.created_at),
-        ),
-        (
-            Yaml::Str("updated_at".into()),
-            naive_to_time_with_zone(page.updated_at),
-        ),
-        (Yaml::Str("url".into()), s(&page.url)),
-        (Yaml::Str("protected_editing".into()), b(page.protected_editing)),
-        (Yaml::Str("revised_at".into()), tz(page.revised_at)),
-        (Yaml::Str("could_be_locked".into()), b(page.could_be_locked)),
-        (Yaml::Str("cloned_item_id".into()), i(page.cloned_item_id)),
-        (Yaml::Str("migration_id".into()), s(&page.migration_id)),
-        (Yaml::Str("assignment_id".into()), i(page.assignment_id)),
-        (Yaml::Str("old_assignment_id".into()), i(page.old_assignment_id)),
-        (Yaml::Str("todo_date".into()), tz(page.todo_date)),
-        (Yaml::Str("context_id".into()), Yaml::Int(page.context_id)),
-        (Yaml::Str("context_type".into()), Yaml::Str(page.context_type.clone())),
-        (Yaml::Str("root_account_id".into()), i(page.root_account_id)),
-        (Yaml::Str("publish_at".into()), tz(page.publish_at)),
-        (Yaml::Str("current_lookup_id".into()), i(page.current_lookup_id)),
-        (Yaml::Str("unlock_at".into()), tz(page.unlock_at)),
-        (Yaml::Str("lock_at".into()), tz(page.lock_at)),
-        (
-            Yaml::Str("only_visible_to_overrides".into()),
-            Yaml::Bool(page.only_visible_to_overrides),
-        ),
-        (Yaml::Str("attachment_associations".into()), Yaml::Array(vec![])),
-    ];
-    yaml::encode(&Yaml::Hash(pairs))
-}
-
-fn naive_to_time_with_zone(dt: NaiveDateTime) -> Yaml {
-    let t = yaml::Time {
-        year: dt.year(),
-        month: dt.month() as u8,
-        day: dt.day() as u8,
-        hour: dt.hour() as u8,
-        min: dt.minute() as u8,
-        sec: dt.second() as u8,
-        nsec: dt.nanosecond(),
-        utc: true,
-        utc_offset: 0,
-    };
-    Yaml::Object {
-        class: "ActiveSupport::TimeWithZone".into(),
-        ivars: vec![
-            (Yaml::Str("utc".into()), Yaml::Time(t)),
-            (
-                Yaml::Str("zone".into()),
-                Yaml::Object {
-                    class: "ActiveSupport::TimeZone".into(),
-                    ivars: vec![(Yaml::Str("name".into()), Yaml::Str("Etc/UTC".into()))],
-                },
-            ),
-            (Yaml::Str("time".into()), Yaml::Time(t)),
-        ],
+/// SimplyVersioned emits attributes already read on the model first.
+pub(super) fn publish_version_fields(page: &WikiPageRow, bulk: bool) -> Vec<&'static str> {
+    let mut fields = vec!["user_id", "publish_at", "context_type", "title", "assignment_id"];
+    if bulk {
+        fields.swap(0, 1);
     }
+    if page.assignment_id.is_some() {
+        fields.push("old_assignment_id");
+    }
+    fields.extend(["body", "revised_at"]);
+    fields
 }

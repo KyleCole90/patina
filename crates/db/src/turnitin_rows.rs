@@ -157,3 +157,156 @@ pub async fn save(
     sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1").bind(user_id).bind(now).execute(pool).await?;
     Ok(())
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Service {
+    VeriCite,
+    Turnitin,
+}
+
+/// Course#turnitin_settings stops at the first ancestor with credentials,
+/// even if that ancestor has disabled Turnitin.
+pub async fn turnitin_settings(pool: &PgPool, mut id: i64) -> Result<bool, sqlx::Error> {
+    use canvas_core::yaml::{self, Value as Y};
+    let mut visited = std::collections::HashSet::new();
+    while visited.insert(id) {
+        let Some(a) = account(pool, id).await? else { break };
+        if a.turnitin_account_id.as_deref().is_some_and(|v| !v.trim().is_empty()) && a.has_secret {
+            let entries = match a.settings.as_deref().and_then(|v| yaml::decode(v).ok()) {
+                Some(Y::Hash(items) | Y::HashWithIndifferentAccess(items)) => items,
+                _ => return Ok(false),
+            };
+            return Ok(entries.iter().any(|(k, v)| {
+                matches!(k, Y::Symbol(key) | Y::Str(key) if key == "enable_turnitin")
+                    && !matches!(v, Y::Nil | Y::Bool(false))
+            }));
+        }
+        let Some(parent) = a.parent_account_id else { break };
+        id = parent;
+    }
+    Ok(false)
+}
+
+pub async fn service(pool: &PgPool, account: i64) -> Result<Option<Service>, sqlx::Error> {
+    Ok(if vericite_enabled(pool).await? {
+        Some(Service::VeriCite)
+    } else if turnitin_settings(pool, account).await? {
+        Some(Service::Turnitin)
+    } else {
+        None
+    })
+}
+
+#[derive(FromRow)]
+struct Webhook {
+    product_code: String,
+    vendor_code: String,
+    resource_type_code: String,
+    id: i64,
+    created_at: NaiveDateTime,
+    updated_at: NaiveDateTime,
+    name: Option<String>,
+    context_type: String,
+    context_id: i64,
+    subscription_id: Option<String>,
+}
+
+/// AssignmentConfigurationToolLookup#webhook_info takes the first proxy
+/// in course, parent, root order. A disabled binding masks its ancestors.
+pub async fn webhook_info(
+    pool: &PgPool,
+    assignment: i64,
+    course: i64,
+    account: i64,
+) -> Result<Option<canvas_core::yaml::Value>, sqlx::Error> {
+    use crate::assignment_versions::yaml_time;
+    use canvas_core::yaml::Value as Y;
+    let chain: Vec<_> = crate::lti_rows::account_chain(pool, account)
+        .await?
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    let proxy = sqlx::query_as::<_, Webhook>(
+        "WITH lookup AS (SELECT * FROM public.assignment_configuration_tool_lookups
+                         WHERE assignment_id = $1 LIMIT 1),
+         candidates AS (
+           SELECT l.tool_product_code AS product_code, l.tool_vendor_code AS vendor_code,
+                  l.tool_resource_type_code AS resource_type_code, p.id, p.created_at, p.updated_at,
+                  p.name, p.context_type, p.context_id, p.subscription_id, b.enabled
+             FROM lookup l JOIN public.lti_product_families f
+               ON f.vendor_code = l.tool_vendor_code AND f.product_code = l.tool_product_code
+             JOIN public.lti_tool_proxies p ON p.product_family_id = f.id
+             JOIN public.lti_resource_handlers r ON r.tool_proxy_id = p.id
+               AND r.resource_type_code = l.tool_resource_type_code
+             JOIN public.lti_tool_proxy_bindings b ON b.tool_proxy_id = p.id
+            WHERE p.workflow_state = 'active' AND
+              ((b.context_type = 'Course' AND b.context_id = $2)
+               OR (b.context_type = 'Account' AND b.context_id = ANY($3)))
+            ORDER BY CASE WHEN b.context_type = 'Course' THEN 0
+                     ELSE array_position($3::bigint[], b.context_id) END, p.id DESC LIMIT 1)
+         SELECT * FROM candidates WHERE enabled",
+    )
+    .bind(assignment)
+    .bind(course)
+    .bind(&chain)
+    .fetch_optional(pool)
+    .await?;
+    Ok(proxy.map(|p| {
+        let key = |s: &str| Y::Symbol(s.to_owned());
+        Y::Hash(vec![
+            (key("product_code"), Y::Str(p.product_code)),
+            (key("vendor_code"), Y::Str(p.vendor_code)),
+            (key("resource_type_code"), Y::Str(p.resource_type_code)),
+            (key("tool_proxy_id"), Y::Int(p.id)),
+            (key("tool_proxy_created_at"), yaml_time(p.created_at)),
+            (key("tool_proxy_updated_at"), yaml_time(p.updated_at)),
+            (key("tool_proxy_name"), p.name.map_or(Y::Nil, Y::Str)),
+            (key("tool_proxy_context_type"), Y::Str(p.context_type)),
+            (key("tool_proxy_context_id"), Y::Int(p.context_id)),
+            (key("subscription_id"), p.subscription_id.map_or(Y::Nil, Y::Str)),
+        ])
+    }))
+}
+
+/// SupportHelpers::Tii uses the assignment timestamp for the two
+/// settings errors, the submission timestamp for everything else.
+pub async fn broken_assignments(pool: &PgPool, pattern: &str, after: NaiveDateTime) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.assignments WHERE updated_at > $1 AND turnitin_settings LIKE $2")
+        .bind(after)
+        .bind(pattern)
+        .fetch_all(pool)
+        .await
+}
+
+#[derive(FromRow)]
+pub struct Repair {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub account_id: i64,
+    pub course_id: i64,
+    pub turnitin_enabled: bool,
+    pub turnitin_data: String,
+}
+
+pub async fn broken_submissions(
+    pool: &PgPool,
+    assignment: Option<i64>,
+    after: NaiveDateTime,
+    before: NaiveDateTime,
+    patterns: &[&str],
+) -> Result<Vec<Repair>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.assignment_id, c.account_id, c.id AS course_id,
+                COALESCE(a.turnitin_enabled, false) AS turnitin_enabled, s.turnitin_data
+           FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+           JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course'
+          WHERE s.updated_at > $1 AND s.updated_at < $2 AND s.turnitin_data LIKE ANY($3)
+            AND ($4::bigint IS NULL OR s.assignment_id = $4) ORDER BY s.id",
+    )
+    .bind(after)
+    .bind(before)
+    .bind(patterns)
+    .bind(assignment)
+    .fetch_all(pool)
+    .await
+}

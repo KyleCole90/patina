@@ -1,16 +1,11 @@
 //! `POST /courses/:course_id/modules/:context_module_id/items`
 //! (`ContextModulesController#add_item`, which calls `ContextModule#add_item`).
-//!
-//! Ported item types: pages, files, assignments (not quiz/discussion/page
-//! backed), classic quizzes, external URLs and text headers. Discussions
-//! (stream item callbacks), external tools (LTI lookups) and anything that
-//! triggers `SubmissionLifecycleManager` or course pace syncs fall back.
 
 use canvas_db::modules_rows::{self as mdb, NewModuleTag};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{CourseId, UserId};
 use canvas_serializers::assignment::AssignmentView;
-use canvas_serializers::context_module::{ModuleItemArgs, ModuleNeed, ModuleRows, ModuleView};
+use canvas_serializers::context_module::{ModuleNeed, ModuleRows, ModuleView};
 use canvas_serializers::View;
 use serde_json::{Map, Value, json};
 
@@ -22,7 +17,7 @@ use super::web_actions::content_tag_as_json;
 use super::{
     ModPerm, Outcome, check_english, encryption_key, find_course,
     jwt_encryption_key, parse_id, require_web_user, wants_json, web_json,
-    web_status_json, web_unauthorized, web_unauthorized_in,
+    web_status_json, web_unauthorized_in,
 };
 use crate::api::params::Param;
 use crate::api::{ApiError, Call, Fallback};
@@ -65,17 +60,6 @@ fn cast_bool(v: Option<&str>) -> Option<bool> {
     }
 }
 
-/// `validates_as_url` (`CanvasHttp.validate_url`) for URLs it stores unchanged.
-/// `validates_as_url :url` on a module item's url: the value the save
-/// writes back, or `None` for "is not a valid URL".
-pub(super) fn validated_url(raw: &str) -> Result<Option<String>, Fallback> {
-    match crate::ruby_uri::validate_url(raw) {
-        crate::ruby_uri::Checked::Valid(v) => Ok(Some(v)),
-        crate::ruby_uri::Checked::Invalid => Ok(None),
-        crate::ruby_uri::Checked::Unported(why) => Err(Fallback(why)),
-    }
-}
-
 /// `render json: @tag.errors, status: :bad_request` for the url's error.
 pub(super) fn invalid_url_errors() -> serde_json::Value {
     let msg = "is not a valid URL";
@@ -95,7 +79,7 @@ pub(crate) async fn add_item_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module id")?;
+    let module_id = parse_id(&raw_module)?;
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let Some(cm) = mdb::context_modules_by_ids(pool, &[module_id])
@@ -148,11 +132,11 @@ pub(crate) async fn add_item_action(
             }
         },
         "external_url" | "context_module_sub_header" => None,
-        "lti/message_handler" => return Err(Fallback("add_item lti message handler")),
         "context_external_tool" | "external_tool" => None,
         _ => None,
     };
-    let is_tool = matches!(kind.as_str(), "context_external_tool" | "external_tool");
+    let is_message = kind == "lti/message_handler";
+    let is_tool = is_message || matches!(kind.as_str(), "context_external_tool" | "external_tool");
     // `launch_dimensions` -> `params[:item][:link_settings]`, which only the tool branch of
     // `ContextModule#add_item` stores.
     let link_settings = if is_tool && call.params.has("item[iframe]") {
@@ -185,10 +169,7 @@ pub(crate) async fn add_item_action(
     } else {
         None
     };
-    let tableless = matches!(
-        kind.as_str(),
-        "external_url" | "context_module_sub_header" | "context_external_tool" | "external_tool"
-    );
+    let tableless = is_tool || matches!(kind.as_str(), "external_url" | "context_module_sub_header");
     if !tableless && asset.is_none() {
         return Ok(web_status_json(
             &call,
@@ -196,12 +177,7 @@ pub(crate) async fn add_item_action(
             json!({"error": "Could not find item to tag"}),
         ));
     }
-    let from_assignment = kind == "assignment";
     let (kind, asset) = submittable(pool, kind, asset).await?;
-    if from_assignment && kind == "wiki_page" {
-        // the response's `content_details` for a graded page, checked before the write
-        return Err(Fallback("add_item graded wiki_page content_details"));
-    }
     // `update_module_item_submissions`: the new tag joins a module with overrides
     let recompute = match (&asset, kind.as_str()) {
         (Some(a), "assignment" | "quiz" | "discussion_topic") if mdb::module_has_active_overrides(pool, cm.id).await? => {
@@ -222,6 +198,7 @@ pub(crate) async fn add_item_action(
         "quiz" => ("Quizzes::Quiz", "quizzes"),
         "discussion_topic" => ("DiscussionTopic", "discussion_topics"),
         "external_url" => ("ExternalUrl", ""),
+        "lti/message_handler" => ("Lti::MessageHandler", ""),
         "context_external_tool" | "external_tool" => ("ContextExternalTool", ""),
         _ => ("ContextModuleSubHeader", ""),
     };
@@ -251,7 +228,7 @@ pub(crate) async fn add_item_action(
     let (url, new_tab) = if kind == "external_url" || is_tool {
         let url: Option<String> = match p("url") {
             None => None,
-            Some(u) => match validated_url(u)? {
+            Some(u) => match crate::ruby_uri::validate_url_with_encoding(pool, u).await? {
                 Some(v) => Some(v),
                 // `@tag&.valid?` fails: nothing is saved
                 None => return Ok(web_status_json(&call, axum::http::StatusCode::BAD_REQUEST, invalid_url_errors())),
@@ -264,9 +241,9 @@ pub(crate) async fn add_item_action(
     };
 
     // `Lti::ToolFinder.from_url(url, context, preferred_tool_id: id.to_i)`, or a new tool (id 0).
-    let tool = if is_tool {
+    let tool = if is_tool && !is_message {
         let pref = p("id").map(ruby_to_i).filter(|n| *n != 0);
-        tool_from_url_simple(pool, &course, url.as_deref(), pref).await?
+        tool_from_url(&perm, &course, url.as_deref(), pref).await?
     } else {
         None
     };
@@ -294,17 +271,52 @@ pub(crate) async fn add_item_action(
     let now = call.ctx.clock.now_naive();
     // Decided before the write, so a fallback can't make Rails add the tag again.
     let clear_topic_stream = match (&asset, kind.as_str()) {
-        (Some(a), "discussion_topic") => topic_stream_clear(&call, &cm, workflow_state).await?.then_some(a.id),
+        (Some(a), "discussion_topic") => topic_stream_clear(&cm, workflow_state).then_some(a.id),
         _ => None,
     };
-    let tag_id = mdb::insert_module_tag(
-        pool,
+    let content_id = if is_message {
+        message_handler(pool, &course, p("id")).await?
+    } else {
+        Some(
+            tool.as_ref()
+                .map_or_else(|| asset.as_ref().map_or(0, |a| a.id), |t| t.id),
+        )
+    };
+    let lookup_uuid = p("lti_resource_link_lookup_uuid").filter(|u| !u.trim().is_empty());
+    let tool13 = tool.as_ref().filter(|t| t.lti_version == "1.3");
+    let existing = match (tool13, lookup_uuid) {
+        (Some(_), Some(uuid)) => canvas_db::lti_rows::find_resource_link_by_lookup_uuid(pool, "Course", course.id, uuid)
+            .await?.map(|l| l.id),
+        _ => None,
+    };
+    let mut tx = pool.begin().await?;
+    let resource_link_id = match (tool13, existing) {
+        (Some(tool), None) => {
+            let custom = custom_params(call.params.value("item[custom_params]"));
+            Some(
+                module_resource_link(
+                    &mut tx,
+                    &course,
+                    tool.id,
+                    url.as_deref(),
+                    lookup_uuid,
+                    custom.as_deref(),
+                    now,
+                )
+                .await?,
+            )
+        }
+        _ => existing,
+    };
+    let tag_id = mdb::insert_module_tag_conn(
+        &mut tx,
         &NewModuleTag {
             course_id: course.id,
             root_account_id: course.root_account_id,
             module_id: cm.id,
-            content_id: tool.as_ref().map_or_else(|| asset.as_ref().map_or(0, |a| a.id), |t| t.id),
-            content_type,
+            content_id,
+            content_type: content_id.map(|_| content_type),
+            resource_link_id,
             title: &title,
             url: url.as_deref(),
             new_tab,
@@ -316,11 +328,12 @@ pub(crate) async fn add_item_action(
     )
     .await?;
     if let Some(ls) = &link_settings {
-        mdb::set_tag_link_settings(pool, tag_id, ls).await?;
+        mdb::set_tag_link_settings_conn(&mut tx, tag_id, ls).await?;
     }
+    tx.commit().await.map_err(Fallback::after_write)?;
     let saved = [super::course_paces::SavedTag { id: tag_id, deleted: workflow_state == "deleted", position_changed: true }];
     super::course_paces::after_tag_saves(pool, &course, &saved, now).await?;
-    if kind == "external_url" || is_tool {
+    if kind == "external_url" || (is_tool && !is_message) {
         let raw_prefs = mdb::user_preferences_raw(pool, me).await?;
         let mut prefs = super::update_item::decode_prefs_hash(raw_prefs.as_deref()).map_err(Fallback::after_write)?;
         super::update_item::update_module_link_default_tab(
@@ -334,17 +347,37 @@ pub(crate) async fn add_item_action(
         .map_err(crate::api::Fallback::after_write)?;
     }
     if let Some(topic_id) = clear_topic_stream {
-        canvas_db::discussions_store::delete_topic_stream_items(pool, topic_id).await?;
+        crate::routes::discussions::clear_topic_stream_items(&call, pool, topic_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
     }
     if let Some(a) = &asset {
         mdb::mark_could_be_locked(pool, table, &[a.id]).await?;
     }
     mdb::touch_context_modules(pool, &[cm.id], now).await?;
-    mdb::touch_course(pool, course.id, now).await?;
+    // The message-handler exception skips the action's final course touch.
+    if !is_message {
+        mdb::touch_course(pool, course.id, now).await?;
+    }
     if let Some(r) = recompute {
         r.run(&call, course.id, course.root_account_id).await?;
     }
 
+    if is_message {
+        // The web action fails rendering the saved item. The API has no such check.
+        let message = if content_id.is_some() {
+            "undefined method 'grants_right?' for an instance of Lti::MessageHandler"
+        } else {
+            "undefined method 'to_sym' for nil"
+        };
+        return Err(crate::after_write::page_exception(
+            crate::after_write::RubyError {
+                class: "NoMethodError",
+                message: message.into(),
+            },
+            crate::page::error_pages::ErrorAt::new("Course", course.id, Some("modules")),
+        ));
+    }
     // Past this point the row exists: a fallback would make Rails add it again.
     // write-safety: every error arm below answers the 500 itself
     match render_added(&call, &course, &cm, &mut perm, tag_id, me, now).await {
@@ -377,16 +410,8 @@ pub(super) async fn submittable(
 /// unpublished tag counts as a change from it) clear the topic's stream items.
 /// `send_items_to_stream` needs a saved workflow change to `active`, which a new active tag
 /// never has.
-pub(super) async fn topic_stream_clear(
-    call: &Call,
-    cm: &mdb::ContextModuleRow,
-    tag_state: &str,
-) -> Result<bool, Fallback> {
-    let clear = cm.workflow_state == "unpublished" || tag_state == "unpublished";
-    if clear && !call.ctx.app.test_mode {
-        return Err(Fallback("add_item topic stream clear outside test mode"));
-    }
-    Ok(clear)
+pub(super) fn topic_stream_clear(cm: &mdb::ContextModuleRow, tag_state: &str) -> bool {
+    cm.workflow_state == "unpublished" || tag_state == "unpublished"
 }
 
 async fn render_added(
@@ -437,7 +462,7 @@ pub(super) async fn added_tag_json(
     )
     .await?;
 
-    let details = content_details_json(call, course, cm, &tag, me, now).await?;
+    let details = content_details_json(call, course, cm, &tag, me, now, false).await?;
     let asg = item_assignment(&tag, &data);
     let publish_at = item_publish_at(Some(&tag), &data);
     let can_manage_assign_to = match tag.content_type_str() {
@@ -480,13 +505,14 @@ fn publishable_id_json(tag: &mdb::ContentTagRow, data: &super::html_fragments::F
 }
 
 /// `Api::V1::ContextModule#content_details(tag, current_user)` via the module item serializer.
-async fn content_details_json(
+pub(super) async fn content_details_json(
     call: &Call,
     course: &mdb::CourseRow,
     cm: &mdb::ContextModuleRow,
     tag: &mdb::ContentTagRow,
     me: i64,
     now: chrono::NaiveDateTime,
+    for_admin: bool,
 ) -> Result<Value, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
@@ -521,7 +547,6 @@ async fn content_details_json(
     let enc_key = encryption_key(call)?;
     let jwt_key = jwt_encryption_key()?;
     let origin = call.origin.clone();
-    let includes = vec!["content_details".to_string()];
     let obj: Result<Map<String, Value>, Fallback> = ser_perm
         .ask(|p| {
             let base_view = mrows.assignment_rows.as_ref().map(|ar| View {
@@ -543,166 +568,64 @@ async fn content_details_json(
                 origin: &origin,
                 now,
             };
-            mv.module_item_json(&ModuleItemArgs {
-                tag_id: tag.id,
-                module_id: Some(cm.id),
-                progression: None,
-                includes: &includes,
-                can_view_published: Some(true),
-                can_have_estimated_time: false,
-                frame_external_urls: false,
-                only: None,
-                for_admin: false,
-            })
-            .map_err(Fallback::from)
+            mv.content_details(tag, cm, for_admin).map_err(Fallback::from)
         })
         .await?;
-    Ok(obj?.remove("content_details").unwrap_or_else(|| json!({})))
+    Ok(Value::Object(obj?))
 }
 
-/// `ContextExternalTool#matches_host?`: the tool's domain, or its URL's host.
-fn tool_matches_host(t: &canvas_db::lti_rows::ExternalToolRow, url: &str) -> bool {
-    fn host_port(u: &str) -> Option<String> {
-        let rest = u.split_once("://").map_or(u, |(_, r)| r);
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let hp = &rest[..end];
-        let hp = hp.rsplit_once('@').map_or(hp, |(_, h)| h);
-        Some(hp.to_ascii_lowercase()).filter(|s| !s.is_empty())
-    }
-    let Some(target) = host_port(url) else { return false };
-    let target_host = target.split(':').next().unwrap_or("").to_string();
-    if let Some(d) = t.domain.as_deref().filter(|d| !d.trim().is_empty()) {
-        let d = d.to_ascii_lowercase().replace("http://", "").replace("https://", "");
-        if format!(".{target}").ends_with(&format!(".{d}")) {
-            return true;
-        }
-    }
-    t.url
-        .as_deref()
-        .filter(|u| !u.is_empty())
-        .and_then(host_port)
-        .is_some_and(|h| h.split(':').next() == Some(target_host.as_str()))
-}
-
-/// `ContextExternalTool.standardize_url`: scheme added when missing, scheme and host
-/// lowercased, default port dropped, empty path as `/`, query params sorted.
-/// `None` for input this port doesn't normalize like Addressable (escapes, non-ASCII).
-fn standardize_url(raw: &str) -> Option<(String, String, Vec<String>)> {
-    let u: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    if u.is_empty() || !u.is_ascii() || u.contains('%') || u.contains('#') {
-        return None;
-    }
-    let u = if u.contains("://") { u } else { format!("http://{u}") };
-    let (scheme, rest) = u.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let (hostport, path_q) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => match rest.find('?') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, ""),
-        },
-    };
-    if hostport.contains('@') {
-        return None;
-    }
-    let mut hp = hostport.to_ascii_lowercase();
-    if (scheme == "http" && hp.ends_with(":80")) || (scheme == "https" && hp.ends_with(":443")) {
-        hp.truncate(hp.rfind(':')?);
-    }
-    let (path, query) = match path_q.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (path_q, ""),
-    };
-    let path = if path.is_empty() && matches!(scheme.as_str(), "http" | "https") { "/" } else { path };
-    let mut params: Vec<String> = query.split('&').filter(|p| !p.is_empty()).map(str::to_string).collect();
-    params.sort();
-    Some((format!("{scheme}://{hp}{path}"), hp, params))
-}
-
-/// `ContextExternalTool#matches_url?` (exact, or ignoring request params the tool lacks).
-fn tool_matches_url(t: &canvas_db::lti_rows::ExternalToolRow, url: &str, exact: bool) -> Option<bool> {
-    let Some(tool_url) = t.url.as_deref().filter(|u| !u.is_empty()) else { return Some(false) };
-    let (tb, _, tq) = standardize_url(tool_url)?;
-    let (ub, _, uq) = standardize_url(url)?;
-    if exact {
-        return Some(tb == ub && tq == uq);
-    }
-    let kept: Vec<String> = uq.into_iter().filter(|p| tq.contains(p)).collect();
-    Some(tb == ub && kept == tq)
-}
-
-/// `Lti::ToolFinder.from_url(url, context, preferred_tool_id:)` when every active tool in
-/// the context chain is LTI 1.1 (1.3 tools bring context controls and resource links,
-/// which are the LTI area's). Tools sort as Rails' `potential_matching_tools` does:
-/// non-duplicate first, closer context, more specific domain, preferred id. Rails has no
-/// further tiebreak, so a tie between matching tools falls back.
-pub(crate) async fn tool_from_url_simple(
-    pool: &canvas_db::PgPool,
+pub(super) async fn tool_from_url(
+    perm: &ModPerm<'_>,
     course: &mdb::CourseRow,
     url: Option<&str>,
     preferred: Option<i64>,
 ) -> Result<Option<canvas_db::lti_rows::ExternalToolRow>, Fallback> {
-    let chain = canvas_db::lti_rows::account_chain(pool, course.account_id).await?;
-    let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-    let tools =
-        canvas_db::lti_rows::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[])
-            .await?;
-    if tools.iter().any(|t| t.lti_version != "1.1") {
-        return Err(Fallback("add_item external tool LTI 1.3 in context"));
-    }
-    let pref = preferred.and_then(|id| tools.iter().find(|t| t.id == id));
-    let Some(url) = url.filter(|u| !u.is_empty()) else {
-        return Ok(pref.cloned());
+    let controls = perm
+        .account_feature_enabled(course.root_account_id, "lti_registrations_next")
+        .await?;
+    crate::routes::lti::tool_finder::course_tag_tool(perm.env.pool, course, url, preferred, controls).await
+}
+
+pub(super) async fn message_handler(
+    pool: &canvas_db::PgPool,
+    course: &mdb::CourseRow,
+    raw: Option<&str>,
+) -> Result<Option<i64>, Fallback> {
+    let Some(id) = raw.and_then(crate::api::find::where_id) else { return Ok(None) };
+    let accounts = canvas_db::lti_rows::account_chain(pool, course.account_id).await?;
+    let ids = accounts.iter().map(|a| a.id).collect::<Vec<_>>();
+    let proxies = canvas_db::lti_rows::find_proxies_for_context(pool, "Course", course.id, &ids, true).await?;
+    let active = proxies.iter().map(|p| p.id).collect::<Vec<_>>();
+    Ok(mdb::module_message_handler(pool, id, &active).await?)
+}
+
+/// `Lti::DeepLinkingUtil.validate_custom_params`: only scalar values survive.
+fn custom_params(param: Option<&Param>) -> Option<String> {
+    let mut value = match param? {
+        Param::Str(raw) => serde_json::from_str::<Value>(raw).ok()?,
+        param => param.to_json(),
     };
-    if let Some(p) = pref {
-        if tool_matches_host(p, url) {
-            return Ok(Some(p.clone()));
-        }
-    }
-    let ctx_rank = |t: &canvas_db::lti_rows::ExternalToolRow| -> usize {
-        match t.context_type.as_deref() {
-            Some("Course") => 0,
-            _ => t
-                .context_id
-                .and_then(|cid| account_ids.iter().position(|a| *a == cid))
-                .map_or(usize::MAX, |i| i + 1),
-        }
+    value.as_object_mut()?.retain(|_, v| !v.is_array() && !v.is_object());
+    Some(value.to_string())
+}
+
+pub(super) async fn module_resource_link(
+    conn: &mut canvas_db::PgConnection,
+    course: &mdb::CourseRow,
+    tool_id: i64,
+    url: Option<&str>,
+    lookup_uuid: Option<&str>,
+    custom: Option<&str>,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, Fallback> {
+    let link = canvas_db::lti_gates_rows::NewLink {
+        tool_id,
+        root_account_id: course.root_account_id,
+        url,
+        title: None,
+        custom,
     };
-    let key = |t: &canvas_db::lti_rows::ExternalToolRow| {
-        let dup = t.identity_hash.as_deref() == Some("duplicate");
-        let prec = match t.domain.as_deref() {
-            Some(d) => 25 - d.split('.').count() as i64,
-            None if t.url.is_some() => 25,
-            None => 26,
-        };
-        (dup, ctx_rank(t), prec, Some(t.id) != preferred)
-    };
-    for stage in 0..3 {
-        let mut hits = Vec::new();
-        for t in &tools {
-            let m = match stage {
-                0 => tool_matches_url(t, url, true),
-                1 => tool_matches_url(t, url, false),
-                _ => Some(t.domain.as_deref().is_some_and(|d| !d.is_empty()) && {
-                    let mut only_domain = t.clone();
-                    only_domain.url = None;
-                    tool_matches_host(&only_domain, url)
-                }),
-            };
-            match m {
-                None => return Err(Fallback("add_item external tool url normalization")),
-                Some(true) => hits.push(t),
-                Some(false) => {}
-            }
-        }
-        if hits.is_empty() {
-            continue;
-        }
-        hits.sort_by_key(|t| key(t));
-        if hits.len() > 1 && key(hits[0]) == key(hits[1]) {
-            return Err(Fallback("add_item external tool ambiguous match"));
-        }
-        return Ok(Some(hits[0].clone()));
-    }
-    Ok(None)
+    canvas_db::lti_gates_rows::insert_course_link_in(conn, course.id, &link, lookup_uuid, now)
+        .await
+        .map_err(crate::api::raised::db_err)
 }

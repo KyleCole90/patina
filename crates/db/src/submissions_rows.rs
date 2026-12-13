@@ -4123,20 +4123,6 @@ pub async fn assignment_is_deleted_discussion(pool: &PgPool, id: i64) -> Result<
     .await
 }
 
-/// What a `SupportHelpers::Tii` fixer would find to fix, checked without its
-/// `updated_at` window (a superset): `Error2305Fixer`/`MD5Fixer` assignments
-/// by `turnitin_settings`, `ShardFixer` assignments with an errored
-/// submission, `StuckInPendingFixer`/`ExpiredAccountFixer` pending submissions.
-pub async fn support_tii_candidates_exist(pool: &PgPool, fixer: &str) -> Result<bool, sqlx::Error> {
-    let sql = match fixer {
-        "Error2305Fixer" => "SELECT EXISTS(SELECT 1 FROM public.assignments WHERE turnitin_settings LIKE '%2305%')",
-        "MD5Fixer" => "SELECT EXISTS(SELECT 1 FROM public.assignments WHERE turnitin_settings LIKE '%MD5 not authenticated%')",
-        "ShardFixer" => "SELECT EXISTS(SELECT 1 FROM public.submissions WHERE turnitin_data LIKE '%error%')",
-        _ => "SELECT EXISTS(SELECT 1 FROM public.submissions WHERE turnitin_data LIKE '%pending%')",
-    };
-    sqlx::query_scalar(sql).fetch_one(pool).await
-}
-
 /// `Assignment.find(id)` for a support fixer: its course's account (`None`
 /// inside when the course row is gone); `None` when no `Assignment` has the id.
 pub async fn support_assignment_account(pool: &PgPool, id: i64) -> Result<Option<Option<i64>>, sqlx::Error> {

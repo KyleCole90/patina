@@ -112,7 +112,41 @@ ghost = LearningOutcome.create!(short_description: "ghost owner", context: cours
 LearningOutcome.where(id: ghost.id).update_all(context_type: "Account", context_id: 999_997)
 course.root_outcome_group.add_outcome(ghost)
 
-puts({ asg: asg.id, mod_asg: mod_asg.id, anon_asg: anon_asg.id, aud_rubric: aud_rubric.id, rqd: rqd.id, rqd_rubric: rqd_rubric.id, la: la.id, ghost: ghost.id, root: root.id, sub: sub.id, sub2: sub2.id, site_admin: site_admin.id, course: course.id, course2: course2.id,
+root.enable_feature!(:account_level_mastery_scales) if ENV["W23_RUBRICS"]
+if ENV["W23_RUBRICS"]
+  ["quiz", "quiz_nil", "quiz_old"].each_with_index do |key, index|
+    q = course.quizzes.create!(title: "Outcome #{key}", quiz_type: "practice_quiz", workflow_state: "available")
+    qs = q.quiz_submissions.create!(user: student, attempt: 1, workflow_state: "complete", score: 8, kept_score: 8,
+                                    finished_at: Time.utc(2026, 4, 2, 12))
+    lor = LearningOutcomeResult.new(user: student, learning_outcome: outcome, context: course, alignment: align_tag,
+                                    association_type: "Assignment", association_id: asg.id, workflow_state: "active", root_account_id: root.id)
+    lor.save!(validate: false)
+    LearningOutcomeResult.where(id: lor.id).update_all(artifact_type: "Quizzes::QuizSubmission", artifact_id: qs.id,
+                                                        associated_asset_type: "Quizzes::Quiz", associated_asset_id: q.id,
+                                                        attempt: [1, nil, 0][index])
+    lors[key] = lor.id
+  end
+end
+
+if ENV["W23_CALLBACKS"]
+  site_admin.account_users.create!(user: admin)
+  PluginSetting.create!(name: "academic_benchmark_importer", settings: { partner_key: "unused", partner_id: "unused" })
+  migration = ContentMigration.create!(context: course, user: admin, migration_type: "common_cartridge_importer", workflow_state: "imported")
+  migration.migration_issues.create!(issue_type: "warning", workflow_state: "active", description: "Import warning")
+  global_root = LearningOutcomeGroup.global_root_outcome_group
+  global_child = LearningOutcomeGroup.create!(title: "Child", learning_outcome_group: global_root)
+  OutcomeProficiency.find_or_create_default!(course)
+  aligned = Rubric.create!(context: course, title: "Aligned", data: [{ id: "c2", description: "O1", points: 5,
+                           learning_outcome_id: outcome.id, ratings: [{ id: "r2", description: "Full", points: 5 }] }], points_possible: 5)
+  aligned.associate_with(course, course, purpose: "bookmark")
+  outcome.align(aligned, course)
+  outcome.align(course.discussion_topics.create!(title: "Aligned Topic", user: teacher), course)
+  outcome.align(course.wiki_pages.create!(title: "Aligned Page", user: teacher), course)
+  site_admin.enable_feature!(:outcomes_rollup_propagation)
+  teacher.set_preference(:learning_mastery_gradebook_settings, course.global_id, "old")
+end
+
+puts({ migration: migration&.id, global_root: global_root&.id, global_child: global_child&.id, rqd_asg: rqd_asg.id, asg: asg.id, mod_asg: mod_asg.id, anon_asg: anon_asg.id, aud_rubric: aud_rubric.id, rqd: rqd.id, rqd_rubric: rqd_rubric.id, la: la.id, ghost: ghost.id, root: root.id, sub: sub.id, sub2: sub2.id, site_admin: site_admin.id, course: course.id, course2: course2.id,
        admin: admin.id, admin_p: admin_p.id, teacher: teacher.id, teacher_p: teacher_p.id,
        student: student.id, student_p: student_p.id, fr: fr.id, fr_p: fr_p.id, limited: limited.id, limited_p: limited_p.id,
        outcome: outcome.id, rubric: rubric.id, acct_rubric: acct_rubric.id, user_rubric: user_rubric.id, lors: }.to_json)

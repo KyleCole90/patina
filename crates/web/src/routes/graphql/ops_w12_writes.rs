@@ -704,6 +704,12 @@ async fn update_submission_score(req: &GqlRequest) -> Outcome {
         .unwrap_or((None, false));
     if let Err(e) = sgrading::update_submission_score(pool, sid, score, post_manually, checkpoints, "MISSING", now).await {
         match e {
+            sgrading::GradeError::NilMethod(method) => {
+                return Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "NoMethodError",
+                    message: format!("undefined method '{method}' for nil"),
+                }));
+            }
             sgrading::GradeError::Db(d) => return Err(db_err(d)),
             sgrading::GradeError::NotFound => return Ok(req.call.error(ApiError::NotFound)),
             sgrading::GradeError::Forbidden(_) => return unauth_resp(),

@@ -6,7 +6,7 @@
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_core::yaml::{self, Value as Yaml};
+use canvas_core::yaml::Value as Yaml;
 use canvas_db::outcomes_rubrics_rows as db;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
@@ -64,8 +64,8 @@ async fn check_global_and_config(call: &Call) -> Result<Option<Response>, Fallba
         None => (false, false),
         Some((settings_yaml, _disabled)) => match settings_yaml.as_deref() {
             None => (false, false),
-            Some(raw) => match yaml::decode(raw) {
-                Ok(Yaml::Hash(pairs)) | Ok(Yaml::HashWithIndifferentAccess(pairs)) => {
+            Some(raw) => match api::raised::yaml(raw)? {
+                Yaml::Hash(pairs) | Yaml::HashWithIndifferentAccess(pairs) => {
                     let non_blank = |key: &str| {
                         pairs.iter().any(|(k, v)| {
                             let k_match = matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == key);
@@ -74,7 +74,8 @@ async fn check_global_and_config(call: &Call) -> Result<Option<Response>, Fallba
                     };
                     (non_blank("partner_key"), non_blank("partner_id"))
                 }
-                _ => return Err(Fallback("AcademicBenchmark plugin_settings YAML")),
+                Yaml::Nil => (false, false),
+                other => return Err(super::common::symbol_key_error(&other)?),
             },
         },
     };
@@ -223,10 +224,11 @@ async fn migration_status_action(call: Call, raw_migration_id: String) -> Outcom
             "error": format!("no content migration matching id {raw_migration_id}")
         })));
     };
-    if !db::content_migration_exists(pool, mid).await? {
+    let Some(migration) = canvas_db::migrations_rows::content_migration_by_id(pool, mid).await? else {
         return Ok(call.json(json!({
             "error": format!("no content migration matching id {raw_migration_id}")
         })));
-    }
-    Err(Fallback("AcademicBenchmark migration_status serialization"))
+    };
+    let data = crate::routes::migrations::migration_with_issues(&call, &migration).await?;
+    Ok(call.json(data))
 }

@@ -4,6 +4,7 @@
 //! as test mode's `delay_if_production` does.
 
 use canvas_db::modules_rows as mdb;
+use crate::routes::assignments::slm;
 use canvas_flags::{Env, Target};
 
 use crate::api::{Call, Fallback};
@@ -13,23 +14,28 @@ pub(super) struct Recompute {
     assignment_ids: Vec<i64>,
     deprioritize: bool,
     test_mode: bool,
+    checkpoints: bool,
+    update_grades: bool,
 }
 
 impl Recompute {
     /// `None` without assignments. Outside test mode the recompute enqueues the
-    /// delayed job; in test mode [`mdb::module_slm_blockers`] names what the
-    /// inline port doesn't cover.
+    /// delayed job. The inline path uses the same callbacks as assignments.
     pub(super) async fn plan(call: &Call, course_id: i64, assignment_ids: Vec<i64>) -> Result<Option<Self>, Fallback> {
         if assignment_ids.is_empty() {
             return Ok(None);
         }
         if !call.ctx.app.test_mode {
-            return Ok(Some(Self { assignment_ids, deprioritize: false, test_mode: false }));
+            return Ok(Some(Self {
+                assignment_ids,
+                deprioritize: false,
+                test_mode: false,
+                checkpoints: false,
+                update_grades: true,
+            }));
         }
         let pool = call.ctx.app.db.default_pool();
-        if mdb::module_slm_blockers(pool, course_id, &assignment_ids).await? {
-            return Err(Fallback("module item SubmissionLifecycleManager edge case"));
-        }
+        let checkpoints = slm::checkpoints(call, course_id, &assignment_ids).await?;
         let site_admin = crate::site_admin::id(&call.ctx).await?;
         let env = Env {
             pool,
@@ -40,7 +46,16 @@ impl Recompute {
         };
         let target = Target::account(&env, site_admin).await?;
         let deprioritize = env.feature_enabled(&target, "deprioritize_section_overrides_for_nonactive_enrollments").await?;
-        Ok(Some(Self { assignment_ids, deprioritize, test_mode: true }))
+        Ok(Some(Self { assignment_ids, deprioritize, test_mode: true, checkpoints, update_grades: true }))
+    }
+
+    /// AssignmentOverride#update_cached_due_dates uses the default
+    /// update_grades: false rather than the module callback's true.
+    pub(super) fn due_dates_only(self) -> Self {
+        Self {
+            update_grades: false,
+            ..self
+        }
     }
 
     /// The same plan for other assignments: a copy, checked through its
@@ -62,7 +77,7 @@ impl Recompute {
                 course_gid,
                 self.assignment_ids.clone(),
                 self.assignment_ids,
-                true,
+                self.update_grades,
                 me,
                 "rust:modules:slm",
                 true,
@@ -74,9 +89,21 @@ impl Recompute {
                 .map_err(Fallback::after_write)?;
             return Ok(());
         }
-        mdb::recompute_slm_for_module_assignments(pool, course_id, root_account_id, &self.assignment_ids, self.deprioritize, now)
-            .await
-            .map_err(Fallback::after_write)
+        slm::recompute(
+            pool,
+            &slm::SlmRun {
+                course_id,
+                root_account_id,
+                assignment_ids: &self.assignment_ids,
+                update_grades: self.update_grades,
+                deprioritize_nonactive: self.deprioritize,
+                checkpoints: self.checkpoints,
+                executing_user: call.ctx.login.as_ref().map(|l| l.user.id),
+                late_policy: true,
+            },
+            now,
+        )
+        .await
     }
 }
 

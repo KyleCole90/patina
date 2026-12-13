@@ -36,7 +36,7 @@ mod grading_content;
 mod polls_ai;
 mod profile;
 mod sis_jobs;
-mod speedgrader;
+pub(crate) mod speedgrader;
 mod submissions;
 pub(crate) mod users;
 mod quizzes;

@@ -1840,6 +1840,8 @@ pub async fn precreate_attachment(
     let pos = match a.folder_id {
         Some(fid) => Some(next_attachment_position(pool, fid).await?),
         None if a.context_type == "SisBatch" => None,
+        // Attachment.create_data_attachment skips the folder list.
+        None if matches!(a.context_type, "OutcomeImport" | "RubricImport" | "RubricAssessmentImport") => None,
         None => Some(1),
     };
     sqlx::query_as(&format!(

@@ -101,8 +101,25 @@ pub fn forward_parts<'a>(
     Box::pin(forward_parts_inner(app, parts, body, why))
 }
 
-async fn forward_parts_inner(app: &AppState, parts: Parts, body: Body, why: &str) -> Response {
+/// A rescue page may itself encounter an unported context or layout.
+#[derive(Clone)]
+struct Committed;
+
+async fn forward_parts_inner(app: &AppState, mut parts: Parts, body: Body, why: &str) -> Response {
+    if parts.extensions.get::<Committed>().is_some() {
+        tracing::error!(fallback = why, "the rescue page fell back after a write");
+        return crate::after_write::respond(app, &parts, body).await;
+    }
     if why == crate::api::Fallback::AFTER_WRITE.0 {
+        if let Some(error) = crate::after_write::take_rescue() {
+            parts.extensions.insert(Committed);
+            if error.0 == crate::api::Fallback::RAISED.0 {
+                return Box::pin(crate::page::error_pages::raised(app, parts, body, true)).await;
+            }
+            if error.0 == crate::api::Fallback::RECORD_INVALID.0 {
+                return Box::pin(crate::page::error_pages::rescue(app, parts, body, error.0)).await;
+            }
+        }
         return crate::after_write::respond(app, &parts, body).await;
     }
     // write-safety: a raise is noted before any write (check.py flags `Fallback::raised` after one)

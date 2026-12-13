@@ -10,7 +10,7 @@ use crate::api::{Call, Fallback};
 use canvas_db::assignment_versions as av;
 
 /// `assignment.duplicate(copy_title:, duplicate_wiki_page: false)` for `src_id` in
-/// `course_id`; returns the new assignment's id. Checks run before any write.
+/// `course_id`; returns its id and any first version to write after the wiki page's.
 pub(crate) async fn duplicate_assignment(
     call: &Call,
     course_id: i64,
@@ -18,8 +18,8 @@ pub(crate) async fn duplicate_assignment(
     src_id: i64,
     copy_title: &str,
     now: NaiveDateTime,
-) -> Result<i64, Fallback> {
-    duplicate_assignment_in(call, course_id, root_account_id, src_id, copy_title, None, now).await
+) -> Result<(i64, Option<String>), Fallback> {
+    copy_assignment(call, course_id, root_account_id, src_id, copy_title, None, true, now).await
 }
 
 /// [`duplicate_assignment`] for a caller that knows `context.horizon_course?`:
@@ -34,6 +34,30 @@ pub(crate) async fn duplicate_assignment_in(
     horizon: Option<bool>,
     now: NaiveDateTime,
 ) -> Result<i64, Fallback> {
+    let (id, _) = copy_assignment(
+        call,
+        course_id,
+        root_account_id,
+        src_id,
+        copy_title,
+        horizon,
+        false,
+        now,
+    )
+    .await?;
+    Ok(id)
+}
+
+async fn copy_assignment(
+    call: &Call,
+    course_id: i64,
+    root_account_id: i64,
+    src_id: i64,
+    copy_title: &str,
+    horizon: Option<bool>,
+    wiki_page: bool,
+    now: NaiveDateTime,
+) -> Result<(i64, Option<String>), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let horizon = match horizon {
         Some(h) => h,
@@ -43,7 +67,7 @@ pub(crate) async fn duplicate_assignment_in(
     // `PeerReviewSubAssignment` when the course has the feature; without it the
     // copy has none (and `peer_review_count` 0)
     let mut pr_sub = None;
-    match canvas_db::assignments_store::duplicate_unsupported(pool, src_id).await? {
+    match canvas_db::assignments_store::duplicate_unsupported_except_rubric(pool, src_id).await? {
         Some("assignment duplicate sub-assignments") => {
             if canvas_db::modules_rows::peer_review_duplicate_blocked(pool, src_id).await? {
                 return Err(Fallback("assignment duplicate sub-assignments"));
@@ -81,6 +105,9 @@ pub(crate) async fn duplicate_assignment_in(
         super::api_crud::plan_description_associations(call, description.as_deref(), None, course_id, root_account_id).await?;
 
     let new_id = canvas_db::assignments_store::insert_duplicate_assignment(pool, src_id, copy_title, now).await?;
+    canvas_db::outcomes_rubrics_writes::duplicate_assignment_rubric(pool, src_id, new_id, now).await?;
+    // `Assignment#touch_assignment_group` after the copy's save
+    canvas_db::assignments_store::touch_assignment_group_of(pool, new_id, now).await?;
     associations
         .apply(&crate::user_content::Req::from(call), new_id)
         .await
@@ -112,9 +139,14 @@ pub(crate) async fn duplicate_assignment_in(
     } else {
         attrs.clone()
     };
-    let mut tx = pool.begin().await?;
-    av::insert_version(&mut tx, new_id, &first.new_record_version_yaml(), now).await?;
-    tx.commit().await?;
+    // WikiPage#duplicate saves both records together. Its version precedes
+    // the assignment's unless the peer review service saved the parent early.
+    let deferred = if wiki_page && pr_sub.is_none() {
+        Some(first.new_record_version_yaml())
+    } else {
+        av::insert_version_now(pool, new_id, &first.new_record_version_yaml(), now).await?;
+        None
+    };
     // `PeerReview::PeerReviewCreatorService.call(parent_assignment: result, ...)`
     // with the original's points, grading type and dates, then `duplicate_of`
     let mut recompute = vec![new_id];
@@ -198,5 +230,5 @@ pub(crate) async fn duplicate_assignment_in(
     }
     // the copy is unpublished: `workflow_change_refresh_content_partication_counts`
     super::refresh_participation_counts(pool, course_id, 1, now).await?;
-    Ok(new_id)
+    Ok((new_id, deferred))
 }

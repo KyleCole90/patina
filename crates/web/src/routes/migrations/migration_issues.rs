@@ -99,6 +99,42 @@ async fn user_update(State(app): State<AppState>, Path((cid, cmid, id)): Path<(S
     api::serve_json(app, req, move |call| update_action(call, "User", cid, cmid, id)).await
 }
 
+/// The caller has authorized the global import. Reuse both serializers
+/// with the requesting user's site permissions, including error details.
+pub(crate) async fn migration_with_issues(
+    call: &Call,
+    migration: &ContentMigrationRow,
+) -> Result<Value, crate::api::Fallback> {
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let scope = GroupScope {
+        users: me.into_iter().collect(),
+        ..Default::default()
+    };
+    let mut perm = Perm::load(call, &scope).await?;
+    let site = AccountId(perm.site_admin);
+    let read_errors = perm
+        .ask(|p| p.grants(p.account(site), me, "view_error_reports"))
+        .await?;
+    let mut items = super::content_migrations::serialize_content_migrations(
+        call,
+        &mut perm,
+        std::slice::from_ref(migration),
+        None,
+        &[],
+    )
+    .await?;
+    let mut item = items.pop().ok_or(crate::api::Fallback::NOT_FOUND)?;
+    let pool = call.ctx.app.db.default_pool();
+    let (issues, _) = db::list_migration_issues(pool, migration.id, i64::MAX, 0).await?;
+    item["migration_issues"] = Value::Array(
+        issues
+            .iter()
+            .map(|issue| migration_issue_json(call, issue, migration, read_errors))
+            .collect(),
+    );
+    Ok(item)
+}
+
 fn migration_issue_json(
     call: &Call,
     issue: &MigrationIssueRow,

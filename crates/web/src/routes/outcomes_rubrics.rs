@@ -13,6 +13,7 @@
 
 mod academic_benchmark;
 mod assessment_imports;
+pub(crate) mod callbacks;
 pub(crate) mod common;
 pub(crate) mod html;
 mod live_assessments;

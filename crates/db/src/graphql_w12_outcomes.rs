@@ -413,30 +413,45 @@ pub struct UpdateableRubricRow {
     pub root_account_id: Option<i64>,
 }
 
-pub async fn updateable_rubrics_for_outcome(
+/// Rubric.aligned_to_outcomes.unassessed_and_with_at_most_one_association.
+/// Only active grading associations count, never bookmarks. A proficiency
+/// change reaches its context and the accounts and courses below it.
+pub async fn updateable_rubrics(
     pool: &PgPool,
-    outcome_id: i64,
+    outcome_id: Option<i64>,
+    scope: Option<(&str, i64)>,
 ) -> Result<Vec<UpdateableRubricRow>, Error> {
     sqlx::query_as(
-        "SELECT r.id, r.data, r.context_type, r.context_id, r.root_account_id
+        "WITH RECURSIVE sub AS (
+           SELECT id FROM public.accounts WHERE $2::text = 'Account' AND id = $3
+           UNION ALL
+           SELECT a.id FROM public.accounts a JOIN sub ON a.parent_account_id = sub.id
+         )
+         SELECT r.id, r.data, r.context_type, r.context_id, r.root_account_id
          FROM public.rubrics r
          WHERE r.workflow_state = 'active'
+           AND ($2 IS NULL OR (r.context_type = $2 AND r.context_id = $3)
+             OR (r.context_type = 'Account' AND r.context_id IN (SELECT id FROM sub))
+             OR (r.context_type = 'Course' AND r.context_id IN (
+               SELECT id FROM public.courses WHERE account_id IN (SELECT id FROM sub))))
            AND EXISTS (
              SELECT 1 FROM public.content_tags ct
-             WHERE ct.learning_outcome_id = $1
-               AND ct.content_type = 'Rubric'
-               AND ct.content_id = r.id
-               AND ct.workflow_state = 'active'
-               AND ct.tag_type = 'learning_outcome'
+             WHERE ($1::bigint IS NULL OR ct.learning_outcome_id = $1)
+               AND ct.content_type = 'Rubric' AND ct.content_id = r.id
+               AND ct.workflow_state = 'active' AND ct.tag_type = 'learning_outcome'
            )
            AND (SELECT COUNT(*) FROM public.rubric_associations ra
-                WHERE ra.rubric_id = r.id AND ra.workflow_state <> 'deleted') <= 1
+                WHERE ra.rubric_id = r.id AND ra.workflow_state = 'active' AND ra.purpose = 'grading') <= 1
            AND NOT EXISTS (
-             SELECT 1 FROM public.rubric_assessments ras WHERE ras.rubric_id = r.id
+             SELECT 1 FROM public.rubric_assessments ras
+             INNER JOIN public.rubric_associations ra ON ra.id = ras.rubric_association_id
+             WHERE ra.rubric_id = r.id AND ra.workflow_state = 'active' AND ra.purpose = 'grading'
            )
          ORDER BY r.id ASC",
     )
     .bind(outcome_id)
+    .bind(scope.map(|s| s.0))
+    .bind(scope.map(|s| s.1))
     .fetch_all(pool)
     .await
 }
@@ -447,13 +462,22 @@ pub async fn update_rubric_data(
     data: &str,
     points_possible: f64,
     now: NaiveDateTime,
-) -> Result<(), Error> {
+) -> Result<(), crate::assignment_versions::VersionError> {
+    let mut tx = pool.begin().await?;
     sqlx::query("UPDATE public.rubrics SET data = $2, points_possible = $3, updated_at = $4 WHERE id = $1")
         .bind(rubric_id)
         .bind(data)
         .bind(points_possible)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    crate::outcomes_rubrics_writes::version_rubric(
+        &mut tx,
+        rubric_id,
+        &["data", "points_possible", "workflow_state", "context_code"],
+        now,
+    )
+    .await?;
+    tx.commit().await?;
     Ok(())
 }

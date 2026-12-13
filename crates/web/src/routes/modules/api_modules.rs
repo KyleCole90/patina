@@ -121,7 +121,7 @@ async fn relock_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -477,7 +477,7 @@ async fn show_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -627,7 +627,7 @@ async fn destroy_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -685,9 +685,7 @@ pub(crate) async fn destroy_module_db(
     } else {
         vec![]
     };
-    if super::course_paces::deletes_need_rails(pool, course, &paced_tags).await? {
-        return Err(Fallback("context_module destroy paced assignment overrides"));
-    }
+    let resets = super::course_paces::deletion_plan(call, course, &paced_tags).await?;
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
     let course_gid = default_shard * 10_000_000_000_000 + course.id;
@@ -714,6 +712,7 @@ pub(crate) async fn destroy_module_db(
         .iter()
         .map(|&id| super::course_paces::SavedTag { id, deleted: true, position_changed: false })
         .collect();
+    super::course_paces::reset_overrides(call, course, resets, now).await?;
     super::course_paces::after_tag_saves(pool, course, &saved, now).await?;
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     if !call.ctx.app.test_mode {
@@ -922,7 +921,8 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
     if !skip_content_tags {
         for cm in &found_mods {
             let tags = mdb::module_non_deleted_tags(pool, cm.id).await?;
-            let ops = super::api_modules_writes::plan_module_tags_publish(pool, &perm, &course, &tags, want_pub).await?;
+            let ops =
+                super::api_modules_writes::plan_module_tags_publish(&call, &mut perm, &course, &tags, want_pub).await?;
             all_tag_ops.extend(ops);
         }
     }
@@ -933,10 +933,11 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
             mdb::update_module_workflow_state(&mut tx, cm.id, target_state, now).await?;
         }
     }
-    let saved_tags =
+    let (saved_tags, effects) =
         super::api_modules_writes::apply_tag_publish_ops(&mut *tx, &course, None, all_tag_ops, now).await?;
     mdb::touch_course_conn(&mut tx, course.id, now).await?;
     tx.commit().await?;
+    effects.finish(&call, &course, now).await?;
     if !saved_tags.is_empty() {
         super::course_paces::after_tag_saves(pool, &course, &saved_tags, now).await?;
     }
@@ -961,7 +962,7 @@ async fn duplicate_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -1018,51 +1019,51 @@ async fn duplicate_module_rows(
     lang: Option<&str>,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
-    let fb = || Fallback("context_modules_api duplicate deep copy");
-    let old = mdb::context_modules_by_ids(pool, &[module_id]).await?.into_iter().next().ok_or_else(fb)?;
-    // `confirm_valid_requirements` would rewrite requirements that name the old tags
-    if !mdb::parse_completion_requirements(old.completion_requirements.as_deref()).map_err(|_| fb())?.is_empty() {
-        return Err(fb());
-    }
+    let viewer = me.ok_or(Fallback::LOGIN_REQUIRED)?;
+    let old = mdb::context_modules_by_ids(pool, &[module_id])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(Fallback::NOT_FOUND)?;
+    // completion_requirements= validates against the new module's tags
+    // before they are attached. None of the old tag ids can match.
     let living: Vec<mdb::ContentTagRow> =
         mdb::module_all_tags_ordered(pool, module_id).await?.into_iter().filter(|t| !t.deleted()).collect();
     let mut sources = Vec::with_capacity(living.len());
     for t in &living {
-        if t.learning_outcome_id.is_some() {
-            return Err(fb());
-        }
         match t.content_type_str() {
-            "ContextModuleSubHeader" | "ExternalUrl" => sources.push(None),
-            "Assignment" | "WikiPage" | "DiscussionTopic" => {
-                let me = me.ok_or_else(fb)?;
-                let id = t.content_id.ok_or_else(fb)?;
-                if t.content_type_str() == "Assignment" {
-                    match canvas_db::assignments_store::duplicate_unsupported(pool, id).await? {
-                        // `plan` decides the estimated duration copy
-                        None | Some("assignment duplicate estimated duration") => {}
-                        Some(why) => return Err(Fallback(why)),
-                    }
-                }
-                sources.push(Some(super::duplicate_content::plan(call, course, perm, t.content_type_str(), id, me, lang).await?));
+            "Assignment" | "WikiPage" | "DiscussionTopic" if t.content_id.is_some() => {
+                let id = t.content_id.unwrap_or_default();
+                sources.push(Some(
+                    super::duplicate_content::plan(call, course, perm, t.content_type_str(), id, viewer, lang).await?,
+                ));
             }
-            _ => return Err(fb()),
+            _ => sources.push(None),
         }
     }
     let now = call.ctx.clock.now_naive();
-    // each copy is saved before the next title is picked
+    let ct = super::api_items::CopyTitle::new(old.name.as_deref().unwrap_or(""))?;
+    // Each copy is saved before the next title is picked. A later
+    // failure must never replay an earlier copy on Rails.
     let mut contents = Vec::with_capacity(sources.len());
-    for src in sources {
+    for (src, original) in sources.into_iter().zip(&living) {
         contents.push(match src {
-            Some(plan) => Some(plan.run(call, course, me.ok_or_else(fb)?, now).await?),
+            Some(plan) => Some(
+                plan.run(call, course, viewer, original.content_type_str() == "Assignment", now)
+                    .await
+                    .map_err(Fallback::after_write)?,
+            ),
             None => None,
         });
     }
 
-    let ct = super::api_items::CopyTitle::new(old.name.as_deref().unwrap_or(""))?;
-    let names = mdb::module_names_starting_with(pool, course.id, &ct.search).await?;
+    let names = mdb::module_names_starting_with(pool, course.id, &ct.search)
+        .await
+        .map_err(Fallback::after_write)?;
     let name = ct.pick(&names);
     let max_pos = mdb::not_deleted_module_names_positions(pool, course.id)
-        .await?
+        .await
+        .map_err(Fallback::after_write)?
         .iter()
         .filter_map(|(_, _, p)| *p)
         .max()
@@ -1082,42 +1083,28 @@ async fn duplicate_module_rows(
         old.requirement_count,
         now,
     )
-    .await?;
+    .await
+    .map_err(Fallback::after_write)?;
     let mut locked: Vec<(&'static str, i64)> = Vec::new();
     let mut saved = Vec::with_capacity(living.len());
     for (t, content) in living.iter().zip(&contents) {
-        let (content_id, title) = match content {
-            Some(d) => {
-                locked.push((d.table, d.id));
-                (d.id, d.title.as_str())
-            }
-            None => (t.content_id.unwrap_or(0), t.title.as_deref().unwrap_or("")),
-        };
-        let id = mdb::insert_module_tag(
-            pool,
-            &mdb::NewModuleTag {
-                course_id: course.id,
-                root_account_id: course.root_account_id,
-                module_id: created.id,
-                content_id,
-                content_type: t.content_type_str(),
-                title,
-                url: t.url.as_deref(),
-                new_tab: t.new_tab,
-                position: t.position.unwrap_or(0),
-                indent: t.indent,
-                workflow_state: "unpublished",
-            },
-            now,
-        )
-        .await?;
+        let copy = content.as_ref().map(|d| {
+            locked.push((d.table, d.id));
+            (d.id, d.title.as_str())
+        });
+        let id = mdb::duplicate_module_tag(pool, t.id, created.id, copy, now)
+            .await.map_err(Fallback::after_write)?;
         saved.push(super::course_paces::SavedTag { id, deleted: false, position_changed: true });
     }
     for (table, id) in &locked {
-        mdb::mark_could_be_locked(pool, table, &[*id]).await?;
+        mdb::mark_could_be_locked(pool, table, &[*id])
+            .await
+            .map_err(Fallback::after_write)?;
     }
     // `new_module.save!` saves each copied tag: `update_course_pace_module_items`
-    super::course_paces::after_tag_saves(pool, course, &saved, now).await?;
+    super::course_paces::after_tag_saves(pool, course, &saved, now)
+        .await
+        .map_err(Fallback::after_write)?;
     super::api_modules_writes::move_module_position(
         pool,
         course.id,
@@ -1134,7 +1121,24 @@ async fn duplicate_module_rows(
     match super::web_writes::module_as_json_with_tags(call, course, &created, me, false).await {
         Ok(mut body) => {
             if let Some(obj) = body.as_object_mut() {
-                obj.insert("ENV_UPDATE".into(), Value::Array(vec![]));
+                let mut updates = Vec::new();
+                for tag in mdb::module_all_tags_ordered(pool, created.id)
+                    .await
+                    .map_err(Fallback::after_write)?
+                {
+                    if tag.content_type_str() == "Attachment" {
+                        let details =
+                            super::add_item::content_details_json(call, course, &created, &tag, viewer, now, true)
+                                .await
+                                .map_err(Fallback::after_write)?;
+                        updates.push(serde_json::json!({
+                            "id": tag.id.to_string(),
+                            "content_id": tag.content_id,
+                            "content_details": details,
+                        }));
+                    }
+                }
+                obj.insert("ENV_UPDATE".into(), Value::Array(updates));
             }
             Ok(call.json(body))
         }

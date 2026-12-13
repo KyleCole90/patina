@@ -644,7 +644,7 @@ fn quiz_group_data_value(
 }
 
 /// Build `quiz_data` YAML, `points_possible`, and `question_count` from active questions & groups.
-pub(super) async fn build_quiz_data_for_publish(
+pub(crate) async fn build_quiz_data_for_publish(
     pool: &canvas_db::PgPool,
     quiz: &QuizRow,
     now: NaiveDateTime,

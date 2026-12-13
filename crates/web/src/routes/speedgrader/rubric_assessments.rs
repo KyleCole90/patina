@@ -1112,10 +1112,10 @@ impl OutcomeTracker {
             }
         }
         if let Some(cid) = self.rollup_course_id {
-            super::rubric_assessments_extra::enqueue_student_outcome_rollup(
-                pool, cid, w.user_id, w.now,
+            crate::routes::outcomes_rubrics::callbacks::enqueue_student_rollups(
+                pool, cid, &[w.user_id], w.now,
             )
-            .await?;
+            .await.map_err(Fallback::after_write)?;
         }
         Ok(())
     }

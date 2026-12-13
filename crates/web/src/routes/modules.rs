@@ -6,7 +6,6 @@
 //! - `conditional_release/rules` & `conditional_release/stats` (`/api/v1/courses/:course_id/mastery_paths/*`)
 
 mod add_item;
-pub(crate) use add_item::tool_from_url_simple;
 mod api_items;
 pub(crate) use api_items::sequence_items_by_asset_id;
 pub(crate) use api_items::destroy_tag_db;
@@ -28,6 +27,7 @@ pub(crate) use mastery_paths::sequence_mastery_paths;
 pub(crate) mod module_action;
 mod overrides_and_rules;
 pub(crate) mod progression;
+mod publication;
 mod update_item;
 mod redirect_lock;
 mod web_actions;
@@ -41,7 +41,6 @@ use axum::extract::Request;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use canvas_core::id::GlobalId;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::modules_rows::{self as mdb, ContextModuleRow, CourseRow, ProgressionRow};
 use canvas_flags::{Env, Target};
@@ -323,12 +322,9 @@ pub(crate) fn wants_json(accept: Option<&str>) -> bool {
     first.contains("application/json") || first.contains("+json")
 }
 
-pub(crate) fn parse_id(raw: &str, what: &'static str) -> Result<i64, Fallback> {
+pub(crate) fn parse_id(raw: &str) -> Result<i64, Fallback> {
     let clean = raw.strip_suffix(".json").unwrap_or(raw);
-    let Some(id) = GlobalId::parse(clean) else {
-        return Err(Fallback(what));
-    };
-    Ok(id.0)
+    Ok(crate::api::find::find_id(clean)?.unwrap_or(crate::api::find::NO_ROW))
 }
 
 pub(crate) async fn find_course(
@@ -749,7 +745,7 @@ pub(crate) async fn find_student(
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     if let Some(raw_sid) = call.params.get("student_id") {
-        let sid = parse_id(raw_sid, "non-numeric student_id")?;
+        let sid = crate::api::find::where_id(raw_sid).unwrap_or(crate::api::find::NO_ROW);
         let enr_ids = mdb::student_enrollment_ids_for_user(pool, course.id, sid).await?;
         if enr_ids.is_empty() {
             return Ok(Err(unauthorized(call)));

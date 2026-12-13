@@ -62,7 +62,21 @@ pub async fn send_comment_to_stream_recipients(
     let Some(sub) = crate::submissions_grading::load_submission_by_id(pool, submission_id).await? else {
         return Ok(());
     };
-    generate_all_for(pool, &sub, &["assignment_id", "group_id"], recipients, now).await
+    stream_comment_on_loaded(pool, &sub, recipients, now).await
+}
+
+/// SubmissionComment broadcasts the submission instance it was given.
+/// The database trigger has already changed last_comment_at by this point.
+pub async fn stream_comment_on_loaded(
+    pool: &PgPool,
+    sub: &SubmissionFullRow,
+    recipients: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if recipients.is_empty() {
+        return Ok(());
+    }
+    generate_all_for(pool, sub, &["assignment_id", "group_id"], recipients, now).await
 }
 
 /// `StreamItem.generate_all(submission, [submission.user_id])`.

@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ModPerm, Outcome, accept_language, check_english, find_course, module_items_visible_to,
     modules_visible_to, parse_id, web_json, web_status_json,
-    web_unauthorized, web_unauthorized_in,
+    web_unauthorized_in,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
@@ -108,7 +108,7 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
     let mut all_tags = module_items_visible_to(pool, &mut perm, &course, me).await?;
     if modules_perf {
         if let Some(raw_mid) = call.params.get("context_module_id") {
-            let mid = parse_id(raw_mid, "non-numeric context_module_id")?;
+            let mid = parse_id(raw_mid)?;
             let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
             if !vis_mods.iter().any(|m| m.id == mid) {
                 return Ok(web_status_json(&call, StatusCode::NOT_FOUND, json!({})));
@@ -1396,7 +1396,7 @@ async fn estimated_duration_info_action(
     let mut all_tags = module_items_visible_to(pool, &mut perm, &course, me).await?;
     if modules_perf {
         if let Some(raw_mid) = call.params.get("context_module_id") {
-            let mid = parse_id(raw_mid, "non-numeric context_module_id")?;
+            let mid = parse_id(raw_mid)?;
             let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
             if !vis_mods.iter().any(|m| m.id == mid) {
                 return Ok(web_status_json(&call, StatusCode::NOT_FOUND, json!({})));
@@ -1533,7 +1533,7 @@ async fn master_course_info_action(
     let mut all_tags = module_items_visible_to(pool, &mut perm, &course, me).await?;
     if modules_perf {
         if let Some(raw_mid) = call.params.get("context_module_id") {
-            let mid = parse_id(raw_mid, "non-numeric context_module_id")?;
+            let mid = parse_id(raw_mid)?;
             let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
             if !vis_mods.iter().any(|m| m.id == mid) {
                 return Ok(web_status_json(
@@ -1553,7 +1553,7 @@ async fn master_course_info_action(
         )
     });
     if let Some(raw_tid) = call.params.get("tag_id") {
-        let tid = parse_id(raw_tid, "non-numeric tag_id")?;
+        let tid = parse_id(raw_tid)?;
         all_tags.retain(|t| t.id == tid);
     }
 
@@ -1602,7 +1602,7 @@ async fn prerequisites_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let (asset_type, asset_id) = parse_asset_string(&code)?;
     if asset_id == 0 {

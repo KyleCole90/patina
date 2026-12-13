@@ -1533,7 +1533,7 @@ async fn peer_reviews_classic(
             students => page_students,
             dropdown => dropdown,
             csrf_input => &csrf_input,
-            pagination => will_paginate(&base, page_no, total_pages),
+            pagination => will_paginate(page_no, total_pages, true, |p| format!("{base}&amp;page={p}")),
         })
         .map_err(|e| Fallback::template_error("peer_reviews", &e))?;
     let right_side = template("peer_reviews_sidebar.html")
@@ -1582,9 +1582,9 @@ async fn peer_reviews_classic(
     page::render(req, shell, page).await
 }
 
-/// `will_paginate` with `WillPaginateHelper::AccessibleLinkRenderer`; `base` is the
-/// page URL with its query (route defaults `context_id`/`context_type`) minus `page`.
-fn will_paginate(base: &str, current: i64, total: i64) -> String {
+/// `will_paginate` with `WillPaginateHelper::AccessibleLinkRenderer`.
+/// The view supplies its style and the escaped URL for each page.
+pub(crate) fn will_paginate(current: i64, total: i64, bottom_margin: bool, href: impl Fn(i64) -> String) -> String {
     if total <= 1 {
         return String::new();
     }
@@ -1613,7 +1613,6 @@ fn will_paginate(base: &str, current: i64, total: i64) -> String {
     } else {
         pages.extend((to + 1..=total).map(Some));
     }
-    let href = |p: i64| format!("{base}&amp;page={p}");
     // `rel_value`: "prev"/"next", plus "start" for page 1
     let rel = |p: i64| match (p == current - 1, p == current + 1, p == 1) {
         (true, _, true) => " rel=\"prev start\"",
@@ -1648,8 +1647,13 @@ fn will_paginate(base: &str, current: i64, total: i64) -> String {
     } else {
         parts.push("<span class=\"next_page disabled\" aria-label=\"Next Page\">Next &#8594;</span>".into());
     }
+    let style = if bottom_margin {
+        " style=\"margin-bottom: 1em;\""
+    } else {
+        ""
+    };
     format!(
-        "<div role=\"navigation\" aria-label=\"Pagination\" class=\"pagination\" style=\"margin-bottom: 1em;\">{}</div>",
+        "<div role=\"navigation\" aria-label=\"Pagination\" class=\"pagination\"{style}>{}</div>",
         parts.join(" ")
     )
 }

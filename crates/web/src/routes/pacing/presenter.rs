@@ -390,33 +390,14 @@ impl PaceZones {
     }
 }
 
-/// `CoursePace#start_date(with_context: true)` and
-/// `effective_end_date(with_context: true)`: the start as a UTC instant, the
-/// end as the date whose course midnight it is.
-#[allow(clippy::too_many_arguments)]
-pub async fn pace_start_and_end_dates(
+pub(super) async fn enrollment_start(
     pool: &canvas_db::PgPool,
-    pace: &PaceModel,
     course: &CourseRow,
     term: &TermRow,
-    all_paces: &[CoursePaceRow],
-    zones: &PaceZones,
-    now: NaiveDateTime,
-) -> Result<(NaiveDateTime, &'static str, Option<NaiveDate>, &'static str), Fallback> {
-    let range = CourseDateRange::compute(course, term);
-    let student_enrollment: Option<EnrollmentRow> = if let Some(uid) = pace.user_id {
-        db::latest_student_enrollments(pool, course.id, &[uid]).await?.into_iter().next()
-    } else {
-        None
-    };
-    let pace_section: Option<SectionRow> = if let Some(sid) = pace.course_section_id {
-        db::find_section(pool, sid).await?
-    } else {
-        None
-    };
-
+    student_enrollment: Option<&EnrollmentRow>,
+) -> Result<Option<NaiveDateTime>, Fallback> {
     // enrollment_start_date = student_enrollment&.start_at || [effective_start_at, created_at].compact.max
-    let enrollment_start_date: Option<NaiveDateTime> = if let Some(enr) = &student_enrollment {
+    let enrollment_start_date: Option<NaiveDateTime> = if let Some(enr) = student_enrollment {
         if let Some(s) = enr.start_at {
             Some(s)
         } else {
@@ -447,6 +428,39 @@ pub async fn pace_start_and_end_dates(
     } else {
         None
     };
+
+    Ok(enrollment_start_date)
+}
+
+/// `CoursePace#start_date(with_context: true)` and
+/// `effective_end_date(with_context: true)`: the start as a UTC instant, the
+/// end as the date whose course midnight it is.
+#[allow(clippy::too_many_arguments)]
+pub async fn pace_start_and_end_dates(
+    pool: &canvas_db::PgPool,
+    pace: &PaceModel,
+    course: &CourseRow,
+    term: &TermRow,
+    all_paces: &[CoursePaceRow],
+    zones: &PaceZones,
+    now: NaiveDateTime,
+) -> Result<(NaiveDateTime, &'static str, Option<NaiveDate>, &'static str), Fallback> {
+    let range = CourseDateRange::compute(course, term);
+    let student_enrollment: Option<EnrollmentRow> = if let Some(uid) = pace.user_id {
+        db::latest_student_enrollments(pool, course.id, &[uid])
+            .await?
+            .into_iter()
+            .next()
+    } else {
+        None
+    };
+    let pace_section: Option<SectionRow> = if let Some(sid) = pace.course_section_id {
+        db::find_section(pool, sid).await?
+    } else {
+        None
+    };
+
+    let enrollment_start_date = enrollment_start(pool, course, term, student_enrollment.as_ref()).await?;
 
     let raw_start = enrollment_start_date
         .or_else(|| pace_section.as_ref().and_then(|s| s.start_at))

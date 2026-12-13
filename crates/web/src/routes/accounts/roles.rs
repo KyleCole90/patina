@@ -460,6 +460,31 @@ fn format_permission_json(
     Value::Object(m)
 }
 
+/// Account#available_roles, in account then course order. This includes
+/// custom roles inherited from parent accounts.
+pub(crate) async fn available_roles_json(call: &Call, id: i64) -> Result<Vec<Value>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let account = adb::find_account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let chain = adb::account_chain(pool, id).await?;
+    let ids: Vec<_> = chain.into_iter().map(|a| a.id).collect();
+    let mut roles = rdb::custom_roles_in_accounts(pool, &ids, &["active"]).await?;
+    let builtins = rdb::built_in_roles(pool, account.resolved_root_account_id()).await?;
+    roles.extend(
+        builtins
+            .into_iter()
+            .filter(|r| r.name == "AccountAdmin" || r.is_course_role()),
+    );
+    roles.sort_by_key(|role| {
+        let level = if role.is_course_role() && !role.is_built_in() {
+            ids.iter().position(|id| Some(*id) == role.account_id)
+        } else {
+            None
+        };
+        (!role.is_account_role(), role.is_built_in(), level)
+    });
+    render_roles_json(call, &account, &roles, None).await
+}
+
 /// Build `role_json(@context, role, @current_user, session)` for a batch of roles.
 pub(crate) async fn render_roles_json(
     call: &Call,

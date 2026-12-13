@@ -909,6 +909,10 @@ fn html_request(req: &crate::page::Req, headers: &axum::http::HeaderMap) -> bool
 /// extension Rails has no type for); `None` without one, when the Accept
 /// header decides.
 fn request_format(req: &crate::page::Req) -> Option<&'static str> {
+    // The web rubric assessment import routes default to :json.
+    if req.path.ends_with("/rubric/assessments/imports") {
+        return Some("json");
+    }
     let last = req.path.rsplit('/').next()?;
     last.split_once('.').map(|(_, ext)| crate::api::format::mime_symbol(ext))
 }
@@ -1069,7 +1073,22 @@ async fn render_not_found_at(req: &crate::page::Req, headers: &axum::http::Heade
             p
         })
     });
-    render_not_found(req, Some(&shell), headers, NotFound { layout, active_tab: at.tab, ..NotFound::default() }).await
+    // the `js_env` the action set before its `find` raised stays on the page
+    let env = crate::after_write::take_page().map(|p| p.env).unwrap_or_default();
+    render_not_found(req, Some(&shell), headers, NotFound { layout, active_tab: at.tab, env }).await
+}
+
+/// A respond_to block can save before negotiating a format. Use the
+/// action's existing context and never re-dispatch that request.
+pub(crate) async fn not_acceptable_after_write(
+    ctx: crate::ctx::Ctx,
+    parts: &Parts,
+    at: ErrorAt,
+) -> Result<Response, Fallback> {
+    let mut req = crate::page::Req::new(ctx, parts);
+    render_not_acceptable_at(&mut req, &parts.headers, at)
+        .await
+        .map_err(Fallback::after_write)
 }
 
 /// The 406 page in `at`'s context, after the action's `get_context`.
@@ -1512,8 +1531,7 @@ fn authorization_format(parts: &Parts) -> Option<&'static str> {
 /// `set_no_cache_headers`: 403 for a user, else 401 (with `WWW-Authenticate`
 /// on the API).
 pub(crate) fn json_unauthorized(enc: crate::api::Encoding, user: bool, api: bool) -> Response {
-    use axum::http::HeaderValue;
-    let mut res = if user {
+    let res = if user {
         crate::api::ApiError::Unauthorized.render(enc)
     } else {
         let mut res = crate::api::ApiError::Unauthenticated.render(enc);
@@ -1522,6 +1540,11 @@ pub(crate) fn json_unauthorized(enc: crate::api::Encoding, user: bool, api: bool
         }
         res
     };
+    json_unauthorized_headers(res)
+}
+
+pub(crate) fn json_unauthorized_headers(mut res: Response) -> Response {
+    use axum::http::HeaderValue;
     let h = res.headers_mut();
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

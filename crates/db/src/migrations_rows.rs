@@ -402,6 +402,16 @@ pub async fn list_content_migrations(
     Ok((rows, total))
 }
 
+/// ContentMigration.find for the global academic benchmarks controller.
+pub async fn content_migration_by_id(pool: &PgPool, id: i64) -> Result<Option<ContentMigrationRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {CM_COLS} FROM public.content_migrations WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn find_content_migration(
     pool: &PgPool,
     context_type: &str,

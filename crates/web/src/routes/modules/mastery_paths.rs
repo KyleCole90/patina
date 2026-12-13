@@ -26,6 +26,53 @@ struct RuleData {
     sets: Vec<(i64, Map<String, Value>, Vec<(Map<String, Value>, Option<i64>)>)>,
 }
 
+impl RuleData {
+    fn awaiting_choice(&self) -> bool {
+        self.selected_set_id.is_none() && !self.sets.is_empty()
+    }
+
+    async fn still_processing(&self, pool: &canvas_db::PgPool, user: i64) -> Result<Option<bool>, Fallback> {
+        if !self.awaiting_choice() && self.sets.len() == 1 {
+            return Ok(Some(
+                !mdb::cr_assignment_set_action_exists(pool, self.sets[0].0, user).await?,
+            ));
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Placeholder {
+    Locked,
+    Choice(usize),
+    Processing,
+}
+
+/// `CyoeHelper#show_cyoe_placeholder`, keyed by trigger assignment.
+/// The link has a lock description for all viewers, the extra row is student-only.
+pub(super) async fn placeholders(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    user: i64,
+    is_student: bool,
+) -> Result<HashMap<i64, Placeholder>, Fallback> {
+    let mut out = HashMap::new();
+    for rule in rules_data(pool, course_id, user).await? {
+        let Some(id) = rule.trigger_assignment_id else { continue };
+        let state = if rule.locked {
+            Placeholder::Locked
+        } else if is_student && rule.awaiting_choice() {
+            Placeholder::Choice(rule.sets.len())
+        } else if is_student && rule.still_processing(pool, user).await? == Some(true) {
+            Placeholder::Processing
+        } else {
+            continue;
+        };
+        out.entry(id).or_insert(state);
+    }
+    Ok(out)
+}
+
 fn t(v: chrono::NaiveDateTime) -> Value {
     canvas_serializers::time(Some(v))
 }
@@ -252,11 +299,10 @@ pub(crate) async fn sequence_mastery_paths(
         }
         let mut m = Map::new();
         m.insert("locked".into(), rd.locked.into());
-        let n_sets = sets.len();
         m.insert("assignment_sets".into(), Value::Array(sets));
         m.insert("selected_set_id".into(), rd.selected_set_id.map_or(Value::Null, Into::into));
         if is_student {
-            let awaiting = rd.selected_set_id.is_none() && n_sets > 0;
+            let awaiting = rd.awaiting_choice();
             let disabled = match tabs_disabled {
                 Some(d) => d,
                 None => {
@@ -270,10 +316,8 @@ pub(crate) async fn sequence_mastery_paths(
             m.insert("modules_url".into(), format!("/courses/{course_id}/modules").into());
             m.insert("choose_url".into(), format!("/courses/{course_id}/modules/items/{tid}/choose").into());
             m.insert("modules_tab_disabled".into(), disabled.into());
-            if !awaiting && n_sets == 1 {
-                let set_id = rd.sets[0].0;
-                let acted = mdb::cr_assignment_set_action_exists(pool, set_id, user).await?;
-                m.insert("still_processing".into(), (!acted).into());
+            if let Some(processing) = rd.still_processing(pool, user).await? {
+                m.insert("still_processing".into(), processing.into());
             }
         }
         out.insert(*tid, Value::Object(m));
@@ -444,4 +488,213 @@ async fn assignment_jsons(
         })
         .await?;
     Ok(out?)
+}
+
+/// ConditionalRelease::OverrideHandler.handle_assignment_set_selection.
+/// Validate the trigger and score before changing any previous selection.
+pub(super) async fn select(
+    call: &Call,
+    course: &mdb::CourseRow,
+    module_id: i64,
+    trigger: i64,
+    student: i64,
+    viewer: i64,
+    choice: i64,
+) -> super::Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let rules = mdb::conditional_release_rules_for_course(pool, course.id, Some(trigger)).await?;
+    let rule_ids: Vec<_> = rules.iter().map(|r| r.id).collect();
+    let ranges = mdb::scoring_ranges_for_rules(pool, &rule_ids).await?;
+    let scores = mdb::cr_graded_posted_scores(pool, student, &[trigger]).await?;
+    let points = mdb::cr_course_assignments(pool, course.id, &[trigger])
+        .await?
+        .first()
+        .and_then(|r| r.1);
+    let Some(relative) = cr_percent_from_points(scores.get(&trigger).copied().flatten(), points) else {
+        return Ok(call.error(crate::api::ApiError::NotFound));
+    };
+    let sets = mdb::assignment_sets_for_ranges(pool, &cr_matching_range_ids(&ranges, relative)).await?;
+    let Some(chosen) = sets.iter().find(|s| s.id == choice) else {
+        return Ok(call.error(crate::api::ApiError::NotFound));
+    };
+    let siblings: Vec<_> = sets
+        .iter()
+        .filter(|s| s.scoring_range_id == chosen.scoring_range_id && s.id != choice)
+        .map(|s| s.id)
+        .collect();
+    let previous: Vec<_> = mdb::cr_current_assignment_sets_for_students(pool, &[student], &siblings)
+        .await?
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    let selected: Vec<_> = mdb::assignment_set_assocs_for_sets(pool, &[choice])
+        .await?
+        .into_iter()
+        .filter_map(|row| row.assignment_id)
+        .collect();
+    let removed = mdb::assignment_set_assocs_for_sets(pool, &previous).await?;
+    let mut affected = selected.clone();
+    affected.extend(removed.into_iter().filter_map(|row| row.assignment_id));
+    let states = mdb::cr_course_assignments(pool, course.id, &affected).await?;
+    let live: Vec<_> = states
+        .iter()
+        .filter(|(_, _, ws)| ws != "deleted")
+        .map(|r| r.0)
+        .collect();
+    let published: Vec<_> = selected
+        .iter()
+        .copied()
+        .filter(|&id| states.iter().any(|r| r.0 == id && r.2 == "published"))
+        .collect();
+    let tags = mdb::cr_affected_tags(pool, course.id, &live).await?;
+    let dates = crate::routes::pacing::mastery_path_dates(call, course.id, student).await?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let now = call.ctx.clock.now_naive();
+
+    // No errors from here can retry the request in Rails.
+    for &aid in live.iter().filter(|id| !selected.contains(id)) {
+        remove_student(call, course, aid, student)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    for &aid in live.iter().filter(|id| selected.contains(id)) {
+        assign_student(call, course, aid, student, dates.as_ref(), &zone)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    if !live.is_empty() {
+        mdb::recompute_slm_for_users(pool, course.id, course.root_account_id, &live, &[student], now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    let mut modules = Vec::new();
+    for &(_, mid, _) in &tags {
+        if !modules.contains(&mid) {
+            modules.push(mid);
+        }
+    }
+    let scope = canvas_policy::enrollment_facts::GroupScope {
+        users: vec![canvas_policy::ids::UserId(student)],
+        courses: vec![canvas_policy::ids::CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = super::ModPerm::load(call, scope, None, &modules, &[])
+        .await
+        .map_err(Fallback::after_write)?;
+    for cm in mdb::context_modules_by_ids(pool, &modules)
+        .await
+        .map_err(Fallback::after_write)?
+    {
+        if let Some(prog) = super::progression::find_or_create_progression(pool, &mut perm, course, &cm, student)
+            .await
+            .map_err(Fallback::after_write)?
+        {
+            mdb::cr_mark_outdated(pool, prog.id)
+                .await
+                .map_err(Fallback::after_write)?;
+            let prog = mdb::find_progression(pool, cm.id, student)
+                .await
+                .map_err(Fallback::after_write)?
+                .ok_or(Fallback::AFTER_WRITE)?;
+            super::progression::evaluate_existing(pool, &mut perm, course, &cm, prog, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+    }
+    mdb::cr_record_selection(pool, student, choice, &previous, now).await.map_err(Fallback::after_write)?;
+    let ids: Vec<_> = published.iter().flat_map(|aid| tags.iter()
+        .filter(move |(a, m, _)| a == aid && *m == module_id).map(|r| r.2)).collect();
+    let items = super::api_items_writes::render_module_items_json(call, course, module_id, &ids, Some(student), now).await.map_err(Fallback::after_write)?;
+    let by_id = assignment_jsons(call, course.id, viewer, &published).await.map_err(Fallback::after_write)?;
+    let assignments: Vec<_> = published.iter().filter_map(|id| by_id.get(id)).collect();
+    Ok::<_, Fallback>(call.json(json!({
+        "meta": {"primaryCollection": "assignments"}, "items": items, "assignments": assignments,
+    })))
+}
+
+async fn remove_student(call: &Call, course: &mdb::CourseRow, aid: i64, student: i64) -> Result<(), Fallback> {
+    use canvas_db::{assignments_store as store, checkpoint_writes as cp};
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    for row in store::direct_active_overrides_for_assignment(pool, aid).await? {
+        if row.set_type.as_deref() != Some("ADHOC") {
+            continue;
+        }
+        let mut users = cp::override_student_ids(pool, row.id).await?;
+        if !users.contains(&student) {
+            continue;
+        }
+        users.retain(|id| *id != student);
+        if users.is_empty() {
+            crate::routes::assignments::checkpoints::destroy_override(pool, row.id, None, now).await?;
+        } else {
+            store::replace_override_students(pool, aid, row.id, &users, course.root_account_id, now).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn assign_student(
+    call: &Call,
+    course: &mdb::CourseRow,
+    aid: i64,
+    student: i64,
+    dates: Option<&HashMap<i64, chrono::NaiveDateTime>>,
+    zone: &crate::routes::calendar::tz::CalTz,
+) -> Result<(), Fallback> {
+    use canvas_db::{assignment_versions as av, assignments_store as store, checkpoint_writes as cp};
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let overrides = store::direct_active_overrides_for_assignment(pool, aid).await?;
+    let due_at = match dates {
+        Some(dates) => dates.get(&aid).copied(),
+        None => overrides
+            .iter()
+            .filter(|o| o.set_type.as_deref() == Some("Noop"))
+            .filter_map(|o| o.due_at)
+            .next_back(),
+    };
+    // Manual due date edits are preserved outside course pacing.
+    let mut first = None;
+    for row in overrides.iter().filter(|o| o.set_type.as_deref() == Some("ADHOC")) {
+        if dates.is_some() && row.due_at != due_at {
+            continue;
+        }
+        if cp::override_student_ids(pool, row.id).await?.contains(&student) {
+            return Ok(());
+        }
+        first.get_or_insert(row.id);
+    }
+    if let Some(id) = first {
+        cp::insert_override_students(pool, aid, id, &[student], course.root_account_id, now).await?;
+        return Ok(());
+    }
+    let (all_day, all_day_date) = crate::routes::assignments::all_day_interpretation(due_at, None, false, None);
+    let quiz = store::find_quiz_for_assignment(pool, aid).await?;
+    let row = store::create_assignment_override(
+        pool,
+        &store::OverrideWrite {
+            assignment_id: aid,
+            assignment_version: av::max_version_number(pool, "Assignment", aid).await?,
+            quiz_id: quiz.map(|q| q.0),
+            quiz_version: None,
+            root_account_id: Some(course.root_account_id),
+            set_type: "ADHOC",
+            set_id: None,
+            title: "No Title",
+            due_at_overridden: due_at.is_some(),
+            due_at,
+            all_day: Some(all_day),
+            all_day_date,
+            unlock_at_overridden: false,
+            unlock_at: None,
+            lock_at_overridden: false,
+            lock_at: None,
+            unassign_item: false,
+            student_ids: Some(&[student]),
+            now,
+        },
+    )
+    .await?;
+    crate::routes::assignments::version_override(pool, row.id, None, zone, &[], now).await
 }

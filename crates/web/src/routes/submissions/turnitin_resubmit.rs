@@ -27,11 +27,7 @@ const TURNITINABLE_MIME_TYPES: &[&str] = &[
     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Service {
-    VeriCite,
-    Turnitin,
-}
+use tdb::Service;
 
 fn sym(s: &str) -> R {
     R::Symbol(s.to_string())
@@ -61,24 +57,6 @@ fn ruby_as_json(v: &R) -> R {
         ),
         other => other.clone(),
     }
-}
-
-/// `account.turnitin_settings` up the chain: set where an account has an id and a
-/// secret and `enable_turnitin`; an account with both but not enabled stops the walk.
-pub(super) async fn turnitin_settings(pool: &canvas_db::PgPool, mut account_id: i64) -> Result<bool, Fallback> {
-    let mut visited = std::collections::HashSet::new();
-    while visited.insert(account_id) {
-        let Some(a) = tdb::account(pool, account_id).await? else { return Ok(false) };
-        if a.turnitin_account_id.as_deref().is_some_and(|i| !i.trim().is_empty()) && a.has_secret {
-            let settings = canvas_policy::facts::Settings::parse(a.settings.as_deref());
-            return Ok(settings.get("enable_turnitin").is_some_and(|v| v.as_bool() != Some(false) && !v.is_null()));
-        }
-        match a.parent_account_id {
-            Some(p) => account_id = p,
-            None => return Ok(false),
-        }
-    }
-    Ok(false)
 }
 
 /// `Lti::ToolFinder.from_assignment(assignment)`.
@@ -124,14 +102,7 @@ pub(super) async fn resubmit(
     let pool = call.ctx.app.db.default_pool();
     let sub = tdb::submission(pool, submission_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let submission_type = sub.submission_type.as_deref().unwrap_or("");
-    let vericite_plugin = tdb::vericite_enabled(pool).await?;
-    let service = if vericite_plugin {
-        Some(Service::VeriCite)
-    } else if turnitin_settings(pool, account_id).await? {
-        Some(Service::Turnitin)
-    } else {
-        None
-    };
+    let service = tdb::service(pool, account_id).await?;
     let vericite_enabled = if service == Some(Service::VeriCite) {
         tdb::assignment_vericite_enabled(pool, assignment_id).await?
     } else {
@@ -292,7 +263,7 @@ pub(super) async fn resubmit(
     Ok(())
 }
 
-async fn enqueue_plagiarism_job(
+pub(crate) async fn enqueue_plagiarism_job(
     pool: &canvas_db::PgPool,
     service: Service,
     submission_id: i64,

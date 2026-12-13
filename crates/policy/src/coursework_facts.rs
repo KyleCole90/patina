@@ -51,6 +51,8 @@ pub struct CourseworkFacts {
     pub assignment_modules: HashMap<i64, Vec<i64>>,
     /// `discussion_topic_id` -> non-deleted `context_module_id`s.
     pub topic_modules: HashMap<i64, Vec<i64>>,
+    /// Module membership for the quiz or ungraded page whose availability is being checked.
+    pub item_modules: HashMap<AvailabilityItem, Vec<i64>>,
     /// `assignment_id` -> `discussion_topic_id` for active discussion topics linked to assignments.
     pub topic_by_assignment: HashMap<i64, i64>,
     /// Active submission rows indexed by `(assignment_id, user_id)` for fast lookup.
@@ -273,6 +275,8 @@ pub struct AssignmentOverride {
     pub id: i64,
     pub assignment_id: Option<i64>,
     pub discussion_topic_id: Option<i64>,
+    pub quiz_id: Option<i64>,
+    pub wiki_page_id: Option<i64>,
     pub context_module_id: Option<i64>,
     pub set_type: String,
     pub set_id: Option<i64>,
@@ -421,6 +425,8 @@ struct OverrideRow {
     id: i64,
     assignment_id: Option<i64>,
     discussion_topic_id: Option<i64>,
+    quiz_id: Option<i64>,
+    wiki_page_id: Option<i64>,
     context_module_id: Option<i64>,
     set_type: Option<String>,
     set_id: Option<i64>,
@@ -454,6 +460,28 @@ pub async fn load(
     pool: &PgPool,
     facts: &mut Facts,
     scope: &CourseworkScope,
+) -> Result<(), sqlx::Error> {
+    load_with_item(pool, facts, scope, None).await
+}
+
+/// Quizzes and ungraded pages have their own override foreign keys.
+/// Graded pages use their assignment for lock checks.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum AvailabilityItem {
+    Quiz(i64),
+    WikiPage(i64),
+}
+
+/// Load the same overrides, memberships and section visibility used for assignments.
+pub async fn load_availability(pool: &PgPool, facts: &mut Facts, item: AvailabilityItem) -> Result<(), sqlx::Error> {
+    load_with_item(pool, facts, &CourseworkScope::default(), Some(item)).await
+}
+
+async fn load_with_item(
+    pool: &PgPool,
+    facts: &mut Facts,
+    scope: &CourseworkScope,
+    item: Option<AvailabilityItem>,
 ) -> Result<(), sqlx::Error> {
     let cw = &mut facts.coursework;
 
@@ -774,21 +802,50 @@ pub async fn load(
         }
     }
 
+    let (mut quiz_id, mut page_id) = (None, None);
+    if let Some(item) = item {
+        let (kind, id) = match item {
+            AvailabilityItem::Quiz(id) => {
+                quiz_id = Some(id);
+                ("Quizzes::Quiz", id)
+            }
+            AvailabilityItem::WikiPage(id) => {
+                page_id = Some(id);
+                ("WikiPage", id)
+            }
+        };
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT t.context_module_id FROM public.content_tags t
+             JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+             WHERE t.content_type = $1 AND t.content_id = $2
+               AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'",
+        )
+        .bind(kind)
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+        module_ids.extend(ids.iter().copied());
+        cw.item_modules.insert(item, ids);
+    }
+
     // 9. Active AssignmentOverrides & AssignmentOverrideStudents
     let mod_vec: Vec<i64> = module_ids.into_iter().collect();
-    if !a_vec.is_empty() || !dt_vec.is_empty() || !mod_vec.is_empty() {
+    if item.is_some() || !a_vec.is_empty() || !dt_vec.is_empty() || !mod_vec.is_empty() {
         let ov_rows: Vec<OverrideRow> = sqlx::query_as(
-            "SELECT id, assignment_id, discussion_topic_id, context_module_id, set_type, set_id,
+            "SELECT id, assignment_id, discussion_topic_id, quiz_id, wiki_page_id, context_module_id, set_type, set_id,
                     due_at_overridden, due_at, unlock_at_overridden, unlock_at,
                     lock_at_overridden, lock_at, unassign_item
              FROM public.assignment_overrides
              WHERE workflow_state = 'active'
-               AND (assignment_id = ANY($1) OR discussion_topic_id = ANY($2) OR context_module_id = ANY($3))
+               AND (assignment_id = ANY($1) OR discussion_topic_id = ANY($2) OR context_module_id = ANY($3)
+                    OR quiz_id = $4 OR wiki_page_id = $5)
              ORDER BY id",
         )
         .bind(&a_vec)
         .bind(&dt_vec)
         .bind(&mod_vec)
+        .bind(quiz_id)
+        .bind(page_id)
         .fetch_all(pool)
         .await?;
         let ov_ids: Vec<i64> = ov_rows.iter().map(|r| r.id).collect();
@@ -797,6 +854,8 @@ pub async fn load(
                 id: r.id,
                 assignment_id: r.assignment_id,
                 discussion_topic_id: r.discussion_topic_id,
+                quiz_id: r.quiz_id,
+                wiki_page_id: r.wiki_page_id,
                 context_module_id: r.context_module_id,
                 set_type: r.set_type.unwrap_or_default(),
                 set_id: r.set_id,
@@ -1580,6 +1639,29 @@ impl<'a> Policy<'a> {
         .any(|r| self.grants(course, Some(user), r))
     }
 
+    /// Availability part of `AssignmentOverrideApplicator.assignment_overridden_for`.
+    pub fn item_availability(
+        &self,
+        item: AvailabilityItem,
+        course: CourseId,
+        user: UserId,
+        unlock_at: Option<NaiveDateTime>,
+        lock_at: Option<NaiveDateTime>,
+        only_visible_to_overrides: bool,
+    ) -> (Option<NaiveDateTime>, Option<NaiveDateTime>) {
+        let (unlock, lock, _) = self.overridden_dates(
+            OverrideTarget::Item(item),
+            self.course(course),
+            Some(user),
+            unlock_at,
+            lock_at,
+            None,
+            only_visible_to_overrides,
+            None,
+        );
+        (unlock, lock)
+    }
+
     /// Computes overridden `(unlock_at, lock_at, due_at)` for an assignment or discussion topic
     /// following `AssignmentOverrideApplicator.assignment_overridden_for`.
     pub(crate) fn overridden_dates(
@@ -1774,23 +1856,19 @@ impl<'a> Policy<'a> {
             .collect()
     }
 
+    fn override_modules(&self, target: OverrideTarget) -> &[i64] {
+        let cw = &self.facts.coursework;
+        match target {
+            OverrideTarget::Assignment(id) => cw.assignment_modules.get(&id),
+            OverrideTarget::DiscussionTopic(id) => cw.topic_modules.get(&id),
+            OverrideTarget::Item(item) => cw.item_modules.get(&item),
+        }
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    }
+
     pub(crate) fn all_active_overrides_for(&self, target: OverrideTarget) -> Vec<&'a AssignmentOverride> {
-        let mod_ids: &[i64] = match target {
-            OverrideTarget::Assignment(id) => self
-                .facts
-                .coursework
-                .assignment_modules
-                .get(&id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
-            OverrideTarget::DiscussionTopic(id) => self
-                .facts
-                .coursework
-                .topic_modules
-                .get(&id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
-        };
+        let mod_ids = self.override_modules(target);
         self.facts
             .coursework
             .overrides
@@ -1799,6 +1877,8 @@ impl<'a> Policy<'a> {
                 let direct = match target {
                     OverrideTarget::Assignment(id) => o.assignment_id == Some(id),
                     OverrideTarget::DiscussionTopic(id) => o.discussion_topic_id == Some(id),
+                    OverrideTarget::Item(AvailabilityItem::Quiz(id)) => o.quiz_id == Some(id),
+                    OverrideTarget::Item(AvailabilityItem::WikiPage(id)) => o.wiki_page_id == Some(id),
                 };
                 direct || o.context_module_id.is_some_and(|m| mod_ids.contains(&m))
             })
@@ -1860,26 +1940,13 @@ impl<'a> Policy<'a> {
                     && match target {
                         OverrideTarget::Assignment(id) => aos.assignment_id == Some(id),
                         OverrideTarget::DiscussionTopic(id) => aos.discussion_topic_id == Some(id),
+                        OverrideTarget::Item(_) => aos.context_module_id.is_none()
+                            && all_ovs.iter().any(|o| o.id == aos.assignment_override_id),
                     }
             })
             .and_then(|aos| all_ovs.iter().copied().find(|o| o.id == aos.assignment_override_id));
         let adhoc = direct_adhoc.or_else(|| {
-            let mod_ids: &[i64] = match target {
-                OverrideTarget::Assignment(id) => self
-                    .facts
-                    .coursework
-                    .assignment_modules
-                    .get(&id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-                OverrideTarget::DiscussionTopic(id) => self
-                    .facts
-                    .coursework
-                    .topic_modules
-                    .get(&id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-            };
+            let mod_ids = self.override_modules(target);
             self.facts
                 .coursework
                 .override_students
@@ -2038,4 +2105,5 @@ impl<'a> Policy<'a> {
 pub(crate) enum OverrideTarget {
     Assignment(i64),
     DiscussionTopic(i64),
+    Item(AvailabilityItem),
 }

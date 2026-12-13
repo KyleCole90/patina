@@ -132,22 +132,6 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
     let mastery_scales_on = perm
         .account_feature_enabled(root_id, "account_level_mastery_scales")
         .await?;
-    // In test mode `delay_if_production` runs `update_associated_rubrics` inline;
-    // only fall back if there actually are aligned rubrics in scope.
-    if mastery_scales_on
-        && call.ctx.app.test_mode
-        && db::has_aligned_rubrics_for_proficiency(pool, ct, cid).await?
-    {
-        return Err(Fallback("outcome_proficiency propagate_changes_to_rubrics"));
-    }
-    if matches!(ctx, ContextObj::Course(_))
-        && perm
-            .site_admin_feature_enabled("outcomes_rollup_propagation")
-            .await?
-    {
-        return Err(Fallback("outcome_proficiency rollup_calculation callback"));
-    }
-
     let raw_ratings = match call.params.value("ratings") {
         Some(Param::List(items)) => items,
         None | Some(Param::Null) => {
@@ -270,12 +254,43 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
         return Ok(unprocessable(&call, errors));
     }
 
+    let previous = match db::find_outcome_proficiency(pool, ct, cid, false).await? {
+        Some(prof) => db::proficiency_ratings(pool, prof.id).await?,
+        None => vec![],
+    };
+    // Rating after_commit runs on update only. Newly inserted and removed
+    // ratings affect the scale but do not enqueue student recalculation.
+    let score_changed = previous
+        .iter()
+        .zip(&inputs)
+        .any(|(a, b)| a.points != b.points || a.mastery != b.mastery);
+    let changed = score_changed
+        || previous.len() != inputs.len()
+        || previous
+            .iter()
+            .zip(&inputs)
+            .any(|(a, b)| a.description != b.description || a.color != b.color);
+    let rollup = score_changed
+        && matches!(ctx, ContextObj::Course(_))
+        && perm.site_admin_feature_enabled("outcomes_rollup_propagation").await?;
+    if !changed {
+        return Ok(call.json(ratings_json(&previous)));
+    }
     let now = call.ctx.clock.now_naive();
     let (prof, final_ratings) =
         writes::upsert_outcome_proficiency(pool, ct, cid, root_id, &inputs, now).await?;
 
-    if mastery_scales_on && !call.ctx.app.test_mode {
-        let default_shard = canvas_db::default_shard_id(pool).await?;
+    if rollup {
+        super::callbacks::enqueue_course_rollups(pool, cid, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    if mastery_scales_on && call.ctx.app.test_mode {
+        super::callbacks::update_mastery_scales(&call, &perm, (ct, cid), now)
+            .await
+            .map_err(Fallback::after_write)?;
+    } else if mastery_scales_on {
+        let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
         let prof_gid = default_shard * 10_000_000_000_000 + prof.id;
         let shard_id = shard_id_from_default(default_shard);
         let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
@@ -288,7 +303,7 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
             shard_id,
             ..RubyOptions::default()
         };
-        let mut conn = pool.acquire().await?;
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
         enqueue_ruby_job(&mut conn, &job, &opts, now)
             .await
             .map_err(Fallback::after_write)?;

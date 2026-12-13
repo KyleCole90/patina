@@ -8,7 +8,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -33,9 +32,8 @@ use super::common::{
     unauthorized,
 };
 use super::lmgb::load_lmgb_settings;
-use crate::api::{self, ApiError, Call, Encoding, Fallback, Page, Params};
-use crate::ctx::{Ctx, CtxError};
-use crate::{AppState, proxy};
+use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::AppState;
 
 // ---- Route entrypoints ----
 
@@ -64,26 +62,7 @@ pub async fn rollups_html_route(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    let accept = req
-        .headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let wants_csv = accept.contains("text/csv") || req.uri().path().ends_with(".csv");
-    api::serve(app, req, move |call| async move {
-        if !matches!(
-            call.ctx.login.as_ref().map(|l| &l.source),
-            Some(crate::Source::Session)
-        ) {
-            return Err(Fallback("web outcome_rollups non-session auth"));
-        }
-        if wants_csv || call.params.get("format") == Some("csv") {
-            return rollups_csv(call, course_id).await;
-        }
-        rollups(call, course_id).await
-    })
-    .await
+    web_rollups(app, course_id, req, false).await
 }
 
 pub async fn rollups_csv_route(
@@ -91,14 +70,115 @@ pub async fn rollups_csv_route(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
+    web_rollups(app, course_id, req, true).await
+}
+
+/// RequestError renders shared/errors/403_message in the course layout.
+async fn rejected_rollups(
+    mut req: crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    id: i64,
+    csv: bool,
+    message: &str,
+) -> Result<Response, Fallback> {
+    use crate::page::{self, CourseShell, LoadOpts, Page, Shell, nav::esc};
+    req.html_format = !csv;
+    let shell = Shell::load(&req).await?;
+    let opts = LoadOpts {
+        defer_badge: csv,
+        ..LoadOpts::default()
+    };
+    let course = CourseShell::load_opts(&req, &shell, id, &[], opts).await?;
+    let locale = shell.locale.as_str();
+    let title = crate::i18n::t_inferred(locale, "Access Denied", &[]);
+    let explanation = crate::i18n::t_inferred(locale, "You don't have permission to access this resource.", &[]);
+    let error = crate::i18n::t(locale, "shared.errors.403_message.error", "Error:", &[]);
+    let content = format!(
+        r#"<div class="ic-Error-page">
+  <img class="ic-Error-img" role="presentation" alt="" aria-hidden="true" src="/images/401_permissions.svg">
+  <h1>{}</h1>
+  <p>{}</p>
+    <p>{} {}</p>
+</div>"#,
+        esc(&title),
+        esc(&explanation),
+        esc(&error),
+        esc(message)
+    );
+    let nf = page::error_pages::NotFound {
+        layout: Some(Box::new(move |_| course.page(Page {
+            title: Some(title),
+            body_classes: vec!["full-width"],
+            context_in_env: true,
+            content,
+            ..Page::default()
+        }))),
+        ..Default::default()
+    };
+    page::error_pages::render_unreported(&mut req, Some(&shell), headers, nf, StatusCode::FORBIDDEN).await
+}
+
+async fn web_rollups(app: AppState, course_id: String, req: Request, csv: bool) -> Response {
+    use crate::page::error_pages::{self, ErrorAt};
+    use crate::routes::auth::login_redirect::cache_buster;
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts.clone(), body);
     api::serve(app, req, move |call| async move {
-        if !matches!(
-            call.ctx.login.as_ref().map(|l| &l.source),
-            Some(crate::Source::Session)
-        ) {
-            return Err(Fallback("web outcome_rollups non-session auth"));
+        let accept = parts
+            .headers
+            .get(header::ACCEPT)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("");
+        let csv = csv
+            || accept.contains("text/csv")
+            || parts.uri.path().ends_with(".csv")
+            || call.params.get("format") == Some("csv");
+        let json = wants_json || call.params.get("format") == Some("json");
+        if !matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::Source::Session)) {
+            if csv {
+                return Ok((StatusCode::UNAUTHORIZED, "Unauthenticated").into_response());
+            }
+            return Err(Fallback::LOGIN_REQUIRED);
         }
-        rollups_csv(call, course_id).await
+        // require_outcome_context and the user filters run before respond_to.
+        let action = if csv || json {
+            ResultsAction::Rollups
+        } else {
+            ResultsAction::Unsupported
+        };
+        let setup = match setup_outcome_results(&call, &course_id, None, action).await? {
+            Ok(setup) => setup,
+            Err(res) if res.status() == StatusCode::FORBIDDEN && !json => {
+                let Some(id) = crate::api::find::course_id_in(&call.ctx, &course_id).await? else {
+                    return Ok(res);
+                };
+                let req = crate::page::Req::from_parts(call.ctx, &parts);
+                if let Some(rejection) = res.extensions().get::<super::common::Rejection>() {
+                    return rejected_rollups(req, &parts.headers, id, csv, &rejection.0).await;
+                }
+                let mut page =
+                    error_pages::render_unauthorized(req, &parts.headers, ErrorAt::new("Course", id, None)).await?;
+                *page.status_mut() = StatusCode::FORBIDDEN;
+                return Ok(page);
+            }
+            Err(res) => return Ok(res),
+        };
+        let res = if csv {
+            csv_response(call, setup).await?
+        } else if json {
+            rollups_response(call, setup).await?
+        } else {
+            return error_pages::not_acceptable_after_write(
+                call.ctx,
+                &parts,
+                ErrorAt::new("Course", setup.course.id, None),
+            )
+            .await
+            .map_err(Fallback::after_write);
+        };
+        Ok(cache_buster(xhr, res))
     })
     .await
 }
@@ -141,38 +221,10 @@ pub async fn outcome_order(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, 1 << 20).await else {
-        return proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
-    };
-    let ctx = match Ctx::build(&app, &parts).await {
-        Ok(c) => c,
-        Err(CtxError::Unsupported(w)) => {
-            return proxy::forward_parts(&app, parts, Body::from(bytes), w).await;
-        }
-        Err(e) => return e.into_response(),
-    };
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
-        return proxy::forward_parts(&app, parts, Body::from(bytes), "check_pending_otp").await;
-    }
-    let params = Params::from_query(parts.uri.query().unwrap_or(""));
-    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    let submitted = [params.get("authenticity_token"), h("x-csrf-token")];
-    if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-        return proxy::forward_parts(&app, parts, Body::from(bytes), "CSRF token").await;
-    }
-    let scheme = h("x-forwarded-proto").unwrap_or("http");
-    let host = h("host").unwrap_or("localhost");
-    let call = Call {
-        enc: Encoding::from_headers(&parts.headers),
-        origin: format!("{scheme}://{host}"),
-        ctx,
-        params,
-    };
-    match outcome_order_action(call, course_id, &bytes).await {
-        Ok(res) => res,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
-    }
+    api::serve_body(app, req, 1 << 20, None, move |call, body, _| async move {
+        outcome_order_action(call, course_id, &body).await
+    })
+    .await
 }
 
 // ---- Shared controller state & before_actions ----
@@ -328,11 +380,19 @@ fn validate_include_params(call: &Call) -> Option<Response> {
     None
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ResultsAction {
+    Rollups,
+    Distribution,
+    Results,
+    Unsupported,
+}
+
 async fn setup_outcome_results(
     call: &Call,
     raw_course_id: &str,
     route_outcome_id: Option<&str>,
-    is_rollups: bool,
+    action: ResultsAction,
 ) -> Result<Result<Setup, Response>, Fallback> {
     let ctx = match load_context(call, ScopeKind::Course, Some(raw_course_id)).await? {
         Ok(c) => c,
@@ -441,7 +501,7 @@ async fn setup_outcome_results(
         }
     }
 
-    if is_rollups {
+    if matches!(action, ResultsAction::Rollups | ResultsAction::Unsupported) {
         if let Some(res) = validate_rollups_params(call) {
             return Ok(Err(res));
         }
@@ -624,7 +684,7 @@ async fn setup_outcome_results(
         }
     }
 
-    // Apply sort_by on users (student_sis_id / student_integration_id / student_login_id fall back)
+    // OutcomeResultsController#apply_sort_order
     if let Some(sb) = call.params.get("sort_by") {
         let desc = call.params.get("sort_order") == Some("desc");
         match sb {
@@ -647,7 +707,17 @@ async fn setup_outcome_results(
                 }
             }
             "student_sis_id" | "student_integration_id" | "student_login_id" => {
-                return Err(Fallback("outcome_results sort_by pseudonym column"));
+                let ids: Vec<_> = users.iter().map(|u| u.id).collect();
+                let ordered = canvas_db::graphql_people::users_in_pseudonym_order(
+                    pool,
+                    &ids,
+                    course.root_account_id,
+                    sb.trim_start_matches("student_"),
+                    desc,
+                )
+                .await?;
+                let positions: HashMap<_, _> = ordered.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
+                users.sort_by_key(|u| positions.get(&u.id).copied().unwrap_or(usize::MAX));
             }
             _ => {}
         }
@@ -665,8 +735,15 @@ async fn setup_outcome_results(
             )
             .await?;
 
-    let scale_opts = if mastery_scales_enabled {
-        let m = resolved_outcome_calculation_method(call, &perm, &ctx).await?;
+    // Resolving an inherited scale can persist defaults on the root account.
+    let needs_method = action == ResultsAction::Rollups
+        || (action == ResultsAction::Results && call.params.array("include").iter().any(|i| i == "outcomes"));
+    let scale_opts = if mastery_scales_enabled && (needs_method || action == ResultsAction::Distribution) {
+        let m = if needs_method {
+            resolved_outcome_calculation_method(call, &perm, &ctx).await?
+        } else {
+            None
+        };
         let prof = resolved_outcome_proficiency(call, &perm, &ctx).await?;
         Some(MasteryScaleOpts {
             calculation_method: m.as_ref().map(|x| x.calculation_method.clone()),
@@ -1627,121 +1704,140 @@ async fn outcome_assignment_asset_strings(
     Ok(out)
 }
 
+fn rubric_url(call: &Call, r: &db::RubricRow) -> Result<String, Fallback> {
+    let Some(cid) = r.context_id else {
+        return Ok(format!("{}/rubrics/{}", call.origin, r.id));
+    };
+    let path = match r.context_type.as_deref() {
+        Some("Course") => "courses",
+        Some("Account") => "accounts",
+        Some("User") => "users",
+        Some(other) => return Err(no_alignment_route(other, "rubric")),
+        None => return Ok(format!("{}/rubrics/{}", call.origin, r.id)),
+    };
+    Ok(format!("{}/{path}/{cid}/rubrics/{}", call.origin, r.id))
+}
+
+fn no_alignment_route(context: &str, model: &str) -> Fallback {
+    Fallback::raised(
+        "NoMethodError",
+        format!(
+            "undefined method '{}_{model}_url' for an instance of OutcomeResultsController",
+            context.to_ascii_lowercase(),
+        ),
+    )
+}
+
 async fn serialize_content_tag_alignments(
     call: &Call,
     pool: &canvas_db::PgPool,
     tags: &[ContentTagRow],
 ) -> Result<Vec<Value>, Fallback> {
-    let mut assign_ids = Vec::new();
-    let mut quiz_ids = Vec::new();
-    let mut bank_ids = Vec::new();
-    let mut la_ids = Vec::new();
-    let mut rubric_ids = Vec::new();
-    let mut order: Vec<(String, i64)> = Vec::new();
-    let mut seen: HashSet<(String, i64)> = HashSet::new();
+    let assets = tags
+        .iter()
+        .map(|t| {
+            t.content_type
+                .clone()
+                .zip(t.content_id)
+                .ok_or_else(|| Fallback::nil_method("asset_string"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    serialize_alignment_assets(call, pool, assets, false).await
+}
 
-    for t in tags {
-        let (Some(ct), Some(cid)) = (t.content_type.as_deref(), t.content_id) else {
-            continue;
-        };
-        if !seen.insert((ct.to_string(), cid)) {
-            continue;
+// Both include paths use outcome_alignment_html_url. Assignments compact
+// missing objects and add submission_types. Alignments call asset_string
+// even when a dangling tag resolved to nil.
+async fn serialize_alignment_assets(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    mut assets: Vec<(String, i64)>,
+    assignments: bool,
+) -> Result<Vec<Value>, Fallback> {
+    let mut seen = HashSet::new();
+    assets.retain(|key| seen.insert(key.clone()));
+    let ids = |kind: &str| assets.iter().filter_map(|(ty, id)| (ty == kind).then_some(*id)).collect::<Vec<_>>();
+    let mut rows = HashMap::new();
+    let mut insert = |kind: &str, id: i64, title: Option<String>, url: String, types: Option<String>| {
+        let mut item = json!({ "id": asset_string(kind, id), "name": title, "html_url": url });
+        if assignments {
+            item["submission_types"] = json!(types.as_deref().unwrap_or("magic_marker"));
         }
-        order.push((ct.to_string(), cid));
-        match ct {
-            "Assignment" => assign_ids.push(cid),
-            "Quizzes::Quiz" => quiz_ids.push(cid),
-            "AssessmentQuestionBank" => bank_ids.push(cid),
-            "LiveAssessments::Assessment" => la_ids.push(cid),
-            "Rubric" => rubric_ids.push(cid),
-            _ => return Err(Fallback("unsupported alignment content_type")),
-        }
+        rows.insert((kind.to_owned(), id), item);
+    };
+    let base = &call.origin;
+    for a in db::assignments_by_ids(pool, &ids("Assignment")).await? {
+        insert(
+            "Assignment",
+            a.id,
+            a.title,
+            format!("{base}/courses/{}/assignments/{}", a.context_id, a.id),
+            a.submission_types,
+        );
     }
-
-    let assigns: HashMap<i64, _> = db::assignments_by_ids(pool, &assign_ids)
-        .await?
-        .into_iter()
-        .map(|a| (a.id, a))
-        .collect();
-    let quizzes: HashMap<i64, _> = db::quizzes_by_ids(pool, &quiz_ids)
-        .await?
-        .into_iter()
-        .map(|q| (q.id, q))
-        .collect();
-    let banks: HashMap<i64, _> = db::question_banks_by_ids(pool, &bank_ids)
-        .await?
-        .into_iter()
-        .map(|b| (b.id, b))
-        .collect();
-    let las: HashMap<i64, _> = db::live_assessments_by_ids(pool, &la_ids)
-        .await?
-        .into_iter()
-        .map(|l| (l.id, l))
-        .collect();
-    let rubrics: HashMap<i64, _> = db::rubrics_by_ids(pool, &rubric_ids)
-        .await?
-        .into_iter()
-        .map(|r| (r.id, r))
-        .collect();
-
+    for q in db::quizzes_by_ids(pool, &ids("Quizzes::Quiz")).await? {
+        insert(
+            "Quizzes::Quiz",
+            q.id,
+            q.title,
+            format!("{base}/courses/{}/quizzes/{}", q.context_id, q.id),
+            None,
+        );
+    }
+    for b in db::question_banks_by_ids(pool, &ids("AssessmentQuestionBank")).await? {
+        insert(
+            "AssessmentQuestionBank",
+            b.id,
+            b.title,
+            format!("{base}/courses/{}/question_banks/{}", b.context_id, b.id),
+            None,
+        );
+    }
+    for l in db::live_assessments_by_ids(pool, &ids("LiveAssessments::Assessment")).await? {
+        insert("LiveAssessments::Assessment", l.id, Some(l.title), String::new(), None);
+    }
+    for r in db::rubrics_by_ids(pool, &ids("Rubric")).await? {
+        let url = rubric_url(call, &r)?;
+        insert("Rubric", r.id, r.title, url, None);
+    }
+    for t in canvas_db::discussions_store::topics_by_ids(pool, &ids("DiscussionTopic")).await? {
+        let context = if t.context_type == "Group" { "groups" } else { "courses" };
+        insert(
+            "DiscussionTopic",
+            t.id,
+            t.title,
+            format!("{base}/{context}/{}/discussion_topics/{}", t.context_id, t.id),
+            None,
+        );
+    }
+    for p in db::alignment_pages(pool, &ids("WikiPage")).await? {
+        let context = if p.context_type == "Group" { "groups" } else { "courses" };
+        let slug = p.url.as_deref().unwrap_or_default();
+        insert(
+            "WikiPage",
+            p.id,
+            p.title,
+            format!("{base}/{context}/{}/pages/{slug}", p.context_id),
+            None,
+        );
+    }
     let mut out = Vec::new();
-    for (ct, cid) in order {
-        match ct.as_str() {
-            "Assignment" => {
-                if let Some(a) = assigns.get(&cid) {
-                    out.push(json!({
-                        "id": format!("assignment_{}", a.id),
-                        "name": a.title,
-                        "html_url": format!("{}/courses/{}/assignments/{}", call.origin, a.context_id, a.id),
-                    }));
-                }
-            }
-            "Quizzes::Quiz" => {
-                if let Some(q) = quizzes.get(&cid) {
-                    out.push(json!({
-                        "id": format!("quizzes:quiz_{}", q.id),
-                        "name": q.title,
-                        "html_url": format!("{}/courses/{}/quizzes/{}", call.origin, q.context_id, q.id),
-                    }));
-                }
-            }
-            "AssessmentQuestionBank" => {
-                if let Some(b) = banks.get(&cid) {
-                    out.push(json!({
-                        "id": format!("assessment_question_bank_{}", b.id),
-                        "name": b.title,
-                        "html_url": format!("{}/courses/{}/question_banks/{}", call.origin, b.context_id, b.id),
-                    }));
-                }
-            }
-            "LiveAssessments::Assessment" => {
-                if let Some(l) = las.get(&cid) {
-                    out.push(json!({
-                        "id": format!("live_assessments/assessment_{}", l.id),
-                        "name": l.title,
-                        "html_url": "",
-                    }));
-                }
-            }
-            "Rubric" => {
-                if let Some(r) = rubrics.get(&cid) {
-                    let html_url = match (r.context_type.as_deref(), r.context_id) {
-                        (Some("Course"), Some(rcid)) => {
-                            format!("{}/courses/{rcid}/rubrics/{}", call.origin, r.id)
-                        }
-                        (Some("Account"), Some(raid)) => {
-                            format!("{}/accounts/{raid}/rubrics/{}", call.origin, r.id)
-                        }
-                        _ => return Err(Fallback("unsupported rubric alignment context")),
-                    };
-                    out.push(json!({
-                        "id": format!("rubric_{}", r.id),
-                        "name": r.title,
-                        "html_url": html_url,
-                    }));
-                }
-            }
-            _ => {}
+    for key in assets {
+        if let Some(item) = rows.remove(&key) {
+            out.push(item);
+            continue;
+        }
+        // The remaining ContentTag::CONTENT_TYPES either have no model,
+        // no title, or no polymorphic route in config/routes.rb.
+        match key.0.as_str() {
+            "Attachment" => return Err(no_alignment_route("course", "attachment")),
+            "LearningOutcome" => return Err(no_alignment_route("course", "learning_outcome")),
+            "LearningOutcomeGroup" => return Err(no_alignment_route("course", "learning_outcome_group")),
+            "ContextExternalTool" | "Lti::MessageHandler" => return Err(Fallback::raised(
+                "NoMethodError", format!("undefined method 'title' for an instance of {}", key.0),
+            )),
+            _ if assignments => continue,
+            _ => return Err(Fallback::nil_method("asset_string")),
         }
     }
     Ok(out)
@@ -1782,11 +1878,7 @@ async fn serialize_result_assignments(
         .map(|t| (t.id, t))
         .collect();
 
-    let mut assign_ids = Vec::new();
-    let mut la_ids = Vec::new();
-    let mut order: Vec<(String, i64)> = Vec::new();
-    let mut seen: HashSet<(String, i64)> = HashSet::new();
-
+    let mut order = Vec::new();
     for r in results {
         let resolved: Option<(String, i64)> =
             if r.association_type.as_deref() == Some("Assignment") {
@@ -1799,60 +1891,16 @@ async fn serialize_result_assignments(
                     .and_then(|q| q.assignment_id)
                     .map(|aid| ("Assignment".into(), aid))
             } else {
-                r.content_tag_id
-                    .and_then(|tid| tags.get(&tid))
-                    .and_then(|t| Some((t.content_type.clone()?, t.content_id?)))
+                None
             };
-        if let Some((ct, cid)) = resolved {
-            if seen.insert((ct.clone(), cid)) {
-                match ct.as_str() {
-                    "Assignment" => assign_ids.push(cid),
-                    "LiveAssessments::Assessment" => la_ids.push(cid),
-                    _ => return Err(Fallback("unsupported assignment type in include[]=assignments")),
-                }
-                order.push((ct, cid));
-            }
+        if let Some(asset) = resolved.or_else(|| {
+            let t = tags.get(&r.content_tag_id?)?;
+            t.content_type.clone().zip(t.content_id)
+        }) {
+            order.push(asset);
         }
     }
-
-    let assigns: HashMap<i64, _> = db::assignments_by_ids(pool, &assign_ids)
-        .await?
-        .into_iter()
-        .map(|a| (a.id, a))
-        .collect();
-    let las: HashMap<i64, _> = db::live_assessments_by_ids(pool, &la_ids)
-        .await?
-        .into_iter()
-        .map(|l| (l.id, l))
-        .collect();
-
-    let mut out = Vec::new();
-    for (ct, cid) in order {
-        match ct.as_str() {
-            "Assignment" => {
-                if let Some(a) = assigns.get(&cid) {
-                    out.push(json!({
-                        "id": format!("assignment_{}", a.id),
-                        "name": a.title,
-                        "html_url": format!("{}/courses/{}/assignments/{}", call.origin, a.context_id, a.id),
-                        "submission_types": a.submission_types.as_deref().unwrap_or("magic_marker"),
-                    }));
-                }
-            }
-            "LiveAssessments::Assessment" => {
-                if let Some(l) = las.get(&cid) {
-                    out.push(json!({
-                        "id": format!("live_assessments/assessment_{}", l.id),
-                        "name": l.title,
-                        "html_url": "",
-                        "submission_types": "magic_marker",
-                    }));
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
+    serialize_alignment_assets(call, pool, order, true).await
 }
 
 fn compute_rating_percents(
@@ -1900,10 +1948,14 @@ fn compute_rating_percents(
 // ============================================================================
 
 async fn rollups(call: Call, raw_course_id: String) -> Outcome {
-    let mut setup = match setup_outcome_results(&call, &raw_course_id, None, true).await? {
+    let setup = match setup_outcome_results(&call, &raw_course_id, None, ResultsAction::Rollups).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
+    rollups_response(call, setup).await
+}
+
+async fn rollups_response(call: Call, mut setup: Setup) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let base_url = format!(
         "{}/api/v1/courses/{}/outcome_rollups",
@@ -2127,7 +2179,7 @@ async fn rollups(call: Call, raw_course_id: String) -> Outcome {
 }
 
 async fn index_action(call: Call, raw_course_id: String) -> Outcome {
-    let mut setup = match setup_outcome_results(&call, &raw_course_id, None, false).await? {
+    let mut setup = match setup_outcome_results(&call, &raw_course_id, None, ResultsAction::Results).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
@@ -2259,6 +2311,8 @@ fn asset_string(class_name: &str, id: i64) -> String {
         "AssessmentQuestionBank" => "assessment_question_bank",
         "LiveAssessments::Assessment" => "live_assessments/assessment",
         "Rubric" => "rubric",
+        "DiscussionTopic" => "discussion_topic",
+        "WikiPage" => "wiki_page",
         other => other,
     };
     format!("{prefix}_{id}")
@@ -2293,10 +2347,14 @@ fn format_csv_float(v: f64) -> String {
 }
 
 async fn rollups_csv(call: Call, raw_course_id: String) -> Outcome {
-    let mut setup = match setup_outcome_results(&call, &raw_course_id, None, true).await? {
+    let setup = match setup_outcome_results(&call, &raw_course_id, None, ResultsAction::Rollups).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
+    csv_response(call, setup).await
+}
+
+async fn csv_response(call: Call, mut setup: Setup) -> Outcome {
     let (rollups, _) = compute_user_rollups(&call, &mut setup, false).await?;
     let pool = call.ctx.app.db.default_pool();
 
@@ -2337,7 +2395,7 @@ async fn rollups_csv(call: Call, raw_course_id: String) -> Outcome {
         .login
         .as_ref()
         .map(|l| l.user.id)
-        .ok_or(Fallback("rollups CSV without login"))?;
+        .ok_or(Fallback::LOGIN_REQUIRED)?;
     let perm = Perm::load(
         &call,
         scope_for_context(&setup.ctx, Some(UserId(me_id))),
@@ -2418,8 +2476,10 @@ async fn rollups_csv(call: Call, raw_course_id: String) -> Outcome {
         axum::http::HeaderValue::from_static("text/csv"),
     );
     if let Ok(cd) = axum::http::HeaderValue::from_str(&format!(
-        "attachment; filename=\"{}\"",
-        filename.replace('"', "")
+        "attachment; {}",
+        crate::file_store::disposition_filename(&filename)
+            .replace("%5F", "_")
+            .replace("%2D", "-")
     )) {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
     }
@@ -2427,7 +2487,7 @@ async fn rollups_csv(call: Call, raw_course_id: String) -> Outcome {
 }
 
 async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outcome {
-    let mut setup = match setup_outcome_results(&call, &raw_course_id, None, false).await? {
+    let mut setup = match setup_outcome_results(&call, &raw_course_id, None, ResultsAction::Distribution).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
@@ -2740,7 +2800,7 @@ async fn contributing_scores_action(
     raw_course_id: String,
     raw_outcome_id: String,
 ) -> Outcome {
-    let setup = match setup_outcome_results(&call, &raw_course_id, Some(&raw_outcome_id), false)
+    let setup = match setup_outcome_results(&call, &raw_course_id, Some(&raw_outcome_id), ResultsAction::Results)
         .await?
     {
         Ok(s) => s,
@@ -2792,6 +2852,17 @@ async fn contributing_scores_action(
     let indirect_assigns =
         db::indirect_quiz_assignments_for_banks(pool, setup.course.id, &bank_ids).await?;
 
+    let rubric_ids: Vec<_> = direct_tags
+        .iter()
+        .filter(|t| !only_assign && t.content_type.as_deref() == Some("Rubric"))
+        .filter_map(|t| t.content_id)
+        .collect();
+    let rubrics: HashMap<_, _> = db::rubrics_by_ids(pool, &rubric_ids)
+        .await?
+        .into_iter()
+        .map(|r| (r.id, r))
+        .collect();
+
     struct AlignEntry {
         prefixed_id: String,
         tag_id: Option<i64>,
@@ -2835,7 +2906,15 @@ async fn contributing_scores_action(
                 });
             }
             "Rubric" => {
-                return Err(Fallback("contributing_scores Rubric alignment"));
+                let Some(r) = rubrics.get(&cid) else { continue };
+                alignments.push(AlignEntry {
+                    prefixed_id: format!("D_{}", t.id),
+                    tag_id: Some(t.id),
+                    content_type: "Rubric".into(),
+                    content_id: r.id,
+                    name: r.title.clone().unwrap_or_default(),
+                    html_url: rubric_url(&call, r)?,
+                });
             }
             _ => {}
         }
@@ -2932,7 +3011,7 @@ async fn contributing_scores_action(
 }
 
 async fn outcome_order_action(call: Call, raw_course_id: String, body: &[u8]) -> Outcome {
-    let setup = match setup_outcome_results(&call, &raw_course_id, None, false).await? {
+    let setup = match setup_outcome_results(&call, &raw_course_id, None, ResultsAction::Results).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
@@ -2998,7 +3077,6 @@ async fn outcome_order_action(call: Call, raw_course_id: String, body: &[u8]) ->
         me.0,
         setup.course.id,
         &entries,
-        call.ctx.clock.now_naive(),
     )
     .await?;
     Ok(StatusCode::NO_CONTENT.into_response())

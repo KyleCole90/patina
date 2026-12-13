@@ -1496,3 +1496,96 @@ pub(crate) async fn update_course_pace_module_items(
     }
     Ok(())
 }
+
+/// CoursePace.pace_for_context(enrollment) followed by
+/// CoursePaceDueDatesCalculator#get_due_dates(by_assignment: true).
+pub(crate) async fn mastery_path_dates(
+    call: &Call,
+    course_id: i64,
+    student: i64,
+) -> Result<Option<std::collections::HashMap<i64, chrono::NaiveDateTime>>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let paces = db::course_paces_not_deleted(pool, course_id).await?;
+    if paces.is_empty() {
+        return Ok(None);
+    }
+    let Some(enrollment) = db::latest_active_student_enrollment(pool, course_id, student).await? else {
+        return Ok(None);
+    };
+    // Prefer student, then section, then primary, published before draft at each level.
+    let Some(pace) = paces
+        .iter()
+        .filter_map(|pace| {
+            let priority = match (pace.user_id, pace.course_section_id) {
+                (Some(uid), _) if uid == student => 0,
+                (None, Some(section)) if section == enrollment.course_section_id => 1,
+                (None, None) => 2,
+                _ => return None,
+            };
+            Some(((priority, pace.published_at.is_none()), pace))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, pace)| pace)
+    else {
+        return Ok(None);
+    };
+    let course = db::find_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let term = db::find_term(pool, course.enrollment_term_id)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?;
+    let zones = PaceZones::load(&call.ctx, &course).await?;
+    let start = super::presenter::enrollment_start(pool, &course, &term, Some(&enrollment))
+        .await?
+        .unwrap_or(enrollment.created_at);
+    let flags = course_flags(call, &course).await?;
+    let mut blackouts: Vec<_> = db::course_blackout_dates(pool, course_id)
+        .await?
+        .into_iter()
+        .map(|bd| (bd.start_date, bd.end_date))
+        .collect();
+    let mut codes: Vec<_> = db::account_chain(pool, course.account_id)
+        .await?
+        .iter()
+        .map(|a| format!("account_{}", a.id))
+        .collect();
+    codes.push(format!("course_{course_id}"));
+    for event in db::calendar_event_blackout_dates(pool, &codes).await? {
+        if let (Some(s), Some(e)) = (event.start_at, event.end_at) {
+            blackouts.push((zones.request_date(s), zones.request_date(e)));
+        }
+    }
+    let model = PaceModel::from_row(pace, db::pace_module_items_stored_order(pool, pace.id).await?);
+    let cfg = DateConfig::build(
+        flags.skip_selected_days,
+        &model.selected_days_to_skip,
+        model.exclude_weekends,
+        &blackouts,
+    )?;
+    let mut items = Vec::new();
+    for item in model.items {
+        let Some(id) = canvas_db::module_course_paces::tag_assignment_id(pool, item.module_item_id).await? else {
+            continue;
+        };
+        items.push(CompressItem {
+            id: None,
+            module_item_id: id,
+            duration: item.duration,
+            module_position: 0,
+            item_position: 0,
+        });
+    }
+    let dates = compress::get_due_dates(&cfg, &items, false, zones.request_date(start))?;
+    Ok(Some(
+        dates
+            .into_iter()
+            .map(|(id, date)| {
+                (
+                    id,
+                    zones.course.local_to_utc(super::super::assignments::fancy_midnight(
+                        date.and_time(chrono::NaiveTime::MIN),
+                    )),
+                )
+            })
+            .collect(),
+    ))
+}

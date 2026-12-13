@@ -4,7 +4,7 @@
 #[path = "accessibility/rules.rs"]
 mod a11y_rules;
 mod api_handlers;
-pub(crate) use api_handlers::duplicate_page_rows;
+pub(crate) use api_handlers::{duplicate_page_rows, unique_page_title};
 mod assignment_json;
 mod group_html;
 mod html;

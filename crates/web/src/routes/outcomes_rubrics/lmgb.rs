@@ -50,36 +50,6 @@ pub async fn user_details(
     api::serve(app, req, move |call| show_user_details(call, course_id, user_id)).await
 }
 
-fn yaml_to_json(v: &Yaml) -> Option<Value> {
-    match v {
-        Yaml::Nil => Some(Value::Null),
-        Yaml::Bool(b) => Some(json!(b)),
-        Yaml::Int(n) => Some(json!(n)),
-        Yaml::Float(f) => serde_json::Number::from_f64(*f).map(Value::Number),
-        Yaml::Str(s) | Yaml::Symbol(s) => Some(Value::String(s.clone())),
-        Yaml::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                out.push(yaml_to_json(item)?);
-            }
-            Some(Value::Array(out))
-        }
-        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
-            let mut m = Map::new();
-            for (k, val) in entries {
-                let key = match k {
-                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
-                    Yaml::Int(n) => n.to_string(),
-                    _ => return None,
-                };
-                m.insert(key, yaml_to_json(val)?);
-            }
-            Some(Value::Object(m))
-        }
-        _ => None,
-    }
-}
-
 fn json_to_yaml(v: &Value) -> Yaml {
     match v {
         Value::Null => Yaml::Nil,
@@ -107,14 +77,14 @@ pub async fn load_lmgb_settings(
     pool: &canvas_db::PgPool,
     user_id: i64,
     course_id: i64,
-) -> Result<Map<String, Value>, Fallback> {
+) -> Result<Value, Fallback> {
     let prefs = db::user_preferences(pool, user_id).await?;
     let Some(raw) = prefs.as_deref().filter(|s| !s.trim().is_empty()) else {
-        return Ok(Map::new());
+        return Ok(json!({}));
     };
     let doc = crate::api::raised::yaml(raw)?;
     let Some(outer) = doc.get("learning_mastery_gradebook_settings") else {
-        return Ok(Map::new());
+        return Ok(json!({}));
     };
     if matches!(outer, Yaml::Symbol(s) if s == "external") {
         let cid_str = course_id.to_string();
@@ -126,17 +96,13 @@ pub async fn load_lmgb_settings(
         )
         .await?;
         let Some(val_str) = val_raw.as_deref().filter(|s| !s.trim().is_empty()) else {
-            return Ok(Map::new());
+            return Ok(json!({}));
         };
         let vdoc = crate::api::raised::yaml(val_str)?;
-        return match yaml_to_json(&vdoc) {
-            Some(Value::Object(m)) => Ok(m),
-            Some(Value::Null) => Ok(Map::new()),
-            _ => Err(Fallback("non-object lmgb settings preference")),
-        };
+        return preference_or_default(&vdoc);
     }
     let Some(entries) = outer.as_hash() else {
-        return Ok(Map::new());
+        return Ok(json!({}));
     };
     let cid_str = course_id.to_string();
     let found = entries.iter().find_map(|(k, v)| match k {
@@ -144,12 +110,15 @@ pub async fn load_lmgb_settings(
         Yaml::Str(s) if s == &cid_str => Some(v),
         _ => None,
     });
-    match found {
-        None | Some(Yaml::Nil) => Ok(Map::new()),
-        Some(v) => match yaml_to_json(v) {
-            Some(Value::Object(m)) => Ok(m),
-            _ => Err(Fallback("non-object lmgb settings preference")),
-        },
+    preference_or_default(found.unwrap_or(&Yaml::Nil))
+}
+
+/// get_preference(...) || {} returns even non-hash values on show.
+/// Only update requires deep_merge on the stored value.
+fn preference_or_default(stored: &Yaml) -> Result<Value, Fallback> {
+    match stored {
+        Yaml::Nil | Yaml::Bool(false) => Ok(json!({})),
+        value => api::raised::yaml_as_json(value),
     }
 }
 
@@ -158,7 +127,7 @@ fn mark_lmgb_settings_external(prefs: Option<&str>) -> Result<Option<String>, Fa
         Some(raw) => match crate::api::raised::yaml(raw)? {
             Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => entries,
             Yaml::Nil => vec![],
-            _ => return Err(Fallback("non-hash users.preferences")),
+            other => return Err(super::common::symbol_key_error(&other)?),
         },
         None => vec![],
     };
@@ -201,7 +170,7 @@ async fn show_settings(call: Call, raw_course_id: String) -> Outcome {
     let user_id = me.expect("manage_grades needs a login").0;
     let pool = call.ctx.app.db.default_pool();
     let settings = load_lmgb_settings(pool, user_id, course.id).await?;
-    Ok(call.json(json!({ "learning_mastery_gradebook_settings": Value::Object(settings) })))
+    Ok(call.json(json!({ "learning_mastery_gradebook_settings": settings })))
 }
 
 fn param_to_setting_value(p: &Param) -> Option<Value> {
@@ -351,7 +320,12 @@ async fn update_settings(call: Call, raw_course_id: String) -> Outcome {
 
     let user_id = me.expect("manage_grades needs a login").0;
     let pool = call.ctx.app.db.default_pool();
-    let mut current = load_lmgb_settings(pool, user_id, course.id).await?;
+    let stored = load_lmgb_settings(pool, user_id, course.id).await?;
+    let Value::Object(mut current) = stored else {
+        return Err(Fallback::no_method_on("deep_merge", &Param::from_json(stored)));
+    };
+    let prefs = db::user_preferences(pool, user_id).await?;
+    let external = mark_lmgb_settings_external(prefs.as_deref())?;
     for (k, v) in permitted {
         current.insert(k, v);
     }
@@ -364,9 +338,10 @@ async fn update_settings(call: Call, raw_course_id: String) -> Outcome {
         &val_yaml,
     )
     .await?;
-    let prefs = db::user_preferences(pool, user_id).await?;
-    if let Some(encoded) = mark_lmgb_settings_external(prefs.as_deref()).map_err(crate::api::Fallback::after_write)? {
-        writes::update_user_preferences(pool, user_id, &encoded, call.ctx.clock.now_naive()).await?;
+    if let Some(encoded) = external {
+        writes::update_user_preferences(pool, user_id, &encoded, call.ctx.clock.now_naive())
+            .await
+            .map_err(Fallback::after_write)?;
     }
     Ok(call.json(json!({ "learning_mastery_gradebook_settings": Value::Object(current) })))
 }

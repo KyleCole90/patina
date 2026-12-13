@@ -15,8 +15,9 @@ use canvas_db::graphql_w12_outcomes as wdb;
 use canvas_db::outcomes_rubrics_rows::{self as ordb, LearningOutcomeGroupRow, LearningOutcomeRow};
 use canvas_db::outcomes_rubrics_writes::{self as writes, NewOutcome, UpdateOutcome};
 use canvas_jobs::progress as jprogress;
-use canvas_jobs::queue::{OnConflict, Strand, priority};
-use canvas_jobs::ruby::{self, PerformableMethod, RubyJob, RubyOptions, RubyValue, enqueue as enqueue_ruby_job, shard_id_from_default};
+use canvas_jobs::queue::Strand;
+use canvas_jobs::ruby::{self, RubyValue};
+use crate::routes::outcomes_rubrics::callbacks::{maybe_rollup_calculation, propagate_changes_to_rubrics};
 use canvas_policy::ids::UserId;
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use chrono::NaiveDateTime;
@@ -671,268 +672,6 @@ async fn infer_root_account_ids(
     Ok(ids)
 }
 
-/// Checks `LearningOutcome#rollup_relevant_changes?` and enqueues rollup jobs when
-/// `outcomes_rollup_propagation` is enabled.
-#[allow(clippy::too_many_arguments)]
-async fn maybe_rollup_calculation(
-    req: &GqlRequest,
-    perm: &Perm<'_>,
-    ctx: &ContextObj,
-    outcome_id: i64,
-    old_method: Option<&str>,
-    new_method: &str,
-    old_int: Option<i16>,
-    new_int: Option<i16>,
-    old_data: Option<&str>,
-    new_data: Option<&str>,
-    now: NaiveDateTime,
-) -> Result<(), Fallback> {
-    let mut relevant = old_method != Some(new_method) || old_int != new_int;
-    if !relevant && old_data != new_data {
-        let old_c = OutcomeCriterion::from_yaml(old_data).ok();
-        let new_c = OutcomeCriterion::from_yaml(new_data).ok();
-        if let (Some(oc), Some(nc)) = (old_c, new_c) {
-            let ratings_diff = oc.ratings.len() != nc.ratings.len()
-                || oc.ratings.iter().zip(&nc.ratings).any(|(a, b)| {
-                    a.description != b.description || a.points != b.points
-                });
-            if ratings_diff || oc.mastery_points != nc.mastery_points || oc.points_possible != nc.points_possible {
-                relevant = true;
-            }
-        } else {
-            relevant = true;
-        }
-    }
-    if !relevant {
-        return Ok(());
-    }
-    if !perm.site_admin_feature_enabled("outcomes_rollup_propagation").await? {
-        return Ok(());
-    }
-    let pool = req.call.ctx.app.db.default_pool();
-    let default_shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
-    let shard_id = shard_id_from_default(default_shard);
-    match ctx {
-        ContextObj::Course(c) => {
-            let student_ids = wdb::active_course_student_ids(pool, c.id).await.map_err(db_err)?;
-            let run_at = now + chrono::Duration::minutes(1);
-            let mut conn = pool.acquire().await.map_err(db_err)?;
-            for sid in student_ids {
-                let job = RubyJob::PerformableMethod(
-                    PerformableMethod::on_class(
-                        "Outcomes::StudentOutcomeRollupCalculationService",
-                        "call",
-                    )
-                    .kwargs(vec![
-                        ("course_id".into(), RubyValue::Int(c.id)),
-                        ("student_id".into(), RubyValue::Int(sid)),
-                    ]),
-                );
-                let opts = RubyOptions {
-                    singleton: Some(format!("calculate_for_student:{}:{sid}", c.id)),
-                    on_conflict: Some(OnConflict::Overwrite),
-                    run_at: Some(run_at),
-                    shard_id,
-                    ..RubyOptions::default()
-                };
-                enqueue_ruby_job(&mut conn, &job, &opts, now)
-                    .await
-                    .map_err(Fallback::after_write)?;
-            }
-        }
-        ContextObj::Account(a) => {
-            if perm
-                .site_admin_feature_enabled("account_outcome_rollup_orchestrator")
-                .await?
-            {
-                let mut conn = pool.acquire().await.map_err(db_err)?;
-                let progress = jprogress::create(
-                    &mut conn,
-                    "account_outcome_rollup_orchestrator",
-                    "Account",
-                    a.id,
-                    None,
-                    now,
-                )
-                .await
-                .map_err(db_err)?;
-                jprogress::set_message(
-                    &mut conn,
-                    progress.id,
-                    "Processing outcome rollup calculations",
-                    now,
-                )
-                .await
-                .map_err(db_err)?;
-                let mut opts = ruby::progress_job_options(shard_id);
-                opts.priority = priority::LOW;
-                opts.singleton = Some(format!("AccountOutcomeRollupOrchestrator:{}:{outcome_id}", a.id));
-                opts.on_conflict = Some(OnConflict::UseEarliest);
-                opts.max_attempts = 3;
-                let kwargs = vec![
-                    ("account_id".into(), RubyValue::Int(a.id)),
-                    ("outcome_id".into(), RubyValue::Int(outcome_id)),
-                ];
-                ruby::progress_process_job(
-                    &mut conn,
-                    &progress,
-                    ruby::Target::Class("Outcomes::AccountOutcomeRollupOrchestrator".into()),
-                    "perform_rollup_calculation",
-                    vec![],
-                    kwargs,
-                    opts,
-                    false,
-                    now,
-                )
-                .await
-                .map_err(Fallback::after_write)?;
-            }
-        }
-        ContextObj::Global => {}
-    }
-    Ok(())
-}
-
-/// `LearningOutcome#propagate_changes_to_rubrics`: inline in test, delayed job in prod.
-async fn propagate_changes_to_rubrics(
-    req: &GqlRequest,
-    perm: &Perm<'_>,
-    outcome: &LearningOutcomeRow,
-    now: NaiveDateTime,
-) -> Result<(), Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
-    if !req.call.ctx.app.test_mode {
-        let default_shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
-        let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
-            "LearningOutcome",
-            outcome.id,
-            "update_associated_rubrics",
-        ));
-        let opts = RubyOptions {
-            shard_id: shard_id_from_default(default_shard),
-            ..RubyOptions::default()
-        };
-        let mut conn = pool.acquire().await.map_err(db_err)?;
-        enqueue_ruby_job(&mut conn, &job, &opts, now)
-            .await
-            .map_err(Fallback::after_write)?;
-        return Ok(());
-    }
-    let rubrics = wdb::updateable_rubrics_for_outcome(pool, outcome.id)
-        .await
-        .map_err(db_err)?;
-    if rubrics.is_empty() {
-        return Ok(());
-    }
-    let outcome_crit = OutcomeCriterion::from_yaml(outcome.data.as_deref()).ok();
-    for rubric in &rubrics {
-        let Some(raw) = rubric.data.as_deref().filter(|s| !s.trim().is_empty()) else {
-            continue;
-        };
-        let Ok(Yaml::Array(mut criteria)) = yaml::decode(raw) else {
-            continue;
-        };
-        let r_root = rubric.root_account_id.unwrap_or(req.call.ctx.domain_root_account.id);
-        let r_alms = perm
-            .account_feature_enabled(r_root, "account_level_mastery_scales")
-            .await?;
-        let mut changed = false;
-        let mut total_points = 0.0_f64;
-        for c in &mut criteria {
-            let (Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries)) = c else {
-                continue;
-            };
-            let matches_outcome = entries.iter().any(|(k, v)| {
-                matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "learning_outcome_id")
-                    && matches!(v, Yaml::Int(id) if *id == outcome.id)
-            });
-            if matches_outcome {
-                changed = true;
-                let set_field = |entries: &mut Vec<(Yaml, Yaml)>, key: &str, val: Yaml| {
-                    if let Some((_, slot)) = entries
-                        .iter_mut()
-                        .find(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == key))
-                    {
-                        *slot = val;
-                    } else {
-                        entries.push((Yaml::Symbol(key.into()), val));
-                    }
-                };
-                set_field(entries, "description", Yaml::Str(outcome.short_description.clone()));
-                set_field(
-                    entries,
-                    "long_description",
-                    outcome
-                        .description
-                        .clone()
-                        .map(Yaml::Str)
-                        .unwrap_or(Yaml::Nil),
-                );
-                if !r_alms {
-                    let crit_id = entries
-                        .iter()
-                        .find(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "id"))
-                        .and_then(|(_, v)| match v {
-                            Yaml::Str(s) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    let pp = outcome_crit.as_ref().and_then(|oc| oc.points_possible);
-                    let mp = outcome_crit.as_ref().and_then(|oc| oc.mastery_points);
-                    set_field(entries, "points", pp.map(Yaml::Float).unwrap_or(Yaml::Nil));
-                    set_field(entries, "mastery_points", mp.map(Yaml::Float).unwrap_or(Yaml::Nil));
-                    let new_ratings: Vec<Yaml> = match &outcome_crit {
-                        None => vec![],
-                        Some(oc) => oc
-                            .ratings
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, r)| {
-                                let desc = if r.description.trim().is_empty() {
-                                    "No Description".to_string()
-                                } else {
-                                    r.description.trim().to_string()
-                                };
-                                Yaml::Hash(vec![
-                                    (Yaml::Symbol("description".into()), Yaml::Str(desc)),
-                                    (Yaml::Symbol("long_description".into()), Yaml::Str(String::new())),
-                                    (Yaml::Symbol("points".into()), Yaml::Float(r.points)),
-                                    (Yaml::Symbol("criterion_id".into()), Yaml::Str(crit_id.clone())),
-                                    (Yaml::Symbol("id".into()), Yaml::Str(format!("{}_{}", rubric.id, idx))),
-                                ])
-                            })
-                            .collect(),
-                    };
-                    set_field(entries, "ratings", Yaml::Array(new_ratings));
-                }
-            }
-            let ignore = entries.iter().any(|(k, v)| {
-                matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "ignore_for_scoring")
-                    && matches!(v, Yaml::Bool(true))
-            });
-            if !ignore {
-                let pts = entries
-                    .iter()
-                    .find(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "points"))
-                    .map(|(_, v)| match v {
-                        Yaml::Float(f) => *f,
-                        Yaml::Int(i) => *i as f64,
-                        _ => 0.0,
-                    })
-                    .unwrap_or(0.0);
-                total_points += pts;
-            }
-        }
-        if changed {
-            let encoded = yaml::encode(&Yaml::Array(criteria));
-            wdb::update_rubric_data(pool, rubric.id, &encoded, total_points, now)
-                .await
-                .map_err(db_err)?;
-        }
-    }
-    Ok(())
-}
-
 fn has_criterion(data: Option<&str>) -> bool {
     data.is_some_and(|d| d.contains("rubric_criterion"))
 }
@@ -1170,14 +909,14 @@ async fn update_outcome(req: &GqlRequest) -> Outcome {
                 .map_err(Fallback::after_write)?;
         }
         if rubric_fields_changed {
-            propagate_changes_to_rubrics(req, &perm, &u, now)
+            propagate_changes_to_rubrics(&req.call, &perm, &u, now)
                 .await
                 .map_err(Fallback::after_write)?;
         }
         maybe_rollup_calculation(
-            req,
+            &req.call,
             &perm,
-            &ctx,
+            ctx.context_pair(),
             outcome.id,
             old_method.as_deref(),
             &method,
@@ -1744,9 +1483,9 @@ async fn delete_links(req: &GqlRequest) -> Outcome {
                 .await
                 .map_err(db_err)?;
                 maybe_rollup_calculation(
-                    req,
+                    &req.call,
                     &perm,
-                    &ctx,
+                    ctx.context_pair(),
                     outcome.id,
                     old_m.as_deref(),
                     &method,

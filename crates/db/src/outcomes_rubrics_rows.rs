@@ -1316,6 +1316,26 @@ pub async fn course_has_quiz_lti_assignments(pool: &PgPool, course_id: i64) -> R
     .or_else(|_| Ok(false))
 }
 
+/// Polymorphic page URLs use WikiPage#to_param, the page slug.
+#[derive(FromRow)]
+pub struct AlignmentPage {
+    pub id: i64,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub context_type: String,
+    pub context_id: i64,
+}
+
+pub async fn alignment_pages(pool: &PgPool, ids: &[i64]) -> Result<Vec<AlignmentPage>, Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT id, title, url, context_type, context_id FROM public.wiki_pages WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
 pub async fn direct_outcome_alignments(
     pool: &PgPool,
     course_id: i64,
@@ -1330,8 +1350,7 @@ pub async fn direct_outcome_alignments(
            AND workflow_state <> 'deleted' \
            AND context_type = 'Course' AND context_id = $1 \
            AND learning_outcome_id = ANY($2) \
-           AND content_type IN ('Rubric', 'Assignment', 'AssessmentQuestionBank') \
-         ORDER BY id ASC"
+           AND content_type IN ('Rubric', 'Assignment', 'AssessmentQuestionBank')"
     );
     sqlx::query_as(&sql)
         .bind(course_id)
@@ -1351,8 +1370,7 @@ pub async fn all_outcome_alignments_tags(
         "SELECT {TAG_COLS} FROM content_tags \
          WHERE tag_type = 'learning_outcome' \
            AND workflow_state <> 'deleted' \
-           AND learning_outcome_id = ANY($1) \
-         ORDER BY id ASC"
+           AND learning_outcome_id = ANY($1)"
     );
     sqlx::query_as(&sql).bind(outcome_ids).fetch_all(pool).await
 }
@@ -1803,12 +1821,12 @@ pub async fn rubrics_by_ids(
 pub async fn active_rubric_associations_json_by_ids(
     pool: &PgPool,
     ids: &[i64],
-) -> Result<Vec<(i64, Option<bool>, String)>, Error> {
+) -> Result<Vec<(i64, Option<bool>, String, Option<NaiveDateTime>, Option<NaiveDateTime>)>, Error> {
     if ids.is_empty() {
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT id, hide_points, row_to_json(ra.*)::text
+        "SELECT id, hide_points, row_to_json(ra.*)::text, created_at, updated_at
          FROM public.rubric_associations ra
          WHERE id = ANY($1) AND workflow_state <> 'deleted'",
     )
@@ -2180,63 +2198,6 @@ pub async fn plugin_settings_by_name(
         .bind(name)
         .fetch_optional(pool)
         .await
-}
-
-/// Whether a `content_migrations` row exists with `id`.
-pub async fn content_migration_exists(pool: &PgPool, id: i64) -> Result<bool, Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.content_migrations WHERE id = $1)")
-        .bind(id)
-        .fetch_one(pool)
-        .await
-}
-
-/// Whether any active rubric aligned to outcomes exists in the scope of a proficiency update.
-pub async fn has_aligned_rubrics_for_proficiency(
-    pool: &PgPool,
-    context_type: &str,
-    context_id: i64,
-) -> Result<bool, Error> {
-    if context_type == "Course" {
-        sqlx::query_scalar(
-            "SELECT EXISTS( \
-               SELECT 1 FROM public.rubrics r \
-               WHERE r.context_type = 'Course' AND r.context_id = $1 \
-                 AND r.workflow_state <> 'deleted' \
-                 AND EXISTS( \
-                   SELECT 1 FROM public.content_tags ct \
-                   WHERE ct.content_type = 'Rubric' AND ct.content_id = r.id \
-                     AND ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted' \
-                 ) \
-             )",
-        )
-        .bind(context_id)
-        .fetch_one(pool)
-        .await
-    } else {
-        sqlx::query_scalar(
-            "WITH RECURSIVE sub AS ( \
-               SELECT id FROM public.accounts WHERE id = $1 \
-               UNION ALL \
-               SELECT a.id FROM public.accounts a JOIN sub s ON a.parent_account_id = s.id \
-             ) \
-             SELECT EXISTS( \
-               SELECT 1 FROM public.rubrics r \
-               WHERE r.workflow_state <> 'deleted' \
-                 AND ( \
-                   (r.context_type = 'Account' AND r.context_id IN (SELECT id FROM sub)) \
-                   OR (r.context_type = 'Course' AND r.context_id IN (SELECT id FROM public.courses WHERE account_id IN (SELECT id FROM sub))) \
-                 ) \
-                 AND EXISTS( \
-                   SELECT 1 FROM public.content_tags ct \
-                   WHERE ct.content_type = 'Rubric' AND ct.content_id = r.id \
-                     AND ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted' \
-                 ) \
-             )",
-        )
-        .bind(context_id)
-        .fetch_one(pool)
-        .await
-    }
 }
 
 /// Bookmarked rubric associations with their rubric rows for legacy `rubrics#index` HTML.

@@ -1009,6 +1009,7 @@ async fn course_show_page(
     let mut classic_instui_header = false;
     let mut classic_can_add_or_edit = false;
     let mut classic_kb_nav: Option<String> = None;
+    let mut raw_env_paths = Vec::new();
     // Non-empty classic modules: render `load_modules` + `_content_next`
     // with the modules index renderer (`course_home: true`).
     let mut delegated = false;
@@ -1038,6 +1039,7 @@ async fn course_show_page(
         classic_instui_header = m.instui_header;
         classic_can_add_or_edit = m.can_add_or_edit;
         classic_kb_nav = m.keyboard_navigation;
+        raw_env_paths = m.raw_env_paths;
         delegated = true;
     }
     let mut active_periods = None;
@@ -2254,6 +2256,7 @@ async fn course_show_page(
         prefetches,
         head_extra,
         keyboard_navigation: classic_kb_nav,
+        raw_env_paths,
         padless: is_wiki_home,
         student_view_button,
         flash_now: show_notice(&req, l, invite.as_ref()),

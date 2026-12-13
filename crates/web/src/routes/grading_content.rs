@@ -77,97 +77,103 @@ async fn xml_schema(State(app): State<AppState>, Path(file): Path<String>, req: 
     res
 }
 
-/// [`api::serve`] for a JSON action of a non-API controller. Only a session
-/// login is served: Rails ignores a token off the API and sends the request
-/// to `/login`, writing the session. A refusal goes to Rails too, and a
-/// non-XHR response gets `cache_buster`.
-pub(crate) async fn serve_web<F, Fut>(app: AppState, req: Request, json_body: bool, handler: F) -> Response
+/// A negotiated `Accept` (an XHR's, or a non-browser one) whose list
+/// starts with JSON: `respond_to` picks `format.json`.
+fn json_accept(headers: &axum::http::HeaderMap) -> bool {
+    crate::api::format::negotiated_accept(headers)
+        .is_some_and(|a| a.split(',').next().is_some_and(|t| t.trim().starts_with("application/json")))
+}
+
+/// A non-API route uses the session, HTML errors and cache_buster.
+pub(crate) async fn serve_web<F, Fut>(app: AppState, mut req: Request, json_body: bool, handler: F) -> Response
 where
     F: FnOnce(Call) -> Fut + Send + 'static,
     Fut: Future<Output = Result<Response, Fallback>> + Send,
 {
-    let xhr = req
-        .headers()
-        .get("x-requested-with")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    req.headers_mut().remove(header::AUTHORIZATION);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let json = json_accept(req.headers());
     let run = move |call: Call| async move {
         if !call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Session)) {
-            return Err(Fallback("web JSON action without a session login"));
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         let res = handler(call).await?;
-        let (rails_page, mut res) = renders_rails_page(res).await;
-        if rails_page {
-            // Rails renders its refusal or 404 page off the API; both come before writes
-            return Err(Fallback("refusal or not found off the API"));
+        if json && res.status() == axum::http::StatusCode::FORBIDDEN {
+            // Preserve the controller's localized authorization error.
+            return Ok(page::error_pages::json_unauthorized_headers(res));
         }
-        if !xhr {
-            res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        let res = web_response(res).await?;
+        if res.status() == axum::http::StatusCode::NOT_ACCEPTABLE {
+            return Ok(res);
         }
-        Ok(res)
+        Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
     };
     if json_body { api::serve_json(app, req, run).await } else { api::serve(app, req, run).await }
 }
 
-/// A non-API route to the same action as a ported API handler (`inner`).
-/// Off the API Rails ignores a token and answers a refusal with its HTML
-/// page, so a token request and a refusal Rust renders (401 or 403, always
-/// before any write) go to Rails with the original body. A non-XHR answer
-/// Rust renders gets `cache_buster`.
-pub(crate) async fn web_alias<F, Fut>(app: AppState, req: Request, inner: F) -> Response
+/// A web route to an API action. Keep the original body for the
+/// error-page renderer, which needs the same params as the action.
+pub(crate) async fn web_alias<F, Fut>(app: AppState, mut req: Request, inner: F) -> Response
 where
     F: FnOnce(AppState, Request) -> Fut,
     Fut: Future<Output = Response>,
 {
-    if req.headers().contains_key(header::AUTHORIZATION) {
-        return crate::proxy::forward(State(app), req).await;
-    }
-    let xhr = req
-        .headers()
-        .get("x-requested-with")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    req.headers_mut().remove(header::AUTHORIZATION);
+    let xhr = crate::routes::inbox::is_xhr(&req);
     let (parts, body) = req.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-        return crate::proxy::forward_parts(&app, parts, axum::body::Body::empty(), "body too large").await;
+        use axum::response::IntoResponse;
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let mut copy = Request::builder().method(parts.method.clone()).uri(parts.uri.clone()).version(parts.version);
-    if let Some(h) = copy.headers_mut() {
-        *h = parts.headers.clone();
-    }
-    let res = inner(app.clone(), Request::from_parts(parts, axum::body::Body::from(bytes.clone()))).await;
-    if res.extensions().get::<crate::proxy::Proxied>().is_some() {
+    let res = inner(
+        app.clone(),
+        Request::from_parts(parts.clone(), axum::body::Body::from(bytes.clone())),
+    )
+    .await;
+    // A rendered exception has already gone through rescue_action.
+    // It bypasses the controller's normal cache_buster after_action.
+    if res.extensions().get::<crate::proxy::Proxied>().is_some() || res.status().is_server_error() {
         return res;
     }
-    let (rails_page, mut res) = renders_rails_page(res).await;
-    if rails_page {
-        let Ok(again) = copy.body(axum::body::Body::from(bytes)) else {
-            return res;
-        };
-        let (p, b) = again.into_parts();
-        return crate::proxy::forward_parts(&app, p, b, "refusal or not found off the API").await;
+    if matches!(res.status().as_u16(), 401 | 403) && crate::after_write::who_user() == Some(None) {
+        return page::error_pages::rescue(&app, parts, axum::body::Body::from(bytes), Fallback::LOGIN_REQUIRED.0).await;
     }
-    if !xhr {
-        res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    match web_response(res).await {
+        Ok(res) => crate::routes::auth::login_redirect::cache_buster(xhr, res),
+        Err(why) => {
+            // require_context runs before the quiz action. The API response
+            // has no course shell, so restore that context for the web error.
+            let path = parts.uri.path();
+            if let Some((raw, rest)) = path.strip_prefix("/courses/").and_then(|p| p.split_once('/'))
+                && let Ok(Some(id)) = api::find::find_id(raw)
+            {
+                crate::after_write::note_error_at(page::error_pages::ErrorAt {
+                    ctx: Some(("Course", id)),
+                    js_env_from_view: true,
+                    tab: (rest.starts_with("quizzes/") && rest.matches('/').count() == 1).then_some("quizzes"),
+                    ..Default::default()
+                });
+            }
+            page::error_pages::rescue(&app, parts, axum::body::Body::from(bytes), why.0).await
+        }
     }
-    res
 }
 
-/// Whether Rails answers this off the API with an HTML page instead: a
-/// refusal (401, 403) or `ActiveRecord::RecordNotFound` (the API layer's
-/// standard 404 body). An action's own 404 JSON stays.
-async fn renders_rails_page(res: Response) -> (bool, Response) {
+/// Convert the standard API refusal and RecordNotFound only. An action's
+/// own 404 JSON stays intact.
+async fn web_response(res: Response) -> Result<Response, Fallback> {
     match res.status().as_u16() {
-        401 | 403 => (true, res),
+        401 | 403 => Err(Fallback::UNAUTHORIZED),
         404 => {
             let (parts, body) = res.into_parts();
             let bytes = axum::body::to_bytes(body, 1 << 16).await.unwrap_or_default();
-            let not_found = bytes.as_ref() == br#"{"errors":[{"message":"The specified resource does not exist."}]}"#;
-            (not_found, Response::from_parts(parts, axum::body::Body::from(bytes)))
+            if bytes.as_ref() == br#"{"errors":[{"message":"The specified resource does not exist."}]}"# {
+                Err(Fallback::NOT_FOUND)
+            } else {
+                Ok(Response::from_parts(parts, axum::body::Body::from(bytes)))
+            }
         }
-        _ => (false, res),
+        _ => Ok(res),
     }
 }
 

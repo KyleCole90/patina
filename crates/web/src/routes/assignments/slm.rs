@@ -5,10 +5,10 @@ use chrono::NaiveDateTime;
 
 use crate::api::Fallback;
 
-pub(super) use canvas_db::assignment_slm::SlmRun;
+pub(crate) use canvas_db::assignment_slm::SlmRun;
 
 /// Runs after the caller's writes: any error answers Rails' 500.
-pub(super) async fn recompute(pool: &canvas_db::PgPool, run: &SlmRun<'_>, now: NaiveDateTime) -> Result<(), Fallback> {
+pub(crate) async fn recompute(pool: &canvas_db::PgPool, run: &SlmRun<'_>, now: NaiveDateTime) -> Result<(), Fallback> {
     canvas_db::assignment_slm::recompute(pool, run, now).await.map_err(Fallback::after_write)
 }
 

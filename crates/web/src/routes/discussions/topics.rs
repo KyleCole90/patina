@@ -3117,7 +3117,7 @@ pub(crate) async fn duplicate(
             ResolvedContext::Course(_) => false,
         };
     let new_id =
-        duplicate_topic_rows(pool, &ctx, &topic, me, workflow_state, initial_pos, last_reply_at, hold, now).await?;
+        duplicate_topic_rows(pool, &ctx, &topic, me, workflow_state, initial_pos, last_reply_at, hold, None, now).await?;
     // the copy's assignment, saved with the topic
     let mut new_assignment = None;
     if let Some((aid, course, _)) = &graded_course {
@@ -3264,6 +3264,7 @@ pub(crate) async fn duplicate_topic_rows(
     initial_pos: Option<i32>,
     last_reply_at: Option<chrono::NaiveDateTime>,
     hold: bool,
+    title: Option<String>,
     now: chrono::NaiveDateTime,
 ) -> Result<i64, Fallback> {
     let subtopics = if topic.group_category_id.is_some() {
@@ -3274,13 +3275,10 @@ pub(crate) async fn duplicate_topic_rows(
     } else {
         None
     };
-    let copy_title = compute_copy_title(
-        pool,
-        ctx.context_type(),
-        ctx.id(),
-        topic.title.as_deref().unwrap_or(""),
-    )
-    .await?;
+    let copy_title = match title {
+        Some(title) => title,
+        None => compute_copy_title(pool, ctx.context_type(), ctx.id(), topic.title.as_deref().unwrap_or("")).await?,
+    };
     let new_id = ddb::duplicate_discussion_topic(
         pool,
         topic,

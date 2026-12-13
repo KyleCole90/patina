@@ -5896,6 +5896,23 @@ pub async fn set_override_assignment_version(pool: &PgPool, override_id: i64, ve
 /// association, plagiarism tool lookups, asset processors, an external tool tag,
 /// peer review or checkpoint sub-assignments, a topic, or an estimated duration.
 pub async fn duplicate_unsupported(pool: &PgPool, assignment_id: i64) -> Result<Option<&'static str>, sqlx::Error> {
+    duplicate_dependencies(pool, assignment_id, false).await
+}
+
+/// A caller copying the grading association must still preflight the
+/// remaining dependencies before it creates any records.
+pub async fn duplicate_unsupported_except_rubric(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    duplicate_dependencies(pool, assignment_id, true).await
+}
+
+async fn duplicate_dependencies(
+    pool: &PgPool,
+    assignment_id: i64,
+    copy_rubric: bool,
+) -> Result<Option<&'static str>, sqlx::Error> {
     let row: (bool, bool, bool, bool, bool, bool, bool, bool) = sqlx::query_as(
         "SELECT \
            EXISTS(SELECT 1 FROM rubric_associations WHERE association_type = 'Assignment' AND association_id = $1 AND workflow_state = 'active'), \
@@ -5911,7 +5928,7 @@ pub async fn duplicate_unsupported(pool: &PgPool, assignment_id: i64) -> Result<
     .fetch_one(pool)
     .await?;
     let reasons = [
-        (row.0, "assignment duplicate rubric"),
+        (row.0 && !copy_rubric, "assignment duplicate rubric"),
         (row.1, "assignment duplicate plagiarism tool"),
         (row.2, "assignment duplicate asset processors"),
         (row.3, "assignment duplicate external tool tag"),

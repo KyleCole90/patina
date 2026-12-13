@@ -5,14 +5,12 @@
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use canvas_db::outcomes_rubrics_writes as wdb;
 use canvas_jobs::progress as jprog;
 use canvas_jobs::queue::{Strand, priority};
 use canvas_jobs::ruby::{
     RubyOptions, RubyValue, Target as RubyTarget, progress_process_job, shard_id_from_default,
 };
-use canvas_policy::coursework_facts::{CourseworkScope, load as load_coursework};
-use canvas_policy::ids::{CourseId, UserId};
+use canvas_policy::ids::UserId;
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use serde_json::json;
 
@@ -134,7 +132,7 @@ async fn resolve_and_authorize_llm(
     let me = Some(UserId(me_id));
 
     let pool = call.ctx.app.db.default_pool();
-    let mut perm =
+    let perm =
         Perm::load(call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
 
     let enhanced = perm
@@ -154,52 +152,17 @@ async fn resolve_and_authorize_llm(
         return Ok(Err(unauthorized(call)));
     };
 
-    let assoc = match a_type.as_str() {
-        "Assignment" => {
-            let Some(asg) = wdb::find_assignment_for_rubric(pool, a_id).await? else {
-                return Ok(Err(unauthorized(call)));
-            };
-            let mut gscope = scope_for_context(&ctx, me);
-            gscope.courses.push(CourseId(asg.context_id));
-            let mut cw_scope = CourseworkScope::default();
-            cw_scope.assignments.push(asg.id);
-            let mut aperm = Perm::load(call, gscope, &OutcomesRubricsScope::default()).await?;
-            load_coursework(pool, &mut aperm.facts, &cw_scope).await?;
-            let (can_update, can_read) = aperm
-                .ask(|p| {
-                    let Some(a) = p.facts.coursework.assignments.get(&asg.id) else {
-                        return (false, false);
-                    };
-                    (p.grants(a, me, "update"), p.grants(a, me, "read"))
-                })
-                .await?;
-            let can_manage = aperm.context_grants(&ctx, me, "manage_rubrics").await?;
-            if !(can_update || (can_read && can_manage)) {
-                return Ok(Err(unauthorized(call)));
-            }
-            AssocObj {
-                class_name: "Assignment",
-                id: asg.id,
-            }
-        }
-        "Course" => {
-            if a_id != course.id {
-                return Err(Fallback("llm cross-course association_object"));
-            }
-            let can_update = perm.context_grants(&ctx, me, "update").await?;
-            let can_read = perm.context_grants(&ctx, me, "read").await?;
-            let can_manage = perm.context_grants(&ctx, me, "manage_rubrics").await?;
-            if !(can_update || (can_read && can_manage)) {
-                return Ok(Err(unauthorized(call)));
-            }
-            AssocObj {
-                class_name: "Course",
-                id: course.id,
-            }
-        }
-        _ => return Err(Fallback("llm unsupported association_type")),
+    let Some(target) =
+        super::rubrics_writes::load_assoc_target(pool, &ctx, Some(&a_type), Some(&a_id.to_string())).await?
+    else {
+        return Ok(Err(unauthorized(call)));
     };
-
+    let (_, allowed) = super::rubrics_writes::association_access(call, &ctx, me, Some(&target)).await?;
+    if !allowed {
+        return Ok(Err(unauthorized(call)));
+    }
+    let (class_name, id) = target.pair();
+    let assoc = AssocObj { class_name, id };
     Ok(Ok((ctx, me_id, assoc)))
 }
 
@@ -332,7 +295,7 @@ async fn llm_criteria_inner(call: Call, raw_course_id: String) -> Outcome {
         now,
     )
     .await
-    .map_err(|_| Fallback("llm_criteria progress create"))?;
+    .map_err(Fallback::after_write)?;
 
     let opts = RubyOptions {
         priority: priority::HIGH,
@@ -489,7 +452,7 @@ async fn llm_regenerate_criteria_inner(call: Call, raw_course_id: String) -> Out
         now,
     )
     .await
-    .map_err(|_| Fallback("llm_regenerate_criteria progress create"))?;
+    .map_err(Fallback::after_write)?;
 
     let opts = RubyOptions {
         priority: priority::HIGH,

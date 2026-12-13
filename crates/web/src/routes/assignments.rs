@@ -23,7 +23,7 @@ mod page_assignment;
 mod pages;
 pub(crate) use pages::syllabus_view;
 mod relock;
-mod slm;
+pub(crate) mod slm;
 pub(crate) use slm::checkpoints as slm_checkpoints;
 mod peer_assign;
 mod peer_review_crud;
@@ -36,7 +36,7 @@ mod web_actions;
 
 pub(crate) use api_crud::{create_bare_for_rest_topic, create_for_topic, destroy_assignment_saves, publish_for_rest_topic, update_for_rest_topic, update_for_topic};
 pub(crate) use duplicate::{duplicate_assignment, duplicate_assignment_in};
-pub(crate) use pages::course_inherited_string;
+pub(crate) use pages::{course_inherited_string, will_paginate};
 pub(super) use pages::{insert_show_conditional_release_env, native_assignment_allowed, native_return_url};
 pub(crate) use date_details::{
     apply_quiz_override_batch, check_new_topic_overrides, prepare_quiz_override_batch,
@@ -1038,16 +1038,26 @@ pub(crate) async fn refresh_participation_counts(
         return Ok(());
     }
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let gid = default_shard * canvas_core::id::IDS_PER_SHARD + course_id;
     let mut conn = pool.acquire().await?;
+    refresh_participation_counts_in(&mut conn, default_shard, course_id, times, now).await
+}
+
+pub(crate) async fn refresh_participation_counts_in(
+    conn: &mut canvas_db::PgConnection,
+    default_shard: i64,
+    course_id: i64,
+    times: usize,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let gid = default_shard * canvas_core::id::IDS_PER_SHARD + course_id;
     for _ in 0..times {
-        let progress = canvas_jobs::progress::create(&mut conn, "refresh_content_participation_counts", "Course", course_id, None, now)
+        let progress = canvas_jobs::progress::create(conn, "refresh_content_participation_counts", "Course", course_id, None, now)
             .await
             .map_err(Fallback::after_write)?;
         let mut opts = canvas_jobs::ruby::progress_job_options(canvas_jobs::ruby::shard_id_from_default(default_shard));
         opts.singleton = Some(format!("refresh_content_participation_counts:{gid}"));
         canvas_jobs::ruby::progress_process_job(
-            &mut conn,
+            conn,
             &progress,
             canvas_jobs::ruby::Target::ActiveRecord { class: "Course".into(), id: course_id },
             "refresh_content_participation_counts",

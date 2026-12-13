@@ -27,6 +27,8 @@ struct State {
     raised: Option<(String, String)>,
     /// Api.paginate may have set Link before serialization raised.
     link: Option<String>,
+    /// A web exception with a rescue page, after a committed write.
+    rescue: Option<crate::api::Fallback>,
     page: Option<Box<crate::page::Page>>,
     committed_page_ctx: Option<Box<crate::ctx::Ctx>>,
     /// Where a [`crate::api::Fallback::NOT_FOUND`] or `UNAUTHORIZED` was raised.
@@ -65,6 +67,23 @@ pub(crate) fn note_page(page: crate::page::Page) {
 
 pub(crate) fn take_page() -> Option<Box<crate::page::Page>> {
     STATE.try_with(|s| s.borrow_mut().page.take()).ok().flatten()
+}
+
+/// Render a Rails exception page after a write. If the exception page
+/// cannot be built, the proxy boundary answers the plain error here.
+pub(crate) fn rescue(error: crate::api::Fallback, at: crate::page::error_pages::ErrorAt) -> crate::api::Fallback {
+    note_error_at(at);
+    let _ = STATE.try_with(|s| s.borrow_mut().rescue = Some(error));
+    crate::api::Fallback::AFTER_WRITE
+}
+
+pub(crate) fn page_exception(error: RubyError, at: crate::page::error_pages::ErrorAt) -> crate::api::Fallback {
+    note_error(&error, &error);
+    rescue(crate::api::Fallback::RAISED, at)
+}
+
+pub(crate) fn take_rescue() -> Option<crate::api::Fallback> {
+    STATE.try_with(|s| s.borrow_mut().rescue.take()).ok().flatten()
 }
 
 pub(crate) fn note_error_at(at: crate::page::error_pages::ErrorAt) {

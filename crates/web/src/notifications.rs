@@ -2305,21 +2305,34 @@ pub(crate) async fn send_grade_notification(
         user_prefs.insert(uid, (send_obs_name, send_scores));
     }
 
-    let render_for = |uid: i64| -> (Rendered, String, String) {
-        let zone = zones.of(uid);
-        let (send_obs_name, send_score) = user_prefs.get(&uid).copied().unwrap_or((false, false));
-        let send_name = uid != ev.student_id && send_obs_name;
-        render_grade_notification_message(base, ev, a2_student, send_name, send_score, rqd, zone, now)
+    let (course_locale, account_locale) = ns::course_default_locale(pool, ev.course_id).await?;
+    let render_for = |uid: i64| {
+        let locale = infer_course_locale(
+            course_locale.as_deref(),
+            p.user_locales.get(&uid).map(String::as_str),
+            account_locale.as_deref(),
+        );
+        let (observe, scores) = user_prefs.get(&uid).copied().unwrap_or_default();
+        render_grade_notification_message(
+            base,
+            ev,
+            a2_student,
+            uid != ev.student_id && observe,
+            scores,
+            rqd,
+            zones.of(uid),
+            now,
+            locale,
+        )
     };
-
     let email: Vec<Rendered> = p.deliveries.iter().map(|d| render_for(d.user_id).0).collect();
     let mut summaries = Vec::with_capacity(p.summaries.len());
     for s in &p.summaries {
-        let (r, summary_body, summary_url) = render_for(s.user_id);
+        let (_, subject, body, url) = render_for(s.user_id);
         summaries.push(ns::SummaryText {
-            subject: r.subject,
-            url: Some(summary_url),
-            body: summary_body,
+            subject,
+            url: Some(url),
+            body,
             send_at: summary_send_at(s, default_shard, now)?,
         });
     }
@@ -2355,10 +2368,11 @@ fn render_grade_notification_message(
     rqd: bool,
     zone: &CalTz,
     now: chrono::NaiveDateTime,
-) -> (Rendered, String, String) {
-    use canvas_db::module_events::GradeNotificationKind;
+    locale: &str,
+) -> (Rendered, String, String, String) {
+    use canvas_db::module_events::GradeNotificationKind::{Graded, GradeChanged, Posted};
 
-    let link = if a2_student {
+    let link = if a2_student && ev.kind != Posted {
         format!("{base}/courses/{}/assignments/{}", ev.course_id, ev.assignment_id)
     } else {
         format!(
@@ -2366,248 +2380,171 @@ fn render_grade_notification_message(
             ev.course_id, ev.assignment_id, ev.student_id
         )
     };
-    let graded_str = canvas_serializers::locked_for::datetime_string_event(
-        zone.utc_to_local(ev.graded_at),
-        zone.utc_to_local(now),
-    );
-    let total_str = ev
-        .points_possible
-        .map(ruby_float_str)
-        .unwrap_or_else(|| "N/A".to_string());
-
-    let (subject, body, inner, summary, summary_url) = match ev.kind {
-        GradeNotificationKind::Graded => {
-            let subject = format!("Assignment Graded: {}, {}", ev.assignment_title, ev.course_name);
-            let mut body = String::new();
-            if send_name {
-                body.push_str(&format!(
-                    "{} has been graded for {}.\n\n",
-                    ev.assignment_title, ev.student_name
-                ));
-            } else {
-                body.push_str(&format!(
-                    "Your assignment {} has been graded.\n\n",
-                    ev.assignment_title
-                ));
-            }
-            body.push_str(&format!("graded: {graded_str}\n"));
-            if send_score {
-                if ev.excused {
-                    body.push_str("This assignment has been excused.\n");
-                } else if let Some(sc) = ev.score {
-                    if rqd {
-                        body.push_str(&format!("grade: {}\n", ev.letter_grade.as_deref().unwrap_or("")));
-                    } else {
-                        body.push_str(&format!("score: {} out of {total_str}\n", ruby_float_str(sc)));
-                    }
-                }
-            }
-            if ev.pending_review {
-                body.push_str("score pending review by the teacher");
-            }
-            body.push_str(&format!("\n\nYou can review the assignment here:\n{link}\n"));
-
-            let mut inner = String::from("\n");
-            if send_name {
-                inner.push_str(&format!(
-                    "{}\n\n",
-                    html_escape(&format!(
-                        "{} has been graded for {}.",
-                        ev.assignment_title, ev.student_name
-                    ))
-                ));
-            } else {
-                inner.push_str(&format!(
-                    "{}\n\n",
-                    html_escape(&format!(
-                        "Your assignment {} has been graded.",
-                        ev.assignment_title
-                    ))
-                ));
-            }
-            inner.push_str(&format!("<p>{}</p>\n\n", html_escape(&format!("graded: {graded_str}"))));
-            if send_score {
-                if ev.excused {
-                    inner.push_str("    <p>This assignment has been excused.</p>\n");
-                } else if let Some(sc) = ev.score {
-                    if rqd {
-                        inner.push_str(&format!(
-                            "      <p>{}</p>\n",
-                            html_escape(&format!("grade: {}", ev.letter_grade.as_deref().unwrap_or("")))
-                        ));
-                    } else {
-                        inner.push_str(&format!(
-                            "      <p>{}</p>\n",
-                            html_escape(&format!("score: {} out of {total_str}", ruby_float_str(sc)))
-                        ));
-                    }
-                }
-            }
-            let pending_txt = if ev.pending_review {
-                "score pending review by the teacher"
-            } else {
-                ""
-            };
-            inner.push_str(&format!("\n<p>{pending_txt}</p>\n"));
-
-            let mut summary = String::from("\n");
-            if send_name {
-                summary.push_str(&format!("  For {}\n", ev.student_name));
-            }
-            summary.push_str(&format!("graded: {graded_str}\n"));
-            if send_score {
-                if let Some(sc) = ev.score {
-                    if rqd {
-                        summary.push_str(&format!(
-                            "    grade: {}\n",
-                            ev.letter_grade.as_deref().unwrap_or("")
-                        ));
-                    } else {
-                        summary.push_str(&format!(
-                            "    score: {} out of {total_str}\n",
-                            ruby_float_str(sc)
-                        ));
-                    }
-                }
-            }
-            if ev.pending_review {
-                summary.push_str("score pending review by the teacher");
-            }
-            summary.push('\n');
-
-            let summary_url = format!("{base}/courses/{}/assignments/{}", ev.course_id, ev.assignment_id);
-            (subject, body, inner, summary, summary_url)
+    let scope = match ev.kind {
+        Graded => "submission_graded",
+        GradeChanged => "submission_grade_changed",
+        Posted => "submission_posted",
+    };
+    let date = zone.utc_to_local(ev.graded_at.unwrap_or(now));
+    let now = zone.utc_to_local(now);
+    let date = if locale == "en" {
+        canvas_serializers::locked_for::datetime_string_event(date, now)
+    } else {
+        crate::i18n::datetime_string_event(locale, date, now)
+    };
+    let title = ev.assignment_title.as_str();
+    let context = ev.course_name.as_str();
+    let vars = [
+        ("assignment", title),
+        ("assignment_title", title),
+        ("title", title),
+        ("context", context),
+        ("course", context),
+        ("name", ev.student_name.as_str()),
+        ("link", link.as_str()),
+        ("date", date.as_str()),
+        ("letter_grade", ev.letter_grade.as_deref().unwrap_or_default()),
+    ];
+    let translate = |format: &str, key: &str, default: &str| {
+        crate::i18n::t(locale, &format!("messages.{scope}.{format}.{key}"), default, &vars)
+    };
+    let inferred = |default: &str| crate::i18n::t_inferred(locale, default, &vars);
+    let subject = |format: &str| match ev.kind {
+        Graded => translate(format, "subject", "Assignment Graded: %{assignment}, %{context}"),
+        GradeChanged if format == "summary" => translate(format, "subject", "Grade Changed: %{title}, %{context}"),
+        GradeChanged => translate(format, "subject", "Grade Changed: %{assignment}, %{context}"),
+        Posted if format == "summary" => inferred("Grade changes and new comments released for: %{title}, %{course}"),
+        Posted => inferred("Submission Posted: %{title}, %{course}"),
+    };
+    let intro = |format: &str| match ev.kind {
+        Graded if send_name => inferred("%{assignment} has been graded for %{name}."),
+        Graded => translate(format, "body", "Your assignment %{assignment} has been graded."),
+        GradeChanged if send_name => inferred("The grade on assignment %{assignment_title} has been changed for %{name}."),
+        GradeChanged => translate(format, "body", "The grade on your assignment %{assignment_title} has been changed."),
+        Posted => translate(format, "body", "Your instructor has released grade changes and new comments for %{title}. These changes are now viewable."),
+    };
+    let graded = |format: &str| match ev.kind {
+        GradeChanged => translate(format, "regraded_date", "re-graded: %{date}"),
+        _ => translate(format, "graded_date", "graded: %{date}"),
+    };
+    let score_line = |format: &str| {
+        if !send_score {
+            return None;
         }
-        GradeNotificationKind::GradeChanged => {
-            let subject = format!("Grade Changed: {}, {}", ev.assignment_title, ev.course_name);
-            let mut body = String::from("\n");
-            if send_name {
-                body.push_str(&format!(
-                    "The grade on assignment {} has been changed for {}.\n\n",
-                    ev.assignment_title, ev.student_name
-                ));
-            } else {
-                body.push_str(&format!(
-                    "The grade on your assignment {} has been changed.\n\n",
-                    ev.assignment_title
-                ));
-            }
-            body.push_str(&format!("re-graded: {graded_str}\n"));
-            if send_score {
-                if ev.excused {
-                    body.push_str("    This assignment has been excused.\n");
-                } else if let Some(sc) = ev.score {
-                    if rqd {
-                        body.push_str(&format!(
-                            "      grade: {}\n",
-                            ev.letter_grade.as_deref().unwrap_or("")
-                        ));
-                    } else {
-                        body.push_str(&format!(
-                            "      score: {} out of {total_str}\n",
-                            ruby_float_str(sc)
-                        ));
-                    }
-                }
-            }
-            body.push('\n');
-            if ev.pending_review {
-                body.push_str("score pending review by the teacher");
-            }
-            body.push_str(&format!("\n\nYou can review the assignment here:\n{link}\n"));
-
-            let mut inner = String::from("\n");
-            if send_name {
-                inner.push_str(&format!(
-                    "  <p>{}</p>\n",
-                    html_escape(&format!(
-                        "The grade on assignment {} has been changed for {}.",
-                        ev.assignment_title, ev.student_name
-                    ))
-                ));
-            } else {
-                inner.push_str(&format!(
-                    "  <p>{}</p>\n",
-                    html_escape(&format!(
-                        "The grade on your assignment {} has been changed.",
-                        ev.assignment_title
-                    ))
-                ));
-            }
-            inner.push_str(&format!(
-                "\n<p>{}</p>\n\n",
-                html_escape(&format!("re-graded: {graded_str}"))
-            ));
-            if send_score {
-                if ev.excused {
-                    inner.push_str("    <p>This assignment has been excused.</p>\n");
-                } else if let Some(sc) = ev.score {
-                    if rqd {
-                        inner.push_str(&format!(
-                            "      <p>{}</p>\n",
-                            html_escape(&format!("grade: {}", ev.letter_grade.as_deref().unwrap_or("")))
-                        ));
-                    } else {
-                        inner.push_str(&format!(
-                            "      <p>{}</p>\n",
-                            html_escape(&format!("score: {} out of {total_str}", ruby_float_str(sc)))
-                        ));
-                    }
-                }
-            }
-            let pending_txt = if ev.pending_review {
-                "score pending review by the teacher"
-            } else {
-                ""
-            };
-            inner.push_str(&format!("\n<p>{pending_txt}</p>\n"));
-
-            let mut summary = String::new();
-            if send_name {
-                summary.push_str(&format!("  For {}\n", ev.student_name));
-            }
-            summary.push_str(&format!("re-graded: {graded_str}\n"));
-            if send_score {
-                if let Some(sc) = ev.score {
-                    if rqd {
-                        summary.push_str(&format!(
-                            "    grade: {}\n",
-                            ev.letter_grade.as_deref().unwrap_or("")
-                        ));
-                    } else {
-                        summary.push_str(&format!(
-                            "    score: {} out of {total_str}\n",
-                            ruby_float_str(sc)
-                        ));
-                    }
-                }
-            }
-            if ev.pending_review {
-                summary.push_str("score pending review by the teacher");
-            }
-            summary.push('\n');
-
-            let summary_url = format!(
-                "{base}/courses/{}/assignments/{}/submissions/{}",
-                ev.course_id, ev.assignment_id, ev.student_id
-            );
-            (subject, body, inner, summary, summary_url)
+        if ev.excused && format != "summary" {
+            return Some(translate(format, "excused", "This assignment has been excused."));
         }
+        let score = ev.score?;
+        if rqd {
+            return Some(translate(format, "grade", "grade: %{letter_grade}"));
+        }
+        let separator = crate::i18n::t(locale, "number.format.separator", ".", &[]);
+        let format_number = |n| ruby_float_str(n).replace('.', &separator);
+        let total = ev
+            .points_possible
+            .map(format_number)
+            .unwrap_or_else(|| translate(format, "not_applicable", "N/A"));
+        Some(crate::i18n::t(
+            locale,
+            &format!("messages.{scope}.{format}.score"),
+            "score: %{score} out of %{total}",
+            &[("score", &format_number(score)), ("total", &total)],
+        ))
+    };
+    let pending = |format: &str| {
+        if !ev.pending_review {
+            return String::new();
+        }
+        let key = if ev.kind == GradeChanged {
+            "score_pending"
+        } else {
+            "score_pending_review"
+        };
+        translate(format, key, "score pending review by the teacher")
     };
 
+    // The three ERB templates use different paragraph breaks and indentation.
+    let mut body = match ev.kind {
+        Graded => format!("{}\n\n", intro("email")),
+        GradeChanged => format!("\n{}\n\n", intro("email")),
+        Posted => format!("\n{}\n", intro("email")),
+    };
+    let escaped = html_escape(&intro("email.html"));
+    let mut inner = match ev.kind {
+        Graded => format!("\n{escaped}\n\n"),
+        GradeChanged => format!("\n  <p>{escaped}</p>\n\n"),
+        Posted => format!("\n<p>{escaped}</p>\n\n"),
+    };
+    let mut summary = String::new();
+    if matches!(ev.kind, Graded | Posted) {
+        summary.push('\n');
+    }
+    if send_name && ev.kind != Posted {
+        summary.push_str(&format!("  {}\n", inferred("For %{name}")));
+    }
+    if ev.kind != Posted || ev.graded_at.is_some() {
+        let indent = if ev.kind == Posted { "  " } else { "" };
+        body.push_str(&format!("{indent}{}\n", graded("email")));
+        inner.push_str(&format!("{indent}<p>{}</p>\n", html_escape(&graded("email.html"))));
+        summary.push_str(&format!("{indent}{}\n", graded("summary")));
+    }
+    inner.push('\n');
+    if ev.kind == Posted {
+        body.push('\n');
+    }
+    if let Some(line) = score_line("email") {
+        let indent = if ev.excused { "    " } else { "      " };
+        let prefix = if ev.kind == Graded { "" } else { indent };
+        body.push_str(&format!("{prefix}{line}\n"));
+        inner.push_str(&format!(
+            "{indent}<p>{}</p>\n",
+            html_escape(&score_line("email.html").unwrap_or_default())
+        ));
+    }
+    if let Some(line) = score_line("summary") {
+        summary.push_str(&format!("    {line}\n"));
+    }
+    if ev.kind == GradeChanged {
+        body.push('\n');
+    }
+    body.push_str(&format!("{}\n\n", pending("email")));
+    summary.push_str(&format!("{}\n", pending("summary")));
+    inner.push_str(&format!("\n<p>{}</p>\n", html_escape(&pending("email.html"))));
+    let label = if ev.kind == Posted {
+        body.push_str(&format!(
+            "{}\n",
+            translate("email", "link_message", "You can view it here: %{link}.")
+        ));
+        translate("email.html", "link", "You can view it here")
+    } else {
+        body.push_str(&format!(
+            "{}\n{link}\n",
+            translate("email", "link_message", "You can review the assignment here:")
+        ));
+        translate("email.html", "link_message", "You can review the assignment here")
+    };
     let footer = format!(
-        "<a href=\"{}\">\n    You can review the assignment here\n  </a>",
-        html_escape(&link)
+        "<a href=\"{}\">\n    {}\n  </a>",
+        html_escape(&link),
+        html_escape(&label)
     );
+    let summary_url = if ev.kind == Graded {
+        format!("{base}/courses/{}/assignments/{}", ev.course_id, ev.assignment_id)
+    } else {
+        format!(
+            "{base}/courses/{}/assignments/{}/submissions/{}",
+            ev.course_id, ev.assignment_id, ev.student_id
+        )
+    };
     let r = Rendered {
-        subject,
-        body: with_footer(base, &body),
-        html_body: layout(base, &inner, Some(&footer)),
-        url: Some(link),
+        subject: subject("email.html"),
+        body: with_footer_loc(base, locale, &body),
+        html_body: layout_loc(base, locale, &inner, Some(&footer)),
+        url: Some(link.clone()),
         from_name: Some(ev.course_name.clone()),
         reply_to_name: None,
     };
-    (r, summary, summary_url)
+    (r, subject("summary"), summary, summary_url)
 }
 
 pub(crate) struct SubmissionCommentNotif<'a> {
@@ -2936,4 +2873,224 @@ fn simple_comment_html(text: &str) -> String {
     } else {
         format!("<p>{}</p>", html_escape(text).replace('\n', "<br/>"))
     }
+}
+
+/// Instructor messages sent by BroadcastPolicies::SubmissionPolicy.
+pub(crate) async fn send_instructor_notice(
+    pool: &canvas_db::PgPool,
+    base: &str,
+    kind: canvas_db::module_events::InstructorNotice,
+    notice: &Notification,
+    submission_id: i64,
+    recipients: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::module_events::InstructorNotice as Kind;
+    if recipients.is_empty() { return Ok(()); }
+    let Some(sub)=canvas_db::submissions_grading::load_submission_by_id(pool,submission_id).await? else {return Ok(())};
+    let Some(asg)=canvas_db::speedgrader_rows::assignment_by_id(pool,sub.assignment_id).await? else {return Ok(())};
+    let root=match asg.root_account_id.or(sub.root_account_id) {
+        Some(id)=>id,
+        None=>canvas_db::courses_rows::course_by_id(pool,asg.context_id).await?.ok_or(Fallback::AFTER_WRITE)?.root_account_id,
+    };
+    if suppressed(pool,root,notice.category.as_deref().unwrap_or("")).await? { return Ok(()); }
+    let plan=ns::plan_full(pool,notice,recipients,true,true,true,false).await?
+        .map_err(Fallback::after_write)?;
+    let course_id = asg.context_id;
+    let (course_name, course_code) = ns::course_names(pool, course_id).await?;
+    let anonymous = crate::routes::speedgrader::common::anonymize_students(pool, &asg).await?;
+    let name = canvas_db::assignments_store::user_name_by_id(pool, sub.user_id)
+        .await?
+        .unwrap_or_default();
+    let title = asg.title.as_deref().unwrap_or_default();
+    let assignment = asg.id;
+    let link = match kind {
+        Kind::GroupLate(_) => format!("{base}/courses/{course_id}/assignments/{assignment}"),
+        _ if anonymous => format!(
+            "{base}/courses/{course_id}/gradebook/speed_grader?anonymous_id={}&assignment_id={assignment}",
+            sub.anonymous_id.as_deref().unwrap_or_default()
+        ),
+        _ => format!(
+            "{base}/courses/{course_id}/assignments/{assignment}/submissions/{}",
+            sub.user_id
+        ),
+    };
+    let group = match kind {
+        Kind::GroupLate(id) => canvas_db::users_rows::active_collaborative_group_names(pool, &[id])
+            .await?
+            .pop()
+            .map(|(_, name)| name)
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    let (course_locale, account_locale) = ns::course_default_locale(pool, course_id).await?;
+    let recipient_locale = |uid: i64| infer_course_locale(
+        course_locale.as_deref(), plan.user_locales.get(&uid).map(String::as_str), account_locale.as_deref(),
+    );
+    let vars = [
+        ("assignment_title", title),
+        ("assignment_name", title),
+        ("user_name", name.as_str()),
+        ("course_name", course_name.as_str()),
+        ("group_name", group.as_str()),
+    ];
+    let (subject, summary_subject, body, scope) = match (kind, anonymous) {
+        (Kind::Submitted, true) => (
+            "Anonymous Submission: %{assignment_title}",
+            "Anonymous Submission: %{assignment_title}",
+            "A student has just turned in a submission for %{assignment_title} in the course %{course_name}",
+            "messages.assignment_submitted.email",
+        ),
+        (Kind::Submitted, false) => (
+            "Submission: %{user_name}, %{assignment_title}",
+            "Submission: %{user_name}, %{assignment_title}",
+            "%{user_name} has just turned in a submission for %{assignment_title} in the course %{course_name}",
+            "messages.assignment_submitted.email",
+        ),
+        (Kind::Resubmitted, true) => (
+            "Anonymous Re-Submission: %{assignment_title}",
+            "Anonymous Re-Submission: %{assignment_title}",
+            "A student has just turned in a re-submission for %{assignment_title} in the course %{course_name}",
+            "messages.assignment_resubmitted.email",
+        ),
+        (Kind::Resubmitted, false) => (
+            "Re-Submission: %{user_name}, %{assignment_title}",
+            "Re-Submission: %{user_name}, %{assignment_title}",
+            "%{user_name} has just turned in a re-submission for %{assignment_title} in the course %{course_name}",
+            "messages.assignment_resubmitted.email",
+        ),
+        (Kind::Late, true) => (
+            "Late anonymous assignment: A student has submitted late for %{assignment_title}",
+            "Late Anonymous Assignment: %{assignment_name}",
+            "A student has just turned in a late submission for %{assignment_name} in the course %{course_name}",
+            "messages.assignment_submitted_late.email",
+        ),
+        (Kind::Late, false) => (
+            "Late assignment: %{user_name} has submitted late for %{assignment_title}",
+            "Late Assignment: %{user_name}, %{assignment_name}",
+            "%{user_name} has just turned in a late submission for %{assignment_name} in the course %{course_name}",
+            "messages.assignment_submitted_late.email",
+        ),
+        (Kind::GroupLate(_), _) => (
+            "Late Assignment: %{group_name}, %{assignment_name}",
+            "Late Assignment: %{group_name}, %{assignment_name}",
+            "The group %{group_name} has just turned in a late submission for %{assignment_name} in the course %{course_name}.",
+            "messages.group_assignment_submitted_late.email",
+        ),
+    };
+    let is_group = matches!(kind, Kind::GroupLate(_));
+    let render = |uid: i64| {
+        let locale = recipient_locale(uid);
+        let translate = |key: &str, text: &str| crate::i18n::t(locale, &format!("{scope}.{key}"), text, &vars);
+        let view = "You can view the submission here";
+        let click = "Click here to view the submission";
+        let label = match kind {
+            Kind::GroupLate(_) => translate("html.view_submission_here", view),
+            Kind::Late => translate("html.link", click),
+            _ => crate::i18n::t_inferred(locale, click, &[]),
+        };
+        let footer = format!(
+            "<a href=\"{}\">\n    {}\n  </a>",
+            html_escape(&link),
+            html_escape(&label)
+        );
+        let label = translate(
+            if is_group {
+                "view_submission_here"
+            } else {
+                "view_submission"
+            },
+            view,
+        );
+        let label = crate::i18n::before_label(locale, &label);
+        let (subject, text, inner) = if is_group {
+            (
+                translate("html.subject", subject),
+                translate("body", body),
+                format!("<p>{}</p>", html_escape(&translate("html.body", body))),
+            )
+        } else {
+            let text = crate::i18n::t_inferred(locale, body, &vars);
+            let inner = format!("<p>\n  {}\n</p>", html_escape(&text));
+            (crate::i18n::t_inferred(locale, subject, &vars), text, inner)
+        };
+        // The late submission templates have a presenter assignment and
+        // an extra blank line on either side of the message.
+        let pad = if matches!(kind, Kind::Late) && !is_group {
+            "\n"
+        } else {
+            ""
+        };
+        Rendered {
+            subject,
+            body: with_footer_loc(base, locale, &format!("{pad}{text}\n\n{label}\n{link}{pad}")),
+            html_body: layout_loc(base, locale, &format!("{pad}{inner}{pad}"), Some(&footer)),
+            url: Some(link.clone()),
+            from_name: Some(course_name.clone()),
+            reply_to_name: None,
+        }
+    };
+    let email: Vec<_> = plan.deliveries.iter().map(|d| render(d.user_id)).collect();
+    let dashboard: Vec<_> = plan.dashboard.iter().copied().map(render).collect();
+    let zones = Zones::load(pool, recipients, root).await?;
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let mut summaries = Vec::new();
+    for item in &plan.summaries {
+        let locale = recipient_locale(item.user_id);
+        let (subject, body) = if is_group {
+            (
+                crate::i18n::t(
+                    locale,
+                    "messages.group_assignment_submitted_late.summary.subject",
+                    summary_subject,
+                    &vars,
+                ),
+                crate::i18n::t(
+                    locale,
+                    "messages.group_assignment_submitted_late.summary.body",
+                    "The group %{group_name} turned in a late submission for %{assignment_name} in the course %{course_name}.",
+                    &vars,
+                ),
+            )
+        } else {
+            let zone = zones.of(item.user_id);
+            let submitted = zone.utc_to_local(sub.submitted_at.unwrap_or(now));
+            let local_now = zone.utc_to_local(now);
+            let date = if locale == "en" {
+                canvas_serializers::locked_for::datetime_string_event(submitted, local_now)
+            } else {
+                crate::i18n::datetime_string_event(locale, submitted, local_now)
+            };
+            (
+                crate::i18n::t_inferred(locale, summary_subject, &vars),
+                crate::i18n::t_inferred(locale, "turned in: %{submission_date}", &[("submission_date", &date)]) + "\n",
+            )
+        };
+        summaries.push(ns::SummaryText {
+            subject,
+            url: Some(link.clone()),
+            body,
+            send_at: summary_send_at(item, default_shard, now)?,
+        });
+    }
+    let stream = ns::StreamCtx {
+        context_type: "Course",
+        context_id: course_id,
+        short_name: &course_code,
+    };
+    ns::write_full(
+        pool,
+        notice,
+        &plan,
+        "Submission",
+        submission_id,
+        Some(root),
+        &email,
+        &summaries,
+        &dashboard,
+        &stream,
+        now,
+    )
+    .await?;
+    Ok(())
 }

@@ -3,7 +3,6 @@
 //! - `POST /courses/:course_id/modules/:module_id/reorder` (`reorder_items`)
 //! - `POST /courses/:course_id/modules/:id` and `/modules/items/:id` with `_method=delete`
 
-use crate::api::paginate::ruby_to_i128;
 use crate::api::raised::{before_write, int4};
 use std::collections::{HashMap, HashSet};
 
@@ -17,7 +16,7 @@ use super::web_actions::{
 };
 use super::{
     ModPerm, Outcome, check_english, course_has_course_paces_setting, find_course, parse_id,
-    redirect_302, require_web_user, wants_json, web_json, web_unauthorized, web_unauthorized_in,
+    redirect_302, require_web_user, wants_json, web_json, web_unauthorized_in,
 };
 use crate::api::params::Param;
 use crate::api::{ApiError, Call, Fallback};
@@ -368,7 +367,7 @@ pub(crate) async fn reorder_items_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -783,7 +782,7 @@ pub(crate) async fn update_module_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module id")?;
+    let module_id = parse_id(&raw_module)?;
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let Some(cm) = mdb::context_modules_by_ids(pool, &[module_id])
@@ -810,7 +809,7 @@ pub(crate) async fn update_module_action(
         && call.params.value("unpublish").is_some_and(|v| !matches!(v, Param::Null | Param::Bool(false)));
     let pub_tag_ops = if want_publish {
         let tags = mdb::module_non_deleted_tags(pool, cm.id).await?;
-        super::api_modules_writes::plan_module_tags_publish(pool, &perm, &course, &tags, true).await?
+        super::api_modules_writes::plan_module_tags_publish(&call, &mut perm, &course, &tags, true).await?
     } else {
         vec![]
     };
@@ -824,10 +823,11 @@ pub(crate) async fn update_module_action(
                 if cm.workflow_state != target_wf {
                     mdb::update_module_workflow_state(&mut tx, cm.id, target_wf, now).await?;
                 }
-                if want_publish {
+                let (saved, effects) =
                     super::api_modules_writes::apply_tag_publish_ops(&mut *tx, &course, me, pub_tag_ops, now).await?;
-                }
                 tx.commit().await?;
+                effects.finish(&call, &course, now).await?;
+                super::course_paces::after_tag_saves(pool, &course, &saved, now).await?;
                 return Err(Fallback::after_write(crate::after_write::RubyError {
                     class: "NoMethodError",
                     message: format!("undefined method 'permit' for {}", crate::api::raised::receiver(other)),
@@ -846,10 +846,11 @@ pub(crate) async fn update_module_action(
                 if cm.workflow_state != target_wf {
                     mdb::update_module_workflow_state(&mut tx, cm.id, target_wf, now).await?;
                 }
-                if want_publish {
+                let (saved, effects) =
                     super::api_modules_writes::apply_tag_publish_ops(&mut *tx, &course, me, pub_tag_ops, now).await?;
-                }
                 tx.commit().await?;
+                effects.finish(&call, &course, now).await?;
+                super::course_paces::after_tag_saves(pool, &course, &saved, now).await?;
             }
             return Ok(call.error(e));
         }
@@ -1128,12 +1129,10 @@ pub(crate) async fn update_module_action(
         if cm.workflow_state != target_wf {
             mdb::update_module_workflow_state(&mut tx, cm.id, target_wf, now).await?;
         }
-        let saved_tags = if want_publish {
-            super::api_modules_writes::apply_tag_publish_ops(&mut *tx, &course, me, pub_tag_ops, now).await?
-        } else {
-            vec![]
-        };
+        let (saved_tags, effects) =
+            super::api_modules_writes::apply_tag_publish_ops(&mut *tx, &course, me, pub_tag_ops, now).await?;
         tx.commit().await?;
+        effects.finish(&call, &course, now).await?;
         if !saved_tags.is_empty() {
             super::course_paces::after_tag_saves(pool, &course, &saved_tags, now).await?;
         }

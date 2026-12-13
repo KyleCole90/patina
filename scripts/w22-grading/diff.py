@@ -25,7 +25,7 @@ HEADERS = [
 
 def seed():
     global RAILS, RUST
-    out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=subprocess.DEVNULL)
+    out = subprocess.check_output(SEED_CMD, shell=True, text=True)
     s = json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
     same = RAILS == RUST
     subprocess.run(["docker", "restart", RAILS_C], stdout=subprocess.DEVNULL, check=True)
@@ -73,7 +73,7 @@ def send(base, s, c):
     if c.who:
         h["X-Canvas-Test-Pseudonym"] = str(s[c.who + "_p"])
     h.update(c.headers)
-    data = None
+    data = c.raw_body
     if c.json_body is not None:
         data = json.dumps(c.json_body).encode()
         h["Content-Type"] = "application/json"
@@ -223,6 +223,8 @@ MASK = {"request_context_id", "backtrace", "uuid", "pid", "hostname", "request_i
 # (`UserAccountAssociation` upserts use the database's now()), so two Rails
 # runs differ.
 MASK_TABLE = {("user_account_associations", "updated_at"),
+              # ResourceLink generates two independent SecureRandom.uuid values on insert.
+              ("lti_resource_links", "lookup_uuid"), ("lti_resource_links", "resource_link_uuid"),
               # `update_or_create_participant` stamps both servers' wall clocks
               ("discussion_entry_participants", "created_at"), ("discussion_entry_participants", "updated_at"),
               # `ModerationGrader#anonymous_id` is randomly generated per run
@@ -242,7 +244,7 @@ def masked(cols, lines, table=""):
         if "yaml" in names:
             i = names.index("yaml")
             if i < len(f):
-                f[i] = re.sub(r'lti_id: [0-9a-f-]{36}', 'lti_id: M', f[i])
+                f[i] = re.sub(r"(lti_id|lti_context_id): '?[0-9a-f-]{36}'?", r'\1: M', f[i])
         if "data" in names:
             i = names.index("data")
             if i < len(f):
@@ -268,9 +270,29 @@ def full_diff(ta, tb):
             x, y = ra.get(k), rb.get(k)
             if x == y:
                 continue
+            if os.environ.get("DUMP"):
+                with open(f"{os.environ['DUMP']}.{idx}.rows", "a") as details:
+                    print(json.dumps([t, k, names, x, y]), file=details)
             if x is None or y is None:
                 probs.append(f"table {t} row {k}: only in {'rust' if x is None else 'rails'}: {(x or y)[:12]}")
                 continue
+            # SLM and insert_all stamp new rows with PostgreSQL transaction time.
+            # Limit the comparison to wall-clock stamps generated after the seed.
+            if t in ("submissions", "context_module_progressions", "user_lmgb_outcome_orderings"):
+                for col in ["created_at", "updated_at"]:
+                    if col in names:
+                        i = names.index(col)
+                        if x[i] >= wall_start and y[i] >= wall_start and x[i][:10] == y[i][:10] == SEED_DAY:
+                            x[i] = y[i] = "WALLTIME"
+                # The SLM assigns each inserted stub a random five-character id.
+                if t == "submissions" and "anonymous_id" in names and "created_at" in names:
+                    ident = names.index("anonymous_id")
+                    if x[names.index("created_at")] == y[names.index("created_at")] == "WALLTIME" and all(
+                            re.fullmatch(r"[a-zA-Z0-9]{5}", row[ident]) for row in (x, y)):
+                        x[ident] = y[ident] = "ANON"
+                if x == y:
+                    continue
+
             def show(a, b):
                 k = next((j for j in range(min(len(a), len(b))) if a[j] != b[j]), min(len(a), len(b)))
                 k = max(0, k - 30)
@@ -287,6 +309,7 @@ if os.environ.get("ONLY"):
 read_idxs = [i for i, c in enumerate(initial_cases) if not c.write]
 write_idxs = [i for i, c in enumerate(initial_cases) if c.write]
 snap = snapshot_db() if write_idxs else None
+wall_start = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
 # FORCE_SQL: schema SQL run after the seed and snapshot (restores are
 # data-only, so a trigger here stays for every case), to force an error.
 if os.environ.get("FORCE_SQL"):

@@ -71,7 +71,7 @@ async fn convert_tag_overrides_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
+    let module_id = parse_id(&raw_module)?;
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
@@ -237,7 +237,7 @@ async fn overrides_index_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -346,7 +346,7 @@ async fn overrides_bulk_update_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
+    let module_id = parse_id(&raw_module)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -703,7 +703,7 @@ async fn rules_index_action(call: Call, raw_course: String, lang: Option<String>
     }
 
     let trigger_id = match call.params.get("trigger_assignment_id").filter(|s| !s.is_empty()) {
-        Some(raw) => Some(parse_id(raw, "non-numeric trigger_assignment_id")?),
+        Some(raw) => Some(parse_id(raw)?),
         None => None,
     };
     let includes = ruby_array(&call.params, "include");
@@ -730,7 +730,7 @@ async fn rules_show_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let rule_id = parse_id(&raw_id, "non-numeric rule id")?;
+    let rule_id = parse_id(&raw_id)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -1208,7 +1208,7 @@ async fn rules_update_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let rule_id = parse_id(&raw_id, "non-numeric rule id")?;
+    let rule_id = parse_id(&raw_id)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -1399,7 +1399,7 @@ async fn rules_destroy_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let rule_id = parse_id(&raw_id, "non-numeric rule id")?;
+    let rule_id = parse_id(&raw_id)?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -1555,7 +1555,7 @@ async fn stats_students_per_range_action(
     else {
         return Ok(bad_request_msg(&call, "trigger_assignment required"));
     };
-    let trig_id = parse_id(raw_trig, "non-numeric trigger_assignment")?;
+    let trig_id = parse_id(raw_trig)?;
 
     let rules = mdb::conditional_release_rules_for_course(pool, course.id, Some(trig_id)).await?;
     let Some(rule) = rules.into_iter().next() else {
@@ -1742,7 +1742,7 @@ async fn stats_student_details_action(
     else {
         return Ok(bad_request_msg(&call, "trigger_assignment required"));
     };
-    let trig_id = parse_id(raw_trig, "non-numeric trigger_assignment")?;
+    let trig_id = parse_id(raw_trig)?;
 
     let rules = mdb::conditional_release_rules_for_course(pool, course.id, Some(trig_id)).await?;
     let Some(rule) = rules.into_iter().next() else {
@@ -1752,7 +1752,7 @@ async fn stats_student_details_action(
     let Some(raw_stu) = call.params.get("student_id").filter(|s| !s.is_empty()) else {
         return Ok(bad_request_msg(&call, "student_id required"));
     };
-    let student_id = parse_id(raw_stu, "non-numeric student_id")?;
+    let student_id = parse_id(raw_stu)?;
 
     if !mdb::cr_student_assigned_to_assignment(pool, course.id, trig_id, student_id).await? {
         return Ok(bad_request_msg(&call, "student not assigned to assignment"));

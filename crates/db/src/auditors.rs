@@ -57,6 +57,18 @@ pub async fn ensure_flag_audit_partition(
     ]).await
 }
 
+pub async fn ensure_grade_change_partition(conn: &mut PgConnection, at: NaiveDateTime) -> Result<String, sqlx::Error> {
+    ensure_partition(conn, at, "auditor_grade_change_records", &[
+        ("account_id", "accounts"),
+        ("root_account_id", "accounts"),
+        ("assignment_id", "assignments"),
+        ("grader_id", "users"),
+        ("student_id", "users"),
+        ("submission_id", "submissions"),
+        ("grading_period_id", "grading_periods"),
+    ]).await
+}
+
 async fn ensure_partition(
     conn: &mut PgConnection,
     at: NaiveDateTime,

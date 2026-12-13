@@ -22,8 +22,10 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
     raw_course: String,
     raw_id: String,
 ) -> Result<Response, Fallback> {
-    let cid = parse_id(&raw_course, "non-numeric course_id")?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let cid = crate::api::find::course_id_in(&req.ctx, &raw_course)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?;
+    let tag_id = parse_id(&raw_id)?;
     let shell = if req.ctx.login.is_some() {
         Shell::load(&req).await?
     } else {

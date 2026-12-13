@@ -1092,31 +1092,25 @@ async fn perform_save(
                 db::update_wiki_page_title_only(&mut tx, bid, &cased, now).await?;
             }
         }
-        let exclude = existing.map(|p| p.id);
-        if db::existing_title_match(&mut tx, ctx.context_type(), ctx.id(), &final_title, exclude).await? {
-            if ends_with_dash_digits(&final_title) {
-                tx.rollback().await.ok();
-                return Ok(call.error(ApiError::Json(
-                    StatusCode::BAD_REQUEST,
-                    errors_json(&[(
-                        "title",
-                        "A page with this title already exists. Please choose a different title.",
-                    )]),
-                )));
-            }
-            let mut n = 2u32;
-            loop {
-                let suffix = format!("-{n}");
-                let max_prefix = MAX_TITLE_LEN.saturating_sub(suffix.len());
-                let prefix: String = final_title.chars().take(max_prefix).collect();
-                let candidate = format!("{prefix}{suffix}");
-                if !db::existing_title_match(&mut tx, ctx.context_type(), ctx.id(), &candidate, exclude).await? {
-                    final_title = candidate;
-                    break;
-                }
-                n += 1;
-            }
-        }
+        let Some(title) = unique_page_title(
+            &mut tx,
+            ctx.context_type(),
+            ctx.id(),
+            final_title,
+            existing.map(|p| p.id),
+        )
+        .await?
+        else {
+            tx.rollback().await.ok();
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                errors_json(&[(
+                    "title",
+                    "A page with this title already exists. Please choose a different title.",
+                )]),
+            )));
+        };
+        final_title = title;
     }
 
     // `ensure_unique_url`
@@ -1722,7 +1716,7 @@ pub(crate) async fn duplicate(
         )));
     }
     let now = call.ctx.clock.now_naive();
-    let dup = duplicate_page_rows(&call, &ctx, &wiki, &page, now).await?;
+    let dup = duplicate_page_rows(&call, &ctx, &wiki, &page, None, now).await?;
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[dup.id]).await.map_err(Fallback::after_write)?;
     render_single_page(&call, &ctx, &wiki, &dup, &mut perm)
         .await
@@ -1736,22 +1730,26 @@ pub(crate) async fn duplicate_page_rows(
     ctx: &PageContext,
     wiki: &WikiRow,
     page: &WikiPageRow,
+    title: Option<String>,
     now: chrono::NaiveDateTime,
 ) -> Result<WikiPageRow, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let orig_title = page.title.as_deref().unwrap_or("");
-    let copy_title = compute_copy_title(pool, wiki.id, orig_title).await?;
+    let copy_title = match title {
+        Some(title) => title,
+        None => compute_copy_title(pool, wiki.id, orig_title).await?,
+    };
     let base_url = crate::stringex::url_for(&copy_title);
 
     // `result.assignment = assignment.duplicate(duplicate_wiki_page: false, copy_title:)`,
     // before the page is written so a fallback there leaves nothing behind
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let new_assignment = match page.assignment_id {
         Some(aid) => Some(
             crate::routes::assignments::duplicate_assignment(&call, ctx.id(), ctx.root_account_id(), aid, &copy_title, now).await?,
         ),
         None => None,
     };
-    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let mut tx = pool.begin().await.map_err(|e| Fallback::after_write(crate::api::raised::db_err(e)))?;
     let existing_urls =
         db::existing_urls_with_prefix(&mut tx, ctx.context_type(), ctx.id(), &base_url, None)
@@ -1801,10 +1799,9 @@ pub(crate) async fn duplicate_page_rows(
     )
     .await?;
     dup.current_lookup_id = Some(lid);
-    if let Some(aid) = new_assignment {
-        db::set_wiki_page_assignment(&mut tx, dup.id, aid).await?;
-        dup.assignment_id = Some(aid);
-        dup.old_assignment_id = Some(aid);
+    if let Some((aid, _)) = &new_assignment {
+        db::set_wiki_page_assignment(&mut tx, dup.id, *aid).await?;
+        dup.assignment_id = Some(*aid);
     }
 
     // Duplicate block_editor if present
@@ -1823,6 +1820,11 @@ pub(crate) async fn duplicate_page_rows(
 
     let yaml = super::json::page_version_yaml(&mut tx, &dup, true, &[], &zone).await?;
     db::insert_version(&mut tx, dup.id, &yaml, now).await?;
+    if let Some((aid, Some(version))) = new_assignment {
+        canvas_db::assignment_versions::insert_version(&mut tx, aid, &version, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
     tx.commit().await?;
     Ok(dup)
@@ -2936,6 +2938,32 @@ pub(super) async fn insert_estimated_duration(pool: &canvas_db::PgPool, ctx: &Pa
 fn insert_assignment(page_json: &mut Value, assignment: Option<&Value>) {
     if let (Some(obj), Some(a)) = (page_json.as_object_mut(), assignment) {
         obj.insert("assignment".into(), a.clone());
+    }
+}
+
+/// `WikiPage#ensure_unique_title`. A duplicate title ending in -digits fails validation.
+pub(crate) async fn unique_page_title(
+    conn: &mut canvas_db::PgConnection,
+    context_type: &str,
+    context_id: i64,
+    title: String,
+    exclude: Option<i64>,
+) -> Result<Option<String>, canvas_db::Error> {
+    if !db::existing_title_match(conn, context_type, context_id, &title, exclude).await? {
+        return Ok(Some(title));
+    }
+    if ends_with_dash_digits(&title) {
+        return Ok(None);
+    }
+    let mut n = 2u32;
+    loop {
+        let suffix = format!("-{n}");
+        let prefix: String = title.chars().take(MAX_TITLE_LEN.saturating_sub(suffix.len())).collect();
+        let candidate = format!("{prefix}{suffix}");
+        if !db::existing_title_match(conn, context_type, context_id, &candidate, exclude).await? {
+            return Ok(Some(candidate));
+        }
+        n += 1;
     }
 }
 

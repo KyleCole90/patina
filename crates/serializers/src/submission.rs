@@ -279,15 +279,16 @@ impl AssignmentView<'_> {
         if td.provider_vericite {
             return self.vericite_data(s, a, &td).map(|_| None);
         }
-        if a.vericite_enabled
-            || self.rows.submissions_with_originality_reports.contains(&s.id)
-            || self.rows.assignments_with_tool_lookups.contains(&a.id)
-        {
+        if self.rows.submissions_with_originality_reports.contains(&s.id) {
             return Err(Unported(WHY));
         }
-        // `(includes.include?("webhook_info") || attempt.originality_data.present?)`
+        // A lookup can populate webhook metadata while submitting work.
+        // Submission#originality_data drops it before testing presence.
         if td.entries.is_empty() && !include_webhook_info {
             return Ok(None);
+        }
+        if a.vericite_enabled || self.rows.assignments_with_tool_lookups.contains(&a.id) {
+            return Err(Unported(WHY));
         }
         if !std::ptr::eq(cur, s)
             && !(self.view.course_can(a.context_id, "manage_grades")
