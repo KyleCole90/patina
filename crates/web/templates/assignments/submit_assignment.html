@@ -2,15 +2,15 @@
   {% if annotated_document %}<div id="annotated-screenreader-alert"></div>
   {% endif %}<div class="content" id="submit_assignment_tabs">
     <ul>
-      {% if annotated_document %}<li><a href="#submit_annotated_document_form" class="submit_annotated_document_option">Student Annotation</a></li>{% endif %}
-      {% if has_online_upload %}<li><a href="#submit_online_upload_form" class="submit_online_upload_option">File Upload</a></li>{% endif %}
-      {% if has_online_text_entry %}<li><a href="#submit_online_text_entry_form" class="submit_online_text_entry_option">Text Entry</a></li>{% endif %}
-      {% if has_online_url %}<li><a href="#submit_online_url_form" class="submit_online_url_option">Website URL</a></li>{% endif %}
-      {% if has_media_recording %}<li><a href="#submit_media_recording_form" class="submit_media_recording_option">Media</a></li>{% endif %}
-      {% for t in external_tools %}<li><a href="#submit_from_external_tool_form_{{ t.id }}"
+      {% if annotated_document %}<li><a href="#submit_annotated_document_form" class="submit_annotated_document_option">{{ t("Student Annotation") }}</a></li>{% endif %}
+      {% if has_online_upload %}<li><a href="#submit_online_upload_form" class="submit_online_upload_option">{{ t("File Upload", key="assignments.submit_assignment.links.submit.file_upload") }}</a></li>{% endif %}
+      {% if has_online_text_entry %}<li><a href="#submit_online_text_entry_form" class="submit_online_text_entry_option">{{ t("Text Entry", key="assignments.submit_assignment.links.submit.text_entry") }}</a></li>{% endif %}
+      {% if has_online_url %}<li><a href="#submit_online_url_form" class="submit_online_url_option">{{ t("Website URL", key="assignments.submit_assignment.links.submit.website") }}</a></li>{% endif %}
+      {% if has_media_recording %}<li><a href="#submit_media_recording_form" class="submit_media_recording_option">{{ t("Media", key="assignments.submit_assignment.links.submit.media") }}</a></li>{% endif %}
+      {% for tool in external_tools %}<li><a href="#submit_from_external_tool_form_{{ tool.id }}"
           class="external-tool"
-          data-id="{{ t.id }}"
-          data-name="{{ t.name }}">{{ t.label }}</a></li>
+          data-id="{{ tool.id }}"
+          data-name="{{ tool.name }}">{{ tool.label }}</a></li>
       {% endfor %}
     </ul>
     {% if has_online_upload %}<form id="submit_online_upload_form" class="submit_assignment_form" enctype="multipart/form-data" action="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{{ csrf_input|safe }}
@@ -20,28 +20,28 @@
     <table class="formtable" style="width: 100%;">
       <tr>
         <td colspan="2">
-          Upload a file, or choose a file you&#39;ve already uploaded.
+          {{ t("Upload a file, or choose a file you've already uploaded.", key="assignments.submit_online_upload.upload_or_choose_file") }}
           {% if show_group_submission_alert %}<div class="group_submission_alert" data-group-type="{{ group_category_name }}" ></div>{% endif %}
         </td>
       </tr><tr>
         <td colspan="2">
-          <span style="visibility: hidden"><label id="attachmentLabel" for="attachment_uploaded_data">File:</label></span>
+          <span style="visibility: hidden"><label id="attachmentLabel" for="attachment_uploaded_data">{{ label("File", key="assignments.submit_online_upload.labels.uploaded_data") }}</label></span>
           <button class="Button Button--link add_another_file_link">
             <i class="icon-add" aria-hidden="true"></i>
-            Add Another File
+            {{ t("Add Another File", key="assignments.submit_online_upload.links.add_another_file") }}
           </button>
           <div id="submission_attachment_blank" class="submission_attachment" style="display: none; margin-bottom: 1em;">
           <div class="attachment_wrapper" style="display: inline-block;"></div>
-            <a href="#" class="remove_attachment_link no-hover" style="display: none;"><i class="icon-end" aria-hidden="true"></i><span class="screenreader-only">remove empty attachment</span></a>
+            <a href="#" class="remove_attachment_link no-hover" style="display: none;"><i class="icon-end" aria-hidden="true"></i><span class="screenreader-only">{{ t("remove empty attachment") }}</span></a>
             {% if file_types_display %}<div class='bad_ext_msg error_message' style="display: none">
-                This file type is not allowed. Accepted file types are: {{ file_types_display }}
+                {{ t("This file type is not allowed. Accepted file types are: %{allowed_extensions_list}", key="assignments.submit_online_upload.errors.unacceptable_file_type", allowed_extensions_list=file_types_display) }}
               </div>
             {% endif %}</div>
         </td>
       </tr>
       {% if user_has_attachments %}<tr>
         <td style="font-size: 0.8em;">
-          <button class="Button Button--link toggle_uploaded_files_link">Click here to find a file you&#39;ve already uploaded</button><br/>
+          <button class="Button Button--link toggle_uploaded_files_link">{{ t("Click here to find a file you've already uploaded", key="assignments.submit_online_upload.links.find_file") }}</button><br/>
           <div id="uploaded_files" style="display: none;" />
         </td>
       </tr>
@@ -49,7 +49,7 @@
           <td colspan="2">
             <div class="textarea-emoji-container">
               <div class="textarea-container">
-                <textarea class="submission_comment_textarea" placeholder="Comments..." title="Additional comments" name="submission[comment]" id="submission_comment">
+                <textarea class="submission_comment_textarea" placeholder="{{ t("Comments...", key="assignments.submit_online_upload.comments_placeholder") }}" title="{{ t("Additional comments", key="assignments.submit_online_upload.additional_comments") }}" name="submission[comment]" id="submission_comment">
 </textarea>
                 <span class="emoji-picker-container" style="display: none;"></span>
               </div>
@@ -58,26 +58,26 @@
           </td>
         </tr>
         {% if show_group_comment_hidden %}<tr><td colspan="2">
-          All comments are sent to the whole group.
+          {{ t("All comments are sent to the whole group.") }}
           <input type="hidden" name="submission[group_comment]" value="1" />
         </td></tr>{% elif show_group_comment_radios %}<tr><td colspan="2">
           <fieldset class="ic-Fieldset ic-Fieldset--radio-checkbox">
             <div class="ic-Form-control ic-Form-control--radio">
               <div class="ic-Radio">
                 <input type="radio" name="submission[group_comment]" id="not_submission_group_comment" value="0" checked />
-                <label for="not_submission_group_comment" class="ic-Label">Send comment to instructor only</label>
+                <label for="not_submission_group_comment" class="ic-Label">{{ t("Send comment to instructor only") }}</label>
               </div>
               <div class="ic-Radio">
                 <input type="radio" name="submission[group_comment]" id="submission_group_comment" value="1" />
-                <label for="submission_group_comment" class="ic-Label">Send comment to the whole group</label>
+                <label for="submission_group_comment" class="ic-Label">{{ t("Send comment to the whole group") }}</label>
               </div>
             </div>
           </fieldset>
         </td></tr>{% endif %}
       {% endif %}<tr>
         <td colspan="2" class='button-container'>
-          <button type="button" class='cancel_button btn'>Cancel</button>
-          <button type="submit" class="btn btn-primary" id="submit_file_button">Submit Assignment</button>
+          <button type="button" class='cancel_button btn'>{{ t("Cancel", key="buttons.cancel") }}</button>
+          <button type="submit" class="btn btn-primary" id="submit_file_button">{{ t("Submit Assignment", key="assignments.submit_online_upload.buttons.submit_assignment") }}</button>
           <span id="progress_indicator"></span>
         </td>
       </tr>
@@ -92,7 +92,7 @@
     <table class="formtable" style="width: 100%;">
       <tr>
         <td>
-        Copy and paste or type your submission right here.
+        {{ t("Copy and paste or type your submission right here.", key="assignments.submit_online_text_entry.instructions.online_text_entry") }}
         {% if show_group_submission_alert %}<div class="group_submission_alert" data-group-type="{{ group_category_name }}" ></div>{% endif %}
         </td>
       </tr>
@@ -107,7 +107,7 @@
           <td>
             <div class="textarea-emoji-container">
               <div class="textarea-container">
-                <textarea class="submission_comment_textarea" placeholder="Comments..." title="Additional comments" name="submission[comment]" id="submission_comment">
+                <textarea class="submission_comment_textarea" placeholder="{{ t("Comments...", key="assignments.submit_online_text_entry.comments_placeholder") }}" title="{{ t("Additional comments", key="assignments.submit_online_text_entry.additional_comments") }}" name="submission[comment]" id="submission_comment">
 </textarea>
                 <span class="emoji-picker-container" style="display: none;"></span>
               </div>
@@ -116,26 +116,26 @@
           </td>
         </tr>
         {% if show_group_comment_hidden %}<tr><td colspan="2">
-          All comments are sent to the whole group.
+          {{ t("All comments are sent to the whole group.") }}
           <input type="hidden" name="submission[group_comment]" value="1" />
         </td></tr>{% elif show_group_comment_radios %}<tr><td colspan="2">
           <fieldset class="ic-Fieldset ic-Fieldset--radio-checkbox">
             <div class="ic-Form-control ic-Form-control--radio">
               <div class="ic-Radio">
                 <input type="radio" name="submission[group_comment]" id="not_submission_group_comment" value="0" checked />
-                <label for="not_submission_group_comment" class="ic-Label">Send comment to instructor only</label>
+                <label for="not_submission_group_comment" class="ic-Label">{{ t("Send comment to instructor only") }}</label>
               </div>
               <div class="ic-Radio">
                 <input type="radio" name="submission[group_comment]" id="submission_group_comment" value="1" />
-                <label for="submission_group_comment" class="ic-Label">Send comment to the whole group</label>
+                <label for="submission_group_comment" class="ic-Label">{{ t("Send comment to the whole group") }}</label>
               </div>
             </div>
           </fieldset>
         </td></tr>{% endif %}
       {% endif %}<tr>
         <td class='button-container'>
-          <button type="button" class='cancel_button btn'>Cancel</button>
-          <button type="submit" class="btn btn-primary">Submit Assignment</button>
+          <button type="button" class='cancel_button btn'>{{ t("Cancel", key="buttons.cancel") }}</button>
+          <button type="submit" class="btn btn-primary">{{ t("Submit Assignment", key="assignments.submit_online_text_entry.buttons.submit_assignment") }}</button>
         </td>
       </tr>
     </table>
@@ -156,10 +156,10 @@
           </tr>
           {% if show_comment_box %}<tr>
               <td colspan="2" style="text-align: center;">
-                <div style="text-align: left;">
+                <div style="text-align: {{ dir_left }};">
                   <div class="textarea-emoji-container">
                     <div class="textarea-container">
-                      <textarea class="submission_comment_textarea" placeholder="Comments..." title="Additional comments" name="submission[comment]" id="submission_comment">
+                      <textarea class="submission_comment_textarea" placeholder="{{ t("Comments...", key="assignments.submit_assignment.comments_placeholder") }}" title="{{ t("Additional comments", key="assignments.submit_assignment.additional_comments") }}" name="submission[comment]" id="submission_comment">
 </textarea>
                       <span class="emoji-picker-container" style="display: none;"></span>
                     </div>
@@ -169,26 +169,26 @@
               </td>
             </tr>
             {% if show_group_comment_hidden %}<tr><td colspan="2">
-              All comments are sent to the whole group.
+              {{ t("All comments are sent to the whole group.") }}
               <input type="hidden" name="submission[group_comment]" value="1" />
             </td></tr>{% elif show_group_comment_radios %}<tr><td colspan="2">
               <fieldset class="ic-Fieldset ic-Fieldset--radio-checkbox">
                 <div class="ic-Form-control ic-Form-control--radio">
                   <div class="ic-Radio">
                     <input type="radio" name="submission[group_comment]" id="not_submission_group_comment" value="0" checked />
-                    <label for="not_submission_group_comment" class="ic-Label">Send comment to instructor only</label>
+                    <label for="not_submission_group_comment" class="ic-Label">{{ t("Send comment to instructor only") }}</label>
                   </div>
                   <div class="ic-Radio">
                     <input type="radio" name="submission[group_comment]" id="submission_group_comment" value="1" />
-                    <label for="submission_group_comment" class="ic-Label">Send comment to the whole group</label>
+                    <label for="submission_group_comment" class="ic-Label">{{ t("Send comment to the whole group") }}</label>
                   </div>
                 </div>
               </fieldset>
             </td></tr>{% endif %}
           {% endif %}<tr>
             <td colspan="2" class='button-container'>
-              <button type="button" class='cancel_button btn'>Cancel</button>
-              <button type="submit" class="btn btn-primary">Submit Assignment</button>
+              <button type="button" class='cancel_button btn'>{{ t("Cancel", key="buttons.cancel") }}</button>
+              <button type="submit" class="btn btn-primary">{{ t("Submit Assignment", key="assignments.submit_assignment.buttons.submit_assignment") }}</button>
             </td>
           </tr>
         </table>
@@ -199,7 +199,7 @@
             <table class="formtable" style="width: 100%;">
               <tr>
                 <div class="ef-file-preview-stretch">
-                  <iframe allowfullscreen title="Document to annotate" src=""
+                  <iframe allowfullscreen title="{{ t("Document to annotate") }}" src=""
                     class="ef-file-preview-frame annotated-document-submission" style="width: 100%;">
                   </iframe>
                 </div>
@@ -207,10 +207,10 @@
               <tr>
                 <td colspan="2" class='button-container'>
                   <button type="button" class="cancel_button btn">
-                    Cancel
+                    {{ t("Cancel", key="buttons.cancel") }}
                   </button>
                   <button type="submit" class="btn btn-primary">
-                    Submit Assignment
+                    {{ t("Submit Assignment") }}
                   </button>
                 </td>
               </tr>
@@ -243,11 +243,81 @@
       float: right;
     }
     </style>
-    {% if has_media_recording %}<div id="submit_media_recording_form">
-          <h3>Media recordings are not enabled for this Canvas site</h3>
-          <p>Media recordings are not enabled for this Canvas site, and you will not be able to submit these types of assignments.  Please contact your instructor about changing the settings for this assignment, or your system administrator about enabling media recordings.</p>
-        </div>{% endif %}
-    {% for t in external_tools %}<div id="submit_from_external_tool_form_{{ t.id }}" style="padding: 5px 5px 0 5px;"></div>
+    {% if has_media_recording %}{% if not kaltura %}<div id="submit_media_recording_form">
+          <h3>{{ t("Media recordings are not enabled for this Canvas site", key="assignments.submit_assignment.titles.media_recordings_disabled") }}</h3>
+          <p>{{ t("Media recordings are not enabled for this Canvas site, and you will not be able to submit these types of assignments.  Please contact your instructor about changing the settings for this assignment, or your system administrator about enabling media recordings.", key="assignments.submit_assignment.messages.media_recordings_disabled") }}</p>
+        </div>{% else %}<form id="submit_media_recording_form" class="submit_assignment_form" enctype="multipart/form-data" action="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{{ csrf_input|safe }}
+        <input value="media_recording" autocomplete="off" type="hidden" name="submission[submission_type]" id="submission_submission_type" />
+        <input value="" class="media_comment_id" autocomplete="off" type="hidden" name="submission[media_comment_id]" id="submission_media_comment_id" />
+        <input value="video" autocomplete="off" type="hidden" name="submission[media_comment_type]" id="submission_media_comment_type" />
+        <table class="formtable" style="width: 100%;">
+          <tr>
+            <td colspan="2" style="padding-bottom: 10px;">
+              {{ t("Use the button below to record your submission.", key="assignments.submit_assignment.instructions.media_recording") }}
+                {% if has_group_category %}{% if show_group_submission_alert %}<div class="group_submission_alert" data-group-type="{{ group_category_name }}" ></div>{% endif %}
+{% endif %}
+            </td>
+          </tr><tr>
+            <td>
+              <div id="media_media_recording_submission_holder" style="font-size: 1.2em; font-weight: bold;">
+                <div id="media_media_recording_ready" style="display: none; font-size: 1.5em;">
+                  {{ t("Ready to Submit!  Click 'Submit Assignment' button to finish.", key="assignments.submit_assignment.messages.media_recording_ready") }}
+                  <div id="media_media_recording_thumbnail">
+                    <img alt="" src="{{ media_comment_png }}" />
+                  </div>
+                </div>
+                <div id="media_media_recording_submission" class="pull-left" style="display: none; width: auto; border: 2px solid #444;">
+                </div>
+                <div class="clear"></div>
+              </div>
+            </td>
+          </tr>
+          {% if show_comment_box %}<tr>
+              <td colspan="2" style="text-align: center;">
+                <div style="text-align: {{ dir_left }};">
+                  <div class="textarea-emoji-container">
+                    <div class="textarea-container">
+                      <textarea class="submission_comment_textarea" placeholder="{{ t("Comments...", key="assignments.submit_assignment.comments_placeholder") }}" title="{{ t("Additional comments", key="assignments.submit_assignment.additional_comments") }}" name="submission[comment]" id="submission_comment">
+</textarea>
+                      <span class="emoji-picker-container" style="display: none;"></span>
+                    </div>
+                    <div class="emoji-quick-picker-container" style="display: none;"></div>
+                  </div>
+                </div>
+              </td>
+            </tr>
+            {% if show_group_comment_hidden %}<tr><td colspan="2">
+              {{ t("All comments are sent to the whole group.") }}
+              <input type="hidden" name="submission[group_comment]" value="1" />
+            </td></tr>{% elif show_group_comment_radios %}<tr><td colspan="2">
+              <fieldset class="ic-Fieldset ic-Fieldset--radio-checkbox">
+                <div class="ic-Form-control ic-Form-control--radio">
+                  <div class="ic-Radio">
+                    <input type="radio" name="submission[group_comment]" id="not_submission_group_comment" value="0" checked />
+                    <label for="not_submission_group_comment" class="ic-Label">{{ t("Send comment to instructor only") }}</label>
+                  </div>
+                  <div class="ic-Radio">
+                    <input type="radio" name="submission[group_comment]" id="submission_group_comment" value="1" />
+                    <label for="submission_group_comment" class="ic-Label">{{ t("Send comment to the whole group") }}</label>
+                  </div>
+                </div>
+              </fieldset>
+            </td></tr>{% endif %}
+          {% endif %}<tr>
+            <td colspan="2" class='button-container'>
+              <button type="button" class='cancel_button btn'>{{ t("Cancel", key="buttons.cancel") }}</button>
+              <button type="button" class="record_media_comment_link btn btn-primary"><i class="icon-Line icon-add-media"></i> {{ t("Record / Upload Media", key="assignments.submit_assignment.buttons.record_media") }}</button>
+              <button type="submit" class="btn btn-primary" style="display: none;" id="media_comment_submit_button">{{ t("Submit Assignment", key="assignments.submit_assignment.buttons.submit_assignment") }}</button>
+            </td>
+          </tr><tr style="display: none;">
+            <td colspan="2" style="text-align: center;">
+              {{ t("Submitting...", key="assignments.submit_assignment.messages.submitting") }} <img src=""/>
+            </td>
+          </tr>
+        </table>
+</form>{% endif %}{% endif %}
+    {% for tool in external_tools %}<div id="submit_from_external_tool_form_{{ tool.id }}" style="padding: 5px 5px 0 5px;"></div>
     {% endfor %}
   </div>
-</div>{% endif %}
+</div>
+{% endif %}

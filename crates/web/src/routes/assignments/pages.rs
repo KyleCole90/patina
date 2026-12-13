@@ -272,6 +272,38 @@ async fn editor_tab(req: &Req, shell: &Shell, ctx: &CourseShell) -> Result<&'sta
     Ok("assignments")
 }
 
+/// `add_crumb_on_new_quizzes`, the crumbs both `new` and `edit` add before
+/// the enhanced edit page returns.
+async fn new_quizzes_crumbs(
+    req: &Req,
+    shell: &Shell,
+    root_target: &Target,
+    tab: &str,
+    course_id: i64,
+    new_quiz: bool,
+) -> Result<Vec<Crumb>, Fallback> {
+    let l = &shell.locale;
+    let quiz_tab = tab == "quizzes";
+    let instui_nav = flag_env(req, shell).feature_enabled(root_target, "instui_nav").await?;
+    let mut crumbs = vec![Crumb::link(
+        if quiz_tab {
+            crate::i18n::t(l, "crumbs.quizzes", "Quizzes", &[])
+        } else {
+            crate::i18n::t(l, "crumbs.assignments", "Assignments", &[])
+        },
+        format!("/courses/{course_id}/{tab}"),
+    )];
+    if new_quiz {
+        let text = match (instui_nav, quiz_tab) {
+            (false, _) => "Create new",
+            (true, true) => "Create Quiz",
+            (true, false) => "Create New Assignment",
+        };
+        crumbs.push(Crumb::text(crate::i18n::t_inferred(l, text, &[])));
+    }
+    Ok(crumbs)
+}
+
 /// [`record_not_found_page`] for `edit`, which runs `rce_js_env` before its
 /// `find` (`ctx` loaded with `manage_files_add` and `manage_files_edit`).
 async fn edit_not_found_page(
@@ -2097,42 +2129,39 @@ fn format_points_display(l: &str, pts: Option<f64>) -> String {
     }
 }
 
-fn present_local_time(dt: NaiveDateTime) -> String {
-    let (is_pm, hour12) = dt.hour12();
-    let ampm = if is_pm { "pm" } else { "am" };
-    if dt.minute() == 0 {
-        format!("{hour12}{ampm}")
-    } else {
-        format!("{hour12}:{:02}{ampm}", dt.minute())
-    }
+fn present_local_time(l: &str, dt: NaiveDateTime) -> String {
+    crate::i18n::time_string(l, dt)
 }
 
 /// `Utils::DatePresenter#as_string`: `today?` and the rest compare the day's
 /// local midnight (a TimeWithZone) with Dates, which are midnight UTC; so the
 /// words only show where they line up. `midnight_utc` is None for `:no_words`.
-fn present_local_date(dt: NaiveDateTime, now: NaiveDateTime, midnight_utc: Option<NaiveDateTime>) -> String {
+fn present_local_date(l: &str, dt: NaiveDateTime, now: NaiveDateTime, midnight_utc: Option<NaiveDateTime>) -> String {
     let today = now.date();
     if let Some(m) = midnight_utc {
         let day = |n: i64| (today + chrono::Duration::days(n)).and_time(chrono::NaiveTime::MIN);
-        if m == day(0) {
-            return "Today".into();
+        let word = if m == day(0) {
+            Some(crate::i18n::t(l, "date.days.today", "Today", &[]))
         } else if m == day(1) {
-            return "Tomorrow".into();
+            Some(crate::i18n::t(l, "date.days.tomorrow", "Tomorrow", &[]))
         } else if m == day(-1) {
-            return "Yesterday".into();
+            Some(crate::i18n::t(l, "date.days.yesterday", "Yesterday", &[]))
         } else if m >= day(0) && m < day(7) {
-            return dt.format("%A").to_string();
+            Some(crate::i18n::date_format(l, dt, "weekday", "%A"))
+        } else {
+            None
+        };
+        // `return string if string && string.strip.present?`
+        if let Some(w) = word.filter(|w| !w.trim().is_empty()) {
+            return w;
         }
     }
-    if dt.year() == today.year() {
-        dt.format("%b %-d").to_string()
-    } else {
-        dt.format("%b %-d, %Y").to_string()
-    }
+    crate::i18n::date_string(l, dt, now)
 }
 
-fn local_datetime_string(dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    format!("{} at {}", present_local_date(dt, now, None), present_local_time(dt))
+fn local_datetime_string(l: &str, dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    let (d, t) = (present_local_date(l, dt, now, None), present_local_time(l, dt));
+    crate::i18n::t(l, "time.event", "%{date} at %{time}", &[("date", &d), ("time", &t)])
 }
 
 /// `Time.zone` and the course's `time_zone`, for the dates `assignments#show`
@@ -2141,13 +2170,14 @@ struct ShowZones {
     user: crate::routes::calendar::tz::CalTz,
     course: crate::routes::calendar::tz::CalTz,
     now: NaiveDateTime,
+    locale: String,
 }
 
 impl ShowZones {
     async fn load(pool: &canvas_db::PgPool, shell: &Shell, course_id: i64, root_account_id: i64, now: NaiveDateTime) -> Result<Self, Fallback> {
         let stored = store::course_write_meta(pool, course_id).await?.time_zone;
         let course = crate::time_parse::course_zone(pool, stored.as_deref(), root_account_id).await?;
-        Ok(ShowZones { user: shell.zone()?, course, now })
+        Ok(ShowZones { user: shell.zone()?, course, now, locale: shell.locale.clone() })
     }
 
     fn local(&self, t: NaiveDateTime) -> NaiveDateTime {
@@ -2156,27 +2186,33 @@ impl ShowZones {
 
     /// `datetime_string(t)`
     fn datetime(&self, t: NaiveDateTime) -> String {
-        local_datetime_string(self.local(t), self.local(self.now))
+        local_datetime_string(&self.locale, self.local(t), self.local(self.now))
     }
 
     /// `date_string(t)`, or `date_string(t, :no_words)`
     fn date(&self, t: NaiveDateTime, no_words: bool) -> String {
         let local = self.local(t);
         let midnight = (!no_words).then(|| self.user.local_to_utc(local.date().and_time(chrono::NaiveTime::MIN)));
-        present_local_date(local, self.local(self.now), midnight)
+        present_local_date(&self.locale, local, self.local(self.now), midnight)
     }
 
     /// `time_string(t)`
     fn time(&self, t: NaiveDateTime) -> String {
-        present_local_time(self.local(t))
+        present_local_time(&self.locale, self.local(t))
     }
 
     /// `context_sensitive_datetime_title(t, course, just_text: true)`: the
     /// course's time too when it prints differently.
     fn title(&self, t: NaiveDateTime) -> String {
         let local = self.datetime(t);
-        let course = local_datetime_string(self.course.utc_to_local(t), self.course.utc_to_local(self.now));
-        if course == local { local } else { format!("Local: {local}<br>Course: {course}") }
+        let l = self.locale.as_str();
+        let course = local_datetime_string(l, self.course.utc_to_local(t), self.course.utc_to_local(self.now));
+        if course == local {
+            local
+        } else {
+            let (lo, co) = (crate::i18n::t(l, "helpers.local", "Local", &[]), crate::i18n::t(l, "helpers.course", "Course", &[]));
+            format!("{lo}: {local}<br>{co}: {course}")
+        }
     }
 }
 
@@ -2451,6 +2487,15 @@ fn format_override_date_cell(
     }
 }
 
+/// `_grade_assignment`'s re-upload note: an `mt` heredoc, so its inferred key
+/// covers the text as written.
+const REUPLOAD_MESSAGE: &str = "  If you made changes to the student submission files you downloaded
+  before, just zip them back up and upload the zip with the form below.
+  Students will see the modified files in their comments for the submission.
+
+  *Make sure you don't change the names of the submission files so we can recognize them.*
+";
+
 fn ruby_round_if_whole_attr(pts: Option<f64>) -> String {
     match pts {
         None => String::new(),
@@ -2467,7 +2512,14 @@ fn ruby_round_if_whole_attr(pts: Option<f64>) -> String {
 /// not support #{request.format.symbol}", status: :bad_request`. Only
 /// `require_context` (`api_find(Course.active, ..)`) and `load_canvas_career`
 /// run before it; no authorization.
-async fn show_unsupported_format(req: &Req, raw_course: &str, raw_asg: &str, symbol: &str, xhr: bool) -> Result<Response, Fallback> {
+async fn show_unsupported_format(
+    req: &Req,
+    headers: &axum::http::HeaderMap,
+    raw_course: &str,
+    raw_asg: &str,
+    symbol: &str,
+    xhr: bool,
+) -> Result<Response, Fallback> {
     let course_id = parse_id(raw_course, "course_id")?;
     let asg_id = parse_id(raw_asg, "assignment_id")?;
     let pool = req.ctx.app.db.default_pool();
@@ -2477,8 +2529,9 @@ async fn show_unsupported_format(req: &Req, raw_course: &str, raw_asg: &str, sym
     else {
         return Err(Fallback::NOT_FOUND);
     };
-    if course.horizon_course && req.ctx.login.is_some() {
-        return Err(Fallback("assignments#show non-html format, load_canvas_career"));
+    // `load_canvas_career`
+    if let Some(res) = crate::routes::career_redirect(req, headers).await? {
+        return Ok(res);
     }
     if let Some(parent_id) = store::find_peer_review_sub_parent(pool, course_id, asg_id).await? {
         let site_admin = crate::site_admin::id(&req.ctx).await?;
@@ -2513,7 +2566,7 @@ async fn show_assignment_inner(
             // `new.xml` is `assignments#new`: Rails routes it before `#show`
             (id, crate::api::format::Format::Other(ext)) if crate::api::format::numeric(id) => {
                 let xhr = headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
-                return show_unsupported_format(&req, &raw_course, id, crate::api::format::mime_symbol(ext), xhr).await;
+                return show_unsupported_format(&req, &headers, &raw_course, id, crate::api::format::mime_symbol(ext), xhr).await;
             }
             _ => crate::api::format::html_id(&raw_asg, "assignments#show suffix on a non-numeric id")?,
         }
@@ -2750,9 +2803,6 @@ async fn show_assignment_inner(
     // `@context.grading_periods?`; the policy reads closed periods itself
     let has_grading_periods = store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await?;
     // Narrow fallbacks for unmodeled course/assignment features
-    if fenv.feature_enabled(&course_target, "horizon_course").await? {
-        return Err(Fallback("assignments#show horizon course"));
-    }
     // an external tool assignment's page is the tool launch, which no
     // config tool lookup changes
     if a_row.turnitin_enabled
@@ -3396,9 +3446,6 @@ async fn show_assignment_inner(
 
     // --- Branch B: A2 Teacher View ---
     if a2_teacher && a2_param_ok {
-        if shell.locale != "en" {
-            return Err(Fallback("assignments#show view in a locale"));
-        }
         let page = ctx.page_k5_mode(
             &shell,
             Page {
@@ -3409,7 +3456,7 @@ async fn show_assignment_inner(
                 env,
                 crumbs: vec![
                     Crumb::link(
-                        "Assignments",
+                        crate::i18n::t(&shell.locale, "crumbs.assignments", "Assignments", &[]),
                         format!("/courses/{course_id}/assignments"),
                     ),
                     Crumb::link(
@@ -3429,9 +3476,6 @@ async fn show_assignment_inner(
         return Ok(resp);
     }
     if a2_enh_teacher {
-        if shell.locale != "en" {
-            return Err(Fallback("assignments#show view in a locale"));
-        }
         let page = ctx.page_k5_mode(
             &shell,
             Page {
@@ -3442,7 +3486,7 @@ async fn show_assignment_inner(
                 env,
                 crumbs: vec![
                     Crumb::link(
-                        "Assignments",
+                        crate::i18n::t(&shell.locale, "crumbs.assignments", "Assignments", &[]),
                         format!("/courses/{course_id}/assignments"),
                     ),
                     Crumb::link(
@@ -3464,10 +3508,6 @@ async fn show_assignment_inner(
 
     // --- Branch C: Classic Teacher View ---
     let l = shell.locale.as_str();
-    // `_submit_assignment`'s strings aren't through the catalogue yet
-    if can_submit && l != "en" {
-        return Err(Fallback("assignments#show teacher submit form in a locale"));
-    }
     let active_rubric =
         super::rubric_views::load_active_rubric(&req, &shell, pool, &ctx, course_id, asg_id).await?;
     let has_active_rubric = active_rubric.is_some();
@@ -3495,7 +3535,7 @@ async fn show_assignment_inner(
     .await?;
     // `_submit_assignment` renders for a teacher who can also submit
     let submit = if can_submit {
-        Some(submit_form(&req, &fenv, &course_target, &root_target, &course_env, &account_chain, a_row, me, &[]).await?)
+        Some(submit_form(&req, &fenv, &course_target, &root_target, &course_env, &account_chain, a_row, me, &[], l).await?)
     } else {
         None
     };
@@ -3539,24 +3579,11 @@ async fn show_assignment_inner(
         true,
     )
     .await?;
-    // the override table has dates to localize
     let active_ovs: Vec<&adb::AssignmentOverride> = rows
         .overrides
         .iter()
         .filter(|o| o.assignment_id == Some(asg_id) && o.workflow_state == "active")
         .collect();
-    let has_any_date = a_row.due_at.is_some()
-        || a_row.unlock_at.is_some()
-        || a_row.lock_at.is_some()
-        || active_ovs
-            .iter()
-            .any(|o| o.due_at.is_some() || o.unlock_at.is_some() || o.lock_at.is_some());
-    if has_any_date {
-        // the override table's dates aren't localized yet
-        if l != "en" {
-            return Err(Fallback("assignments#show teacher dates in a locale"));
-        }
-    }
     let zones = ShowZones::load(pool, &shell, course_id, course_env.root_account_id, now).await?;
 
     let tool_ctx = ToolContext::Course(course_id);
@@ -3688,13 +3715,6 @@ async fn show_assignment_inner(
         now,
     )
     .await?;
-    // the view's rubric partial adds this after the controller's env
-    if !enhanced_rubrics && can_update {
-        env.insert(
-            "context_rubric_associations_url".into(),
-            Value::String(format!("/courses/{course_id}/rubric_associations")),
-        );
-    }
 
     // `OverrideListPresenter#visible_due_dates`: we are inside the `is_admin`
     // (`read_as_admin`) branch so full admin visibility applies.
@@ -3791,9 +3811,8 @@ async fn show_assignment_inner(
             matches!(s.submission_type.as_deref(), Some("online_upload" | "online_url" | "online_text_entry"))
         });
         for s in &subs {
-            let is_graded = s.workflow_state == "graded"
-                || s.grade.is_some()
-                || s.excused == Some(true);
+            // `Submission#graded?`: `excused || (!!score && workflow_state == "graded")`
+            let is_graded = s.excused == Some(true) || (s.score.is_some() && s.workflow_state == "graded");
             if is_graded {
                 graded_count += 1;
             }
@@ -3806,10 +3825,6 @@ async fn show_assignment_inner(
         st.contains("online_upload") || st.contains("online_text_entry") || st.contains("online_url")
     });
     let show_download_submissions = submitted_count > 0 && st_supports_dl && downloadable;
-    // `_submission_download` and the re-submission count aren't through the catalogue yet
-    if (show_download_submissions || resubmitted_count > 0) && l != "en" {
-        return Err(Fallback("assignments#show teacher sidebar downloads in a locale"));
-    }
     let submissions_downloaded = if show_download_submissions {
         store::assignment_submissions_downloads(pool, asg_id).await? > 0
     } else {
@@ -3958,7 +3973,7 @@ async fn show_assignment_inner(
             has_module_tags => in_module,
             locale => l,
             show_submit_button => show_submit_button,
-            submit_button_text => submit_button_text,
+            submit_button_text => crate::i18n::t_inferred(l, submit_button_text, &[]),
             submit_late_class => submit_late_class,
             submit_disabled => submit_disabled,
             ..submit.as_ref().map(|f| f.ctx.clone()).unwrap_or_default()
@@ -3968,8 +3983,7 @@ async fn show_assignment_inner(
     let ajax_loader_small_url = if show_download_submissions {
         assets::get()
             .map_err(Fallback)?
-            .url_for("images/ajax-loader-small.gif")
-            .ok_or(Fallback("ajax-loader-small.gif asset"))?
+            .path_to_asset("images/ajax-loader-small.gif")
     } else {
         String::new()
     };
@@ -3990,6 +4004,9 @@ async fn show_assignment_inner(
             graded_count => graded_count,
             resubmitted_count => resubmitted_count,
             show_crs_graphs => ctx.can("view_all_grades") && triggers_mastery_paths,
+            download_message_html => crate::i18n::mt(l, "submissions.submission_download.download_message", "**Your student submissions are being gathered** and compressed into a zip file. This may take some time, depending on the size and number of submission files.", &[]),
+            reupload_message_html => crate::i18n::mt(l, &crate::i18n::inferred_key(REUPLOAD_MESSAGE).unwrap_or_default(), REUPLOAD_MESSAGE, &[]),
+            resubmission_count_text => crate::i18n::t_count(l, "assignments.grade_assignment.resubmission_count", "1 Ungraded Re-submission", "%{count} Ungraded Re-submissions", resubmitted_count as i64, &[]),
             locale => l,
         })
         .map_err(|e| Fallback::template_error("show_sidebar", &e))?;
@@ -4021,6 +4038,14 @@ async fn show_assignment_inner(
         }
         css_bundles.insert(1, "tinymce");
         env.insert("SUBMIT_ASSIGNMENT".into(), f.env.clone());
+    }
+    // the view's rubric partial adds this after the controller's env and the
+    // submit partial's
+    if !enhanced_rubrics && can_update {
+        env.insert(
+            "context_rubric_associations_url".into(),
+            Value::String(format!("/courses/{course_id}/rubric_associations")),
+        );
     }
     // `asset_processor_eula_js_env`: only when `@context_enrollment` is a student's
     if store::context_enrollment_type(pool, course_id, me)
@@ -4253,13 +4278,18 @@ async fn submit_form(
     a_row: &adb::Assignment,
     me: i64,
     hw_tools: &[Value],
+    locale: &str,
 ) -> Result<SubmitForm, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let st_raw = a_row.submission_types.as_deref().unwrap_or("");
     let has_media_recording = st_raw.contains("media_recording");
-    if has_media_recording && fenv.feature_enabled(course_target, "kaltura").await? {
-        return Err(Fallback("assignments#show kaltura media recording"));
-    }
+    // `feature_enabled?(:kaltura)`: the recording form instead of the disabled note
+    let kaltura = has_media_recording && fenv.feature_enabled(course_target, "kaltura").await?;
+    let media_comment_png = if kaltura {
+        assets::get().map_err(Fallback)?.path_to_asset("images/media_comment.png")
+    } else {
+        String::new()
+    };
     let has_online_upload = st_raw.contains("online_upload");
     let has_online_text_entry = st_raw.contains("online_text_entry");
     let has_online_url = st_raw.contains("online_url");
@@ -4304,11 +4334,17 @@ async fn submit_form(
         show_group_comment_hidden => can_make_group_comment && !a_row.grade_group_students_individually,
         show_group_comment_radios => can_make_group_comment && a_row.grade_group_students_individually,
         external_tools => hw_tools,
+        // `direction('left')`
+        dir_left => crate::i18n::direction(locale, "left"),
+        kaltura => kaltura,
+        media_comment_png => media_comment_png,
+        course_id => a_row.context_id,
+        assignment_id => a_row.id,
     };
     Ok(SubmitForm {
         ctx,
         env,
-        reminder_bundle: has_group_category && (has_online_upload || has_online_text_entry || has_online_url),
+        reminder_bundle: has_group_category && (has_online_upload || has_online_text_entry || has_online_url || kaltura),
     })
 }
 
@@ -4545,9 +4581,6 @@ async fn show_classic_student_view(
 
     let st_raw = a_row.submission_types.as_deref().unwrap_or("");
     let has_media_recording = st_raw.contains("media_recording");
-    if has_media_recording && fenv.feature_enabled(course_target, "kaltura").await? {
-        return Err(Fallback("assignments#show kaltura media recording"));
-    }
 
     let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id).await?;
     let post_manually = if current_user_sub.is_some() {
@@ -4976,7 +5009,7 @@ async fn show_classic_student_view(
     let show_submit_form = lock.is_none() && can_submit;
     let submit = match me {
         Some(uid) if show_submit_form => {
-            Some(submit_form(req, fenv, course_target, root_target, course_env, account_chain, a_row, uid, &hw_tool_tabs).await?)
+            Some(submit_form(req, fenv, course_target, root_target, course_env, account_chain, a_row, uid, &hw_tool_tabs, &shell.locale).await?)
         }
         _ => None,
     };
@@ -5139,7 +5172,7 @@ async fn show_classic_student_view(
             assignment_id => asg_id,
             course_id => course_id,
             show_submit_button => show_submit_button,
-            submit_button_text => submit_button_text,
+            submit_button_text => crate::i18n::t_inferred(&shell.locale, submit_button_text, &[]),
             submit_late_class => submit_late_class,
             submit_disabled => submit_disabled,
             lti_asset_processor => lti_asset_processor,
@@ -5522,18 +5555,17 @@ async fn new_assignment_inner(
         .feature_enabled(&root_target, "assignment_edit_enhancements_teacher_view")
         .await?;
     if enh_edit {
-        if shell.locale != "en" {
-            return Err(Fallback("assignments enhanced edit in a locale"));
-        }
-        let mut env = Map::new();
+        // `edit` runs `rce_js_env` first
+        let mut env = crate::routes::discussions::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
         env.insert("ASSIGNMENT_EDIT_ENHANCEMENTS_TEACHER_VIEW".into(), json!(true));
         env.insert("ASSIGNMENT_ID".into(), Value::Null);
         env.insert("COURSE_ID".into(), json!(course_id));
+        let crumbs = new_quizzes_crumbs(&req, &shell, &root_target, tab, course_id, true).await?;
         let page = ctx.page_k5_mode(
             &shell,
             Page {
-                title: Some("Assignments".into()),
                 css_bundles: vec!["assignment_enhancements_teacher_view"],
+                crumbs,
                 env,
                 active_tab: Some(tab.into()),
                 context_in_env: true,
@@ -5606,18 +5638,17 @@ async fn edit_assignment_inner(
         .feature_enabled(&root_target, "assignment_edit_enhancements_teacher_view")
         .await?;
     if enh_edit {
-        if shell.locale != "en" {
-            return Err(Fallback("assignments enhanced edit in a locale"));
-        }
-        let mut env = Map::new();
+        // `edit` runs `rce_js_env` first
+        let mut env = crate::routes::discussions::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
         env.insert("ASSIGNMENT_EDIT_ENHANCEMENTS_TEACHER_VIEW".into(), json!(true));
         env.insert("ASSIGNMENT_ID".into(), json!(raw_asg));
         env.insert("COURSE_ID".into(), json!(course_id));
+        let crumbs = new_quizzes_crumbs(&req, &shell, &root_target, tab, course_id, false).await?;
         let page = ctx.page_k5_mode(
             &shell,
             Page {
-                title: asg.title.clone(),
                 css_bundles: vec!["assignment_enhancements_teacher_view"],
+                crumbs,
                 env,
                 active_tab: Some(tab.into()),
                 context_in_env: true,
@@ -5664,6 +5695,55 @@ async fn edit_assignment_inner(
     }
 
     render_classic_edit_or_new(&req, &shell, &facts, ctx, tab, course_id, Some(asg_id)).await
+}
+
+/// `@assignment.lti_asset_processors.info_for_display`: each active
+/// processor with its tool's name, placement label and icon, `compact`ed.
+async fn asset_processors_info_for_display(
+    pool: &canvas_db::PgPool,
+    asg_id: i64,
+    discussion: bool,
+    locale: &str,
+) -> Result<Vec<Value>, Fallback> {
+    let aps = store::assignment_active_asset_processors(pool, asg_id).await?;
+    if aps.is_empty() {
+        return Ok(vec![]);
+    }
+    let tool_ids: Vec<i64> = aps.iter().filter_map(|a| a.context_external_tool_id).collect();
+    let tools: HashMap<i64, canvas_db::lti_rows::ExternalToolRow> = canvas_db::lti_rows::find_external_tools_by_ids(pool, &tool_ids)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect();
+    let placement = if discussion { "ActivityAssetProcessorContribution" } else { "ActivityAssetProcessor" };
+    let jsonb = |raw: &Option<String>| -> Value { raw.as_deref().and_then(|r| serde_json::from_str(r).ok()).unwrap_or(Value::Null) };
+    let mut out = Vec::with_capacity(aps.len());
+    for ap in &aps {
+        let Some(tool) = ap.context_external_tool_id.and_then(|id| tools.get(&id)) else {
+            return Err(Fallback::raised("NoMethodError", "undefined method 'name' for nil".into()));
+        };
+        let settings = crate::routes::lti::settings::parse_settings(tool.settings.as_deref())?;
+        let icon = jsonb(&ap.icon);
+        let icon_url = icon
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty())
+            .map(|u| json!(u))
+            .unwrap_or_else(|| crate::routes::lti::settings::extension_setting_prop(tool, &settings, placement, "icon_url"));
+        let mut m = Map::new();
+        m.insert("id".into(), json!(ap.id));
+        m.insert("title".into(), json!(ap.title));
+        m.insert("text".into(), json!(ap.text));
+        m.insert("tool_id".into(), json!(ap.context_external_tool_id));
+        m.insert("tool_name".into(), json!(tool.name));
+        m.insert("tool_placement_label".into(), json!(crate::routes::lti::settings::label_for(tool, &settings, Some(placement), locale)));
+        m.insert("icon_or_tool_icon_url".into(), icon_url);
+        m.insert("iframe".into(), jsonb(&ap.iframe));
+        m.insert("window".into(), jsonb(&ap.window));
+        m.retain(|_, v| !v.is_null());
+        out.push(Value::Object(m));
+    }
+    Ok(out)
 }
 
 async fn render_classic_edit_or_new(
@@ -5785,9 +5865,6 @@ async fn render_classic_edit_or_new(
         .await?;
     let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
         .await?;
-    if fenv.feature_enabled(&course_target, "horizon_course").await? {
-        return Err(Fallback("assignments#edit horizon course"));
-    }
 
     // Load assignment groups; Rails `#new` calls `ensure_assignment_group(save: false)` which calls
     // `context.require_assignment_group` (creating the default `"Assignments"` group if none exist).
@@ -5830,11 +5907,8 @@ async fn render_classic_edit_or_new(
             .assignments
             .get(&aid)
             .ok_or(Fallback::NOT_FOUND)?;
-        if a_row.turnitin_enabled
-            || a_row.vericite_enabled
-            || store::assignment_has_config_tool_lookup(pool, aid).await?
-            || store::assignment_has_active_asset_processors(pool, aid).await?
-        {
+        // turnitin and vericite settings are only `assignment_json`'s
+        if store::assignment_has_config_tool_lookup(pool, aid).await? {
             return Err(Fallback("assignments#edit complex assignment settings"));
         }
         let is_quiz_lti = a_row.submission_types.as_deref() == Some("external_tool")
@@ -6573,7 +6647,14 @@ async fn render_classic_edit_or_new(
         "NEW_QUIZZES_ANONYMOUS_GRADING_ENABLED".into(),
         json!(nq_anon_grading),
     );
-    env.insert("ASSET_PROCESSORS".into(), json!([]));
+    let asset_processors = match asg_id {
+        Some(aid) => {
+            let discussion = rows.assignments.get(&aid).and_then(|a| a.submission_types.as_deref()) == Some("discussion_topic");
+            asset_processors_info_for_display(pool, aid, discussion, &shell.locale).await?
+        }
+        None => vec![],
+    };
+    env.insert("ASSET_PROCESSORS".into(), Value::Array(asset_processors));
     env.insert(
         "SUBMISSION_TYPE_SELECTION_TOOLS".into(),
         Value::Array(sub_type_tools),

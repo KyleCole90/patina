@@ -7,30 +7,26 @@
     </li>
   {% endif %}{% if show_download_submissions %}<li>
 <div id="download_submissions_dialog" style="display: none;">
-  <i class="icon-download" aria-hidden="true"></i> <strong>Your student submissions are being gathered</strong> and compressed into a zip file. This may take some time, depending on the size and number of submission files.
+  <i class="icon-download" aria-hidden="true"></i> {{ download_message_html|safe }}
   <div class="progress" style="margin: 10px 5px;">
   </div>
   <div class="status_box" style="text-align: center;">
-    <img style="visibility: hidden;" class="status_loader" alt="Loading" src="{{ ajax_loader_small_url }}" />&nbsp;<span class="status">Gathering Files...</span>
+    <img style="visibility: hidden;" class="status_loader" alt="{{ t("Loading") }}" src="{{ ajax_loader_small_url }}" />&nbsp;<span class="status">{{ t("Gathering Files...") }}</span>
   </div>
 </div>
         <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions?zip=1"
           id="download_submission_button"
-          class="download_submissions_link icon-download">Download Submissions</a>
-        {% if can_grade %}<a href="#" class="upload_submissions_link icon-upload" style="{% if not submissions_downloaded %}display: none;{% endif %}">Re-Upload Submissions</a>
+          class="download_submissions_link icon-download">{{ t("Download Submissions", key="assignments.grade_assignment.links.download_submissions") }}</a>
+        {% if can_grade %}<a href="#" class="upload_submissions_link icon-upload" style="{% if not submissions_downloaded %}display: none;{% endif %}">{{ t("Re-Upload Submissions", key="assignments.grade_assignment.links.reupload_submissions") }}</a>
           <form id="re_upload_submissions_form" style="margin-top: 10px; margin-bottom: 0px; display: none;" enctype="multipart/form-data" action="/courses/{{ course_id }}/gradebook/submissions_upload/{{ assignment_id }}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{{ csrf_input|safe }}
             <div style="font-size: 0.8em;">
-              <p>If you made changes to the student submission files you downloaded
-  before, just zip them back up and upload the zip with the form below.
-  Students will see the modified files in their comments for the submission.</p>
-
-<p><em>Make sure you don&#39;t change the names of the submission files so we can recognize them.</em></p>
+              {{ reupload_message_html|safe }}
             </div>
             <div>
-              <button id="choose_file_button" class="btn">Choose File</button>
+              <button id="choose_file_button" class="btn">{{ t("Choose File", key="assignments.grade_assignment.buttons.choose_file") }}</button>
               <div id="uploaded_file_tag"></div>
               <div class="button-container">
-                <button id="reuploaded_submissions_button" type="submit" class="btn btn-primary" style="display: none;">Re-Upload Files</button>
+                <button id="reuploaded_submissions_button" type="submit" class="btn btn-primary" style="display: none;">{{ t("Re-Upload Files", key="assignments.grade_assignment.buttons.upload_files") }}</button>
               </div>
               <input type="file" name="submissions_zip" style="height:0;width:0;overflow:hidden;"/>
             </div>
@@ -38,7 +34,7 @@
         {% endif %}
       </li>
   {% endif %}{% if can_grade and has_reupload_progress %}<li>
-      <a href="/courses/{{ course_id }}/gradebook/submissions_upload/{{ assignment_id }}" class="icon-clock">View Uploads Status</a>
+      <a href="/courses/{{ course_id }}/gradebook/submissions_upload/{{ assignment_id }}" class="icon-clock">{{ t("View Uploads Status") }}</a>
     </li>
   {% endif %}{% if show_legacy_peer_reviews_link %}<li>
       <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/peer_reviews"
@@ -49,7 +45,6 @@
     <span class="graded_count" id="ratio_of_submissions_graded" style="{% if graded_count < submitted_count %}font-weight: bold;{% endif %}">
       {{ t_html("%{graded_count} *out of* %{total} Submissions Graded", key="assignments.grade_assignment.graded_count", wrapper='<span style="font-size: 0.8em;">\\1</span>', graded_count=graded_count|string, total=submitted_count|string) }}
     </span>
-    {% if resubmitted_count == 1 %}<b><br />1 Ungraded Re-submission</b>
-    {% elif resubmitted_count > 1 %}<b><br />{{ resubmitted_count }} Ungraded Re-submissions</b>
+    {% if resubmitted_count > 0 %}<b><br />{{ resubmission_count_text }}</b>
     {% endif %}</div>
 {% endif %}{% endif %}{% if show_crs_graphs %}<div id="crs-graphs"></div>{% endif %}</div>

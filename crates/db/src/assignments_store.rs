@@ -3354,19 +3354,21 @@ pub async fn convert_tag_overrides_tx(
 // Wave 5: HTML show/new/edit pages & assignment_overrides sync helpers
 // ---------------------------------------------------------------------------
 
-/// `Course#participating_instructors` (`TaEnrollment`, `TeacherEnrollment`, `workflow_state = 'active'`).
+/// `Course#participating_instructors.distinct` (`TaEnrollment`, `TeacherEnrollment`,
+/// `workflow_state = 'active'`): Rails' `SELECT DISTINCT users.*` with no ORDER BY,
+/// so the rows come back in the same order.
 pub async fn course_participating_instructors(
     pool: &PgPool,
     course_id: i64,
 ) -> Result<Vec<(i64, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT DISTINCT u.id, COALESCE(u.name, '') \
-         FROM public.users u \
-         JOIN public.enrollments e ON e.user_id = u.id \
-         WHERE e.course_id = $1 \
-           AND e.type IN ('TaEnrollment', 'TeacherEnrollment') \
-           AND e.workflow_state = 'active' \
-         ORDER BY u.id ASC",
+        "SELECT id, COALESCE(name, '') FROM ( \
+           SELECT DISTINCT users.* FROM public.users \
+           INNER JOIN public.enrollments ON users.id = enrollments.user_id \
+           WHERE enrollments.course_id = $1 \
+             AND enrollments.type IN ('TaEnrollment', 'TeacherEnrollment') \
+             AND enrollments.workflow_state = 'active' \
+         ) u",
     )
     .bind(course_id)
     .fetch_all(pool)
@@ -3446,6 +3448,33 @@ pub async fn assignment_has_active_rubric_association(
 }
 
 /// Whether `assignment_id` has any active `lti_asset_processors`.
+/// An `Lti::AssetProcessor` row as `info_for_display` reads it.
+#[derive(Debug, Clone, FromRow)]
+pub struct AssetProcessorDisplayRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub text: Option<String>,
+    /// jsonb columns, as text
+    pub icon: Option<String>,
+    pub window: Option<String>,
+    pub iframe: Option<String>,
+    pub context_external_tool_id: Option<i64>,
+}
+
+/// `assignment.lti_asset_processors.active`, with no ORDER BY as in Rails.
+pub async fn assignment_active_asset_processors(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Vec<AssetProcessorDisplayRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, text, icon::text, \"window\"::text AS window, iframe::text, context_external_tool_id \
+         FROM public.lti_asset_processors WHERE assignment_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn assignment_has_active_asset_processors(
     pool: &PgPool,
     assignment_id: i64,
