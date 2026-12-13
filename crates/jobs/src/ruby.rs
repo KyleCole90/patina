@@ -394,6 +394,16 @@ fn serial_batch_ruby_value(items: &[BatchItem]) -> RubyValue {
     // Psych anchors repeated references to Switchman::DefaultShard.instance (&1 / *1).
     let default_shard_count = items.iter().filter(|i| i.opts.shard_id.is_none()).count();
     let mut anchored_default_shard = false;
+    // BroadcastPolicy.notifier is a singleton. Psych preserves its identity
+    // across the delayed methods in the same batch.
+    let is_notifier = |item: &BatchItem| {
+        matches!(&item.job, RubyJob::PerformableMethod(PerformableMethod {
+            object: Target::Object { class, ivars }, ..
+        }) if class == "Notifier" && ivars.is_empty())
+    };
+    let share_notifier = items.iter().filter(|item| is_notifier(item)).count() > 1;
+    let notifier_anchor = if default_shard_count > 1 { 2 } else { 1 };
+    let mut anchored_notifier = false;
 
     let set_entries: Vec<(RubyValue, RubyValue)> = items
         .iter()
@@ -420,9 +430,21 @@ fn serial_batch_ruby_value(items: &[BatchItem]) -> RubyValue {
                     }
                 }
             };
+            let mut payload = item.job.to_ruby_value();
+            if share_notifier && is_notifier(item) {
+                if let RubyValue::Struct { fields, .. } = &mut payload {
+                    let object = &mut fields[0].1;
+                    *object = if anchored_notifier {
+                        RubyValue::Alias(notifier_anchor)
+                    } else {
+                        anchored_notifier = true;
+                        RubyValue::Anchor(notifier_anchor, Box::new(object.clone()))
+                    };
+                }
+            }
             let mut map = vec![
                 (RubyValue::Symbol("current_shard".into()), shard_val),
-                (RubyValue::Symbol("payload_object".into()), item.job.to_ruby_value()),
+                (RubyValue::Symbol("payload_object".into()), payload),
                 (RubyValue::Symbol("priority".into()), RubyValue::Int(i64::from(item.opts.priority))),
             ];
             if let Some(run_at) = item.opts.run_at {
@@ -1015,6 +1037,33 @@ pub fn group_category_assign_unassigned_members(
     (job, opts)
 }
 
+/// Group#bulk_add_users_to_group delays a call even when the notification
+/// lookup returns nil. The worker resolves recipients at delivery time.
+pub fn group_membership_notification(
+    membership_id: i64,
+    user_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    notification_id: Option<i64>,
+    shard_id: Option<i64>,
+) -> BatchItem {
+    let record = |class: &str, id| RubyValue::ActiveRecord { class: class.to_owned(), id };
+    let method = PerformableMethod::on_object("Notifier", vec![], "send_notification")
+        .sender(Sender::Other)
+        .arg(record("GroupMembership", membership_id))
+        .arg(RubyValue::Symbol("new_context_group_membership".into()))
+        .arg(notification_id.map_or(RubyValue::Nil, |id| record("Notification", id)))
+        .arg(RubyValue::Array(vec![record("User", user_id)]))
+        .arg(RubyValue::Hash(vec![
+            (RubyValue::Symbol("course_id".into()), RubyValue::Int(course_id)),
+            (RubyValue::Symbol("root_account_id".into()), RubyValue::Int(root_account_id)),
+        ]));
+    BatchItem {
+        job: RubyJob::PerformableMethod(method),
+        opts: RubyOptions { priority: priority::LOW, shard_id, ..RubyOptions::default() },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,6 +1204,18 @@ mod tests {
             ccw.handler(),
             "--- !ruby/struct:Canvas::Migration::Worker::CourseCopyWorker\nmigration_id: 630\n"
         );
+    }
+
+    #[test]
+    fn serial_batch_shares_the_broadcast_policy_notifier() {
+        let items = vec![
+            group_membership_notification(14, 3, 1, 1, None, None),
+            group_membership_notification(15, 4, 1, 1, None, None),
+        ];
+        let handler = RubyJob::SerialBatch(items).handler();
+        assert!(handler.contains("object: &2 !ruby/object:Notifier {}"));
+        assert!(handler.contains("object: *2"));
+        assert!(handler.contains("!ruby/ActiveRecord:GroupMembership 15"));
     }
 
     #[test]

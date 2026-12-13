@@ -171,6 +171,8 @@ pub struct CollaboratorRow {
     pub group_id: Option<i64>,
     pub collaboration_id: i64,
     pub user_sortable_name: Option<String>,
+    pub avatar_image_url: Option<String>,
+    pub group_lti_context_id: Option<String>,
     pub group_name: Option<String>,
 }
 
@@ -686,7 +688,12 @@ pub async fn update_group(conn: &mut PgConnection, u: &UpdateGroup<'_>) -> Resul
          name = $2, description = $3, join_level = $4, is_public = $5, \
          max_membership = $6, storage_quota = $7, avatar_attachment_id = $8, \
          leader_id = $9, group_category_id = $10, sis_source_id = $11, \
-         stuck_sis_fields = $12, updated_at = $13 \
+         stuck_sis_fields = $12, updated_at = CASE WHEN \
+           (name, description, join_level, is_public, max_membership, storage_quota, avatar_attachment_id, \
+            leader_id, group_category_id, sis_source_id, stuck_sis_fields) \
+           IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) THEN $13 ELSE updated_at END, \
+         non_collaborative = COALESCE((SELECT non_collaborative FROM public.group_categories \
+                                        WHERE id = $14), non_collaborative) \
          WHERE id = $1 RETURNING {GROUP_COLS}"
     ))
     .bind(u.id)
@@ -702,6 +709,7 @@ pub async fn update_group(conn: &mut PgConnection, u: &UpdateGroup<'_>) -> Resul
     .bind(sis_source_id)
     .bind(stuck_sis_fields)
     .bind(u.now)
+    .bind(u.group_category_id)
     .fetch_one(conn)
     .await
 }
@@ -2558,7 +2566,8 @@ pub async fn list_collaborators(
 ) -> Result<Vec<CollaboratorRow>, Error> {
     sqlx::query_as(
         "SELECT col.id, col.user_id, col.group_id, col.collaboration_id, \
-                u.sortable_name AS user_sortable_name, g.name AS group_name \
+                u.sortable_name AS user_sortable_name, u.avatar_image_url, \
+                g.lti_context_id AS group_lti_context_id, g.name AS group_name \
          FROM public.collaborators col \
          LEFT JOIN public.users u ON u.id = col.user_id \
          LEFT JOIN public.groups g ON g.id = col.group_id \
@@ -2745,24 +2754,6 @@ pub async fn count_shards(pool: &PgPool) -> Result<i64, Error> {
     sqlx::query_scalar("SELECT COUNT(*)::bigint FROM public.switchman_shards")
         .fetch_one(pool)
         .await
-}
-
-pub async fn has_student_context_card_tool(
-    pool: &PgPool,
-    course_id: i64,
-    account_chain: &[i64],
-) -> Result<bool, Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.context_external_tools t \
-         INNER JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id \
-         WHERE p.placement_type = 'student_context_card' AND t.workflow_state <> 'deleted' \
-           AND ((t.context_type = 'Course' AND t.context_id = $1) \
-             OR (t.context_type = 'Account' AND t.context_id = ANY($2))))",
-    )
-    .bind(course_id)
-    .bind(account_chain)
-    .fetch_one(pool)
-    .await
 }
 
 /// `AssetUserAccess.log` upsert for Course/Group views (`log_api_asset_access`).
@@ -3154,8 +3145,7 @@ pub async fn conference_course_groups(
     sqlx::query_as(
         "SELECT id, name FROM public.groups \
          WHERE context_type = 'Course' AND context_id = $1 \
-           AND workflow_state <> 'deleted' AND non_collaborative = false \
-         ORDER BY id",
+           AND workflow_state <> 'deleted' AND non_collaborative = false",
     )
     .bind(course_id)
     .fetch_all(pool)
@@ -3167,24 +3157,31 @@ pub async fn conference_section_user_ids(
     course_id: i64,
     section_id: i64,
 ) -> Result<Vec<i64>, Error> {
-    sqlx::query_scalar(
-        "SELECT e.user_id FROM public.enrollments e \
-         INNER JOIN public.users u ON u.id = e.user_id \
-         WHERE e.course_id = $1 AND e.course_section_id = $2 \
-           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
-           AND e.workflow_state = 'active' AND u.workflow_state <> 'deleted' \
-         UNION ALL \
-         SELECT e.user_id FROM public.enrollments e \
-         INNER JOIN public.users u ON u.id = e.user_id \
-         WHERE e.course_id = $1 \
-           AND (e.course_section_id = $2 OR NOT COALESCE(e.limit_privileges_to_course_section, false)) \
-           AND e.type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment') \
-           AND e.workflow_state = 'active' AND u.workflow_state <> 'deleted'",
-    )
-    .bind(course_id)
-    .bind(section_id)
-    .fetch_all(pool)
-    .await
+    use sqlx::Row;
+    // `section.participants`: participating students, then admins, each
+    // Rails' own `SELECT users.*` join with no ORDER BY, so the rows come
+    // back in the same plan order.
+    let mut ids = Vec::new();
+    for types in ["'StudentEnrollment', 'StudentViewEnrollment'", "'TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment'"] {
+        let section = if types.starts_with("'Student") {
+            "enrollments.course_section_id = $2"
+        } else {
+            "(enrollments.course_section_id = $2 OR NOT COALESCE(enrollments.limit_privileges_to_course_section, FALSE))"
+        };
+        let rows = sqlx::query(&format!(
+            "SELECT users.* FROM public.users INNER JOIN public.enrollments ON users.id = enrollments.user_id \
+             WHERE enrollments.course_id = $1 AND (enrollments.workflow_state<>'deleted') \
+               AND enrollments.type IN ({types}) AND enrollments.workflow_state = 'active' AND {section}"
+        ))
+        .bind(course_id)
+        .bind(section_id)
+        .fetch_all(pool)
+        .await?;
+        for row in rows {
+            ids.push(row.try_get::<i64, _>("id")?);
+        }
+    }
+    Ok(ids)
 }
 
 pub async fn conference_course_group_user_ids(
@@ -3465,6 +3462,8 @@ pub async fn group_roster_members(
 pub async fn course_participating_instructors(
     pool: &PgPool,
     course_id: i64,
+    sections: Option<&[i64]>,
+    admin: bool,
 ) -> Result<Vec<GroupRosterUserRow>, Error> {
     sqlx::query_as(
         "SELECT id, name, short_name, sortable_name, pronouns, email FROM ( \
@@ -3476,6 +3475,12 @@ pub async fn course_participating_instructors(
              FROM public.users u \
              INNER JOIN public.enrollments e ON e.user_id = u.id \
              WHERE e.course_id = $1 \
+               AND ($2::bigint[] IS NULL OR EXISTS ( \
+                   SELECT 1 FROM public.enrollments v WHERE v.course_id = e.course_id \
+                   AND v.user_id = u.id AND v.course_section_id = ANY($2) \
+                   AND v.workflow_state IN ('active', 'invited', 'creation_pending') \
+                   AND ($3 OR v.type IN ('StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'StudentViewEnrollment')) \
+               )) \
                AND e.type IN ('TeacherEnrollment', 'TaEnrollment') \
                AND e.workflow_state = 'active' \
                AND u.workflow_state <> 'deleted' \
@@ -3483,6 +3488,8 @@ pub async fn course_participating_instructors(
          ORDER BY sub.sortable_name COLLATE \"und-x-icu\", sub.id",
     )
     .bind(course_id)
+    .bind(sections)
+    .bind(admin)
     .fetch_all(pool)
     .await
 }
@@ -3587,16 +3594,22 @@ pub async fn soft_delete_collaboration(
     context_type: &str,
     context_id: i64,
     now: NaiveDateTime,
+    uuid: &str,
+    author: Option<(i64, Option<String>)>,
 ) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "UPDATE public.collaborations SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
+        "UPDATE public.collaborations SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2, uuid = $3 \
          WHERE id = $1",
     )
     .bind(collab_id)
     .bind(now)
+    .bind(uuid)
     .execute(&mut *tx)
     .await?;
+    if let Some((user_id, gmail)) = author {
+        insert_collaborator_user(&mut tx, collab_id, user_id, gmail.as_deref(), now).await?;
+    }
     sqlx::query(
         "DELETE FROM public.stream_item_instances WHERE stream_item_id IN ( \
              SELECT id FROM public.stream_items WHERE asset_type = 'Collaboration' AND asset_id = $1)",
@@ -4023,6 +4036,19 @@ pub async fn set_group_category_sis_id(pool: &PgPool, category_id: i64, sis: &st
         .map(drop)
 }
 
+/// Account#users is through active_account_users, not all_users.
+pub async fn account_users_in_order(pool: &PgPool, account_id: i64, user_ids: &[i64]) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT users.id FROM public.users \
+         INNER JOIN public.account_users ON users.id = account_users.user_id \
+         WHERE account_users.account_id = $1 AND account_users.workflow_state <> 'deleted' AND users.id = ANY($2)",
+    )
+    .bind(account_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
 /// `course.users.where(id: user_ids)` (users with a non-deleted enrollment), ids
 /// in the relation's own order: Rails' `SELECT DISTINCT users.*` has no
 /// `ORDER BY`, so the order is the plan's (a hash over whole rows), and
@@ -4042,40 +4068,33 @@ pub async fn course_users_in_order(pool: &PgPool, course_id: i64, user_ids: &[i6
 }
 
 /// `user.upcoming_events(contexts: group)` calendar events: active `group_N` events with no
-/// effective context, overlapping `[now, now + 1 week]`, `ORDER BY start_at LIMIT 20`, minus
+/// effective context and the viewer’s appointments in this group. Rails applies the
+/// one-week window and `ORDER BY start_at LIMIT 20` before removing
 /// `hidden?` ones (with active child events). `(id, title, start_at)`.
 pub async fn group_upcoming_calendar_events(
     pool: &PgPool,
     group_id: i64,
+    user_id: i64,
     now: NaiveDateTime,
+    end_at: NaiveDateTime,
 ) -> Result<Vec<(i64, Option<String>, Option<NaiveDateTime>)>, Error> {
     let rows: Vec<(i64, Option<String>, Option<NaiveDateTime>, bool)> = sqlx::query_as(
         "SELECT ce.id, ce.title, ce.start_at, EXISTS (SELECT 1 FROM public.calendar_events c \
                  WHERE c.parent_calendar_event_id = ce.id AND c.workflow_state <> 'deleted') AS hidden \
          FROM public.calendar_events ce \
-         WHERE ce.context_code = $1 AND ce.effective_context_code IS NULL AND ce.workflow_state <> 'deleted' \
+         WHERE ((ce.context_code = $1 AND ce.effective_context_code IS NULL) \
+                OR (ce.context_code = $4 AND $1 = ANY(string_to_array(ce.effective_context_code, ',')))) \
+           AND ce.workflow_state <> 'deleted' \
            AND ce.start_at <= $3 AND ce.end_at >= $2 \
          ORDER BY ce.start_at LIMIT 20",
     )
     .bind(format!("group_{group_id}"))
     .bind(now)
-    .bind(now + chrono::Duration::days(7))
+    .bind(end_at)
+    .bind(format!("user_{user_id}"))
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().filter(|r| !r.3).map(|r| (r.0, r.1, r.2)).collect())
-}
-
-/// User-context events (appointment reservations) whose effective context includes the group.
-pub async fn group_effective_user_events_exist(pool: &PgPool, group_id: i64, user_id: i64) -> Result<bool, Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.calendar_events \
-         WHERE context_code = $2 AND workflow_state <> 'deleted' \
-           AND (',' || effective_context_code || ',') LIKE ('%,group_' || $1 || ',%'))",
-    )
-    .bind(group_id)
-    .bind(format!("user_{user_id}"))
-    .fetch_one(pool)
-    .await
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -4148,10 +4167,12 @@ pub async fn update_web_conference_fields(
     context_type: &str,
     context_id: i64,
     now: NaiveDateTime,
+    new_plugin: Option<(&str, &str)>,
 ) -> Result<(), Error> {
     sqlx::query(
         "UPDATE public.web_conferences SET title = $2, description = $3, start_at = $4, end_at = $5, \
-         settings = $6, updated_at = $7 WHERE id = $1",
+         settings = $6, updated_at = $7, type = COALESCE($8, type), \
+         conference_type = COALESCE($9, conference_type) WHERE id = $1",
     )
     .bind(conference_id)
     .bind(title)
@@ -4160,6 +4181,8 @@ pub async fn update_web_conference_fields(
     .bind(end_at)
     .bind(settings)
     .bind(now)
+    .bind(new_plugin.map(|p| p.0))
+    .bind(new_plugin.map(|p| p.1))
     .execute(&mut *conn)
     .await?;
     touch_context_table(conn, context_type, context_id, now).await
@@ -4213,6 +4236,23 @@ pub async fn course_students_not_in_category_groups(pool: &PgPool, course_id: i6
     .await
 }
 
+/// GroupCategory#calculate_group_count_by_membership with group_by_section.
+/// Each section gets its own partially filled group.
+pub async fn groups_needed_by_section(pool: &PgPool, course_id: i64, size: i64) -> Result<i64, Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(CEIL(students / $2::bigint::numeric)), 0)::bigint FROM (
+           SELECT COUNT(DISTINCT user_id) AS students FROM public.enrollments
+           WHERE course_id = $1 AND type = 'StudentEnrollment'
+             AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+           GROUP BY course_section_id
+         ) sections",
+    )
+    .bind(course_id)
+    .bind(size)
+    .fetch_one(pool)
+    .await
+}
+
 /// `groups.active` of a category with `g.users.size` (non-deleted memberships of
 /// non-deleted users), in the order Rails loads them: no `ORDER BY`.
 pub async fn category_active_groups_with_sizes(
@@ -4226,6 +4266,22 @@ pub async fn category_active_groups_with_sizes(
          FROM public.groups g WHERE g.group_category_id = $1 AND g.workflow_state <> 'deleted'",
     )
     .bind(category_id)
+    .fetch_all(conn)
+    .await
+}
+
+/// `User.joins(:not_ended_enrollments)` for the section calculator.
+pub async fn students_by_section(
+    conn: &mut PgConnection,
+    course_id: i64,
+) -> Result<Vec<(i64, i64)>, Error> {
+    sqlx::query_as(
+        "SELECT u.id, e.course_section_id FROM public.users u
+           JOIN public.enrollments e ON e.user_id = u.id
+          WHERE e.course_id = $1 AND e.type = 'StudentEnrollment'
+            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')",
+    )
+    .bind(course_id)
     .fetch_all(conn)
     .await
 }
@@ -4339,11 +4395,6 @@ pub async fn insert_collaboration(conn: &mut PgConnection, c: &NewCollaboration<
     .bind(c.now)
     .fetch_one(&mut *conn)
     .await?;
-    let sql = match c.context_type {
-        "Course" => "UPDATE public.courses SET updated_at = $2 WHERE id = $1",
-        _ => "UPDATE public.groups SET updated_at = $2 WHERE id = $1",
-    };
-    sqlx::query(sql).bind(c.context_id).bind(c.now).execute(&mut *conn).await?;
     Ok(id)
 }
 
@@ -4367,6 +4418,67 @@ pub async fn update_collaboration_url(
         _ => "UPDATE public.groups SET updated_at = $2 WHERE id = $1",
     };
     sqlx::query(sql).bind(context_id).bind(now).execute(conn).await.map(drop)
+}
+
+/// `generate_document` saves the permitted attributes before membership changes.
+#[allow(clippy::too_many_arguments)]
+pub async fn edit_collaboration(
+    conn: &mut PgConnection,
+    old: &CollaborationFullRow,
+    title: &str,
+    description: Option<&str>,
+    uuid: &str,
+    url: Option<&str>,
+    add_author: Option<(i64, Option<&str>)>,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    if old.title != title || old.description.as_deref() != description || old.url.as_deref() != url || old.uuid.is_none() {
+        sqlx::query(
+            "UPDATE public.collaborations SET title = $2, description = $3, uuid = $4, url = $5, \
+                    updated_at = $6, context_code = lower(context_type) || '_' || context_id \
+             WHERE id = $1",
+        )
+        .bind(old.id)
+        .bind(title)
+        .bind(description)
+        .bind(uuid)
+        .bind(url)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if let Some((id, service_id)) = add_author {
+        insert_collaborator_user(conn, old.id, id, service_id, now).await?;
+    }
+    Ok(())
+}
+
+/// `update_user_collaborators` and `update_group_collaborators` remove
+/// absent ids separately. A user row's group_id (or vice versa) is NULL.
+pub async fn retain_collaborators(
+    conn: &mut PgConnection,
+    id: i64,
+    users: &[i64],
+    groups: &[i64],
+    context_type: &str,
+    context_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "DELETE FROM public.collaborators WHERE collaboration_id = $1 AND ( \
+            (user_id IS NOT NULL AND user_id <> ALL($2)) OR \
+            (group_id IS NOT NULL AND group_id <> ALL($3)))",
+    )
+    .bind(id)
+    .bind(users)
+    .bind(groups)
+    .execute(&mut *conn)
+    .await?;
+    let touch = match context_type {
+        "Course" => "UPDATE public.courses SET updated_at = $2 WHERE id = $1",
+        _ => "UPDATE public.groups SET updated_at = $2 WHERE id = $1",
+    };
+    sqlx::query(touch).bind(context_id).bind(now).execute(conn).await.map(drop)
 }
 
 /// `StreamItem.generate_all(collaboration, [user_id])`: one item + instance + user touch.
@@ -4743,4 +4855,16 @@ pub async fn account_settings_yaml(pool: &PgPool, account_id: i64) -> Result<Opt
         .fetch_optional(pool)
         .await
         .map(|o| o.flatten())
+}
+
+/// `GoogleDocsCollaboration#authorized_service_user_id_for`.
+pub async fn drive_service_id(pool: &PgPool, user_id: i64) -> Result<Option<String>, Error> {
+    sqlx::query_scalar(
+        "SELECT service_user_id FROM public.user_services
+         WHERE user_id = $1 AND service = 'google_drive' ORDER BY id LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map(Option::flatten)
 }

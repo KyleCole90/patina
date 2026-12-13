@@ -1844,6 +1844,24 @@ pub async fn precreate_attachment(
         None if matches!(a.context_type, "OutcomeImport" | "RubricImport" | "RubricAssessmentImport") => None,
         None => Some(1),
     };
+    insert_attachment_row(pool, a, pos, has_filename).await
+}
+
+/// Group imports create an unfiled attachment with no position.
+pub async fn insert_attachment_at_position(
+    pool: &PgPool,
+    a: &NewAttachment<'_>,
+    pos: Option<i32>,
+) -> Result<AttachmentRow, sqlx::Error> {
+    insert_attachment_row(pool, a, pos, true).await
+}
+
+async fn insert_attachment_row(
+    pool: &PgPool,
+    a: &NewAttachment<'_>,
+    pos: Option<i32>,
+    has_filename: bool,
+) -> Result<AttachmentRow, sqlx::Error> {
     sqlx::query_as(&format!(
         "INSERT INTO public.attachments
             (context_type, context_id, root_account_id, folder_id, user_id,

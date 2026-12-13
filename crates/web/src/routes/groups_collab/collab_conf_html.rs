@@ -59,7 +59,8 @@ pub async fn course_lti_collaborations_html(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| course_lti_collaborations_page(req, course_id, headers)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    page::serve(app, req, move |req| course_lti_collaborations_page(req, course_id, headers, activity)).await
 }
 
 pub async fn course_lti_collaborations_wildcard(
@@ -68,7 +69,8 @@ pub async fn course_lti_collaborations_wildcard(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| course_lti_collaborations_page(req, course_id, headers)).await
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    page::serve(app, req, move |req| course_lti_collaborations_page(req, course_id, headers, activity)).await
 }
 
 pub async fn group_collaborations_html(
@@ -224,8 +226,7 @@ pub(crate) struct CollabContextInfo<'a> {
     pub account_chain: Vec<i64>,
     /// The request's headers (the session cookie a flash redirect keeps).
     pub headers: axum::http::HeaderMap,
-    /// Request headers for the 401 page (`None`: fall back to Rails), and `@context.is_public`'s name.
-    pub unauthorized: Option<(axum::http::HeaderMap, Option<String>)>,
+    pub public: Option<String>,
     pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
     /// `reject_student_view_student`, after `require_collaborations_configured`.
     pub student_view: bool,
@@ -274,17 +275,37 @@ async fn course_collaborations_page(mut req: Req, raw_course: String, headers: a
         can_manage_content: ctx.can("manage_content"),
         account_chain: chain,
         headers,
-        unauthorized: None,
+        public: if !ctx.can("read") && canvas_db::page_env_store::course_env(pool, cid).await?
+            .is_some_and(|c| c.is_public == Some(true)) {
+            ctx.course.name.clone()
+        } else {
+            None
+        },
         wrap_page: Box::new(move |p| ctx.page(p)),
         student_view: shell.fake_student(),
     };
     render_collaborations_index(&req, &shell, info).await
 }
 
+fn unconfigured_collaborations(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    path: &str,
+) -> Result<Response, Fallback> {
+    let default = "Collaborations have not been enabled for this Canvas site";
+    let msg = crate::i18n::t(&shell.locale, "collaborations.errors.not_enabled", default, &[]);
+    let location = format!("{}{}", req.base_url(), path);
+    let key = &req.ctx.app.cookie_key;
+    let now = req.ctx.clock.now().timestamp();
+    super::before::flash_redirect_with(key, now, headers, &location, "error", &msg, false)
+}
+
 async fn course_lti_collaborations_page(
     mut req: Req,
     raw_course: String,
     headers: axum::http::HeaderMap,
+    activity: Option<crate::activity::ActivitySlot>,
 ) -> Result<Response, Fallback> {
     let cid = match super::before::page_context(&req, super::before::Kind::Course, &raw_course, &headers).await? {
         Ok(id) => id,
@@ -302,11 +323,17 @@ async fn course_lti_collaborations_page(
         "manage_course_content_delete",
     ];
     let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
-    if shell.fake_student() {
-        // `require_collaborations_configured` runs first; only a plugin is modeled here
-        if gdb::enabled_collab_plugins(req.ctx.app.db.default_pool()).await?.is_empty() {
-            return Err(Fallback("collaborations student view without a plugin"));
+    if !account_flag_enabled(&req, &shell, shell.root.id, "new_collaborations").await?
+        && !super::collab_conf::configured_plugin_or_tool(
+            req.ctx.app.db.default_pool(), "Course", cid, ctx.course.account_id,
+        ).await?
+    {
+        if let Some(slot) = activity {
+            slot.clear();
         }
+        return unconfigured_collaborations(&req, &shell, &headers, &format!("/courses/{cid}"));
+    }
+    if shell.fake_student() {
         return super::pages::reject_student_view_in(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), None).await;
     }
     if !ctx.can("read") {
@@ -317,6 +344,7 @@ async fn course_lti_collaborations_page(
             &headers,
             crate::routes::discussions::pages::CourseUnauthOpts {
                 active_tab: Some("collaborations"),
+                js_env_from_view: true,
                 ..Default::default()
             },
         )
@@ -326,13 +354,7 @@ async fn course_lti_collaborations_page(
     // it. `tabs_available` drops it only for a horizon course, or when the
     // course hid it and the viewer can't manage content or read as admin.
     if !ctx.tab_enabled(nav::TAB_COLLABORATIONS_NEW) {
-        let admin = ["read_as_admin", "manage_course_content_add", "manage_course_content_edit", "manage_course_content_delete"]
-            .iter()
-            .any(|r| ctx.can(r));
-        if !ctx.horizon_course() && ctx.tab_hidden(nav::TAB_COLLABORATIONS_NEW) && !admin {
-            return crate::routes::discussions::pages::redirect_course_tab_disabled(&req, &headers, &shell.base_url, cid);
-        }
-        return Err(Fallback("lti_collaborations unauthorized or tab disabled"));
+        return disabled_tab(&req, &shell, &headers, "Course", cid);
     }
     let pool = req.ctx.app.db.default_pool();
     let can_create = ctx.can("create_collaborations");
@@ -423,34 +445,21 @@ pub(crate) async fn render_collaborations_index(
         && lti_collab_tools.is_empty()
         && !new_collab_root
     {
-        // `require_collaborations_configured`
-        let default = "Collaborations have not been enabled for this Canvas site";
-        let msg = crate::i18n::t(&shell.locale, "collaborations.errors.not_enabled", default, &[]);
-        let location = format!("{}{}", req.base_url(), info.path_prefix);
-        let key = &req.ctx.app.cookie_key;
-        let now = req.ctx.clock.now().timestamp();
-        return super::before::flash_redirect_with(key, now, &info.headers, &location, "error", &msg, false);
+        return unconfigured_collaborations(req, shell, &info.headers, &info.path_prefix);
     }
     if info.student_view {
         return super::pages::reject_student_view_in(req, shell, &info.headers, info.wrap_page, None).await;
     }
 
     if !info.can_read {
-        if let Some((headers, public)) = &info.unauthorized {
-            return super::pages::render_unauthorized_page(
-                req,
-                shell,
-                headers,
-                info.wrap_page,
-                public.as_deref(),
-                Some("collaborations"),
-                false,
-            )
-            .await;
-        }
+        return super::pages::render_unauthorized_page(
+            req, shell, &info.headers,
+            Box::new(move |p| Page { js_env_from_view: true, ..(info.wrap_page)(p) }),
+            info.public.as_deref(), Some("collaborations"), false,
+        ).await;
     }
-    if !info.can_read || !info.tab_enabled {
-        return Err(Fallback("collaborations HTML unauthorized or tab disabled"));
+    if !info.tab_enabled {
+        return disabled_tab(req, shell, &info.headers, info.context_type, info.context_id);
     }
 
     // Load active collaborations in Rails' association order: `ORDER BY title, created_at`
@@ -506,12 +515,8 @@ pub(crate) async fn render_collaborations_index(
     let instui_nav = shell.flag(Owner::Root, "instui_nav");
 
     let assets = page::assets::get().map_err(Fallback)?;
-    let edit_img = assets
-        .url_for("images/edit.png")
-        .ok_or(Fallback("missing edit.png asset"))?;
-    let delete_img = assets
-        .url_for("images/delete.png")
-        .ok_or(Fallback("missing delete.png asset"))?;
+    let edit_img = assets.path_to_asset("images/edit.png");
+    let delete_img = assets.path_to_asset("images/delete.png");
 
     let full_url = format!("{}{}", shell.base_url, shell.fullpath);
     let oauth_return_url = |ret: &str| {
@@ -550,7 +555,7 @@ pub(crate) async fn render_collaborations_index(
             "**What do we mean by collaborations?** We're talking\n        about web-based tools that students are already familiar with. Students can use\n        online web tools to work collaboratively on tasks like group papers or note-taking.\n        This page gives teachers and students an easy place to keep track of those\n        collaborations, and also to set them up without having to swap emails.",
             &[],
         );
-        html.push_str(&format!("  <p>{desc}</p>\n"));
+        html.push_str(&format!("  <p> {desc} </p>\n"));
     } else {
         let desc = crate::i18n::mt(
             l,
@@ -558,7 +563,7 @@ pub(crate) async fn render_collaborations_index(
             "**What do we mean by collaborations?**  We're talking about web-based tools for\n        working together on a shared document.\n        You can use online web tools to work collaboratively on tasks like group papers or note-taking.  This page is\n        an easy place to keep track of those collaborations, and also to set them\n        up without having to swap emails.",
             &[],
         );
-        html.push_str(&format!("  <p>{desc}</p>\n"));
+        html.push_str(&format!("  <p> {desc} </p>\n"));
     }
     if show_create_ui {
         let how_to = esc(&crate::i18n::t(
@@ -567,7 +572,7 @@ pub(crate) async fn render_collaborations_index(
             "To find out more about a particular type of collaboration, click \"Start a New Collaboration\" and then choose that type in the dropdown list.",
             &[],
         ));
-        html.push_str(&format!("  <p>{how_to}</p>\n"));
+        html.push_str(&format!("  <p> {how_to} </p>\n"));
     }
     html.push_str("</div>\n<div id=\"collaborations\">\n");
 
@@ -733,6 +738,8 @@ pub(crate) async fn render_collaborations_index(
             "  EtherPad is an open source project that lets you quickly set up shared documents.  It's fast enough that you can see what others are typing as they're typing it. On the other hand, \"pads\" aren't protected by a password so anyone with a link to them can edit them. EtherPad is better suited than Google Docs if you want to support anonymity and/or allowing people without Google accounts to participate.  \n  \n**Warning**: be sure you are familiar with [EtherPad's deletion policy](%{etherpad_deletion_policy_url}) to ensure your work is preserved.",
             &[("etherpad_deletion_policy_url", "http://titanpad.com/ep/pro-help/#deletionpolicy")],
         );
+        // The blank line in the translated Markdown keeps two trailing spaces.
+        let etherpad_desc = etherpad_desc.replacen("</p>\n<p>", " </p>\n<p>", 1);
         let doc_name_lbl = esc(&crate::i18n::t(l, "collaborations.forms.labels.document_name", "Document name", &[]));
         let is_req_lbl = esc(&crate::i18n::t(l, "collaborations.forms.is_required", "This field is required", &[]));
         let desc_lbl = esc(&crate::i18n::t(l, "collaborations.forms.labels.description", "Description", &[]));
@@ -758,7 +765,7 @@ pub(crate) async fn render_collaborations_index(
               </div>\n\
               <div class=\"ic-Form-control\">\n\
                 <label class=\"ic-Label\" for=\"collaboration_description\">{desc_lbl}</label>\n\
-                <textarea class=\"ic-Input labeled-error\" name=\"collaboration[description]\" id=\"collaboration_description\"></textarea>\n\
+                <textarea class=\"ic-Input labeled-error\" name=\"collaboration[description]\" id=\"collaboration_description\">\n</textarea>\n\
               </div>\n\
               <div class=\"collaborator_list\"></div>\n\
               <div class=\"collaboration-actions form-actions\">\n\
@@ -798,21 +805,20 @@ pub(crate) async fn render_collaborations_index(
             "Just Delete  \nfrom Canvas",
             &[],
         )
-        // Rails renders these hard breaks as `<br/>`
-        .replace("<br />", "<br/>");
+        // Rails renders these hard breaks as `<br/>` and keeps the newline
+        .replace("<br />", "<br/>\n");
         let del_gdocs = crate::i18n::mt(
             l,
             "collaborations.forms.buttons.delete_from_google_docs",
             "Also Delete From  \nGoogle Docs",
             &[],
         )
-        // Rails renders these hard breaks as `<br/>`
-        .replace("<br />", "<br/>");
+        // Rails renders these hard breaks as `<br/>` and keeps the newline
+        .replace("<br />", "<br/>\n");
         html.push_str(&format!(
             "</div>\n\
-            <iframe class=\"tool_launch\" id=\"lti_new_collaboration_iframe\" allow=\"{FRAME_ALLOWANCES_JOINED}\" data-lti-launch=\"true\"></iframe>\n\
-            </form>\n\
-            <div id=\"delete_collaboration_dialog\" style=\"display: none;\">\n\
+            <iframe class=\"tool_launch\" id=\"lti_new_collaboration_iframe\" allow=\"{FRAME_ALLOWANCES_JOINED}\" data-lti-launch=\"true\"\n  ></iframe>\n\
+            </form><div id=\"delete_collaboration_dialog\" style=\"display: none;\">\n\
               {del_dialog_msg}\n\
               <div style=\"margin-top: 15px;\">\n\
               <button type=\"button\" class=\"btn delete_button\">{del_canvas}</button>\n\
@@ -828,7 +834,8 @@ pub(crate) async fn render_collaborations_index(
         "Free online web tools are an excellent place for students to work on group projects or papers, take shared notes, etc.\nTeachers or students can set up group collaborations.",
         &[],
     ));
-    let right_side = format!("<p>{expl}</p>");
+    // The view closes the paragraph on its own indented line.
+    let right_side = format!("<p>{expl}\n  </p>");
 
     let collab_types_json: Vec<Value> = collab_types
         .iter()
@@ -934,12 +941,9 @@ async fn course_conference_show_inner(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if req.params.has("external_url") {
-        return Err(Fallback("conference show external_url"));
-    }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/courses/{cid}")).await? {
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, "Course", cid).await? {
         return Ok(res);
     }
     let pool = req.ctx.app.db.default_pool();
@@ -968,22 +972,28 @@ async fn course_conference_show_inner(
                 || ctx.can("manage_course_content_edit")
                 || ctx.can("manage_course_content_delete")));
     if !can_read {
+        if page::error_pages::is_xhr(&headers) {
+            use axum::response::IntoResponse;
+            return Ok(crate::routes::auth::login_redirect::no_cache(
+                (axum::http::StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
+            ));
+        }
         return crate::routes::discussions::pages::render_course_unauthorized(
             &req,
             &shell,
             ctx,
             &headers,
-            crate::routes::discussions::pages::CourseUnauthOpts { active_tab: Some("conferences"), ..Default::default() },
+            crate::routes::discussions::pages::CourseUnauthOpts { active_tab: Some("conferences"), js_env_from_view: true, ..Default::default() },
         )
         .await;
     }
-    let loc = format!("{}/courses/{cid}/conferences#conference_{id}", shell.base_url);
-    Ok(crate::redirect::found(&loc))
+    show_response(&req, &headers, "Course", cid, id).await
 }
 
 pub(crate) struct ConfContextInfo<'a> {
     pub context_type: &'static str,
     pub context_id: i64,
+    pub parent_course_id: Option<i64>,
     pub root_account_id: i64,
     pub name: String,
     pub course_code: Option<String>,
@@ -997,10 +1007,10 @@ pub(crate) struct ConfContextInfo<'a> {
     pub can_manage_content_delete: bool,
     pub can_manage_content: bool,
     pub show_conference_alternatives: bool,
+    pub headers: axum::http::HeaderMap,
     /// `reject_student_view_student` (after `require_config`): the request headers.
     pub student_view: Option<axum::http::HeaderMap>,
-    /// Request headers for the 401 page (`None`: fall back to Rails), and `@context.is_public`'s name.
-    pub unauthorized: Option<(axum::http::HeaderMap, Option<String>)>,
+    pub public: Option<String>,
     pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
 }
 
@@ -1011,7 +1021,7 @@ async fn course_conferences_page(mut req: Req, raw_course: String, headers: axum
     };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/courses/{cid}")).await? {
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, "Course", cid).await? {
         return Ok(res);
     }
     let extra = &[
@@ -1033,6 +1043,7 @@ async fn course_conferences_page(mut req: Req, raw_course: String, headers: axum
     let info = ConfContextInfo {
         context_type: "Course",
         context_id: cid,
+        parent_course_id: None,
         root_account_id: ctx.course.root_account_id,
         name: ctx.course.name.clone().unwrap_or_default(),
         course_code: ctx.course.course_code.clone(),
@@ -1046,7 +1057,13 @@ async fn course_conferences_page(mut req: Req, raw_course: String, headers: axum
         can_manage_content_delete: ctx.can("manage_course_content_delete"),
         can_manage_content: ctx.can("manage_content"),
         show_conference_alternatives: show_alt,
-        unauthorized: None,
+        headers,
+        public: if !ctx.can("read") && canvas_db::page_env_store::course_env(pool, cid).await?
+            .is_some_and(|c| c.is_public == Some(true)) {
+            ctx.course.name.clone()
+        } else {
+            None
+        },
         wrap_page: Box::new(move |p| ctx.page(p)),
         student_view: sv_headers,
     };
@@ -1090,7 +1107,7 @@ async fn group_collaborations_page(mut req: Req, raw_group: String, headers: axu
         can_manage_content: false,
         account_chain: chain,
         headers: headers.clone(),
-        unauthorized: Some((headers, ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default()))),
+        public: ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default()),
         wrap_page: Box::new(move |p| ctx.page(p)),
         student_view: shell.fake_student(),
     };
@@ -1106,11 +1123,14 @@ async fn group_lti_collaborations_page(mut req: Req, raw_group: String, headers:
     let shell = Shell::load(&req).await?;
     let extra = &["read", "create_collaborations"];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
+    if !account_flag_enabled(&req, &shell, shell.root.id, "new_collaborations").await?
+        && !super::collab_conf::configured_plugin_or_tool(
+            req.ctx.app.db.default_pool(), "Group", gid, ctx.account_id,
+        ).await?
+    {
+        return unconfigured_collaborations(&req, &shell, &headers, &format!("/groups/{gid}"));
+    }
     if shell.fake_student() {
-        // `require_collaborations_configured` runs first; only a plugin is modeled here
-        if gdb::enabled_collab_plugins(req.ctx.app.db.default_pool()).await?.is_empty() {
-            return Err(Fallback("collaborations student view without a plugin"));
-        }
         return super::pages::reject_student_view_in(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), None).await;
     }
     if !ctx.can("read") {
@@ -1127,7 +1147,7 @@ async fn group_lti_collaborations_page(mut req: Req, raw_group: String, headers:
         .await;
     }
     if !ctx.tab_enabled(nav::GROUP_TAB_COLLABORATIONS_NEW) {
-        return Err(Fallback("lti_collaborations unauthorized or tab disabled"));
+        return disabled_tab(&req, &shell, &headers, "Group", gid);
     }
     let pool = req.ctx.app.db.default_pool();
     let can_create = ctx.can("create_collaborations");
@@ -1157,7 +1177,7 @@ async fn group_conferences_page(mut req: Req, raw_group: String, headers: axum::
     };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/groups/{gid}")).await? {
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, "Group", gid).await? {
         return Ok(res);
     }
     let extra = &[
@@ -1186,6 +1206,7 @@ async fn group_conferences_page(mut req: Req, raw_group: String, headers: axum::
     let info = ConfContextInfo {
         context_type: "Group",
         context_id: gid,
+        parent_course_id: ctx.parent_course.as_ref().map(|c| c.id),
         root_account_id: ctx.group.root_account_id,
         name: ctx.group.name.clone().unwrap_or_default(),
         course_code: None,
@@ -1199,7 +1220,8 @@ async fn group_conferences_page(mut req: Req, raw_group: String, headers: axum::
         can_manage_content_delete: ctx.can("manage_course_content_delete"),
         can_manage_content: false,
         show_conference_alternatives: show_alt,
-        unauthorized: Some((headers, ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default()))),
+        headers,
+        public: ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default()),
         wrap_page: Box::new(move |p| ctx.page(p)),
         student_view: sv_headers,
     };
@@ -1216,11 +1238,8 @@ async fn group_conference_show_inner(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if req.params.has("external_url") {
-        return Err(Fallback("conference show external_url"));
-    }
     let shell = Shell::load(&req).await?;
-    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/groups/{gid}")).await? {
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, "Group", gid).await? {
         return Ok(res);
     }
     let pool = req.ctx.app.db.default_pool();
@@ -1249,20 +1268,25 @@ async fn group_conference_show_inner(
                 || ctx.can("manage_course_content_edit")
                 || ctx.can("manage_course_content_delete")));
     if !can_read {
+        if page::error_pages::is_xhr(&headers) {
+            use axum::response::IntoResponse;
+            return Ok(crate::routes::auth::login_redirect::no_cache(
+                (axum::http::StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
+            ));
+        }
         let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
         return super::pages::render_unauthorized_page(
             &req,
             &shell,
             &headers,
-            Box::new(move |p| ctx.page(p)),
+            Box::new(move |p| Page { js_env_from_view: true, ..ctx.page(p) }),
             public.as_deref(),
             Some("conferences"),
             false,
         )
         .await;
     }
-    let loc = format!("{}/groups/{gid}/conferences#conference_{id}", shell.base_url);
-    Ok(crate::redirect::found(&loc))
+    show_response(&req, &headers, "Group", gid, id).await
 }
 
 fn bbb_needs_external_call(c: &WebConferenceRow, now: NaiveDateTime) -> bool {
@@ -1344,6 +1368,141 @@ fn bbb_user_settings_json(settings_yaml: Option<&str>) -> Value {
     Value::Object(m)
 }
 
+/// A failed HTML create renders the index template without running
+/// `web_index` or recording an index visit.
+pub(super) async fn conference_create_failed(
+    mut req: Req,
+    kind: super::conf_extra::CtxKind,
+    id: i64,
+) -> Result<Response, Fallback> {
+    use super::conf_extra::CtxKind;
+    req.ctx.localized = true;
+    let shell = Shell::load(&req).await?;
+    let index = |name: Option<&str>| {
+        conference_index_page(&shell, name.unwrap_or_default(), &kind.path(id), true, false, Map::new())
+    };
+    let mut page = match kind {
+        CtxKind::Course => {
+            let ctx = CourseShell::load(&req, &shell, id, &[]).await?;
+            let page = index(ctx.course.name.as_deref());
+            ctx.page(page)
+        }
+        CtxKind::Group => {
+            let ctx = GroupShell::load(&req, &shell, id, &[]).await?;
+            let page = index(ctx.group.name.as_deref());
+            ctx.page(page)
+        }
+    };
+    let message = crate::i18n::t(&shell.locale, "conferences.create.errors.create_failed", "Conference creation failed", &[]);
+    page.js_env_from_view = true;
+    page.flash_now.push(("error", message));
+    page::render(&req, &shell, page).await
+}
+
+fn conference_index_page(
+    shell: &Shell,
+    name: &str,
+    path: &str,
+    can_create: bool,
+    render_alternatives: bool,
+    env: Map<String, Value>,
+) -> Page {
+    let l = shell.locale.as_str();
+    // Build HTML body matching `app/views/conferences/index.html.erb`
+    let instui_nav = shell.flag(Owner::Root, "instui_nav");
+    let sr_h1 = esc(&crate::i18n::t(l, "conferences.index.conference_header", "Conferences", &[]));
+    let conf_h1 = esc(&crate::i18n::t(l, "conferences.index.conferences", "Conferences", &[]));
+    let add_conf = esc(&crate::i18n::t(l, "conferences.index.add_conference", "Add Conference", &[]));
+    let new_conf = esc(&crate::i18n::t(l, "conferences.index.new_conference", "New Conference", &[]));
+    let new_confs_aria = esc(&crate::i18n::t_inferred(l, "New Conferences", &[]));
+    let new_confs = esc(&crate::i18n::t(l, "conferences.index.new_conferences", "New Conferences", &[]));
+    let concl_confs_aria = esc(&crate::i18n::t_inferred(l, "Concluded Conferences", &[]));
+    let concl_confs = esc(&crate::i18n::t(l, "conferences.index.concluded_conferences", "Concluded Conferences", &[]));
+    let mut html = String::with_capacity(2048);
+    html.push_str(&format!(
+        "<h1 class=\"screenreader-only\">{sr_h1}</h1>\n\
+         <div id=\"big-blue-button-message-container\"></div>\n\
+         <div id=\"conference-alternatives-container\"></div>\n\
+         <div id=\"react-conference-modal-container\"></div>\n"
+    ));
+    if !render_alternatives && can_create {
+        if instui_nav {
+            html.push_str(&format!(
+                "<div class=\"page_header_container\">\n\
+                   <h1 class=\"page_header\">{conf_h1}</h1>\n\
+                   <div class=\"actions_buttons-container\">\n\
+                     <button type=\"button\" id=\"new-conference\" title=\"Create Conference\" class=\"btn btn-primary new-conference-btn\">\n\
+                       <i class=\"icon-plus\" role=\"presentation\"></i>\n\
+                       {add_conf}\n\
+                     </button>\n\
+                   </div>\n\
+                 </div>\n"
+            ));
+        } else {
+            html.push_str(&format!(
+                "<div class=\"ic-Action-header ic-Action-header--before-item-groups\">\n\
+                   <div class=\"ic-Action-header__Secondary\">\n\
+                     <button type=\"button\" class=\"btn btn-primary new-conference-btn\" title=\"{new_conf}\" aria-label=\"{new_conf}\">\n\
+                       <i class=\"icon-plus\"></i>\n\
+                       {add_conf}\n\
+                     </button>\n\
+                   </div>\n\
+                 </div>\n"
+            ));
+        }
+    }
+    html.push_str("<div class=\"item-group-container item-box\">\n");
+    if !render_alternatives {
+        html.push_str(&format!(
+            "  <div class=\"item-group-condensed\">\n\
+                 <div class=\"ig-header\">\n\
+                   <h2 class=\"ig-header-title\">\n\
+                     <a class=\"element_toggler accessible-toggler\" href=\"#\" aria-label= \"{new_confs_aria}\" aria-controls=\"new-conference-list\" aria-expanded=\"true\">\n\
+                       <i class=\"icon-mini-arrow-down auto_rotate\"></i>\n\
+                       {new_confs}\n\
+                     </a>\n\
+                   </h2>\n\
+                 </div>\n\
+                 <div class=\"item-group-expandable\" id=\"new-conference-list\"></div>\n\
+               </div>\n"
+        ));
+    }
+    html.push_str(&format!(
+        "  <div class=\"item-group-condensed\">\n\
+             <div class=\"ig-header\">\n\
+               <h2 class=\"ig-header-title\">\n\
+                 <a class=\"element_toggler accessible-toggler\" href=\"#\" aria-label= \"{concl_confs_aria}\" aria-controls=\"concluded-conference-list\" aria-expanded=\"true\">\n\
+                   <i class=\"icon-mini-arrow-down auto_rotate\"></i>\n\
+                   {concl_confs}\n\
+                 </a>\n\
+               </h2>\n\
+             </div>\n\
+             <div class=\"item-group-expandable\" id=\"concluded-conference-list\"></div>\n\
+           </div>\n\
+         </div>\n\
+         <div id=\"add_conference_form\"></div>\n"
+    ));
+
+    let conf_page_title = crate::i18n::join_title(
+        l,
+        &[&crate::i18n::t(l, "conferences.index.page_title", "Web Conferences", &[]), name],
+    );
+    Page {
+        title: Some(conf_page_title),
+        js_bundles: vec!["conferences"],
+        css_bundles: vec!["conferences"],
+        env,
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.conferences", "Conferences", &[]),
+            format!("{}/conferences", path),
+        )],
+        active_tab: Some("conferences".into()),
+        instui_topnav: true,
+        content: html,
+        ..Page::default()
+    }
+}
+
 pub(crate) async fn render_conferences_index(
     req: &Req,
     shell: &Shell,
@@ -1353,8 +1512,8 @@ pub(crate) async fn render_conferences_index(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
 
-    if account_flag_enabled(req, shell, shell.site_admin, "conference_selection_lti_placement").await? {
-        return Err(Fallback("conference_selection_lti_placement enabled"));
+    if super::before::conference_tool_configured(&req.ctx, info.context_type, info.context_id).await? {
+        return Err(Fallback("conference index LTI launch tools"));
     }
 
     let plugins = gdb::enabled_conference_plugins(pool).await?;
@@ -1368,29 +1527,19 @@ pub(crate) async fn render_conferences_index(
     if wimba.is_some() {
         enabled_types.push("Wimba".to_string());
     }
-    if enabled_types.is_empty() {
-        return Err(Fallback("conferences require_config redirect"));
-    }
     if let Some(headers) = &info.student_view {
         return super::pages::reject_student_view_in(req, shell, headers, info.wrap_page, Some("conferences")).await;
     }
 
     if !info.can_read {
-        if let Some((headers, public)) = &info.unauthorized {
-            return super::pages::render_unauthorized_page(
-                req,
-                shell,
-                headers,
-                info.wrap_page,
-                public.as_deref(),
-                Some("conferences"),
-                false,
-            )
-            .await;
-        }
+        return super::pages::render_unauthorized_page(
+            req, shell, &info.headers,
+            Box::new(move |p| Page { js_env_from_view: true, ..(info.wrap_page)(p) }),
+            info.public.as_deref(), Some("conferences"), false,
+        ).await;
     }
-    if !info.can_read || !info.tab_enabled {
-        return Err(Fallback("conferences HTML unauthorized or tab disabled"));
+    if !info.tab_enabled {
+        return disabled_tab(req, shell, &info.headers, info.context_type, info.context_id);
     }
 
     let can_manage_any = info.can_manage_content_add
@@ -1497,17 +1646,17 @@ pub(crate) async fn render_conferences_index(
         json!({
             "id": c.id,
             "title": c.title,
-            "conference_type": c.conference_type,
             "description": c.description,
+            "conference_type": c.conference_type,
             "duration": c.duration.map(|d| d as i64),
             "started_at": canvas_serializers::time(c.started_at),
             "ended_at": canvas_serializers::time(c.ended_at),
-            "start_at": canvas_serializers::time(c.start_at),
-            "end_at": canvas_serializers::time(c.end_at),
+            "user_ids": u,
             "context_id": c.context_id,
             "context_type": c.context_type,
             "context_code": context_code,
-            "user_ids": u,
+            "start_at": canvas_serializers::time(c.start_at),
+            "end_at": canvas_serializers::time(c.end_at),
             "has_advanced_settings": has_advanced,
             "invitees_ids": inv,
             "attendees_ids": att,
@@ -1608,12 +1757,12 @@ pub(crate) async fn render_conferences_index(
         "duration": 60.0,
         "started_at": null,
         "ended_at": null,
-        "start_at": null,
-        "end_at": null,
+        "user_ids": [],
         "context_id": info.context_id,
         "context_type": info.context_type,
         "context_code": default_context_code,
-        "user_ids": [],
+        "start_at": null,
+        "end_at": null,
         "has_advanced_settings": 0,
         "invitees_ids": [],
         "attendees_ids": [],
@@ -1688,11 +1837,7 @@ pub(crate) async fn render_conferences_index(
             )
         } else {
             // Group context
-            let grp = gdb::find_active_group(pool, info.context_id)
-                .await?
-                .ok_or(Fallback("group row"))?;
-            let course_id = (grp.context_type == "Course").then_some(grp.context_id);
-            let users = gdb::conference_group_users(pool, info.context_id, course_id, me).await?;
+            let users = gdb::conference_group_users(pool, info.context_id, info.parent_course_id, me).await?;
             let u_arr: Vec<Value> = users
                 .into_iter()
                 .map(|u| json!({ "id": u.id, "name": u.sortable_name }))
@@ -1705,81 +1850,6 @@ pub(crate) async fn render_conferences_index(
                 Value::Null,
             )
         };
-
-    // Build HTML body matching `app/views/conferences/index.html.erb`
-    let instui_nav = shell.flag(Owner::Root, "instui_nav");
-    let sr_h1 = esc(&crate::i18n::t(l, "conferences.index.conference_header", "Conferences", &[]));
-    let conf_h1 = esc(&crate::i18n::t(l, "conferences.index.conferences", "Conferences", &[]));
-    let add_conf = esc(&crate::i18n::t(l, "conferences.index.add_conference", "Add Conference", &[]));
-    let new_conf = esc(&crate::i18n::t(l, "conferences.index.new_conference", "New Conference", &[]));
-    let new_confs_aria = esc(&crate::i18n::t_inferred(l, "New Conferences", &[]));
-    let new_confs = esc(&crate::i18n::t(l, "conferences.index.new_conferences", "New Conferences", &[]));
-    let concl_confs_aria = esc(&crate::i18n::t_inferred(l, "Concluded Conferences", &[]));
-    let concl_confs = esc(&crate::i18n::t(l, "conferences.index.concluded_conferences", "Concluded Conferences", &[]));
-    let mut html = String::with_capacity(2048);
-    html.push_str(&format!(
-        "<h1 class=\"screenreader-only\">{sr_h1}</h1>\n\
-         <div id=\"big-blue-button-message-container\"></div>\n\
-         <div id=\"conference-alternatives-container\"></div>\n\
-         <div id=\"react-conference-modal-container\"></div>\n"
-    ));
-    if !render_alternatives && info.can_create {
-        if instui_nav {
-            html.push_str(&format!(
-                "<div class=\"page_header_container\">\n\
-                   <h1 class=\"page_header\">{conf_h1}</h1>\n\
-                   <div class=\"actions_buttons-container\">\n\
-                     <button type=\"button\" id=\"new-conference\" title=\"Create Conference\" class=\"btn btn-primary new-conference-btn\">\n\
-                       <i class=\"icon-plus\" role=\"presentation\"></i>\n\
-                       {add_conf}\n\
-                     </button>\n\
-                   </div>\n\
-                 </div>\n"
-            ));
-        } else {
-            html.push_str(&format!(
-                "<div class=\"ic-Action-header ic-Action-header--before-item-groups\">\n\
-                   <div class=\"ic-Action-header__Secondary\">\n\
-                     <button type=\"button\" class=\"btn btn-primary new-conference-btn\" title=\"{new_conf}\" aria-label=\"{new_conf}\">\n\
-                       <i class=\"icon-plus\"></i>\n\
-                       {add_conf}\n\
-                     </button>\n\
-                   </div>\n\
-                 </div>\n"
-            ));
-        }
-    }
-    html.push_str("<div class=\"item-group-container item-box\">\n");
-    if !render_alternatives {
-        html.push_str(&format!(
-            "  <div class=\"item-group-condensed\">\n\
-                 <div class=\"ig-header\">\n\
-                   <h2 class=\"ig-header-title\">\n\
-                     <a class=\"element_toggler accessible-toggler\" href=\"#\" aria-label= \"{new_confs_aria}\" aria-controls=\"new-conference-list\" aria-expanded=\"true\">\n\
-                       <i class=\"icon-mini-arrow-down auto_rotate\"></i>\n\
-                       {new_confs}\n\
-                     </a>\n\
-                   </h2>\n\
-                 </div>\n\
-                 <div class=\"item-group-expandable\" id=\"new-conference-list\"></div>\n\
-               </div>\n"
-        ));
-    }
-    html.push_str(&format!(
-        "  <div class=\"item-group-condensed\">\n\
-             <div class=\"ig-header\">\n\
-               <h2 class=\"ig-header-title\">\n\
-                 <a class=\"element_toggler accessible-toggler\" href=\"#\" aria-label= \"{concl_confs_aria}\" aria-controls=\"concluded-conference-list\" aria-expanded=\"true\">\n\
-                   <i class=\"icon-mini-arrow-down auto_rotate\"></i>\n\
-                   {concl_confs}\n\
-                 </a>\n\
-               </h2>\n\
-             </div>\n\
-             <div class=\"item-group-expandable\" id=\"concluded-conference-list\"></div>\n\
-           </div>\n\
-         </div>\n\
-         <div id=\"add_conference_form\"></div>\n"
-    ));
 
     let mut env = Map::new();
     env.insert("current_conferences".into(), Value::Array(current_conferences));
@@ -1819,24 +1889,9 @@ pub(crate) async fn render_conferences_index(
         _ => None,
     };
 
-    let conf_page_title = crate::i18n::join_title(
-        l,
-        &[&crate::i18n::t(l, "conferences.index.page_title", "Web Conferences", &[]), &info.name],
-    );
-    let page = (info.wrap_page)(Page {
-        title: Some(conf_page_title),
-        js_bundles: vec!["conferences"],
-        css_bundles: vec!["conferences"],
-        env,
-        crumbs: vec![Crumb::link(
-            crate::i18n::t(l, "crumbs.conferences", "Conferences", &[]),
-            format!("{}/conferences", info.path_prefix),
-        )],
-        active_tab: Some("conferences".into()),
-        instui_topnav: true,
-        content: html,
-        ..Page::default()
-    });
+    let page = (info.wrap_page)(conference_index_page(
+        shell, &info.name, &info.path_prefix, info.can_create, render_alternatives, env,
+    ));
     let resp = page::render(req, shell, page).await?;
     // logged once no Fallback can follow, so Rails doesn't log it twice
     let _ = gdb::log_asset_access(
@@ -1854,4 +1909,49 @@ pub(crate) async fn render_conferences_index(
     )
     .await;
     Ok(resp)
+}
+
+fn disabled_tab(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    context: &str,
+    id: i64,
+) -> Result<Response, Fallback> {
+    if context == "Course" {
+        return crate::routes::discussions::pages::redirect_course_tab_disabled(req, headers, &shell.base_url, id);
+    }
+    let msg = crate::i18n::t(
+        &shell.locale, "application.notices.page_disabled_for_group", "That page has been disabled for this group", &[],
+    );
+    super::before::flash_redirect_with(
+        &req.ctx.app.cookie_key, req.ctx.clock.now().timestamp(), headers,
+        &format!("{}/groups/{id}", shell.base_url), "notice", &msg, false,
+    )
+}
+
+/// `ConferencesController#show` checks read permission before resolving
+/// external URLs. Only Wimba registers an archive URL provider.
+async fn show_response(
+    req: &Req,
+    headers: &axum::http::HeaderMap,
+    context: &str,
+    context_id: i64,
+    id: i64,
+) -> Result<Response, Fallback> {
+    let xhr = page::error_pages::is_xhr(headers);
+    if let Some(key) = req.params.value("external_url") {
+        let Some(key) = key.text() else {
+            return Err(Fallback::no_method_on("to_sym", key));
+        };
+        if key == "archive" && gdb::find_context_conference(req.ctx.app.db.default_pool(), context, context_id, id)
+            .await?.is_some_and(|c| c.kind.as_deref() == Some("WimbaConference")) {
+            return Err(Fallback("Wimba archive listClass request"));
+        }
+        if xhr {
+            return Ok(crate::api::Encoding::default().render(axum::http::StatusCode::OK, json!([])));
+        }
+    }
+    let loc = format!("{}/courses/{context_id}/conferences#conference_{id}", req.base_url());
+    Ok(crate::routes::auth::login_redirect::cache_buster(xhr, crate::redirect::found(&loc)))
 }

@@ -2,11 +2,10 @@
 
 use std::collections::HashMap;
 
-use base64::Engine as _;
 use chrono::NaiveDateTime;
 
 use axum::extract::{Path, Request, State};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::groups_collab_store::{
     self as gdb, CollaborationRow, CollaboratorRow, WebConferenceRow,
@@ -14,8 +13,7 @@ use canvas_db::groups_collab_store::{
 use canvas_db::serializer_rows::{self as sdb, Roster, RosterQuery, Visibility};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{CourseId, UserId};
-use canvas_serializers::user::UserArgs;
-use canvas_serializers::{Need, Rows, Unported};
+use canvas_serializers::user::RosterContext;
 use serde_json::{Map, Value, json};
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -26,7 +24,7 @@ use super::{
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
-use crate::routes::courses::{Perm, accept_language, unauthorized, view};
+use crate::routes::courses::{Perm, accept_language, unauthorized};
 
 // ---------------------------------------------------------------------------
 // Collaborations
@@ -47,7 +45,15 @@ pub(super) async fn check_collaborations_configured(
     {
         return Ok(true);
     }
-    let pool = call.ctx.app.db.default_pool();
+    configured_plugin_or_tool(call.ctx.app.db.default_pool(), context_type, context_id, account_id).await
+}
+
+pub(super) async fn configured_plugin_or_tool(
+    pool: &canvas_db::PgPool,
+    context_type: &str,
+    context_id: i64,
+    account_id: i64,
+) -> Result<bool, Fallback> {
     let chain: Vec<i64> = sdb::accounts_with_chain(pool, &[account_id])
         .await?
         .into_iter()
@@ -148,7 +154,7 @@ async fn course_potential_collaborators_action(
 
     let base_path = format!("/api/v1/courses/{}/potential_collaborators", course.id);
     let (page_uids, link) = paginate_slice(&call, &base_path, &all_uids)?;
-    let body = render_collab_users(&call, page_uids, Some(course.id)).await?;
+    let body = super::render_users_with_extras(&call, page_uids, Some(course.id), None, &[], &[], None, None).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
 
@@ -190,21 +196,11 @@ async fn group_potential_collaborators_action(
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    let (read_roster, is_group_admin) = perm
-        .ask(|p| {
-            let pg = &p.facts.group_facts.groups[&group.id];
-            let rr = p.grants(pg, me.map(UserId), "read_roster");
-            let adm = ["manage_students", "read_sis", "view_user_logins"]
-                .iter()
-                .any(|r| p.grants(pg, me.map(UserId), r));
-            (rr, adm)
-        })
+    let read_roster = perm
+        .ask(|p| p.grants(&p.facts.group_facts.groups[&group.id], me.map(UserId), "read_roster"))
         .await?;
     if !read_roster {
         return Ok(unauthorized(&call));
-    }
-    if is_group_admin && group.context_type != "Course" {
-        return Err(Fallback("group potential_collaborators account group admin"));
     }
 
     let pool = call.ctx.app.db.default_pool();
@@ -213,46 +209,9 @@ async fn group_potential_collaborators_action(
     let base_path = format!("/api/v1/groups/{}/potential_collaborators", group.id);
     let (page_uids, link) = paginate_slice(&call, &base_path, &all_uids)?;
 
-    // In `potential_collaborators` for a group, `@context` is `@group` (not Course), so
-    // `user_json` calls `user_json_is_admin?(group, me)` and `user_can_read_sis_data?(me, group)`.
-    // For a Course-owned group where group admin/sis matches course admin/sis, pass `course_id`.
-    let body = render_collab_users(&call, page_uids, course_id).await?;
+    let roster = RosterContext::Group { id: group.id, account: group.account_id };
+    let body = super::render_users_with_extras(&call, page_uids, course_id, Some(roster), &[], &[], None, None).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
-}
-
-async fn render_collab_users(
-    call: &Call,
-    user_ids: &[i64],
-    course_id: Option<i64>,
-) -> Result<Vec<Value>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    let me = viewer_id(call);
-    let need = Need {
-        course: course_id,
-        users: user_ids.to_vec(),
-        ..Need::default()
-    };
-    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
-    let mut perm = Perm::load(call, &rows.policy_scope(me, call.ctx.domain_root_account.id)).await?;
-    let body = perm
-        .ask(|p| {
-            let v = view(call, p, &rows);
-            user_ids
-                .iter()
-                .map(|&uid| {
-                    v.user_json(&UserArgs {
-                        user: uid,
-                        includes: &[],
-                        course: course_id,
-                        enrollments: None,
-                        excludes: &[],
-                    })
-                    .map(Value::Object)
-                })
-                .collect::<Result<Vec<_>, Unported>>()
-        })
-        .await??;
-    Ok(body)
 }
 
 pub async fn course_collaborations(
@@ -336,8 +295,13 @@ async fn collaborations_api_index(
             if !read {
                 return Ok(unauthorized(&call));
             }
-            if course_tab_hidden(&course, "collaborations")? {
-                return Err(Fallback("collaborations tab disabled"));
+            if course.horizon_course || (course_tab_hidden(&course, crate::page::nav::TAB_COLLABORATIONS)?
+                && !manage && !perm.ask(|p| ctx.grants(p, viewer_id(&call).map(UserId), "read_as_admin")).await?)
+            {
+                return Ok(call.enc.render(
+                    axum::http::StatusCode::NOT_FOUND,
+                    json!({"message": "That page has been disabled for this course"}),
+                ));
             }
             (
                 "Course",
@@ -525,13 +489,6 @@ async fn collaboration_members_action(
         return Ok(res);
     }
     let includes = params_array(&call, "include");
-    if includes
-        .iter()
-        .any(|i| i == "collaborator_lti_id" || i == "avatar_image_url")
-    {
-        return Err(Fallback("collaborator_json lti_id or avatar_image_url"));
-    }
-
     let (stem, _) = strip_ext(&raw_id);
     let collab_id = local_id(stem)?;
     let pool = call.ctx.app.db.default_pool();
@@ -605,8 +562,57 @@ async fn collaboration_members_action(
     let base_path = format!("/api/v1/collaborations/{}/members", collab.id);
     let (page_list, link) = paginate_slice(&call, &base_path, &list)?;
 
-    let body: Vec<Value> = page_list.iter().map(collaborator_json).collect();
+    let include_avatar = includes.iter().any(|i| i == "avatar_image_url");
+    let shard = if includes.iter().any(|i| i == "collaborator_lti_id") {
+        Some(canvas_db::default_shard_id(pool).await?)
+    } else {
+        None
+    };
+    let mut body = Vec::with_capacity(page_list.len());
+    for member in page_list {
+        let mut value = collaborator_json(member);
+        if let Some(shard) = shard {
+            // Opaque identifiers are persisted lazily. From the first member
+            // onward failures must be handled here, without replaying the GET.
+            value["collaborator_lti_id"] = json!(
+                member_lti_id(&call, &collab, member, shard).await.map_err(Fallback::after_write)?
+            );
+        }
+        if include_avatar {
+            value["avatar_image_url"] = json!(member.avatar_image_url);
+        }
+        body.push(value);
+    }
     Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+async fn member_lti_id(
+    call: &Call,
+    collaboration: &CollaborationRow,
+    member: &CollaboratorRow,
+    shard: i64,
+) -> Result<Option<String>, Fallback> {
+    use crate::routes::lti::{crypto::hmac_sha1_hex, user_opaque_identifier};
+    let pool = call.ctx.app.db.default_pool();
+    let key = call.ctx.app.encryption_keys.current();
+    let now = call.ctx.clock.now_naive();
+    let offset = shard * canvas_core::id::IDS_PER_SHARD;
+    if let Some(id) = member.user_id {
+        let computed = hmac_sha1_hex(&format!("user_{}", offset + id), key);
+        let opaque = user_opaque_identifier(
+            pool, id, &collaboration.context_type, collaboration.context_id, computed, now,
+        ).await?;
+        return Ok(Some(opaque));
+    }
+    if let Some(id) = member.group_id {
+        if let Some(stored) = &member.group_lti_context_id {
+            return Ok(Some(stored.clone()));
+        }
+        let computed = hmac_sha1_hex(&format!("group_{}", offset + id), key);
+        canvas_db::lti_ags::set_group_lti_context_id(pool, id, &computed, now).await?;
+        return Ok(Some(computed));
+    }
+    Ok(None)
 }
 
 fn collaborator_json(c: &CollaboratorRow) -> Value {
@@ -687,12 +693,6 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
         "conference_selection_lti_placement",
     )
     .await?;
-    if lti_placement {
-        return Err(Fallback("conference_selection_lti_placement enabled"));
-    }
-    if !plugins.is_empty() && enabled_types.is_empty() {
-        return Err(Fallback("conference plugins without a known type"));
-    }
 
     let (ctx_type, ctx_id, root_account_id, ctx_name, base_path, can_manage_content) = match ctx_in {
         ConfContext::Course(raw) => {
@@ -700,7 +700,7 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
                 Ok(c) => c,
                 Err(res) => return Ok(res),
             };
-            if plugins.is_empty() {
+            if plugins.is_empty() && !super::before::conference_tool_configured(&call.ctx, "Course", course.id).await? {
                 return super::before::conferences_not_configured(&call, &format!("/courses/{}", course.id)).await;
             }
             if let Some(res) = reject_student_view(&call).await? {
@@ -720,8 +720,13 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
             if !read {
                 return Ok(unauthorized(&call));
             }
-            if course_tab_hidden(&course, "conferences")? {
-                return Err(Fallback("conferences tab disabled"));
+            if course.horizon_course || (course_tab_hidden(&course, crate::page::nav::TAB_CONFERENCES)?
+                && !manage && !perm.ask(|p| ctx.grants(p, viewer_id(&call).map(UserId), "read_as_admin")).await?)
+            {
+                return Ok(call.enc.render(
+                    axum::http::StatusCode::NOT_FOUND,
+                    json!({"message": "That page has been disabled for this course"}),
+                ));
             }
             (
                 "Course",
@@ -737,7 +742,7 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
                 Ok(g) => g,
                 Err(res) => return Ok(res),
             };
-            if plugins.is_empty() {
+            if plugins.is_empty() && !super::before::conference_tool_configured(&call.ctx, "Group", group.id).await? {
                 return super::before::conferences_not_configured(&call, &format!("/groups/{}", group.id)).await;
             }
             if let Some(res) = reject_student_view(&call).await? {
@@ -852,23 +857,20 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
     // pager runs, after the config check); a bookmark that won't decode, or
     // any other page, is the first page
     // `current_bookmark`: the decoded bookmark's page, else "first"
-    let mut invalid_page = false;
-    let mut current = "first".to_string();
-    let after: Option<(NaiveDateTime, i64)> = match call.params.value("page").and_then(|p| p.text()) {
-        Some(t) if t.contains('\n') => return Err(Fallback("conferences#for_user multi-line page param")),
-        Some(t) if t.starts_with("bookmark:") => match api::paginate::json_token_decode(&t["bookmark:".len()..]) {
-            None => None,
-            Some(v) => {
-                current = t.to_string();
-                Some(conference_bookmark(&v)?)
-            }
-        },
-        Some(t) => {
-            invalid_page = api::paginate::bookmark_page_invalid(t);
-            None
-        }
-        None => None,
+    let page = call.params.get("page").unwrap_or("");
+    let is_token = page.split('\n').any(|line| line.starts_with("bookmark:"));
+    let invalid_page = !is_token && api::paginate::bookmark_page_invalid(page);
+    let token = if is_token {
+        let encoded = page.split('\n').map(|l| l.strip_prefix("bookmark:").unwrap_or(l)).collect::<String>();
+        api::paginate::json_token_decode(&encoded)
+            .filter(|v| v.as_array().is_some_and(|pair| pair.len() == 2 && !pair[1].is_null()))
+    } else {
+        None
     };
+    // CompositeCollection validates only the outer pair. Each child separately
+    // discards an invalid leaf, leaving the composite's current link intact.
+    let current = token.as_ref().map(|v| format!("bookmark:{}", api::paginate::json_token_encode(v)));
+    let after = token.as_ref().and_then(conference_bookmark);
 
     let plugins = gdb::enabled_conference_plugins(pool).await?;
     let enabled_types: Vec<String> = plugins
@@ -888,9 +890,6 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
         "conference_selection_lti_placement",
     )
     .await?;
-    if lti_placement {
-        return Err(Fallback("conference_selection_lti_placement enabled"));
-    }
 
     let me = viewer_id(&call).expect("require_user");
     let live_only = call.params.get("state") == Some("live");
@@ -925,12 +924,11 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
             last.created_at.format("%Y-%m-%d %H:%M:%S"),
             last.created_at.and_utc().timestamp_subsec_micros()
         );
-        let raw = serde_json::to_string(&json!([label, [dt, last.id]])).expect("json");
-        format!("bookmark:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw))
+        format!("bookmark:{}", api::paginate::json_token_encode(&json!([label, [dt, last.id]])))
     });
     let rendered = render_conferences_json(&call, page_list, lti_placement).await?;
     let base = format!("{}/api/v1/conferences", call.origin);
-    let link = bookmarked_link(&base, &call.params, &current, next.as_deref(), per_page);
+    let link = api::paginate::bookmark_link_header(&call.params, &base, per_page as i64, current.as_deref(), next.as_deref());
     Ok(api::with_link(
         call.json(json!({ "conferences": rendered })),
         &link,
@@ -995,7 +993,10 @@ async fn render_conferences_json(
         m.insert("url".into(), Value::String(url_prefix));
         m.insert("join_url".into(), Value::Null);
         if lti_placement {
-            m.insert("lti_settings".into(), Value::Null);
+            let settings = c.settings.as_deref().map(api::raised::yaml).transpose()?;
+            let lti = settings.as_ref().and_then(|s| s.get("lti_settings"))
+                .map(api::raised::yaml_json_utc).transpose()?.unwrap_or(Value::Null);
+            m.insert("lti_settings".into(), lti);
         }
         let u = users_map.get(&c.id).cloned().unwrap_or_default();
         let inv = invitees_map.get(&c.id).cloned().unwrap_or_default();
@@ -1008,100 +1009,17 @@ async fn render_conferences_json(
     Ok(out)
 }
 
-/// `conferences#recording_ready` for a BigBlueButton conference while the
-/// BigBlueButton plugin isn't enabled: `@conference.config` is nil, so
-/// `config[:secret_dec]` raises `NoMethodError` (an `ErrorReport` and the
-/// API's 500). With the plugin, the JWT check goes to Rails.
-pub async fn recording_ready(
-    State(app): State<AppState>,
-    Path((course_id, conf_id)): Path<(String, String)>,
-    req: Request,
-) -> Response {
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
-    };
-    let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
-    // `skip_before_action :load_user`: no token or session user
-    let mut parts = parts;
-    parts.headers.remove(axum::http::header::AUTHORIZATION);
-    parts.headers.remove("x-canvas-test-pseudonym");
-    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
-    api::serve(app, req, move |mut call| async move {
-        call.ctx.login = None;
-        let pool = call.ctx.app.db.default_pool();
-        // `require_context`
-        let course = match find_course(&call, &course_id).await? {
-            Ok(c) => c,
-            Err(res) => return Ok(res),
-        };
-        // `require_config`
-        let plugins = gdb::enabled_conference_plugins(pool).await?;
-        let site_admin = crate::site_admin::id(&call.ctx).await?;
-        if feature_enabled(&call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await? {
-            return Err(Fallback("conference_selection_lti_placement enabled"));
-        }
-        if plugins.is_empty() {
-            return super::before::conferences_not_configured(&call, &format!("/courses/{}", course.id)).await;
-        }
-        if plugins.iter().any(|p| p.name == "big_blue_button") {
-            return Err(Fallback("conference recording_ready plugin JWT"));
-        }
-        // `get_conference`
-        let id = local_id(&conf_id)?;
-        let kind = canvas_db::media_services_rows::course_conference_type(pool, course.id, id).await?;
-        if kind.as_deref() != Some("BigBlueButtonConference") {
-            return Err(Fallback("recording_ready conference type or not found"));
-        }
-        let act = crate::rescue::Action {
-            controller: "conferences",
-            action: "recording_ready",
-            path_params: &[("course_id", &course_id), ("conference_id", &conf_id)],
-            format_json: true,
-            context: Some(("Course", course.id)),
-        };
-        let raised = crate::rescue::Raised { class: "NoMethodError", message: "undefined method '[]' for nil" };
-        crate::rescue::api_error(&call, &facts, &act, &raised).await
-    })
-    .await
-}
-
 /// A decoded merged `Plannable::Bookmarker` page token: `["courses"|"groups", [created_at, id]]`.
-fn conference_bookmark(v: &Value) -> Result<(NaiveDateTime, i64), Fallback> {
-    let leaf = v
-        .as_array()
-        .filter(|a| a.len() == 2 && matches!(a[0].as_str(), Some("courses" | "groups")))
-        .and_then(|a| a[1].as_array())
-        .filter(|l| l.len() == 2)
-        .ok_or(Fallback("conferences#for_user bookmarked page param"))?;
-    let t = leaf[0]
-        .as_str()
-        .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").ok())
-        .ok_or(Fallback("conferences#for_user bookmarked page param"))?;
-    let id = leaf[1].as_i64().ok_or(Fallback("conferences#for_user bookmarked page param"))?;
-    Ok((t, id))
-}
-
-/// `Api.paginate` `Link` for a bookmarked collection: current, next, first, and last
-/// (the current page) when there is no next.
-fn bookmarked_link(base: &str, params: &api::Params, current: &str, next: Option<&str>, per_page: usize) -> String {
-    let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
-    let prefix = if query.is_empty() { format!("{base}?") } else { format!("{base}?{query}&") };
-    let mut parts = vec![format!("<{prefix}page={current}&per_page={per_page}>; rel=\"current\"")];
-    if let Some(n) = next {
-        parts.push(format!("<{prefix}page={n}&per_page={per_page}>; rel=\"next\""));
-    }
-    parts.push(format!("<{prefix}page=first&per_page={per_page}>; rel=\"first\""));
-    if next.is_none() {
-        parts.push(format!("<{prefix}page={current}&per_page={per_page}>; rel=\"last\""));
-    }
-    parts.join(",")
+fn conference_bookmark(v: &Value) -> Option<(NaiveDateTime, i64)> {
+    let leaf = v.get(1)?.as_array().filter(|l| l.len() == 2)?;
+    let t = crate::time_parse::db_cast(leaf[0].as_str()?).ok()??;
+    Some((t, leaf[1].as_i64()?))
 }
 
 /// `Api::V1::Conferences#api_conference_json` for conferences that calendar
 /// events point at (`has_calendar_event` is 1), keyed by id. A conference
 /// whose plugin is disabled is left out; one whose JSON would ask its plugin's
-/// service (BigBlueButton recordings) or LTI placement settings goes to Rails.
+/// service (BigBlueButton recordings) goes to Rails.
 pub(crate) async fn calendar_event_conferences_json(
     call: &Call,
     ids: &[i64],
@@ -1116,9 +1034,7 @@ pub(crate) async fn calendar_event_conferences_json(
         return Err(Fallback("BigBlueButton preload_recordings"));
     }
     let site_admin = crate::site_admin::id(&call.ctx).await?;
-    if feature_enabled(call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await? {
-        return Err(Fallback("conference_selection_lti_placement enabled"));
-    }
+    let placement = feature_enabled(call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await?;
     let mut enabled = Vec::new();
     for c in rows {
         // web_conference_plugin_enabled?: `PluginSetting.find_by_name(type.underscore)&.disabled` is falsy
@@ -1131,7 +1047,7 @@ pub(crate) async fn calendar_event_conferences_json(
             enabled.push(c);
         }
     }
-    let rendered = render_conferences_json(call, &enabled, false).await?;
+    let rendered = render_conferences_json(call, &enabled, placement).await?;
     Ok(enabled
         .iter()
         .zip(rendered)

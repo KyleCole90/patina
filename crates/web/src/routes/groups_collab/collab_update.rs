@@ -38,15 +38,22 @@ pub(super) async fn update_html(app: AppState, req: Request, group: bool, raw_ct
     match crate::api::Params::from_query(&String::from_utf8_lossy(&bytes)).get("_method").map(str::to_ascii_uppercase).as_deref() {
         Some("PUT") => seen.method = axum::http::Method::PUT,
         Some("PATCH") => seen.method = axum::http::Method::PATCH,
+        Some("DELETE") if parts.method == axum::http::Method::POST => {
+            use super::collab_writes::{Kind, serve};
+            let kind = if group { Kind::Group } else { Kind::Course };
+            let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+            return serve(app, req, kind, raw_ctx, raw_id, true).await;
+        }
         _ => {}
     }
     let facts = RequestFacts::with_body(&seen, &bytes);
     let is_put_or_patch = matches!(parts.method, axum::http::Method::PUT | axum::http::Method::PATCH);
     let xhr = parts.headers.get("x-requested-with").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
     let csrf_header = parts.headers.get("x-csrf-token").and_then(|v| v.to_str().ok()).map(str::to_string);
-    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
-    page::serve_csrf_exempt(app, req, move |r| async move {
-        update(r, facts, csrf_header, is_put_or_patch, xhr, group, raw_ctx, raw_id).await
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes.clone()));
+    page::serve_csrf_exempt(app.clone(), req, move |r| async move {
+        let response = update(r, facts, csrf_header, is_put_or_patch, xhr, group, raw_ctx, raw_id).await?;
+        Ok(crate::api::finish_committed(&app, seen, bytes, response).await)
     })
     .await
 }
@@ -62,12 +69,10 @@ async fn update(
     raw_id: String,
 ) -> Result<Response, Fallback> {
     if !is_put_or_patch && !matches!(r.params.get("_method").map(str::to_ascii_lowercase).as_deref(), Some("put" | "patch")) {
-        return Err(Fallback("collaborations web write HTML redirect"));
+        return Err(Fallback::method_override_or_no_route(r.params.get("_method")));
     }
     // `verify_authenticity_token`
-    if ![r.params.get("authenticity_token"), csrf_header.as_deref()].iter().any(|t| r.ctx.csrf.accepts(*t)) {
-        return Err(Fallback("CSRF token"));
-    }
+    crate::api::verify_authenticity_token(&r.ctx, &r.params, csrf_header.as_deref())?;
     let Some(me) = r.ctx.login.as_ref().map(|l| l.user.id) else {
         return Err(Fallback::LOGIN_REQUIRED);
     };
@@ -93,7 +98,7 @@ async fn update(
     }
     if gdb::user_has_student_view_enrollment(pool, me).await? {
         if html_format {
-            return Err(Fallback("collaborations student view html"));
+            return Err(Fallback::unauthorized_at(ErrorAt::new(ctx_type, ctx_id, Some("collaborations"))));
         }
         return crate::routes::modules::web_unauthorized(&call, true);
     }
@@ -121,18 +126,25 @@ async fn update(
         return Err(Fallback::unauthorized_at(ErrorAt::new(ctx_type, ctx_id, Some("collaborations"))));
     }
 
-    if collab.kind.as_deref() != Some("GoogleDocsCollaboration") || collab.workflow_state == "deleted" {
-        return Err(Fallback("collaborations web update"));
-    }
-    let Some(author) = collab.user_id else {
-        return Err(Fallback("collaborations web update"));
+    let tokens = match (collab.kind.as_deref(), collab.user_id) {
+        (Some("GoogleDocsCollaboration"), Some(author)) => {
+            canvas_db::google_drive_rows::google_drive_tokens(pool, author).await?
+        }
+        _ => None,
+    };
+    let (Some(author), Some((Some(refresh_token), Some(_access_token)))) = (collab.user_id, tokens) else {
+        use super::collab_writes::{Kind, save_document};
+        let kind = if group { Kind::Group } else { Kind::Course };
+        let res = save_document(&call, kind, ctx_id, collab.root_account_id, me, Some(&collab),
+                                create, false, true, &axum::http::HeaderMap::new()).await?;
+        return Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res));
     };
     // `@collaboration.attributes = params.require(:collaboration).permit(:title, :description, :url)`
     let field = |name: &str| -> Result<Option<String>, Fallback> {
         match call.params.value(&format!("collaboration[{name}]")) {
             None => Ok(None),
             Some(crate::api::Param::Null) => Ok(Some(String::new())),
-            Some(p) => p.text().map(|t| Some(t.to_string())).ok_or(Fallback("collaboration param shape")),
+            Some(p) => Ok(p.text().map(str::to_string)),
         }
     };
     let title = field("title")?.unwrap_or_else(|| collab.title.clone());
@@ -145,19 +157,16 @@ async fn update(
         None => collab.url.clone(),
     };
     let has_doc = collab.document_id.is_some();
+    let mut add_author = None;
     if has_doc {
-        // `save!`'s validations, and `include_author_as_collaborator` finding the author's row
-        if title.trim().is_empty() || title.chars().count() > 255 || collab.uuid.is_none() {
-            return Err(Fallback("collaborations web update validation"));
+        let errors = super::collab_writes::document_errors(&title, description.as_deref());
+        if !errors.is_empty() {
+            return super::collab_writes::invalid_update(ErrorAt::new(ctx_type, ctx_id, Some("collaborations")), true);
         }
         if !gdb::collaboration_has_author_row(pool, collab.id, author).await? {
-            return Err(Fallback("collaboration author missing a collaborator row"));
+            add_author = Some((author, gdb::drive_service_id(pool, author).await?));
         }
     }
-    // `google_drive_for_user`: the author's tokens, else `NoTokenError`
-    let Some((Some(refresh_token), Some(_access_token))) = canvas_db::google_drive_rows::google_drive_tokens(pool, author).await? else {
-        return Err(Fallback("GoogleDrive::NoTokenError"));
-    };
     // `GoogleDrive::Connection.config`: the plugin's settings, `client_secret` decrypted
     let Some((settings, disabled)) = canvas_db::google_drive_rows::google_drive_plugin(pool).await? else {
         return Err(Fallback("GoogleDrive config file"));
@@ -193,16 +202,14 @@ async fn update(
     if has_doc {
         // `generate_document`'s `save!` (title, description, url), then `touch_context`
         let now = call.ctx.clock.now_naive();
-        let changed = title != collab.title || description != collab.description || url != collab.url;
-        canvas_db::google_drive_rows::save_collaboration(
-            pool,
-            collab.id,
-            changed.then_some((title.as_str(), description.as_deref(), url.as_deref())),
-            ctx_type,
-            ctx_id,
-            now,
-        )
-        .await?;
+        let uuid = collab.uuid.clone().unwrap_or_else(super::conf_writes::securish_uuid);
+        let mut tx = pool.begin().await?;
+        gdb::edit_collaboration(
+            &mut tx, &collab, &title, description.as_deref(), &uuid, url.as_deref(),
+            add_author.as_ref().map(|(id, service)| (*id, service.as_deref())), now,
+        ).await?;
+        gdb::touch_context(&mut tx, ctx_type, ctx_id, now).await?;
+        tx.commit().await?;
     }
     // after the save above, a fallback would redo it
     let aw = |f: Fallback| if has_doc { Fallback::after_write(f) } else { f };

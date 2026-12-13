@@ -454,9 +454,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         }
     }
     let instui_topnav = page.instui_topnav && shell.flag(Owner::Root, "instui_nav");
-    if instui_topnav {
-        let crumbs: Vec<Value> = page.crumbs.iter().map(|c| json!({ "name": c.name, "url": c.url })).collect();
-        page.env.insert("breadcrumbs".into(), json!(crumbs));
+    if instui_topnav && !page.env.contains_key("breadcrumbs") {
+        page.snapshot_breadcrumbs();
     }
     if !dashboard_env.is_empty() {
         let after = if js_env.contains_key("use_dyslexic_font") { "use_dyslexic_font" } else { "RAILS_ENVIRONMENT" };
@@ -1269,5 +1268,14 @@ mod tests {
     #[test]
     fn json_is_script_safe() {
         assert_eq!(json_for_html(&json!({"a": "</script>&"})), "{\"a\":\"\\u003c/script\\u003e\\u0026\"}");
+    }
+}
+
+impl Page {
+    /// `page_has_instui_topnav` snapshots the trail when called. A later
+    /// unauthorized render can then clear the mobile navigation.
+    pub(crate) fn snapshot_breadcrumbs(&mut self) {
+        let crumbs: Vec<Value> = self.crumbs.iter().map(|c| json!({ "name": c.name, "url": c.url })).collect();
+        self.env.insert("breadcrumbs".into(), json!(crumbs));
     }
 }

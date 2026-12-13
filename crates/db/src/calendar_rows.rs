@@ -258,6 +258,18 @@ pub async fn calendar_event_by_id(
     sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
 }
 
+/// `WebConference#calendar_event` selects the most recently updated link.
+pub async fn calendar_event_for_conference(
+    pool: &PgPool,
+    conference: i64,
+) -> Result<Option<CalendarEventRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {CE_COLS} FROM public.calendar_events \
+         WHERE web_conference_id = $1 ORDER BY updated_at DESC LIMIT 1"
+    );
+    sqlx::query_as(&sql).bind(conference).fetch_optional(pool).await
+}
+
 pub async fn calendar_events_by_ids(
     pool: &PgPool,
     ids: &[i64],

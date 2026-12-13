@@ -21,7 +21,6 @@ use canvas_serializers::group::{
 use canvas_serializers::{Rows, Unported, View};
 use serde_json::{Map, Value, json};
 
-use super::proxy_with_reason;
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::nav::{self, TabId, esc};
@@ -42,11 +41,6 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    // `filter`, `user_id` and `section_restricted` narrow `@groups`, which
-    // neither HTML view renders
-    if ["filter", "user_id", "section_restricted"].iter().any(|k| matches!(req.params.value(k), Some(crate::api::Param::Hash(_)))) {
-        return Err(Fallback("groups HTML with a hash filter param"));
-    }
     let collab_state = CollabState::from_params(&req.params);
 
     req.ctx.localized = true;
@@ -64,6 +58,9 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
         "manage_tags_delete",
     ];
     let ctx = CourseShell::load_k5(&req, &shell, course_id, extra).await?;
+    if ctx.can("read_roster") {
+        check_html_filter(&req)?;
+    }
     let can_tags = super::GRANULAR_MANAGE_TAGS.iter().any(|r| ctx.can(r));
     if !ctx.can("read_roster") || (collab_state == CollabState::NonCollaborative && !can_tags) {
         // the `collaboration_state` refusal comes after `page_has_instui_topnav`'s `js_env`
@@ -107,12 +104,18 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
 
     let mut env = Map::new();
     if ctx.can("read_as_admin") {
-        // `set_student_context_cards_js_env`: check if any student_context_card LTI tool exists
-        if has_student_context_card_tool(pool, course_id, course.account_id).await? {
-            return Err(Fallback("student_context_card LTI tool"));
-        }
-        env.insert("STUDENT_CONTEXT_CARDS_ENABLED".into(), json!(true));
-        env.insert("student_context_card_tools".into(), json!([]));
+        let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+        let ids: Vec<_> = chain.iter().map(|a| a.id).collect();
+        page::env_helpers::insert_student_context_cards_js_env(
+            &mut env,
+            pool,
+            &shell.base_url,
+            page::rce::ToolContext::Course(course_id),
+            &ids,
+            |r| ctx.try_can(r),
+            ctx.analytics_2,
+        )
+        .await?;
     }
 
     let l = shell.locale.as_str();
@@ -298,6 +301,9 @@ async fn account_groups_page(mut req: Req, raw_account: String, headers: axum::h
         || ctx.can("manage_groups_manage")
         || ctx.can("manage_groups_delete");
     let collab_state = CollabState::from_params(&req.params);
+    if ctx.can("read_roster") {
+        check_html_filter(&req)?;
+    }
     let can_tags = super::GRANULAR_MANAGE_TAGS.iter().any(|r| ctx.can(r));
     if !ctx.can("read_roster") || (collab_state == CollabState::NonCollaborative && !can_tags) || !can_manage_any {
         // `context_index`'s `authorized_action` comes before `page_has_instui_topnav`'s
@@ -479,17 +485,14 @@ async fn serialize_manage_categories(
     Ok(out)
 }
 
-async fn has_student_context_card_tool(
-    pool: &canvas_db::PgPool,
-    course_id: i64,
-    account_id: i64,
-) -> Result<bool, Fallback> {
-    let chain: Vec<i64> = canvas_db::serializer_rows::accounts_with_chain(pool, &[account_id])
-        .await?
-        .into_iter()
-        .map(|a| a.id)
-        .collect();
-    Ok(gdb::has_student_context_card_tool(pool, course_id, &chain).await?)
+// `context_index` builds the SQL predicate before checking the tab or
+// collaboration_state. The other filters only narrow an unused relation.
+fn check_html_filter(req: &Req) -> Result<(), Fallback> {
+    use crate::api::Param;
+    match req.params.value("filter") {
+        Some(p @ (Param::Hash(_) | Param::List(_))) => Err(Fallback::no_method_on("gsub", p)),
+        _ => Ok(()),
+    }
 }
 
 async fn flag_enabled(
@@ -527,11 +530,13 @@ async fn groups_index_page(mut req: Req) -> Result<Response, Fallback> {
         return Err(Fallback::LOGIN_REQUIRED);
     }
     // `groups_scope.where(context_type: params[:context_type]) if params[:context_type]`
-    let context_type_filter = match req.params.value("context_type") {
-        None => None,
-        Some(crate::api::Param::Str(t)) => Some(t.clone()),
-        Some(_) => return Err(Fallback("groups/index non-string context_type")),
-    };
+    if matches!(req.params.value("context_type"), Some(crate::api::Param::Hash(_))) {
+        return Err(Fallback::raised("TypeError", "can't quote ActionController::Parameters".into()));
+    }
+    let context_type_filter = req.params.value("context_type").map(|p| match p {
+        crate::api::Param::List(_) => req.params.list("context_type"),
+        _ => p.text().into_iter().collect(),
+    });
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -539,7 +544,7 @@ async fn groups_index_page(mut req: Req) -> Result<Response, Fallback> {
     let now = req.ctx.clock.now_naive();
     let mut rows = gdb::user_current_groups(pool, me).await?;
     if let Some(t) = &context_type_filter {
-        rows.retain(|r| &r.context_type == t);
+        rows.retain(|r| t.contains(&r.context_type.as_str()));
     }
 
     // `group.context.grants_right?(user, :read)` and `:read_roster`, per course
@@ -707,7 +712,7 @@ pub async fn group_show_html(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| group_show_page(req, id, headers, None, false)).await
+    page::serve(app, req, move |req| group_show_page(req, id, headers, None, None)).await
 }
 
 /// `GET /courses/:course_id/groups/:id` and `/accounts/:account_id/groups/:id`:
@@ -734,10 +739,6 @@ pub async fn context_group_show_html(
             _ => crate::api::find::account_id(&req.ctx, &context_id).await?,
         };
         let cid = cid.ok_or(Fallback::NOT_FOUND)?;
-        if context_id != cid.to_string() {
-            // Rails renders the raw context id (` 1`, `self`) into the crumbs
-            return Err(Fallback("group page with a non-canonical context id"));
-        }
         let pool = req.ctx.app.db.default_pool();
         let gid = crate::api::find::group_id(&req.ctx, &id).await?;
         let in_context = match gid {
@@ -746,41 +747,28 @@ pub async fn context_group_show_html(
         };
         // `api_find(@context.combined_groups_and_differentiation_tags, params[:id])`
         match (gid, in_context) {
-            (Some(gid), Some((t, c))) if t == context_type && c == cid => {
-                if id != gid.to_string() {
-                    return Err(Fallback("group page with a non-canonical id"));
-                }
-            }
+            (Some(_), Some((t, c))) if t == context_type && c == cid => {}
             _ => return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(context_type, cid, None))),
         }
         // `get_context`: the context must be active, and `@context_membership`
         // replaces the group's own feed code in the head's atom link
-        // Rails' `get_context` also adds the course crumb (nickname, link if
-        // readable): handled for one active enrollment in an available course
         let feed = if context_type == "Course" {
-            let (available, nicknames, rows) = canvas_db::groups_web_rows::course_memberships(pool, cid, me).await?;
-            if !available || nicknames {
-                return Err(Fallback("course crumb state"));
-            }
-            match rows.as_slice() {
-                [(uuid, w, st)] if w == "active" && st == "active" => Some(format!("enrollment_{uuid}")),
-                _ => return Err(Fallback("course enrollment state")),
-            }
+            canvas_db::courses_rows::context_enrollment_for_user(pool, cid, me)
+                .await?
+                .map(|e| format!("enrollment_{}", e.uuid.unwrap_or_else(|| e.id.to_string())))
         } else {
-            match canvas_db::groups_web_rows::account_membership(pool, cid, me).await? {
-                // `api_find(Account.active, ...)`
-                (false, _) => return Err(Fallback::NOT_FOUND),
-                (true, true) => return Err(Fallback("account user feed code")),
-                (true, false) => None,
+            let (active, membership) = canvas_db::groups_web_rows::account_membership(pool, cid, me).await?;
+            if !active {
+                return Err(Fallback::NOT_FOUND);
             }
+            membership.map(|id| format!("account_user_{id}"))
         };
-        let course_path = context_type == "Course";
         // `format.html` sets `@context = @group`, so the after_action records
         // no course enrollment activity
         if let Some(a) = &activity {
             a.clear();
         }
-        group_show_page(req, id, headers, feed, course_path).await
+        group_show_page(req, id, headers, feed, Some(context_type)).await
     })
     .await
 }
@@ -791,8 +779,9 @@ async fn group_show_page(
     raw_id: String,
     headers: axum::http::HeaderMap,
     membership_feed: Option<String>,
-    course_path: bool,
+    path_context: Option<&'static str>,
 ) -> Result<Response, Fallback> {
+    let course_path = path_context == Some("Course");
     let raw_id = crate::api::format::html_id(&raw_id, "groups#show non-html format suffix")?.to_string();
     let gid = match super::before::page_context(&req, super::before::Kind::Group, &raw_id, &headers).await? {
         Ok(id) => id,
@@ -805,7 +794,7 @@ async fn group_show_page(
     let (join, leave) = (truthy("join"), truthy("leave"));
 
     req.ctx.localized = true;
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_k5_nicknames(&req).await?;
     let extra = &[
         "update",
         "create_forum",
@@ -821,6 +810,7 @@ async fn group_show_page(
         return Ok(axum::http::StatusCode::UNAUTHORIZED.into_response());
     }
 
+    let mut course_crumb = None;
     let now = req.ctx.clock.now_naive();
     if let Some(pc) = &ctx.parent_course {
         if let Some(fc) = ctx.facts.courses.get(&canvas_policy::ids::CourseId(pc.id)) {
@@ -833,7 +823,7 @@ async fn group_show_page(
                         .and_then(|t| t.end_at),
                 }
                 .is_some_and(|end| end < now);
-            if concluded {
+            if concluded || course_path {
                 // `@group.context.concluded? && !@group.context.grants_right?(user, :read_roster)`
                 let pool = req.ctx.app.db.default_pool();
                 let flag_env = FlagEnv {
@@ -846,14 +836,33 @@ async fn group_show_page(
                 let me = shell.user.id;
                 let course = canvas_policy::ids::CourseId(pc.id);
                 let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
-                let read_roster = pflags
+                let (read_roster, read) = pflags
                     .settle(&flag_env, |features| {
                         let p = Policy::new(&ctx.facts, features, now);
-                        p.grants(&p.facts.courses[&course], Some(canvas_policy::ids::UserId(me)), "read_roster")
+                        let user = Some(canvas_policy::ids::UserId(me));
+                        (
+                            concluded && p.grants(&p.facts.courses[&course], user, "read_roster"),
+                            course_path && p.grants(&p.facts.courses[&course], user, "read"),
+                        )
                     })
                     .await
                     .map_err(crate::api::raised::db_err)?;
-                if !read_roster {
+                if course_path {
+                    // get_context uses the nickname and only links readable courses.
+                    let name = match fc.settings.str("alt_name").filter(|n| !n.is_empty()) {
+                        Some(name) => name.to_string(),
+                        None => canvas_db::courses_rows::course_nickname_for_user(pool, me, pc.id)
+                            .await?
+                            .or_else(|| pc.course_code.clone())
+                            .unwrap_or_default(),
+                    };
+                    course_crumb = Some(if read {
+                        Crumb::link(name, format!("/courses/{}", pc.id))
+                    } else {
+                        Crumb::text(name)
+                    });
+                }
+                if concluded && !read_roster {
                     return redirect_with_flash(&req, &headers, &format!("{}/", shell.base_url), "error", "Cannot access group in concluded course");
                 }
             }
@@ -896,8 +905,24 @@ async fn group_show_page(
 
     if !ctx.can("read") {
         let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
-        // `groups#show` reaches `authorized_action` without calling `js_env`
-        let wrap = Box::new(move |p| Page { js_env_from_view: true, ..ctx.page(p) });
+        // `page_has_instui_topnav` sets js_env and snapshots the crumbs
+        // before authorized_action renders the unauthorized page.
+        let topnav = shell.flag(Owner::Root, "instui_nav");
+        let wrap = Box::new(move |p| {
+            let mut page = ctx.page_with_parent_crumb(p);
+            if let Some(first) = course_crumb {
+                page.crumbs.insert(0, first);
+            }
+            if topnav {
+                if let Some(crumb) = page.crumbs.last_mut() {
+                    crumb.url = Some(format!("/groups/{gid}"));
+                }
+                page.snapshot_breadcrumbs();
+                page.crumbs.clear();
+                page.crumb_ids.clear();
+            }
+            Page { js_env_from_view: !topnav, ..page }
+        });
         return render_unauthorized_page(&req, &shell, &headers, wrap, public.as_deref(), None, true).await;
     }
 
@@ -918,15 +943,9 @@ async fn group_show_page(
     };
     let has_stream_items = gdb::group_has_stream_items(pool, gid, me).await?;
     // `@current_user.upcoming_events(contexts: @context)`: a group has no assignments
-    let upcoming = gdb::group_upcoming_calendar_events(pool, gid, now).await?;
-    if !upcoming.is_empty() {
-        if !matches!(shell.time_zone.as_str(), "Etc/UTC" | "UTC") {
-            return Err(Fallback("groups#show upcoming events"));
-        }
-        if gdb::group_effective_user_events_exist(pool, gid, me).await? {
-            return Err(Fallback("groups#show upcoming events"));
-        }
-    }
+    // `1.week.from_now` advances the local clock across a DST change.
+    let end_at = zone.local_to_utc(zone.utc_to_local(now) + chrono::Duration::days(7));
+    let upcoming = gdb::group_upcoming_calendar_events(pool, gid, me, now, end_at).await?;
 
     // Side effect matching `@home_page = @group.wiki.front_page`
     let gname = ctx.group.name.clone().unwrap_or_default();
@@ -944,7 +963,7 @@ async fn group_show_page(
 
     let grow = gdb::find_group_for_show(pool, gid)
         .await?
-        .ok_or(Fallback("group show row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let (has_active, has_future) = gdb::user_has_active_and_future_enrollments(pool, me).await?;
     let show_welcome = !has_active;
@@ -971,30 +990,23 @@ async fn group_show_page(
     let can_create_ann =
         ctx.can("create_forum") || (ctx.can("read_announcements") && ctx.can("moderate_forum"));
     let instui_nav = shell.flag(Owner::Root, "instui_nav");
-    let esc_name = esc(&gname);
-
-    // `shared/_recent_activity` over `cached_recent_stream_items(contexts: @context)`
     let stream_html = if has_stream_items {
-        if instui_nav {
-            return Err(Fallback("groups#show stream items under instui_nav"));
-        }
         let call = crate::api::Call {
             ctx: req.ctx.clone(),
             params: crate::api::Params::from_query(""),
             enc: crate::api::Encoding::default(),
             origin: req.base_url(),
         };
-        let heading = format!("Recent Activity in {esc_name}");
         let (html, count) =
-            crate::routes::dashboard::page_views::recent_activity_html(&call, me, me, None, Some(("Group", gid)), &heading).await?;
+            crate::routes::dashboard::page_views::recent_activity_list(&call, me, me, None, Some(("Group", gid)), None).await?;
         (count > 0).then_some(html)
     } else {
         None
     };
 
     let l = shell.locale.as_str();
-    if l != "en" && (show_welcome || show_cc_prefs || stream_html.is_some()) {
-        return Err(Fallback("groups#show welcome/stream in non-English locale"));
+    if l != "en" && stream_html.is_some() {
+        return Err(Fallback("groups#show dashboard stream items in non-English locale"));
     }
     let info_lbl = esc(&crate::i18n::t(l, "global_message_icons.information", "information", &[]));
     let recent_in = esc(&crate::i18n::t(
@@ -1010,24 +1022,25 @@ async fn group_show_page(
     content.push_str(&conference_html);
     if show_welcome {
         // `users/_welcome` renders the message through ERB: escaped
-        let msg = esc(if has_future {
-            "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile."
+        let title = esc(&crate::i18n::t(l, "users.welcome.welcome_to_happiness", "Welcome to Canvas!", &[]));
+        let msg = esc(&if has_future {
+            crate::i18n::t(l, "users.welcome.unpublished_courses_message", "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile.", &[])
         } else {
-            "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes."
+            crate::i18n::t(l, "users.welcome.no_courses_message", "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes.", &[])
         });
         content.push_str(&format!(
-            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {info_lbl}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Welcome to Canvas!\n      </h4>\n      <span class=\"notification_message\">\n        {msg}\n      <span>\n    </div>\n  </div>\n</div>\n"
+            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {info_lbl}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        {title}\n      </h4>\n      <span class=\"notification_message\">\n        {msg}\n      <span>\n    </div>\n  </div>\n</div>\n"
         ));
     }
     if show_cc_prefs {
-        content.push_str(
-            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Notifications.\n      </h4>\n      <span class=\"notification_message\">\n        Tell us how and when you would like to be notified of events in Canvas.\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">Notification Preferences</a>\n    </div>\n  </div>\n</div>\n",
-        );
+        let title = esc(&crate::i18n::t_inferred(l, "Notifications", &[]));
+        let message = esc(&crate::i18n::t_inferred(l, "Tell us how and when you would like to be notified of events in Canvas.", &[]));
+        let link = esc(&crate::i18n::t_inferred(l, "Notification Preferences", &[]));
+        content.push_str(&format!(
+            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {info_lbl}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        {title}.\n      </h4>\n      <span class=\"notification_message\">\n        {message}\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">{link}</a>\n    </div>\n  </div>\n</div>\n",
+        ));
     }
-    if let Some(h) = &stream_html {
-        content.push_str(h);
-    } else if instui_nav {
-        let _ = esc_name;
+    if instui_nav {
         content.push_str(&format!(
             "<div class=\"page_header_container\">\n  <h1 class=\"page_header\">\n    {recent_in}\n  </h1>\n  <div class=\"actions_buttons-container\">\n"
         ));
@@ -1048,12 +1061,13 @@ async fn group_show_page(
         }
         content.push_str("  </div>\n</div>\n");
     } else {
-        let _ = esc_name;
         content.push_str(&format!(
             "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        {recent_in}\n    </h2>\n</div>\n"
         ));
     }
-    if stream_html.is_none() {
+    if let Some(html) = &stream_html {
+        content.push_str(html);
+    } else {
         content.push_str("<ul class=\"recent_activity unstyled_list\">\n</ul>\n");
     }
     if stream_html.is_none() && !show_welcome {
@@ -1122,34 +1136,42 @@ async fn group_show_page(
 
     let mut env = Map::new();
     env.insert("student_mode".into(), json!(true));
-    env.insert("group".into(), group_as_json_for_show(&grow));
+    env.insert("group".into(), group_as_json_for_show(&grow, ctx.group.wiki_id.is_none()));
     env.insert("group_category".into(), Value::Null);
 
     let page = ctx.page_with_parent_crumb(Page {
         title: Some(title),
         js_bundles: vec!["dashboard", "past_global_alert", "student_group_dialog"],
         css_bundles: vec!["dashboard"],
-        env,
         active_tab: Some("home".into()),
         instui_topnav: true,
         head_extra,
         content,
         right_side: Some(right_side),
-        // the view, not the action, calls `js_env`: no head consent script
-        js_env_from_view: true,
+        // The controller sets breadcrumbs only with InstUI navigation.
+        js_env_from_view: !instui_nav,
         ..Page::default()
     });
     let mut page = page;
-    if course_path && let Some(first) = page.crumbs.first().cloned() {
+    // `get_context` on `/accounts/:id/groups/:id` adds the account crumb
+    // the group's own parent crumb repeats.
+    if path_context == Some("Account") {
+        course_crumb = page.crumbs.first().cloned();
+    }
+    if let Some(first) = course_crumb {
         page.crumbs.insert(0, first);
         if !page.crumb_ids.is_empty() {
             page.crumb_ids.insert(0, None);
         }
     }
+    if instui_nav {
+        page.snapshot_breadcrumbs();
+    }
+    page.env.extend(env);
     page::render(&req, &shell, page).await
 }
 
-fn group_as_json_for_show(g: &gdb::GroupShowRow) -> Value {
+fn group_as_json_for_show(g: &gdb::GroupShowRow, created_wiki: bool) -> Value {
     let iso = |dt: chrono::NaiveDateTime| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let stuck: Vec<Value> = g
         .stuck_sis_fields
@@ -1192,6 +1214,26 @@ fn group_as_json_for_show(g: &gdb::GroupShowRow) -> Value {
     if let Some(cat_name) = &g.group_category_name {
         m.insert("group_category".into(), json!(cat_name));
     }
+    if created_wiki {
+        // On the first visit the wiki association is saved. ActiveRecord
+        // enumerates assigned attributes before the remaining column values.
+        let mut saved = Map::new();
+        let assigned: &[&str] = if g.context_type == "Account" {
+            &["wiki_id", "workflow_state", "is_public", "non_collaborative", "root_account_id", "account_id"]
+        } else if g.sis_source_id.is_some() {
+            // The sis_source_id uniqueness check reads its root account scope.
+            &["wiki_id", "workflow_state", "is_public", "non_collaborative", "account_id", "root_account_id", "sis_source_id"]
+        } else {
+            &["wiki_id", "workflow_state", "is_public", "non_collaborative", "account_id"]
+        };
+        for &key in assigned {
+            if let Some(value) = m.shift_remove(key) {
+                saved.insert(key.to_owned(), value);
+            }
+        }
+        saved.extend(m);
+        return Value::Object(saved);
+    }
     Value::Object(m)
 }
 
@@ -1203,17 +1245,14 @@ pub(crate) async fn group_roster_page_with_headers(
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_group)?;
+    if req.ctx.login.is_none() {
+        let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+        return crate::routes::auth::login_redirect::redirect_to_login(&req, cookie);
+    }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     // `require_context`: `api_find(Group.active, params[:group_id])`
     let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
-    if raw_group != gid.to_string() {
-        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
-        return Err(Fallback("group page with a non-canonical id"));
-    }
-    if shell.avatars_enabled {
-        return Err(Fallback("group roster with avatars enabled"));
-    }
     let extra = &["read_roster", "manage_students"];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
     if !ctx.can("read_roster") {
@@ -1226,12 +1265,6 @@ pub(crate) async fn group_roster_page_with_headers(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
 
-    if let Some(pc) = &ctx.parent_course {
-        if gdb::user_has_section_restricted_enrollment(pool, pc.id, me).await? {
-            return Err(Fallback("context#roster group section restrictions"));
-        }
-    }
-
     let course_filter = if ctx.can("read_as_admin") {
         None
     } else {
@@ -1239,9 +1272,63 @@ pub(crate) async fn group_roster_page_with_headers(
     };
     let members = gdb::group_roster_members(pool, gid, course_filter).await?;
     let instructors = if let Some(pc) = &ctx.parent_course {
-        gdb::course_participating_instructors(pool, pc.id).await?
+        // `UserSearch.scope_for(course, @current_user)` intersects the
+        // instructor list with users visible through any current enrollment.
+        let vis = canvas_db::courses_rows::course_section_visibilities(pool, pc.id, me).await?;
+        let sections: Vec<_> = vis.iter().map(|v| v.0).collect();
+        let limited = !vis.is_empty() && vis.iter().all(|v| v.1);
+        let env = FlagEnv {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        let (roster, admin) = PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&env, |features| {
+                let p = Policy::new(&ctx.facts, features, now);
+                let course = &ctx.facts.courses[&canvas_policy::ids::CourseId(pc.id)];
+                let can = |r| p.grants(course, Some(canvas_policy::ids::UserId(me)), r);
+                let admin = ["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]
+                    .into_iter().any(can);
+                (can("read_roster"), admin)
+            })
+            .await?;
+        let mut instructors = gdb::course_participating_instructors(
+            pool, pc.id, (limited && (roster || admin)).then_some(sections.as_slice()), admin,
+        ).await?;
+        if !roster && !admin {
+            instructors.retain(|u| u.id == me || vis.iter().any(|v| v.2 == Some(u.id)));
+        }
+        instructors
     } else {
         vec![]
+    };
+
+    let avatars = if shell.avatars_enabled {
+        let call = crate::api::Call {
+            ctx: req.ctx.clone(),
+            params: crate::api::Params::from_query(""),
+            enc: crate::api::Encoding::default(),
+            origin: req.base_url(),
+        };
+        let users: Vec<_> = members.iter().chain(&instructors).map(|u| u.id).collect();
+        let need = canvas_serializers::Need { users, ..Default::default() };
+        let rows = Rows::load(pool, &need, shell.root.id).await?;
+        let mut perm = super::Perm::load(&call, &rows.policy_scope(Some(me), shell.root.id)).await?;
+        perm.ask(|p| {
+            let v = super::view(&call, p, &rows);
+            need.users.iter().map(|&id| Ok((id, v.avatar_url(v.user(id))?.unwrap_or_default())))
+                .collect::<Result<HashMap<_, _>, Unported>>()
+        }).await??
+    } else {
+        HashMap::new()
+    };
+    let avatar = |id: i64, short: &str, context: &str| {
+        avatars.get(&id).map(|url| format!(
+            r#"<a class="fs-exclude avatar " style="background-image: url({});width: 30px;height: 30px" href="{context}/users/{id}"><span class="screenreader-only">{}</span></a>"#,
+            esc(url), esc(short)
+        )).unwrap_or_default()
     };
 
     let mem_type = ctx.has_membership_row.then_some("GroupMembership");
@@ -1316,10 +1403,11 @@ pub(crate) async fn group_roster_page_with_headers(
         let display = if is_teacher { name } else { short };
         content.push_str(&format!(
             "      <li class=\"user-list__item\" id=\"user_{}\">\n\
-               <div class=\"user-list__item-details\">\n\
-                 <a href=\"/groups/{gid}/users/{}\" class=\"user_name\">\n\
+               {}\n<div class=\"user-list__item-details\">\n\
+                 <a href=\"/groups/{gid}/users/{}\" class=\"user_name\" >\n\
                    {}",
             u.id,
+            avatar(u.id, short, &format!("/groups/{gid}")),
             u.id,
             esc(display),
         ));
@@ -1350,10 +1438,11 @@ pub(crate) async fn group_roster_page_with_headers(
             let short = t.short_name.as_deref().unwrap_or(name);
             content.push_str(&format!(
                 "      <li class=\"user-list__item\" id=\"user_{}\">\n\
-                   <div class=\"user-list__item-details\">\n\
-                     <a href=\"/courses/{}/users/{}\" class=\"user_name\">\n\
+                   {}\n<div class=\"user-list__item-details\">\n\
+                     <a href=\"/courses/{}/users/{}\" class=\"user_name\" >\n\
                        {}",
                 t.id,
+                avatar(t.id, short, &format!("/courses/{}", pc.id)),
                 pc.id,
                 t.id,
                 esc(name),
@@ -1391,9 +1480,6 @@ pub(crate) async fn group_roster_page_with_headers(
     page::render(&req, &shell, page).await
 }
 
-pub async fn collaborations_html(State(app): State<AppState>, req: Request) -> Response {
-    proxy_with_reason(app, req, "collaborations HTML page / LTI redirect").await
-}
 
 /// `ApplicationController#render_unauthorized_action` (`shared/unauthorized.html.erb`) for a
 /// logged-in HTML request on a group: the context page with no left side and no crumbs.
@@ -1618,9 +1704,6 @@ async fn unauthorized_page_body(
         return Err(Fallback("unauthorized referer send_broken_content"));
     }
     let key = &req.ctx.app.cookie_key;
-    if !req.path.starts_with('/') || req.fullpath.contains(['\r', '\n']) {
-        return Err(Fallback("unauthorized return_to"));
-    }
     let l = shell.locale.as_str();
     let access_denied = esc(&crate::i18n::t_inferred(l, "Access Denied", &[]));
     let heading = if req.params.has("embedded") {
@@ -1658,7 +1741,11 @@ async fn unauthorized_page_body(
     // `store_location`; rendering sweeps the incoming flash
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
-    sess.set_str("return_to", &format!("{}://{}{}", req.scheme, req.host, req.fullpath));
+    use crate::routes::auth::session_cookie::{clean_return_to, SessionVal};
+    match clean_return_to(&req.fullpath, &req.base_url()) {
+        Some(url) => sess.set_str("return_to", &url),
+        None => sess.set("return_to", SessionVal::Nil),
+    }
 
     let mut body_classes = Vec::with_capacity(2);
     if req.params.has("embedded") {
@@ -1677,8 +1764,10 @@ async fn unauthorized_page_body(
         ..Page::default()
     });
     page.tabs = None;
-    page.crumbs.clear();
-    page.crumb_ids.clear();
+    if !page.instui_topnav || !shell.flag(Owner::Root, "instui_nav") {
+        page.crumbs.clear();
+        page.crumb_ids.clear();
+    }
     // the incoming flash is swept; a key the action set to nil
     // (`flash[:notice] = nil`) is this request's, so it stays, as nil
     if page.flash_cleared.is_empty() {
@@ -1889,8 +1978,8 @@ pub(crate) struct NoticeContext {
 /// (`courses#show`) asks `active?(allow_check: false)`; a group
 /// (`groups#show`) asks `active?` of every one of its conferences, which
 /// calls the plugin's API for any whose dates don't settle it (left to
-/// Rails). `users/_scheduled_conference` (BigBlueButton `scheduled_date`)
-/// stays on Rails too.
+/// Rails). The plugins register a `scheduled_date` user setting, but
+/// none overrides `WebConference#scheduled_date`, which returns nil.
 pub(crate) async fn conference_notices_html(req: &Req, shell: &Shell, at: &NoticeContext) -> Result<String, Fallback> {
     use chrono::Timelike;
     let pool = req.ctx.app.db.default_pool();
@@ -1898,20 +1987,13 @@ pub(crate) async fn conference_notices_html(req: &Req, shell: &Shell, at: &Notic
     let now = req.ctx.clock.now_naive();
     // `WebConference.active`: every registered web conferencing plugin
     let types: Vec<String> = ["Wimba", "BigBlueButton", "AdobeConnect", "Dimdim"].map(String::from).to_vec();
-    // `active?` from the dates alone: `None` when only the API could say
-    let settled = |c: &gdb::WebConferenceRow| {
-        if c.ended_at.is_some_and(|e| now > e) {
-            return Some(false);
-        }
-        let by_dates = c.start_at.is_some_and(|st| c.end_at.is_none() || c.end_at.is_some_and(|en| now > st && now < en))
-            || c.ended_at.is_some_and(|e| now < e);
-        by_dates.then_some(true)
-    };
     let group = at.context_type == "Group";
+    let mut active = std::collections::HashSet::new();
     if group {
-        let all = gdb::list_context_conferences(pool, "Group", at.id, &types, None).await?;
-        if all.iter().any(|c| settled(c).is_none()) {
-            return Err(Fallback("groups#show conference status API check"));
+        for c in gdb::list_context_conferences(pool, "Group", at.id, &types, None).await? {
+            if super::conf_extra::active_for_policy(&req.ctx, &c).await? {
+                active.insert(c.id);
+            }
         }
     }
     // a course lists its conferences newest first; a group's have no order
@@ -1919,10 +2001,13 @@ pub(crate) async fn conference_notices_html(req: &Req, shell: &Shell, at: &Notic
     if group {
         mine.sort_by_key(|c| c.id);
     }
-    if mine.iter().any(|c| c.started_at.is_none() && c.settings.as_deref().is_some_and(|s| s.contains("scheduled_date"))) {
-        return Err(Fallback("scheduled conference notice"));
-    }
-    let current: Vec<_> = mine.iter().filter(|c| settled(c) == Some(true)).collect();
+    let current: Vec<_> = mine.iter().filter(|c| {
+        if group {
+            active.contains(&c.id)
+        } else {
+            super::conf_extra::active_by_dates(now, c.start_at, c.end_at, c.ended_at) == Some(true)
+        }
+    }).collect();
     // `can :join`: a listed user who can read the context
     if current.is_empty() || !at.can_read {
         return Ok(String::new());

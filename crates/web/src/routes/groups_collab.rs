@@ -26,7 +26,6 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
-use canvas_core::id::GlobalId;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::groups_collab_store::{
     self as gdb, AccountContextRow, CourseContextRow, GroupCategoryRow, GroupMembershipRow,
@@ -39,7 +38,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::group::{
     GroupJsonOpts, GroupNeed, GroupRows, group_category_json, group_json, group_membership_json,
 };
-use canvas_serializers::user::UserArgs;
+use canvas_serializers::user::{RosterContext, UserArgs};
 use canvas_serializers::{Need, Rows, Unported};
 use serde_json::{Map, Value, json};
 
@@ -353,7 +352,7 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/collaborations/{id}",
             ported(
-                get(collab_writes::course_show)
+                get(collab_writes::show)
                     .put(collab_writes::course_update)
                     .patch(collab_writes::course_update)
                     .delete(collab_writes::course_destroy)
@@ -379,7 +378,7 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/groups/{group_id}/collaborations/{id}",
             ported(
-                get(pages::collaborations_html)
+                get(collab_writes::show)
                     .put(collab_writes::group_update)
                     .patch(collab_writes::group_update)
                     .delete(collab_writes::group_destroy)
@@ -586,10 +585,7 @@ pub(crate) fn strip_ext(raw: &str) -> (&str, Option<&str>) {
 }
 
 pub(crate) fn local_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(gid) = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw)) else {
-        return Err(Fallback("non-numeric id"));
-    };
-    Ok(gid)
+    Ok(crate::api::find::find_id(raw)?.unwrap_or(crate::api::find::NO_ROW))
 }
 
 pub(crate) fn generate_uuid() -> String {
@@ -628,11 +624,9 @@ pub(crate) async fn check_context_english(call: &Call, ctx: &ContextObj) -> Resu
 pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<CourseContextRow, Response>, Fallback> {
     let (raw, _) = strip_ext(raw);
     let pool = call.ctx.app.db.default_pool();
-    let course = if let Some(sis) = raw.strip_prefix("sis_course_id:") {
-        gdb::find_course_by_sis(pool, call.ctx.domain_root_account.id, sis).await?
-    } else {
-        let id = local_id(raw)?;
-        gdb::find_course(pool, id).await?
+    let course = match crate::api::find::course_id(call, raw).await? {
+        Some(id) => gdb::find_course(pool, id).await?,
+        None => None,
     };
     let Some(c) = course else {
         return Ok(Err(call.error(ApiError::NotFound)));
@@ -647,24 +641,9 @@ pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<CourseC
 pub(crate) async fn find_account(call: &Call, raw: &str) -> Result<Result<AccountContextRow, Response>, Fallback> {
     let (raw, _) = strip_ext(raw);
     let pool = call.ctx.app.db.default_pool();
-    let acc = match raw {
-        "self" => gdb::find_account(pool, call.ctx.domain_root_account.id).await?,
-        "site_admin" => {
-            let sa = crate::site_admin::id(&call.ctx).await?;
-            gdb::find_account(pool, sa).await?
-        }
-        "default" => {
-            let d = crate::site_admin::default_id(&call.ctx).await?;
-            gdb::find_account(pool, d).await?
-        }
-        other => {
-            if let Some(sis) = other.strip_prefix("sis_account_id:") {
-                gdb::find_account_by_sis(pool, call.ctx.domain_root_account.id, sis).await?
-            } else {
-                let id = local_id(other)?;
-                gdb::find_account(pool, id).await?
-            }
-        }
+    let acc = match crate::api::find::account_id(&call.ctx, raw).await? {
+        Some(id) => gdb::find_account(pool, id).await?,
+        None => None,
     };
     let Some(a) = acc.filter(|a| a.workflow_state != "deleted") else {
         return Ok(Err(call.error(ApiError::NotFound)));
@@ -675,11 +654,9 @@ pub(crate) async fn find_account(call: &Call, raw: &str) -> Result<Result<Accoun
 pub(crate) async fn find_group(call: &Call, raw: &str) -> Result<Result<GroupRow, Response>, Fallback> {
     let (raw, _) = strip_ext(raw);
     let pool = call.ctx.app.db.default_pool();
-    let group = if let Some(sis) = raw.strip_prefix("sis_group_id:") {
-        gdb::find_active_group_by_sis(pool, call.ctx.domain_root_account.id, sis).await?
-    } else {
-        let id = local_id(raw)?;
-        gdb::find_active_group(pool, id).await?
+    let group = match crate::api::find::group_id(&call.ctx, raw).await? {
+        Some(id) => gdb::find_active_group(pool, id).await?,
+        None => None,
     };
     let Some(g) = group else {
         return Ok(Err(call.error(ApiError::NotFound)));
@@ -785,33 +762,21 @@ pub(crate) async fn account_allows_diff_tags(
 
 /// Checks if a built-in course tab is enabled (`tab_enabled?(Course::TAB_PEOPLE, no_render: true)` etc.).
 /// For simple standard tab checks without custom LTI/plugin overrides; falls back if `tab_configuration` is complex.
-pub(crate) fn course_tab_hidden(course: &CourseContextRow, tab_id: &str) -> Result<bool, Fallback> {
+pub(crate) fn course_tab_hidden(course: &CourseContextRow, tab_id: i64) -> Result<bool, Fallback> {
     let Some(raw) = course.tab_configuration.as_deref() else {
         return Ok(false);
     };
     if raw.trim().is_empty() {
         return Ok(false);
     }
-    let docs = yaml_rust2::YamlLoader::load_from_str(raw)
-        .map_err(|_| Fallback("course tab_configuration YAML"))?;
-    let Some(yaml_rust2::Yaml::Array(items)) = docs.first() else {
+    use canvas_core::yaml::Value;
+    let Value::Array(items) = crate::api::raised::yaml(raw)? else {
         return Ok(false);
     };
-    for item in items {
-        if let yaml_rust2::Yaml::Hash(map) = item {
-            let id = map
-                .get(&yaml_rust2::Yaml::String("id".into()))
-                .and_then(|v| v.as_str());
-            if id == Some(tab_id) {
-                let hidden = map
-                    .get(&yaml_rust2::Yaml::String("hidden".into()))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                return Ok(hidden);
-            }
-        }
-    }
-    Ok(false)
+    Ok(items.iter().find(|item| item.get("id").and_then(Value::as_i64) == Some(tab_id))
+        .and_then(|item| item.get("hidden"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false))
 }
 
 /// Standard API prologue: English locale and `require_user`.
@@ -929,6 +894,17 @@ pub(crate) async fn render_memberships_json(
     includes: &[String],
     just_created: bool,
 ) -> Result<Vec<Map<String, Value>>, Fallback> {
+    render_membership_results(call, group, memberships, |v, m| {
+        group_membership_json(v, group, m, includes, just_created)
+    }).await
+}
+
+async fn render_membership_results<T>(
+    call: &Call,
+    group: &GroupRow,
+    memberships: &[T],
+    render: impl Fn(&canvas_serializers::View<'_>, &T) -> canvas_serializers::Json,
+) -> Result<Vec<Map<String, Value>>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(call);
     let rows = Rows::load(pool, &Need::default(), call.ctx.domain_root_account.id).await?;
@@ -943,7 +919,7 @@ pub(crate) async fn render_memberships_json(
             let v = view(call, p, &rows);
             memberships
                 .iter()
-                .map(|m| group_membership_json(&v, group, m, includes, just_created))
+                .map(|m| render(&v, m))
                 .collect::<Result<Vec<_>, Unported>>()
         })
         .await??;
@@ -956,6 +932,7 @@ pub(crate) async fn render_users_with_extras(
     call: &Call,
     user_ids: &[i64],
     context_course: Option<i64>,
+    roster: Option<RosterContext>,
     includes: &[String],
     excludes: &[String],
     group_submissions: Option<&HashMap<i64, Vec<i64>>>,
@@ -964,14 +941,11 @@ pub(crate) async fn render_users_with_extras(
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(call);
     let want_sections = includes.iter().any(|i| i == "sections");
-    let mut base_includes: Vec<String> = includes
+    let base_includes: Vec<String> = includes
         .iter()
         .filter(|i| !matches!(i.as_str(), "sections" | "group_submissions" | "active_status"))
         .cloned()
         .collect();
-    // If any include is `uuid` or `lti_id`, `user_json` will return Unported and we'll fall back cleanly.
-    let _ = &mut base_includes;
-
     let sections_by_user: HashMap<i64, String> = if want_sections {
         let pairs = gdb::user_section_names(pool, user_ids).await?;
         let mut by_u: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
@@ -993,24 +967,32 @@ pub(crate) async fn render_users_with_extras(
 
     let need = Need {
         course: context_course,
+        account_json: match roster {
+            Some(RosterContext::Group { account, .. } | RosterContext::Account(account)) => vec![account],
+            None => vec![],
+        },
         users: user_ids.to_vec(),
         ..Need::default()
     };
     let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
-    let mut perm = Perm::load(call, &rows.policy_scope(me, call.ctx.domain_root_account.id)).await?;
+    let mut scope = rows.policy_scope(me, call.ctx.domain_root_account.id);
+    if let Some(RosterContext::Group { id, .. }) = roster {
+        scope.groups.push(id);
+    }
+    let mut perm = Perm::load(call, &scope).await?;
     let body = perm
         .ask(|p| {
             let v = view(call, p, &rows);
             user_ids
                 .iter()
                 .map(|&uid| {
-                    let mut map = v.user_json(&UserArgs {
+                    let mut map = v.user_json_for_roster(&UserArgs {
                         user: uid,
                         includes: &base_includes,
                         course: context_course,
                         enrollments: None,
                         excludes,
-                    })?;
+                    }, roster)?;
                     if want_sections {
                         let sec_str = sections_by_user.get(&uid).cloned().unwrap_or_default();
                         insert_sections_in_order(&mut map, Value::String(sec_str));

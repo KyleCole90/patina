@@ -18,6 +18,47 @@ pub(crate) enum Kind {
     Account,
 }
 
+/// Contexts resolved by `get_context` after courses and accounts.
+/// None of these models grants the group or tag management rights.
+pub(super) async fn other_context(
+    ctx: &crate::ctx::Ctx,
+    params: &crate::api::Params,
+) -> Result<Option<crate::page::error_pages::ErrorAt>, Fallback> {
+    use crate::api::find;
+    use crate::page::error_pages::ErrorAt;
+    let pool = ctx.app.db.default_pool();
+    let (kind, id) = if let Some(raw) = params.get("group_id") {
+        let id = match find::group_id(ctx, raw).await? {
+            Some(id) => canvas_db::groups_collab_store::find_active_group(pool, id).await?.map(|g| g.id),
+            None => None,
+        };
+        ("Group", id)
+    } else if let Some(raw) = params.get("user_id") {
+        let me = ctx.login.as_ref().map(|l| l.user.id);
+        let id = match find::user_id(pool, ctx.domain_root_account.id, me, raw).await? {
+            Some(id) => canvas_db::users_rows::find_active_user(pool, id).await?.map(|_| id),
+            None => None,
+        };
+        ("User", id)
+    } else if let Some(raw) = params.get("course_section_id") {
+        let id = match find::find_id(raw)? {
+            Some(id) => canvas_db::pacing_rows::find_section(pool, id).await?.map(|_| id),
+            None => None,
+        };
+        ("CourseSection", id)
+    } else if let Some(raw) = params.get("assessment_question_id") {
+        let id = match find::find_id(raw)? {
+            Some(id) => canvas_db::quizzes_store::find_assessment_question(pool, id).await?.map(|_| id),
+            None => None,
+        };
+        ("AssessmentQuestion", id)
+    } else {
+        return Ok(None);
+    };
+    let id = id.ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
+    Ok(Some(ErrorAt { js_env_from_view: true, ..ErrorAt::new(kind, id, None) }))
+}
+
 /// `require_user` (nobody logged in goes to the login page), then
 /// `get_context`: the context's id, or the response to send instead.
 pub(crate) async fn page_context(
@@ -27,6 +68,11 @@ pub(crate) async fn page_context(
     headers: &HeaderMap,
 ) -> Result<Result<i64, Response>, Fallback> {
     if req.ctx.login.is_none() {
+        if crate::page::error_pages::is_xhr(headers) {
+            use axum::response::IntoResponse;
+            let res = (axum::http::StatusCode::UNAUTHORIZED, "Unauthenticated").into_response();
+            return Ok(Err(login_redirect::halted_before_cache_buster(res)));
+        }
         let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
         return login_redirect::redirect_to_login(req, cookie).map(Err);
     }
@@ -50,6 +96,46 @@ pub(crate) async fn page_context(
     crate::page::error_pages::not_found_page(req, headers, None).await.map(Err)
 }
 
+/// WebConference.config checks plugin types first. Only search the
+/// context and its parents for conference placements if no plugin won.
+pub(super) async fn conference_tool_configured(
+    ctx: &crate::ctx::Ctx,
+    kind: &str,
+    id: i64,
+) -> Result<bool, Fallback> {
+    use canvas_db::groups_collab_store as db;
+    let pool = ctx.app.db.default_pool();
+    let site_admin = crate::site_admin::id(ctx).await?;
+    let env = canvas_flags::Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(site_admin))
+        .await
+        .map_err(crate::routes::courses::flag_error)?;
+    let Some(t) = target else { return Ok(false) };
+    if !env.feature_enabled(&t, "conference_selection_lti_placement").await.map_err(crate::routes::courses::flag_error)? {
+        return Ok(false);
+    }
+    let (account, course) = if kind == "Group" {
+        let Some(g) = db::find_active_group(pool, id).await? else { return Ok(false) };
+        (g.account_id, (g.context_type == "Course").then_some(g.context_id))
+    } else {
+        let Some(c) = db::find_course(pool, id).await? else { return Ok(false) };
+        (c.account_id, Some(id))
+    };
+    let chain = canvas_db::enrollments_store::account_chain_ids(pool, account).await?;
+    Ok(canvas_db::nav_tabs::active_tools(pool).await?.iter().any(|tool| {
+        tool.placements.iter().any(|p| p == "conference_selection")
+            && ((tool.context_type == kind && tool.context_id == id)
+                || (tool.context_type == "Course" && Some(tool.context_id) == course)
+                || (tool.context_type == "Account" && chain.contains(&tool.context_id)))
+    }))
+}
+
 /// `require_config`: `WebConference.config(context:)` is nil when no
 /// conferencing plugin is enabled (and the LTI conference placement is
 /// off), and then `flash[:error]` and a redirect to the context
@@ -58,28 +144,17 @@ pub(crate) async fn conferences_require_config(
     req: &Req,
     headers: &HeaderMap,
     locale: &str,
-    ctx_path: &str,
+    kind: &str,
+    id: i64,
 ) -> Result<Option<Response>, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     if !canvas_db::groups_collab_store::enabled_conference_plugins(pool).await?.is_empty() {
         return Ok(None);
     }
-    let site_admin = crate::site_admin::id(&req.ctx).await?;
-    let env = canvas_flags::Env {
-        pool,
-        registry: &req.ctx.app.flags,
-        site_admin_id: Some(site_admin),
-        domain_root_account_id: Some(req.ctx.domain_root_account.id),
-        local: req.ctx.app.test_mode,
-    };
-    let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(site_admin))
-        .await
-        .map_err(crate::routes::courses::flag_error)?;
-    if let Some(t) = target
-        && env.feature_enabled(&t, "conference_selection_lti_placement").await.map_err(crate::routes::courses::flag_error)?
-    {
-        return Err(Fallback("conference_selection_lti_placement enabled"));
+    if conference_tool_configured(&req.ctx, kind, id).await? {
+        return Ok(None);
     }
+    let ctx_path = if kind == "Group" { format!("/groups/{id}") } else { format!("/courses/{id}") };
     let location = format!("{}{ctx_path}", req.base_url());
     let default = "Web conferencing has not been enabled for this Canvas site";
     let msg = crate::i18n::t(locale, "conferences.disabled_error", default, &[]);

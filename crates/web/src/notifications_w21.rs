@@ -207,7 +207,7 @@ pub(crate) struct GroupMembershipBroadcast {
     default_from: String,
 }
 
-async fn group_context_available(
+pub(crate) async fn group_context_available(
     pool: &canvas_db::PgPool,
     context_type: &str,
     context_id: i64,

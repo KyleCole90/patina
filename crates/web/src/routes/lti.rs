@@ -52,6 +52,7 @@ mod finished;
 mod grade_passback;
 pub mod ims_services;
 mod launches;
+pub(super) use launches::user_opaque_identifier;
 mod lti_api;
 mod lti_apps;
 mod migration_info;

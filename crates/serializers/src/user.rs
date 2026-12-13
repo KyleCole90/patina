@@ -38,6 +38,14 @@ fn has(list: &[String], name: &str) -> bool {
     list.iter().any(|s| s == name)
 }
 
+/// The context passed to user_json for a group or an account roster.
+/// The parent course, when present, stays in UserArgs for SIS rights.
+#[derive(Clone, Copy)]
+pub enum RosterContext {
+    Group { id: i64, account: i64 },
+    Account(i64),
+}
+
 impl View<'_> {
     pub fn user(&self, id: i64) -> &User {
         self.rows.users.get(&id).unwrap_or_else(|| panic!("user {id} not loaded"))
@@ -45,6 +53,15 @@ impl View<'_> {
 
     /// `user_json(user, @current_user, session, includes, context, enrollments, excludes)`.
     pub fn user_json(&self, a: &UserArgs) -> Json {
+        self.user_json_for_roster(a, None)
+    }
+
+    pub fn user_json_for_roster(&self, a: &UserArgs, roster: Option<RosterContext>) -> Json {
+        let can = |right: &str| match roster {
+            Some(RosterContext::Group { id, .. }) => self.p.grants(&self.p.facts.group_facts.groups[&id], self.me(), right),
+            Some(RosterContext::Account(id)) => self.account_can(id, right),
+            None => a.course.is_some_and(|id| self.course_can(id, right)),
+        };
         if let Some((_, why)) = UNPORTED_INCLUDES.iter().find(|(i, _)| has(a.includes, i)) {
             return Err(Unported(why));
         }
@@ -57,12 +74,29 @@ impl View<'_> {
         json.insert("short_name".into(), opt(u.short_name.clone().or_else(|| u.name.clone())));
 
         let not_pseudonym = !has(a.excludes, "pseudonym");
-        let admin = self.user_json_is_admin(a.course);
+        let admin = match roster {
+            Some(RosterContext::Group { account, .. }) => self.viewer.is_some_and(|me| {
+                ["manage_students", "read_sis", "view_user_logins"].into_iter().any(can)
+                    || self.p.facts.account_users.iter().any(|au| {
+                        au.active && au.user == UserId(me) && au.account == AccountId(account)
+                    })
+                    || self.account_can(self.root_of(account), "manage_sis")
+            }),
+            Some(RosterContext::Account(id)) => self.user_json_is_admin_account(id),
+            None => self.user_json_is_admin(a.course),
+        };
         let mut sis_pseudonym = None;
         if has(a.includes, "sis_user_id") || (not_pseudonym && admin) {
-            let p = self.implicit_sis(u.id, a.course);
+            // A group uses its parent for read_sis, but the domain root for SisPseudonym.
+            let p = self.implicit_sis(u.id, if roster.is_some() { None } else { a.course });
             sis_pseudonym = p.filter(|p| p.sis_user_id.is_some());
-            if self.can_read_sis_data(a.course) {
+            let read_sis = match (a.course, roster) {
+                (None, Some(RosterContext::Group { account, .. } | RosterContext::Account(account))) => {
+                    self.account_can(account, "read_sis") || self.account_can(self.domain_root, "manage_sis")
+                }
+                _ => self.can_read_sis_data(a.course),
+            };
+            if read_sis {
                 json.insert("sis_user_id".into(), opt(p.and_then(|p| p.sis_user_id.clone())));
                 json.insert("integration_id".into(), opt(p.and_then(|p| p.integration_id.clone())));
             }
@@ -70,8 +104,7 @@ impl View<'_> {
                 if self.account_can(self.domain_root, "manage_sis") {
                     json.insert("sis_import_id".into(), opt(p.and_then(|p| p.sis_batch_id)));
                 }
-                let course = a.course.expect("admin implies a context");
-                if let Some(p) = p.filter(|_| self.course_can(course, "view_user_logins")) {
+                if let Some(p) = p.filter(|_| can("view_user_logins")) {
                     json.insert("login_id".into(), p.unique_id.clone().into());
                 }
             }
@@ -113,8 +146,10 @@ impl View<'_> {
         }
         let personal = !has(a.excludes, "personal_info");
         if has(a.includes, "email") && personal {
-            let course = a.course.ok_or(Unported("user_json email without a context"))?;
-            if self.course_can(course, "read_email_addresses") {
+            if a.course.is_none() && roster.is_none() {
+                return Err(Unported("user_json email without a context"));
+            }
+            if can("read_email_addresses") {
                 json.insert("email".into(), opt(self.rows.emails.get(&u.id).cloned()));
             }
         }

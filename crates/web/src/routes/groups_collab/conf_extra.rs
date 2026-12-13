@@ -6,9 +6,7 @@ use crate::page::error_pages::ErrorAt;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use canvas_core::yaml::{self, RubyValue};
 use canvas_db::conference_extra_rows::{self as edb, ConferenceFullRow};
-use canvas_db::feature_flags::ContextRef;
 use canvas_db::groups_collab_store as gdb;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::UserId;
@@ -17,26 +15,26 @@ use serde_json::{Map, Value, json};
 
 use super::bbb::{self, Bbb};
 use super::collab_conf_html::{bbb_user_settings_json_pub, yaml_get_bool_pub, yaml_get_str_pub};
-use super::{ContextObj, Outcome, api_prologue, feature_enabled, find_course, find_group, local_id, viewer_id};
+use super::{ContextObj, Outcome, api_prologue, find_course, find_group, local_id, viewer_id};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::page::{self, CourseShell, GroupShell, Req, Shell};
 use crate::routes::courses::{Perm, accept_language, unauthorized};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CtxKind {
+pub(super) enum CtxKind {
     Course,
     Group,
 }
 
 impl CtxKind {
-    fn type_name(self) -> &'static str {
+    pub(super) fn type_name(self) -> &'static str {
         match self {
             CtxKind::Course => "Course",
             CtxKind::Group => "Group",
         }
     }
-    fn path(self, id: i64) -> String {
+    pub(super) fn path(self, id: i64) -> String {
         match self {
             CtxKind::Course => format!("/courses/{id}"),
             CtxKind::Group => format!("/groups/{id}"),
@@ -61,6 +59,7 @@ struct Rights {
     content_add: bool,
     content_edit: bool,
     content_delete: bool,
+    manage_calendar: bool,
 }
 
 async fn load_rights(call: &Call, kind: CtxKind, raw: &str) -> Result<Result<(i64, i64, Rights), Response>, Fallback> {
@@ -71,6 +70,7 @@ async fn load_rights(call: &Call, kind: CtxKind, raw: &str) -> Result<Result<(i6
         "manage_course_content_add",
         "manage_course_content_edit",
         "manage_course_content_delete",
+        "manage_calendar",
     ];
     match kind {
         CtxKind::Course => {
@@ -101,30 +101,26 @@ async fn load_rights(call: &Call, kind: CtxKind, raw: &str) -> Result<Result<(i6
     }
 }
 
-fn to_rights(r: [bool; 5]) -> Rights {
+fn to_rights(r: [bool; 6]) -> Rights {
     Rights {
         read: r[0],
         create_conferences: r[1],
         content_add: r[2],
         content_edit: r[3],
         content_delete: r[4],
+        manage_calendar: r[5],
     }
 }
 
-/// `require_config` and `reject_student_view_student`; `json`: the request
-/// renders the JSON 401 (an HTML refusal still goes to Rails).
-async fn check_conf_config(call: &Call, json: bool, kind: CtxKind, ctx_id: i64) -> Result<Result<Vec<String>, Response>, Fallback> {
+/// `require_config` and `reject_student_view_student` for conference actions.
+pub(super) async fn check_conf_config(call: &Call, json: bool, kind: CtxKind, ctx_id: i64) -> Result<Result<Vec<String>, Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let plugins: Vec<String> = gdb::enabled_conference_plugins(pool)
         .await?
         .into_iter()
         .map(|p| p.name)
         .collect();
-    let site_admin = crate::site_admin::id(&call.ctx).await?;
-    if feature_enabled(call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await? {
-        return Err(Fallback("conference_selection_lti_placement enabled"));
-    }
-    if plugins.is_empty() {
+    if plugins.is_empty() && !super::before::conference_tool_configured(&call.ctx, kind.type_name(), ctx_id).await? {
         let path = match kind {
             CtxKind::Course => format!("/courses/{ctx_id}"),
             CtxKind::Group => format!("/groups/{ctx_id}"),
@@ -134,12 +130,56 @@ async fn check_conf_config(call: &Call, json: bool, kind: CtxKind, ctx_id: i64) 
     if let Some(me) = viewer_id(call) {
         if gdb::user_has_student_view_enrollment(pool, me).await? {
             if !json {
-                return Err(Fallback("conferences student view html"));
+                return Err(Fallback::unauthorized_at(ErrorAt {
+                    reject_student_view: true,
+                    ..ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))
+                }));
             }
             return Ok(Err(crate::routes::modules::web_unauthorized(call, true)?));
         }
     }
     Ok(Ok(plugins))
+}
+
+pub(super) fn active_by_dates(
+    now: NaiveDateTime,
+    start: Option<NaiveDateTime>,
+    end: Option<NaiveDateTime>,
+    ended: Option<NaiveDateTime>,
+) -> Option<bool> {
+    if ended.is_some_and(|e| now > e) {
+        return Some(false);
+    }
+    if start.is_some_and(|s| end.is_none_or(|e| now > s && now < e)) || ended.is_some_and(|e| now < e) {
+        return Some(true);
+    }
+    None
+}
+
+/// A remote status check can close an expired meeting, or save a new
+/// end date. Resolve the read-only checks before starting another write.
+pub(super) async fn active_for_policy(
+    ctx: &crate::ctx::Ctx,
+    c: &gdb::WebConferenceRow,
+) -> Result<bool, Fallback> {
+    let now = ctx.clock.now_naive();
+    if let Some(active) = active_by_dates(now, c.start_at, c.end_at, c.ended_at) {
+        return Ok(active);
+    }
+    if c.kind.as_deref() != Some("BigBlueButtonConference")
+        || c.started_at.is_some() && c.end_at.is_some_and(|e| e < now)
+    {
+        return Err(Fallback("conference plugin status or close"));
+    }
+    let pool = ctx.app.db.default_pool();
+    let bbb = Bbb::load(ctx).await?;
+    let key = c.conference_key.as_deref().unwrap_or_default();
+    let xml = bbb.request(pool, ctx.app.test_mode, "isMeetingRunning", &[("meetingID", key)], bbb.uses_fallback(c.settings.as_deref())).await?;
+    let running = xml.as_deref().and_then(|x| bbb::top_level_text(x, "running")).as_deref() == Some("true");
+    if running && (c.end_at.is_none() && c.duration.is_some() || c.end_at.is_some_and(|e| e < now - chrono::Duration::minutes(15))) {
+        return Err(Fallback("BigBlueButton live meeting date repair"));
+    }
+    Ok(running)
 }
 
 /// `WebConference#active?` (including BBB `isMeetingRunning` when timestamps
@@ -149,16 +189,8 @@ async fn conference_active(
     c: &ConferenceFullRow,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
-    if c.ended_at.is_some_and(|e| now > e) {
-        return Ok(false);
-    }
-    if let Some(start) = c.start_at {
-        if c.end_at.is_none() || (now > start && c.end_at.is_some_and(|e| now < e)) {
-            return Ok(true);
-        }
-    }
-    if c.ended_at.is_some_and(|e| now < e) {
-        return Ok(true);
+    if let Some(active) = active_by_dates(now, c.start_at, c.end_at, c.ended_at) {
+        return Ok(active);
     }
     if c.kind.as_deref() == Some("BigBlueButtonConference") {
         let Some(ref key) = c.conference_key else { return Ok(false) };
@@ -501,7 +533,7 @@ async fn settings_action(
         Err(res) => return Ok(res),
     };
     let shell = Shell::load(&req).await?;
-    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &kind.path(ctx_id)).await? {
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, kind.type_name(), ctx_id).await? {
         return Ok(res);
     }
     let pool = req.ctx.app.db.default_pool();
@@ -918,7 +950,7 @@ async fn close_action(
     // `BigBlueButtonConference#close` calls `end_meeting` then `super` (`ended_at = Time.now; save`)
     let _ = bbb_end_meeting(&call.ctx, &conf).await;
     let merged_settings = if conf.kind.as_deref() == Some("BigBlueButtonConference") {
-        Some(merge_bbb_settings_yaml(conf.settings.as_deref(), None)?)
+        Some(super::conf_writes::merge_bbb_settings_yaml(conf.settings.as_deref(), None)?)
     } else {
         None
     };
@@ -1013,18 +1045,20 @@ async fn update_action(
         }
         return Ok(unauthorized(&call));
     }
-    if !matches!(call.params.value("web_conference"), Some(Param::Hash(_))) {
-        return Err(Fallback("web_conference param shape"));
+    match call.params.value("web_conference") {
+        Some(Param::Hash(h)) if h.keys().any(|k| !matches!(k.as_str(), "long_running" | "conference_type" | "calendar_event")) => {}
+        Some(p @ (Param::Str(_) | Param::List(_) | Param::Num(_) | Param::Bool(_))) => {
+            return Err(Fallback::no_method_on("permit", p));
+        }
+        _ => return Err(Fallback::parameter_missing_at(crate::page::error_pages::ErrorAt::new(kind.type_name(), ctx_id, None))),
     }
-    if call.params.value("web_conference[calendar_event]").is_some() || conf.has_calendar_event {
-        return Err(Fallback("conference update calendar_event"));
+    if call.params.has("web_conference[sync_attendees]") {
+        let class = conf.kind.as_deref().unwrap_or("WebConference");
+        return Err(Fallback::raised("ActiveModel::UnknownAttributeError",
+            format!("unknown attribute 'sync_attendees' for {class}. caused by undefined method 'sync_attendees=' for an instance of {class}")));
     }
-    if call.params.value("web_conference[start_at]").is_some()
-        || call.params.value("web_conference[end_at]").is_some()
-        || call.params.value("web_conference[sync_attendees]").is_some()
-        || call.params.value("web_conference[lti_settings]").is_some()
-    {
-        return Err(Fallback("conference update dates or lti_settings"));
+    if call.params.has("web_conference[lti_settings]") {
+        return Err(Fallback("conference update lti_settings"));
     }
     let mut val_errs: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
     let title = match call.params.get("web_conference[title]") {
@@ -1044,14 +1078,14 @@ async fn update_action(
     };
     let description = match call.params.value("web_conference[description]") {
         Some(Param::Null) => None,
+        Some(Param::List(_) | Param::Hash(_)) | None => conf.description.clone(),
         Some(p) => {
-            let s = p.text().ok_or(Fallback("description shape"))?;
+            let s = p.text().expect("permitted scalar");
             if s.len() > 64 * 1024 {
                 val_errs.push(("description", "is too long (maximum is 65535 characters)", "too_long"));
             }
             Some(s.to_string())
         }
-        None => conf.description.clone(),
     };
     let duration = match call.params.value("web_conference[duration]") {
         None => conf.duration,
@@ -1080,31 +1114,31 @@ async fn update_action(
         };
         return Ok(res);
     }
-    let given_us: Option<Vec<(String, Option<String>)>> = match call.params.value("web_conference[user_settings]") {
+    let given_us = match call.params.value("web_conference[user_settings]") {
         None => None,
-        Some(Param::Hash(h)) => {
-            let mut out = Vec::new();
-            for (k, v) in h {
-                match v {
-                    Param::Null => out.push((k.clone(), None)),
-                    Param::Str(_) | Param::Num(_) | Param::Bool(_) => out.push((k.clone(), v.text().map(str::to_string))),
-                    _ => return Err(Fallback("user_settings shape")),
-                }
-            }
-            Some(out)
+        Some(Param::Hash(h)) => Some(
+            h.iter()
+                .map(|(k, v)| (k.clone(), crate::routes::migrations::param_to_ruby_value(v)))
+                .collect::<Vec<_>>(),
+        ),
+        Some(other) => {
+            crate::after_write::note_context(kind.type_name(), ctx_id);
+            return Err(Fallback::no_method_on("symbolize_keys", other));
         }
-        Some(_) => return Err(Fallback("user_settings shape")),
     };
     let new_settings = if conf.kind.as_deref() == Some("BigBlueButtonConference") {
-        merge_bbb_settings_yaml(conf.settings.as_deref(), given_us.as_deref())?
+        super::conf_writes::merge_bbb_settings_yaml(conf.settings.as_deref(), given_us.as_deref())?
     } else {
         conf.settings.clone().unwrap_or_else(|| "--- {}\n".to_string())
     };
     // `member_ids` invitees
     let remove_obs = call.params.get("observers[remove]") == Some("1");
     let invite_all = !call.params.has("user") || call.params.get("user[all]") == Some("1");
-    let raw_member_ids: Vec<i64> = if remove_obs {
-        return Err(Fallback("conference update remove observers"));
+    let member_error = super::conf_writes::member_params_error(&call, kind, false);
+    let raw_member_ids: Vec<i64> = if member_error.is_some() {
+        Vec::new()
+    } else if remove_obs {
+        super::conf_writes::course_non_observers(pool, ctx_id, me).await?
     } else if invite_all {
         match kind {
             CtxKind::Course => gdb::course_user_ids(pool, ctx_id).await?,
@@ -1117,9 +1151,7 @@ async fn update_action(
     } else {
         vec![]
     };
-    if raw_member_ids.len() > 100 {
-        return Err(Fallback("conference update delayed invitees"));
-    }
+    let delayed = super::conf_writes::delayed_invite_options(&call, raw_member_ids.len()).await?;
     let existing_parts = gdb::conference_participants(pool, conf.id).await?;
     let existing_invitees: Vec<i64> = existing_parts
         .iter()
@@ -1127,6 +1159,7 @@ async fn update_action(
         .map(|(u, _)| *u)
         .collect();
     let eligible = match kind {
+        _ if delayed.is_some() => Vec::new(),
         CtxKind::Course => gdb::course_participating_user_ids(pool, ctx_id, &raw_member_ids).await?,
         CtxKind::Group => {
             if let Some(grp) = gdb::find_active_group(pool, ctx_id).await? {
@@ -1156,7 +1189,9 @@ async fn update_action(
                 CtxKind::Course => gdb::course_active_member_ids(pool, ctx_id, &to_invite).await?,
                 CtxKind::Group => gdb::group_active_member_ids(pool, ctx_id, &to_invite).await?,
             };
-            let users: Vec<i64> = to_invite.iter().copied().filter(|u| active.contains(u)).collect();
+            let users: Vec<i64> = to_invite.iter().copied()
+                .filter(|u| active.contains(u) && !existing_parts.iter().any(|(id, _)| id == u))
+                .collect();
             crate::notifications::plan(pool, "Web Conference Invitation", &users, root_account_id).await?
         } else {
             None
@@ -1164,6 +1199,11 @@ async fn update_action(
     } else {
         None
     };
+    let tz = crate::time_parse::request_zone(&call.ctx).await?;
+    let (start_at, end_at) = super::conf_writes::conference_dates(&call, Some(&conf), duration).await?;
+    let event = super::conf_writes::plan_calendar_change(
+        &call, &conf, r.manage_calendar, start_at, end_at,
+    ).await?;
     let user_id = conf.user_id.or(Some(me));
     let mut tx = pool.begin().await?;
     edb::update_conference_row(
@@ -1172,8 +1212,8 @@ async fn update_action(
         &title,
         description.as_deref(),
         duration,
-        conf.start_at,
-        conf.end_at,
+        start_at,
+        end_at,
         &new_settings,
         user_id,
         kind.type_name(),
@@ -1181,6 +1221,20 @@ async fn update_action(
         now,
     )
     .await?;
+    if let Some(error) = member_error {
+        tx.commit().await?;
+        return Ok(super::conf_writes::member_params_failure(kind, ctx_id, error));
+    }
+    if let Some(opts) = &delayed {
+        super::conf_writes::enqueue_invitations(
+            &mut tx,
+            conf.kind.as_deref().expect("supported conference plugin"),
+            conf.id,
+            &raw_member_ids,
+            opts,
+            &call,
+        ).await?;
+    }
     for uid in &to_invite {
         gdb::upsert_conference_participant(&mut tx, conf.id, *uid, "invitee", root_account_id, now).await?;
     }
@@ -1194,7 +1248,13 @@ async fn update_action(
         let base = crate::notifications::base_url(&call.ctx);
         let r_inv = super::conf_writes::render_conference_invitation(&base, &kind.path(ctx_id), &ctx_name, &title);
         let rendered = vec![r_inv; plan.deliveries.len()];
-        canvas_db::notify_store::write(pool, &n, &plan, "WebConference", conf.id, Some(root_account_id), &rendered, now)
+        canvas_db::notify_store::write_in_zone(pool, &n, &plan, "WebConference", conf.id, Some(root_account_id), &rendered, now, &tz.iana, tz.utc_to_local(now))
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+
+    if let Some(change) = event {
+        super::conf_writes::apply_calendar_change(&call, &conf, &title, change)
             .await
             .map_err(Fallback::after_write)?;
     }
@@ -1209,7 +1269,19 @@ async fn update_action(
             .filter(|r| r.get("_state").and_then(|v| v.as_str()) != Some("deleted"))
             .map(strip_state)
             .collect();
-        let body = conference_with_perms_json(&call, kind, ctx_id, &r, &updated, recs_out, finished).await?;
+        // A schedule change can make a previously active conference finished.
+        let finished = updated.started_at.is_some()
+            && !conference_active(&call.ctx, &updated, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        let mut body = conference_with_perms_json(&call, kind, ctx_id, &r, &updated, recs_out, finished)
+            .await
+            .map_err(Fallback::after_write)?;
+        // WebConference#invite_users_from_context has loaded the invitees association
+        // before adding users. The separate user_ids lookup sees the new members.
+        body["invitees_ids"] = json!(existing_invitees);
+        // A newly created event does not replace the cached nil association.
+        body["has_calendar_event"] = json!(i64::from(conf.has_calendar_event && updated.has_calendar_event));
         Ok(call.json(body))
     } else {
         Ok(crate::redirect::found(&format!("{}{}/conferences/{}", call.origin, kind.path(ctx_id), conf.id)))
@@ -1283,58 +1355,4 @@ async fn conference_with_perms_json(
     m.insert("url".into(), json!(format!("{}/conferences/{}", kind.path(ctx_id), c.id)));
     m.insert("join_url".into(), Value::Null);
     Ok(Value::Object(m))
-}
-
-const BBB_FIELDS: &[(&str, bool)] = &[
-    ("record", true),
-    ("scheduled_date", false),
-    ("create_time", false),
-    ("share_webcam", true),
-    ("share_microphone", true),
-    ("send_public_chat", true),
-    ("send_private_chat", true),
-    ("enable_waiting_room", true),
-    ("share_other_webcams", true),
-];
-
-fn merge_bbb_settings_yaml(
-    raw: Option<&str>,
-    given: Option<&[(String, Option<String>)]>,
-) -> Result<String, Fallback> {
-    let mut entries: Vec<(RubyValue, RubyValue)> = match raw.filter(|r| !r.trim().is_empty()) {
-        None => vec![],
-        Some(s) => match crate::api::raised::yaml(s)? {
-            yaml::Value::Hash(e) => e.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
-            yaml::Value::Nil => vec![],
-            _ => return Err(Fallback("web_conference settings shape")),
-        },
-    };
-    for (name, boolean) in BBB_FIELDS {
-        let key = RubyValue::Symbol((*name).to_string());
-        let val = match given {
-            Some(g) => match g.iter().find(|(k, _)| k == name) {
-                Some((_, Some(s))) => RubyValue::Str(s.clone()),
-                Some((_, None)) => RubyValue::Nil,
-                None => RubyValue::Nil,
-            },
-            None => entries.iter().find(|(k, _)| *k == key).map_or(RubyValue::Nil, |(_, v)| v.clone()),
-        };
-        let cast = if *boolean {
-            let text = match &val {
-                RubyValue::Str(s) => s.clone(),
-                RubyValue::Bool(b) => b.to_string(),
-                RubyValue::Int(n) => n.to_string(),
-                RubyValue::Nil => String::new(),
-                _ => "x".into(),
-            };
-            RubyValue::Bool(matches!(text.as_str(), "1" | "on" | "true"))
-        } else {
-            val
-        };
-        match entries.iter_mut().find(|(k, _)| *k == key) {
-            Some(e) => e.1 = cast,
-            None => entries.push((key, cast)),
-        }
-    }
-    Ok(yaml::encode_ruby(&RubyValue::Hash(entries)))
 }

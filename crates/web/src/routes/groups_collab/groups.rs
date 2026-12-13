@@ -1,5 +1,6 @@
 //! `GroupsController` API handlers (`app/controllers/groups_controller.rb`).
 
+use canvas_serializers::user::RosterContext;
 use crate::page::error_pages::ErrorAt;
 use std::collections::{HashMap, HashSet};
 
@@ -15,7 +16,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ActionCat, ContextObj, Outcome, api_prologue, check_context_english, find_account, find_course,
     find_group, generate_uuid, load_context_obj, local_id, paginate_slice, params_array,
-    render_groups_json, render_memberships_json, render_users_with_extras, strip_ext, viewer_id,
+    render_groups_json, render_users_with_extras, strip_ext, viewer_id,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
@@ -113,7 +114,7 @@ async fn context_index(call: Call, kind: ContextKind, lang: Option<String>) -> O
     let mut only_own = call.params.boolean("only_own_groups");
     if !only_own {
         if let ContextObj::Course(c) = &ctx {
-            if super::course_tab_hidden(c, "people")? {
+            if super::course_tab_hidden(c, crate::page::nav::TAB_PEOPLE)? {
                 // Hidden people tab means students see only own groups (admins still see people tab)
                 let is_admin = perm
                     .ask(|p| ctx.grants_any(p, me.map(UserId), &["read_as_admin", "manage_groups_manage", "manage_groups_add", "manage_groups_delete"]))
@@ -232,9 +233,8 @@ async fn self_groups_action(call: Call, lang: Option<String>) -> Outcome {
     if gdb::count_shards(pool).await? > 1 {
         return Err(Fallback("multi-shard self groups"));
     }
-    if call.params.get("page").is_some_and(|p| p.starts_with("bookmark:")) {
-        return Err(Fallback("bookmarked pagination on self groups"));
-    }
+    // ShardedBookmarkedCollection.build returns its sole relation directly.
+    // The ordinary page parser handles even a stale multi-shard bookmark.
     let me = viewer_id(&call).expect("require_user");
     let context_type = call.params.get("context_type");
     let groups = gdb::list_user_current_groups(pool, me, context_type).await?;
@@ -432,39 +432,6 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
     let includes = params_array(&call, "include");
     let excludes = params_array(&call, "exclude");
 
-    // Note: in `groups#users`, `users_json` is called with `@context = @group`.
-    // When `excludes` does NOT exclude `pseudonym`, `user_json` calls `user_json_is_admin?(group, me)`
-    // which checks `group.grants_any_right?(me, :manage_students, :read_sis, :view_user_logins)`.
-    // Our `user_json` takes `course: Option<i64>`. If the viewer has admin/SIS/login rights on the group
-    // and pseudonym isn't excluded, fall back to Rails if `context_type == "Account"` or if group rights differ
-    // from course rights; for `exclude[]=pseudonym` (which 41/48 requests send) or standard course groups
-    // where group rights mirror course rights, it matches!
-    let group_admin_check = perm
-        .ask(|p| {
-            let pg = &p.facts.group_facts.groups[&group.id];
-            let g_admin = ["manage_students", "read_sis", "view_user_logins"]
-                .iter()
-                .any(|r| p.grants(pg, me.map(UserId), r));
-            let c_admin = course_id.is_some_and(|cid| {
-                let c = &p.facts.courses[&CourseId(cid)];
-                ["manage_students", "read_sis", "view_user_logins"]
-                    .iter()
-                    .any(|r| p.grants(c, me.map(UserId), r))
-            });
-            (g_admin, c_admin)
-        })
-        .await?;
-    let exclude_pseudonym = excludes.iter().any(|e| e == "pseudonym");
-    // `user_json_is_admin?(@group)` must agree with the course the serializer checks;
-    // without a course (an account group) the serializer treats the viewer as not an admin
-    let admin_differs = match course_id {
-        Some(_) => group_admin_check.0 != group_admin_check.1,
-        None => group_admin_check.0,
-    };
-    if !exclude_pseudonym && admin_differs {
-        return Err(Fallback("groups#users admin/pseudonym context differs from course"));
-    }
-
     let group_subs = if includes.iter().any(|i| i == "group_submissions") {
         if let (Some(cid), Some(cat_id)) = (course_id, group.group_category_id) {
             let pairs = gdb::category_submission_ids_by_user(pool, cid, cat_id, page_uids).await?;
@@ -495,6 +462,7 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         &call,
         page_uids,
         course_id,
+        Some(RosterContext::Group { id: group.id, account: group.account_id }),
         &includes,
         &excludes,
         group_subs.as_ref(),
@@ -668,24 +636,6 @@ async fn create_action(
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    // `Group#invitees=`: `params[:invitees].each { |key, val| ... if val != "0" }`
-    let invitee_ids: Vec<i64> = match call.params.value("invitees") {
-        None | Some(Param::Null) => Vec::new(),
-        Some(Param::Hash(h)) => h
-            .iter()
-            .filter(|(_, v)| v.text() != Some("0"))
-            .map(|(k, _)| api::paginate::ruby_to_i(k))
-            .collect(),
-        // an array yields `key` = the element and `val` = nil, so every element is invited
-        Some(Param::List(items)) => items
-            .iter()
-            .map(|p| match p {
-                Param::Str(t) | Param::Num(t) => Ok(api::paginate::ruby_to_i(t)),
-                _ => Err(Fallback("group create with invitees")),
-            })
-            .collect::<Result<_, _>>()?,
-        Some(_) => return Err(Fallback("group create with invitees")),
-    };
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
     let now = call.ctx.clock.now_naive();
@@ -839,11 +789,6 @@ async fn create_action(
 
     // write-safety: the communities category is find_or_create; Rails' rerun finds it
     check_context_english(&call, &ctx).await?;
-    if let ContextObj::Course(c) = &ctx {
-        if c.horizon_course {
-            return Err(Fallback("horizon course group validation"));
-        }
-    }
 
     let get_attr = |k: &str| -> Option<&str> {
         if is_api {
@@ -964,6 +909,12 @@ async fn create_action(
         errors.push((field, msg, msg));
     };
 
+    if let Some(c) = ctx.as_course()
+        && c.horizon_course
+        && super::feature_enabled(&call, canvas_db::feature_flags::ContextRef::Account(c.account_id), "horizon_course_setting").await?
+    {
+        add_err("groups", "Groups are not supported");
+    }
     if name_val.trim().is_empty() {
         add_err("name", "Name is required");
     } else if name_val.chars().count() > 255 {
@@ -1007,22 +958,61 @@ async fn create_action(
         other => other,
     };
 
+    crate::after_write::note_context(ctx.kind(), ctx.id());
     // `Group#invitees=`: `context.users.where(id:)`, each joining through
     // `invite_user` after the save
-    let mut invitees: Vec<i64> = Vec::new();
-    if !invitee_ids.is_empty() {
-        let ContextObj::Course(course) = &ctx else {
-            return Err(Fallback("group create with invitees outside a course"));
-        };
-        for uid in &invitee_ids {
-            if gdb::course_user_exists(pool, course.id, *uid).await? {
-                invitees.push(*uid);
+    let mut malformed = None;
+    let mut invitee_ids = Vec::new();
+    match call.params.value("invitees") {
+        None | Some(Param::Null | Param::Bool(false)) => {}
+        Some(Param::Hash(h)) => {
+            invitee_ids.extend(h.iter().filter(|(_, val)| val.text() != Some("0"))
+                .map(|(key, _)| api::paginate::ruby_to_i(key)));
+        }
+        Some(Param::List(items)) => {
+            // Ruby destructures an array entry into |key, val|.
+            for item in items {
+                let key = match item {
+                    Param::List(pair) if pair.get(1).and_then(Param::text) == Some("0") => continue,
+                    Param::List(pair) => pair.first(),
+                    _ => Some(item),
+                };
+                match key {
+                    None | Some(Param::Null) => {}
+                    Some(Param::Str(t) | Param::Num(t)) => invitee_ids.push(api::paginate::ruby_to_i(t)),
+                    Some(p) => {
+                        malformed = Some(("to_i", p));
+                        break;
+                    }
+                }
             }
         }
-        // `update_cached_due_dates`' refusals come before any write
-        if let Some(c) = cat.as_ref().filter(|_| !non_collaborative && !invitees.is_empty()) {
-            let aids = canvas_db::gradebook_rows::group_category_due_date_assignments(pool, course.id, c.id).await?;
-            super::memberships::check_due_date_recompute(pool, course.id, &aids).await?;
+        Some(p) => malformed = Some(("each", p)),
+    }
+    // The group has already saved when Ruby enumerates invitees, but
+    // invite_user runs only after the entire list has been collected.
+    if malformed.is_some() {
+        invitee_ids.clear();
+    }
+    let mut invitees: Vec<i64> = Vec::new();
+    if !invitee_ids.is_empty() {
+        match &ctx {
+            ContextObj::Course(course) => {
+                for uid in &invitee_ids {
+                    if gdb::course_user_exists(pool, course.id, *uid).await? {
+                        invitees.push(*uid);
+                    }
+                }
+                // Check due-date callbacks before inserting the group.
+                if let Some(c) = cat.as_ref().filter(|_| !non_collaborative && !invitees.is_empty()) {
+                    let aids = canvas_db::gradebook_rows::group_category_due_date_assignments(pool, course.id, c.id).await?;
+                    super::memberships::check_due_date_recompute(pool, course.id, &aids).await?;
+                }
+            }
+            ContextObj::Account(account) => {
+                let users = gdb::account_users_in_order(pool, account.id, &invitee_ids).await?;
+                invitees.extend(invitee_ids.into_iter().filter(|uid| users.contains(uid)));
+            }
         }
     }
 
@@ -1079,6 +1069,9 @@ async fn create_action(
     let added_invitees = !invitees.is_empty();
     gdb::touch_context(&mut tx, ctx.kind(), ctx.id(), now).await?;
     tx.commit().await?;
+    if let Some((method, param)) = malformed {
+        return Err(Fallback::after_write(crate::after_write::RubyError::no_method_on(method, param)));
+    }
     for uid in invitees {
         // a membership failing section homogeneity stays unsaved
         let _ = super::memberships::add_user(&call, &group, uid, Some("invited"), true)
@@ -1140,10 +1133,14 @@ pub async fn web_update(
     let json_fmt = req_wants_json(&req);
     let xhr = req_is_xhr(&req);
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| {
+    let mut response = api::serve_json(app, req, move |call| {
         update_action(call, group_id, lang, None, Some((json_fmt, xhr)))
     })
-    .await
+    .await;
+    if !xhr && response.status() == StatusCode::INTERNAL_SERVER_ERROR {
+        response.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/html; charset=utf-8"));
+    }
+    response
 }
 
 pub async fn web_course_update(
@@ -1218,9 +1215,6 @@ async fn update_action(
         });
     }
     let is_web = web_mode.is_some();
-    if is_web && call.params.get("group[group_category_id]").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("web group update with group_category_id"));
-    }
     let group = match find_group(&call, &raw_id).await? {
         Ok(g) => g,
         Err(res) => {
@@ -1231,6 +1225,11 @@ async fn update_action(
             return Ok(res);
         }
     };
+    if let Some((kind, id)) = error_ctx
+        && (group.context_type != kind || group.context_id != id)
+    {
+        return Err(Fallback::not_found_at(ErrorAt { ctx: error_ctx, ..ErrorAt::default() }));
+    }
     if is_web && !call.params.has("group") {
         let at = ErrorAt {
             ctx: error_ctx,
@@ -1270,6 +1269,23 @@ async fn update_action(
     let me = viewer_id(&call).expect("require_user");
     let now = call.ctx.clock.now_naive();
 
+    // The web form resolves the new category on @context before authorization.
+    let category = if is_web && let Some(raw) = pget("group_category_id") {
+        let (kind, id) = error_ctx.ok_or_else(|| Fallback::nil_method("group_categories"))?;
+        let category = match api::find::where_id(raw) {
+            Some(cid) => gdb::find_active_group_category(pool, cid).await?,
+            None => None,
+        };
+        let Some(cat) = category.filter(|c| {
+            !c.non_collaborative && c.context_type.as_deref() == Some(kind) && c.context_id == Some(id)
+        }) else {
+            let response = call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({})));
+            return Ok(crate::routes::auth::login_redirect::cache_buster(web_mode.is_some_and(|(_, xhr)| xhr), response));
+        };
+        Some(cat)
+    } else {
+        None
+    };
     let scope = GroupScope {
         users: vec![UserId(me)],
         groups: vec![group.id],
@@ -1358,10 +1374,11 @@ async fn update_action(
     let stuck: Vec<&str> = group.stuck_sis_fields.as_deref().unwrap_or("").split(',').filter(|f| !f.is_empty()).collect();
     let drop_stuck = call.params.has("override_sis_stickiness")
         && !crate::routes::submissions::value_to_boolean(call.params.get("override_sis_stickiness"));
-    if drop_stuck && stuck.iter().any(|f| *f != "name") {
-        return Err(Fallback("group update with a non-name stuck sis field"));
-    }
-    let name_update = pget("name").filter(|_| !(drop_stuck && stuck.contains(&"name")));
+    let settable = |key: &str| !drop_stuck || !stuck.contains(&key);
+    let category = category.filter(|_| settable("group_category"));
+    let leader_update = leader_update.filter(|_| settable("leader"));
+    let avatar_update = avatar_update.filter(|_| settable("avatar_attachment"));
+    let name_update = pget("name").filter(|_| settable("name"));
     if let Some(n) = name_update {
         if n.trim().is_empty() {
             return Ok(super::validation_error(&call, "name", "Name is required", "Name is required"));
@@ -1376,17 +1393,17 @@ async fn update_action(
         }
     }
 
-    let description_update = if phas("description") {
+    let description_update = if phas("description") && settable("description") {
         Some(pget("description"))
     } else {
         None
     };
-    let join_level_update = if phas("join_level") {
+    let join_level_update = if phas("join_level") && settable("join_level") {
         Some(pget("join_level"))
     } else {
         None
     };
-    let is_public_update = if phas("is_public") {
+    let is_public_update = if phas("is_public") && settable("is_public") {
         let want = pbool("is_public");
         if group.is_public == Some(true) && !want {
             // `validates_allowed_transitions :is_public, false => true`
@@ -1419,7 +1436,7 @@ async fn update_action(
         ));
     }
 
-    let max_membership_update = if phas("max_membership") {
+    let max_membership_update = if phas("max_membership") && settable("max_membership") {
         match pget("max_membership") {
             None | Some("") => Some(None),
             Some(s) => {
@@ -1439,7 +1456,7 @@ async fn update_action(
         None
     };
 
-    let storage_quota_update = if can_quota && phas("storage_quota_mb") {
+    let storage_quota_update = if can_quota && phas("storage_quota_mb") && settable("storage_quota_mb") {
         match pget("storage_quota_mb") {
             None | Some("") => Some(None),
             Some(s) => Some(Some(api::paginate::ruby_to_i(s) * DECIMAL_MEGABYTE)),
@@ -1457,7 +1474,7 @@ async fn update_action(
             fields.join(",")
         });
     let members = match pval("members") {
-        None => None,
+        None | Some(Param::Bool(false) | Param::Null) => None,
         Some(p) => {
             let ids = member_ids(&call, &group, p).await?;
             // `update_cached_due_dates`' refusals come before any write
@@ -1465,9 +1482,6 @@ async fn update_action(
             Some(ids)
         }
     };
-    if web_mode.is_some_and(|(j, _)| !j) && call.params.get("return_to").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("web group update with return_to"));
-    }
 
     let mut tx = pool.begin().await?;
     let updated = gdb::update_group(
@@ -1482,7 +1496,7 @@ async fn update_action(
             storage_quota: storage_quota_update,
             avatar_attachment_id: avatar_update,
             leader_id: leader_update,
-            group_category_id: None,
+            group_category_id: category.map(|c| c.id),
             sis_source_id: sis_update,
             stuck_sis_fields: stuck_update.as_deref().map(Some),
             now,
@@ -1505,7 +1519,9 @@ async fn update_action(
 
     if let Some((json_fmt, xhr)) = web_mode {
         if !json_fmt {
-            let loc = format!("{}/groups/{}", call.origin, updated.id);
+            let loc = call.params.get("return_to")
+                .and_then(|url| crate::routes::auth::session_cookie::clean_return_to(url, &call.origin))
+                .unwrap_or_else(|| format!("{}/groups/{}", call.origin, updated.id));
             return Ok(crate::routes::auth::login_redirect::no_cache(
                 crate::redirect::found(&loc),
             ));
@@ -2063,16 +2079,6 @@ async fn invite_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(unauthorized(&call));
     }
 
-    // Pre-check group validation before `UserList#users` saves a new user;
-    // `memberships::add_user` plans and writes GroupMembership notifications.
-    let cat = match group.group_category_id {
-        Some(cid) => gdb::find_active_group_category(pool, cid).await?,
-        None => None,
-    };
-    let limited = group.max_membership.is_some() || cat.as_ref().is_some_and(|c| c.group_limit.is_some());
-    if group.non_collaborative || limited || cat.as_ref().is_some_and(|c| c.self_signup.as_deref() == Some("restricted")) {
-        return Err(Fallback("group invite membership validation"));
-    }
     // `update_cached_due_dates`' refusals come before any write
     super::memberships::due_date_assignments(pool, &group).await?;
     let root_id = group.root_account_id;
@@ -2082,8 +2088,8 @@ async fn invite_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     for a in &list.addresses {
         match a.user_id {
             Some(uid) => existing.push(uid),
-            None if a.kind == "email" => new_users.push((a, crate::routes::accounts::admins::user_list_user_names(a)?)),
-            None => return Err(Fallback("group invite non-email new user")),
+            // UserList#users builds an email channel for every unresolved address.
+            None => new_users.push((a, crate::routes::accounts::admins::user_list_user_names(a)?)),
         }
     }
     // `User.where(id: ...)`: Postgres' order
@@ -2114,12 +2120,14 @@ async fn invite_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
             .await
             .map_err(|f| if wrote { crate::api::Fallback::after_write(f) } else { f })?;
         wrote = true;
-        match added {
-            Ok((m, _)) => memberships.push(m),
-            Err(_) => return Err(crate::api::Fallback::AFTER_WRITE),
-        }
+        memberships.push(added.map(|(m, _)| m).map_err(|_| uid));
     }
-    let rendered = render_memberships_json(&call, &group, &memberships, &[], false).await?;
+    let rendered = super::render_membership_results(&call, &group, &memberships, |view, result| {
+        match result {
+            Ok(m) => canvas_serializers::group::group_membership_json(view, &group, m, &[], false),
+            Err(uid) => canvas_serializers::group::unsaved_invitation_json(view, &group, *uid),
+        }
+    }).await.map_err(Fallback::after_write)?;
     Ok(call.json(Value::Array(rendered.into_iter().map(Value::Object).collect())))
 }
 
@@ -2331,12 +2339,14 @@ async fn member_ids(call: &Call, group: &gdb::GroupRow, raw: &Param) -> Result<V
             .iter()
             .map(|p| match p {
                 Param::Str(t) | Param::Num(t) => Ok(t.clone()),
-                _ => Err(Fallback("group update members param shape")),
+                Param::Null => Ok(String::new()),
+                other => Err(Fallback::no_method_on("to_i", other)),
             })
             .collect::<Result<_, _>>()?,
         Param::Str(t) => t.split(',').map(str::to_string).collect(),
-        Param::Num(t) => vec![t.clone()],
-        _ => return Err(Fallback("group update members param shape")),
+        Param::Hash(h) if h.is_empty() => vec![],
+        Param::Hash(_) => return Err(Fallback::no_method_on("to_i", &Param::List(vec![]))),
+        other => return Err(Fallback::no_method_on("map", other)),
     };
     let mut ids: Vec<i64> = Vec::new();
     for t in &texts {
@@ -2345,10 +2355,12 @@ async fn member_ids(call: &Call, group: &gdb::GroupRow, raw: &Param) -> Result<V
             ids.push(id);
         }
     }
-    if group.context_type != "Course" {
-        return Err(Fallback("group update members in an account group"));
+    let pool = call.ctx.app.db.default_pool();
+    if group.context_type == "Account" {
+        Ok(gdb::account_users_in_order(pool, group.context_id, &ids).await?)
+    } else {
+        Ok(gdb::course_users_in_order(pool, group.context_id, &ids).await?)
     }
-    Ok(gdb::course_users_in_order(call.ctx.app.db.default_pool(), group.context_id, &ids).await?)
 }
 
 /// `Group#set_users`: destroys the memberships of everyone not listed, then

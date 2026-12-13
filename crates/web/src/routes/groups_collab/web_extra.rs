@@ -43,7 +43,7 @@ fn finish_web(res: Response, xhr: bool) -> Response {
     if xhr { res } else { no_cache(res) }
 }
 
-async fn group_member_json_list(
+pub(super) async fn group_member_json_list(
     pool: &canvas_db::PgPool,
     course_id: Option<i64>,
     users: &[(i64, Option<String>, Option<String>)],
@@ -264,9 +264,6 @@ async fn unassigned_members_action(
                 ));
             }
             let no_html = call.params.get("no_html").is_some();
-            if total_pages > 1 && !no_html {
-                return Err(Fallback("unassigned_members multi-page will_paginate html"));
-            }
             let mut body = json!({
                 "pages": total_pages,
                 "current_page": page_num,
@@ -313,9 +310,6 @@ async fn unassigned_members_action(
             }
             let total_pages = total.div_ceil(per_page).max(1);
             let no_html = call.params.get("no_html").is_some();
-            if total_pages > 1 && !no_html {
-                return Err(Fallback("unassigned_members multi-page will_paginate html"));
-            }
             let start = (page_num - 1).saturating_mul(per_page);
             let slice = if start < total {
                 &all_users[start..(start + per_page).min(total)]
@@ -341,7 +335,20 @@ async fn unassigned_members_action(
             body.insert("total_entries".into(), json!(total));
             body.insert("users".into(), Value::Array(users_json));
             if !no_html {
-                body.insert("pagination_html".into(), json!("\n"));
+                use crate::page::will_paginate::{Options, href, render_with};
+                let path = format!("/courses/{}/group_unassigned_members", c.id);
+                let html = render_with(page_num as i64, total_pages as i64,
+                    |page| href(&path, &call.params, &[
+                        ("context_id", c.id.to_string()), ("context_type", "Course".into()),
+                    ], page),
+                    Options {
+                        inner_window: 3,
+                        class: "unassigned_members_pagination",
+                        previous: "«",
+                        next: "»",
+                        style: None,
+                    });
+                body.insert("pagination_html".into(), json!(format!("\n{html}")));
             }
             Ok(finish_web(call.json(Value::Object(body)), xhr))
         }
@@ -488,8 +495,11 @@ pub async fn root_new_html(State(app): State<AppState>, req: Request) -> Respons
         if let Some(aid) = req.params.get("account_id").map(str::to_string) {
             return account_new_page(req, aid, headers).await;
         }
-        if ["group_id", "user_id", "course_section_id", "assessment_question_id"].iter().any(|k| req.params.has(k)) {
-            return Err(Fallback("groups#new with a group, user or section context param"));
+        if let Some(at) = super::before::other_context(&req.ctx, &req.params).await? {
+            if let Some(("CourseSection", _)) = at.ctx {
+                return Err(Fallback("groups#new with a section context"));
+            }
+            return Err(Fallback::unauthorized_at(at));
         }
         Err(Fallback::nil_method("grants_any_right?"))
     })

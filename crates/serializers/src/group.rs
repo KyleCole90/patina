@@ -285,6 +285,7 @@ impl GroupRows {
         );
         Need {
             course: context_course,
+            account_json: self.groups.values().filter(|g| g.context_type == "Account").map(|g| g.account_id).collect(),
             users,
             ..Need::default()
         }
@@ -448,13 +449,13 @@ pub fn group_json(view: &View<'_>, gr: &GroupRows, group_id: i64, opts: &GroupJs
         let mut arr = Vec::new();
         if let Some(uids) = uids {
             for &uid in uids {
-                let mut ujson = view.user_json(&UserArgs {
+                let mut ujson = view.user_json_for_roster(&UserArgs {
                     user: uid,
                     includes: &[],
                     course: opts.context_course,
                     enrollments: None,
                     excludes: &[],
-                })?;
+                }, (g.context_type == "Account").then_some(crate::user::RosterContext::Account(g.account_id)))?;
                 if opts.include_inactive_users {
                     if let Some(set) = active_set {
                         ujson.insert("active".into(), set.contains(&uid).into());
@@ -672,14 +673,30 @@ pub fn group_membership_json(
     includes: &[String],
     just_created: bool,
 ) -> Json {
+    membership_json(view, group, m.user_id, Some(m), includes, just_created)
+}
+
+/// Group#invite_user returns the unsaved member when validation fails,
+/// before the auto_join callback can change its workflow state.
+pub fn unsaved_invitation_json(view: &View<'_>, group: &GroupRow, user_id: i64) -> Json {
+    membership_json(view, group, user_id, None, &[], false)
+}
+
+fn membership_json(
+    view: &View<'_>,
+    group: &GroupRow,
+    user_id: i64,
+    m: Option<&GroupMembershipRow>,
+    includes: &[String],
+    just_created: bool,
+) -> Json {
     let mut hash = Map::new();
-    // API_GROUP_MEMBERSHIP_JSON_OPTS[:only]: id group_id user_id workflow_state moderator created_at
-    hash.insert("id".into(), m.id.into());
-    hash.insert("group_id".into(), m.group_id.into());
-    hash.insert("user_id".into(), m.user_id.into());
-    hash.insert("workflow_state".into(), m.workflow_state.clone().into());
-    hash.insert("moderator".into(), opt(m.moderator));
-    hash.insert("created_at".into(), time(Some(m.created_at)));
+    hash.insert("id".into(), opt(m.map(|m| m.id)));
+    hash.insert("group_id".into(), m.map_or(group.id, |m| m.group_id).into());
+    hash.insert("user_id".into(), user_id.into());
+    hash.insert("workflow_state".into(), m.map_or("invited", |m| &m.workflow_state).into());
+    hash.insert("moderator".into(), opt(m.map_or(Some(false), |m| m.moderator)));
+    hash.insert("created_at".into(), time(m.map(|m| m.created_at)));
 
     if has(includes, "just_created") {
         hash.insert("just_created".into(), just_created.into());
@@ -691,7 +708,7 @@ pub fn group_membership_json(
         hash.insert("sis_group_id".into(), opt(group.sis_source_id.clone()));
     }
     if manage_sis {
-        hash.insert("sis_import_id".into(), opt(m.sis_batch_id));
+        hash.insert("sis_import_id".into(), opt(m.and_then(|m| m.sis_batch_id)));
     }
     Ok(hash)
 }

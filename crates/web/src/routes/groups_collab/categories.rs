@@ -1,5 +1,6 @@
 //! `GroupCategoriesController` handlers (`app/controllers/group_categories_controller.rb`).
 
+use canvas_serializers::user::RosterContext;
 use crate::page::error_pages::ErrorAt;
 use std::collections::{HashMap, HashSet};
 
@@ -359,11 +360,6 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
     let includes = params_array(&call, "include");
     let excludes = params_array(&call, "exclude");
 
-    // If account context and pseudonym not excluded, fall back (user_json expects course context for admin check)
-    if matches!(ctx, ContextObj::Account(_)) && !excludes.iter().any(|e| e == "pseudonym") {
-        return Err(Fallback("group_categories#users account context with pseudonym"));
-    }
-
     let group_subs = if includes.iter().any(|i| i == "group_submissions") {
         if let ContextObj::Course(c) = &ctx {
             let pairs = gdb::category_submission_ids_by_user(pool, c.id, cat.id, page_uids).await?;
@@ -383,6 +379,7 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         &call,
         page_uids,
         ctx.as_course().map(|c| c.id),
+        matches!(ctx, ContextObj::Account(_)).then(|| RosterContext::Account(ctx.id())),
         &includes,
         &excludes,
         group_subs.as_ref(),
@@ -439,8 +436,11 @@ pub async fn web_index(State(app): State<AppState>, req: Request) -> Response {
                 Ok(a) => ContextObj::Account(a),
                 Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
             }
-        } else if ["group_id", "user_id", "course_section_id", "assessment_question_id"].iter().any(|k| call.params.has(k)) {
-            return Err(Fallback("group_categories web index in a group, user or section context"));
+        } else if let Some(at) = super::before::other_context(&call.ctx, &call.params).await? {
+            if !json_fmt {
+                return Err(Fallback::unknown_format_at(at));
+            }
+            return Ok(finish_web_resp(unauthorized(&call), xhr));
         } else {
             return Err(Fallback::not_found_at(ErrorAt::default()));
         };
@@ -592,12 +592,16 @@ pub async fn web_root_create(State(app): State<AppState>, req: Request) -> Respo
             create_action(call, ContextInput::Account(aid), lang, Some((json_fmt, xhr))).await
         } else if call.ctx.login.is_none() && !json_fmt && !xhr {
             Err(Fallback::LOGIN_REQUIRED)
-        } else if ["group_id", "user_id", "course_section_id", "assessment_question_id"].iter().any(|k| call.params.has(k)) {
-            Err(Fallback("POST /group_categories in a group, user or section context"))
         } else {
             // `require_context`: "Context is required, but none found"
             if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
                 return Ok(res);
+            }
+            if let Some(at) = super::before::other_context(&call.ctx, &call.params).await? {
+                if !json_fmt && !xhr {
+                    return Err(Fallback::unauthorized_at(at));
+                }
+                return Ok(finish_web_resp(unauthorized(&call), xhr));
             }
             Err(Fallback::not_found_at(ErrorAt::default()))
         }
@@ -616,10 +620,11 @@ struct ParsedCatParams {
     create_group_count: Option<i64>,
     /// `assign_unassigned_members` runs after `create_groups` (synchronously).
     assign_unassigned: bool,
-    needs_fallback: Option<&'static str>,
+    create_member_count: Option<i64>,
+    by_section: bool,
 }
 
-fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool, is_web: bool) -> Result<ParsedCatParams, Fallback> {
+async fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool, is_web: bool) -> Result<ParsedCatParams, Fallback> {
     let p = &call.params;
     let pget = |k: &str| -> Option<&str> {
         if is_web {
@@ -733,12 +738,9 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool, is_web
         && split_enabled
         && (create_group_count.is_some() || create_member_count.is_some());
 
-    let needs_fallback = if create_member_count.is_some() {
-        Some("group_category create_group_member_count")
-    } else if create_group_count.is_some_and(|c| c > 200) {
-        Some("group_category create_group_count over max_groups_in_new_category")
-    } else if pbool("group_by_section") {
-        Some("group_category group_by_section")
+    let create_group_count = if let Some(count) = create_group_count {
+        let setting = gdb::setting_get(call.ctx.app.db.default_pool(), "max_groups_in_new_category").await?;
+        Some(count.min(setting.as_deref().map(api::paginate::ruby_to_i).unwrap_or(200)))
     } else {
         None
     };
@@ -752,13 +754,36 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool, is_web
         non_collaborative,
         create_group_count,
         assign_unassigned,
-        needs_fallback,
+        create_member_count,
+        by_section: is_course && pbool("group_by_section"),
     })
 }
 
-/// Side effects of `assign_unassigned_members` the port doesn't model:
-/// auto leaders, the membership notification, a due-date recompute for the
-/// category's assignments and completing a running progress.
+impl ParsedCatParams {
+    // GroupCategory#auto_create_groups computes a member-based count after
+    // validation. Unlike the explicitly requested count this has no cap.
+    async fn group_count(
+        &self,
+        pool: &canvas_db::PgPool,
+        course_id: i64,
+        category: Option<&GroupCategoryRow>,
+    ) -> Result<Option<i64>, Fallback> {
+        let Some(size) = self.create_member_count else {
+            return Ok(self.create_group_count);
+        };
+        let count = if self.by_section {
+            gdb::groups_needed_by_section(pool, course_id, size).await?
+        } else {
+            let exclude = category.filter(|c| !matches!(c.role.as_deref(), Some("student_organized" | "communities")));
+            let n = gdb::course_students_not_in_category_groups(pool, course_id, exclude.map(|c| c.id)).await?;
+            n / size + i64::from(n % size != 0)
+        };
+        Ok(Some(count))
+    }
+}
+
+/// Assignments need a due-date recompute. A running progress must
+/// be completed or failed with the section validation errors.
 async fn require_distributable(
     call: &Call,
     parsed: &ParsedCatParams,
@@ -769,12 +794,6 @@ async fn require_distributable(
         return Ok(());
     }
     let pool = call.ctx.app.db.default_pool();
-    if parsed.auto_leader.is_some() || existing.is_some_and(|c| c.auto_leader.is_some()) {
-        return Err(Fallback("assign_unassigned_members auto leader"));
-    }
-    if gdb::notification_exists(pool, "New Context Group Membership").await? {
-        return Err(Fallback("assign_unassigned_members notification"));
-    }
     if let Some(cat) = existing {
         if gdb::category_has_course_assignments(pool, "Course", ctx.id(), cat.id).await?
             || gdb::category_active_groups_and_progress(pool, cat.id).await?.1
@@ -788,39 +807,142 @@ async fn require_distributable(
 /// `distribute_members_among_groups(unassigned_users, groups.active)`, after
 /// `require_distributable`. Members are shuffled (rule 3: only counts, sizes
 /// and each member placed once are comparable with Rails).
+/// `GroupBySectionCalculator#determine_group_distribution`. Preserve the
+/// first enrollment order, including the first section of multi-section users.
+fn section_allocation(students: &[(i64, i64)], group_count: usize) -> Vec<Vec<i64>> {
+    let mut seen = HashSet::new();
+    let mut sections: Vec<(i64, Vec<i64>)> = Vec::new();
+    let mut indices = HashMap::new();
+    for &(uid, sid) in students {
+        if seen.insert(uid) {
+            let index = *indices.entry(sid).or_insert_with(|| {
+                sections.push((sid, Vec::new()));
+                sections.len() - 1
+            });
+            sections[index].1.push(uid);
+        }
+    }
+    if sections.is_empty() || sections.len() > group_count {
+        return vec![];
+    }
+    let goal = ((seen.len() + group_count / 2) / group_count).max(1);
+    let mut counts: Vec<usize> = sections.iter().map(|(_, ids)| (ids.len() / goal).max(1)).collect();
+    let mut extra = vec![0; counts.len()];
+    let mut total: usize = counts.iter().sum();
+    while total > group_count {
+        let i = (0..counts.len()).filter(|&i| counts[i] > 1)
+            .max_by_key(|&i| (counts[i], std::cmp::Reverse(sections[i].1.len()), std::cmp::Reverse(i)))
+            .expect("more groups than sections");
+        counts[i] -= 1;
+        total -= 1;
+    }
+    while total < group_count {
+        let i = (0..counts.len()).max_by(|&i, &j| {
+            extra[j].cmp(&extra[i])
+                .then_with(|| (sections[i].1.len() * (counts[j] + 1)).cmp(&(sections[j].1.len() * (counts[i] + 1))))
+                .then_with(|| sections[i].0.cmp(&sections[j].0))
+        }).expect("nonempty sections");
+        counts[i] += 1;
+        extra[i] += 1;
+        total += 1;
+    }
+    let mut result = Vec::with_capacity(group_count);
+    for ((_, mut users), n) in sections.into_iter().zip(counts) {
+        shuffle(&mut users);
+        let len = users.len();
+        for i in 0..n {
+            let take = len / n + usize::from(i < len % n);
+            result.push(users.split_off(users.len() - take));
+        }
+    }
+    result
+}
+
+fn shuffle(members: &mut [i64]) {
+    for i in (1..members.len()).rev() {
+        members.swap(i, (random_u64() % (i as u64 + 1)) as usize);
+    }
+}
+
 async fn distribute_unassigned(
     tx: &mut canvas_db::PgConnection,
     ctx: &ContextObj,
     cat_id: i64,
     allows_multiple: bool,
-    clock: &crate::ctx::Clock,
-) -> Result<(), Fallback> {
+    by_section: bool,
+    call: &Call,
+    auto_leader: Option<&str>,
+    serial: bool,
+) -> Result<Vec<(i64, Vec<i64>)>, Fallback> {
+    use canvas_jobs::ruby;
+    let clock = &call.ctx.clock;
     let groups = gdb::category_active_groups_with_sizes(tx, cat_id).await?;
-    let scope: Vec<i64> = if allows_multiple { Vec::new() } else { groups.iter().map(|g| g.0).collect() };
-    let mut members = gdb::course_users_not_in_groups(tx, ctx.id(), &scope).await?;
-    if groups.is_empty() || members.is_empty() {
-        return Ok(());
-    }
-    let allocation = water_allocation(members.len() as i64, &groups);
-    for i in (1..members.len()).rev() {
-        members.swap(i, (random_u64() % (i as u64 + 1)) as usize);
-    }
-    for (gid, _, _) in &groups {
-        let n = allocation[gid] as usize;
-        if n == 0 {
-            continue;
+    let mut assigned = Vec::new();
+    if by_section {
+        // Rails records errors on the category and still runs finish_group_member_assignment.
+        if !groups.iter().any(|g| g.1.is_some() || g.2 > 0) {
+            let students = gdb::students_by_section(tx, ctx.id()).await?;
+            let n = students.iter().map(|s| s.1).collect::<HashSet<_>>().len();
+            if groups.len() >= n {
+                let allocation = section_allocation(&students, groups.len());
+                for (g, members) in groups.iter().rev().zip(allocation) {
+                    assigned.push((g.0, members));
+                }
+            }
         }
-        let take = members.split_off(members.len().saturating_sub(n));
-        // `bulk_insert_group_memberships`: one `Time.zone.now` per group
-        let now = clock.now_naive();
-        for uid in take {
-            let uuid = generate_uuid();
-            gdb::insert_group_membership(tx, *gid, uid, "accepted", false, ctx.root_account_id(), &uuid, now).await?;
+    } else {
+        let scope: Vec<_> = if allows_multiple { vec![] } else { groups.iter().map(|g| g.0).collect() };
+        let mut members = gdb::course_users_not_in_groups(tx, ctx.id(), &scope).await?;
+        if groups.is_empty() || members.is_empty() {
+            return Ok(assigned);
+        }
+        let allocation = water_allocation(members.len() as i64, &groups);
+        shuffle(&mut members);
+        for (gid, _, _) in &groups {
+            let count = allocation[gid] as usize;
+            if count > 0 {
+                assigned.push((*gid, members.split_off(members.len() - count)));
+            }
         }
     }
-    // `finish_group_member_assignment` (no auto leader or assignments here)
+    let pool = call.ctx.app.db.default_pool();
+    let now = clock.now_naive();
+    let available = crate::notifications_w21::group_context_available(pool, ctx.kind(), ctx.id(), now).await?;
+    let notification = canvas_db::notify_store::notification_by_name(pool, "New Context Group Membership").await?;
+    let shard = ruby::shard_id_from_default(canvas_db::default_shard_id(pool).await?);
+    let mut jobs = Vec::new();
+    for (gid, members) in &mut assigned {
+        let mut inserted = Vec::with_capacity(members.len());
+        for &uid in members.iter() {
+            let m = gdb::insert_group_membership(tx, *gid, uid, "accepted", false, ctx.root_account_id(), &generate_uuid(), now).await?;
+            inserted.push((uid, m.id));
+        }
+        members.sort_unstable();
+        if available {
+            inserted.sort_unstable();
+            for (uid, id) in inserted {
+                jobs.push(ruby::group_membership_notification(
+                    id, uid, ctx.id(), ctx.root_account_id(), notification.as_ref().map(|n| n.id), shard,
+                ));
+            }
+        }
+    }
+    // Inside the category save Rails flushes each delayed job after commit.
+    // The standalone action instead enters Delayed::Batch.serial_batch.
+    if serial {
+        ruby::enqueue_serial_batch(tx, jobs, None, now, shard).await.map_err(Fallback::after_write)?;
+    } else {
+        for job in jobs {
+            ruby::enqueue(tx, &job.job, &job.opts, now).await.map_err(Fallback::after_write)?;
+        }
+    }
+    if auto_leader.is_some() {
+        for &(gid, _, _) in &groups {
+            gdb::sync_group_leadership(tx, gid, auto_leader, super::random_u64(), now).await?;
+        }
+    }
     gdb::touch_category_groups(tx, cat_id, clock.now_naive()).await?;
-    Ok(())
+    Ok(assigned)
 }
 
 /// `reserve_space_for_members_in_groups`: fill the emptiest groups level by
@@ -875,8 +997,7 @@ async fn create_groups(
     count: i64,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let base = super::inflect::singularize(category_name)
-        .ok_or(Fallback("group_category create_group_count non-ASCII singularize"))?;
+    let base = super::inflect::singularize(category_name);
     for idx in 0..count {
         let name = format!("{base} {}", idx + 1);
         let uuid = generate_uuid();
@@ -1017,13 +1138,7 @@ async fn create_action(
         ContextObj::Course(c) => feature_enabled(&call, ContextRef::Account(c.account_id), "self_signup_deadline").await?,
         ContextObj::Account(_) => false,
     };
-    let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled, web_mode.is_some())?;
-    if let Some(why) = parsed.needs_fallback {
-        return Err(Fallback(why));
-    }
-    if web_mode.is_some() && parsed.create_group_count.is_some() {
-        return Err(Fallback("web group_category create with create_group_count"));
-    }
+    let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled, web_mode.is_some()).await?;
     require_distributable(&call, &parsed, &ctx, None).await?;
 
     // Validations of `app/models/group_category.rb`, in its order
@@ -1060,6 +1175,7 @@ async fn create_action(
     };
 
     let now = call.ctx.clock.now_naive();
+    let group_count = parsed.group_count(pool, ctx.id(), None).await?;
     let mut tx = pool.begin().await?;
     let cat = gdb::insert_group_category(
         &mut tx,
@@ -1079,10 +1195,10 @@ async fn create_action(
         },
     )
     .await?;
-    if let Some(count) = parsed.create_group_count {
+    if let Some(count) = group_count {
         create_groups(&mut tx, &ctx, cat.id, name, parsed.group_limit, count, now).await?;
         if parsed.assign_unassigned {
-            distribute_unassigned(&mut tx, &ctx, cat.id, false, &call.ctx.clock).await?;
+            distribute_unassigned(&mut tx, &ctx, cat.id, false, parsed.by_section, &call, cat.auto_leader.as_deref(), false).await?;
         }
     }
     tx.commit().await?;
@@ -1097,7 +1213,40 @@ async fn create_action(
     }
 
     if let Some((_json_fmt, xhr)) = web_mode {
-        let body = json!([{ "group_category": category_attributes_json(&cat) }, []]);
+        let mut groups = Vec::new();
+        if group_count.is_some() {
+            let mut rows = gdb::list_category_groups(pool, cat.id).await.map_err(Fallback::after_write)?;
+            rows.sort_by_key(|g| g.id);
+            for group in rows {
+                let mut value = group_as_json(&group, cat.name.as_deref());
+                let users = if parsed.assign_unassigned {
+                    let ids = gdb::group_user_ids(pool, group.id).await.map_err(Fallback::after_write)?;
+                    let rows = canvas_db::speedgrader_rows::full_users_by_ids(pool, &ids)
+                        .await.map_err(Fallback::after_write)?;
+                    rows.into_iter()
+                        .map(|mut user| {
+                            // User#short_name falls back to name. Never send OTP
+                            // material to the browser with the legacy user record.
+                            user.short_name = user.short_name.or_else(|| user.name.clone());
+                            user.otp_secret_key_enc = None;
+                            user.otp_secret_key_salt = None;
+                            crate::routes::submissions::previews::full_user_json(&user)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if let Some(group) = value["group"].as_object_mut() {
+                    let category = group.shift_remove("group_category");
+                    group.insert("users".into(), Value::Array(users));
+                    if let Some(name) = category {
+                        group.insert("group_category".into(), name);
+                    }
+                }
+                groups.push(value);
+            }
+        }
+        let body = json!([{ "group_category": category_attributes_json(&cat) }, groups]);
         return Ok(finish_web_resp(call.json(body), xhr));
     }
     let mut includes = vec![
@@ -1115,7 +1264,13 @@ pub async fn update(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| update_action(call, cat_id, lang, None)).await
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    api::serve_json(app, req, move |call| update_action(call, cat_id, lang, None, Some(facts))).await
 }
 
 pub async fn web_update(
@@ -1127,7 +1282,7 @@ pub async fn web_update(
     let xhr = req_is_xhr(&req);
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        update_action(call, cat_id, lang, Some((json_fmt, xhr)))
+        update_action(call, cat_id, lang, Some((json_fmt, xhr)), None)
     })
     .await
 }
@@ -1141,7 +1296,7 @@ pub async fn web_ctx_update(
     let xhr = req_is_xhr(&req);
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        update_action(call, cat_id, lang, Some((json_fmt, xhr)))
+        update_action(call, cat_id, lang, Some((json_fmt, xhr)), None)
     })
     .await
 }
@@ -1151,6 +1306,7 @@ async fn update_action(
     raw_id: String,
     lang: Option<String>,
     web_mode: Option<(bool, bool)>,
+    facts: Option<crate::rescue::RequestFacts>,
 ) -> Outcome {
     if let Some((json_fmt, xhr)) = web_mode
         && call.ctx.login.is_none()
@@ -1163,17 +1319,11 @@ async fn update_action(
         return Ok(res);
     }
     // `params[:sis_group_category_id]` is saved after the response renders (API only)
-    let sis_update = if web_mode.is_some() {
-        None
-    } else {
-        match call.params.value("sis_group_category_id") {
-            None => None,
-            Some(p) => match p.text() {
-                Some(t) if !t.is_empty() => Some(t.to_string()),
-                _ => return Err(Fallback("group_category update with sis_group_category_id")),
-            },
-        }
-    };
+    let sis_update = facts.as_ref().and_then(|facts| {
+        call.params.value("sis_group_category_id")
+            .filter(|p| !matches!(p, Param::Null | Param::Bool(false)))
+            .map(|p| (facts, p.ruby_to_s()))
+    });
     let cat = match find_group_category(&call, &raw_id).await? {
         Ok(c) => c,
         Err(res) => return Ok(if let Some((_, xhr)) = web_mode { finish_web_resp(res, xhr) } else { res }),
@@ -1211,21 +1361,18 @@ async fn update_action(
         ));
         return Ok(finish_web_resp(res, web_mode.unwrap().1));
     }
-    if let Some(sis) = &sis_update {
-        // without manage_sis Rails renders twice (a 500); a taken id makes `save!` raise
-        if !can_manage_sis || gdb::category_sis_id_exists(pool, ctx.root_account_id(), sis, Some(cat.id)).await? {
-            return Err(Fallback("group_category update with sis_group_category_id"));
+    let sis_taken = match &sis_update {
+        Some((_, sis)) if can_manage_sis => {
+            gdb::category_sis_id_exists(pool, ctx.root_account_id(), sis, Some(cat.id)).await?
         }
-    }
+        _ => false,
+    };
 
     let deadline_enabled = match &ctx {
         ContextObj::Course(c) => feature_enabled(&call, ContextRef::Account(c.account_id), "self_signup_deadline").await?,
         ContextObj::Account(_) => false,
     };
-    let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled, web_mode.is_some())?;
-    if let Some(why) = parsed.needs_fallback {
-        return Err(Fallback(why));
-    }
+    let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled, web_mode.is_some()).await?;
     require_distributable(&call, &parsed, &ctx, Some(&cat)).await?;
 
     // Validations of `app/models/group_category.rb`, in its order
@@ -1264,7 +1411,8 @@ async fn update_action(
         });
     }
 
-    if parsed.create_group_count.is_some() && gdb::category_has_active_group_discussions(pool, cat.id).await? {
+    let group_count = parsed.group_count(pool, ctx.id(), Some(&cat)).await?;
+    if group_count.is_some() && gdb::category_has_active_group_discussions(pool, cat.id).await? {
         return Err(Fallback("group create refreshes group discussion subtopics"));
     }
 
@@ -1285,11 +1433,11 @@ async fn update_action(
     if parsed.group_limit != cat.group_limit {
         gdb::update_category_groups_max_membership(&mut tx, cat.id, parsed.group_limit).await?;
     }
-    if let Some(count) = parsed.create_group_count {
+    if let Some(count) = group_count {
         create_groups(&mut tx, &ctx, cat.id, effective_name, parsed.group_limit, count, now).await?;
         if parsed.assign_unassigned && ctx.as_course().is_some() {
             let multiple = matches!(cat.role.as_deref(), Some("student_organized" | "communities"));
-            distribute_unassigned(&mut tx, &ctx, cat.id, multiple, &call.ctx.clock).await?;
+            distribute_unassigned(&mut tx, &ctx, cat.id, multiple, parsed.by_section, &call, updated.auto_leader.as_deref(), false).await?;
         }
     }
     tx.commit().await?;
@@ -1304,8 +1452,27 @@ async fn update_action(
     includes.extend(params_array(&call, "includes"));
     let mut rendered = render_categories_json(&call, &[updated], &includes).await?;
     let res = call.json(Value::Object(rendered.pop().unwrap()));
-    if let Some(sis) = sis_update {
-        gdb::set_group_category_sis_id(pool, cat.id, &sis, call.ctx.clock.now_naive()).await?;
+    if let Some((facts, sis)) = sis_update {
+        if !can_manage_sis {
+            // Rails has already rendered the category. Its second render
+            // creates a report and preserves that response and the first save.
+            let action = crate::rescue::Action {
+                controller: "group_categories",
+                action: "update",
+                path_params: &[("group_category_id", &raw_id)],
+                format_json: true,
+                context: Some((ctx.kind(), ctx.id())),
+            };
+            let raised = crate::rescue::Raised {
+                class: "AbstractController::DoubleRenderError",
+                message: crate::rescue::DOUBLE_RENDER,
+            };
+            crate::rescue::log_only(&call.ctx, facts, &action, &raised).await.map_err(Fallback::after_write)?;
+        } else if !sis_taken {
+            // A duplicate makes the second save fail validation. The original
+            // render is already complete and the first save stays committed.
+            gdb::set_group_category_sis_id(pool, cat.id, &sis, now).await?;
+        }
     }
     Ok(res)
 }
@@ -1843,10 +2010,6 @@ async fn clone_with_name_action(call: Call, raw_id: String, lang: Option<String>
     }
 
     let name = call.params.get("name").unwrap_or("");
-    if cat.self_signup.is_some() && ctx.as_course().is_none() {
-        // validating a copied self_signup calls `communities_for`, which may create the category
-        return Err(Fallback("clone_with_name account category with self_signup"));
-    }
     // `group_category.dup` saved: validations of a new record, in the model's order
     let mut errors = vec![];
     if cat.non_collaborative && gdb::count_course_diff_tags(pool, ctx.id()).await? >= 40 {
@@ -1857,6 +2020,14 @@ async fn clone_with_name_action(call: Call, raw_id: String, lang: Option<String>
     }
     if cat.group_limit.is_some_and(|l| l <= 1) {
         errors.push(("group_limit", GROUP_LIMIT_ERROR.to_string()));
+    }
+    if ctx.as_course().is_none() && cat.self_signup.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        // A dup has no id, so it cannot equal the account's communities
+        // category, even when that category is the one being cloned.
+        gdb::find_or_create_role_category(
+            pool, ctx.kind(), ctx.id(), ctx.root_account_id(), "communities", "Communities", call.ctx.clock.now_naive(),
+        ).await?;
+        errors.push(("enable_self_signup", SELF_SIGNUP_ERROR.to_string()));
     }
     if !errors.is_empty() {
         return Ok(super::validation_errors(&call, &errors));
@@ -2034,9 +2205,6 @@ async fn assign_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(call.json(progress.json(None, &call.origin)));
     }
     // write-safety-reset: the background branch above returns
-    if by_section {
-        return Err(Fallback("assign_unassigned_members group_by_section"));
-    }
     // `distribute_members_among_groups(unassigned_users, groups.active)` with no
     // groups or nobody to place returns `[]` (and completes no progress here);
     // otherwise it shuffles members and broadcasts
@@ -2049,10 +2217,35 @@ async fn assign_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         }
         _ => false,
     };
-    if !has_progress && (nobody || !has_groups) {
+    if !has_progress && !by_section && (nobody || !has_groups) {
         return Ok(call.json(json!([])));
     }
-    Err(Fallback("assign_unassigned_members sync distribution notifications"))
+    if ctx.as_course().is_none() || has_progress
+        || gdb::category_has_course_assignments(pool, "Course", ctx.id(), cat.id).await?
+    {
+        return Err(Fallback("assign_unassigned_members account, progress or assignment recompute"));
+    }
+    let mut tx = pool.begin().await?;
+    crate::after_write::note_context(ctx.kind(), ctx.id());
+    let added = distribute_unassigned(&mut tx, &ctx, cat.id, cat.role.as_deref() == Some("communities"),
+                                      by_section, &call, cat.auto_leader.as_deref(), true).await?;
+    tx.commit().await?;
+    if by_section {
+        // The section branch returns the value of `if current_progress`
+        // (nil for a synchronous assignment). The controller calls group_by.
+        return Err(Fallback::after_write(crate::after_write::RubyError::no_method_on("group_by", &Param::Null)));
+    }
+    let mut changes = Vec::with_capacity(added.len());
+    for (group_id, ids) in added {
+        let rows = canvas_db::groups_web_rows::group_member_rows(pool, group_id)
+            .await.map_err(Fallback::after_write)?;
+        let mut rows: Vec<_> = rows.into_iter().filter(|r| ids.contains(&r.0)).collect();
+        rows.sort_by_key(|r| r.0);
+        let members = super::web_extra::group_member_json_list(pool, Some(ctx.id()), &rows)
+            .await.map_err(Fallback::after_write)?;
+        changes.push(json!({"id": group_id, "new_members": members}));
+    }
+    Ok(call.json(Value::Array(changes)))
 }
 
 pub async fn export(
@@ -2076,9 +2269,7 @@ async fn export_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         Err(res) => return Ok(res),
     };
     let ctx = super::category_context(&call, &cat).await?;
-    if ctx.as_course().is_none() {
-        return Err(Fallback("group_category export for non-Course"));
-    }
+    crate::after_write::note_context(ctx.kind(), ctx.id());
     check_context_english(&call, &ctx).await?;
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
@@ -2097,6 +2288,11 @@ async fn export_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(csv_text_error(StatusCode::UNAUTHORIZED, "Unauthorized"));
     }
 
+    if ctx.as_course().is_none() {
+        return Err(Fallback::raised(
+            "NoMethodError", "undefined method 'participating_students' for an instance of Account".into(),
+        ));
+    }
     let sections: HashMap<i64, String> = gdb::course_section_names(pool, ctx.id())
         .await?
         .into_iter()
@@ -2433,22 +2629,17 @@ async fn serve_import(app: AppState, req: Request, target: ImportTarget) -> Resp
     let is_multipart = content_type_hdr
         .to_ascii_lowercase()
         .starts_with("multipart/form-data");
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
     if is_multipart {
+        let req = Request::from_parts(parts, axum::body::Body::from(bytes.clone()));
         api::serve_json_upload(app, req, "attachment", move |call, upload| {
-            import_action(call, target, lang, upload, None, content_type_hdr)
+            import_action(call, target, lang, upload, bytes, content_type_hdr)
         })
         .await
     } else {
-        let (parts, body) = req.into_parts();
-        let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
-            return crate::proxy::forward_parts(
-                &app,
-                parts,
-                axum::body::Body::empty(),
-                "body too large",
-            )
-            .await;
-        };
         let raw_bytes = bytes.clone();
         // Only a form body is params (as in Rails); a CSV body is not.
         let form = content_type_hdr
@@ -2457,7 +2648,7 @@ async fn serve_import(app: AppState, req: Request, target: ImportTarget) -> Resp
         let body = if form { axum::body::Body::from(bytes) } else { axum::body::Body::empty() };
         let req = Request::from_parts(parts, body);
         api::serve(app, req, move |call| {
-            import_action(call, target, lang, None, Some(raw_bytes), content_type_hdr)
+            import_action(call, target, lang, None, raw_bytes, content_type_hdr)
         })
         .await
     }
@@ -2468,7 +2659,7 @@ async fn import_action(
     target: ImportTarget,
     lang: Option<String>,
     upload: Option<crate::file_store::UploadedFile>,
-    raw_body: Option<axum::body::Bytes>,
+    raw_body: axum::body::Bytes,
     content_type_hdr: String,
 ) -> Outcome {
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
@@ -2531,57 +2722,54 @@ async fn import_action(
         }
     };
 
-    // Determine attachment bytes, filename, and content_type
+    crate::after_write::note_context(ctx.kind(), ctx.id());
+    // With an explicit extension, body_file returns set_file_attributes'
+    // last assignment (a MIME string), not the request IO. The importer is
+    // persisted before Attachment#uploaded_data= attempts to rewind it.
+    let now = call.ctx.clock.now_naive();
+    let category_id = cat_opt.as_ref().map(|c| c.id);
+    let course_id = is_tag_import.then_some(ctx.id());
+    if upload.is_none() && call.params.get("extension").is_some() {
+        canvas_db::groups_web_rows::insert_group_importer(pool, category_id, course_id, now).await?;
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: "undefined method 'rewind' for an instance of String".into(),
+        }));
+    }
+    // write-safety-reset: the MIME-string branch returns above
     let (file_bytes, raw_filename, mime): (Vec<u8>, String, String) = if let Some(u) = upload {
         let fname = u
             .filename
             .unwrap_or_else(|| "course_group_import.csv".to_string());
         let ct = u.content_type.unwrap_or_else(|| "text/csv".to_string());
         (u.bytes, fname, ct)
-    } else if let Some(raw) = raw_body {
-        if let Some(ext) = call.params.get("extension").filter(|s| !s.is_empty()) {
-            let fname = format!("course_group_import.{ext}");
-            let ct = match ext.to_ascii_lowercase().as_str() {
-                "csv" => "text/csv",
-                "txt" => "text/plain",
-                _ => return Err(Fallback("group_category import non-csv extension")),
-            };
-            (raw.to_vec(), fname, ct.to_string())
-        } else {
-            let mut parts = content_type_hdr.split(';');
-            let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            for p in parts {
-                if let Some((k, v)) = p.trim().split_once('=')
-                    && k.trim().eq_ignore_ascii_case("charset")
-                {
-                    let cs = v.trim().trim_matches('"');
-                    if !cs.is_empty() && !cs.eq_ignore_ascii_case("utf-8") {
-                        return Err(Fallback("group_category import non-utf8 charset"));
-                    }
+    } else {
+        let mut parts = content_type_hdr.split(';');
+        let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        for p in parts {
+            if let Some((k, v)) = p.trim().split_once('=')
+                && k.trim().eq_ignore_ascii_case("charset")
+            {
+                let cs = v.trim().trim_matches('"');
+                if !cs.is_empty() && !cs.eq_ignore_ascii_case("utf-8") {
+                    // `InvalidContentType` is defined on OutcomeImportsApiController only.
+                    return Err(Fallback::raised(
+                        "NameError", "uninitialized constant GroupCategoriesController::InvalidContentType".into(),
+                    ));
                 }
             }
-            let ct = if media.is_empty() {
-                "text/csv".to_string()
-            } else {
-                media
-            };
-            (raw.to_vec(), "course_group_import.csv".to_string(), ct)
         }
-    } else {
-        return Err(Fallback("group_category import missing file"));
+        let ct = if media.is_empty() {
+            "text/csv".to_string()
+        } else {
+            media
+        };
+        (raw_body.to_vec(), "course_group_import.csv".to_string(), ct)
     };
 
     let store = crate::file_store::LocalStore::from_env(call.ctx.app.test_mode)?;
-    let now = call.ctx.clock.now_naive();
     let root_account_id = ctx.root_account_id();
-
-    let import_id = canvas_db::groups_web_rows::insert_group_importer(
-        pool,
-        cat_opt.as_ref().map(|c| c.id),
-        is_tag_import.then_some(ctx.id()),
-        now,
-    )
-    .await?;
+    let import_id = canvas_db::groups_web_rows::insert_group_importer(pool, category_id, course_id, now).await?;
 
     let display_name = if is_tag_import {
         format!("diff_tag_import_{import_id}.csv")
@@ -2592,7 +2780,7 @@ async fn import_action(
     let uuid = crate::file_store::generate_uuid();
     let md5 = crate::file_store::md5_hex(&file_bytes);
     let ns = format!("account_{root_account_id}");
-    let att = canvas_db::files_store::insert_attachment(
+    let att = canvas_db::files_store::insert_attachment_at_position(
         pool,
         &canvas_db::files_store::NewAttachment {
             context_type: "GroupAndMembershipImporter",
@@ -2610,9 +2798,10 @@ async fn import_action(
             category: "uncategorized",
             namespace: Some(&ns),
             size: Some(file_bytes.len() as i64),
-            md5: Some(&md5),
+            md5: (!file_bytes.is_empty()).then_some(md5.as_str()),
             now,
         },
+        (!file_bytes.is_empty()).then_some(1),
     )
     .await?;
     store
@@ -2621,19 +2810,21 @@ async fn import_action(
 
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let mut tx = pool.begin().await?;
-    let infer_job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-        canvas_jobs::ruby::PerformableMethod::on_record("Attachment", att.id, "infer_encoding")
-            .sender(canvas_jobs::ruby::Sender::SelfObject),
-    );
-    let infer_opts = canvas_jobs::ruby::RubyOptions {
-        shard_id: shard_opt,
-        ..Default::default()
-    };
-    canvas_jobs::ruby::enqueue(&mut tx, &infer_job, &infer_opts, now)
-        .await
-        .map_err(Fallback::after_write)?;
-    tx.commit().await?;
+    if !file_bytes.is_empty() {
+        let mut tx = pool.begin().await?;
+        let infer_job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+            canvas_jobs::ruby::PerformableMethod::on_record("Attachment", att.id, "infer_encoding")
+                .sender(canvas_jobs::ruby::Sender::SelfObject),
+        );
+        let infer_opts = canvas_jobs::ruby::RubyOptions {
+            shard_id: shard_opt,
+            ..Default::default()
+        };
+        canvas_jobs::ruby::enqueue(&mut tx, &infer_job, &infer_opts, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        tx.commit().await?;
+    }
 
     canvas_db::groups_web_rows::set_group_importer_attachment(pool, import_id, att.id, now).await?;
 
@@ -2656,6 +2847,7 @@ async fn import_action(
     progress.completion = Some(0.0);
     let strand = format!(r#"["import_groups_from_attachment", {strand_ctx_id}]"#);
     let job_opts = canvas_jobs::ruby::RubyOptions {
+        priority: canvas_jobs::queue::priority::LOW,
         strand: canvas_jobs::queue::Strand::One(strand),
         shard_id: shard_opt,
         ..Default::default()
@@ -2683,7 +2875,29 @@ async fn import_action(
 
 #[cfg(test)]
 mod water_tests {
-    use super::water_allocation;
+    use super::{section_allocation, water_allocation};
+
+    #[test]
+    fn sections_keep_students_together_and_drop_second_enrollments() {
+        let rows = [(1, 2), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)];
+        let groups = section_allocation(&rows, 3);
+        assert_eq!(groups[0], [1]);
+        assert_eq!(groups[1].len(), 2);
+        assert_eq!(groups[2].len(), 2);
+        let mut placed = groups.concat();
+        placed.sort_unstable();
+        assert_eq!(placed, [1, 2, 3, 4, 5]);
+        assert!(section_allocation(&rows, 1).is_empty());
+    }
+
+    #[test]
+    fn sections_distribute_remainders_and_reclaim_overallocation() {
+        let rows = [(1, 2), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)];
+        let sizes = |n| section_allocation(&rows, n).iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(sizes(3), [1, 3, 2]);
+        assert_eq!(sizes(5), [1, 2, 1, 1, 1]);
+        assert_eq!(sizes(7), [1, 1, 1, 1, 1, 1, 0]);
+    }
 
     fn sizes(n: i64, groups: &[(i64, Option<i32>, i64)]) -> Vec<i64> {
         let a = water_allocation(n, groups);

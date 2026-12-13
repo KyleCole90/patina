@@ -1388,7 +1388,7 @@ impl ChildCallbacks {
             }
             if let Some(ch) = child {
                 if has_dc && (sp.start_at != ch.start_at || sp.end_at != ch.end_at) {
-                    if let Some(b) = plan_date_changed_for_event(call, ch, viewer_id).await? {
+                    if let Some(b) = plan_date_changed_for_event(call, ch, Some(viewer_id)).await? {
                         child_date_broadcasts.insert(ch.id, b);
                     }
                 }
@@ -1698,6 +1698,31 @@ pub(super) async fn replace_child_events(
     Ok((reloaded, inserted, updated_rows))
 }
 
+/// Rails looks up the nested conference and assigns its attributes
+/// before it checks whether the viewer can create the calendar event.
+pub(crate) async fn find_event_conference(
+    call: &Call,
+) -> Result<Option<canvas_db::groups_collab_store::WebConferenceRow>, Fallback> {
+    let Some(Param::Hash(fields)) = call.params.value("calendar_event[web_conference]") else {
+        return Ok(None);
+    };
+    if let Some(raw) = fields.get("id").filter(|v| !matches!(v, Param::Null | Param::Bool(false))) {
+        let id = api::find::find_id(&raw.ruby_to_s())?.ok_or(Fallback::NOT_FOUND)?;
+        let row = cdb::web_conferences_by_ids(call.ctx.app.db.default_pool(), &[id]).await?
+            .pop().ok_or(Fallback::NOT_FOUND)?;
+        return Ok(Some(row));
+    }
+    if let Some(other) = fields.get("user_settings").filter(|v| !matches!(v, Param::Hash(_))) {
+        if let Some(code) = call.params.get("calendar_event[context_code]") {
+            if let Some(ctx) = ContextRef::parse(code)? {
+                crate::after_write::note_context(ctx.context_type(), ctx.id());
+            }
+        }
+        return Err(Fallback::no_method_on("symbolize_keys", other));
+    }
+    Ok(None)
+}
+
 async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let viewer_id = match require_user(&call)? {
@@ -1831,6 +1856,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         })
         .await?;
     if !can_create {
+        find_event_conference(&call).await?;
         return Ok(unauthorized(&call));
     }
 
@@ -2463,7 +2489,7 @@ pub(super) async fn plan_new_event_created(call: &Call, ctx: ContextRef, viewer:
 /// `event_date_changed` for an update, planned before its writes: the event
 /// whose save broadcasts (the series head under `which=all`, else the event
 /// itself; none under `which=one` in a series unless converting to single).
-pub(super) struct DateChangedBroadcast {
+pub(crate) struct DateChangedBroadcast {
     n: canvas_db::notify_store::Notification,
     plan: canvas_db::notify_store::Plan,
     zones: crate::notifications::Zones,
@@ -2475,7 +2501,7 @@ pub(super) struct DateChangedBroadcast {
 
 impl DateChangedBroadcast {
     /// Sends once the update has saved, when the head's dates moved.
-    pub(super) async fn send(&self, ctx: &crate::ctx::Ctx) -> Result<(), Fallback> {
+    pub(crate) async fn send(&self, ctx: &crate::ctx::Ctx) -> Result<(), Fallback> {
         let pool = ctx.app.db.default_pool();
         let now = ctx.clock.now_naive();
         let Some(head) = cdb::calendar_event_by_id(pool, self.head_id).await? else { return Ok(()) };
@@ -2503,10 +2529,12 @@ impl DateChangedBroadcast {
     }
 }
 
-async fn plan_date_changed_for_event(
+/// Conference saves leave `@updating_user` unset, so the person who
+/// changed the conference also receives the event notification.
+pub(crate) async fn plan_date_changed_for_event(
     call: &Call,
     event: &cdb::CalendarEventRow,
-    viewer: i64,
+    updating_user: Option<i64>,
 ) -> Result<Option<DateChangedBroadcast>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     if event.workflow_state != "active" {
@@ -2516,11 +2544,11 @@ async fn plan_date_changed_for_event(
         "Course" => ContextRef::Course(event.context_id),
         "Group" => ContextRef::Group(event.context_id),
         "CourseSection" => ContextRef::CourseSection(event.context_id),
-        "User" if event.context_id != viewer => ContextRef::User(event.context_id),
+        "User" if Some(event.context_id) != updating_user => ContextRef::User(event.context_id),
         _ => return Ok(None),
     };
     let Some(mut bc) = broadcast_ctx(call, ctx).await? else { return Ok(None) };
-    bc.participants.retain(|u| *u != viewer);
+    bc.participants.retain(|u| Some(*u) != updating_user);
     let root_account_id = bc.root_account_id;
     let Some((n, plan)) = crate::notifications::plan(pool, "Event Date Changed", &bc.participants, root_account_id.unwrap_or(0)).await? else {
         return Ok(None);
@@ -2579,7 +2607,7 @@ pub(super) async fn plan_event_date_changed(call: &Call, raw_id: &str) -> Result
     if head.workflow_state != "active" || !cdb::calendar_events_by_parent_ids(pool, &[head.id]).await?.is_empty() {
         return Ok(None);
     }
-    plan_date_changed_for_event(call, &head, viewer).await
+    plan_date_changed_for_event(call, &head, Some(viewer)).await
 }
 
 async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {

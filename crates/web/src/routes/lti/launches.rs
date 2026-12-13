@@ -3335,7 +3335,7 @@ impl LtiContext<'_> {
 /// `Lti::V1p1::Asset.opaque_identifier_for(user, context: course)`
 /// (`Lti::LtiUserCreator`): the user's past id in the course or the stored
 /// `lti_context_id`; with none stored, `computed` is saved and used.
-async fn user_opaque_identifier(
+pub(in crate::routes) async fn user_opaque_identifier(
     pool: &canvas_db::PgPool,
     user_id: i64,
     context_type: &str,

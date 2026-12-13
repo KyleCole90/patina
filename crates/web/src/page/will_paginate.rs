@@ -7,10 +7,30 @@ use crate::api::Params;
 /// The pagination `<div>` for page `current` of `total`. `href(p)` is page
 /// `p`'s URL, already HTML-escaped; `style` is the `style` option, if any.
 pub fn render(current: i64, total: i64, href: impl Fn(i64) -> String, style: Option<&str>) -> String {
+    render_with(current, total, href, Options {
+        inner_window: 4,
+        class: "pagination",
+        previous: "&#8592; Previous",
+        next: "Next &#8594;",
+        style,
+    })
+}
+
+/// Renderer options from the Rails template. Labels are trusted HTML.
+pub struct Options<'a> {
+    pub inner_window: i64,
+    pub class: &'a str,
+    pub previous: &'a str,
+    pub next: &'a str,
+    pub style: Option<&'a str>,
+}
+
+pub fn render_with(current: i64, total: i64, href: impl Fn(i64) -> String, options: Options<'_>) -> String {
     if total <= 1 {
         return String::new();
     }
-    let (inner, outer) = (4i64, 1i64);
+    let Options { inner_window: inner, class, previous, next, style } = options;
+    let outer = 1i64;
     let (mut from, mut to) = (current - inner, current + inner);
     if to > total {
         from -= to - total;
@@ -47,12 +67,12 @@ pub fn render(current: i64, total: i64, href: impl Fn(i64) -> String, style: Opt
     let mut parts = Vec::new();
     if current > 1 {
         parts.push(format!(
-            "<a class=\"previous_page\" aria-label=\"Previous Page\"{} href=\"{}\">&#8592; Previous</a>",
+            "<a class=\"previous_page\" aria-label=\"Previous Page\"{} href=\"{}\">{previous}</a>",
             rel(current - 1),
             href(current - 1)
         ));
     } else {
-        parts.push("<span class=\"previous_page disabled\" aria-label=\"Previous Page\">&#8592; Previous</span>".into());
+        parts.push(format!("<span class=\"previous_page disabled\" aria-label=\"Previous Page\">{previous}</span>"));
     }
     for p in pages {
         parts.push(match p {
@@ -63,15 +83,15 @@ pub fn render(current: i64, total: i64, href: impl Fn(i64) -> String, style: Opt
     }
     if current < total {
         parts.push(format!(
-            "<a class=\"next_page\" aria-label=\"Next Page\"{} href=\"{}\">Next &#8594;</a>",
+            "<a class=\"next_page\" aria-label=\"Next Page\"{} href=\"{}\">{next}</a>",
             rel(current + 1),
             href(current + 1)
         ));
     } else {
-        parts.push("<span class=\"next_page disabled\" aria-label=\"Next Page\">Next &#8594;</span>".into());
+        parts.push(format!("<span class=\"next_page disabled\" aria-label=\"Next Page\">{next}</span>"));
     }
     let style = style.map(|s| format!(" style=\"{s}\"")).unwrap_or_default();
-    format!("<div role=\"navigation\" aria-label=\"Pagination\" class=\"pagination\"{style}>{}</div>", parts.join(" "))
+    format!("<div role=\"navigation\" aria-label=\"Pagination\" class=\"{class}\"{style}>{}</div>", parts.join(" "))
 }
 
 /// `url_for(params.merge(page: p))` for `path`: the query string's params

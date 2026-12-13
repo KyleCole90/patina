@@ -105,6 +105,19 @@ pub fn forward_parts<'a>(
 #[derive(Clone)]
 struct Committed;
 
+/// Rails can fail while building a redirect after saving the record.
+/// An error rendering its rescue page must never replay the write.
+pub(crate) async fn raised_after_write(
+    app: &AppState,
+    mut parts: Parts,
+    body: Body,
+    error: crate::after_write::RubyError,
+) -> Response {
+    crate::after_write::note_error(&error, &error);
+    parts.extensions.insert(Committed);
+    Box::pin(crate::page::error_pages::raised(app, parts, body, true)).await
+}
+
 async fn forward_parts_inner(app: &AppState, mut parts: Parts, body: Body, why: &str) -> Response {
     if parts.extensions.get::<Committed>().is_some() {
         tracing::error!(fallback = why, "the rescue page fell back after a write");

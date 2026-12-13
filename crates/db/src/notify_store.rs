@@ -622,8 +622,27 @@ pub async fn write(
     rendered: &[Rendered],
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
+    write_in_zone(pool, n, plan, context_type, context_id, root_account_id,
+                  rendered, now, "Etc/UTC", now).await
+}
+
+/// MessageDispatcher serializes the same instant twice, once in UTC and
+/// once as the request zone's wall clock. The row timestamps stay in UTC.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_in_zone(
+    pool: &PgPool,
+    n: &Notification,
+    plan: &Plan,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: Option<i64>,
+    rendered: &[Rendered],
+    now: NaiveDateTime,
+    zone_name: &str,
+    local_now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let ids = write_on(&mut tx, n, plan, context_type, context_id, root_account_id, rendered, "email", now).await?;
+    let ids = write_on_zoned(&mut tx, n, plan, context_type, context_id, root_account_id, rendered, "email", now, zone_name, local_now).await?;
     tx.commit().await?;
     Ok(ids)
 }
@@ -642,6 +661,23 @@ pub(crate) async fn write_on(
     rendered: &[Rendered],
     path_type: &str,
     now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    write_on_zoned(conn, n, plan, context_type, context_id, root_account_id, rendered, path_type, now, "Etc/UTC", now).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_on_zoned(
+    conn: &mut sqlx::PgConnection,
+    n: &Notification,
+    plan: &Plan,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: Option<i64>,
+    rendered: &[Rendered],
+    path_type: &str,
+    now: NaiveDateTime,
+    zone_name: &str,
+    local_now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
     for (cc, freq) in &plan.policies {
         sqlx::query(
@@ -700,10 +736,12 @@ pub(crate) async fn write_on(
         many => {
             let t = now.format("%Y-%m-%d %H:%M:%S.%9f Z");
             let mut h = String::from("--- !ruby/struct:MessageDispatcher\nobject: !ruby/class 'MessageDispatcher'\nmethod: :deliver_batch\nargs:\n");
+            let local = local_now.format("%Y-%m-%d %H:%M:%S.%9f Z");
+            let first_zone = format!("&1 !ruby/object:ActiveSupport::TimeZone\n        name: {zone_name}");
             for (i, id) in many.iter().enumerate() {
-                let zone = if i == 0 { "&1 !ruby/object:ActiveSupport::TimeZone\n        name: Etc/UTC" } else { "*1" };
+                let zone = if i == 0 { first_zone.as_str() } else { "*1" };
                 h.push_str(&format!(
-                    "{lead} !ruby/object:Message::Queued\n    id: {id}\n    created_at: !ruby/object:ActiveSupport::TimeWithZone\n      utc: {t}\n      zone: {zone}\n      time: {t}\n",
+                    "{lead} !ruby/object:Message::Queued\n    id: {id}\n    created_at: !ruby/object:ActiveSupport::TimeWithZone\n      utc: {t}\n      zone: {zone}\n      time: {local}\n",
                     lead = if i == 0 { "- -" } else { "  -" }
                 ));
             }

@@ -2342,6 +2342,18 @@ pub(crate) async fn recent_activity_html(
     context: Option<(&str, i64)>,
     heading: &str,
 ) -> Result<(String, usize), Fallback> {
+    recent_activity_list(call, me, target_user, obs_course_ids, context, Some(heading)).await
+}
+
+/// Groups supply their own header, which also contains action buttons.
+pub(crate) async fn recent_activity_list(
+    call: &Call,
+    me: i64,
+    target_user: i64,
+    obs_course_ids: Option<&[i64]>,
+    context: Option<(&str, i64)>,
+    heading: Option<&str>,
+) -> Result<(String, usize), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let is_observing = target_user != me;
     let root_id = call.ctx.domain_root_account.id;
@@ -2602,11 +2614,13 @@ pub(crate) async fn recent_activity_html(
         }
     }
 
-    let mut html = if instui_nav {
-        format!("<div class=\"page_header_container\">\n    <h1 class=\"page_header\">\n        {heading}\n    </h1>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n")
-    } else {
-        format!("<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        {heading}\n    </h2>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n")
+    let mut html = match heading {
+        None => String::new(),
+        Some(heading) if instui_nav => format!("<div class=\"page_header_container\">\n    <h1 class=\"page_header\">\n        {heading}\n    </h1>\n</div>\n\n"),
+        Some(heading) => format!("<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        {heading}\n    </h2>\n</div>\n\n"),
     };
+
+    html.push_str("<ul class=\"recent_activity unstyled_list\">\n");
 
     let mut total_items = 0usize;
     for &(cat, cat_class, icon_class, details_label, a11y_label) in &[

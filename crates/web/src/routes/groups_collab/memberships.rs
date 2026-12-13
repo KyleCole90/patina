@@ -118,23 +118,12 @@ async fn resolve_membership(
 
 async fn resolve_user_id(call: &Call, raw: &str) -> Result<Result<i64, Response>, Fallback> {
     let (raw, _) = strip_ext(raw);
-    let me = viewer_id(call).expect("require_user");
-    if raw == "self" {
-        return Ok(Ok(me));
-    }
     let pool = call.ctx.app.db.default_pool();
-    if let Some(sis) = raw.strip_prefix("sis_user_id:") {
-        match gdb::find_user_id_by_sis(pool, call.ctx.domain_root_account.id, sis).await? {
-            Some(uid) => Ok(Ok(uid)),
-            None => Ok(Err(call.error(ApiError::NotFound))),
-        }
-    } else {
-        let id = local_id(raw)?;
-        if !gdb::user_exists(pool, id).await? {
-            return Ok(Err(call.error(ApiError::NotFound)));
-        }
-        Ok(Ok(id))
+    let id = crate::api::find::user_id(pool, call.ctx.domain_root_account.id, viewer_id(call), raw).await?;
+    if let Some(id) = id && gdb::user_exists(pool, id).await? {
+        return Ok(Ok(id));
     }
+    Ok(Err(call.error(ApiError::NotFound)))
 }
 
 pub async fn show_by_membership(

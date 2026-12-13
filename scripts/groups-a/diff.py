@@ -191,6 +191,9 @@ def compare(name, a, b, a2=None):
             jx = jy = None
         if jx is not None and jx == jy:
             json_order_note = " (json key-order)"
+        elif (jx is not None and jy is not None and hasattr(C, "unordered_json")
+              and C.unordered_json(caseset, jx) == C.unordered_json(caseset, jy)):
+            json_order_note = " (unordered ids)"
         else:
             i = next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))
             probs.append(f"body\n   R: {x[max(0, i - 180):i + 260]}\n   S: {y[max(0, i - 180):i + 260]}")

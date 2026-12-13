@@ -38,19 +38,6 @@ pub async fn group_join(
     page::serve_csrf_exempt(app, req, move |req| join(req, false, is_post, group_id, conf_id, headers)).await
 }
 
-/// `BigBlueButtonConference.user_setting_fields`: name and `type: :boolean`.
-const BBB_FIELDS: &[(&str, bool)] = &[
-    ("record", true),
-    ("scheduled_date", false),
-    ("create_time", false),
-    ("share_webcam", true),
-    ("share_microphone", true),
-    ("send_public_chat", true),
-    ("send_private_chat", true),
-    ("enable_waiting_room", true),
-    ("share_other_webcams", true),
-];
-
 fn sym(s: &str) -> RubyValue {
     RubyValue::Symbol(s.to_string())
 }
@@ -76,12 +63,7 @@ struct Settings(Vec<(RubyValue, RubyValue)>);
 
 impl Settings {
     fn decode(raw: Option<&str>) -> Result<Settings, Fallback> {
-        let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else { return Ok(Settings(vec![])) };
-        match RubyValue::from(crate::api::raised::yaml(raw)?) {
-            RubyValue::Hash(e) => Ok(Settings(e)),
-            RubyValue::Nil => Ok(Settings(vec![])),
-            _ => Err(Fallback("web_conference settings shape")),
-        }
+        super::conf_writes::decode_settings(raw).map(Settings)
     }
     fn get(&self, key: &str) -> Option<&RubyValue> {
         let k = sym(key);
@@ -98,21 +80,7 @@ impl Settings {
     /// `user_settings` (read from `settings`) is never empty, so each field is
     /// recast, the booleans with `cast_setting`.
     fn merge_user_settings(&mut self) {
-        for (name, boolean) in BBB_FIELDS {
-            let v = self.get(name).cloned().unwrap_or(RubyValue::Nil);
-            let v = if *boolean {
-                let text = match &v {
-                    RubyValue::Str(s) | RubyValue::Symbol(s) => s.clone(),
-                    RubyValue::Bool(b) => b.to_string(),
-                    RubyValue::Int(n) => n.to_string(),
-                    _ => String::new(),
-                };
-                RubyValue::Bool(matches!(text.as_str(), "1" | "on" | "true"))
-            } else {
-                v
-            };
-            self.set(name, v);
-        }
+        super::conf_writes::merge_bbb_settings(&mut self.0, None);
     }
     fn encode(&self) -> String {
         yaml::encode_ruby(&RubyValue::Hash(self.0.clone()))
@@ -176,9 +144,7 @@ async fn join(
 ) -> Result<Response, Fallback> {
     if is_post {
         let csrf_header = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
-        if ![req.params.get("authenticity_token"), csrf_header].iter().any(|t| req.ctx.csrf.accepts(*t)) {
-            return Err(Fallback("CSRF token"));
-        }
+        crate::api::verify_authenticity_token(&req.ctx, &req.params, csrf_header)?;
     }
     let kind = if is_course { super::before::Kind::Course } else { super::before::Kind::Group };
     let ctx_id = match super::before::page_context(&req, kind, &raw_ctx, &headers).await? {
@@ -188,7 +154,7 @@ async fn join(
     let ctx_type = if is_course { "Course" } else { "Group" };
     let ctx_path = if is_course { format!("/courses/{ctx_id}") } else { format!("/groups/{ctx_id}") };
     let shell = Shell::load(&req).await?;
-    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &ctx_path).await? {
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, if is_course { "Course" } else { "Group" }, ctx_id).await? {
         return Ok(res);
     }
     let pool = req.ctx.app.db.default_pool();

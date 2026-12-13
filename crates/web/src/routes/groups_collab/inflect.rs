@@ -1,19 +1,15 @@
 //! `String#singularize` with ActiveSupport's English inflections plus Canvas'
-//! `config/initializers/inflections.rb`. Returns `None` for non-ASCII input,
-//! whose Unicode case folding the port doesn't model.
+//! `config/initializers/inflections.rb`.
 
 const UNCOUNTABLE: &[&str] = &[
     "equipment", "information", "rice", "money", "species", "series", "fish", "sheep", "jeans", "police",
 ];
 
-pub fn singularize(word: &str) -> Option<String> {
-    if !word.is_ascii() {
-        return None;
-    }
+pub fn singularize(word: &str) -> String {
     if word.is_empty() || is_uncountable(word) {
-        return Some(word.to_string());
+        return word.to_string();
     }
-    Some(apply(word))
+    apply(word)
 }
 
 /// `/\b#{word}\Z/i`
@@ -21,7 +17,7 @@ fn is_uncountable(s: &str) -> bool {
     let lc = s.to_ascii_lowercase();
     UNCOUNTABLE.iter().any(|w| {
         lc.strip_suffix(w).is_some_and(|pre| {
-            pre.chars().last().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            pre.chars().last().is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
         })
     })
 }
@@ -163,10 +159,18 @@ mod tests {
     use super::singularize;
 
     #[test]
+    fn preserves_unicode_prefixes() {
+        assert_eq!(singularize("Équipes"), "Équipe");
+        assert_eq!(singularize("東京 Groups"), "東京 Group");
+        assert_eq!(singularize("東京"), "東京");
+        assert_eq!(singularize("Équipes series"), "Équipes series");
+    }
+
+    #[test]
     fn matches_rails() {
         // (input, Rails `singularize`), from `bin/rails runner` on activesupport 8.0.5
         for (a, b) in include!("inflect_vectors.in") {
-            assert_eq!(singularize(a).as_deref(), Some(b), "{a}");
+            assert_eq!(singularize(a), b, "{a}");
         }
     }
 }

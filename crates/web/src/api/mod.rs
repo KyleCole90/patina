@@ -198,6 +198,22 @@ impl Fallback {
     /// Ruby calling `method` on a param that isn't a hash (`params.require(:x).permit`
     /// on `x=1` or `x[]=1`), before any write.
     pub fn no_method_on(method: &str, receiver: &crate::api::params::Param) -> Fallback {
+        let error = crate::after_write::RubyError::no_method_on(method, receiver);
+        Fallback::raised(error.class, error.message)
+    }
+
+    /// Logs `e` and gives [`Fallback::AFTER_WRITE`]: `.map_err(Fallback::after_write)`.
+    pub fn after_write(e: impl std::fmt::Debug + 'static) -> Fallback {
+        tracing::error!(error = ?e, "error after a write");
+        crate::after_write::note_error(&e, &e);
+        Fallback::AFTER_WRITE
+    }
+}
+
+impl crate::after_write::RubyError {
+    /// The same receiver description is used before a write and when a
+    /// Rails callback raises after the record was saved.
+    pub(crate) fn no_method_on(method: &str, receiver: &crate::api::params::Param) -> Self {
         use crate::api::params::Param;
         let on = match receiver {
             Param::Str(_) => "an instance of String",
@@ -209,14 +225,7 @@ impl Fallback {
             Param::List(_) => "an instance of Array",
             Param::Hash(_) => "an instance of ActionController::Parameters",
         };
-        Fallback::raised("NoMethodError", format!("undefined method '{method}' for {on}"))
-    }
-
-    /// Logs `e` and gives [`Fallback::AFTER_WRITE`]: `.map_err(Fallback::after_write)`.
-    pub fn after_write(e: impl std::fmt::Debug + 'static) -> Fallback {
-        tracing::error!(error = ?e, "error after a write");
-        crate::after_write::note_error(&e, &e);
-        Fallback::AFTER_WRITE
+        Self { class: "NoMethodError", message: format!("undefined method '{method}' for {on}") }
     }
 }
 
@@ -227,6 +236,24 @@ impl From<CtxError> for Fallback {
             _ => Fallback("ctx error"),
         }
     }
+}
+
+/// An action committed changes before Rails would raise. Hand the
+/// exception to the controller rescue with the original request body.
+#[derive(Clone)]
+struct CommittedException {
+    class: &'static str,
+    message: String,
+    method: Option<axum::http::Method>,
+}
+
+pub(crate) fn committed_exception(
+    error: crate::after_write::RubyError,
+    method: Option<axum::http::Method>,
+) -> Response {
+    let mut response = axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    response.extensions_mut().insert(CommittedException { class: error.class, message: error.message, method });
+    response
 }
 
 /// Bodies the API reads are small; larger ones go to Rails untouched.
@@ -463,9 +490,35 @@ where
         other => other,
     };
     match outcome {
-        Ok(res) => res,
+        Ok(res) => finish_committed(&app, parts, original.unwrap_or(bytes), res).await,
         Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(original.unwrap_or(bytes)), why).await,
     }
+}
+
+pub(crate) async fn finish_committed(
+    app: &AppState,
+    mut parts: Parts,
+    bytes: axum::body::Bytes,
+    mut response: Response,
+) -> Response {
+    let Some(error) = response.extensions_mut().remove::<CommittedException>() else { return response };
+    if let Some(method) = error.method {
+        parts.method = method;
+    }
+    // Rack resolves a form's method override before the controller records
+    // its name. A POST on a member URL can have no route of its own.
+    if let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
+        && rc.meta().is_empty()
+        && let Some((controller, action)) = crate::route_actions::find(parts.method.as_str(), parts.uri.path())
+    {
+        rc.add_meta("o", controller);
+        rc.add_meta("n", action);
+    }
+    if let Some(slot) = parts.extensions.get::<crate::activity::ActivitySlot>() {
+        slot.clear();
+    }
+    let raised = crate::after_write::RubyError { class: error.class, message: error.message };
+    proxy::raised_after_write(app, parts, Body::from(bytes), raised).await
 }
 
 fn parse_params(parts: &Parts, body: &[u8], json: BodyKind) -> Result<Params, Fallback> {
@@ -496,21 +549,30 @@ fn parse_params(parts: &Parts, body: &[u8], json: BodyKind) -> Result<Params, Fa
     Ok(params)
 }
 
+/// Both the header and the form token are accepted for a protected write.
+/// The caller renders the appropriate HTML or API authenticity error.
+pub(crate) fn verify_authenticity_token(ctx: &Ctx, params: &Params, header: Option<&str>) -> Result<(), Fallback> {
+    if [params.get("authenticity_token"), header].iter().any(|t| ctx.csrf.accepts(*t)) {
+        Ok(())
+    } else {
+        Err(Fallback("CSRF token"))
+    }
+}
+
 fn call(ctx: Ctx, parts: &Parts, params: Params, check_csrf: bool) -> Result<Result<Call, Response>, Fallback> {
     let enc = Encoding::from_headers(&parts.headers);
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     // `verify_authenticity_token`: either token may match; for `/api/*`, Rails'
     // `rescue_action_in_api` returns 422 JSON (ErrorReport ignores InvalidAuthenticityToken).
     if check_csrf {
-        let submitted = [params.get("authenticity_token"), h("x-csrf-token")];
-        if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
+        if let Err(invalid) = verify_authenticity_token(&ctx, &params, h("x-csrf-token")) {
             if ctx.api {
                 let body = serde_json::json!({
                     "errors": [{ "message": "An error occurred.", "error_code": "unprocessable_content" }]
                 });
                 return Ok(Err(enc.render(axum::http::StatusCode::UNPROCESSABLE_ENTITY, body)));
             }
-            return Err(Fallback("CSRF token"));
+            return Err(invalid);
         }
     }
     let scheme = h("x-forwarded-proto").unwrap_or("http");
