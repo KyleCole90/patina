@@ -3,6 +3,7 @@
 //! `CollaborationsController`, and `ConferencesController`.
 
 mod bbb;
+mod wimba;
 pub(crate) mod before;
 mod categories;
 pub(crate) mod collab_conf;
@@ -694,7 +695,9 @@ pub(crate) async fn load_context_obj(
     match context_type {
         "Course" => Ok(gdb::find_course(pool, context_id).await?.map(ContextObj::Course)),
         "Account" => Ok(gdb::find_account(pool, context_id).await?.map(ContextObj::Account)),
-        _ => Err(Fallback("unsupported group context_type")),
+        // `belongs_to :context, polymorphic:` validates the type, so another
+        // is a corrupt row: `constantize` raises
+        other => Err(Fallback::raised("NameError", format!("uninitialized constant {other}"))),
     }
 }
 

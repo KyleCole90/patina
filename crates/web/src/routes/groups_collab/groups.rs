@@ -870,13 +870,6 @@ async fn create_action(
         )));
     }
 
-    // Check if category has active group discussion topics (after_create refreshes subtopics)
-    if let Some(c) = &cat {
-        if gdb::category_has_active_group_discussions(pool, c.id).await? {
-            return Err(Fallback("group create refreshes group discussion subtopics"));
-        }
-    }
-
     let uuid = generate_uuid();
     let name_val = match get_attr("name") {
         Some(n) => n.to_string(),
@@ -1003,11 +996,6 @@ async fn create_action(
                         invitees.push(*uid);
                     }
                 }
-                // Check due-date callbacks before inserting the group.
-                if let Some(c) = cat.as_ref().filter(|_| !non_collaborative && !invitees.is_empty()) {
-                    let aids = canvas_db::gradebook_rows::group_category_due_date_assignments(pool, course.id, c.id).await?;
-                    super::memberships::check_due_date_recompute(pool, course.id, &aids).await?;
-                }
             }
             ContextObj::Account(account) => {
                 let users = gdb::account_users_in_order(pool, account.id, &invitee_ids).await?;
@@ -1069,12 +1057,16 @@ async fn create_action(
     let added_invitees = !invitees.is_empty();
     gdb::touch_context(&mut tx, ctx.kind(), ctx.id(), now).await?;
     tx.commit().await?;
+    if let Some(c) = &cat {
+        // `after_create :refresh_group_discussion_topics`
+        super::categories::refresh_group_discussion_topics(pool, c.id, &[group.id], now).await?;
+    }
     if let Some((method, param)) = malformed {
         return Err(Fallback::after_write(crate::after_write::RubyError::no_method_on(method, param)));
     }
     for uid in invitees {
         // a membership failing section homogeneity stays unsaved
-        let _ = super::memberships::add_user(&call, &group, uid, Some("invited"), true)
+        let _ = super::memberships::add_user(&call, &group, uid, Some("invited"), true, false)
             .await
             .map_err(Fallback::after_write)?;
     }
@@ -1826,7 +1818,7 @@ async fn web_add_user_action(
         return Ok(finish_web_resp(call.error(ApiError::NotFound), xhr));
     }
     let (membership, _just_created) =
-        match super::memberships::add_user(&call, &group, target_uid, None, false).await? {
+        match super::memberships::add_user(&call, &group, target_uid, None, false, true).await? {
             Ok(m) => m,
             Err(res) => return Ok(finish_web_resp(res, xhr)),
         };
@@ -2116,7 +2108,7 @@ async fn invite_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     }
     let mut memberships = Vec::with_capacity(user_ids.len());
     for uid in user_ids {
-        let added = super::memberships::add_user(&call, &group, uid, Some("invited"), false)
+        let added = super::memberships::add_user(&call, &group, uid, Some("invited"), false, false)
             .await
             .map_err(|f| if wrote { crate::api::Fallback::after_write(f) } else { f })?;
         wrote = true;
@@ -2374,7 +2366,7 @@ async fn set_users(call: &Call, group: &gdb::GroupRow, users: &[i64]) -> Result<
         super::memberships::remove_membership(pool, group, m, now).await?;
     }
     for uid in users {
-        let _ = super::memberships::add_user(call, group, *uid, Some("invited"), false).await?;
+        let _ = super::memberships::add_user(call, group, *uid, Some("invited"), false, false).await?;
     }
     Ok(())
 }

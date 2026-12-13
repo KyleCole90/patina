@@ -1699,9 +1699,10 @@ async fn unauthorized_page_body(
         let res = (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "").into_response();
         return Ok(crate::routes::auth::login_redirect::cache_buster(crate::page::error_pages::is_xhr(headers), res));
     }
-    // `send_broken_content!` isn't modeled
-    if headers.contains_key(header::REFERER) {
-        return Err(Fallback("unauthorized referer send_broken_content"));
+    // `unauthorized.html.erb` calls `send_broken_content!` (it reads the
+    // referer) with a context and no `@unauthorized_message`
+    if with_context && unauthorized_message.is_none() {
+        crate::page::error_pages::check_broken_link(headers)?;
     }
     let key = &req.ctx.app.cookie_key;
     let l = shell.locale.as_str();
@@ -1933,7 +1934,7 @@ async fn join_or_leave(
         // renders `membership_pending`.
         let existing = gdb::find_group_membership_by_user(pool, gid, me).await?;
         let accepted = role != Some("communities") || existing.as_ref().is_some_and(|m| m.workflow_state == "accepted");
-        match super::memberships::add_user(&call, &group, me, Some("requested"), false).await? {
+        match super::memberships::add_user(&call, &group, me, Some("requested"), false, false).await? {
             Ok(_) => {}
             Err(res) => return Ok(JoinOutcome::Done(res)),
         }

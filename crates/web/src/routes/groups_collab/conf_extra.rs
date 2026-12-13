@@ -115,7 +115,7 @@ fn to_rights(r: [bool; 6]) -> Rights {
 /// `require_config` and `reject_student_view_student` for conference actions.
 pub(super) async fn check_conf_config(call: &Call, json: bool, kind: CtxKind, ctx_id: i64) -> Result<Result<Vec<String>, Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let plugins: Vec<String> = gdb::enabled_conference_plugins(pool)
+    let plugins: Vec<String> = gdb::enabled_conference_plugins(pool, &call.ctx.app.encryption_keys)
         .await?
         .into_iter()
         .map(|p| p.name)
@@ -156,51 +156,63 @@ pub(super) fn active_by_dates(
     None
 }
 
-/// A remote status check can close an expired meeting, or save a new
-/// end date. Resolve the read-only checks before starting another write.
-pub(super) async fn active_for_policy(
+/// `WebConference#active?`, with the saves a status check makes (a new end
+/// date, or closing an expired meeting).
+pub(super) async fn active_for_policy<'a>(
     ctx: &crate::ctx::Ctx,
-    c: &gdb::WebConferenceRow,
+    c: impl Into<super::conf_join::ConfRef<'a>>,
 ) -> Result<bool, Fallback> {
-    let now = ctx.clock.now_naive();
-    if let Some(active) = active_by_dates(now, c.start_at, c.end_at, c.ended_at) {
-        return Ok(active);
-    }
-    if c.kind.as_deref() != Some("BigBlueButtonConference")
-        || c.started_at.is_some() && c.end_at.is_some_and(|e| e < now)
-    {
-        return Err(Fallback("conference plugin status or close"));
-    }
-    let pool = ctx.app.db.default_pool();
-    let bbb = Bbb::load(ctx).await?;
-    let key = c.conference_key.as_deref().unwrap_or_default();
-    let xml = bbb.request(pool, ctx.app.test_mode, "isMeetingRunning", &[("meetingID", key)], bbb.uses_fallback(c.settings.as_deref())).await?;
-    let running = xml.as_deref().and_then(|x| bbb::top_level_text(x, "running")).as_deref() == Some("true");
-    if running && (c.end_at.is_none() && c.duration.is_some() || c.end_at.is_some_and(|e| e < now - chrono::Duration::minutes(15))) {
-        return Err(Fallback("BigBlueButton live meeting date repair"));
-    }
-    Ok(running)
+    active_with(ctx, c, None).await
 }
 
-/// `WebConference#active?` (including BBB `isMeetingRunning` when timestamps
-/// don't decide). Matches `app/models/web_conference.rb` lines 410-412 literally.
-async fn conference_active(
+/// [`active_for_policy`] on a conference object whose Wimba session is
+/// already open (`@auth_cookie` is per object).
+pub(super) async fn active_with<'a>(
     ctx: &crate::ctx::Ctx,
-    c: &ConferenceFullRow,
-    now: NaiveDateTime,
+    c: impl Into<super::conf_join::ConfRef<'a>>,
+    session: Option<&super::wimba::Wimba>,
 ) -> Result<bool, Fallback> {
-    if let Some(active) = active_by_dates(now, c.start_at, c.end_at, c.ended_at) {
+    use super::conf_join::{Conf, Status, check_active};
+    let c = c.into();
+    let now = ctx.clock.now_naive();
+    if let Some(active) = active_by_dates(now, c.times.start_at, c.times.end_at, c.times.ended_at) {
         return Ok(active);
     }
-    if c.kind.as_deref() == Some("BigBlueButtonConference") {
-        let Some(ref key) = c.conference_key else { return Ok(false) };
-        let bbb = Bbb::load(ctx).await?;
-        let fb = bbb.uses_fallback(c.settings.as_deref());
-        let xml = bbb.request(ctx.app.db.default_pool(), ctx.app.test_mode, "isMeetingRunning", &[("meetingID", key)], fb).await?;
-        return Ok(xml.as_deref().and_then(|x| bbb::top_level_text(x, "running")).as_deref() == Some("true"));
+    let pool = ctx.app.db.default_pool();
+    let mut conf = Conf::from_ref(&c)?;
+    let mut memo = None;
+    let test_mode = ctx.app.test_mode;
+    let (ctx_type, ctx_id) = (c.context_type, c.context_id);
+    match c.kind {
+        Some("BigBlueButtonConference") => {
+            let bbb = Bbb::load(ctx).await?;
+            check_active(pool, test_mode, Status::Bbb(&bbb), &mut conf, ctx_type, ctx_id, now, false, &mut memo).await
+        }
+        Some("WimbaConference") => {
+            let loaded;
+            let wimba = match session {
+                Some(w) => w,
+                None => {
+                    loaded = super::wimba::Wimba::load(ctx).await?;
+                    &loaded
+                }
+            };
+            check_active(pool, test_mode, Status::Wimba(wimba), &mut conf, ctx_type, ctx_id, now, false, &mut memo).await
+        }
+        // `WebConference#conference_status` is `:active`
+        _ => check_active(pool, test_mode, Status::Known(true), &mut conf, ctx_type, ctx_id, now, false, &mut memo).await,
     }
-    // Wimba / default
-    Ok(true)
+}
+
+/// `active?` on an object that may already hold `@conference_active`: the
+/// dates decide first, then the remembered status, then a new check.
+async fn active_memoized(ctx: &crate::ctx::Ctx, c: &ConferenceFullRow, memo: &mut Option<bool>) -> Result<bool, Fallback> {
+    if let Some(a) = active_by_dates(ctx.clock.now_naive(), c.start_at, c.end_at, c.ended_at).or(*memo) {
+        return Ok(a);
+    }
+    let a = active_for_policy(ctx, c).await?;
+    *memo = Some(a);
+    Ok(a)
 }
 
 /// `BigBlueButtonConference#end_meeting`.
@@ -219,105 +231,8 @@ async fn bbb_end_meeting(
     Ok(())
 }
 
-/// Parse `<recordings><recording>...</recording></recordings>` XML from BBB
-/// `getRecordings` into `recording_formats` hashes.
-fn parse_bbb_recordings(xml: &str) -> Vec<Value> {
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find("<recording>") {
-        rest = &rest[start + "<recording>".len()..];
-        let Some(end) = rest.find("</recording>") else { break };
-        let chunk = &rest[..end];
-        rest = &rest[end + "</recording>".len()..];
-
-        let state = extract_tag(chunk, "state").unwrap_or_default();
-        let record_id = extract_tag(chunk, "recordID").unwrap_or_default();
-        let name = extract_tag(chunk, "name");
-        let start_time = extract_tag(chunk, "startTime")
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-
-        let mut formats = Vec::new();
-        if let Some(ps) = chunk.find("<playback>") {
-            if let Some(pe) = chunk[ps..].find("</playback>") {
-                let mut pb = &chunk[ps + "<playback>".len()..ps + pe];
-                while let Some(fs) = pb.find("<format>") {
-                    pb = &pb[fs + "<format>".len()..];
-                    let Some(fe) = pb.find("</format>") else { break };
-                    let fchunk = &pb[..fe];
-                    pb = &pb[fe + "</format>".len()..];
-                    let ftype = extract_tag(fchunk, "type");
-                    let furl = extract_tag(fchunk, "url");
-                    let flen = extract_tag(fchunk, "length");
-                    let show_to_students = flen.is_some() || ftype.as_deref() == Some("notes");
-                    let translated = ftype.as_deref().map(translate_playback_type);
-                    let mut fm = Map::new();
-                    if let Some(t) = &ftype {
-                        fm.insert("type".into(), json!(t));
-                    }
-                    if let Some(u) = furl {
-                        fm.insert("url".into(), json!(u));
-                    }
-                    if let Some(l) = &flen {
-                        fm.insert("length".into(), json!(l));
-                    }
-                    if let Some(tr) = translated {
-                        fm.insert("translated_type".into(), json!(tr));
-                    }
-                    fm.insert("show_to_students".into(), json!(show_to_students));
-                    formats.push(Value::Object(fm));
-                }
-            }
-        }
-        let duration_minutes = formats
-            .iter()
-            .find_map(|f| f.get("length").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).and_then(|s| s.parse::<i64>().ok()));
-        let mut obj = Map::new();
-        obj.insert("recording_id".into(), json!(record_id));
-        obj.insert("title".into(), json!(name));
-        obj.insert("duration_minutes".into(), match duration_minutes {
-            Some(d) => json!(d),
-            None => Value::Array(formats.clone()), // Rails returns recording_formats array if no length found
-        });
-        obj.insert("playback_url".into(), Value::Null);
-        obj.insert("playback_formats".into(), Value::Array(formats));
-        obj.insert("created_at".into(), json!(start_time));
-        obj.insert("_state".into(), json!(state));
-        out.push(Value::Object(obj));
-    }
-    out
-}
-
-fn translate_playback_type(t: &str) -> &str {
-    match t {
-        "notes" => "Notes",
-        "presentation" => "Presentation",
-        "statistics" => "Statistics",
-        "podcast" => "Podcast",
-        "video" => "Video",
-        other => other,
-    }
-}
-
-fn extract_tag(chunk: &str, name: &str) -> Option<String> {
-    let open = format!("<{name}>");
-    let close = format!("</{name}>");
-    let s = chunk.find(&open)? + open.len();
-    let e = chunk[s..].find(&close)?;
-    let inner = &chunk[s..s + e];
-    if inner.is_empty() {
-        return None;
-    }
-    Some(
-        inner
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&amp;", "&"),
-    )
-}
-
+/// `fetch_recordings` for one loaded conference: none unless it's a
+/// BigBlueButton conference with a key and `settings[:record]`.
 async fn fetch_bbb_recordings(
     ctx: &crate::ctx::Ctx,
     c: &ConferenceFullRow,
@@ -329,20 +244,10 @@ async fn fetch_bbb_recordings(
     if !yaml_get_bool_pub(c.settings.as_deref(), "record") {
         return Ok(vec![]);
     }
-    let bbb = Bbb::load(ctx).await?;
-    let fb = bbb.uses_fallback(c.settings.as_deref());
-    let Some(xml) = bbb.request(ctx.app.db.default_pool(), ctx.app.test_mode, "getRecordings", &[("meetingID", key)], fb).await? else {
-        return Ok(vec![]);
-    };
-    Ok(parse_bbb_recordings(&xml))
+    let recorded = bbb::Recorded { id: c.id, key, settings: c.settings.as_deref() };
+    Bbb::load(ctx).await?.fetch_recordings(ctx.app.db.default_pool(), ctx.app.test_mode, &recorded).await
 }
 
-fn strip_state(mut v: Value) -> Value {
-    if let Value::Object(ref mut m) = v {
-        m.remove("_state");
-    }
-    v
-}
 
 // ===========================================================================
 // 1. recording_ready (Course + Group)
@@ -398,10 +303,15 @@ async fn serve_recording_ready(
         let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
             return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
         };
-        if conf.kind.as_deref() != Some("BigBlueButtonConference") {
-            return Err(Fallback("recording_ready conference type"));
-        }
-        if !plugins.iter().any(|p| p == "big_blue_button") {
+        // `@conference.config[:secret_dec]`: only BigBlueButton's config has a
+        // secret; a type with no config raises
+        let has_config = match conf.kind.as_deref() {
+            Some("BigBlueButtonConference") => plugins.iter().any(|p| p == "big_blue_button"),
+            Some("WimbaConference") => plugins.iter().any(|p| p == "wimba"),
+            Some("LtiConference") => super::before::conference_tool_configured(&call.ctx, kind.type_name(), ctx_id).await?,
+            _ => false,
+        };
+        if !has_config {
             let path_key = if kind == CtxKind::Course { "course_id" } else { "group_id" };
             let act = crate::rescue::Action {
                 controller: "conferences",
@@ -413,11 +323,15 @@ async fn serve_recording_ready(
             let raised = crate::rescue::Raised { class: "NoMethodError", message: "undefined method '[]' for nil" };
             return crate::rescue::api_error(&call, &facts, &act, &raised).await;
         }
-        let bbb = Bbb::load(&call.ctx).await?;
-        let secret = bbb.secret(false).unwrap_or_default().to_string();
+        let secret = match conf.kind.as_deref() {
+            Some("BigBlueButtonConference") => Bbb::load(&call.ctx).await?.secret(false).map(str::to_string),
+            _ => None,
+        };
+        // `decode_jwt(token, [secret])` adds the JWT keys; a nil secret never verifies
+        let keys: Vec<String> = secret.into_iter().chain(crate::security_yml::jwt_encryption_keys()?.iter().cloned()).collect();
         let signed = call.params.get("signed_parameters").unwrap_or("");
         let now_ts = call.ctx.clock.now_naive().and_utc().timestamp();
-        let Some(claims) = crate::file_store::decode_jwt(signed, &[secret], now_ts) else {
+        let Some(claims) = crate::file_store::decode_jwt(signed, &keys, now_ts) else {
             return Ok(call.error(ApiError::Json(
                 StatusCode::UNAUTHORIZED,
                 json!({ "status": "unauthorized", "errors": [{ "message": "JWT signature invalid" }] }),
@@ -567,12 +481,7 @@ async fn settings_action(
     let Some(conf) = conf else {
         return super::before::context_not_found(&req, &shell, &headers, unauth_page.1, Some("conferences")).await;
     };
-    let now = req.ctx.clock.now_naive();
-    let finished = if conf.started_at.is_some() {
-        !conference_active(&req.ctx, &conf, now).await?
-    } else {
-        false
-    };
+    let finished = conf.started_at.is_some() && !active_for_policy(&req.ctx, &conf).await?;
     if !(can_create && can_edit && !finished) {
         if !req.html_format {
             return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
@@ -588,13 +497,69 @@ async fn settings_action(
         )
         .await;
     }
-    if conf.kind.as_deref() != Some("BigBlueButtonConference") {
-        return Err(Fallback("conference settings advanced url"));
+    // `has_advanced_settings?`: only Wimba answers `admin_settings_url`
+    if conf.kind.as_deref() == Some("WimbaConference") {
+        // `active?` may have saved new dates
+        let conf = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf.id).await?.ok_or(Fallback::AFTER_WRITE)?;
+        // the Page Error the nil redirect raises keeps the controller's tab
+        crate::after_write::note_error_at(crate::page::error_pages::ErrorAt {
+            ctx: Some((kind.type_name(), ctx_id)),
+            tab: Some("conferences"),
+            ..Default::default()
+        });
+        return wimba_admin_settings_redirect(&req, &shell, &conf).await;
     }
     let target = format!("{}{}/conferences/{}", shell.base_url, kind.path(ctx_id), conf.id);
     super::before::flash_redirect(&req, &headers, &target, "error", "The conference does not have an advanced settings page")
 }
 
+
+/// `redirect_to @conference.admin_settings_url(@current_user)` for Wimba:
+/// create the room (saving its key) and touch the conference, make the user
+/// its admin, then send them to the room's settings with an auth token.
+/// Rails raises on redirecting to the nil a failed call returns.
+async fn wimba_admin_settings_redirect(req: &Req, shell: &Shell, conf: &ConferenceFullRow) -> Result<Response, Fallback> {
+    use super::wimba::{Wimba, WimbaUser, wimba_id};
+    let nil_redirect = || Fallback::raised("ActionController::ActionControllerError", "Cannot redirect to nil!".into());
+    let nil_redirect_after_write = || Fallback::after_write(crate::after_write::RubyError {
+        class: "ActionController::ActionControllerError",
+        message: "Cannot redirect to nil!".into(),
+    });
+    let pool = req.ctx.app.db.default_pool();
+    let test_mode = req.ctx.app.test_mode;
+    let now = req.ctx.clock.now_naive();
+    let wimba = Wimba::load(&req.ctx).await?;
+    let room = wimba_id(&super::wimba::conference_uuid(pool, conf.id).await?);
+    let user = WimbaUser::load(pool, &shell.user).await?;
+    // `initiate_conference`
+    if conf.conference_key.is_none() {
+        let title: String = conf.title.as_deref().unwrap_or_default().chars().take(50).collect();
+        let opts = [("target", room.as_str()), ("longname", &title), ("preview", "0"), ("auto_open_new_archives", "1")];
+        if wimba.send_request(pool, test_mode, "createClass", &opts).await?.is_none() {
+            return Err(nil_redirect());
+        }
+        let mut c = super::conf_join::Conf::from_ref(&conf.into())?;
+        c.set_conference_key(conf.uuid.clone().unwrap_or_default());
+        let mut tx = pool.begin().await?;
+        c.save(&mut tx, &conf.context_type, conf.context_id, now).await?;
+        tx.commit().await?;
+    }
+    // `touch`
+    canvas_db::conference_join_rows::touch_conference(pool, conf.id, now).await.map_err(Fallback::after_write)?;
+    let after = |r: Result<bool, Fallback>| r.map_err(Fallback::after_write);
+    if !after(wimba.add_user_to_conference(pool, test_mode, &room, &user, "ClassAdmin").await)? {
+        return Err(nil_redirect_after_write());
+    }
+    let token = wimba.auth_token(pool, test_mode, &user).await.map_err(Fallback::after_write)?;
+    let Some(token) = token else { return Err(nil_redirect_after_write()) };
+    let url = format!(
+        "http://{}/admin/class/create_manage_frameset.html.epl?hzA={}&class_id={}",
+        wimba.server(),
+        crate::api::params::cgi_escape(&token),
+        crate::api::params::cgi_escape(&room),
+    );
+    Ok(crate::redirect::found(&url))
+}
 
 // ===========================================================================
 // 3. recording (GET) & delete_recording (DELETE)
@@ -659,11 +624,18 @@ async fn recording_action(
         return Ok(unauthorized(&call));
     }
     let body = if let Some(rec_id) = call.params.get("recording_id") {
-        let recs = fetch_bbb_recordings(&call.ctx, &conf).await?;
-        recs.into_iter()
-            .find(|r| r.get("recording_id").and_then(|v| v.as_str()) == Some(rec_id))
-            .map(strip_state)
-            .unwrap_or_else(|| json!({}))
+        // `recording(recording_id)`: the first fetched one with that id
+        let mut found = None;
+        for r in fetch_bbb_recordings(&call.ctx, &conf).await? {
+            if bbb::recording_get(&r, "recordID")?.and_then(Value::as_str) == Some(rec_id) {
+                found = Some(r);
+                break;
+            }
+        }
+        match found {
+            Some(r) => bbb::recording_formats(&r)?,
+            None => json!({}),
+        }
     } else {
         json!({})
     };
@@ -735,8 +707,9 @@ async fn delete_recording_action(
             let xml = bbb
                 .request(pool, call.ctx.app.test_mode, "deleteRecordings", &[("recordID", rec_id)], fb)
                 .await?;
-            xml.as_deref()
-                .and_then(|x| bbb::top_level_text(x, "deleted"))
+            xml.as_ref()
+                .and_then(|r| r.get("deleted"))
+                .and_then(|v| v.as_str())
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"))
         } else {
             false
@@ -817,7 +790,7 @@ async fn destroy_action(
         if let Ok(bbb) = Bbb::load(&call.ctx).await {
             let fb = bbb.uses_fallback(conf.settings.as_deref());
             for rec in &recs {
-                if let Some(rid) = rec.get("recording_id").and_then(|v| v.as_str()) {
+                if let Some(rid) = bbb::recording_get(rec, "recordID").map_err(Fallback::after_write)?.and_then(Value::as_str) {
                     let _ = bbb
                         .request(pool, call.ctx.app.test_mode, "deleteRecordings", &[("recordID", rid)], fb)
                         .await;
@@ -828,11 +801,7 @@ async fn destroy_action(
     if json_req {
         let mut destroyed = conf;
         destroyed.has_calendar_event = false;
-        let recs_out: Vec<Value> = recs
-            .into_iter()
-            .filter(|r| r.get("_state").and_then(|v| v.as_str()) != Some("deleted"))
-            .map(strip_state)
-            .collect();
+        let recs_out = bbb::live_recordings(&recs).map_err(Fallback::after_write)?;
         Ok(call.json(conference_as_json_plain(&destroyed, recs_out)))
     } else {
         Ok(crate::redirect::found(&format!("{}{}/conferences", call.origin, kind.path(ctx_id))))
@@ -929,23 +898,18 @@ async fn close_action(
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
         return Err(Fallback::not_found_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
     };
-    if !matches!(conf.kind.as_deref(), Some("BigBlueButtonConference" | "WimbaConference")) {
-        return Err(Fallback("conference close plugin"));
-    }
     let can_close = r.create_conferences && (conf.user_id == Some(me) || r.content_delete);
     if !can_close {
         return Ok(unauthorized(&call));
     }
     let now = call.ctx.clock.now_naive();
-    let active = conference_active(&call.ctx, &conf, now).await?;
+    let active = active_for_policy(&call.ctx, &conf).await?;
+    // `active?` remembers a status it asked the plugin for
+    let memo = active_by_dates(now, conf.start_at, conf.end_at, conf.ended_at).is_none().then_some(active);
+    // and may have saved new dates
+    let conf = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf.id).await?.ok_or(Fallback::AFTER_WRITE)?;
     if !active {
         return Ok(call.json(json!({ "message": "conference is not active", "status": "bad_request" })));
-    }
-    if conf.kind.as_deref() == Some("WimbaConference")
-        && conf.duration.is_none()
-        && matches!(call.ctx.clock, crate::ctx::Clock::Frozen(_))
-    {
-        return Err(Fallback("web_conference long_running active? check"));
     }
     // `BigBlueButtonConference#close` calls `end_meeting` then `super` (`ended_at = Time.now; save`)
     let _ = bbb_end_meeting(&call.ctx, &conf).await;
@@ -964,14 +928,8 @@ async fn close_action(
         closed.settings = Some(s);
     }
     let recs = fetch_bbb_recordings(&call.ctx, &closed).await.map_err(Fallback::after_write)?;
-    let recs_out: Vec<Value> = recs
-        .into_iter()
-        .filter(|r| r.get("_state").and_then(|v| v.as_str()) != Some("deleted"))
-        .map(strip_state)
-        .collect();
-    let after_active = conference_active(&call.ctx, &closed, now).await.map_err(Fallback::after_write)?;
-    let finished = closed.started_at.is_some() && !after_active;
-    let body = conference_with_perms_json(&call, kind, ctx_id, &r, &closed, recs_out, finished).await?;
+    let recs_out = bbb::live_recordings(&recs).map_err(Fallback::after_write)?;
+    let body = conference_with_perms_json(&call, kind, ctx_id, &r, &closed, recs_out, memo).await.map_err(Fallback::after_write)?;
     Ok(call.json(body))
 }
 
@@ -1033,12 +991,16 @@ async fn update_action(
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
         return Err(Fallback::not_found_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
     };
-    if !matches!(conf.kind.as_deref(), Some("BigBlueButtonConference" | "WimbaConference")) {
-        return Err(Fallback("conference update plugin"));
-    }
+    super::before::web_conference_class(conf.kind.as_deref())?;
     let now = call.ctx.clock.now_naive();
-    let active = conference_active(&call.ctx, &conf, now).await?;
-    let finished = conf.started_at.is_some() && !active;
+    // the `:update` policy's `finished?`
+    let active = match conf.started_at {
+        Some(_) => Some(active_for_policy(&call.ctx, &conf).await?),
+        None => None,
+    };
+    let memo = active.filter(|_| active_by_dates(now, conf.start_at, conf.end_at, conf.ended_at).is_none());
+    let finished = active == Some(false);
+    let conf = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf.id).await?.ok_or(Fallback::AFTER_WRITE)?;
     if !(r.create_conferences && r.content_edit && !finished) {
         if !json_req {
             return Err(Fallback::unauthorized_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
@@ -1057,9 +1019,7 @@ async fn update_action(
         return Err(Fallback::raised("ActiveModel::UnknownAttributeError",
             format!("unknown attribute 'sync_attendees' for {class}. caused by undefined method 'sync_attendees=' for an instance of {class}")));
     }
-    if call.params.has("web_conference[lti_settings]") {
-        return Err(Fallback("conference update lti_settings"));
-    }
+    let lti_param = super::conf_writes::lti_settings_param(&call).map(super::conf_writes::strong_anything_ruby);
     let mut val_errs: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
     let title = match call.params.get("web_conference[title]") {
         Some(t) => {
@@ -1105,6 +1065,26 @@ async fn update_action(
             },
         },
     };
+    // `validate :lti_tool_valid, if: -> { conference_type == "LtiConference" }`
+    // `settings` is read only by BigBlueButton's `user_settings`, the
+    // `lti_settings=` writer, and `lti_tool_valid`
+    let is_lti = conf.conference_type.as_deref() == Some("LtiConference");
+    let reads_settings = conf.kind.as_deref() == Some("BigBlueButtonConference") || lti_param.is_some() || is_lti;
+    let mut settings = if reads_settings { super::conf_writes::decode_settings(conf.settings.as_deref())? } else { vec![] };
+    if let Some(v) = &lti_param {
+        let key = canvas_core::yaml::RubyValue::Symbol("lti_settings".into());
+        match settings.iter_mut().find(|(k, _)| *k == key) {
+            Some(e) => e.1 = v.clone(),
+            None => settings.push((key, v.clone())),
+        }
+    }
+    if is_lti {
+        let lti = super::conf_writes::lti_settings_of(&settings);
+        if let Some(msg) = super::before::lti_tool_error(&call.ctx, kind.type_name(), ctx_id, lti).await? {
+            val_errs.push(("settings", msg, msg));
+        }
+    }
+    super::conf_writes::sort_errors(&mut val_errs);
     if !val_errs.is_empty() {
         let res = call.enc.render(StatusCode::BAD_REQUEST, crate::api::error::record_errors(&val_errs));
         let res = if !call.ctx.api {
@@ -1127,7 +1107,10 @@ async fn update_action(
         }
     };
     let new_settings = if conf.kind.as_deref() == Some("BigBlueButtonConference") {
-        super::conf_writes::merge_bbb_settings_yaml(conf.settings.as_deref(), given_us.as_deref())?
+        super::conf_writes::merge_bbb_settings(&mut settings, given_us.as_deref());
+        canvas_core::yaml::encode_ruby(&canvas_core::yaml::RubyValue::Hash(settings))
+    } else if lti_param.is_some() {
+        canvas_core::yaml::encode_ruby(&canvas_core::yaml::RubyValue::Hash(settings))
     } else {
         conf.settings.clone().unwrap_or_else(|| "--- {}\n".to_string())
     };
@@ -1228,7 +1211,7 @@ async fn update_action(
     if let Some(opts) = &delayed {
         super::conf_writes::enqueue_invitations(
             &mut tx,
-            conf.kind.as_deref().expect("supported conference plugin"),
+            conf.kind.as_deref().unwrap_or("WebConference"),
             conf.id,
             &raw_member_ids,
             opts,
@@ -1264,22 +1247,22 @@ async fn update_action(
             .await?
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let recs = fetch_bbb_recordings(&call.ctx, &updated).await.map_err(Fallback::after_write)?;
-        let recs_out: Vec<Value> = recs
-            .into_iter()
-            .filter(|r| r.get("_state").and_then(|v| v.as_str()) != Some("deleted"))
-            .map(strip_state)
-            .collect();
-        // A schedule change can make a previously active conference finished.
-        let finished = updated.started_at.is_some()
-            && !conference_active(&call.ctx, &updated, now)
-                .await
-                .map_err(Fallback::after_write)?;
-        let mut body = conference_with_perms_json(&call, kind, ctx_id, &r, &updated, recs_out, finished)
+        let recs_out = bbb::live_recordings(&recs).map_err(Fallback::after_write)?;
+        let mut body = conference_with_perms_json(&call, kind, ctx_id, &r, &updated, recs_out, memo)
             .await
             .map_err(Fallback::after_write)?;
         // WebConference#invite_users_from_context has loaded the invitees association
         // before adding users. The separate user_ids lookup sees the new members.
         body["invitees_ids"] = json!(existing_invitees);
+        // `user_ids` reads the participants association, whose built (new)
+        // records come before the persisted ones
+        let built: Vec<i64> = to_invite.iter().copied().filter(|u| !existing_parts.iter().any(|(id, _)| id == u)).collect();
+        if !built.is_empty() {
+            let persisted = body["user_ids"].as_array().cloned().unwrap_or_default();
+            let mut ids: Vec<Value> = built.iter().map(|u| json!(u)).collect();
+            ids.extend(persisted.into_iter().filter(|v| v.as_i64().is_none_or(|u| !built.contains(&u))));
+            body["user_ids"] = Value::Array(ids);
+        }
         // A newly created event does not replace the cached nil association.
         body["has_calendar_event"] = json!(i64::from(conf.has_calendar_event && updated.has_calendar_event));
         Ok(call.json(body))
@@ -1295,7 +1278,7 @@ async fn conference_with_perms_json(
     r: &Rights,
     c: &ConferenceFullRow,
     recordings: Vec<Value>,
-    finished: bool,
+    memo: Option<bool>,
 ) -> Result<Value, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(call).expect("require_user");
@@ -1337,7 +1320,9 @@ async fn conference_with_perms_json(
     let cc = r.create_conferences;
     let read = (participant && r.read) || (cc && (r.content_add || r.content_delete || r.content_edit));
     let author = c.user_id == Some(me);
-    let resume = c.duration.is_none() && author && !finished && c.started_at.is_some();
+    let mut memo = memo;
+    let resume = participant && r.read && c.duration.is_none() && active_memoized(&call.ctx, c, &mut memo).await?;
+    let finished = c.started_at.is_some() && !active_memoized(&call.ctx, c, &mut memo).await?;
     m.insert(
         "permissions".into(),
         json!({

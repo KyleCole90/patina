@@ -1,10 +1,9 @@
-//! `ConferencesController#join` for a BigBlueButton conference the viewer may
-//! initiate: `add_attendee` (and `restart` if it ended), then `craft_url`,
-//! whose `initiate_conference` asks BigBlueButton to `create` the meeting.
-//! Rails redirects to the signed `join` URL when BigBlueButton answers
-//! SUCCESS, else back to the course with a flash error. The asset access is
-//! logged either way. Everything that could send the request to Rails is
-//! decided before the first write.
+//! `ConferencesController#join`: `valid_config?`, the `active?` checks,
+//! `add_attendee` (and `restart` if it ended), then `craft_url` for the
+//! conference's class: BigBlueButton `create` and a signed `join` URL,
+//! Wimba `createClass` and a launcher URL, and LtiConference's
+//! ArgumentError that the action's `rescue` captures. A `nil` URL goes back
+//! to the context with a flash error. The asset access is logged either way.
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -14,6 +13,7 @@ use canvas_db::groups_collab_store as gdb;
 use chrono::{Duration, NaiveDateTime};
 
 use super::bbb::{self, Bbb};
+use super::wimba::{Wimba, WimbaUser, wimba_id};
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::{self, CourseShell, GroupShell, Page, Req, Shell};
@@ -23,9 +23,11 @@ pub async fn course_join(
     Path((course_id, conf_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let headers = req.headers().clone();
-    let is_post = req.method() == axum::http::Method::POST;
-    page::serve_csrf_exempt(app, req, move |req| join(req, true, is_post, course_id, conf_id, headers)).await
+    let (parts, body) = req.into_parts();
+    let original = parts.clone();
+    let is_post = parts.method == axum::http::Method::POST;
+    let req = Request::from_parts(parts, body);
+    page::serve_csrf_exempt(app, req, move |req| join(req, true, is_post, course_id, conf_id, original)).await
 }
 
 pub async fn group_join(
@@ -33,9 +35,11 @@ pub async fn group_join(
     Path((group_id, conf_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let headers = req.headers().clone();
-    let is_post = req.method() == axum::http::Method::POST;
-    page::serve_csrf_exempt(app, req, move |req| join(req, false, is_post, group_id, conf_id, headers)).await
+    let (parts, body) = req.into_parts();
+    let original = parts.clone();
+    let is_post = parts.method == axum::http::Method::POST;
+    let req = Request::from_parts(parts, body);
+    page::serve_csrf_exempt(app, req, move |req| join(req, false, is_post, group_id, conf_id, original)).await
 }
 
 fn sym(s: &str) -> RubyValue {
@@ -45,17 +49,6 @@ fn sym(s: &str) -> RubyValue {
 /// Ruby truthiness.
 fn truthy(v: Option<&RubyValue>) -> bool {
     !matches!(v, None | Some(RubyValue::Nil | RubyValue::Bool(false)))
-}
-
-/// `to_param.to_s` of a settings value in `to_query`.
-fn param(v: Option<&RubyValue>) -> Result<String, Fallback> {
-    Ok(match v {
-        None | Some(RubyValue::Nil) => String::new(),
-        Some(RubyValue::Str(s) | RubyValue::Symbol(s)) => s.clone(),
-        Some(RubyValue::Bool(b)) => b.to_string(),
-        Some(RubyValue::Int(n)) => n.to_string(),
-        Some(_) => return Err(Fallback("conference join settings value")),
-    })
 }
 
 /// The conference's `settings` hash.
@@ -87,19 +80,86 @@ impl Settings {
     }
 }
 
-/// The conference as `join` changes it.
-struct Conf {
+/// What `active?` reads of a loaded conference.
+pub(super) struct ConfRef<'a> {
+    pub id: i64,
+    pub kind: Option<&'a str>,
+    pub context_type: &'a str,
+    pub context_id: i64,
+    pub duration: Option<f64>,
+    pub times: ConferenceTimes,
+}
+
+impl<'a> From<&'a gdb::WebConferenceRow> for ConfRef<'a> {
+    fn from(c: &'a gdb::WebConferenceRow) -> Self {
+        ConfRef {
+            id: c.id,
+            kind: c.kind.as_deref(),
+            context_type: &c.context_type,
+            context_id: c.context_id,
+            duration: c.duration,
+            times: ConferenceTimes {
+                started_at: c.started_at,
+                start_at: c.start_at,
+                end_at: c.end_at,
+                ended_at: c.ended_at,
+                conference_key: c.conference_key.clone(),
+                settings: c.settings.clone(),
+            },
+        }
+    }
+}
+
+impl<'a> From<&'a canvas_db::conference_extra_rows::ConferenceFullRow> for ConfRef<'a> {
+    fn from(c: &'a canvas_db::conference_extra_rows::ConferenceFullRow) -> Self {
+        ConfRef {
+            id: c.id,
+            kind: c.kind.as_deref(),
+            context_type: &c.context_type,
+            context_id: c.context_id,
+            duration: c.duration,
+            times: ConferenceTimes {
+                started_at: c.started_at,
+                start_at: c.start_at,
+                end_at: c.end_at,
+                ended_at: c.ended_at,
+                conference_key: c.conference_key.clone(),
+                settings: c.settings.clone(),
+            },
+        }
+    }
+}
+
+/// The conference as `join` and `active?` change it.
+pub(super) struct Conf {
     id: i64,
     duration: Option<f64>,
     saved: ConferenceTimes,
     cur: ConferenceTimes,
     settings: Settings,
+    /// Only BigBlueButton has `user_setting_fields` for `merge_user_settings`.
+    bbb: bool,
 }
 
 impl Conf {
+    pub(super) fn from_ref(c: &ConfRef) -> Result<Conf, Fallback> {
+        Ok(Conf {
+            id: c.id,
+            duration: c.duration,
+            cur: c.times.clone(),
+            saved: c.times.clone(),
+            settings: Settings::decode(c.times.settings.as_deref())?,
+            bbb: c.kind == Some("BigBlueButtonConference"),
+        })
+    }
+
     /// `save`: `infer_conference_details`, `merge_user_settings`, the UPDATE when
     /// a column changed, and `touch_context` (an after_save, so always).
-    async fn save(&mut self, tx: &mut canvas_db::PgConnection, ctx_type: &str, ctx_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
+    pub(super) fn set_conference_key(&mut self, key: String) {
+        self.cur.conference_key = Some(key);
+    }
+
+    pub(super) async fn save(&mut self, tx: &mut canvas_db::PgConnection, ctx_type: &str, ctx_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
         let c = &mut self.cur;
         c.start_at = c.start_at.or(c.started_at);
         c.end_at = c.end_at.or(c.ended_at);
@@ -111,11 +171,16 @@ impl Conf {
         {
             c.ended_at = Some(s);
         }
-        self.settings.merge_user_settings();
-        let encoded = self.settings.encode();
-        // a serialized column is written when its YAML changes
-        if self.saved.settings.as_deref().map(str::trim_end) != Some(encoded.trim_end()) {
-            c.settings = Some(encoded);
+        if self.bbb {
+            self.settings.merge_user_settings();
+        }
+        // a serialized column is written when its YAML changes; only BBB's
+        // save reads a NULL `settings` (initializing it to `{}`)
+        if self.bbb || self.saved.settings.is_some() {
+            let encoded = self.settings.encode();
+            if self.saved.settings.as_deref().map(str::trim_end) != Some(encoded.trim_end()) {
+                c.settings = Some(encoded);
+            }
         }
         if *c != self.saved {
             jdb::update_conference(tx, self.id, c, now).await?;
@@ -140,8 +205,9 @@ async fn join(
     is_post: bool,
     raw_ctx: String,
     raw_conf: String,
-    headers: axum::http::HeaderMap,
+    parts: axum::http::request::Parts,
 ) -> Result<Response, Fallback> {
+    let headers = &parts.headers;
     if is_post {
         let csrf_header = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
         crate::api::verify_authenticity_token(&req.ctx, &req.params, csrf_header)?;
@@ -158,7 +224,7 @@ async fn join(
         return Ok(res);
     }
     let pool = req.ctx.app.db.default_pool();
-    let plugins = gdb::enabled_conference_plugins(pool).await?;
+    let plugins = gdb::enabled_conference_plugins(pool, &req.ctx.app.encryption_keys).await?;
     let extra = &[
         "read",
         "create_conferences",
@@ -220,6 +286,7 @@ async fn join(
     let Some(row) = row else {
         return super::before::context_not_found(&req, &shell, &headers, wrap_page, Some("conferences")).await;
     };
+    super::before::web_conference_class(row.kind.as_deref())?;
     let me = shell.user.id;
     let my_type = jdb::participant_type(pool, row.id, me).await?;
     let can_join = (my_type.is_some() && can_read) || (cc && (can_add || can_edit || can_del));
@@ -227,6 +294,8 @@ async fn join(
         if !req.html_format {
             return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(if is_course { "Course" } else { "Group" }, ctx_id, Some("conferences"))));
         }
+        // nothing called `js_env` before `authorized_action`
+        let wrap_page = Box::new(move |p| Page { js_env_from_view: true, ..wrap_page(p) });
         return super::pages::render_unauthorized_page(
             &req,
             &shell,
@@ -238,16 +307,42 @@ async fn join(
         )
         .await;
     }
-    // `valid_config?`
-    if row.kind.as_deref() != Some("BigBlueButtonConference") || !plugins.iter().any(|p| p.name == "big_blue_button") {
-        return Err(Fallback("conference join plugin"));
-    }
+    // `valid_config?`: the conference's class has a `WebConference.config`
+    let plugin = |name: &str| plugins.iter().any(|p| p.name == name);
+    let provider = match row.kind.as_deref() {
+        Some("BigBlueButtonConference") if plugin("big_blue_button") => Some(Provider::Bbb(Bbb::load(&req.ctx).await?)),
+        Some("WimbaConference") if plugin("wimba") => Some(Provider::Wimba(Wimba::load(&req.ctx).await?)),
+        Some("LtiConference") if super::before::conference_tool_configured(&req.ctx, ctx_type, ctx_id).await? => Some(Provider::Lti),
+        _ => None,
+    };
+    let Some(provider) = provider else {
+        let msg = crate::i18n::t(&shell.locale, "conferences.type_disabled_error", "This type of conference is no longer enabled for this Canvas site", &[]);
+        return super::before::flash_redirect_with(
+            &req.ctx.app.cookie_key,
+            req.ctx.clock.now().timestamp(),
+            headers,
+            &format!("{}{ctx_path}/conferences", shell.base_url),
+            "error",
+            &msg,
+            true,
+        );
+    };
+    let status = match &provider {
+        Provider::Bbb(bbb) => Status::Bbb(bbb),
+        Provider::Wimba(w) => Status::Wimba(w),
+        // `WebConference#conference_status` is `:active`
+        Provider::Lti => Status::Known(true),
+    };
     let author = row.user_id == Some(me);
     let can_initiate = cc && (author || can_add);
-    let bbb = Bbb::load(&req.ctx).await?;
-    if truthy(Some(&bbb.config_value("send_avatar"))) {
-        return Err(Fallback("conference join avatarURL"));
-    }
+    // `join_url` sends `avatarURL` when the plugin says `send_avatar`
+    let avatar = if let Provider::Bbb(bbb) = &provider
+        && truthy(Some(&bbb.config_value("send_avatar")))
+    {
+        Some(plain_avatar_url(&req, &shell).await?)
+    } else {
+        None
+    };
     let new_participant = my_type.is_none();
     let join_invitation = if new_participant && gdb::notification_exists(pool, "Web Conference Invitation").await? {
         let avail = if is_course {
@@ -301,6 +396,7 @@ async fn join(
         cur: saved.clone(),
         saved,
         settings: Settings::decode(row.settings.as_deref())?,
+        bbb: matches!(provider, Provider::Bbb(_)),
     };
 
     // `@conference_active` memoization across `:resume`, `active?(force_check: true)`, and `retouch?`
@@ -310,7 +406,7 @@ async fn join(
     } else {
         // `:resume`: `users.include?(user) && context.grants_right?(user, session, :read) && long_running? && active?`
         let can_resume = if my_type.is_some() && can_read && conf.duration.is_none() {
-            check_active(pool, req.ctx.app.test_mode, &bbb, &mut conf, ctx_type, ctx_id, now, false, &mut conference_active).await?
+            check_active(pool, req.ctx.app.test_mode, status, &mut conf, ctx_type, ctx_id, now, false, &mut conference_active).await?
         } else {
             false
         };
@@ -318,7 +414,7 @@ async fn join(
             true
         } else {
             // `active?(force_check: true)`
-            check_active(pool, req.ctx.app.test_mode, &bbb, &mut conf, ctx_type, ctx_id, now, true, &mut conference_active).await?
+            check_active(pool, req.ctx.app.test_mode, status, &mut conf, ctx_type, ctx_id, now, true, &mut conference_active).await?
         }
     };
     if !allowed {
@@ -376,134 +472,187 @@ async fn join(
         .await?;
     }
 
-    // `initiate_conference`: skip BBB `create` when `conference_key && !retouch?`
-    let retouch = conference_active.map_or(true, |a| !a);
-    let initiated = if conf.cur.conference_key.is_some() && !retouch {
-        true
-    } else {
-        let s = &mut conf.settings;
-        if conf.cur.conference_key.is_none() {
-            // `feed_code`: `uuid || id`
-            let uuid = jdb::conference_uuid(pool, row.id).await?.unwrap_or_else(|| row.id.to_string());
-            let key: String =
-                format!("instructure_web_conference_{uuid}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
-            conf.cur.conference_key = Some(key);
-            let user_key = random_key();
-            s.set("user_key", RubyValue::Str(user_key.clone()));
-            let mut admin_key = random_key();
-            while admin_key == user_key {
-                admin_key = random_key();
-            }
-            s.set("admin_key", RubyValue::Str(admin_key));
-        }
-        if truthy(s.get("record")) {
-            s.set("record", bbb.config_value("recording_enabled"));
-        }
-        if !truthy(s.get("domain")) {
-            s.set("domain", bbb.config_value("domain"));
-        }
-        let return_url = match s.get("default_return_url") {
-            Some(v) if truthy(Some(v)) => param(Some(v)).map_err(Fallback::after_write)?,
-            _ => "http://www.instructure.com".to_string(),
-        };
-        let ready_user = if author {
-            if cc {
-                let email = canvas_db::users::email(pool, me).await?;
-                format!("{} <{}>", shell.user.name.as_deref().unwrap_or(""), email.as_deref().unwrap_or(""))
-            } else {
-                String::new()
-            }
-        } else if let Some(author_id) = row.user_id {
-            let author_can_create = author_has_create_conferences(&req, is_course, ctx_id, author_id).await?;
-            if author_can_create {
-                let author_name = jdb::user_name(pool, author_id).await?.unwrap_or_default();
-                let author_email = canvas_db::users::email(pool, author_id).await?.unwrap_or_default();
-                format!("{author_name} <{author_email}>")
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        let ready_url = format!("http://{}/api/v1{ctx_path}/conferences/{}/recording_ready", shell.default_host, row.id);
-        let flag = |key: &str| (if truthy(s.get(key)) { "false" } else { "true" }).to_string();
-        let key = conf.cur.conference_key.clone().unwrap_or_default();
-        let mut params: Vec<(&str, String)> = vec![
-            ("meetingID", key),
-            ("name", row.title.clone()),
-            ("voiceBridge", format!("{:020}", shell.shard * 10_000_000_000_000 + row.id)),
-            ("attendeePW", param(s.get("user_key")).map_err(Fallback::after_write)?),
-            ("moderatorPW", param(s.get("admin_key")).map_err(Fallback::after_write)?),
-            ("logoutURL", return_url),
-            ("record", truthy(s.get("record")).to_string()),
-            ("meta_canvas-recording-ready-user", ready_user),
-            ("meta_canvas-recording-ready-url", ready_url),
-        ];
-        if let Some((cname, ccode)) = course_meta {
-            params.push(("bbbCanvasCourseName", cname));
-            params.push(("bbbCanvasCourseCode", ccode));
-        }
-        params.extend([
-            ("lockSettingsDisableCam", flag("share_webcam")),
-            ("lockSettingsDisableMic", flag("share_microphone")),
-            ("lockSettingsDisablePublicChat", flag("send_public_chat")),
-            ("lockSettingsDisablePrivateChat", flag("send_private_chat")),
-            ("guestPolicy", (if truthy(s.get("enable_waiting_room")) { "ASK_MODERATOR" } else { "ALWAYS_ACCEPT" }).to_string()),
-            ("webcamsOnlyForModerator", flag("share_other_webcams")),
-        ]);
-        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let use_fallback = bbb.uses_fallback(Some(&s.encode()));
-        match bbb.request(pool, req.ctx.app.test_mode, "create", &pairs, use_fallback).await? {
-            Some(xml) => {
-                // `settings[:create_time] = response[:createTime]; save`
-                let create_time = bbb::top_level_text(&xml, "createTime");
-                conf.settings.set("create_time", create_time.map_or(RubyValue::Nil, RubyValue::Str));
-                let mut tx = pool.begin().await?;
-                conf.save(&mut tx, ctx_type, ctx_id, now).await?;
-                tx.commit().await?;
+    // `craft_url`: `(initiate_conference and touch) or return nil`, then
+    // `admin_join_url` for the author or an initiator, else `participant_join_url`
+    let url = match &provider {
+        Provider::Bbb(bbb) => {
+            // `initiate_conference`: skip BBB `create` when `conference_key && !retouch?`
+            let retouch = conference_active.map_or(true, |a| !a);
+            let initiated = if conf.cur.conference_key.is_some() && !retouch {
                 true
+            } else {
+                let s = &mut conf.settings;
+                if conf.cur.conference_key.is_none() {
+                    // `feed_code`: `uuid || id`
+                    let uuid = jdb::conference_uuid(pool, row.id).await?.unwrap_or_else(|| row.id.to_string());
+                    let key: String =
+                        format!("instructure_web_conference_{uuid}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+                    conf.cur.conference_key = Some(key);
+                    let user_key = random_key();
+                    s.set("user_key", RubyValue::Str(user_key.clone()));
+                    let mut admin_key = random_key();
+                    while admin_key == user_key {
+                        admin_key = random_key();
+                    }
+                    s.set("admin_key", RubyValue::Str(admin_key));
+                }
+                if truthy(s.get("record")) {
+                    s.set("record", bbb.config_value("recording_enabled"));
+                }
+                if !truthy(s.get("domain")) {
+                    s.set("domain", bbb.config_value("domain"));
+                }
+                let return_url = match s.get("default_return_url") {
+                    Some(v) if truthy(Some(v)) => v.clone(),
+                    _ => RubyValue::Str("http://www.instructure.com".to_string()),
+                };
+                let ready_user = if author {
+                    if cc {
+                        let email = canvas_db::users::email(pool, me).await?;
+                        format!("{} <{}>", shell.user.name.as_deref().unwrap_or(""), email.as_deref().unwrap_or(""))
+                    } else {
+                        String::new()
+                    }
+                } else if let Some(author_id) = row.user_id {
+                    let author_can_create = author_has_create_conferences(&req, is_course, ctx_id, author_id).await?;
+                    if author_can_create {
+                        let author_name = jdb::user_name(pool, author_id).await?.unwrap_or_default();
+                        let author_email = canvas_db::users::email(pool, author_id).await?.unwrap_or_default();
+                        format!("{author_name} <{author_email}>")
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                let ready_url = format!("http://{}/api/v1{ctx_path}/conferences/{}/recording_ready", shell.default_host, row.id);
+                let str = |v: String| RubyValue::Str(v);
+                let flag = |key: &str| RubyValue::Bool(!truthy(s.get(key)));
+                let key = conf.cur.conference_key.clone().unwrap_or_default();
+                let setting = |k: &str| s.get(k).cloned().unwrap_or(RubyValue::Nil);
+                let mut params: Vec<(&str, RubyValue)> = vec![
+                    ("meetingID", str(key)),
+                    ("name", str(row.title.clone())),
+                    ("voiceBridge", str(format!("{:020}", shell.shard * 10_000_000_000_000 + row.id))),
+                    ("attendeePW", setting("user_key")),
+                    ("moderatorPW", setting("admin_key")),
+                    ("logoutURL", return_url),
+                    ("record", RubyValue::Bool(truthy(s.get("record")))),
+                    ("meta_canvas-recording-ready-user", str(ready_user)),
+                    ("meta_canvas-recording-ready-url", str(ready_url)),
+                ];
+                if let Some((cname, ccode)) = course_meta {
+                    params.push(("bbbCanvasCourseName", str(cname)));
+                    params.push(("bbbCanvasCourseCode", str(ccode)));
+                }
+                params.extend([
+                    ("lockSettingsDisableCam", flag("share_webcam")),
+                    ("lockSettingsDisableMic", flag("share_microphone")),
+                    ("lockSettingsDisablePublicChat", flag("send_public_chat")),
+                    ("lockSettingsDisablePrivateChat", flag("send_private_chat")),
+                    ("guestPolicy", str((if truthy(s.get("enable_waiting_room")) { "ASK_MODERATOR" } else { "ALWAYS_ACCEPT" }).to_string())),
+                    ("webcamsOnlyForModerator", flag("share_other_webcams")),
+                ]);
+                let use_fallback = bbb.uses_fallback(Some(&s.encode()));
+                match bbb.request_values(pool, req.ctx.app.test_mode, "create", &params, use_fallback).await? {
+                    Some(res) => {
+                        // `settings[:create_time] = response[:createTime]; save`
+                        let create_time = res.get("createTime").map_or(RubyValue::Nil, bbb::xml_value_to_ruby);
+                        conf.settings.set("create_time", create_time);
+                        let mut tx = pool.begin().await?;
+                        conf.save(&mut tx, ctx_type, ctx_id, now).await?;
+                        tx.commit().await?;
+                        true
+                    }
+                    None => false,
+                }
+            };
+
+            if initiated {
+            jdb::touch_conference(pool, row.id, now).await?;
+            let s = &conf.settings;
+            let user_id = me.to_string();
+            let pw_key = if author || can_initiate { "admin_key" } else { "user_key" };
+            let setting = |k: &str| s.get(k).cloned().unwrap_or(RubyValue::Nil);
+            let key = conf.cur.conference_key.clone().unwrap_or_default();
+            let mut join = vec![
+                ("fullName", RubyValue::Str(shell.user.short_name().to_string())),
+                ("meetingID", RubyValue::Str(key)),
+                ("password", setting(pw_key)),
+                ("userID", RubyValue::Str(user_id)),
+                ("createTime", setting("create_time")),
+            ];
+            if let Some(url) = avatar {
+                join.push(("avatarURL", RubyValue::Str(url)));
             }
-            None => false,
+            if let Some(pronouns) = shell.user.pronouns.as_deref() {
+                join.push(("userdataPronouns", RubyValue::Str(pronouns.to_string())));
+            }
+            bbb.generate_request_values("join", &join, false)
+            } else {
+                None
+            }
+        }
+        Provider::Wimba(w) => {
+            let user = WimbaUser::load(pool, &shell.user).await.map_err(Fallback::after_write)?;
+            wimba_craft_url(&req, w, &mut conf, &row.title, &user, author || can_initiate, ctx_type, ctx_id)
+                .await
+                .map_err(Fallback::after_write)?
+        }
+        Provider::Lti => {
+            // `LtiConference#admin_join_url` / `#participant_join_url` take no
+            // arguments: the ArgumentError goes to the action's `rescue`
+            jdb::touch_conference(pool, row.id, now).await.map_err(Fallback::after_write)?;
+            crate::api::error_report::capture(&req.ctx, &parts, "ArgumentError", "wrong number of arguments (given 2, expected 0)", vec![], None)
+                .await
+                .map_err(Fallback::after_write)?;
+            let msg = crate::i18n::t_inferred(&shell.locale, "There was an error joining the conference.", &[]);
+            let res = super::before::flash_redirect_with(
+                cookie_key,
+                req.ctx.clock.now().timestamp(),
+                headers,
+                &format!("{}{ctx_path}/conferences", shell.base_url),
+                "error",
+                &msg,
+                true,
+            )
+            .map_err(Fallback::after_write)?;
+            log_participate(&req, &row, me, ctx_type, ctx_id, root_account_id, membership.as_deref(), now).await?;
+            return Ok(res);
         }
     };
-
-    let res = if initiated {
-        jdb::touch_conference(pool, row.id, now).await?;
-        let s = &conf.settings;
-        let user_id = me.to_string();
-        let pw_key = if author || can_initiate { "admin_key" } else { "user_key" };
-        let password = param(s.get(pw_key)).map_err(Fallback::after_write)?;
-        let create_time = param(s.get("create_time")).map_err(Fallback::after_write)?;
-        let key = conf.cur.conference_key.clone().unwrap_or_default();
-        let mut join = vec![
-            ("fullName", shell.user.short_name()),
-            ("meetingID", key.as_str()),
-            ("password", password.as_str()),
-            ("userID", user_id.as_str()),
-            ("createTime", create_time.as_str()),
-        ];
-        if let Some(pronouns) = shell.user.pronouns.as_deref() {
-            join.push(("userdataPronouns", pronouns));
-        }
-        match bbb.generate_request("join", &join, false) {
-            Some(url) => crate::routes::modules::redirect_302(&url, true)?,
-            None => return Err(crate::api::Fallback::AFTER_WRITE),
-        }
-    } else {
-        super::before::flash_redirect_with(
+    let res = match url {
+        Some(url) => crate::routes::modules::redirect_302(&url, true).map_err(Fallback::after_write)?,
+        None => super::before::flash_redirect_with(
             cookie_key,
             req.ctx.clock.now().timestamp(),
-            &headers,
+            headers,
             &format!("{}{ctx_path}", shell.base_url),
             "error",
             "There was an error joining the conference",
             true,
-        ).map_err(Fallback::after_write)?
+        )
+        .map_err(Fallback::after_write)?,
     };
 
-    // `log_asset_access(@conference, "conferences", "conferences", "participate")`
+    log_participate(&req, &row, me, ctx_type, ctx_id, root_account_id, membership.as_deref(), now).await?;
+    Ok(res)
+}
+
+/// `log_asset_access(@conference, "conferences", "conferences", "participate")`.
+#[allow(clippy::too_many_arguments)]
+async fn log_participate(
+    req: &Req,
+    row: &gdb::ConferenceRow,
+    me: i64,
+    ctx_type: &str,
+    ctx_id: i64,
+    root_account_id: i64,
+    membership: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
     canvas_db::discussions_store::log_asset_participate(
-        pool,
+        req.ctx.app.db.default_pool(),
         me,
         ctx_type,
         ctx_id,
@@ -512,19 +661,76 @@ async fn join(
         "conferences",
         "conferences",
         Some(&row.title),
-        membership.as_deref(),
+        membership,
         now,
     )
     .await?;
-    Ok(res)
+    Ok(())
 }
 
-/// `WebConference#active?(force_check:, allow_check: true)` for a BigBlueButton conference.
+/// The conference class whose config `valid_config?` found.
+enum Provider {
+    Bbb(Bbb),
+    /// One object, so the status checks and `craft_url` share `@auth_cookie`.
+    Wimba(Wimba),
+    Lti,
+}
+
+/// `WimbaConference#craft_url`: `initiate_conference` (`createClass` and
+/// a saved `conference_key` the first time), `touch`, then the role and
+/// the launcher URL. `None` where Rails gets `nil`.
 #[allow(clippy::too_many_arguments)]
-async fn check_active(
+async fn wimba_craft_url(
+    req: &Req,
+    w: &Wimba,
+    conf: &mut Conf,
+    title: &str,
+    user: &WimbaUser,
+    admin: bool,
+    ctx_type: &str,
+    ctx_id: i64,
+) -> Result<Option<String>, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let test_mode = req.ctx.app.test_mode;
+    let now = req.ctx.clock.now_naive();
+    let uuid = super::wimba::conference_uuid(pool, conf.id).await?;
+    let room = wimba_id(&uuid);
+    if conf.cur.conference_key.is_none() {
+        let longname: String = title.chars().take(50).collect();
+        let opts = [("target", room.as_str()), ("longname", &longname), ("preview", "0"), ("auto_open_new_archives", "1")];
+        if w.send_request(pool, test_mode, "createClass", &opts).await?.is_none() {
+            return Ok(None);
+        }
+        conf.set_conference_key(uuid);
+        let mut tx = pool.begin().await?;
+        conf.save(&mut tx, ctx_type, ctx_id, now).await?;
+        tx.commit().await?;
+    }
+    jdb::touch_conference(pool, conf.id, now).await?;
+    let role = if admin { "Instructor" } else { "Student" };
+    if !w.add_user_to_conference(pool, test_mode, &room, user, role).await? {
+        return Ok(None);
+    }
+    w.join_url(pool, test_mode, user, &room).await
+}
+
+/// Where `conference_status` comes from.
+#[derive(Clone, Copy)]
+pub(super) enum Status<'a> {
+    /// BigBlueButton's `isMeetingRunning`, and `end` on `close`.
+    Bbb(&'a Bbb),
+    /// Wimba's `statusClass`, asked only when `active?` gets that far.
+    Wimba(&'a Wimba),
+    /// A status the caller already has (WebConference's default `:active`).
+    Known(bool),
+}
+
+/// `WebConference#active?(force_check:, allow_check: true)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn check_active(
     pool: &canvas_db::PgPool,
     test_mode: bool,
-    bbb: &Bbb,
+    status: Status<'_>,
     conf: &mut Conf,
     ctx_type: &str,
     ctx_id: i64,
@@ -547,11 +753,16 @@ async fn check_active(
         }
     }
     let key = conf.cur.conference_key.as_deref().unwrap_or("");
-    let use_fb = bbb.uses_fallback(conf.cur.settings.as_deref());
-    let running = bbb
-        .request(pool, test_mode, "isMeetingRunning", &[("meetingID", key)], use_fb)
-        .await?
-        .is_some_and(|xml| bbb::top_level_text(&xml, "running").as_deref() == Some("true"));
+    let running = match status {
+        Status::Bbb(bbb) => {
+            let use_fb = bbb.uses_fallback(conf.cur.settings.as_deref());
+            bbb.request(pool, test_mode, "isMeetingRunning", &[("meetingID", key)], use_fb)
+                .await?
+                .is_some_and(|res| res.get("running").and_then(|v| v.as_str()) == Some("true"))
+        }
+        Status::Wimba(w) => w.conference_status(pool, test_mode, conf.id).await?,
+        Status::Known(active) => active,
+    };
     *conference_active = Some(running);
     if running && conf.cur.end_at.is_none() && conf.duration.is_some() {
         let start = conf.cur.start_at.unwrap_or(now);
@@ -571,8 +782,12 @@ async fn check_active(
         tx.commit().await?;
     } else if !running && conf.cur.started_at.is_some() && conf.cur.end_at.is_some_and(|e| e < now) && conf.cur.ended_at.is_none() {
         // `BigBlueButtonConference#close`: `end_meeting` then `super`
-        let admin_pw = param(conf.settings.get("admin_key"))?;
-        let _ = bbb.request(pool, test_mode, "end", &[("meetingID", key), ("password", admin_pw.as_str())], use_fb).await?;
+        if let Status::Bbb(bbb) = status {
+            let admin_pw = conf.settings.get("admin_key").cloned().unwrap_or(RubyValue::Nil);
+            let use_fb = bbb.uses_fallback(conf.cur.settings.as_deref());
+            let end = [("meetingID", RubyValue::Str(key.to_string())), ("password", admin_pw)];
+            let _ = bbb.request_values(pool, test_mode, "end", &end, use_fb).await?;
+        }
         conf.cur.ended_at = Some(now);
         conf.cur.start_at = conf.cur.start_at.or(conf.cur.started_at);
         conf.cur.end_at = conf.cur.end_at.or(conf.cur.ended_at);
@@ -581,6 +796,34 @@ async fn check_active(
         tx.commit().await?;
     }
     Ok(conference_active.unwrap_or(false))
+}
+
+/// `User#avatar_url` with no arguments or request: the stored image when
+/// there is one, else a gravatar or the default avatar on the default host.
+async fn plain_avatar_url(req: &Req, shell: &Shell) -> Result<String, Fallback> {
+    use canvas_serializers::avatar;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    // `avatar_fallback_url(nil, nil)`: `HostUrl.protocol`, the CDN or default host
+    let origin = format!("http://{}", req.cdn_host.as_deref().unwrap_or(&shell.default_host));
+    let fallback = avatar::avatar_fallback_url(None, &origin);
+    let source = canvas_db::users::avatar_info(pool, me).await?.and_then(|i| i.avatar_image_source);
+    let stored = match shell.user.avatar_image_url.as_deref() {
+        Some(img) if matches!(source.as_deref(), Some("attachment" | "external"))
+            && crate::routes::users::profile_api::file_association_access_any_ctx(&req.ctx, me).await? =>
+        {
+            Some(avatar::avatar_location(me, img).unwrap_or_else(|| img.to_string()))
+        }
+        other => other.map(str::to_string),
+    };
+    Ok(match (stored, source.as_deref()) {
+        (Some(url), _) => url,
+        (None, Some("gravatar")) => {
+            let email = canvas_db::users::email(pool, me).await?;
+            avatar::gravatar_url(email.as_deref(), 50, None, &origin)
+        }
+        _ => fallback,
+    })
 }
 
 async fn author_has_create_conferences(

@@ -956,6 +956,62 @@ pub async fn category_has_active_group_discussions(pool: &PgPool, category_id: i
     .await
 }
 
+/// `group_category.discussion_topics.active`, in id order.
+pub async fn category_active_topic_ids(pool: &PgPool, category_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.discussion_topics \
+         WHERE group_category_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(category_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Assignment.where(context_type: "Course", context_id:, group_category_id:).pluck(:id)`
+/// (any workflow state).
+pub async fn category_course_assignment_ids(pool: &PgPool, course_id: i64, category_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.assignments \
+         WHERE context_type = 'Course' AND context_id = $1 AND group_category_id = $2 AND type = 'Assignment'",
+    )
+    .bind(course_id)
+    .bind(category_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `group_category.current_progress`: the first queued or running progress.
+pub async fn category_current_progress(pool: &PgPool, category_id: i64) -> Result<Option<(i64, String)>, Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state FROM public.progresses \
+         WHERE context_type = 'GroupCategory' AND context_id = $1 AND workflow_state IN ('queued', 'running') \
+         ORDER BY created_at LIMIT 1",
+    )
+    .bind(category_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `account.users_not_in_groups(groups)`: active users associated with the
+/// account and with no live membership in `group_ids`.
+pub async fn account_users_not_in_groups(
+    conn: &mut PgConnection,
+    account_id: i64,
+    group_ids: &[i64],
+) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT users.id FROM public.users
+         JOIN public.user_account_associations uaa ON uaa.user_id = users.id
+         WHERE users.workflow_state <> 'deleted' AND uaa.account_id = $1
+           AND (cardinality($2::bigint[]) = 0 OR NOT EXISTS (SELECT * FROM public.group_memberships gm
+                WHERE gm.user_id = users.id AND gm.workflow_state <> 'deleted' AND gm.group_id = ANY($2)))",
+    )
+    .bind(account_id)
+    .bind(group_ids)
+    .fetch_all(conn)
+    .await
+}
+
 pub async fn category_has_course_assignments(
     pool: &PgPool,
     context_type: &str,
@@ -2629,14 +2685,41 @@ pub struct PluginSettingRow {
     pub disabled: Option<bool>,
 }
 
-pub async fn enabled_conference_plugins(pool: &PgPool) -> Result<Vec<PluginSettingRow>, Error> {
-    sqlx::query_as(
+/// `Canvas::Plugin.all_for_tag(:web_conferencing).select(&:enabled?)`: only
+/// wimba and big_blue_button carry that tag, and `enabled?` needs a row with
+/// settings whose encrypted value decrypts (`valid_settings?`).
+pub async fn enabled_conference_plugins(pool: &PgPool, keys: &[String]) -> Result<Vec<PluginSettingRow>, Error> {
+    let rows: Vec<PluginSettingRow> = sqlx::query_as(
         "SELECT name, settings, disabled FROM public.plugin_settings \
-         WHERE name IN ('wimba', 'big_blue_button', 'adobe_connect', 'dimdim') \
+         WHERE name IN ('wimba', 'big_blue_button') \
            AND (disabled IS NULL OR disabled = false)",
     )
     .fetch_all(pool)
-    .await
+    .await?;
+    Ok(rows.into_iter().filter(|r| plugin_secret(r, keys).is_some()).collect())
+}
+
+/// `PluginSetting#initialize_plugin_setting` for a plugin row: `None` when
+/// `valid_settings?` is false (no settings, or the encrypted value doesn't
+/// decrypt), else the decrypted `<key>_dec` (`Some(None)` when unset).
+pub fn plugin_secret(row: &PluginSettingRow, keys: &[String]) -> Option<Option<String>> {
+    use canvas_core::yaml::{self, RubyValue};
+    let raw = row.settings.as_deref()?;
+    let key = if row.name == "wimba" { "password" } else { "secret" };
+    let entries = match yaml::decode(raw).map(RubyValue::from) {
+        Ok(RubyValue::Hash(e) | RubyValue::HashWithIndifferentAccess(e)) => e,
+        Ok(RubyValue::Nil) => return None,
+        _ => return Some(None),
+    };
+    let get = |name: String| {
+        entries.iter().find_map(|(k, v)| match (k, v) {
+            (RubyValue::Symbol(k), RubyValue::Str(v)) if *k == name => Some(v.clone()),
+            _ => None,
+        })
+    };
+    let Some(enc) = get(format!("{key}_enc")) else { return Some(None) };
+    let salt = get(format!("{key}_salt"))?;
+    canvas_core::security::decrypt_password(&enc, &salt, "instructure_plugin_setting", keys).map(Some)
 }
 
 pub async fn list_context_conferences(
@@ -2732,6 +2815,7 @@ pub async fn list_user_conferences(
     q.fetch_all(pool).await
 }
 
+/// Rails plucks `user_ids`/`invitees_ids` with no ORDER BY: heap order.
 pub async fn list_conference_participants(
     pool: &PgPool,
     conference_ids: &[i64],
@@ -2743,7 +2827,7 @@ pub async fn list_conference_participants(
         "SELECT web_conference_id, user_id, participation_type \
          FROM public.web_conference_participants \
          WHERE web_conference_id = ANY($1) \
-         ORDER BY id ASC",
+         ORDER BY ctid",
     )
     .bind(conference_ids)
     .fetch_all(pool)
@@ -4270,6 +4354,21 @@ pub async fn category_active_groups_with_sizes(
     .await
 }
 
+/// `context.enrollments.active_or_pending.where(type: "StudentEnrollment")
+/// .distinct.count(:course_section_id)`: a course's enrollments, or those
+/// whose root account is the account.
+pub async fn student_section_count(conn: &mut PgConnection, context_type: &str, context_id: i64) -> Result<i64, Error> {
+    let column = if context_type == "Course" { "course_id" } else { "root_account_id" };
+    sqlx::query_scalar(&format!(
+        "SELECT COUNT(DISTINCT course_section_id) FROM public.enrollments \
+         WHERE {column} = $1 AND type = 'StudentEnrollment' \
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')"
+    ))
+    .bind(context_id)
+    .fetch_one(conn)
+    .await
+}
+
 /// `User.joins(:not_ended_enrollments)` for the section calculator.
 pub async fn students_by_section(
     conn: &mut PgConnection,
@@ -4867,4 +4966,34 @@ pub async fn drive_service_id(pool: &PgPool, user_id: i64) -> Result<Option<Stri
     .fetch_optional(pool)
     .await
     .map(Option::flatten)
+}
+
+/// The attributes Rails includes when inspecting a section in a route
+/// generation error. Keep their order and UTC timestamp precision.
+pub async fn section_route_attributes(pool: &PgPool, id: i64) -> Result<Option<String>, Error> {
+    sqlx::query_scalar(
+        "SELECT row_to_json(attrs)::text FROM (
+            SELECT id, sis_source_id, sis_batch_id, course_id, root_account_id, enrollment_term_id,
+                   name, default_section, accepting_enrollments, can_manually_enroll,
+                   to_char(start_at, 'YYYY-MM-DD HH24:MI:SS.US000 +0000') AS start_at,
+                   to_char(end_at, 'YYYY-MM-DD HH24:MI:SS.US000 +0000') AS end_at,
+                   to_char(created_at, 'YYYY-MM-DD HH24:MI:SS.US000 +0000') AS created_at,
+                   to_char(updated_at, 'YYYY-MM-DD HH24:MI:SS.US000 +0000') AS updated_at,
+                   workflow_state, restrict_enrollments_to_section_dates, nonxlist_course_id,
+                   stuck_sis_fields, integration_id
+            FROM public.course_sections WHERE id = $1
+        ) attrs",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// A conference's `uuid` (WimbaConference's room id).
+pub async fn conference_uuid(pool: &PgPool, id: i64) -> Result<Option<String>, Error> {
+    sqlx::query_scalar("SELECT uuid FROM public.web_conferences WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
 }

@@ -500,7 +500,7 @@ fn error_detail(locale: &str, key: &str, message: Option<&str>) -> String {
 /// `send_broken_content!` returns before looking up a notification if
 /// neither asset finder can resolve the referer. The first requires a
 /// course/group/user route param (or media_objects), the second courses#show.
-fn check_broken_link(headers: &axum::http::HeaderMap) -> Result<(), Fallback> {
+pub(crate) fn check_broken_link(headers: &axum::http::HeaderMap) -> Result<(), Fallback> {
     let Some(uri) = headers.get(header::REFERER).and_then(|h| h.to_str().ok())
         .and_then(|s| s.parse::<axum::http::Uri>().ok()) else { return Ok(()) };
     let path = uri.path();

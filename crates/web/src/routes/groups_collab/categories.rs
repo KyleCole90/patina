@@ -782,30 +782,7 @@ impl ParsedCatParams {
     }
 }
 
-/// Assignments need a due-date recompute. A running progress must
-/// be completed or failed with the section validation errors.
-async fn require_distributable(
-    call: &Call,
-    parsed: &ParsedCatParams,
-    ctx: &ContextObj,
-    existing: Option<&gdb::GroupCategoryRow>,
-) -> Result<(), Fallback> {
-    if !parsed.assign_unassigned || ctx.as_course().is_none() {
-        return Ok(());
-    }
-    let pool = call.ctx.app.db.default_pool();
-    if let Some(cat) = existing {
-        if gdb::category_has_course_assignments(pool, "Course", ctx.id(), cat.id).await?
-            || gdb::category_active_groups_and_progress(pool, cat.id).await?.1
-        {
-            return Err(Fallback("assign_unassigned_members recompute or progress"));
-        }
-    }
-    Ok(())
-}
-
-/// `distribute_members_among_groups(unassigned_users, groups.active)`, after
-/// `require_distributable`. Members are shuffled (rule 3: only counts, sizes
+/// `distribute_members_among_groups(unassigned_users, groups.active)`. Members are shuffled (rule 3: only counts, sizes
 /// and each member placed once are comparable with Rails).
 /// `GroupBySectionCalculator#determine_group_distribution`. Preserve the
 /// first enrollment order, including the first section of multi-section users.
@@ -873,28 +850,43 @@ async fn distribute_unassigned(
     call: &Call,
     auto_leader: Option<&str>,
     serial: bool,
-) -> Result<Vec<(i64, Vec<i64>)>, Fallback> {
+) -> Result<Distribution, Fallback> {
     use canvas_jobs::ruby;
     let clock = &call.ctx.clock;
     let groups = gdb::category_active_groups_with_sizes(tx, cat_id).await?;
     let mut assigned = Vec::new();
+    let mut errors = Vec::new();
     if by_section {
-        // Rails records errors on the category and still runs finish_group_member_assignment.
-        if !groups.iter().any(|g| g.1.is_some() || g.2 > 0) {
-            let students = gdb::students_by_section(tx, ctx.id()).await?;
-            let n = students.iter().map(|s| s.1).collect::<HashSet<_>>().len();
-            if groups.len() >= n {
-                let allocation = section_allocation(&students, groups.len());
-                for (g, members) in groups.iter().rev().zip(allocation) {
-                    assigned.push((g.0, members));
+        // `distribute_members_among_groups_by_section`: Rails records errors on
+        // the category and still runs finish_group_member_assignment.
+        if groups.iter().any(|g| g.2 > 0) {
+            errors.push("Group by section Groups must be empty to assign by section");
+        } else if groups.iter().any(|g| g.1.is_some()) {
+            errors.push("Group by section Groups cannot have size restrictions to assign by section");
+        } else {
+            // `context.enrollments.active_or_pending`: an account's are its root account's
+            let section_count = gdb::student_section_count(tx, ctx.kind(), ctx.id()).await?;
+            if !groups.is_empty() && section_count > 0 {
+                if (groups.len() as i64) < section_count {
+                    errors.push("Create group count Must have at least as many groups as sections to assign by section");
+                } else {
+                    // `where(enrollments: { course_id: @category.context })`, an account's id too
+                    let students = gdb::students_by_section(tx, ctx.id()).await?;
+                    let allocation = section_allocation(&students, groups.len());
+                    for (g, members) in groups.iter().rev().zip(allocation) {
+                        assigned.push((g.0, members));
+                    }
                 }
             }
         }
     } else {
         let scope: Vec<_> = if allows_multiple { vec![] } else { groups.iter().map(|g| g.0).collect() };
-        let mut members = gdb::course_users_not_in_groups(tx, ctx.id(), &scope).await?;
+        let mut members = match ctx {
+            ContextObj::Course(_) => gdb::course_users_not_in_groups(tx, ctx.id(), &scope).await?,
+            ContextObj::Account(_) => gdb::account_users_not_in_groups(tx, ctx.id(), &scope).await?,
+        };
         if groups.is_empty() || members.is_empty() {
-            return Ok(assigned);
+            return Ok(Distribution { assigned, errors, finished: false, raised: false });
         }
         let allocation = water_allocation(members.len() as i64, &groups);
         shuffle(&mut members);
@@ -911,11 +903,18 @@ async fn distribute_unassigned(
     let notification = canvas_db::notify_store::notification_by_name(pool, "New Context Group Membership").await?;
     let shard = ruby::shard_id_from_default(canvas_db::default_shard_id(pool).await?);
     let mut jobs = Vec::new();
+    // `account.users_not_in_groups` selects only `users.id, users.name`, so the
+    // first group's `bulk_add_users_to_group` raises MissingAttributeError on
+    // `updated_at` right after its insert; `assign_unassigned_members` rescues it.
+    let raises = !by_section && matches!(ctx, ContextObj::Account(_));
     for (gid, members) in &mut assigned {
         let mut inserted = Vec::with_capacity(members.len());
         for &uid in members.iter() {
             let m = gdb::insert_group_membership(tx, *gid, uid, "accepted", false, ctx.root_account_id(), &generate_uuid(), now).await?;
             inserted.push((uid, m.id));
+        }
+        if raises {
+            return Ok(Distribution { assigned: Vec::new(), errors, finished: false, raised: true });
         }
         members.sort_unstable();
         if available {
@@ -942,7 +941,118 @@ async fn distribute_unassigned(
         }
     }
     gdb::touch_category_groups(tx, cat_id, clock.now_naive()).await?;
-    Ok(assigned)
+    Ok(Distribution { assigned, errors, finished: true, raised: false })
+}
+
+/// What `distribute_unassigned` did.
+struct Distribution {
+    /// The new members of each group.
+    assigned: Vec<(i64, Vec<i64>)>,
+    /// `errors.full_messages` the by-section distribution recorded.
+    errors: Vec<&'static str>,
+    /// `finish_group_member_assignment` ran (Rails skips it with no groups or
+    /// nobody to place), so the category's assignments get recomputed.
+    finished: bool,
+    /// The distribution raised partway; `assign_unassigned_members` returned nil.
+    raised: bool,
+}
+
+/// `finish_group_member_assignment`'s `SubmissionLifecycleManager.recompute_course(
+/// context_id, assignments: Assignment.where(context:, group_category_id: self).pluck(:id))`,
+/// inline in test mode. Its flags are read before the distribution's writes.
+struct CategoryRecompute {
+    course_id: i64,
+    root_account_id: i64,
+    ids: Vec<i64>,
+    deprioritize: bool,
+    checkpoints: bool,
+}
+
+impl CategoryRecompute {
+    async fn plan(call: &Call, ctx: &ContextObj, cat_id: i64) -> Result<Option<CategoryRecompute>, Fallback> {
+        let Some(course) = ctx.as_course() else { return Ok(None) };
+        let pool = call.ctx.app.db.default_pool();
+        let ids = gdb::category_course_assignment_ids(pool, course.id, cat_id).await?;
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let mut perm = Perm::load(call, &ctx.scope(None)).await?;
+        let deprioritize = perm
+            .ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?;
+        let checkpoints = crate::routes::assignments::slm_checkpoints(call, course.id, &ids).await?;
+        Ok(Some(CategoryRecompute { course_id: course.id, root_account_id: ctx.root_account_id(), ids, deprioritize, checkpoints }))
+    }
+
+    async fn run(&self, call: &Call, executing_user: Option<i64>) -> Result<(), Fallback> {
+        let pool = call.ctx.app.db.default_pool();
+        let now = call.ctx.clock.now_naive();
+        if !call.ctx.app.test_mode {
+            return crate::routes::assignments::enqueue_slm_recompute(
+                pool, self.course_id, self.ids.clone(), false, executing_user, "rust:group_categories#finish_group_member_assignment", now,
+            )
+            .await
+            .map_err(Fallback::after_write);
+        }
+        let run = canvas_db::assignment_slm::SlmRun {
+            course_id: self.course_id,
+            root_account_id: self.root_account_id,
+            assignment_ids: &self.ids,
+            update_grades: false,
+            deprioritize_nonactive: self.deprioritize,
+            checkpoints: self.checkpoints,
+            executing_user,
+            late_policy: true,
+        };
+        canvas_db::assignment_slm::recompute(pool, &run, now).await.map_err(Fallback::after_write)
+    }
+}
+
+/// The end of `assign_unassigned_members`: the recompute
+/// `finish_group_member_assignment` makes, then the category's
+/// `current_progress` completes, or fails with the by-section errors.
+/// Returns what the by-section branch evaluates to (`if current_progress`).
+async fn finish_assignment(
+    call: &Call,
+    cat_id: i64,
+    dist: &Distribution,
+    recompute: Option<&CategoryRecompute>,
+    executing_user: Option<i64>,
+    by_section: bool,
+) -> Result<SectionResult, Fallback> {
+    if let Some(r) = recompute.filter(|_| dist.finished || by_section) {
+        r.run(call, executing_user).await?;
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let Some((progress_id, _)) = gdb::category_current_progress(pool, cat_id).await.map_err(Fallback::after_write)? else {
+        return Ok(SectionResult::Nil);
+    };
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+    if dist.raised {
+        // the rescue: `current_progress.message = "Error assigning members: ..."`, `fail`
+        let message = "Error assigning members: missing attribute 'updated_at' for User";
+        canvas_jobs::progress::cancel(&mut conn, progress_id, Some(message), now).await.map_err(Fallback::after_write)?;
+        return Ok(SectionResult::Nil);
+    }
+    if by_section && !dist.errors.is_empty() {
+        // `current_progress.message = errors.full_messages` (an Array cast to text), `fail`
+        let message = format!("[{}]", dist.errors.iter().map(|e| format!("\"{e}\"")).collect::<Vec<_>>().join(", "));
+        canvas_jobs::progress::cancel(&mut conn, progress_id, Some(&message), now).await.map_err(Fallback::after_write)?;
+        return Ok(SectionResult::True);
+    }
+    // `complete_progress`: `complete` (only from running), `save!`, `reload`
+    canvas_jobs::progress::fire(&mut conn, progress_id, canvas_jobs::progress::Event::Complete, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(SectionResult::Progress)
+}
+
+/// The by-section branch's value, which the sync action calls `group_by` on.
+enum SectionResult {
+    Nil,
+    True,
+    Progress,
 }
 
 /// `reserve_space_for_members_in_groups`: fill the emptiest groups level by
@@ -996,12 +1106,13 @@ async fn create_groups(
     group_limit: Option<i32>,
     count: i64,
     now: NaiveDateTime,
-) -> Result<(), Fallback> {
+) -> Result<Vec<i64>, Fallback> {
     let base = super::inflect::singularize(category_name);
+    let mut ids = Vec::with_capacity(count.max(0) as usize);
     for idx in 0..count {
         let name = format!("{base} {}", idx + 1);
         let uuid = generate_uuid();
-        gdb::insert_group(
+        let group = gdb::insert_group(
             tx,
             &NewGroup {
                 name: &name,
@@ -1022,7 +1133,34 @@ async fn create_groups(
             },
         )
         .await?;
+        ids.push(group.id);
         gdb::touch_context(tx, ctx.kind(), ctx.id(), now).await?;
+    }
+    Ok(ids)
+}
+
+/// `Group#refresh_group_discussion_topics` (`after_create`) for `new_groups`,
+/// created in id order: `group_category.discussion_topics.active` each
+/// `refresh_subtopics` (inline in test mode) with the groups that existed
+/// when that group was created. Child topics refresh to nothing.
+pub(super) async fn refresh_group_discussion_topics(
+    pool: &canvas_db::PgPool,
+    category_id: i64,
+    new_groups: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::discussions_store as ddb;
+    for &gid in new_groups {
+        for tid in gdb::category_active_topic_ids(pool, category_id).await.map_err(Fallback::after_write)? {
+            let plan: Vec<(i64, String)> = ddb::subtopic_titles(pool, tid, None, None)
+                .await
+                .map_err(Fallback::after_write)?
+                .into_iter()
+                .filter(|(g, _)| *g <= gid)
+                .map(|(g, title)| (g, crate::routes::inbox::serialize::truncate_text(&title, 250)))
+                .collect();
+            ddb::refresh_subtopics(pool, tid, &plan, now).await.map_err(Fallback::after_write)?;
+        }
     }
     Ok(())
 }
@@ -1139,7 +1277,6 @@ async fn create_action(
         ContextObj::Account(_) => false,
     };
     let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled, web_mode.is_some()).await?;
-    require_distributable(&call, &parsed, &ctx, None).await?;
 
     // Validations of `app/models/group_category.rb`, in its order
     let name = parsed.name.as_deref().unwrap_or("");
@@ -1196,6 +1333,7 @@ async fn create_action(
     )
     .await?;
     if let Some(count) = group_count {
+        // a new category has no discussion topics to refresh
         create_groups(&mut tx, &ctx, cat.id, name, parsed.group_limit, count, now).await?;
         if parsed.assign_unassigned {
             distribute_unassigned(&mut tx, &ctx, cat.id, false, parsed.by_section, &call, cat.auto_leader.as_deref(), false).await?;
@@ -1373,7 +1511,13 @@ async fn update_action(
         ContextObj::Account(_) => false,
     };
     let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled, web_mode.is_some()).await?;
-    require_distributable(&call, &parsed, &ctx, Some(&cat)).await?;
+    // `assign_unassigned_members` in the `after_save` recomputes the category's
+    // assignments (under `with_executing_user(nil)`)
+    let recompute = if parsed.assign_unassigned && ctx.as_course().is_some() {
+        CategoryRecompute::plan(&call, &ctx, cat.id).await?
+    } else {
+        None
+    };
 
     // Validations of `app/models/group_category.rb`, in its order
     let effective_name = parsed
@@ -1412,9 +1556,6 @@ async fn update_action(
     }
 
     let group_count = parsed.group_count(pool, ctx.id(), Some(&cat)).await?;
-    if group_count.is_some() && gdb::category_has_active_group_discussions(pool, cat.id).await? {
-        return Err(Fallback("group create refreshes group discussion subtopics"));
-    }
 
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
@@ -1434,10 +1575,20 @@ async fn update_action(
         gdb::update_category_groups_max_membership(&mut tx, cat.id, parsed.group_limit).await?;
     }
     if let Some(count) = group_count {
-        create_groups(&mut tx, &ctx, cat.id, effective_name, parsed.group_limit, count, now).await?;
+        let new_groups = create_groups(&mut tx, &ctx, cat.id, effective_name, parsed.group_limit, count, now).await?;
+        // each group's `after_create` refreshes the category's topics, before
+        // `assign_unassigned_members`; both run in the category's `after_save`
+        if gdb::category_has_active_group_discussions(pool, cat.id).await.map_err(Fallback::after_write)? {
+            tx.commit().await.map_err(Fallback::after_write)?;
+            refresh_group_discussion_topics(pool, cat.id, &new_groups, now).await?;
+            tx = pool.begin().await.map_err(Fallback::after_write)?;
+        }
         if parsed.assign_unassigned && ctx.as_course().is_some() {
             let multiple = matches!(cat.role.as_deref(), Some("student_organized" | "communities"));
-            distribute_unassigned(&mut tx, &ctx, cat.id, multiple, parsed.by_section, &call, updated.auto_leader.as_deref(), false).await?;
+            let dist = distribute_unassigned(&mut tx, &ctx, cat.id, multiple, parsed.by_section, &call, updated.auto_leader.as_deref(), false).await?;
+            tx.commit().await.map_err(Fallback::after_write)?;
+            finish_assignment(&call, cat.id, &dist, recompute.as_ref(), None, parsed.by_section).await?;
+            tx = pool.begin().await.map_err(Fallback::after_write)?;
         }
     }
     tx.commit().await?;
@@ -2209,32 +2360,34 @@ async fn assign_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     // groups or nobody to place returns `[]` (and completes no progress here);
     // otherwise it shuffles members and broadcasts
     let pool = call.ctx.app.db.default_pool();
-    let (has_groups, has_progress) = gdb::category_active_groups_and_progress(pool, cat.id).await?;
-    let nobody = match ctx.as_course() {
-        // `allows_multiple_memberships?` (student organized was refused above)
-        Some(course) if cat.role.as_deref() != Some("communities") => {
-            gdb::course_students_not_in_category_groups(pool, course.id, Some(cat.id)).await? == 0
-        }
-        _ => false,
-    };
-    if !has_progress && !by_section && (nobody || !has_groups) {
-        return Ok(call.json(json!([])));
-    }
-    if ctx.as_course().is_none() || has_progress
-        || gdb::category_has_course_assignments(pool, "Course", ctx.id(), cat.id).await?
-    {
-        return Err(Fallback("assign_unassigned_members account, progress or assignment recompute"));
-    }
+    let recompute = CategoryRecompute::plan(&call, &ctx, cat.id).await?;
     let mut tx = pool.begin().await?;
     crate::after_write::note_context(ctx.kind(), ctx.id());
-    let added = distribute_unassigned(&mut tx, &ctx, cat.id, cat.role.as_deref() == Some("communities"),
-                                      by_section, &call, cat.auto_leader.as_deref(), true).await?;
+    let dist = distribute_unassigned(&mut tx, &ctx, cat.id, cat.role.as_deref() == Some("communities"),
+                                     by_section, &call, cat.auto_leader.as_deref(), true).await?;
     tx.commit().await?;
-    if by_section {
-        // The section branch returns the value of `if current_progress`
-        // (nil for a synchronous assignment). The controller calls group_by.
-        return Err(Fallback::after_write(crate::after_write::RubyError::no_method_on("group_by", &Param::Null)));
+    // `with_executing_user(updating_user)`
+    let result = finish_assignment(&call, cat.id, &dist, recompute.as_ref(), Some(me), by_section).await?;
+    if dist.raised {
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: "undefined method 'group_by' for nil".into(),
+        }));
     }
+    if by_section {
+        // The section branch returns the value of `if current_progress`;
+        // the controller calls group_by on it.
+        let on = match result {
+            SectionResult::Nil => "nil",
+            SectionResult::True => "true",
+            SectionResult::Progress => "an instance of Progress",
+        };
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: format!("undefined method 'group_by' for {on}"),
+        }));
+    }
+    let added = dist.assigned;
     let mut changes = Vec::with_capacity(added.len());
     for (group_id, ids) in added {
         let rows = canvas_db::groups_web_rows::group_member_rows(pool, group_id)

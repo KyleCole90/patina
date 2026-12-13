@@ -245,7 +245,7 @@ async fn create_action(call: Call, raw_group: String, lang: Option<String>) -> O
         return Ok(unauthorized(&call));
     }
 
-    let (membership, just_created) = match add_user(&call, &group, target_uid, None, false).await? {
+    let (membership, just_created) = match add_user(&call, &group, target_uid, None, false, true).await? {
         Ok(m) => m,
         Err(res) => return Ok(res),
     };
@@ -258,7 +258,7 @@ async fn create_action(call: Call, raw_group: String, lang: Option<String>) -> O
 
 async fn create_diff_tag_memberships(call: Call, group: GroupRow) -> Outcome {
     if group.context_type == "Account" || !group.non_collaborative {
-        return Ok(StatusCode::BAD_REQUEST.into_response());
+        return Ok(head(StatusCode::BAD_REQUEST));
     }
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
@@ -283,7 +283,7 @@ async fn create_diff_tag_memberships(call: Call, group: GroupRow) -> Outcome {
     };
 
     if user_ids.is_empty() {
-        return Ok(StatusCode::BAD_REQUEST.into_response());
+        return Ok(head(StatusCode::BAD_REQUEST));
     }
 
     let scope = GroupScope {
@@ -309,12 +309,10 @@ async fn create_diff_tag_memberships(call: Call, group: GroupRow) -> Outcome {
     }
 
     // Bulk upserts skip `update_cached_due_dates`, so Rails recomputes the
-    // added users for the tag's override assignments itself. Anonymous or
-    // moderated ones audit the executing user, which this port doesn't write.
+    // added users for the tag's override assignments itself, under
+    // `with_executing_user(@current_user)`.
     let override_assignments = gdb::active_group_override_assignment_ids(pool, group.id).await?;
-    if canvas_db::gradebook_rows::any_auditable_assignment(pool, &override_assignments).await? {
-        return Err(Fallback("bulk diff tag create with active assignment_overrides"));
-    }
+    let zone = if override_assignments.is_empty() { None } else { Some(crate::time_parse::request_zone(&call.ctx).await?) };
 
     let active_set: HashSet<i64> =
         gdb::course_all_current_enrolled_user_ids(pool, group.context_id, &user_ids)
@@ -345,11 +343,17 @@ async fn create_diff_tag_memberships(call: Call, group: GroupRow) -> Outcome {
     )
     .await?;
     tx.commit().await?;
-    if !override_assignments.is_empty() && !added.is_empty() {
-        canvas_db::modules_rows::recompute_slm_for_users(
-            pool, group.context_id, group.root_account_id, &override_assignments, &added, now,
-        )
-        .await?;
+    if let (Some(zone), false) = (&zone, added.is_empty()) {
+        let run = canvas_db::groups_slm::MembershipSlm {
+            course_id: group.context_id,
+            root_account_id: group.root_account_id,
+            assignment_ids: &override_assignments,
+            user_ids: &added,
+            process_cache: false,
+            executing_user: Some(me),
+        };
+        let iso8601 = |t: chrono::NaiveDateTime| crate::page::env_helpers::iso8601_in(zone, t);
+        canvas_db::groups_slm::recompute(pool, &run, &iso8601, now).await.map_err(Fallback::after_write)?;
     }
 
     if !invalid_user_ids.is_empty() {
@@ -359,8 +363,13 @@ async fn create_diff_tag_memberships(call: Call, group: GroupRow) -> Outcome {
             "membership_errors": []
         })))
     } else {
-        Ok(StatusCode::OK.into_response())
+        Ok(head(StatusCode::OK))
     }
+}
+
+/// `head` in an API request carries the json format's content type.
+fn head(status: StatusCode) -> Response {
+    (status, [(axum::http::header::CONTENT_TYPE, "application/json")]).into_response()
 }
 
 pub async fn update_by_membership(
@@ -446,12 +455,18 @@ async fn update_action(
     };
 
     let now = call.ctx.clock.now_naive();
+    let user_id = mem.user_id;
     let mut tx = pool.begin().await?;
-    let updated = gdb::update_group_membership(&mut tx, mem.id, new_state, new_mod, now).await?;
+    // `update` with no changed attribute leaves updated_at; after_save still touches the group
+    let updated = if state_changes || new_mod != mem.moderator {
+        gdb::update_group_membership(&mut tx, mem.id, new_state, new_mod, now).await?
+    } else {
+        mem
+    };
     gdb::touch_groups(&mut tx, &[group.id], now).await?;
     tx.commit().await?;
     if state_changes {
-        update_cached_due_dates(pool, &group, &due_date_assignments, mem.user_id, now).await?;
+        update_cached_due_dates(pool, &group, &due_date_assignments, user_id, Some(&call.ctx), now).await?;
     }
 
     let mut rendered = render_memberships_json(&call, &group, &[updated], &[], false).await?;
@@ -666,7 +681,7 @@ async fn destroy_bulk_action(call: Call, raw_group: String, lang: Option<String>
         .await?;
         tx.commit().await?;
         for uid in &deleted_user_ids {
-            update_cached_due_dates(pool, &group, &due_date_assignments, *uid, now).await?;
+            update_cached_due_dates(pool, &group, &due_date_assignments, *uid, None, now).await?;
         }
     }
 
@@ -703,27 +718,46 @@ pub(crate) async fn remove_membership(
     .await?;
     tx.commit().await?;
     if mem.workflow_state != "deleted" {
-        update_cached_due_dates(pool, group, &due_date_assignments, mem.user_id, now).await?;
+        update_cached_due_dates(pool, group, &due_date_assignments, mem.user_id, None, now).await?;
     }
     Ok(deleted)
 }
 
 /// `GroupMembership#update_cached_due_dates` after its `workflow_state`
 /// changed: the recompute, then `User.touch_and_clear_cache_keys([user])`.
+/// `executing` is the request under `with_executing_user(@current_user)`:
+/// its user audits due date changes, written in its `Time.zone`.
 pub(crate) async fn update_cached_due_dates(
     pool: &canvas_db::PgPool,
     group: &GroupRow,
     assignments: &[i64],
     user_id: i64,
+    executing: Option<&crate::ctx::Ctx>,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     if group.group_category_id.is_none() || group.context_type != "Course" {
         return Ok(());
     }
-    canvas_db::gradebook_rows::membership_recompute_due_dates(
-        pool, group.context_id, group.root_account_id, assignments, user_id, now,
-    )
-    .await?;
+    let executing_user = executing.and_then(|c| c.login.as_ref()).map(|l| l.user.id);
+    let zone = match executing {
+        Some(ctx) if executing_user.is_some() && !assignments.is_empty() => {
+            Some(crate::time_parse::request_zone(ctx).await.map_err(Fallback::after_write)?)
+        }
+        _ => None,
+    };
+    let iso8601 = |t: chrono::NaiveDateTime| match &zone {
+        Some(zone) => crate::page::env_helpers::iso8601_in(zone, t),
+        None => t.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    };
+    let run = canvas_db::groups_slm::MembershipSlm {
+        course_id: group.context_id,
+        root_account_id: group.root_account_id,
+        assignment_ids: assignments,
+        user_ids: &[user_id],
+        process_cache: true,
+        executing_user,
+    };
+    canvas_db::groups_slm::recompute(pool, &run, &iso8601, now).await.map_err(Fallback::after_write)?;
     if group.non_collaborative {
         // `process_cache_for_{wiki_pages,discussion_topics,quizzes,context_modules}`
         let targets = gdb::diff_tag_override_targets(pool, group.id).await?;
@@ -734,32 +768,17 @@ pub(crate) async fn update_cached_due_dates(
 }
 
 /// `GroupMembership#update_cached_due_dates` for a course group: the
-/// assignments it recomputes (empty when it does nothing). The parts the
-/// port doesn't cover hand the request to Rails.
+/// assignments it recomputes (empty when it does nothing).
 pub(crate) async fn due_date_assignments(pool: &canvas_db::PgPool, group: &gdb::GroupRow) -> Result<Vec<i64>, Fallback> {
     let Some(cat_id) = group.group_category_id.filter(|_| group.context_type == "Course") else {
         return Ok(Vec::new());
     };
     // a differentiation tag recomputes its overrides' assignments
-    let aids = if group.non_collaborative {
+    Ok(if group.non_collaborative {
         gdb::diff_tag_override_targets(pool, group.id).await?.assignments
     } else {
         canvas_db::gradebook_rows::group_category_due_date_assignments(pool, group.context_id, cat_id).await?
-    };
-    check_due_date_recompute(pool, group.context_id, &aids).await?;
-    Ok(aids)
-}
-
-/// The parts of the membership due-date recompute the port doesn't cover.
-pub(crate) async fn check_due_date_recompute(pool: &canvas_db::PgPool, course_id: i64, aids: &[i64]) -> Result<(), Fallback> {
-    // `LatePolicyApplicator.for_assignment` runs for a single assignment
-    if aids.len() == 1 && canvas_db::speedgrader_rows::has_late_policy_for_course(pool, course_id).await? {
-        return Err(Fallback("membership change triggers LatePolicyApplicator"));
-    }
-    if canvas_db::gradebook_rows::any_auditable_assignment(pool, aids).await? {
-        return Err(Fallback("membership change audits due dates"));
-    }
-    Ok(())
+    })
 }
 
 /// `Group#add_user(user, new_record_state)` and the membership's callbacks
@@ -774,9 +793,12 @@ pub(crate) async fn add_user(
     // `groups#create`'s invitees: the new `@group.participating_users` was
     // loaded empty and stays stale, so `full?` never holds
     new_group: bool,
+    // under `SubmissionLifecycleManager.with_executing_user(@current_user)`
+    executing_user: bool,
 ) -> Result<Result<(GroupMembershipRow, bool), Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let due_date_assignments = due_date_assignments(pool, &group).await?;
+    let executing = executing_user.then_some(&call.ctx);
 
     let cat = match group.group_category_id {
         Some(cid) => gdb::find_active_group_category(pool, cid).await?,
@@ -978,7 +1000,7 @@ pub(crate) async fn add_user(
     }
 
     if state_changes {
-        update_cached_due_dates(pool, &group, &due_date_assignments, target_uid, now).await?;
+        update_cached_due_dates(pool, &group, &due_date_assignments, target_uid, executing, now).await?;
     }
 
     Ok(Ok((membership, just_created)))

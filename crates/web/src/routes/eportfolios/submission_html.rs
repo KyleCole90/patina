@@ -75,7 +75,8 @@ async fn load(
         return Err(Fallback::NOT_FOUND);
     };
     if context_type != "Course" {
-        return Err(Fallback("eportfolio submission outside a course"));
+        // `belongs_to :context, polymorphic: [:course]` validates the type
+        return Err(Fallback::raised("NameError", format!("uninitialized constant {context_type}")));
     }
     let asg = sdb::find_preview_assignment(e.pool, course_id, asg_id)
         .await?

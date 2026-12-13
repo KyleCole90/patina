@@ -54,7 +54,7 @@ pub mod ims_services;
 mod launches;
 pub(super) use launches::user_opaque_identifier;
 mod lti_api;
-mod lti_apps;
+pub(crate) mod lti_apps;
 mod migration_info;
 mod names_and_roles;
 mod notice_handlers;

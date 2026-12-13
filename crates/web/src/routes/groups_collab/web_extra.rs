@@ -428,7 +428,7 @@ async fn accept_invitation_action(
         gdb::sync_group_leadership(&mut tx, group.id, auto_leader, super::random_u64(), now).await?;
         tx.commit().await?;
         // after_commit `update_cached_due_dates`
-        super::memberships::update_cached_due_dates(pool, &group, &due_date_assignments, m.user_id, now)
+        super::memberships::update_cached_due_dates(pool, &group, &due_date_assignments, m.user_id, None, now)
             .await
             .map_err(Fallback::after_write)?;
         *m = updated;
@@ -484,7 +484,9 @@ async fn accept_invitation_action(
 /// `GroupsController#new` on `/groups/new`: `get_context` reads the context
 /// from the query, and with none `authorized_action(nil, ...)` raises.
 pub async fn root_new_html(State(app): State<AppState>, req: Request) -> Response {
-    let headers = req.headers().clone();
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers.clone();
+    let req = Request::from_parts(parts.clone(), body);
     page::serve(app, req, move |req| async move {
         if req.ctx.login.is_none() {
             return Err(Fallback::LOGIN_REQUIRED);
@@ -496,14 +498,70 @@ pub async fn root_new_html(State(app): State<AppState>, req: Request) -> Respons
             return account_new_page(req, aid, headers).await;
         }
         if let Some(at) = super::before::other_context(&req.ctx, &req.params).await? {
-            if let Some(("CourseSection", _)) = at.ctx {
-                return Err(Fallback("groups#new with a section context"));
+            if let Some(("CourseSection", id)) = at.ctx {
+                return section_new_page(req, parts, id).await;
             }
             return Err(Fallback::unauthorized_at(at));
         }
         Err(Fallback::nil_method("grants_any_right?"))
     })
     .await
+}
+
+/// A section never grants group management. The unauthorized layout
+/// tries to link to a readable section, but Rails supplies the section
+/// as the course argument to `course_section_url` and omits the section id.
+async fn section_new_page(
+    mut req: Req,
+    parts: axum::http::request::Parts,
+    id: i64,
+) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
+    let pool = req.ctx.app.db.default_pool();
+    let section = canvas_db::pacing_rows::find_section(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let me = UserId(req.ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?.user.id);
+    let call = Call {
+        origin: req.base_url(), ctx: req.ctx.clone(), params: req.params.clone(), enc: crate::api::Encoding::default(),
+    };
+    let scope = GroupScope {
+        users: vec![me],
+        courses: vec![CourseId(section.course_id)],
+        course_sections: vec![id],
+        ..Default::default()
+    };
+    let can_read = Perm::load(&call, &scope).await?.ask(|p| {
+        p.facts.group_facts.course_sections.get(&id).is_some_and(|s| p.grants(s, Some(me), "read"))
+    }).await?;
+    if !can_read {
+        let shell = Shell::load(&req).await?;
+        return super::pages::render_unauthorized_no_context_wrap(
+            &req, &shell, &parts.headers, Box::new(move |p| Page {
+                js_env_from_view: true,
+                context_asset: Some(format!("course_section_{id}")),
+                context_in_env: true,
+                ..p
+            }),
+        ).await;
+    }
+    let raw = gdb::section_route_attributes(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let attrs: Map<String, Value> = serde_json::from_str(&raw).map_err(crate::api::raised::db_err)?;
+    let fields = attrs.iter().map(|(k, v)| {
+        let value = match v {
+            Value::Null => "nil".to_string(),
+            Value::String(s) => crate::api::params::ruby_str_inspect(s),
+            _ => v.to_string(),
+        };
+        format!("{k}: {value}")
+    }).collect::<Vec<_>>().join(", ");
+    let message = format!(
+        r#"No route matches {{action: "show", controller: "sections", course_id: #<CourseSection {fields}>}}, missing required keys: [:id]"#
+    );
+    crate::after_write::note_context("CourseSection", id);
+    let err = Fallback::raised("ActionController::UrlGenerationError", message.clone());
+    if page::error_pages::is_xhr(&parts.headers) {
+        return Err(err);
+    }
+    page::error_pages::streaming_failure(&req.ctx, parts, &format!("{message} caused by {message}")).await
 }
 
 pub async fn course_new_html(

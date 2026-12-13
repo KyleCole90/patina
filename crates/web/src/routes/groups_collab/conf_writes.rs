@@ -42,6 +42,9 @@ fn twz(t: NaiveDateTime, zone: RubyValue, tz: &CalTz) -> RubyValue {
 enum Plugin {
     Wimba,
     BigBlueButton,
+    /// `conference_type = "LtiConference"` sets the class with or without a
+    /// configured tool; `lti_tool_valid` checks the tool.
+    Lti,
 }
 
 impl Plugin {
@@ -49,6 +52,7 @@ impl Plugin {
         match t {
             "Wimba" => Some(Plugin::Wimba),
             "BigBlueButton" => Some(Plugin::BigBlueButton),
+            "LtiConference" => Some(Plugin::Lti),
             _ => None,
         }
     }
@@ -56,31 +60,42 @@ impl Plugin {
         match self {
             Self::Wimba => "Wimba",
             Self::BigBlueButton => "BigBlueButton",
+            Self::Lti => "LtiConference",
+        }
+    }
+    /// `conference_type=` finds the type: LtiConference always, a plugin's
+    /// type only while the plugin is enabled.
+    fn assignable(self, enabled: &[String]) -> bool {
+        match self {
+            Plugin::Lti => true,
+            p => enabled.iter().any(|n| n == p.plugin_name()),
         }
     }
     fn plugin_name(self) -> &'static str {
         match self {
             Plugin::Wimba => "wimba",
             Plugin::BigBlueButton => "big_blue_button",
+            Plugin::Lti => "",
         }
     }
     fn class_name(self) -> &'static str {
         match self {
             Plugin::Wimba => "WimbaConference",
             Plugin::BigBlueButton => "BigBlueButtonConference",
+            Plugin::Lti => "LtiConference",
         }
     }
     /// `has_advanced_settings`: `respond_to?(:admin_settings_url)`.
     fn has_advanced_settings(self) -> i64 {
         match self {
             Plugin::Wimba => 1,
-            Plugin::BigBlueButton => 0,
+            Plugin::BigBlueButton | Plugin::Lti => 0,
         }
     }
     /// `user_setting_fields`, in declaration order, with `type: :boolean` or not.
     fn user_setting_fields(self) -> &'static [(&'static str, bool)] {
         match self {
-            Plugin::Wimba => &[],
+            Plugin::Wimba | Plugin::Lti => &[],
             Plugin::BigBlueButton => &[
                 ("record", true),
                 ("scheduled_date", false),
@@ -129,7 +144,8 @@ fn initial_settings(
 
 fn settings_ruby(settings: &[(&str, Param)]) -> RubyValue {
     RubyValue::Hash(settings.iter().map(|(k, v)| {
-        (RubyValue::Symbol((*k).to_string()), crate::routes::migrations::param_to_ruby_value(v))
+        let v = if *k == "lti_settings" { strong_anything_ruby(v) } else { crate::routes::migrations::param_to_ruby_value(v) };
+        (RubyValue::Symbol((*k).to_string()), v)
     }).collect())
 }
 
@@ -422,15 +438,9 @@ async fn create_action(
         return Err(Fallback::raised("ActiveModel::UnknownAttributeError",
             "unknown attribute 'sync_attendees' for WebConference. caused by undefined method 'sync_attendees=' for an instance of WebConference".into()));
     }
-    if call.params.has("web_conference[lti_settings]") {
-        return Err(Fallback("web_conference lti_settings"));
-    }
+    let lti_param = lti_settings_param(&call);
     let raw_type = call.params.get("web_conference[conference_type]");
-    if matches!(raw_type, Some("LtiConference" | "AdobeConnect" | "Dimdim")) {
-        return Err(Fallback("web_conference type without a modeled plugin"));
-    }
-    let plugin = raw_type.and_then(Plugin::from_type)
-        .filter(|p| plugins.iter().any(|n| n == p.plugin_name()));
+    let plugin = raw_type.and_then(Plugin::from_type).filter(|p| p.assignable(&plugins));
     let title = match call.params.get("web_conference[title]").filter(|t| !t.trim().is_empty()) {
         Some(t) => t.to_string(),
         None => match kind {
@@ -449,6 +459,12 @@ async fn create_action(
     if description.as_ref().is_some_and(|d| d.len() > 64 * 1024) {
         val_errs.push(("description", "is too long (maximum is 65535 characters)", "too_long"));
     }
+    if plugin == Some(Plugin::Lti) {
+        let lti = lti_param.map(strong_anything_ruby);
+        if let Some(msg) = super::before::lti_tool_error(&call.ctx, ctx.type_name(), ctx.id, lti.as_ref()).await? {
+            val_errs.push(("settings", msg, msg));
+        }
+    }
     let duration = match call.params.get("web_conference[duration]") {
         None | Some("") => None,
         Some(raw) => match raw.trim().parse::<f64>() {
@@ -463,6 +479,7 @@ async fn create_action(
             }
         },
     };
+    sort_errors(&mut val_errs);
     if !val_errs.is_empty() {
         if html {
             let req = crate::page::Req::from_parts(call.ctx.clone(), &parts);
@@ -471,25 +488,14 @@ async fn create_action(
         return Ok(call.enc.render(axum::http::StatusCode::BAD_REQUEST, crate::api::error::record_errors(&val_errs)));
     }
     let plugin = plugin.expect("conference type validated");
-    let conference_type = match plugin {
-        Plugin::Wimba => "Wimba",
-        Plugin::BigBlueButton => "BigBlueButton",
-    };
-    // `long_running?` makes `:resume` ask the plugin whether the meeting is
-    // active: for BigBlueButton, `isMeetingRunning` with the conference's key,
-    // which is nil until it starts. The request doesn't depend on the writes,
-    // so it's made first; a call Rails gets `nil` from leaves it inactive.
-    if duration.is_none() {
-        if plugin != Plugin::BigBlueButton {
-            return Err(Fallback("web_conference long_running active? check"));
-        }
-        let bbb = super::bbb::Bbb::load(&call.ctx).await?;
-        let fallback = bbb.uses_fallback(None);
-        bbb.send_request(pool, call.ctx.app.test_mode, "isMeetingRunning", &[("meetingID", "")], fallback).await?;
-    }
-
+    let conference_type = plugin.conference_type();
     let given = user_settings(call.params.value("web_conference[user_settings]"))?;
     let mut settings = initial_settings(format!("{}{}", call.origin, ctx.path()), plugin, given.as_ref());
+    // `lti_settings=` writes `settings` while the conference is built, before
+    // the controller sets `default_return_url`
+    if let Some(p) = lti_param {
+        settings.insert(0, ("lti_settings", p.clone()));
+    }
 
     // `member_ids`
     let remove_observers = call.params.get("observers[remove]") == Some("1");
@@ -943,12 +949,17 @@ async fn conference_json(
     let cc = r.create_conferences;
     let read = (participant && r.read) || (cc && (r.content_add || r.content_delete || r.content_edit));
     let author = c.user_id == Some(me);
+    // `:resume` asks the plugin whether a long-running conference is active
+    let resume = participant && r.read && c.duration.is_none() && {
+        let row = canvas_db::calendar_rows::web_conferences_by_ids(pool, &[c.id]).await?.pop().ok_or(Fallback::AFTER_WRITE)?;
+        super::conf_extra::active_for_policy(&call.ctx, &row).await.map_err(Fallback::after_write)?
+    };
     m.insert(
         "permissions".into(),
         json!({
             "read": read,
             "join": read,
-            "resume": false,
+            "resume": resume,
             "create": cc,
             "initiate": cc && (author || r.content_add),
             "close": cc && (author || r.content_delete),
@@ -1146,7 +1157,7 @@ pub(crate) async fn prepare_event_conference(
         let can_update = !finished && r.create_conferences && r.content_edit;
         let requested = text("conference_type").filter(|t| can_update && Some(t) != conf.conference_type.as_ref());
         let new_plugin = match requested.as_deref().and_then(Plugin::from_type) {
-            Some(plugin) => gdb::enabled_conference_plugins(pool).await?.iter()
+            Some(plugin) => gdb::enabled_conference_plugins(pool, &call.ctx.app.encryption_keys).await?.iter()
                 .any(|p| p.name == plugin.plugin_name()).then_some(plugin),
             None => None,
         };
@@ -1198,7 +1209,7 @@ pub(crate) async fn prepare_event_conference(
     if !r.create_conferences {
         return Ok(EventConference::Respond(unauthorized(call)));
     }
-    let enabled: Vec<String> = gdb::enabled_conference_plugins(pool).await?.into_iter().map(|p| p.name).collect();
+    let enabled: Vec<String> = gdb::enabled_conference_plugins(pool, &call.ctx.app.encryption_keys).await?.into_iter().map(|p| p.name).collect();
     let plugin = raw_type
         .as_deref()
         .and_then(Plugin::from_type)
@@ -1301,12 +1312,72 @@ pub(super) fn merge_bbb_settings_yaml(
     Ok(yaml::encode_ruby(&RubyValue::Hash(entries)))
 }
 
+/// The Ruby class of a decoded YAML scalar or object.
+fn ruby_class(v: &yaml::Value) -> String {
+    match v {
+        yaml::Value::Float(_) => "Float".into(),
+        yaml::Value::BigDecimal(_) => "BigDecimal".into(),
+        yaml::Value::Date(_) => "Date".into(),
+        yaml::Value::Time(_) => "Time".into(),
+        yaml::Value::DateTime(_) => "DateTime".into(),
+        yaml::Value::Object { class, .. } => class.clone(),
+        _ => "Object".into(),
+    }
+}
+
+/// `web_conference[lti_settings]` as `strong_anything` keeps it: `None`
+/// when absent, nil or false (never assigned).
+pub(super) fn lti_settings_param(call: &Call) -> Option<&Param> {
+    call.params.value("web_conference[lti_settings]").filter(|p| !matches!(p, Param::Null | Param::Bool(false)))
+}
+
+/// A `strong_anything` value once stored in the params' indifferent hash:
+/// its hashes indifferent, JSON numbers kept.
+pub(super) fn strong_anything_ruby(p: &Param) -> RubyValue {
+    match p {
+        Param::Null => RubyValue::Nil,
+        Param::Bool(b) => RubyValue::Bool(*b),
+        Param::Str(s) => RubyValue::Str(s.clone()),
+        Param::Num(n) => n.parse().map(RubyValue::Int).unwrap_or_else(|_| RubyValue::Float(n.parse().unwrap_or_default())),
+        Param::List(items) => RubyValue::Array(items.iter().map(strong_anything_ruby).collect()),
+        Param::Hash(h) => {
+            RubyValue::HashWithIndifferentAccess(h.iter().map(|(k, v)| (RubyValue::Str(k.clone()), strong_anything_ruby(v))).collect())
+        }
+    }
+}
+
+/// `settings[:lti_settings]`.
+pub(super) fn lti_settings_of(settings: &[(RubyValue, RubyValue)]) -> Option<&RubyValue> {
+    let key = RubyValue::Symbol("lti_settings".into());
+    settings.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+}
+
+/// Rails adds validation errors in validator order: `description`, the
+/// presence checks, `title`'s length, `lti_tool_valid`, then `duration`.
+pub(super) fn sort_errors(errs: &mut [(&'static str, &'static str, &'static str)]) {
+    let rank = |a: &str| ["description", "conference_type", "title", "settings", "duration"].iter().position(|x| *x == a).unwrap_or(5);
+    errs.sort_by_key(|(a, _, _)| rank(a));
+}
+
 pub(super) fn decode_settings(raw: Option<&str>) -> Result<Vec<(RubyValue, RubyValue)>, Fallback> {
     let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else { return Ok(vec![]) };
     match crate::api::raised::yaml(raw)? {
         yaml::Value::Hash(entries) => Ok(entries.into_iter().map(|(k, v)| (k.into(), v.into())).collect()),
+        // indifferent access: its string keys answer the symbol lookups
+        yaml::Value::HashWithIndifferentAccess(entries) => Ok(entries
+            .into_iter()
+            .map(|(k, v)| match k {
+                yaml::Value::Str(k) => (RubyValue::Symbol(k), v.into()),
+                k => (k.into(), v.into()),
+            })
+            .collect()),
         yaml::Value::Nil => Ok(vec![]),
-        _ => Err(Fallback("web_conference settings shape")),
+        // `settings[key]` on what the column holds
+        yaml::Value::Str(_) | yaml::Value::Binary(_) | yaml::Value::Symbol(_) | yaml::Value::Array(_) | yaml::Value::Int(_) => {
+            Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()))
+        }
+        yaml::Value::Bool(b) => Err(Fallback::raised("NoMethodError", format!("undefined method '[]' for {b}"))),
+        other => Err(Fallback::raised("NoMethodError", format!("undefined method '[]' for an instance of {}", ruby_class(&other)))),
     }
 }
 
@@ -1314,6 +1385,7 @@ fn plugin_of_kind(kind: Option<&str>) -> Option<Plugin> {
     match kind {
         Some("BigBlueButtonConference") => Some(Plugin::BigBlueButton),
         Some("WimbaConference") => Some(Plugin::Wimba),
+        Some("LtiConference") => Some(Plugin::Lti),
         _ => None,
     }
 }
@@ -1332,10 +1404,7 @@ pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) ->
                 Some(t) => t.to_string(),
                 None => "Course Web Conference".to_string(),
             };
-            let conference_type = match plugin {
-                Plugin::Wimba => "Wimba",
-                Plugin::BigBlueButton => "BigBlueButton",
-            };
+            let conference_type = plugin.conference_type();
             let settings = initial_settings(format!("{}{}", call.origin, ctx.path()), *plugin, user_settings.as_ref());
             let uuid = securish_uuid();
             let context_code = ctx.code();

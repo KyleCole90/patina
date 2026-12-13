@@ -521,8 +521,8 @@ fn answers_json_itself(path: &str) -> bool {
 
 /// Actions whose handler answers every format itself (`media_objects#show`
 /// at `/media_attachments/:id/info`, `external_content#cancel` and
-/// `#success` in `routes::lti::external_content`, and a course's
-/// `groups#new`, which has no view to pick a format with).
+/// `#success` in `routes::lti::external_content`, a course's `groups#new`,
+/// which has no view to pick a format with, and `conferences#show`).
 fn handles_any_format(path: &str) -> bool {
     let media = path
         .strip_prefix("/media_attachments/")
@@ -544,7 +544,9 @@ fn handles_any_format(path: &str) -> bool {
             | ["courses" | "groups", _, "discussion_topics", _, "edit"]
     );
     let course_download = matches!(segs.as_slice(), ["courses", _, "media_download.mp4"]);
-    media || course_download || external_content || groups_new || discussion || path == "/ada_chat_popup"
+    // `conferences#show` (external archive urls) has no `respond_to`
+    let conference = matches!(segs.as_slice(), ["courses" | "groups", _, "conferences", id] if !id.contains('.'));
+    media || course_download || conference || external_content || groups_new || discussion || path == "/ada_chat_popup"
 }
 
 /// `ApplicationController#mobile_device?`: a `mobile` param (any value),

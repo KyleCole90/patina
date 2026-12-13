@@ -2502,12 +2502,8 @@ pub(crate) async fn plan_invitation(
     use canvas_db::groups_collab_store as groups;
     let mut conferences = Vec::new();
     if es_state == "active" && e.kind != "StudentViewEnrollment" {
-        let enabled = groups::enabled_conference_plugins(pool).await?;
-        let types: Vec<_> = enabled.iter().filter_map(|p| match p.name.as_str() {
-            "big_blue_button" => Some("BigBlueButton".to_owned()),
-            "wimba" => Some("Wimba".to_owned()),
-            _ => None,
-        }).collect();
+        // `web_conferences.active`: every web_conferencing plugin's type, enabled or not
+        let types = ["BigBlueButton".to_owned(), "Wimba".to_owned()];
         for conf in groups::list_context_conferences(pool, "Course", course.id, &types, None).await? {
             let settings = canvas_policy::facts::Settings::parse(conf.settings.as_deref());
             if settings.truthy("invite_all") &&

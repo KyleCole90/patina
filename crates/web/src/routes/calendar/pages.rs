@@ -149,7 +149,7 @@ async fn calendars_show_page(
         {
             return Err(Fallback("calendars#show web conference plugin"));
         }
-        conf::plugin_conference_types_json(&canvas_db::groups_collab_store::enabled_conference_plugins(pool).await?)
+        conf::plugin_conference_types_json(&canvas_db::groups_collab_store::enabled_conference_plugins(pool, &req.ctx.app.encryption_keys).await?)
     };
 
     let Some(user_row) = cdb::users_by_ids(pool, &[me]).await?.pop() else {
@@ -1430,7 +1430,7 @@ pub(super) async fn calendar_event_form_page(
         if lti_conference || cdb::any_enabled_web_conference_plugin_except_bbb(pool).await? {
             return Err(Fallback("calendar_events form conference types"));
         }
-        conf::plugin_conference_types_json(&canvas_db::groups_collab_store::enabled_conference_plugins(pool).await?)
+        conf::plugin_conference_types_json(&canvas_db::groups_collab_store::enabled_conference_plugins(pool, &req.ctx.app.encryption_keys).await?)
     };
 
     if let Some(raw_user) = path.get("user_id") {

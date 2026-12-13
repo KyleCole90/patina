@@ -8,7 +8,6 @@ use canvas_db::PgPool;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::groups_collab_store::{self as gdb, CollabHtmlRow, WebConferenceRow};
 use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
-use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -962,7 +961,12 @@ async fn course_conference_show_inner(
         Some(id) => gdb::find_course_conference_owner(pool, cid, id).await?,
         None => None,
     };
+    // `show` has no `respond_to`: a JSON request gets the JSON 404 and 401
+    let at = crate::page::error_pages::ErrorAt::new("Course", cid, Some("conferences"));
     let Some((id, _owner)) = conf else {
+        if !req.html_format {
+            return Err(Fallback::not_found_at(at));
+        }
         return super::before::context_not_found(&req, &shell, &headers, |p| ctx.page(p), Some("conferences")).await;
     };
     let is_participant = gdb::is_conference_participant(pool, id, shell.user.id).await?;
@@ -972,6 +976,9 @@ async fn course_conference_show_inner(
                 || ctx.can("manage_course_content_edit")
                 || ctx.can("manage_course_content_delete")));
     if !can_read {
+        if !req.html_format {
+            return Err(Fallback::unauthorized_at(at));
+        }
         if page::error_pages::is_xhr(&headers) {
             use axum::response::IntoResponse;
             return Ok(crate::routes::auth::login_redirect::no_cache(
@@ -987,6 +994,8 @@ async fn course_conference_show_inner(
         )
         .await;
     }
+    // a Page Error from the archive lookup keeps the controller's tab
+    crate::after_write::note_error_at(page::error_pages::ErrorAt { ctx: Some(("Course", cid)), tab: Some("conferences"), ..Default::default() });
     show_response(&req, &headers, "Course", cid, id).await
 }
 
@@ -1258,7 +1267,12 @@ async fn group_conference_show_inner(
         Some(id) => gdb::find_group_conference_owner(pool, gid, id).await?,
         None => None,
     };
+    // `show` has no `respond_to`: a JSON request gets the JSON 404 and 401
+    let at = crate::page::error_pages::ErrorAt::new("Group", gid, Some("conferences"));
     let Some((id, _owner)) = conf else {
+        if !req.html_format {
+            return Err(Fallback::not_found_at(at));
+        }
         return super::before::context_not_found(&req, &shell, &headers, |p| ctx.page(p), Some("conferences")).await;
     };
     let is_participant = gdb::is_conference_participant(pool, id, shell.user.id).await?;
@@ -1268,6 +1282,9 @@ async fn group_conference_show_inner(
                 || ctx.can("manage_course_content_edit")
                 || ctx.can("manage_course_content_delete")));
     if !can_read {
+        if !req.html_format {
+            return Err(Fallback::unauthorized_at(at));
+        }
         if page::error_pages::is_xhr(&headers) {
             use axum::response::IntoResponse;
             return Ok(crate::routes::auth::login_redirect::no_cache(
@@ -1286,39 +1303,9 @@ async fn group_conference_show_inner(
         )
         .await;
     }
+    // a Page Error from the archive lookup keeps the controller's tab
+    crate::after_write::note_error_at(page::error_pages::ErrorAt { ctx: Some(("Group", gid)), tab: Some("conferences"), ..Default::default() });
     show_response(&req, &headers, "Group", gid, id).await
-}
-
-fn bbb_needs_external_call(c: &WebConferenceRow, now: NaiveDateTime) -> bool {
-    if c.conference_type.as_deref() != Some("BigBlueButton") {
-        return false;
-    }
-    // 1. `BigBlueButtonConference.preload_recordings` makes HTTP call iff `conference_key && settings[:record]`
-    if c.conference_key.is_some() && yaml_get_bool(c.settings.as_deref(), "record") {
-        return true;
-    }
-    // 2. `active?` makes HTTP call (`conference_status`) if not resolved by timestamps
-    //    and either `started_at` (for `finished?` in `:update`) or `duration.is_none()` (for `long_running?` in `:resume`)
-    let timestamp_resolved = c.ended_at.is_some()
-        || c.start_at
-            .is_some_and(|st| c.end_at.is_none() || (now > st && c.end_at.is_some_and(|en| now < en)));
-    if !timestamp_resolved && (c.started_at.is_some() || c.duration.is_none()) {
-        return true;
-    }
-    false
-}
-
-fn conference_active_local(c: &WebConferenceRow, now: NaiveDateTime) -> bool {
-    if let Some(ended) = c.ended_at {
-        return now < ended;
-    }
-    if let Some(start) = c.start_at {
-        if c.end_at.is_none() || (now > start && c.end_at.is_some_and(|en| now < en)) {
-            return true;
-        }
-    }
-    // Wimba / default WebConference#conference_status returns :active
-    true
 }
 
 fn bbb_user_settings_json(settings_yaml: Option<&str>) -> Value {
@@ -1516,7 +1503,7 @@ pub(crate) async fn render_conferences_index(
         return Err(Fallback("conference index LTI launch tools"));
     }
 
-    let plugins = gdb::enabled_conference_plugins(pool).await?;
+    let plugins = gdb::enabled_conference_plugins(pool, &req.ctx.app.encryption_keys).await?;
     let wimba = plugins.iter().find(|p| p.name == "wimba");
     let bbb = plugins.iter().find(|p| p.name == "big_blue_button");
     let mut enabled_types: Vec<String> = Vec::new();
@@ -1569,40 +1556,27 @@ pub(crate) async fn render_conferences_index(
         }
     }
 
-    // BigBlueButton's API calls, all before the page's first write: the
-    // recordings `preload_recordings` asks for, then `active?` for each
-    // conference whose policy reads it (`finished?` once started, `resume`
-    // for a long-running one of the viewer's). A call Rails would get `nil`
-    // from leaves no recordings and an inactive conference.
-    let mut bbb_inactive: HashSet<i64> = HashSet::new();
-    if conferences.iter().any(|c| bbb_needs_external_call(c, now)) {
-        let bbb = super::bbb::Bbb::load(&req.ctx).await?;
-        let test_mode = req.ctx.app.test_mode;
-        let is_bbb = |c: &&WebConferenceRow| c.conference_type.as_deref() == Some("BigBlueButton");
-        let recorded: Vec<&WebConferenceRow> = conferences
-            .iter()
-            .filter(is_bbb)
-            .filter(|c| c.conference_key.is_some() && yaml_get_bool(c.settings.as_deref(), "record"))
-            .collect();
-        let (fallback, current): (Vec<&WebConferenceRow>, Vec<&WebConferenceRow>) =
-            recorded.into_iter().partition(|c| bbb.uses_fallback(c.settings.as_deref()));
-        for (group, use_fallback) in [(fallback, true), (current, false)] {
-            for chunk in group.chunks(50) {
-                let ids: Vec<&str> = chunk.iter().filter_map(|c| c.conference_key.as_deref()).collect();
-                bbb.send_request(pool, test_mode, "getRecordings", &[("meetingID", &ids.join(","))], use_fallback).await?;
-            }
-        }
-        for c in conferences.iter().filter(is_bbb) {
-            let resolved = c.ended_at.is_some()
-                || c.start_at.is_some_and(|st| c.end_at.is_none() || (now > st && c.end_at.is_some_and(|en| now < en)));
-            let in_users = users_map.get(&c.id).is_some_and(|u| u.contains(&me));
-            let reads = c.started_at.is_some() || (c.duration.is_none() && in_users && info.can_read);
-            if !resolved && reads {
-                let key = c.conference_key.as_deref().unwrap_or("");
-                let fb = bbb.uses_fallback(c.settings.as_deref());
-                bbb.send_request(pool, test_mode, "isMeetingRunning", &[("meetingID", key)], fb).await?;
-                bbb_inactive.insert(c.id);
-            }
+    // `preload_recordings`, then each conference's `as_json`: its recordings,
+    // then `active?` where the policy reads it (`finished?` once started,
+    // `resume` for a long-running one of the viewer's), which may save
+    let recorded: Vec<super::bbb::Recorded> = conferences
+        .iter()
+        .filter(|c| c.kind.as_deref() == Some("BigBlueButtonConference") && yaml_get_bool(c.settings.as_deref(), "record"))
+        .filter_map(|c| Some(super::bbb::Recorded { id: c.id, key: c.conference_key.as_deref()?, settings: c.settings.as_deref() }))
+        .collect();
+    let loaded = if recorded.is_empty() {
+        HashMap::new()
+    } else {
+        super::bbb::Bbb::load(&req.ctx).await?.preload_recordings(pool, req.ctx.app.test_mode, &recorded).await?
+    };
+    let mut recordings: HashMap<i64, Vec<Value>> = HashMap::new();
+    let mut status: HashMap<i64, bool> = HashMap::new();
+    for c in &conferences {
+        recordings.insert(c.id, super::bbb::live_recordings(loaded.get(&c.id).map_or(&[][..], Vec::as_slice))?);
+        let in_users = users_map.get(&c.id).is_some_and(|u| u.contains(&me));
+        let reads = c.started_at.is_some() || (c.duration.is_none() && in_users && info.can_read);
+        if reads && super::conf_extra::active_by_dates(now, c.start_at, c.end_at, c.ended_at).is_none() {
+            status.insert(c.id, super::conf_extra::active_for_policy(&req.ctx, c).await?);
         }
     }
 
@@ -1618,7 +1592,9 @@ pub(crate) async fn render_conferences_index(
         let in_users = u.contains(&me);
         let is_owner = c.user_id == me;
         let long_running = c.duration.is_none();
-        let active = !bbb_inactive.contains(&c.id) && conference_active_local(c, now);
+        let active = super::conf_extra::active_by_dates(now, c.start_at, c.end_at, c.ended_at)
+            .or_else(|| status.get(&c.id).copied())
+            .unwrap_or(false);
         let finished = c.started_at.is_some() && !active;
 
         let p_read = (in_users && info.can_read)
@@ -1648,7 +1624,7 @@ pub(crate) async fn render_conferences_index(
             "title": c.title,
             "description": c.description,
             "conference_type": c.conference_type,
-            "duration": c.duration.map(|d| d as i64),
+            "duration": c.duration,
             "started_at": canvas_serializers::time(c.started_at),
             "ended_at": canvas_serializers::time(c.ended_at),
             "user_ids": u,
@@ -1663,7 +1639,7 @@ pub(crate) async fn render_conferences_index(
             "has_calendar_event": if cal_conf_ids.contains(&c.id) { 1 } else { 0 },
             "long_running": if long_running { 1 } else { 0 },
             "user_settings": user_settings,
-            "recordings": [],
+            "recordings": recordings.get(&c.id).cloned().unwrap_or_default(),
             "permissions": {
                 "read": p_read,
                 "join": p_join,
@@ -1930,6 +1906,30 @@ fn disabled_tab(
     )
 }
 
+/// `external_url_for(:archive, user, params[:url_id])`: only Wimba lists
+/// archives, and only once the conference is active or finished.
+async fn wimba_archive_urls(req: &Req, context: &str, context_id: i64, id: i64) -> Result<Vec<Map<String, Value>>, Fallback> {
+    use super::wimba::{Wimba, WimbaUser, conference_uuid, wimba_id};
+    let pool = req.ctx.app.db.default_pool();
+    let Some(row) = canvas_db::calendar_rows::web_conferences_by_ids(pool, &[id]).await?.pop() else { return Ok(vec![]) };
+    if row.kind.as_deref() != Some("WimbaConference") || row.context_type != context || row.context_id != context_id {
+        return Ok(vec![]);
+    }
+    // `restricted_to: conf.active? || conf.finished?`, on the object that then lists
+    let wimba = Wimba::load(&req.ctx).await?;
+    let active = super::conf_extra::active_with(&req.ctx, &row, Some(&wimba)).await?;
+    if !active && row.started_at.is_none() {
+        return Ok(vec![]);
+    }
+    let me = req.ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?.user.id;
+    let profile = canvas_db::users::profile(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
+    let user = WimbaUser::load(pool, &profile).await?;
+    let room = wimba_id(&conference_uuid(pool, id).await?);
+    // `None`: every archive; `Some(None)`: a non-string `url_id`, which matches none
+    let url_id = req.params.value("url_id").map(|v| v.text());
+    wimba.archive_urls(pool, req.ctx.app.test_mode, &room, url_id, &user).await
+}
+
 /// `ConferencesController#show` checks read permission before resolving
 /// external URLs. Only Wimba registers an archive URL provider.
 async fn show_response(
@@ -1944,12 +1944,15 @@ async fn show_response(
         let Some(key) = key.text() else {
             return Err(Fallback::no_method_on("to_sym", key));
         };
-        if key == "archive" && gdb::find_context_conference(req.ctx.app.db.default_pool(), context, context_id, id)
-            .await?.is_some_and(|c| c.kind.as_deref() == Some("WimbaConference")) {
-            return Err(Fallback("Wimba archive listClass request"));
-        }
+        let urls = if key == "archive" { wimba_archive_urls(req, context, context_id, id).await? } else { vec![] };
         if xhr {
-            return Ok(crate::api::Encoding::default().render(axum::http::StatusCode::OK, json!([])));
+            return Ok(crate::api::Encoding::default().render(axum::http::StatusCode::OK, json!(urls)));
+        }
+        if let [only] = urls.as_slice() {
+            let Some(url) = only.get("url").and_then(Value::as_str) else {
+                return Err(Fallback::raised("ActionController::ActionControllerError", "Cannot redirect to nil!".into()));
+            };
+            return Ok(crate::redirect::found(url));
         }
     }
     let loc = format!("{}/courses/{context_id}/conferences#conference_{id}", req.base_url());

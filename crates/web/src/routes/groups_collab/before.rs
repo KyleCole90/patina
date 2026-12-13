@@ -136,6 +136,132 @@ pub(super) async fn conference_tool_configured(
     }))
 }
 
+/// Loading a `web_conferences` row instantiates its `type`: a class that
+/// isn't a WebConference raises `ActiveRecord::SubclassNotFound`.
+pub(super) fn web_conference_class(kind: Option<&str>) -> Result<(), Fallback> {
+    match kind {
+        None | Some("WebConference" | "BigBlueButtonConference" | "WimbaConference" | "LtiConference") => Ok(()),
+        Some(other) => Err(Fallback::raised(
+            "ActiveRecord::SubclassNotFound",
+            format!(
+                "The single-table inheritance mechanism failed to locate the subclass: '{other}'. \
+                 This error is raised because the column 'type' is reserved for storing the class in case of inheritance. \
+                 Please rename this column if you didn't intend it to be used for storing the inheritance class \
+                 or overwrite WebConference.inheritance_column to use another column for that information. \
+                 If you wish to disable single-table inheritance for WebConference set \
+                 WebConference.inheritance_column to nil"
+            ),
+        )),
+    }
+}
+
+/// `feature_enabled?(flag)` on an account.
+async fn account_flag(ctx: &crate::ctx::Ctx, account_id: i64, flag: &str) -> Result<bool, Fallback> {
+    let site_admin = crate::site_admin::id(ctx).await?;
+    let env = canvas_flags::Env {
+        pool: ctx.app.db.default_pool(),
+        registry: &ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(account_id))
+        .await
+        .map_err(crate::routes::courses::flag_error)?;
+    let Some(t) = target else { return Ok(false) };
+    env.feature_enabled(&t, flag).await.map_err(crate::routes::courses::flag_error)
+}
+
+/// `WebConference#lti_tool_valid` on a Course or Group conference whose
+/// `settings[:lti_settings]` is `lti`: the message it adds to `settings`.
+/// `settings.dig(:lti_settings, :tool_id)`, `Lti::ToolFinder.from_id` in
+/// the context's `contexts_to_search` (and its available context
+/// controls), then `has_placement?(:conference_selection)`.
+pub(super) async fn lti_tool_error(
+    ctx: &crate::ctx::Ctx,
+    kind: &str,
+    id: i64,
+    lti: Option<&canvas_core::yaml::RubyValue>,
+) -> Result<Option<&'static str>, Fallback> {
+    use canvas_core::yaml::RubyValue;
+    use canvas_db::groups_collab_store as db;
+    let tool_id = match lti {
+        None | Some(RubyValue::Nil) => None,
+        Some(RubyValue::HashWithIndifferentAccess(e)) => {
+            e.iter().find(|(k, _)| matches!(k, RubyValue::Str(s) | RubyValue::Symbol(s) if s == "tool_id")).map(|(_, v)| v)
+        }
+        Some(RubyValue::Hash(e)) => e.iter().find(|(k, _)| *k == RubyValue::Symbol("tool_id".into())).map(|(_, v)| v),
+        Some(other) => {
+            let class = match other {
+                RubyValue::Str(_) | RubyValue::Binary(_) => "String",
+                RubyValue::Int(_) | RubyValue::UInt(_) => "Integer",
+                RubyValue::Float(_) => "Float",
+                RubyValue::Bool(true) => "TrueClass",
+                RubyValue::Bool(false) => "FalseClass",
+                RubyValue::Symbol(_) => "Symbol",
+                // `Array#dig` exists: `[...].dig(:tool_id)` raises on the Symbol index
+                RubyValue::Array(_) => {
+                    return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()));
+                }
+                _ => "Object",
+            };
+            return Err(Fallback::raised("TypeError", format!("{class} does not have #dig method")));
+        }
+    };
+    // `blank?`
+    let blank = match tool_id {
+        None | Some(RubyValue::Nil | RubyValue::Bool(false)) => true,
+        Some(RubyValue::Str(s)) => s.trim().is_empty(),
+        Some(RubyValue::Array(a)) => a.is_empty(),
+        Some(RubyValue::Hash(h) | RubyValue::HashWithIndifferentAccess(h)) => h.is_empty(),
+        Some(_) => false,
+    };
+    if blank {
+        return Ok(Some("settings[lti_settings][tool_id] must exist for LtiConference"));
+    }
+    let not_visible = Ok(Some("settings[lti_settings][tool_id] must be a ContextExternalTool instance visible in context"));
+    // `id[Api::ID_REGEX]` for a String
+    let tool_id = match tool_id {
+        Some(RubyValue::Int(i)) => *i,
+        Some(RubyValue::Str(s)) if (1..=19).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) => match s.parse() {
+            Ok(i) => i,
+            Err(_) => return not_visible,
+        },
+        _ => return not_visible,
+    };
+    let pool = ctx.app.db.default_pool();
+    // `contexts_to_search`: the group, then its course and that course's account chain
+    let (group, course, account, root) = if kind == "Group" {
+        let Some(g) = db::find_active_group(pool, id).await? else { return not_visible };
+        (Some(id), (g.context_type == "Course").then_some(g.context_id), g.account_id, g.root_account_id)
+    } else {
+        let Some(c) = db::find_course(pool, id).await? else { return not_visible };
+        (None, Some(id), c.account_id, c.root_account_id)
+    };
+    let chain = canvas_db::enrollments_store::account_chain_ids(pool, account).await?;
+    let tools = canvas_db::lti_rows::list_active_tools_for_contexts(
+        pool,
+        course.as_slice(),
+        &chain,
+        group.as_slice(),
+    )
+    .await?;
+    let Some(tool) = tools.into_iter().find(|t| t.id == tool_id) else { return not_visible };
+    // `filter_by_unavailable_context_controls`: 1.1 tools always pass
+    if tool.lti_version != "1.1" && account_flag(ctx, root, "lti_registrations_next").await? {
+        let paths = crate::routes::lti::lti_apps::context_control_paths(&chain, course);
+        if !canvas_db::lti_rows::context_control_available_deployment_ids(pool, &paths).await?.contains(&tool.id) {
+            return not_visible;
+        }
+    }
+    let placements: Vec<String> =
+        canvas_db::lti_rows::placements_for_tools(pool, &[tool.id]).await?.into_iter().map(|(_, p)| p).collect();
+    if !crate::routes::lti::settings::has_placement(&tool, &placements, "conference_selection") {
+        return Ok(Some("settings[lti_settings][tool_id] must be a ContextExternalTool instance with conference_selection placement"));
+    }
+    Ok(None)
+}
+
 /// `require_config`: `WebConference.config(context:)` is nil when no
 /// conferencing plugin is enabled (and the LTI conference placement is
 /// off), and then `flash[:error]` and a redirect to the context
@@ -148,7 +274,7 @@ pub(crate) async fn conferences_require_config(
     id: i64,
 ) -> Result<Option<Response>, Fallback> {
     let pool = req.ctx.app.db.default_pool();
-    if !canvas_db::groups_collab_store::enabled_conference_plugins(pool).await?.is_empty() {
+    if !canvas_db::groups_collab_store::enabled_conference_plugins(pool, &req.ctx.app.encryption_keys).await?.is_empty() {
         return Ok(None);
     }
     if conference_tool_configured(&req.ctx, kind, id).await? {

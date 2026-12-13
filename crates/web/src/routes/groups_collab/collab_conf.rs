@@ -1,6 +1,6 @@
 //! `CollaborationsController` and `ConferencesController` API handlers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
 
@@ -506,7 +506,7 @@ async fn collaboration_members_action(
             .await?
             .ok_or(Fallback::NOT_FOUND)?
             .account_id,
-        _ => return Err(Fallback("collaboration unknown context")),
+        other => return Err(Fallback::raised("NameError", format!("uninitialized constant {other}"))),
     };
     if !check_collaborations_configured(&call, &collab.context_type, collab.context_id, account_id).await? {
         let path = format!("/{}s/{}", collab.context_type.to_ascii_lowercase(), collab.context_id);
@@ -681,7 +681,7 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
 
-    let plugins = gdb::enabled_conference_plugins(pool).await?;
+    let plugins = gdb::enabled_conference_plugins(pool, &call.ctx.app.encryption_keys).await?;
     let enabled_types: Vec<String> = plugins
         .iter()
         .filter_map(|p| plugin_conference_type_name(&p.name).map(str::to_string))
@@ -789,14 +789,14 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
     )
     .await?;
     let (page_list, link) = paginate_slice(&call, &base_path, &list)?;
-    if page_list.iter().any(|c| {
-        c.conference_type.as_deref() == Some("BigBlueButton")
-            && c.conference_key.is_some()
-            && super::collab_conf_html::yaml_get_bool_pub(c.settings.as_deref(), "record")
-    }) {
-        return Err(Fallback("BigBlueButton preload_recordings"));
-    }
-    let rendered = render_conferences_json(&call, page_list, lti_placement).await?;
+    // `preload_recordings(web_conferences)`
+    let recorded = bbb_recorded(page_list);
+    let loaded = if recorded.is_empty() {
+        HashMap::new()
+    } else {
+        super::bbb::Bbb::load(&call.ctx).await?.preload_recordings(pool, call.ctx.app.test_mode, &recorded).await?
+    };
+    let rendered = render_conferences_json(&call, page_list, lti_placement, &loaded).await?;
     // logged once no Fallback can follow, so Rails doesn't log it twice
     if is_token_request(&call)
         && call.params.get("page").map_or(0, api::paginate::ruby_to_i) <= 1
@@ -872,7 +872,7 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
     let current = token.as_ref().map(|v| format!("bookmark:{}", api::paginate::json_token_encode(v)));
     let after = token.as_ref().and_then(conference_bookmark);
 
-    let plugins = gdb::enabled_conference_plugins(pool).await?;
+    let plugins = gdb::enabled_conference_plugins(pool, &call.ctx.app.encryption_keys).await?;
     let enabled_types: Vec<String> = plugins
         .iter()
         .filter_map(|p| plugin_conference_type_name(&p.name).map(str::to_string))
@@ -895,14 +895,8 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
     let live_only = call.params.get("state") == Some("live");
     let now = call.ctx.clock.now_naive();
 
-    // Note: `WebConference.active` checks ALL registered plugins (`Wimba`, `BigBlueButton`, `AdobeConnect`, `Dimdim`),
-    // even if a plugin was disabled after creation, as long as `WebConference.config` is truthy!
-    let all_active_types = vec![
-        "Wimba".to_string(),
-        "BigBlueButton".to_string(),
-        "AdobeConnect".to_string(),
-        "Dimdim".to_string(),
-    ];
+    // `WebConference.active`: every :web_conferencing plugin, enabled or not
+    let all_active_types = vec!["BigBlueButton".to_string(), "Wimba".to_string()];
     let list = gdb::list_user_conferences(pool, me, &all_active_types, live_only, now).await?;
 
     let per_page = call
@@ -926,7 +920,8 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
         );
         format!("bookmark:{}", api::paginate::json_token_encode(&json!([label, [dt, last.id]])))
     });
-    let rendered = render_conferences_json(&call, page_list, lti_placement).await?;
+    let loaded = fetch_each_recordings(&call, page_list).await?;
+    let rendered = render_conferences_json(&call, page_list, lti_placement, &loaded).await?;
     let base = format!("{}/api/v1/conferences", call.origin);
     let link = api::paginate::bookmark_link_header(&call.params, &base, per_page as i64, current.as_deref(), next.as_deref());
     Ok(api::with_link(
@@ -935,14 +930,40 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
     ))
 }
 
+/// The BigBlueButton conferences whose recordings `as_json` fetches: a
+/// conference key and `settings[:record]`.
+fn bbb_recorded(confs: &[WebConferenceRow]) -> Vec<super::bbb::Recorded<'_>> {
+    confs
+        .iter()
+        .filter(|c| c.kind.as_deref() == Some("BigBlueButtonConference"))
+        .filter(|c| super::collab_conf_html::yaml_get_bool_pub(c.settings.as_deref(), "record"))
+        .filter_map(|c| Some(super::bbb::Recorded { id: c.id, key: c.conference_key.as_deref()?, settings: c.settings.as_deref() }))
+        .collect()
+}
+
+/// Without a preload, each conference's `recordings` fetches its own.
+async fn fetch_each_recordings(call: &Call, confs: &[WebConferenceRow]) -> Result<HashMap<i64, Vec<Value>>, Fallback> {
+    let mut loaded = HashMap::new();
+    let recorded = bbb_recorded(confs);
+    if !recorded.is_empty() {
+        let bbb = super::bbb::Bbb::load(&call.ctx).await?;
+        for r in &recorded {
+            loaded.insert(r.id, bbb.fetch_recordings(call.ctx.app.db.default_pool(), call.ctx.app.test_mode, r).await?);
+        }
+    }
+    Ok(loaded)
+}
+
 async fn render_conferences_json(
     call: &Call,
     confs: &[WebConferenceRow],
     lti_placement: bool,
+    recordings: &HashMap<i64, Vec<Value>>,
 ) -> Result<Vec<Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let ids: Vec<i64> = confs.iter().map(|c| c.id).collect();
     let participants = gdb::list_conference_participants(pool, &ids).await?;
+    let on_calendar: HashSet<i64> = gdb::active_calendar_conference_ids(pool, &ids).await?.into_iter().collect();
     let mut users_map: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut invitees_map: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut attendees_map: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -975,7 +996,7 @@ async fn render_conferences_json(
         m.insert("start_at".into(), canvas_serializers::time(c.start_at));
         m.insert("end_at".into(), canvas_serializers::time(c.end_at));
         m.insert("has_advanced_settings".into(), Value::Bool(has_advanced));
-        m.insert("has_calendar_event".into(), json!(0));
+        m.insert("has_calendar_event".into(), json!(i64::from(on_calendar.contains(&c.id))));
         m.insert("long_running".into(), Value::Bool(long_running));
         let user_settings = if c.conference_type.as_deref() == Some("BigBlueButton") {
             super::collab_conf_html::bbb_user_settings_json_pub(c.settings.as_deref())
@@ -983,12 +1004,13 @@ async fn render_conferences_json(
             json!({})
         };
         m.insert("user_settings".into(), user_settings);
-        m.insert("recordings".into(), json!([]));
+        let raw = recordings.get(&c.id).map_or(&[][..], Vec::as_slice);
+        m.insert("recordings".into(), Value::Array(super::bbb::live_recordings(raw)?));
         let url_prefix = match c.context_type.as_str() {
             "Course" => format!("/courses/{}/conferences/{}", c.context_id, c.id),
             "Group" => format!("/groups/{}/conferences/{}", c.context_id, c.id),
             "Account" => format!("/accounts/{}/conferences/{}", c.context_id, c.id),
-            _ => return Err(Fallback("conference unknown context_type")),
+            other => return Err(Fallback::raised("NameError", format!("uninitialized constant {other}"))),
         };
         m.insert("url".into(), Value::String(url_prefix));
         m.insert("join_url".into(), Value::Null);
@@ -1026,28 +1048,21 @@ pub(crate) async fn calendar_event_conferences_json(
 ) -> Result<HashMap<i64, Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let rows = canvas_db::calendar_rows::web_conferences_by_ids(pool, ids).await?;
-    if rows.iter().any(|c| {
-        c.conference_type.as_deref() == Some("BigBlueButton")
-            && c.conference_key.is_some()
-            && super::collab_conf_html::yaml_get_bool_pub(c.settings.as_deref(), "record")
-    }) {
-        return Err(Fallback("BigBlueButton preload_recordings"));
-    }
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let placement = feature_enabled(call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await?;
     let mut enabled = Vec::new();
     for c in rows {
         // web_conference_plugin_enabled?: `PluginSetting.find_by_name(type.underscore)&.disabled` is falsy
-        let plugin = match c.conference_type.as_deref() {
-            Some("BigBlueButton") => "big_blue_button",
-            Some("Wimba") => "wimba",
-            _ => return Err(Fallback("calendar event conference type")),
+        let Some(kind) = c.conference_type.as_deref() else {
+            return Err(Fallback::nil_method("underscore"));
         };
-        if canvas_db::calendar_rows::plugin_setting_disabled(pool, plugin).await? != Some(true) {
+        let plugin = crate::inflector::underscore(kind);
+        if canvas_db::calendar_rows::plugin_setting_disabled(pool, &plugin).await? != Some(true) {
             enabled.push(c);
         }
     }
-    let rendered = render_conferences_json(call, &enabled, placement).await?;
+    let loaded = fetch_each_recordings(call, &enabled).await?;
+    let rendered = render_conferences_json(call, &enabled, placement, &loaded).await?;
     Ok(enabled
         .iter()
         .zip(rendered)
