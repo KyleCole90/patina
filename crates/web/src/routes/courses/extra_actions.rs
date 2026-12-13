@@ -389,13 +389,30 @@ async fn course_statistics_page(mut req: Req, raw_course: String, headers: axum:
     let pool = req.ctx.app.db.default_pool();
     let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
     let stats = cdb::course_statistics_counts(pool, cid).await?;
-    if stats.media_file_count > 0 || stats.has_quizzes {
-        // Quiz question count deserializes YAML quiz_data; let Rails compute when quizzes exist.
-        return Err(Fallback("statistics with quizzes or media files"));
+    // `@context.quizzes.active.map { |q| (q.quiz_data || []).length }.sum`
+    let mut quiz_question_count = 0usize;
+    for raw in stats.quiz_data.iter().flatten() {
+        use canvas_core::yaml::Value as Y;
+        quiz_question_count += match crate::api::raised::yaml(raw)? {
+            Y::Nil => 0,
+            Y::Array(a) => a.len(),
+            Y::Hash(h) | Y::HashWithIndifferentAccess(h) => h.len(),
+            Y::Str(t) => t.chars().count(),
+            _ => return Err(Fallback::nil_method("length")),
+        };
     }
 
     let course_name = course.name.as_deref().unwrap_or("");
-    let quota_bytes = course.storage_quota.unwrap_or(524_288_000);
+    // `Course#storage_quota`: the column, the account's (inherited) default,
+    // then `Account::DEFAULT_STORAGE_QUOTA`
+    let quota_bytes = match course.storage_quota {
+        Some(q) => q,
+        None => cdb::account_chain(pool, course.account_id)
+            .await?
+            .iter()
+            .find_map(|a| a.default_storage_quota)
+            .unwrap_or(500_000_000),
+    };
     let allotted = format_size_mb(quota_bytes);
     let uploaded = format_size_mb(stats.files_size);
     let files_label = escape_html(&crate::i18n::t_count(
@@ -457,6 +474,26 @@ async fn course_statistics_page(mut req: Req, raw_course: String, headers: axum:
     ));
     let left = crate::i18n::direction(l, "left");
     let right = crate::i18n::direction(l, "right");
+    let media_row = if stats.media_file_count > 0 {
+        let lbl_media = escape_html(&crate::i18n::before_label(
+            l,
+            &crate::i18n::t(l, "courses.statistics.labels.media_files", "Media Files", &[]),
+        ));
+        let media_label = escape_html(&crate::i18n::t_count(
+            l,
+            "courses.statistics.file_count",
+            "1 file",
+            "%{count} files",
+            stats.media_file_count,
+            &[],
+        ));
+        format!(
+            "        <tr><td>{lbl_media}</td><td style=\"padding-{left}: 10px; text-align: {right};\">{}</td><td style=\"padding-{left}: 10px; text-align: {right};\">{media_label}</td></tr>\n",
+            format_size_mb(stats.media_files_size)
+        )
+    } else {
+        String::new()
+    };
 
     let content = format!(
         "<div style=\"padding: 0 20px;\" id=\"stats\">\n\
@@ -479,9 +516,9 @@ async fn course_statistics_page(mut req: Req, raw_course: String, headers: axum:
         <tr><td class=\"indent\">{t_all_rub}</td><td class=\"indent\">{all_rubrics}</td></tr>\n\
         <tr><td>{t_active_stu}</td><td>{active_students}</td></tr>\n\
         <tr><td class=\"indent\">{t_unacc_stu}</td><td class=\"indent\">{inactive_students}</td></tr>\n\
-        <tr><td>{t_quizzes}</td><td class=\"quiz_count\">0</td></tr>\n\
-        <tr><td class=\"indent\">{t_q_qs}</td><td class=\"indent quiz_question_count\">0</td></tr>\n\
-        <tr><td class=\"indent\">{t_q_subs}</td><td class=\"indent quiz_submission_count\">0</td></tr>\n\
+        <tr><td>{t_quizzes}</td><td class=\"quiz_count\">{quiz_count}</td></tr>\n\
+        <tr><td class=\"indent\">{t_q_qs}</td><td class=\"indent quiz_question_count\">{quiz_question_count}</td></tr>\n\
+        <tr><td class=\"indent\">{t_q_subs}</td><td class=\"indent quiz_submission_count\">{quiz_submission_count}</td></tr>\n\
       </table>\n\
     </div>\n\
     <div class=\"stats\" id=\"tab-assignments\">\n\
@@ -508,7 +545,7 @@ async fn course_statistics_page(mut req: Req, raw_course: String, headers: axum:
       <table>\n\
         <tr><td>{lbl_allotted}</td><td style=\"padding-{left}: 10px; text-align: {right};\">{allotted}</td><td></td></tr>\n\
         <tr><td>{lbl_uploaded}</td><td style=\"padding-{left}: 10px; text-align: {right};\">{uploaded}</td><td style=\"padding-{left}: 10px; text-align: {right};\">{files_label}</td></tr>\n\
-      </table>\n\
+{media_row}      </table>\n\
     </div>\n\
   </div>\n\
 </div>",
@@ -537,6 +574,8 @@ async fn course_statistics_page(mut req: Req, raw_course: String, headers: axum:
         allotted = allotted,
         uploaded = uploaded,
         files_label = files_label,
+        quiz_count = stats.quiz_count,
+        quiz_submission_count = stats.quiz_submission_count,
     );
 
     let stats_title = crate::i18n::t(l, "courses.statistics.page_title", "Course Statistics", &[]);
@@ -553,20 +592,22 @@ async fn course_statistics_page(mut req: Req, raw_course: String, headers: axum:
     page::render(&req, &shell, page).await
 }
 
+/// `number_to_human_size_mb`: base 1000, `truncate(2)`, Ruby `Float#to_s`.
 fn format_size_mb(bytes: i64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if bytes == 0 || b < KB {
-        format!("{b:.1} B")
-    } else if b < MB {
-        format!("{:.1} KB", b / KB)
-    } else if b < GB {
-        format!("{:.1} MB", b / MB)
+    const UNITS: [&str; 9] = ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
+    let base = 1000.0_f64;
+    let exponent = if (bytes as f64) < base {
+        0
     } else {
-        format!("{:.1} GB", b / GB)
+        (((bytes as f64).ln() / base.ln()) as usize).min(UNITS.len() - 1)
+    };
+    let n = bytes as f64 / base.powi(exponent as i32);
+    let t = (n * 100.0).trunc() / 100.0;
+    let mut out = format!("{t}");
+    if !out.contains('.') {
+        out.push_str(".0");
     }
+    format!("{out} {}", UNITS[exponent])
 }
 
 // ============================================================================

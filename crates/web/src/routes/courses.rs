@@ -429,7 +429,7 @@ async fn users(State(app): State<AppState>, Path(course): Path<String>, req: Req
         }
         // `User#pronouns` translates the three built-in pronouns
         let (parts, body) = res.into_parts();
-        let bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(|_| Fallback("users body"))?;
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(Fallback::after_write)?;
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
         let l = locale.as_deref().unwrap_or("en");
         for p in ["She/Her", "He/Him", "They/Them"] {

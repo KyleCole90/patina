@@ -189,6 +189,7 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
         types.entry(parts.join("_")).or_default().push(id.to_string());
     }
     let mut out = serde_json::Map::new();
+    let mut touches = Vec::new();
     for (kind, ids) in types {
         if !matches!(kind.as_str(), "assignment" | "quiz" | "discussion_topic") {
             continue;
@@ -199,16 +200,13 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
         match kind.as_str() {
             "assignment" => {
                 let rows = canvas_db::courses_rows::course_active_assignments_by_created(pool, course.id, &ids).await?;
-                if rows.windows(2).any(|w| w[0].1 == w[1].1) {
-                    return Err(Fallback("courses#locks created_at ties"));
-                }
                 let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
-                for (id, info) in super::locks::assignment_locks(&call, course.id, me, &ids).await? {
+                for (id, info) in super::locks::assignment_locks(&call, course.id, me, &ids, &mut touches).await? {
                     out.insert(format!("assignment_{id}"), super::locks::lock_value(info));
                 }
             }
             "quiz" => {
-                for (key, value) in super::locks::quiz_locks(&call, course.id, me, &ids, &mut perm).await? {
+                for (key, value) in super::locks::quiz_locks(&call, course.id, me, &ids, &mut perm, &mut touches).await? {
                     out.insert(key, value);
                 }
             }
@@ -219,6 +217,7 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
             }
         }
     }
+    crate::routes::modules::redirect_lock::enqueue_touch_on_unlock(&call, &touches).await?;
     Ok(call.json(serde_json::Value::Object(out)))
 }
 

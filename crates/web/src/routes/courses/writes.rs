@@ -285,9 +285,18 @@ async fn run_course_update(
 
     // `params[:offer]` sets `params[:course][:event] = :offer`
     let top_offer = params.has("offer") && param_to_bool(params.value("offer"))?;
-    if params.has("override_sis_stickiness") || params.has("update_default_pages") || params.has("for_reload") {
+    if params.has("update_default_pages") {
         return Err(Fallback("course update special top-level param"));
     }
+    // `params.key?(:override_sis_stickiness) && !value_to_boolean(...)`:
+    // `params_for_update.except(*@course.stuck_sis_fields)`
+    let keep_stuck = params.has("override_sis_stickiness") && !param_to_bool(params.value("override_sis_stickiness"))?;
+    let stuck_fields: Vec<String> = if keep_stuck {
+        course.stuck_sis_fields.as_deref().unwrap_or("").split(',').filter(|f| !f.is_empty()).map(str::to_string).collect()
+    } else {
+        Vec::new()
+    };
+    let stuck = |f: &str| stuck_fields.iter().any(|s| s == f);
 
     let course_map = match params.value("course") {
         None => None,
@@ -359,6 +368,10 @@ async fn run_course_update(
         }
         return Ok(unauthorized(&call));
     }
+    // `return render_update_success if params[:for_reload]`
+    if params.value("for_reload").is_some_and(|v| !matches!(v, Param::Null)) {
+        return render_course_update_success(&call, course.id, me, api_req, headers_opt.as_ref(), accept_json).await;
+    }
 
     // Content-only editors can only edit `syllabus_body`
     if !can_update {
@@ -380,24 +393,50 @@ async fn run_course_update(
         })
     };
 
+    let pool_early = call.ctx.app.db.default_pool();
     // Check for truly complex/callback-heavy fields that require Rails.
     // Form submissions often send no-op values (e.g. account_id == current,
     // locale == "", blueprint == "0", disable_csp == "0"); don't fall back on no-ops.
-    for (complex_key, reason) in [
-        ("image_id", "course update complex field image"),
-        ("image_url", "course update complex field image"),
-        ("banner_image_id", "course update complex field banner image"),
-        ("banner_image_url", "course update complex field banner image"),
-    ] {
-        if cm.contains_key(complex_key) {
-            return Err(Fallback(reason));
+    // `update_image(params, "image")` and `"banner_image"`: (setting, new
+    // url, new id) for the settings write below
+    let mut image_updates: Vec<(&'static str, Option<String>, Option<String>)> = Vec::new();
+    for setting in ["image", "banner_image"] {
+        let url = cm.get(&format!("{setting}_url")).filter(|p| !matches!(p, Param::Null));
+        let id = cm.get(&format!("{setting}_id")).filter(|p| !matches!(p, Param::Null));
+        if url.is_some() && id.is_some() {
+            // `respond_to do |format| format.json { ... }; return; end`: the
+            // `return` leaves update_image before respond_to renders anything
+            continue;
         }
-    }
-    if cm.contains_key("remove_image") && param_to_bool(cm.get("remove_image"))? {
-        return Err(Fallback("course update complex field image"));
-    }
-    if cm.contains_key("remove_banner_image") && param_to_bool(cm.get("remove_banner_image"))? {
-        return Err(Fallback("course update complex field banner image"));
+        let text = |p: &Param| match p {
+            Param::Str(s) | Param::Num(s) => Some(s.clone()),
+            Param::Bool(b) => Some(b.to_string()),
+            _ => None,
+        };
+        let mut next: Option<(Option<String>, Option<String>)> = None;
+        if let Some(u) = url {
+            // the setting writer's `val.to_s.presence`
+            let u = text(u).ok_or_else(|| Fallback::no_method_on("to_s", u))?;
+            next = Some(((!u.trim().is_empty()).then_some(u), None));
+        }
+        if let Some(i) = id {
+            let raw = text(i).unwrap_or_default();
+            let found = match crate::api::find::where_id(&raw) {
+                Some(aid) => cdb::course_active_attachment_exists(pool_early, course.id, aid).await?,
+                None => false,
+            };
+            if !found {
+                // the same early `return` as above: the setting is left alone
+                continue;
+            }
+            next = Some((None, (!raw.trim().is_empty()).then_some(raw)));
+        }
+        if cm.get(&format!("remove_{setting}")).is_some_and(|p| !matches!(p, Param::Null)) {
+            next = Some((None, None));
+        }
+        if let Some((u, i)) = next {
+            image_updates.push((setting, u, i));
+        }
     }
     if cm.contains_key("disable_csp") && param_to_bool(cm.get("disable_csp"))? {
         return Err(Fallback("course update complex field disable_csp"));
@@ -580,7 +619,7 @@ async fn run_course_update(
     // the `validate` methods, so their errors come last
     let mut too_long: Vec<&'static str> = Vec::new();
     if !prevent_rename {
-        if let Some(name) = get_str("name") {
+        if let Some(name) = get_str("name").filter(|_| !stuck("name")) {
             if name.chars().count() > 255 {
                 too_long.push("name");
             }
@@ -589,7 +628,7 @@ async fn run_course_update(
                 fields.name = Some(name);
             }
         }
-        if let Some(code) = get_str("course_code") {
+        if let Some(code) = get_str("course_code").filter(|_| !stuck("course_code")) {
             if code.chars().count() > 255 {
                 too_long.push("course_code");
             }
@@ -879,6 +918,17 @@ async fn run_course_update(
         set_yaml("default_due_time", norm.map(YamlVal::Str));
     }
 
+    for (setting, url, id) in &image_updates {
+        for (k, v) in [(format!("{setting}_url"), url), (format!("{setting}_id"), id)] {
+            let old_v = yaml_to_json(get_yaml_val(&old_entries, &k));
+            let new_v = v.clone().map_or(Value::Null, Value::String);
+            if old_v != new_v {
+                audit_changes.insert(k.clone(), json!([old_v, new_v]));
+            }
+            set_yaml(&k, v.clone().map(YamlVal::Str));
+        }
+    }
+
     // `time_zone`
     if cm.contains_key("time_zone") {
         let mut next = get_str("time_zone").filter(|s| !s.is_empty());
@@ -906,7 +956,7 @@ async fn run_course_update(
                     _ => false,
                 };
                 let stored = (!blank).then_some(b);
-                if fields.restrict_enrollments_to_course_dates != stored {
+                if fields.restrict_enrollments_to_course_dates != stored && !stuck("restrict_enrollments_to_course_dates") {
                     audit_changes.insert(
                         "restrict_enrollments_to_course_dates".into(),
                         json!([fields.restrict_enrollments_to_course_dates, stored]),
@@ -927,19 +977,22 @@ async fn run_course_update(
     } else {
         fields.restrict_enrollments_to_course_dates.unwrap_or(false)
     };
-    if cm.contains_key("start_at") {
+    if cm.contains_key("start_at") && !stuck("start_at") {
         fields.start_at = parse_course_timestamp(&call, cm.get("start_at")).await?;
     }
-    if api_req && cm.contains_key("end_at") {
+    if stuck("conclude_at") {
+    } else if api_req && cm.contains_key("end_at") {
         fields.conclude_at = parse_course_timestamp(&call, cm.get("end_at")).await?;
     } else if cm.contains_key("conclude_at") {
         fields.conclude_at = parse_course_timestamp(&call, cm.get("conclude_at")).await?;
     }
     if !effective_restrict {
-        if matches!(fields.workflow_state.as_str(), "created" | "claimed") {
+        if matches!(fields.workflow_state.as_str(), "created" | "claimed") && !stuck("start_at") {
             fields.start_at = None;
         }
-        fields.conclude_at = None;
+        if !stuck("conclude_at") {
+            fields.conclude_at = None;
+        }
     }
     if let (Some(s), Some(e)) = (fields.start_at, fields.conclude_at) {
         if e < s {
@@ -1026,12 +1079,13 @@ async fn run_course_update(
             audit_changes.insert("is_public_to_auth_users".into(), json!([old_is_public_to_auth, b]));
         }
     }
-    // `visibility_configuration(params[:course])`
-    if let Some(cv) = get_str("course_visibility").filter(|s| !s.is_empty()) {
+    // `visibility_configuration(params[:course])`; its custom options run
+    // after `@course.attributes = params_for_update` (below)
+    let mut custom_visibility: Vec<(&'static str, String)> = Vec::new();
+    if let Some(cv) = get_str("course_visibility").filter(|s| !s.trim().is_empty()) {
         if can_manage_visibility {
-            if !matches!(cv.as_str(), "course" | "institution" | "public") {
-                return Err(Fallback("course update overridden course_visibility"));
-            }
+            // `apply_overridden_course_visibility`: the root offers no
+            // override options, so any other value is "course"
             set_yaml("overridden_course_visibility", None);
             match cv.as_str() {
                 "institution" => {
@@ -1057,22 +1111,25 @@ async fn run_course_update(
                     json!([old_is_public_to_auth, new_is_public_to_auth]),
                 );
             }
-            if cm.contains_key("custom_course_visibility") {
-                let custom_vis = param_to_bool(cm.get("custom_course_visibility"))?;
-                if !custom_vis {
-                    set_yaml("public_syllabus", None);
-                    set_yaml("public_syllabus_to_auth", None);
-                    set_yaml("files_visibility", None);
-                } else if get_str("syllabus_visibility_option").is_some_and(|s| !s.is_empty())
-                    || get_str("files_visibility_option").is_some_and(|s| !s.is_empty())
-                {
-                    return Err(Fallback("course update custom_course_visibility options"));
+            // `params[:custom_course_visibility].present? && !value_to_boolean(...)`
+            let custom_given = match cm.get("custom_course_visibility") {
+                None | Some(Param::Null) | Some(Param::Bool(false)) => false,
+                Some(Param::Str(s)) => !s.trim().is_empty(),
+                Some(Param::List(l)) => !l.is_empty(),
+                Some(Param::Hash(h)) => !h.is_empty(),
+                Some(_) => true,
+            };
+            if custom_given && !param_to_bool(cm.get("custom_course_visibility"))? {
+                custom_visibility = vec![("syllabus", "inherit".into()), ("files", "inherit".into())];
+            } else {
+                for key in ["syllabus", "files"] {
+                    if let Some(v) = get_str(&format!("{key}_visibility_option")).filter(|v| !v.trim().is_empty()) {
+                        custom_visibility.push((key, v));
+                    }
                 }
             }
         }
     }
-    let public_visibility_changed =
-        fields.is_public != old_is_public || new_is_public_to_auth != old_is_public_to_auth;
 
     // `self_enrollment` & `set_self_enrollment_code`
     if cm.contains_key("self_enrollment") {
@@ -1173,18 +1230,32 @@ async fn run_course_update(
             "Course Pacing cannot be used with Homeroom Course",
         );
     }
+    // the transitions only write the column and the setting (the rest of
+    // their callbacks are statsd); turning paces off may remove pacing overrides
+    let mut remove_pacing_overrides = false;
     if errors.is_empty() {
         if let Some(wh) = want_homeroom {
             if wh != fields.homeroom_course {
-                return Err(Fallback("course update homeroom_course transition"));
+                audit_changes.insert("homeroom_course".into(), json!([fields.homeroom_course, wh]));
+                fields.homeroom_course = wh;
             }
         }
         if let Some(wp) = want_paces {
-            if wp != cur_paces {
-                return Err(Fallback("course update enable_course_paces transition"));
+            let old_v = get_yaml_val(&old_entries, "enable_course_paces");
+            if old_v != Some(&YamlVal::Bool(wp)) {
+                audit_changes.insert("enable_course_paces".into(), json!([yaml_to_json(old_v), wp]));
+                set_yaml("enable_course_paces", Some(YamlVal::Bool(wp)));
             }
-            if !wp && get_yaml_val(&old_entries, "enable_course_paces").is_none() {
-                set_yaml("enable_course_paces", Some(YamlVal::Bool(false)));
+            // `remove_course_pacing_overrides_if_disabled`
+            if cur_paces && !wp
+                && flag_enabled(&call, ContextRef::Account(course.root_account_id), "course_pace_remove_overrides_on_disable").await?
+            {
+                if call.ctx.app.test_mode && cdb::course_has_pacing_overrides(pool, course.id).await? {
+                    // `delay_if_production` runs the removal inline here: it
+                    // destroys overrides and recomputes due dates
+                    return Err(Fallback("course update remove course pacing overrides"));
+                }
+                remove_pacing_overrides = !call.ctx.app.test_mode;
             }
         }
     }
@@ -1338,6 +1409,54 @@ async fn run_course_update(
             let new_v = json!(b);
             if old_v != new_v {
                 audit_changes.insert(yaml_key.into(), json!([old_v, new_v]));
+            }
+        }
+    }
+
+    // `apply_custom_visibility_configuration` for each customizable permission
+    if !custom_visibility.is_empty() {
+        const LEVELS: [&str; 3] = ["course", "institution", "public"];
+        let course_vis = if fields.is_public == Some(true) {
+            "public"
+        } else if new_is_public_to_auth {
+            "institution"
+        } else {
+            "course"
+        };
+        let course_level = LEVELS.iter().position(|l| *l == course_vis).unwrap_or(0);
+        for (key, visibility) in &custom_visibility {
+            let finals: Vec<(&str, Option<YamlVal>)> = if visibility == "inherit" {
+                if *key == "syllabus" {
+                    vec![("public_syllabus", None), ("public_syllabus_to_auth", None)]
+                } else {
+                    vec![("files_visibility", None)]
+                }
+            } else {
+                // `key_level < course_level` on an unknown level compares nil
+                let Some(key_level) = LEVELS.iter().position(|l| l == visibility) else {
+                    return Err(Fallback::nil_method("<"));
+                };
+                if *key == "syllabus" {
+                    // `flex: :looser` can't go tighter than the course
+                    let v = if key_level < course_level { course_vis } else { visibility.as_str() };
+                    vec![
+                        ("public_syllabus", Some(YamlVal::Bool(v == "public"))),
+                        ("public_syllabus_to_auth", Some(YamlVal::Bool(v == "institution"))),
+                    ]
+                } else {
+                    vec![("files_visibility", Some(YamlVal::Str(visibility.clone())))]
+                }
+            };
+            for (k, v) in finals {
+                // `changed_settings` compares the final settings with the old ones
+                let old_v = yaml_to_json(get_yaml_val(&old_entries, k));
+                let new_v = yaml_to_json(v.as_ref());
+                if old_v == new_v {
+                    audit_changes.remove(k);
+                } else {
+                    audit_changes.insert(k.into(), json!([old_v, new_v]));
+                }
+                set_yaml(k, v);
             }
         }
     }
@@ -1498,7 +1617,19 @@ async fn run_course_update(
         .await?;
     }
 
-    fields.settings_yaml = if course.settings.is_none() && yaml_entries.is_empty() {
+    // `changed_settings`: the column changes, then each of
+    // `Course.settings_options` whose raw stored value changed, in order
+    let settings_keys = super::settings::COURSE_SETTINGS_ORDER;
+    audit_changes.retain(|k, _| !settings_keys.contains(&k.as_str()));
+    for key in settings_keys {
+        let old_v = super::settings::yaml_to_json(get_yaml_val(&old_entries, key));
+        let new_v = super::settings::yaml_to_json(get_yaml_val(&yaml_entries, key));
+        if old_v != new_v {
+            audit_changes.insert((*key).into(), json!([old_v, new_v]));
+        }
+    }
+    // the Hash-typed serialized column stores its default `{}` as NULL
+    fields.settings_yaml = if yaml_entries.is_empty() {
         String::new()
     } else {
         yaml::encode(&YamlVal::Hash(yaml_entries))
@@ -1600,8 +1731,15 @@ async fn run_course_update(
     if syllabus_changed && syllabus_versioning {
         save_syllabus_versions(&mut tx, course.id, course.syllabus_body.as_deref(), me, version_leading, now).await?;
     }
-    if public_visibility_changed {
-        cdb::touch_course_public_content(&mut tx, course.id, course.wiki_id, now)
+    // `touch_content_if_public_visibility_changed(changes)`: either key
+    // present in `changed_settings`, even a nil-to-false change
+    if audit_changes.contains_key("is_public") || audit_changes.contains_key("is_public_to_auth_users") {
+        // `wiki.touch` creates the course's wiki if it has none
+        let name = fields.name.as_deref().unwrap_or("");
+        let wiki_id = cdb::ensure_course_wiki_in_tx(&mut tx, course.id, name, course.root_account_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        cdb::touch_course_public_content(&mut tx, course.id, Some(wiki_id), now)
             .await
             .map_err(Fallback::after_write)?;
     }
@@ -1676,6 +1814,9 @@ async fn run_course_update(
         ruby_jobs::enqueue(&mut *tx, &job, &opts, now)
             .await
             .map_err(Fallback::after_write)?;
+    }
+    if remove_pacing_overrides {
+        enqueue_remove_pacing_overrides(&mut *tx, pool, course.id, course.root_account_id, now).await?;
     }
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
     if let Some(bp) = &blueprint {
@@ -2159,7 +2300,7 @@ pub(crate) async fn recalculate_course_enrollment_states_of(
     use canvas_db::enrollments_store as es;
     let course = es::course_by_id(pool, course_id)
         .await?
-        .ok_or(Fallback("course update recalc course missing"))?;
+        .ok_or_else(|| Fallback::after_write("course update recalc course missing"))?;
     let cs = Settings::parse(course.settings.as_deref());
     let restrict_future = cs.truthy("restrict_student_future_view");
     let restrict_past = cs.truthy("restrict_student_past_view");
@@ -2177,7 +2318,7 @@ pub(crate) async fn recalculate_course_enrollment_states_of(
         if !sections.contains_key(&e.course_section_id) {
             let sec = es::section_by_id(pool, e.course_section_id)
                 .await?
-                .ok_or(Fallback("course update recalc section missing"))?;
+                .ok_or_else(|| Fallback::after_write("course update recalc section missing"))?;
             sections.insert(e.course_section_id, sec);
         }
         let sec = &sections[&e.course_section_id];
@@ -2415,19 +2556,31 @@ fn render_web_update_redirect(
     call: &Call,
     course_id: i64,
     headers_opt: Option<&HeaderMap>,
-    flash_key: &str,
+    flash_key: &'static str,
     flash_msg: &str,
     allow_continue_to: bool,
 ) -> Outcome {
     let empty_headers = HeaderMap::new();
     let headers = headers_opt.unwrap_or(&empty_headers);
-    if allow_continue_to {
-        if let Some(ct) = call.params.get("continue_to").filter(|s| !s.is_empty()) {
-            let safe = (ct.starts_with('/') && !ct.starts_with("//")) || ct.starts_with(&call.origin);
-            if !safe {
-                return Err(Fallback("courses#update web external continue_to"));
-            }
-        }
+    // `redirect_to(params[:continue_to].presence || course_url(@course))`:
+    // Canvas leaves `raise_on_open_redirects` off, so any host goes
+    let target = match call.params.get("continue_to").filter(|s| allow_continue_to && !s.trim().is_empty()) {
+        Some(ct) => crate::redirect::location(&call.origin, ct),
+        None => format!("{}/courses/{}", call.origin, course_id),
+    };
+    // `redirect_to`'s `ILLEGAL_HEADER_VALUE_REGEX`, after the save
+    if target.bytes().any(|b| b < 0x20 && b != b'\t') {
+        // the 500 page shows the flash set before `redirect_to` raised
+        let mut page = crate::page::Page::default();
+        page.flash_now.push((flash_key, flash_msg.to_owned()));
+        crate::after_write::note_page(page);
+        return Err(crate::after_write::page_exception(
+            crate::after_write::RubyError {
+                class: "ActionController::Redirecting::UnsafeRedirectError",
+                message: format!("The redirect URL {target} contains one or more illegal HTTP header field character. Set of legal characters defined in https://datatracker.ietf.org/doc/html/rfc7230#section-3.2.6"),
+            },
+            ErrorAt { no_context: true, ..ErrorAt::default() },
+        ));
     }
     let cookie_key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
@@ -2454,16 +2607,13 @@ fn render_web_update_redirect(
     ]);
     sess.set("flash", flash);
     let sess_cookie = sess.to_set_cookie(cookie_key, now_ts);
-    let target = if allow_continue_to {
-        call.params
-            .get("continue_to")
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{}/courses/{}", call.origin, course_id))
-    } else {
-        format!("{}/courses/{}", call.origin, course_id)
-    };
     let mut res = crate::redirect::found(&target);
+    if let Ok(loc) = axum::http::HeaderValue::from_bytes(target.as_bytes()) {
+        // non-ASCII bytes go out as Rack writes them
+        res = axum::response::IntoResponse::into_response((StatusCode::FOUND, ""));
+        res.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/html; charset=utf-8"));
+        res.headers_mut().insert(header::LOCATION, loc);
+    }
     res.headers_mut().append(header::SET_COOKIE, sess_cookie);
     Ok(res)
 }
@@ -3841,6 +3991,56 @@ fn set_course_setting(yaml_entries: &mut Vec<(YamlVal, YamlVal)>, key: &str, val
     }
 }
 
+/// `CoursePacing::RemoveOverridesService.delay_if_production(priority:
+/// LOW, n_strand: ["course_pacing_remove_overrides", root]).call(id)`.
+pub(crate) async fn enqueue_remove_pacing_overrides(
+    conn: &mut canvas_db::PgConnection,
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+    let root_gid = if default_shard == 0 {
+        root_account_id
+    } else {
+        default_shard * canvas_core::id::IDS_PER_SHARD + root_account_id
+    };
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_class("CoursePacing::RemoveOverridesService", "call").arg(RubyValue::Int(course_id)),
+    );
+    let opts = RubyOptions {
+        priority: priority::LOW,
+        strand: Strand::N("course_pacing_remove_overrides".into(), Some(root_gid.to_string())),
+        shard_id: shard_id_from_default(default_shard),
+        ..RubyOptions::default()
+    };
+    ruby_jobs::enqueue(conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+    Ok(())
+}
+
+/// `handle_horizon_activation`: `delay(n_strand: ["horizon_content_discovery",
+/// root], singleton: "horizon_content_discovery:<course>").ingest_horizon_content`.
+pub(crate) async fn enqueue_horizon_activation(
+    conn: &mut canvas_db::PgConnection,
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+    let global = |id: i64| if default_shard == 0 { id } else { default_shard * canvas_core::id::IDS_PER_SHARD + id };
+    let job = RubyJob::PerformableMethod(PerformableMethod::on_record("Course", course_id, "ingest_horizon_content"));
+    let opts = RubyOptions {
+        strand: Strand::N("horizon_content_discovery".into(), Some(global(root_account_id).to_string())),
+        singleton: Some(format!("horizon_content_discovery:{}", global(course_id))),
+        shard_id: shard_id_from_default(default_shard),
+        ..RubyOptions::default()
+    };
+    ruby_jobs::enqueue(conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+    Ok(())
+}
+
 fn derive_course_code(name: &str) -> String {
     let parts: Vec<&str> = name
         .split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
@@ -4518,13 +4718,6 @@ async fn handle_course_event_only(
     }
 
     // Pre-check web response guards before any write so no Fallback can happen after commit.
-    if !api_req && !accept_json {
-        if let Some(ct) = call.params.get("continue_to").filter(|s| !s.is_empty()) {
-            if !ct.starts_with('/') && !ct.starts_with(&call.origin) {
-                return Err(Fallback("courses#update web external continue_to"));
-            }
-        }
-    }
     if !api_req && accept_json {
         precheck_web_course_json(
             call,

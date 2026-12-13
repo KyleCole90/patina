@@ -17,12 +17,15 @@ pub(super) fn lock_value(info: Option<LockInfo>) -> Value {
     }
 }
 
-/// `Assignment#locked_for?(user)` for `ids`, in their order.
+/// `Assignment#locked_for?(user)` for `ids`, in their order. Each
+/// `touch_on_unlock_if_necessary` job it would enqueue goes on `touches`,
+/// for the caller to enqueue after its last fallback.
 pub(super) async fn assignment_locks(
     call: &Call,
     course_id: i64,
     me: Option<i64>,
     ids: &[i64],
+    touches: &mut Vec<(i64, chrono::NaiveDateTime)>,
 ) -> Result<Vec<(i64, Option<LockInfo>)>, Fallback> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -42,24 +45,30 @@ pub(super) async fn assignment_locks(
     let mut sperm = SubPerm::load(call, &gs, &cw, None).await?;
     let ek = sub_encryption_key(call)?.to_string();
     let jk = sub_jwt_key()?;
-    let infos = sperm
+    let evaluated = sperm
         .ask(|p| {
             let v = super::view(call, p, &arows.base);
             let av = AssignmentView { view: &v, rows: &arows, encryption_key: &ek, jwt_key: jk };
             ids.iter()
                 .map(|id| {
                     let a = arows.assignments.get(id).ok_or(canvas_serializers::Unported("courses#locks assignment row"))?;
-                    av.assignment_lock_info_unchecked(a)
+                    // `assignment_for_user = overridden_for(user)`'s unlock_at
+                    let (unlock_at, _, _) = av.overridden_dates_for(a, me);
+                    Ok((av.assignment_lock_info_unchecked(a)?, unlock_at))
                 })
-                .collect::<Result<Vec<_>, _>>()
+                .collect::<Result<Vec<_>, canvas_serializers::Unported>>()
         })
         .await??;
-    for info in infos.iter().flatten() {
-        // `touch_on_unlock_if_necessary` enqueues a job inside the hour
-        if info.unlock_at.is_some_and(|u| u < now + chrono::Duration::hours(1)) {
-            return Err(Fallback("courses#locks touch_on_unlock job"));
+    // `assignment_for_user.touch_on_unlock_if_necessary`: a job for an
+    // unlock inside the hour, whether or not the assignment is locked
+    for (&id, (_, u)) in ids.iter().zip(&evaluated) {
+        if let Some(u) = u.filter(|&u| now < u && u < now + chrono::Duration::hours(1))
+            && !touches.contains(&(id, u))
+        {
+            touches.push((id, u));
         }
     }
+    let infos: Vec<Option<LockInfo>> = evaluated.into_iter().map(|(info, _)| info).collect();
     Ok(ids.iter().copied().zip(infos).collect())
 }
 
@@ -70,6 +79,7 @@ pub(super) async fn quiz_locks(
     me: Option<i64>,
     ids: &[i64],
     perm: &mut super::Perm<'_>,
+    touches: &mut Vec<(i64, chrono::NaiveDateTime)>,
 ) -> Result<Vec<(String, Value)>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let rows = canvas_db::locks_rows::course_active_quizzes_opt(pool, course_id, ids, me).await?;
@@ -103,7 +113,7 @@ pub(super) async fn quiz_locks(
             Some(LockInfo { unlock_at: q.unlock_at, ..blank })
         } else if !paced && q.lock_at.is_some_and(|l| l <= now) {
             Some(LockInfo { lock_at: q.lock_at, can_view: Some(true), ..blank })
-        } else if let Some(asg) = quiz_assignment_lock(call, course_id, me, q.assignment_id).await? {
+        } else if let Some(asg) = quiz_assignment_lock(call, course_id, me, q.assignment_id, touches).await? {
             Some(asg)
         } else if missing_participate {
             Some(LockInfo { missing_permission: Some("participate_as_student".into()), ..blank })
@@ -116,11 +126,17 @@ pub(super) async fn quiz_locks(
 }
 
 /// `locked_by_assignment?`: `assignment.low_level_locked_for?(user)` for a graded quiz.
-async fn quiz_assignment_lock(call: &Call, course_id: i64, me: Option<i64>, assignment_id: Option<i64>) -> Result<Option<LockInfo>, Fallback> {
+async fn quiz_assignment_lock(
+    call: &Call,
+    course_id: i64,
+    me: Option<i64>,
+    assignment_id: Option<i64>,
+    touches: &mut Vec<(i64, chrono::NaiveDateTime)>,
+) -> Result<Option<LockInfo>, Fallback> {
     let Some(aid) = assignment_id else {
         return Ok(None);
     };
-    let mut locks = assignment_locks(call, course_id, me, &[aid]).await?;
+    let mut locks = assignment_locks(call, course_id, me, &[aid], touches).await?;
     Ok(locks.pop().and_then(|(_, info)| info))
 }
 
@@ -134,9 +150,6 @@ pub(super) async fn topic_locks(
 ) -> Result<Vec<(i64, Option<LockInfo>)>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let rows = canvas_db::locks_rows::course_active_topics(pool, course_id, ids).await?;
-    if rows.windows(2).any(|w| (w[0].1, w[0].2) == (w[1].1, w[1].2)) {
-        return Err(Fallback("courses#locks topic order ties"));
-    }
     if rows.is_empty() {
         return Ok(Vec::new());
     }

@@ -309,6 +309,8 @@ async fn update_course_tab_action(
         return Ok(unauthorized(&call));
     }
 
+    // `context_tabs` reads `tab_configuration` first, so its raises come first
+    let stored: Vec<TabCfgEntry> = parse_tab_config_entries(course.tab_configuration.as_deref())?;
     let Some((_can_read, tabs)) = compute_course_tabs(&call, &course, false, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -321,16 +323,12 @@ async fn update_course_tab_action(
     let mut tab_pos = found_idx + 1;
 
     // Build / normalize tab_configuration
-    let mut tab_config: Vec<TabCfgEntry> = parse_tab_config_entries(course.tab_configuration.as_deref())?;
+    let mut tab_config = stored.clone();
     if tab_config.is_empty() || tab_config.len() != tabs.len() {
         tab_config = tabs
             .iter()
             .enumerate()
-            .map(|(i, t)| TabCfgEntry {
-                id: t.id.clone(),
-                hidden: t.hidden.then_some(true),
-                position: Some((i + 1) as i64),
-            })
+            .map(|(i, t)| TabCfgEntry::fresh(&t.id, t.hidden, (i + 1) as i64))
             .collect();
     }
 
@@ -354,18 +352,14 @@ async fn update_course_tab_action(
         None
     };
 
-    let pos = match tab_config.iter().position(|e| e.id == tab.id) {
+    let pos = match tab_config.iter().position(|e| e.id.as_ref() == Some(&tab.id)) {
         Some(p) => p,
         None => {
             let insert_at = tab_pos.saturating_sub(1).min(tab_config.len());
-            tab_config.insert(
-                insert_at,
-                TabCfgEntry {
-                    id: tab.id.clone(),
-                    hidden: tab.hidden.then_some(true),
-                    position: Some(tab_pos as i64),
-                },
-            );
+            let mut entry = TabCfgEntry::fresh(&tab.id, tab.hidden, tab_pos as i64);
+            // `tab.with_indifferent_access.slice(*%w[id hidden position])`
+            entry.indifferent = true;
+            tab_config.insert(insert_at, entry);
             insert_at
         }
     };
@@ -374,10 +368,10 @@ async fn update_course_tab_action(
         let hidden = param_to_bool(call.params.value("hidden"))?;
         if hidden {
             tab.hidden = true;
-            tab_config[pos].hidden = Some(true);
+            tab_config[pos].set_hidden(true);
         } else {
             tab.hidden = false;
-            tab_config[pos].hidden = None;
+            tab_config[pos].set_hidden(false);
         }
     }
 
@@ -388,30 +382,25 @@ async fn update_course_tab_action(
     }
 
     // Encode `tab_configuration` as Ruby YAML array of hashes
-    let yaml_items: Vec<YamlVal> = tab_config
-        .iter()
-        .map(|e| {
-            let mut pairs = Vec::new();
-            let id_val = match &e.id {
-                TabId::Builtin(n) => YamlVal::Int(*n),
-                TabId::Tool(n) => YamlVal::Str(format!("context_external_tool_{n}")),
-                TabId::NavMenuLink(n) => YamlVal::Str(format!("nav_menu_link_{n}")),
-                TabId::MessageHandler(n) => YamlVal::Str(format!("lti/message_handler_{n}")),
-            };
-            pairs.push((YamlVal::Str("id".into()), id_val));
-            if let Some(h) = e.hidden {
-                pairs.push((YamlVal::Str("hidden".into()), YamlVal::Bool(h)));
-            }
-            if let Some(p) = e.position {
-                pairs.push((YamlVal::Str("position".into()), YamlVal::Int(p)));
-            }
-            YamlVal::Hash(pairs)
-        })
-        .collect();
-    let encoded = yaml::encode(&YamlVal::Array(yaml_items));
-    let pool = call.ctx.app.db.default_pool();
-    cdb::update_course_tab_configuration(pool, course.id, &encoded, call.ctx.clock.now_naive())
-        .await?;
+    // `if @context.tab_configuration != tab_config` (Hash#== ignores key order)
+    let same_hash = |a: &TabCfgEntry, b: &TabCfgEntry| {
+        a.pairs.len() == b.pairs.len() && a.pairs.iter().all(|p| b.pairs.contains(p))
+    };
+    if stored.len() != tab_config.len() || !stored.iter().zip(&tab_config).all(|(a, b)| same_hash(a, b)) {
+        let yaml_items: Vec<YamlVal> = tab_config.iter().map(TabCfgEntry::yaml).collect();
+        let encoded = yaml::encode(&YamlVal::Array(yaml_items));
+        let pool = call.ctx.app.db.default_pool();
+        let now = call.ctx.clock.now_naive();
+        // before_save `touch_root_folder_if_necessary`
+        if files_tab_hidden_changed(course.tab_configuration.as_deref(), &tab_config)? {
+            let root = canvas_db::files_store::get_or_create_root_folder(pool, "Course", course.id, course.root_account_id, now)
+                .await?;
+            cdb::touch_folder(pool, root.id, now).await.map_err(Fallback::after_write)?;
+        }
+        cdb::update_course_tab_configuration(pool, course.id, &encoded, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
 
     let ctx_origin = context_origin(host.as_deref());
     Ok(call.json(tab_to_json(&tab, tab_pos, &ctx_origin, &call.origin, "courses", course.id)))
@@ -833,11 +822,103 @@ async fn user_tool_tabs(call: &Call, root: i64, me: i64) -> Result<Vec<ToolTab>,
     Ok(tabs)
 }
 
+/// One `tab_configuration` entry. Entries read back from the column are
+/// `with_indifferent_access` hashes and keep every key; `id` is `None` when
+/// it matches no tab (Rails compares it and never finds one).
 #[derive(Clone, Debug)]
 struct TabCfgEntry {
-    id: TabId,
-    hidden: Option<bool>,
-    position: Option<i64>,
+    id: Option<TabId>,
+    pairs: Vec<(YamlVal, YamlVal)>,
+    indifferent: bool,
+}
+
+impl TabCfgEntry {
+    /// `{"id" => ..., "hidden" => ..., "position" => ...}` built from a tab.
+    fn fresh(id: &TabId, hidden: bool, position: i64) -> TabCfgEntry {
+        // a shown tab has no `hidden`, so its entry stores `hidden: nil`
+        let pairs = vec![
+            (YamlVal::Str("id".into()), tab_id_yaml(id)),
+            (YamlVal::Str("hidden".into()), if hidden { YamlVal::Bool(true) } else { YamlVal::Nil }),
+            (YamlVal::Str("position".into()), YamlVal::Int(position)),
+        ];
+        TabCfgEntry { id: Some(id.clone()), pairs, indifferent: false }
+    }
+
+    fn set_hidden(&mut self, hidden: bool) {
+        let at = self.pairs.iter().position(|(k, _)| matches!(k, YamlVal::Str(s) if s == "hidden"));
+        match (at, hidden) {
+            (Some(i), true) => self.pairs[i].1 = YamlVal::Bool(true),
+            (None, true) => self.pairs.push((YamlVal::Str("hidden".into()), YamlVal::Bool(true))),
+            (Some(i), false) => {
+                self.pairs.remove(i);
+            }
+            (None, false) => {}
+        }
+    }
+
+    fn yaml(&self) -> YamlVal {
+        if self.indifferent {
+            YamlVal::HashWithIndifferentAccess(self.pairs.clone())
+        } else {
+            YamlVal::Hash(self.pairs.clone())
+        }
+    }
+}
+
+fn tab_id_yaml(id: &TabId) -> YamlVal {
+    match id {
+        TabId::Builtin(n) => YamlVal::Int(*n),
+        TabId::Tool(n) => YamlVal::Str(format!("context_external_tool_{n}")),
+        TabId::NavMenuLink(n) => YamlVal::Str(format!("nav_menu_link_{n}")),
+        TabId::MessageHandler(n) => YamlVal::Str(format!("lti/message_handler_{n}")),
+    }
+}
+
+/// A configured id as Rails compares it with a tab's: an Integer for a
+/// built-in tab, else the tool's, handler's or link's exact string.
+fn tab_id_of(v: Option<&YamlVal>) -> Option<TabId> {
+    match v? {
+        YamlVal::Int(n) => Some(TabId::Builtin(*n)),
+        YamlVal::Str(s) => [
+            ("context_external_tool_", TabId::Tool as fn(i64) -> TabId),
+            ("lti/message_handler_", TabId::MessageHandler),
+            ("nav_menu_link_", TabId::NavMenuLink),
+        ]
+        .into_iter()
+        .find_map(|(prefix, make)| {
+            let n = s.strip_prefix(prefix)?;
+            let id: i64 = n.parse().ok()?;
+            (id.to_string() == n).then(|| make(id))
+        }),
+        _ => None,
+    }
+}
+
+/// `Course#tab_configuration`: `super&.compact&.map(&:with_indifferent_access) || []`.
+/// `files_tab_was_hidden != tab_hidden?(TAB_FILES)`: the old value reads the
+/// raw column (`h["id"]` misses symbol keys), the new one the indifferent
+/// config, and Ruby's `!=` makes `false != nil` true.
+fn files_tab_hidden_changed(raw_was: Option<&str>, config: &[TabCfgEntry]) -> Result<bool, Fallback> {
+    const TAB_FILES: i64 = 11;
+    let truthy = |v: Option<&YamlVal>| !matches!(v, None | Some(YamlVal::Nil) | Some(YamlVal::Bool(false)));
+    let was = match raw_was.filter(|s| !s.trim().is_empty()) {
+        None => false,
+        Some(raw) => match crate::api::raised::yaml(raw)? {
+            YamlVal::Array(items) => items.iter().any(|item| match item {
+                YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => {
+                    let get = |k: &str| p.iter().rev().find(|(key, _)| matches!(key, YamlVal::Str(s) if s == k)).map(|(_, v)| v);
+                    get("id") == Some(&YamlVal::Int(TAB_FILES)) && truthy(get("hidden"))
+                }
+                _ => false,
+            }),
+            _ => false,
+        },
+    };
+    let now = config
+        .iter()
+        .find(|e| e.id == Some(TabId::Builtin(TAB_FILES)))
+        .and_then(|e| e.pairs.iter().find(|(k, _)| matches!(k, YamlVal::Str(s) if s == "hidden")).map(|(_, v)| v.clone()));
+    Ok(now != Some(YamlVal::Bool(was)))
 }
 
 fn parse_tab_config_entries(raw: Option<&str>) -> Result<Vec<TabCfgEntry>, Fallback> {
@@ -845,37 +926,64 @@ fn parse_tab_config_entries(raw: Option<&str>) -> Result<Vec<TabCfgEntry>, Fallb
         return Ok(vec![]);
     };
     let doc = crate::api::raised::yaml(raw)?;
-    let Some(arr) = doc.as_array() else {
-        return Ok(vec![]);
+    let items: Vec<YamlVal> = match doc {
+        YamlVal::Nil => return Ok(vec![]),
+        YamlVal::Array(a) => a,
+        // the Array-typed serialized column hands back any other document
+        // as its raw text
+        _ => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'compact' for an instance of String".into(),
+            ));
+        }
     };
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let id = match item.get("id") {
-            Some(YamlVal::Int(n)) => TabId::Builtin(*n),
-            Some(YamlVal::Str(s)) => {
-                if let Some(rest) = s.strip_prefix("context_external_tool_") {
-                    let tid: i64 = rest.parse().map_err(|_| Fallback("tab_configuration tool id"))?;
-                    TabId::Tool(tid)
-                } else if let Some(rest) = s.strip_prefix("nav_menu_link_") {
-                    TabId::NavMenuLink(rest.parse().map_err(|_| Fallback("tab_configuration nav menu link id"))?)
-                } else {
-                    return Err(Fallback("tab_configuration non-standard id"));
-                }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let pairs = match item {
+            YamlVal::Nil => continue,
+            YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => p,
+            other => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method 'with_indifferent_access' for {}", ruby_class(&other)),
+                ));
             }
-            _ => return Err(Fallback("tab_configuration missing id")),
         };
-        let hidden = item.get("hidden").and_then(|v| v.as_bool());
-        let position = item.get("position").and_then(|v| v.as_i64());
-        out.push(TabCfgEntry { id, hidden, position });
+        // `with_indifferent_access` turns symbol keys into strings; a later
+        // duplicate overwrites the earlier key's value in place
+        let mut norm: Vec<(YamlVal, YamlVal)> = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            let k = match k {
+                YamlVal::Symbol(s) => YamlVal::Str(s),
+                k => k,
+            };
+            match norm.iter_mut().find(|(e, _)| *e == k) {
+                Some(slot) => slot.1 = v,
+                None => norm.push((k, v)),
+            }
+        }
+        let id = tab_id_of(norm.iter().find(|(k, _)| matches!(k, YamlVal::Str(s) if s == "id")).map(|(_, v)| v));
+        out.push(TabCfgEntry { id, pairs: norm, indifferent: true });
     }
     Ok(out)
 }
 
+fn ruby_class(v: &YamlVal) -> &'static str {
+    match v {
+        YamlVal::Int(_) => "an instance of Integer",
+        YamlVal::Float(_) => "an instance of Float",
+        YamlVal::Str(_) | YamlVal::Binary(_) => "an instance of String",
+        YamlVal::Symbol(_) => "an instance of Symbol",
+        YamlVal::Bool(true) => "true",
+        YamlVal::Bool(false) => "false",
+        YamlVal::Array(_) => "an instance of Array",
+        _ => "an instance of Object",
+    }
+}
+
 fn parse_tab_config_pairs(raw: Option<&str>) -> Result<Vec<(TabId, bool)>, Fallback> {
-    Ok(parse_tab_config_entries(raw)?
-        .into_iter()
-        .map(|e| (e.id, e.hidden == Some(true)))
-        .collect())
+    crate::page::context::tab_configuration(raw)
 }
 
 /// `Api::V1::Tab#tab_json`.

@@ -3,23 +3,33 @@
 use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgPool};
 
-/// `@context.discussion_topics.active.where(id: ids)`, in the association's
-/// `position DESC, created_at DESC` order: `(id, position, created_at)`.
+/// `@context.discussion_topics.active.where(id: ids)`, with the SQL Rails
+/// issues (whole rows, the association's `ORDER BY`), so ties come back in
+/// the order Postgres hands Rails.
 pub async fn course_active_topics(
     pool: &PgPool,
     course_id: i64,
     ids: &[i64],
 ) -> Result<Vec<(i64, Option<i32>, NaiveDateTime)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT id, position, created_at FROM public.discussion_topics
-         WHERE context_type = 'Course' AND context_id = $1
-           AND workflow_state <> 'deleted' AND id = ANY($2)
-         ORDER BY position DESC, created_at DESC",
+    let rows: Vec<TopicOrderRow> = sqlx::query_as(
+        "SELECT discussion_topics.* FROM public.discussion_topics
+         WHERE discussion_topics.context_id = $1 AND discussion_topics.context_type = 'Course'
+           AND (discussion_topics.workflow_state<>'deleted')
+           AND (discussion_topics.workflow_state<>'deleted') AND discussion_topics.id = ANY($2)
+         ORDER BY discussion_topics.position DESC, discussion_topics.created_at DESC",
     )
     .bind(course_id)
     .bind(ids)
     .fetch_all(pool)
-    .await
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.position, r.created_at)).collect())
+}
+
+#[derive(FromRow)]
+struct TopicOrderRow {
+    id: i64,
+    position: Option<i32>,
+    created_at: NaiveDateTime,
 }
 
 #[derive(Debug, FromRow)]

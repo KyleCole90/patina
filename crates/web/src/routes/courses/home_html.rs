@@ -1121,14 +1121,23 @@ async fn course_show_page(
         let can_delete = ctx.can("manage_course_content_delete");
         let can_view = can_add || can_edit || can_delete;
         let can_view_grades = ctx.can("view_all_grades");
-        if can_view
-            && all_tags
-                .iter()
-                .any(|t| t.content_type.as_deref() == Some("Attachment"))
-        {
-            return Err(Fallback("courses#show modules attachment details"));
-        }
-        let module_file_details = if can_view { json!({}) } else { Value::Null };
+        // `module_items_visible_to(@current_user)`: selective release
+        // (differentiated assignments) drops items the user can't see
+        let items_visible = if selective_release || can_view {
+            let mrow = mdb::find_course(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
+            let mut mperm = crate::routes::modules::html_views::load_mod_perm_from_req(&req, &shell, cid).await?;
+            Some(
+                crate::routes::modules::html_views::visible_tags_for_course(pool, &mut mperm, &mrow, viewer, &mod_id_set)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        // `load_module_file_details` for a user who may manage course content
+        let module_file_details = match (&items_visible, can_view) {
+            (Some(tags), true) => crate::routes::modules::html_views::build_module_file_details(pool, tags).await?,
+            _ => Value::Null,
+        };
 
         let assign_to_tags =
             account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
@@ -1221,10 +1230,10 @@ async fn course_show_page(
             .await?
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(10);
-        let tags_count = visible_tags.len() as i64;
-        if selective_release && tags_count > module_perf_threshold {
-            return Err(Fallback("courses#show modules selective release paginated"));
-        }
+        let tags_count = match (&items_visible, selective_release) {
+            (Some(tags), true) => tags.len() as i64,
+            _ => visible_tags.len() as i64,
+        };
         let modules_are_paginated = tags_count > module_perf_threshold;
         let page_size = if modules_are_paginated {
             module_perf_page_size

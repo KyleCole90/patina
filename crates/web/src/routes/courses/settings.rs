@@ -104,6 +104,8 @@ async fn api_settings_action(call: Call, raw: String, lang: Option<String>) -> O
 }
 
 async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
+    // `api_find(Course, ...)` without `get_context`: reports name no `@context`
+    crate::after_write::note_no_context();
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -136,12 +138,6 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     }
 
     let params = &call.params;
-    // Complex or side-effectful settings that trigger validations, jobs, or K5/Horizon logic -> fallback
-    for p in ["enable_course_paces", "horizon_course"] {
-        if params.has(p) {
-            return Err(Fallback("update_settings complex param"));
-        }
-    }
 
     let pool = call.ctx.app.db.default_pool();
     let chain = cdb::account_chain(pool, course.account_id).await?;
@@ -203,6 +199,25 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
             "default_discussion_settings",
             Some(YamlVal::HashWithIndifferentAccess(entries)),
         );
+    }
+
+    // `enable_course_paces` (a boolean setting); turning it off runs
+    // `remove_course_pacing_overrides_if_disabled` after the save
+    let mut remove_pacing_overrides = false;
+    if params.has("enable_course_paces") && is_scalar_param(params.value("enable_course_paces")) {
+        let b = param_to_bool(params.value("enable_course_paces"))?;
+        let was = get_yaml_val(&old_entries, "enable_course_paces") == Some(&YamlVal::Bool(true));
+        set_yaml("enable_course_paces", Some(YamlVal::Bool(b)));
+        if was && !b
+            && flag_enabled(&call, ContextRef::Account(course.root_account_id), "course_pace_remove_overrides_on_disable").await?
+        {
+            if call.ctx.app.test_mode && cdb::course_has_pacing_overrides(pool, course.id).await? {
+                // `delay_if_production` runs the removal inline here: it
+                // destroys overrides and recomputes due dates
+                return Err(Fallback("update_settings remove course pacing overrides"));
+            }
+            remove_pacing_overrides = !call.ctx.app.test_mode;
+        }
     }
 
     // 2. conditional_release (locked check + disabling triggers release_mastery_paths_content_in_course)
@@ -356,12 +371,39 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         }
     }
 
+    // `horizon_course` (the column's boolean cast: "" is nil, which the
+    // NOT NULL column refuses on save)
+    let mut horizon_course = Some(course.horizon_course);
+    if params.has("horizon_course") && is_scalar_param(params.value("horizon_course")) {
+        let next = match params.value("horizon_course") {
+            None | Some(Param::Null) => None,
+            Some(Param::Bool(b)) => Some(*b),
+            Some(_) => {
+                let raw = params.get("horizon_course").unwrap_or("");
+                if raw.is_empty() {
+                    None
+                } else {
+                    Some(!matches!(raw, "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF"))
+                }
+            }
+        };
+        if horizon_course != next {
+            audit_changes.insert("horizon_course".into(), json!([horizon_course, next]));
+            horizon_course = next;
+        }
+    }
+    // `handle_horizon_activation` if `just_became_horizon_course?`
+    let horizon_activated = !course.horizon_course
+        && horizon_course == Some(true)
+        && flag_enabled(&call, ContextRef::Account(course.account_id), "horizon_course_setting").await?;
+
     let col_changed = allow_student_organized_groups != course.allow_student_organized_groups
         || show_announcements_on_home_page != course.show_announcements_on_home_page
         || home_page_announcement_limit != course.home_page_announcement_limit
         || homeroom_course != course.homeroom_course
         || sync_enrollments_from_homeroom != course.sync_enrollments_from_homeroom
-        || homeroom_course_id != course.homeroom_course_id;
+        || homeroom_course_id != course.homeroom_course_id
+        || horizon_course != Some(course.horizon_course);
     let yaml_changed = yaml_entries != old_entries;
 
     // Diff settings keys for Auditors::Course: `changed_settings` walks
@@ -387,7 +429,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
             homeroom_course,
             sync_enrollments_from_homeroom,
             homeroom_course_id,
-            horizon_course: course.horizon_course,
+            horizon_course,
             settings_yaml: new_yaml.clone(),
             updated_at: now,
         };
@@ -396,6 +438,12 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
             .map_err(Fallback::after_write)?;
     }
 
+    if horizon_activated {
+        super::writes::enqueue_horizon_activation(&mut *tx, pool, course.id, course.root_account_id, now).await?;
+    }
+    if remove_pacing_overrides {
+        super::writes::enqueue_remove_pacing_overrides(&mut *tx, pool, course.id, course.root_account_id, now).await?;
+    }
     super::writes::remove_empty_changes(&mut audit_changes);
     if !audit_changes.is_empty() {
         let audit_data = Value::Object(audit_changes).to_string();
@@ -457,6 +505,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     updated_course.homeroom_course = homeroom_course;
     updated_course.sync_enrollments_from_homeroom = sync_enrollments_from_homeroom;
     updated_course.homeroom_course_id = homeroom_course_id;
+    updated_course.horizon_course = horizon_course.unwrap_or(false);
     updated_course.settings = Some(new_yaml);
     updated_course.updated_at = now;
 
@@ -604,17 +653,11 @@ pub(crate) async fn build_course_settings_json(call: &Call, course: &CourseFull)
 
     let image_url = str_setting(&s, "image_url")?;
     let image_id = str_or_int_setting(&s, "image_id")?;
-    if image_id.is_some() {
-        return Err(Fallback("course image attachment"));
-    }
-    let image = image_url.clone();
+    let image = course_image(call, course.id, image_id.as_deref(), image_url.as_deref()).await?;
 
     let banner_image_url = str_setting(&s, "banner_image_url")?;
     let banner_image_id = str_or_int_setting(&s, "banner_image_id")?;
-    if banner_image_id.is_some() {
-        return Err(Fallback("course banner image attachment"));
-    }
-    let banner_image = banner_image_url.clone();
+    let banner_image = course_image(call, course.id, banner_image_id.as_deref(), banner_image_url.as_deref()).await?;
 
     let course_color = str_setting(&s, "course_color")?;
     let friendly_name = if elementary_enabled {
@@ -725,6 +768,21 @@ pub(crate) async fn build_course_settings_json(call: &Call, course: &CourseFull)
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/// `Course#image` (and `#banner_image`): the course file's
+/// `public_download_url` when the id is set, else the url setting.
+async fn course_image(call: &Call, course_id: i64, id: Option<&str>, url: Option<&str>) -> Result<Option<String>, Fallback> {
+    let Some(raw) = id.filter(|v| !v.trim().is_empty()) else {
+        return Ok(url.map(str::to_string));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(aid) = crate::api::find::where_id(raw) else { return Ok(None) };
+    if !cdb::course_active_attachment_exists(pool, course_id, aid).await? {
+        return Ok(None);
+    }
+    let Some(att) = canvas_db::files_store::attachment_by_id(pool, aid).await? else { return Ok(None) };
+    Ok(Some(crate::routes::files::attachment_public_url(call, &att).await?))
+}
 
 pub(crate) async fn english_context_full(call: &Call, course: &CourseFull) -> Result<(), Fallback> {
     let context = crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id);
@@ -1033,7 +1091,7 @@ pub(crate) fn bad_request_msg(call: &Call, msg: &str) -> Response {
 }
 
 /// `Course.settings_options.keys`, in definition order.
-const COURSE_SETTINGS_ORDER: &[&str] = &[
+pub(super) const COURSE_SETTINGS_ORDER: &[&str] = &[
     "csp_disabled", "hide_final_grade", "hide_sections_on_course_users_page", "hide_distribution_graphs",
     "allow_final_grade_override", "allow_student_discussion_topics", "allow_student_discussion_editing",
     "allow_student_forum_attachments", "allow_student_discussion_reporting", "allow_student_anonymous_discussion_topics",

@@ -634,7 +634,7 @@ pub struct CourseSettingsUpdate {
     pub homeroom_course: bool,
     pub sync_enrollments_from_homeroom: bool,
     pub homeroom_course_id: Option<i64>,
-    pub horizon_course: bool,
+    pub horizon_course: Option<bool>,
     pub settings_yaml: String,
     pub updated_at: NaiveDateTime,
 }
@@ -936,7 +936,21 @@ pub async fn update_course_full(
              settings = NULLIF($40, ''), updated_at = $41,
              self_enrollment_code = $42,
              career_learning_library_only = $43,
-             stuck_sis_fields = COALESCE((
+             -- `set_sis_stickiness` rewrites the column (sorted) only when
+             -- the set of stuck fields changes
+             stuck_sis_fields = CASE WHEN (SELECT bool_and(f = ANY(string_to_array(COALESCE(stuck_sis_fields, ''), ',')))
+                 FROM unnest(ARRAY[
+                         CASE WHEN name IS DISTINCT FROM $2 THEN 'name' END,
+                         CASE WHEN course_code IS DISTINCT FROM $3 THEN 'course_code' END,
+                         CASE WHEN account_id IS DISTINCT FROM $4 THEN 'account_id' END,
+                         CASE WHEN enrollment_term_id IS DISTINCT FROM $6 THEN 'enrollment_term_id' END,
+                         CASE WHEN workflow_state IS DISTINCT FROM $7 THEN 'workflow_state' END,
+                         CASE WHEN grade_passback_setting IS DISTINCT FROM $9 THEN 'grade_passback_setting' END,
+                         CASE WHEN restrict_enrollments_to_course_dates IS DISTINCT FROM $24
+                             THEN 'restrict_enrollments_to_course_dates' END,
+                         CASE WHEN start_at IS DISTINCT FROM $25 THEN 'start_at' END,
+                         CASE WHEN conclude_at IS DISTINCT FROM $26 THEN 'conclude_at' END
+                     ]) f WHERE f IS NOT NULL) IS NOT FALSE THEN stuck_sis_fields ELSE COALESCE((
                  SELECT string_agg(f, ',' ORDER BY f COLLATE \"C\")
                  FROM (SELECT DISTINCT f FROM unnest(
                      string_to_array(COALESCE(stuck_sis_fields, ''), ',') || ARRAY[
@@ -951,7 +965,7 @@ pub async fn update_course_full(
                          CASE WHEN start_at IS DISTINCT FROM $25 THEN 'start_at' END,
                          CASE WHEN conclude_at IS DISTINCT FROM $26 THEN 'conclude_at' END
                      ]) f WHERE f <> '') s
-             ), stuck_sis_fields)
+             ), stuck_sis_fields) END
          WHERE id = $1",
     )
     .bind(course_id)
@@ -2742,6 +2756,13 @@ pub struct CourseStatisticsCounts {
     pub file_count: i64,
     pub files_size: i64,
     pub media_file_count: i64,
+    pub media_files_size: i64,
+    /// `@context.quizzes.active.count`
+    pub quiz_count: i64,
+    /// each active quiz's `quiz_data` column, still YAML
+    pub quiz_data: Vec<Option<String>>,
+    /// `Quizzes::QuizSubmission.where(quiz_id: @context.quizzes.active).count`
+    pub quiz_submission_count: i64,
     pub total_topics: i64,
     pub total_entries: i64,
     pub assignments_total: i64,
@@ -2780,8 +2801,8 @@ pub async fn course_statistics_counts(
     .fetch_one(pool)
     .await?;
 
-    let media_file_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(id) FROM public.media_objects
+    let (media_file_count, media_files_size): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(id), COALESCE(SUM(max_size), 0)::bigint FROM public.media_objects
          WHERE context_id = $1 AND context_type = 'Course'
            AND attachment_id IS NULL AND workflow_state <> 'deleted'",
     )
@@ -2789,8 +2810,19 @@ pub async fn course_statistics_counts(
     .fetch_one(pool)
     .await?;
 
-    let has_quizzes: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.quizzes WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted')",
+    let quiz_data: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT quiz_data FROM public.quizzes
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let has_quizzes = !quiz_data.is_empty();
+    let quiz_count = quiz_data.len() as i64;
+    let quiz_submission_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.quiz_submissions
+         WHERE quiz_id IN (SELECT id FROM public.quizzes
+                           WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted')",
     )
     .bind(course_id)
     .fetch_one(pool)
@@ -2870,6 +2902,10 @@ pub async fn course_statistics_counts(
         file_count,
         files_size,
         media_file_count,
+        media_files_size,
+        quiz_count,
+        quiz_data,
+        quiz_submission_count,
         total_topics,
         total_entries,
         assignment_groups,
@@ -3282,16 +3318,25 @@ pub async fn course_active_assignments_by_created(
     course_id: i64,
     ids: &[i64],
 ) -> Result<Vec<(i64, chrono::NaiveDateTime)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT id, created_at FROM public.assignments
-         WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment'
-           AND workflow_state <> 'deleted' AND id = ANY($2)
-         ORDER BY created_at",
+    // the SQL Rails issues (whole rows, no tie-breaker), so created_at ties
+    // come back in the order Postgres hands Rails
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: i64,
+        created_at: chrono::NaiveDateTime,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT assignments.* FROM public.assignments
+         WHERE assignments.type = 'Assignment' AND assignments.context_id = $1
+           AND assignments.context_type = 'Course' AND assignments.workflow_state <> 'deleted'
+           AND assignments.id = ANY($2)
+         ORDER BY assignments.created_at",
     )
     .bind(course_id)
     .bind(ids)
     .fetch_all(pool)
-    .await
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.created_at)).collect())
 }
 
 /// `Account#get_course_role_by_name(name)` -> role id if it is a course role.
@@ -6834,4 +6879,79 @@ pub async fn teaches_in_account(
     .bind(account)
     .fetch_one(pool)
     .await
+}
+
+/// `@course.attachments.active.where(id:).exists?`.
+pub async fn course_active_attachment_exists(pool: &PgPool, course_id: i64, attachment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.attachments
+                        WHERE context_id = $1 AND context_type = 'Course'
+                          AND file_state = 'available' AND id = $2)",
+    )
+    .bind(course_id)
+    .bind(attachment_id)
+    .fetch_one(pool)
+    .await
+}
+
+
+/// Whether `CoursePacing::RemoveOverridesService.call` would destroy any
+/// override: an active or deleted ADHOC "Course Pacing" override on one of
+/// the course's assignments.
+pub async fn course_has_pacing_overrides(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.assignment_overrides o
+                        JOIN public.assignments a ON a.id = o.assignment_id
+                        WHERE a.context_type = 'Course' AND a.context_id = $1
+                          AND o.title = 'Course Pacing' AND o.set_type = 'ADHOC')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Folder#touch` (`touch_root_folder_if_necessary`).
+pub async fn touch_folder(pool: &PgPool, folder_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.folders SET updated_at = $2 WHERE id = $1")
+        .bind(folder_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// `Course#wiki` inside the update's transaction: the course's wiki, or a
+/// new one (`Wiki.wiki_for_context`) linked to it.
+pub async fn ensure_course_wiki_in_tx(
+    conn: &mut PgConnection,
+    course_id: i64,
+    course_name: &str,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    if let Some(wid) = sqlx::query_scalar::<_, Option<i64>>("SELECT wiki_id FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        return Ok(wid);
+    }
+    // CanvasTextHelper.truncate_text(context.name, max_length: 200, ellipsis: "")
+    let title = format!("{} Wiki", course_name.chars().take(200).collect::<String>());
+    let wid: i64 = sqlx::query_scalar(
+        "INSERT INTO public.wikis (title, has_no_front_page, root_account_id, created_at, updated_at)
+         VALUES ($1, true, $2, $3, $3) RETURNING id",
+    )
+    .bind(&title)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE public.courses SET wiki_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(course_id)
+        .bind(wid)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    Ok(wid)
 }
