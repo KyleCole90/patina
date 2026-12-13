@@ -1,0 +1,220 @@
+//! `AbstractAssignment#destroy` from the API or the web form.
+
+use canvas_db::assignment_versions as av;
+use canvas_db::assignments_store as store;
+use canvas_db::outcomes_rubrics_writes as rubric_writes;
+
+use crate::api::{Call, Fallback};
+use crate::routes::quizzes::common::QuizTagsDestroy;
+
+/// `rubric_association.destroy if active_rubric_association?`: the
+/// assignment's first grading association, soft-deleted with its
+/// callbacks. No updating user is set, so no audit event is written.
+pub(crate) struct RubricUnlink {
+    assoc_id: i64,
+    rubric_id: i64,
+    context_type: String,
+    context_id: i64,
+}
+
+impl RubricUnlink {
+    /// Checked before any write.
+    pub(crate) async fn plan(
+        pool: &canvas_db::PgPool,
+        asg_id: i64,
+        asg_points: Option<f64>,
+    ) -> Result<Option<Self>, Fallback> {
+        let Some(link) = canvas_db::rubric_assessments_extra::assignment_grading_rubric_association(pool, asg_id)
+            .await?
+            .filter(|r| r.workflow_state == "active")
+        else {
+            return Ok(None);
+        };
+        let rubric = rubric_writes::find_rubric_full(pool, link.rubric_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        // `update_assignment_points` would save the deleted assignment
+        // itself (the association's object is this same record)
+        if link.use_for_grading == Some(true) && rubric.points_possible.is_some_and(|p| asg_points != Some(p)) {
+            return Err(Fallback("assignment destroy rubric points differ"));
+        }
+        // `assert_uniqueness` destroys every other grading association
+        if !rubric_writes::other_grading_rubric_associations(pool, "Assignment", asg_id, Some(link.id)).await?.is_empty() {
+            return Err(Fallback("assignment destroy duplicate grading rubric associations"));
+        }
+        Ok(Some(Self {
+            assoc_id: link.id,
+            rubric_id: link.rubric_id,
+            context_type: link.context_type,
+            context_id: link.context_id,
+        }))
+    }
+
+    /// `SoftDeletable#destroy`: the deleted save, `update_alignments` (no
+    /// outcomes once deleted) and `update_rubric` (the association count,
+    /// and the rubric's own destroy once nothing uses it).
+    pub(crate) async fn apply(
+        self,
+        pool: &canvas_db::PgPool,
+        asg_id: i64,
+        root_account_id: i64,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), Fallback> {
+        rubric_writes::ra_soft_delete(pool, self.assoc_id, now).await?;
+        rubric_writes::sync_content_outcome_alignments(
+            pool, "Assignment", asg_id, &self.context_type, self.context_id, root_account_id, &[], now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+        rubric_writes::update_rubric_association_count(pool, self.rubric_id, now).await.map_err(Fallback::after_write)?;
+        rubric_writes::destroy_rubric_if_unused(pool, self.rubric_id, now).await.map_err(Fallback::after_write)?;
+        Ok(())
+    }
+}
+
+/// A sub-assignment's destroy save, loaded through its parent's `sub_assignments`.
+const SUB_LEAD: &[&str] = &[
+    "parent_assignment_id",
+    "workflow_state",
+    "id",
+    "final_grader_id",
+    "grader_count",
+    "grader_names_visible_to_final_grader",
+    "grader_comments_visible_to_graders",
+    "graders_anonymous_to_graders",
+];
+
+/// `each_submission_type { |s| s.destroy }`: the linked item destroyed after
+/// the assignment's save, with its own `ContentTag.delete_for`.
+enum Submittable {
+    Topic(i64, QuizTagsDestroy),
+    Quiz(i64, QuizTagsDestroy),
+}
+
+/// `AbstractAssignment#destroy` from the API or the web: `ContentTag.delete_for`,
+/// the grading rubric association, the deleted save, then the linked topic or
+/// quiz (or a checkpointed topic's sub-assignments). Every plan is made before
+/// the first write.
+pub(super) async fn destroy_cascade(
+    call: &Call,
+    course: &canvas_db::serializer_rows::Course,
+    existing: &store::AssignmentWriteMeta,
+    asg_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    // a checkpointed topic's parent: `before_soft_delete` destroys the sub-assignments
+    let checkpoints = match existing.has_sub_assignments {
+        true => Some(
+            canvas_db::assignments_submittable::checkpointed_topic_destroy_plan(pool, asg_id)
+                .await?
+                .ok_or(Fallback("assignment destroy cascading submissions or linked items"))?,
+        ),
+        false => None,
+    };
+    let submittable = match &checkpoints {
+        Some((topic_id, _)) => {
+            Some(Submittable::Topic(*topic_id, QuizTagsDestroy::plan_for(call, course.id, "DiscussionTopic", *topic_id).await?))
+        }
+        None => match store::assignment_destroy_submittable(pool, asg_id).await? {
+            store::DestroySubmittable::None => None,
+            store::DestroySubmittable::Topic(id) => {
+                Some(Submittable::Topic(id, QuizTagsDestroy::plan_for(call, course.id, "DiscussionTopic", id).await?))
+            }
+            store::DestroySubmittable::Quiz(id) => {
+                Some(Submittable::Quiz(id, QuizTagsDestroy::plan_for(call, course.id, "Quizzes::Quiz", id).await?))
+            }
+            store::DestroySubmittable::Other => {
+                return Err(Fallback("assignment destroy cascading submissions or linked items"));
+            }
+        },
+    };
+    let tags = QuizTagsDestroy::plan_for(call, course.id, "Assignment", asg_id).await?;
+    let rubric = RubricUnlink::plan(pool, asg_id, existing.points_possible).await?;
+    let mut sub_rubrics = Vec::new();
+    if let Some((_, subs)) = &checkpoints {
+        for sub in subs {
+            // a `SubAssignment` row
+            let points = canvas_db::submissions_grading::load_grading_assignment(pool, *sub).await?.and_then(|a| a.points_possible);
+            sub_rubrics.push(RubricUnlink::plan(pool, *sub, points).await?);
+        }
+    }
+
+    // `ContentTag.delete_for(self)`: the first write; a fallback after any
+    // write answers Rails' 500
+    tags.run(call, now).await?;
+    let mut wrote = !tags.is_empty();
+    let guard = |wrote: bool| move |f: Fallback| if wrote { Fallback::after_write(f) } else { f };
+    // the association's `touch_association` touches this same record: the
+    // save's version then leads with `updated_at`
+    let lead: &[&str] = if rubric.is_some() {
+        &["context_id", "workflow_state", "id", "updated_at"]
+    } else {
+        &[
+            "context_id",
+            "workflow_state",
+            "id",
+            "final_grader_id",
+            "grader_count",
+            "grader_names_visible_to_final_grader",
+            "grader_comments_visible_to_graders",
+            "graders_anonymous_to_graders",
+        ]
+    };
+    if let Some(rubric) = rubric {
+        rubric.apply(pool, asg_id, course.root_account_id, now).await.map_err(guard(wrote))?;
+        wrote = true;
+    }
+    if let Some((_, subs)) = &checkpoints {
+        for (sub, rubric) in subs.iter().zip(sub_rubrics) {
+            if let Some(rubric) = rubric {
+                rubric.apply(pool, *sub, course.root_account_id, now).await.map_err(guard(wrote))?;
+                wrote = true;
+            }
+            store::destroy_assignment_conditional_release(pool, *sub, now).await.map_err(|e| guard(wrote)(e.into()))?;
+            wrote = true;
+            store::destroy_assignment_extra_cascades(pool, *sub, now).await.map_err(Fallback::from).map_err(guard(wrote))?;
+            super::destroy_assignment_saves(call, course.id, course.root_account_id, *sub, existing.assignment_group_id, SUB_LEAD, now)
+                .await
+                .map_err(guard(wrote))?;
+        }
+    }
+    store::destroy_assignment_conditional_release(pool, asg_id, now).await.map_err(|e| guard(wrote)(e.into()))?;
+    wrote = true;
+    store::destroy_assignment_extra_cascades(pool, asg_id, now).await.map_err(Fallback::from).map_err(guard(wrote))?;
+    super::destroy_assignment_saves(call, course.id, course.root_account_id, asg_id, existing.assignment_group_id, lead, now)
+        .await
+        .map_err(guard(wrote))?;
+    if checkpoints.is_some() {
+        // the sub-assignments' `sync_parent_has_sub_flag` (after commit): `update!` on
+        // the same record, so its version keeps the destroy's leading keys
+        canvas_db::assignments_submittable::clear_has_sub_assignments(pool, asg_id, now).await.map_err(Fallback::after_write)?;
+        let post = av::load_attrs(pool, asg_id).await.map_err(Fallback::after_write)?;
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+        av::insert_version(&mut tx, asg_id, &post.version_yaml(lead), now).await.map_err(Fallback::after_write)?;
+        tx.commit().await.map_err(Fallback::after_write)?;
+    }
+    match submittable {
+        Some(Submittable::Topic(topic_id, topic_tags)) => {
+            // `DiscussionTopic#destroy`: its tags, then its deleted save; its own
+            // `assignment.destroy` is skipped since the assignment is already deleted
+            topic_tags.run(call, now).await.map_err(Fallback::after_write)?;
+            let test_mode = call.ctx.app.test_mode;
+            canvas_db::discussions_store::soft_delete_topic(pool, topic_id, "Course", course.id, "DiscussionTopic", test_mode, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            if !test_mode {
+                crate::routes::discussions::clear_topic_stream_items(call, pool, topic_id, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
+        }
+        Some(Submittable::Quiz(quiz_id, quiz_tags)) => {
+            quiz_tags.run(call, now).await.map_err(Fallback::after_write)?;
+            // loaded through the assignment's `has_one :quiz`
+            canvas_db::quizzes_store::soft_delete_quiz(pool, quiz_id, now, &["assignment_id", "id", "workflow_state", "deleted_at"])
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+        None => {}
+    }
+    Ok(())
+}

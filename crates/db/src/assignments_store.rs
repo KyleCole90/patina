@@ -6239,6 +6239,59 @@ pub async fn ensure_assignment_post_policy(
         .map(drop)
 }
 
+/// What `each_submission_type` destroys with an assignment.
+pub enum DestroySubmittable {
+    None,
+    Topic(i64),
+    Quiz(i64),
+    /// a page, a group topic, a topic with a file, another sub-assignment,
+    /// or both a topic and a quiz
+    Other,
+}
+
+/// `each_submission_type { |s| s.destroy if s && !s.deleted? }` for an
+/// assignment's `discussion_topic` (first root topic by `created_at`) and
+/// `quiz` (`has_one`, no order). Content tags are destroyed separately.
+pub async fn assignment_destroy_submittable(pool: &PgPool, assignment_id: i64) -> Result<DestroySubmittable, sqlx::Error> {
+    let topic: Option<(i64, String, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT id, workflow_state, type, attachment_id FROM public.discussion_topics \
+         WHERE assignment_id = $1 AND root_topic_id IS NULL ORDER BY created_at LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?;
+    let quizzes: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, workflow_state FROM public.quizzes WHERE assignment_id = $1")
+            .bind(assignment_id)
+            .fetch_all(pool)
+            .await?;
+    let topic = topic.filter(|t| t.1 != "deleted");
+    let others: bool = sqlx::query_scalar(
+        "SELECT ( \
+           EXISTS(SELECT 1 FROM public.wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM public.assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM public.discussion_topics c JOIN public.discussion_topics r ON c.root_topic_id = r.id \
+                     WHERE r.assignment_id = $1 AND c.workflow_state <> 'deleted') \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    if others || quizzes.len() > 1 {
+        return Ok(DestroySubmittable::Other);
+    }
+    let quiz = quizzes.first().filter(|q| q.1 != "deleted").map(|q| q.0);
+    Ok(match (topic, quiz) {
+        (None, None) => DestroySubmittable::None,
+        (Some((id, _, kind, att)), None) if kind.as_deref().is_none_or(|k| k == "DiscussionTopic") && att.is_none() => {
+            DestroySubmittable::Topic(id)
+        }
+        (None, Some(id)) => DestroySubmittable::Quiz(id),
+        _ => DestroySubmittable::Other,
+    })
+}
+
+
 /// The graded topic `each_submission_type` destroys with its assignment, when it is
 /// the only linked item: one active, non-announcement root topic without a file,
 /// and no quiz, page, content tag or checkpoint on the assignment.

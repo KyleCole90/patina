@@ -4657,106 +4657,9 @@ async fn destroy_action(
         return Ok(unauthorized(&call));
     }
 
-    destroy_cascade(&call, &course, &existing, asg_id, now).await?;
+    super::destroy::destroy_cascade(&call, &course, &existing, asg_id, now).await?;
     let body = serialize_assignment(&call, course.id, asg_id, true, false).await.map_err(Fallback::after_write)?;
     Ok(call.json(body))
-}
-
-/// `AbstractAssignment#destroy` from the API or the web: a lone graded topic or
-/// quiz, or a checkpointed topic's sub-assignments, cascade; anything else
-/// linked falls back before the first write.
-pub(super) async fn destroy_cascade(
-    call: &Call,
-    course: &canvas_db::serializer_rows::Course,
-    existing: &store::AssignmentWriteMeta,
-    asg_id: i64,
-    now: chrono::NaiveDateTime,
-) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    // submissions stay (the lifecycle job removes them later); linked items,
-    // the grading rubric association and Mastery Paths rows need their own destroys
-    // `each_submission_type { |s| s.destroy }`: a lone plain graded topic is ported
-    // a checkpointed topic's parent: `before_soft_delete` destroys the sub-assignments
-    let checkpoints = match existing.has_sub_assignments {
-        true => Some(canvas_db::assignments_submittable::checkpointed_topic_destroy_plan(pool, asg_id).await?.ok_or(
-            Fallback("assignment destroy cascading submissions or linked items"),
-        )?),
-        false => None,
-    };
-    let graded_topic = match &checkpoints {
-        Some((topic_id, _)) => Some(*topic_id),
-        None => store::assignment_sole_graded_topic(pool, asg_id).await?,
-    };
-    if graded_topic.is_some() && !call.ctx.app.test_mode {
-        // the topic's `clear_stream_items` would be a job outside test mode
-        return Err(Fallback("assignment destroy graded topic stream items job"));
-    }
-    // a lone quiz: `Quizzes::Quiz#destroy` after the assignment's save
-    let sole_quiz = match graded_topic {
-        None => store::assignment_sole_quiz(pool, course.id, asg_id).await?,
-        Some(_) => None,
-    };
-    if graded_topic.is_none() && sole_quiz.is_none() && store::assignment_has_submittables_or_tags(pool, asg_id).await? {
-        return Err(Fallback("assignment destroy cascading submissions or linked items"));
-    }
-    if store::assignment_has_active_rubric_association(pool, asg_id).await? {
-        return Err(Fallback("assignment destroy rubric association"));
-    }
-    if let Some((_, subs)) = &checkpoints {
-        for sub in subs {
-            if store::assignment_has_active_rubric_association(pool, *sub).await? {
-                return Err(Fallback("assignment destroy rubric association"));
-            }
-        }
-    }
-    if let Some((_, subs)) = &checkpoints {
-        for sub in subs {
-            store::destroy_assignment_conditional_release(pool, *sub, now).await?;
-            store::destroy_assignment_extra_cascades(pool, *sub, now).await?;
-            destroy_assignment_saves(call, course.id, course.root_account_id, *sub, existing.assignment_group_id, &["workflow_state"], now).await?;
-        }
-    }
-    store::destroy_assignment_conditional_release(pool, asg_id, now).await?;
-    store::destroy_assignment_extra_cascades(pool, asg_id, now).await?;
-    destroy_assignment_saves(
-        call,
-        course.id,
-        course.root_account_id,
-        asg_id,
-        existing.assignment_group_id,
-        &[
-            "context_id",
-            "workflow_state",
-            "id",
-            "final_grader_id",
-            "grader_count",
-            "grader_names_visible_to_final_grader",
-            "grader_comments_visible_to_graders",
-            "graders_anonymous_to_graders",
-        ],
-        now,
-    )
-    .await
-    // after the sub-assignments' destroys, a fallback would redo them
-    .map_err(|f| if checkpoints.is_some() { Fallback::after_write(f) } else { f })?;
-    if checkpoints.is_some() {
-        // the sub-assignments' `sync_parent_has_sub_flag` (after commit): `update!` and its version
-        canvas_db::assignments_submittable::clear_has_sub_assignments(pool, asg_id, now).await?;
-        let post = av::load_attrs(pool, asg_id).await.map_err(Fallback::after_write)?;
-        let mut tx = pool.begin().await?;
-        av::insert_version(&mut tx, asg_id, &post.version_yaml(&["has_sub_assignments"]), now).await?;
-        tx.commit().await?;
-    }
-    if let Some(topic_id) = graded_topic {
-        // `DiscussionTopic#destroy` after the assignment's save; its own
-        // `assignment.destroy` is skipped since the assignment is already deleted
-        canvas_db::discussions_store::soft_delete_topic(pool, topic_id, "Course", course.id, "DiscussionTopic", true, now).await?;
-    }
-    if let Some(quiz_id) = sole_quiz {
-        // its own `assignment.destroy` is skipped: the assignment is already deleted
-        canvas_db::quizzes_store::soft_delete_quiz(pool, quiz_id, now, &[]).await?;
-    }
-    Ok(())
 }
 
 /// `AbstractAssignment#destroy` for an assignment with nothing linked to
@@ -4795,12 +4698,13 @@ pub(crate) async fn destroy_unlinked(
     {
         return Err(Fallback("assignment destroy cascading submissions or linked items"));
     }
-    if store::assignment_has_active_rubric_association(pool, asg_id).await? {
-        return Err(Fallback("assignment destroy rubric association"));
-    }
     let mid = canvas_db::master_courses::content_migration_id(pool, "Assignment", asg_id).await?;
     if canvas_db::master_courses::is_child_content(mid.as_deref()) {
         return Err(Fallback("assignment destroy of blueprint child content"));
+    }
+    if store::assignment_has_active_rubric_association(pool, asg_id).await? {
+        // `touch_association` reorders the save's version; not modeled here
+        return Err(Fallback("assignment destroy rubric association"));
     }
     store::destroy_assignment_conditional_release(pool, asg_id, now).await?;
     store::destroy_assignment_extra_cascades(pool, asg_id, now).await?;
@@ -4866,9 +4770,10 @@ async fn destroy_row_saves(
     // SubAssignment's own reminder stays) and its overrides' reminders
     canvas_db::assignments_submittable::delete_destroyed_assignment_alerts(pool, asg_id).await?;
     // submissions stay: the lifecycle job removes them later; the scores are
-    // recomputed
+    // recomputed after the save's commit (`update_grades_if_details_changed`),
+    // so the inline statistics see the new scores
     if has_students {
-        super::recompute_student_scores(test_mode, pool, course_id, super::RecomputeFrom::AfterSave, now).await?;
+        super::recompute_student_scores(test_mode, pool, course_id, super::RecomputeFrom::Controller, now).await?;
     }
     Ok(())
 }

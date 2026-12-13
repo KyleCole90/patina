@@ -127,8 +127,9 @@ pub async fn web_destroy_assignment(
 ) -> Response {
     let lang = accept_language(&req);
     let wants_json = wants_json_request(&req);
+    let xhr = req.headers().get("x-requested-with").and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_ascii_lowercase().contains("xmlhttprequest"));
     api::serve_json(app, req, move |call| {
-        web_destroy_assignment_action(call, course, id, wants_json, lang)
+        web_destroy_assignment_action(call, course, id, wants_json, xhr, lang)
     })
     .await
 }
@@ -1220,11 +1221,15 @@ async fn web_destroy_assignment_action(
     raw_course: String,
     raw_asg: String,
     wants_json: bool,
+    xhr: bool,
     lang: Option<String>,
 ) -> Outcome {
     if wants_json {
         // write-safety: returns: no later code runs
-        return super::api_crud::destroy_action_inner(call, raw_course, raw_asg, lang).await;
+        // outside `/api` a `RecordNotFound` renders the HTML 404 page
+        return super::api_crud::destroy_action_inner(call, raw_course, raw_asg, lang)
+            .await
+            .and_then(crate::routes::auth::login_redirect::web_not_found);
     }
 
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
@@ -1273,10 +1278,10 @@ async fn web_destroy_assignment_action(
     }
 
     // `@assignment.destroy`, the API's cascade
-    super::api_crud::destroy_cascade(&call, &course, &existing, asg_id, now).await?;
+    super::destroy::destroy_cascade(&call, &course, &existing, asg_id, now).await?;
 
     let loc = format!("{}/courses/{}/assignments", call.origin, course.id);
-    Ok(crate::redirect::found(&loc))
+    Ok(crate::routes::auth::login_redirect::cache_buster(xhr, crate::redirect::found(&loc)))
 }
 
 async fn web_create_assignment_group_action(

@@ -2768,7 +2768,7 @@ pub fn time_with_zone_in(zone: &crate::routes::calendar::tz::CalTz, dt: NaiveDat
 /// `Quizzes::Quiz#destroy`'s `ContentTag.delete_for(self)`, checked before
 /// any write: both sides of the quiz's tags, each destroyed like
 /// `ContentTag#destroy` (`destroy_tag_db`).
-pub(super) struct QuizTagsDestroy {
+pub(crate) struct QuizTagsDestroy {
     course: canvas_db::modules_rows::CourseRow,
     tags: Vec<canvas_db::modules_rows::ContentTagRow>,
 }
@@ -2778,7 +2778,7 @@ impl QuizTagsDestroy {
         Self::plan_for(call, course_id, "Quizzes::Quiz", quiz_id).await
     }
 
-    async fn plan_for(call: &Call, course_id: i64, kind: &str, id: i64) -> Result<Self, Fallback> {
+    pub(crate) async fn plan_for(call: &Call, course_id: i64, kind: &str, id: i64) -> Result<Self, Fallback> {
         use canvas_db::modules_rows as mdb;
         let pool = call.ctx.app.db.default_pool();
         let ids = qdb::quiz_delete_for_tags(pool, kind, id).await?;
@@ -2798,7 +2798,11 @@ impl QuizTagsDestroy {
         Ok(QuizTagsDestroy { course, tags })
     }
 
-    pub(super) async fn run(&self, call: &Call, now: NaiveDateTime) -> Result<(), Fallback> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tags.is_empty()
+    }
+
+    pub(crate) async fn run(&self, call: &Call, now: NaiveDateTime) -> Result<(), Fallback> {
         let me = call.ctx.login.as_ref().map(|l| l.user.id);
         for (i, tag) in self.tags.iter().enumerate() {
             let Some(cm_id) = tag.context_module_id else {
