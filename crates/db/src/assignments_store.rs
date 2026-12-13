@@ -630,6 +630,19 @@ pub async fn assignment_has_graded_submissions(
     Ok(exists)
 }
 
+/// `submissions.graded` (`submissions` is the active ones), in `find_each`'s id order.
+pub async fn assignment_graded_submission_ids(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.submissions \
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted' \
+           AND ((score IS NOT NULL AND workflow_state = 'graded') OR excused = true) \
+         ORDER BY id",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
 /// Whether the assignment has any active submissions at all.
 pub async fn assignment_has_any_submissions(
     pool: &PgPool,

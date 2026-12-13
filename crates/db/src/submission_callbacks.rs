@@ -333,6 +333,8 @@ pub struct SavedChanges {
     pub body_changed: bool,
     /// `Submission.suspend_callbacks(:update_assignment, :touch_graders)`
     pub suspend_assignment_callbacks: bool,
+    /// `assignment_changed_not_sub`: `update_assignment` does nothing
+    pub skip_update_assignment: bool,
 }
 
 /// The after_save jobs, in callback order: `update_body_word_count_later`,
@@ -386,6 +388,9 @@ pub async fn enqueue_after_save_jobs(
         now,
     )
     .await?;
+    if changes.skip_update_assignment {
+        return queue_websnap(pool, sub, changes, now).await;
+    }
     // `update_assignment`
     enqueue(
         pool,

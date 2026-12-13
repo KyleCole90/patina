@@ -1528,6 +1528,7 @@ async fn insert_grade_change_audit(
     grade_before: Option<&str>,
     score_before: Option<f64>,
     excused_before: bool,
+    points_possible_before: Option<f64>,
     request_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
@@ -1549,7 +1550,7 @@ async fn insert_grade_change_audit(
          ) VALUES (
              $1, $2, $3, $4, $5, 'Course',
              'grade_change', $6, $7, $8, $9,
-             $10, $11, $12, $12,
+             $10, $11, $12, $21,
              $13, $14, $15, $16, $17,
              $18, $19, $20
          )"
@@ -1574,6 +1575,7 @@ async fn insert_grade_change_audit(
     .bind(version_number)
     .bind(created_at)
     .bind(sub.grading_period_id)
+    .bind(points_possible_before)
     .execute(&mut *tx)
     .await?;
     tx.commit().await
@@ -1986,6 +1988,14 @@ struct SaveOpts<'a> {
     already_sent_to_stream: bool,
     /// `update_submissions` suspends `update_assignment` and `touch_graders`
     suspend_assignment_callbacks: bool,
+    /// `update_student_submissions`: `assignment_changed_not_sub` and `skip_grade_calc`
+    assignment_changed: Option<AssignmentChanged>,
+}
+
+/// An assignment change saving its graded submissions.
+#[derive(Clone, Copy)]
+struct AssignmentChanged {
+    points_possible_before: Option<f64>,
 }
 
 /// `update_muted_status!`'s save: `muted`, then what Assignment's
@@ -2440,6 +2450,7 @@ async fn save_submission_with_callbacks(
             attempt_changed: sub.attempt != before.attempt,
             body_changed: sub.body != before.body,
             suspend_assignment_callbacks: opts.suspend_assignment_callbacks,
+            skip_update_assignment: opts.assignment_changed.is_some(),
         },
         now,
     )
@@ -2503,10 +2514,11 @@ async fn save_submission_with_callbacks(
         }
     }
 
-    // 9. after_save :update_final_score
-    if score_changed
-        || excused_changed
-        || (before.workflow_state == "pending_review" && sub.workflow_state == "graded")
+    // 9. after_save :update_final_score (`skip_grade_calc`: the caller recomputes)
+    if opts.assignment_changed.is_none()
+        && (score_changed
+            || excused_changed
+            || (before.workflow_state == "pending_review" && sub.workflow_state == "graded"))
     {
         grade_calculator::recompute_final_score(
             pool,
@@ -2683,6 +2695,7 @@ async fn save_submission_with_callbacks(
             sub.grade.as_deref(),
             sub.score,
             sub.excused_bool(),
+            asg.points_possible,
             opts.request_id,
             now,
         )
@@ -2707,6 +2720,9 @@ async fn save_submission_with_callbacks(
             prev_grade.as_deref(),
             prev_score,
             prev_excused,
+            // `previous_assignment`: with `assignment_changed_not_sub`, the
+            // assignment's previous version
+            opts.assignment_changed.map_or(asg.points_possible, |c| c.points_possible_before),
             opts.request_id,
             now,
         )
@@ -2822,6 +2838,8 @@ pub async fn save_provisional_grade_submission_as(
             already_sent_to_stream: false,
             completes_quiz: false,
             suspend_assignment_callbacks: false,
+
+            assignment_changed: None,
         },
         now,
     )
@@ -2839,7 +2857,7 @@ pub async fn update_submission_score(
     request_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
-    save_loaded_submission(pool, submission_id, Some(score), post_manually, discussion_checkpoints_enabled, request_id, now).await
+    save_loaded_submission(pool, submission_id, Some(score), false, post_manually, discussion_checkpoints_enabled, request_id, now).await
 }
 
 /// `submission.save!` with nothing assigned (`AbstractAssignment#update_submissions`
@@ -2853,7 +2871,20 @@ pub async fn resave_submission(
     request_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
-    save_loaded_submission(pool, submission_id, None, post_manually, discussion_checkpoints_enabled, request_id, now).await
+    save_loaded_submission(pool, submission_id, None, false, post_manually, discussion_checkpoints_enabled, request_id, now).await
+}
+
+/// `resave_submission` for a submission `regrade_for_assignment_change` just
+/// saved: its version YAML leads with `assignment_id`.
+pub async fn resave_regraded_submission(
+    pool: &PgPool,
+    submission_id: i64,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    save_loaded_submission(pool, submission_id, None, true, post_manually, discussion_checkpoints_enabled, request_id, now).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2861,6 +2892,7 @@ async fn save_loaded_submission(
     pool: &PgPool,
     submission_id: i64,
     score: Option<f64>,
+    regraded: bool,
     post_manually: bool,
     discussion_checkpoints_enabled: bool,
     request_id: &str,
@@ -2889,12 +2921,68 @@ async fn save_loaded_submission(
             post_manually,
             discussion_checkpoints_enabled,
             request_id,
-            loaded_version_leading: Some(if resave && asg.submission_types.as_deref() == Some("online_quiz") {
+            loaded_version_leading: Some(if resave && (regraded || asg.submission_types.as_deref() == Some("online_quiz")) {
                 &["assignment_id", "workflow_state", "grade"][..]
             } else {
                 &["score", "workflow_state", "grade"][..]
             }),
             suspend_assignment_callbacks: resave,
+            ..SaveOpts::default()
+        },
+        now,
+    )
+    .await
+}
+
+/// One submission of `AbstractAssignment#update_student_submissions`, after the
+/// assignment's points, grading type or standard changed: the grade recomputed
+/// from the score, `graded_at` now, the updating user as grader, saved with an
+/// explicit version and without its own grade calculation.
+pub async fn regrade_for_assignment_change(
+    pool: &PgPool,
+    submission_id: i64,
+    updating_user: Option<i64>,
+    points_possible_before: Option<f64>,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let before = load_submission_by_id(pool, submission_id).await?.ok_or(GradeError::NotFound)?;
+    let asg = load_grading_assignment(pool, before.assignment_id).await?.ok_or(GradeError::NotFound)?;
+    let course = load_grading_course(pool, asg.context_id).await?.ok_or(GradeError::NotFound)?;
+    let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
+    let late_policy = load_late_policy(pool, course.id).await?;
+    let mut sub = before.clone();
+    let grading_type = asg.grading_type.as_deref().unwrap_or("points");
+    let mut leading: Vec<&str> = vec!["assignment_id"];
+    if grading_type == "pass_fail" && matches!(sub.grade.as_deref(), Some("complete" | "pass")) {
+        sub.score = asg.points_possible;
+        leading.push("score");
+    }
+    sub.grade = Some(score_to_grade(sub.score.unwrap_or(0.0), sub.grade.as_deref(), asg.points_possible, grading_type, &gs));
+    sub.graded_at = Some(now);
+    leading.extend(["grade", "graded_at"]);
+    if let Some(u) = updating_user {
+        sub.grader_id = Some(u);
+        leading.push("grader_id");
+    }
+    leading.push("workflow_state");
+    save_submission_with_callbacks(
+        pool,
+        &course,
+        &asg,
+        &gs,
+        late_policy.as_ref(),
+        &before,
+        &mut sub,
+        &SaveOpts {
+            versioning: Versioning::Explicit,
+            post_manually,
+            discussion_checkpoints_enabled,
+            request_id,
+            loaded_version_leading: Some(&leading[..]),
+            assignment_changed: Some(AssignmentChanged { points_possible_before }),
             ..SaveOpts::default()
         },
         now,
@@ -3196,6 +3284,8 @@ async fn grade_student_full(
                 already_sent_to_stream: false,
                 completes_quiz: completed.contains(&before.id),
                 suspend_assignment_callbacks: false,
+
+                assignment_changed: None,
             },
             now,
         )
@@ -3707,6 +3797,8 @@ pub async fn save_quiz_submission_grade(
             ),
             completes_quiz: false,
             suspend_assignment_callbacks: false,
+
+            assignment_changed: None,
         },
         now,
     )
@@ -3976,6 +4068,8 @@ pub async fn apply_status_and_sticker(
                 already_sent_to_stream: false,
                 completes_quiz,
                 suspend_assignment_callbacks: false,
+
+                assignment_changed: None,
             },
             now,
         )
@@ -5336,6 +5430,8 @@ pub async fn submit_homework(
             already_sent_to_stream: false,
             completes_quiz: false,
             suspend_assignment_callbacks: false,
+
+            assignment_changed: None,
         };
         save_submission_with_callbacks(
             pool,
@@ -6156,6 +6252,8 @@ pub async fn ags_reset_or_save_submission(
             already_sent_to_stream: false,
             completes_quiz: false,
             suspend_assignment_callbacks: false,
+
+            assignment_changed: None,
         };
         save_submission_with_callbacks(
             pool,
@@ -6214,6 +6312,8 @@ pub async fn ags_resave_submission(
         already_sent_to_stream,
         completes_quiz: false,
         suspend_assignment_callbacks: false,
+
+        assignment_changed: None,
     };
     save_submission_with_callbacks(
         pool,
@@ -6471,6 +6571,8 @@ async fn late_policy_applicator(
                 completes_quiz: false,
                 already_sent_to_stream: create_request.is_none() && !quiz,
                 suspend_assignment_callbacks: create_request.is_none() && !quiz,
+
+                assignment_changed: None,
             };
             save_submission_with_callbacks(
                 pool,

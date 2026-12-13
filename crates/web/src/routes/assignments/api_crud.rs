@@ -960,6 +960,47 @@ pub(crate) async fn enqueue_update_submissions(
     Ok(())
 }
 
+/// `AbstractAssignment#update_student_submissions(updating_user)`: inline in
+/// test mode, a job otherwise.
+async fn update_student_submissions(
+    call: &Call,
+    course_id: i64,
+    asg_id: i64,
+    updating_user: Option<i64>,
+    points_before: Option<f64>,
+    ids: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if !call.ctx.app.test_mode {
+        use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, RubyValue};
+        let user = updating_user.map_or(RubyValue::Nil, |id| RubyValue::ActiveRecord { class: "User".into(), id });
+        let job = RubyJob::PerformableMethod(PerformableMethod::on_record("Assignment", asg_id, "update_student_submissions").arg(user));
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let opts = RubyOptions { shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard), ..RubyOptions::default() };
+        let mut conn = pool.acquire().await?;
+        canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
+        return Ok(());
+    }
+    let post_manually = store::assignment_post_manually(pool, course_id, asg_id).await?;
+    let checkpoints = course_feature_enabled(call, course_id, "discussion_checkpoints").await?;
+    let request_id = call.ctx.request_id();
+    // the recompute's statistics read (on the secondary) sees the scores from
+    // before the request, the pass/fail scores this loop rewrites included
+    canvas_db::score_statistics::update(pool, course_id, now).await.map_err(Fallback::after_write)?;
+    for id in ids {
+        canvas_db::submissions_grading::regrade_for_assignment_change(
+            pool, *id, updating_user, points_before, post_manually, checkpoints, &request_id, now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
+    // `context.recompute_student_scores`, inside the save's transaction
+    let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, course_id).await.map_err(Fallback::after_write)?;
+    let opts = canvas_db::grade_calculator::RecomputeOptions { score_statistics: false, ..Default::default() };
+    canvas_db::grade_calculator::recompute_final_score(pool, &students, course_id, now, opts).await.map_err(Fallback::after_write)
+}
+
 async fn check_complex_assignment_params(
     call: &Call,
     course: &canvas_db::serializer_rows::Course,
@@ -2815,13 +2856,15 @@ async fn update_action_as(
     };
     // `needs_to_update_submissions?`: `update_student_submissions` regrades graded
     // submissions when the points, grading type or standard change
-    if (new_grading_standard_id != existing.grading_standard_id
+    let regrade_ids = if new_grading_standard_id != existing.grading_standard_id
         || new_points != existing.points_possible
-        || new_grading_type != existing.grading_type.as_deref().unwrap_or("points"))
-        && store::assignment_has_graded_submissions(pool, asg_id).await?
+        || new_grading_type != existing.grading_type.as_deref().unwrap_or("points")
     {
-        return Err(Fallback("assignment update regrades graded submissions"));
-    }
+        store::assignment_graded_submission_ids(pool, asg_id).await?
+    } else {
+        Vec::new()
+    };
+    let regrade = !regrade_ids.is_empty();
 
     // `update_api_assignment` skips the key when `group_category_deleted_with_submissions?`
     let existing_gc_deleted = match existing.group_category_id {
@@ -4049,6 +4092,14 @@ async fn update_action_as(
     .await
     .map_err(crate::api::Fallback::after_write)?;
 
+    // `update_submissions_and_grades_if_details_changed`: graded submissions get
+    // their grades recomputed (`delay_if_production.update_student_submissions`)
+    if regrade {
+        update_student_submissions(&call, course.id, asg_id, me, existing.points_possible, &regrade_ids, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+
     if rest_checkpointed {
         super::checkpoints::sync_from_parent(
             pool,
@@ -4225,7 +4276,9 @@ async fn update_action_as(
                 course_id: course.id,
                 root_account_id: course.root_account_id,
                 assignment_ids: &[asg_id],
-                update_grades: true,
+                // the regrade's recompute already ran, inside the save, with
+                // the statistics of the scores before the request
+                update_grades: !regrade,
                 deprioritize_nonactive,
                 checkpoints: checkpoints_enabled,
                 executing_user: me,
@@ -4246,7 +4299,8 @@ async fn update_action_as(
         )
         .await?;
     }
-    if needs_slm && grade_affecting && has_students {
+    // `update_grades_if_details_changed` runs only when nothing was regraded
+    if needs_slm && grade_affecting && has_students && !regrade {
         super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::AfterSave, now).await?;
     }
     // the inline recompute made the selections
@@ -4259,9 +4313,13 @@ async fn update_action_as(
             let post_manually = store::assignment_post_manually(pool, course.id, asg_id).await?;
             let checkpoints = course_feature_enabled(&call, course.id, "discussion_checkpoints").await.map_err(Fallback::after_write)?;
             for sid in store::assignment_submission_ids(pool, asg_id).await? {
-                canvas_db::submissions_grading::resave_submission(pool, sid, post_manually, checkpoints, "MISSING", now)
-                    .await
-                    .map_err(crate::api::Fallback::after_write)?;
+                use canvas_db::submissions_grading::{resave_regraded_submission, resave_submission};
+                if regrade_ids.contains(&sid) {
+                    resave_regraded_submission(pool, sid, post_manually, checkpoints, "MISSING", now).await
+                } else {
+                    resave_submission(pool, sid, post_manually, checkpoints, "MISSING", now).await
+                }
+                .map_err(crate::api::Fallback::after_write)?;
             }
         } else {
             enqueue_update_submissions(pool, "Assignment", asg_id, now).await?;
