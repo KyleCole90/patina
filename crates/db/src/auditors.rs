@@ -40,7 +40,30 @@ pub async fn ensure_course_audit_partition(
     conn: &mut PgConnection,
     at: NaiveDateTime,
 ) -> Result<String, sqlx::Error> {
-    let table = partition("auditor_course_records", at);
+    ensure_partition(conn, at, "auditor_course_records", &[
+        ("account_id", "accounts"),
+        ("course_id", "courses"),
+        ("user_id", "users"),
+    ]).await
+}
+
+pub async fn ensure_flag_audit_partition(
+    conn: &mut PgConnection,
+    at: NaiveDateTime,
+) -> Result<String, sqlx::Error> {
+    ensure_partition(conn, at, FEATURE_FLAG_TABLE, &[
+        ("root_account_id", "accounts"),
+        ("user_id", "users"),
+    ]).await
+}
+
+async fn ensure_partition(
+    conn: &mut PgConnection,
+    at: NaiveDateTime,
+    parent: &str,
+    references: &[(&str, &str)],
+) -> Result<String, sqlx::Error> {
+    let table = partition(parent, at);
     if partition_exists(conn, &table).await? {
         return Ok(table);
     }
@@ -51,9 +74,9 @@ pub async fn ensure_course_audit_partition(
     let end = format!("{ny:04}-{nm:02}-01 00:00:00");
     sqlx::query(&format!(
         "CREATE TABLE IF NOT EXISTS public.{table} (
-            LIKE public.auditor_course_records INCLUDING ALL,
+            LIKE public.{parent} INCLUDING ALL,
             CHECK (created_at >= TIMESTAMP '{start}' AND created_at < TIMESTAMP '{end}')
-         ) INHERITS (public.auditor_course_records)"
+         ) INHERITS (public.{parent})"
     ))
     .execute(&mut *conn)
     .await?;
@@ -64,11 +87,7 @@ pub async fn ensure_course_audit_partition(
     .fetch_one(&mut *conn)
     .await?;
     if !has_fk {
-        for (col, target) in [
-            ("account_id", "accounts"),
-            ("course_id", "courses"),
-            ("user_id", "users"),
-        ] {
+        for (col, target) in references {
             sqlx::query(&format!(
                 "ALTER TABLE public.{table} ADD FOREIGN KEY ({col}) REFERENCES public.{target}(id)"
             ))

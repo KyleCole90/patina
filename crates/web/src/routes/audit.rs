@@ -85,12 +85,16 @@ async fn auth_for_login(State(app): State<AppState>, Path(id): Path<String>, req
 
 async fn course_for_course(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| course::for_course(call, id, lang)).await
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    api::serve(app, Request::from_parts(parts, body), move |call| course::for_course(call, id, lang, facts)).await
 }
 
 async fn course_for_account(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| course::for_account(call, id, lang)).await
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    api::serve(app, Request::from_parts(parts, body), move |call| course::for_account(call, id, lang, facts)).await
 }
 
 async fn gc_for_course(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {

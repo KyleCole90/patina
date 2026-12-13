@@ -27,8 +27,8 @@ use super::auth::find_active_user;
 use super::bookmark::{self, SimplePage, parse_query_time};
 use super::course::find_course;
 use super::linked::{
-    ApiId, apply_test_mode_utc_default, check_request_env, opt_bool, opt_f64, opt_i64, opt_str,
-    page_view_json, parse_api_id, parse_ar_find_id,
+    apply_test_mode_utc_default, check_request_env, opt_bool, opt_f64, opt_i64, opt_str,
+    page_view_json, parse_ar_find_id,
 };
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::routes::courses::{Outcome, Perm, require_user, ruby_array, unauthorized, view};
@@ -65,7 +65,7 @@ pub async fn for_assignment(
         return Ok(call.error(ApiError::NotFound));
     };
     if assignment.context_type != "Course" {
-        return Err(Fallback("non-course assignment grade change audit"));
+        return Err(Fallback::nil_method("grants_any_right?"));
     }
     let pool = call.ctx.app.db.default_pool();
     let Some(course) = audit_rows::find_course_by_id(pool, assignment.context_id, None).await?
@@ -300,13 +300,16 @@ pub async fn query(call: Call, lang: Option<String>) -> Outcome {
         (Some(course), assignment, student, grader)
     } else if let Some(raw_a) = p_assignment {
         if override_mode {
-            return Err(Fallback("grade_change query assignment_id=override without course_id"));
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'course' for an instance of Auditors::GradeChange::DummyAssignment".into(),
+            ));
         }
         let Some(assignment) = find_assignment(&call, raw_a, None, true).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
         if assignment.context_type != "Course" {
-            return Err(Fallback("non-course assignment grade change query"));
+            return Err(Fallback::nil_method("grants_any_right?"));
         }
         let Some(course) = audit_rows::find_course_by_id(pool, assignment.context_id, None).await?
         else {
@@ -439,13 +442,10 @@ async fn find_assignment(
     active_only: bool,
 ) -> Result<Option<AuditAssignment>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    match parse_api_id(raw)? {
-        ApiId::Numeric(n) => {
-            Ok(audit_rows::find_assignment_by_id(pool, n, course_id, active_only).await?)
-        }
-        ApiId::Invalid => Ok(None),
-        ApiId::Sis { .. } | ApiId::Uuid(_) => Err(Fallback("assignment api_find by sis/uuid")),
-    }
+    let Some(id) = crate::api::find::assignment_id(call, raw, course_id, active_only).await? else {
+        return Ok(None);
+    };
+    Ok(audit_rows::find_assignment_by_id(pool, id, course_id, active_only).await?)
 }
 
 /// `api_find(course.all_users, raw)`.
@@ -547,12 +547,17 @@ async fn render_events(
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let mut course_scheme: HashMap<i64, (bool, Option<i64>)> = HashMap::new();
+            use canvas_db::submissions_grading::{course_standard_or_default, load_grading_course};
+            let mut course_scheme = HashMap::new();
             for cid in override_course_ids {
                 if let Some(c) = audit_rows::find_course_by_id(pool, cid, None).await? {
                     let s = Settings::parse(c.settings.as_deref());
-                    let enabled = s.truthy("grading_standard_enabled") || c.grading_standard_id.is_some();
-                    course_scheme.insert(cid, (enabled, c.grading_standard_id));
+                    if (s.truthy("grading_standard_enabled") || c.grading_standard_id.is_some())
+                        && let Some(course) = load_grading_course(pool, cid).await?
+                    {
+                        let scheme = course_standard_or_default(pool, &course, call.ctx.clock.now_naive()).await?;
+                        course_scheme.insert(cid, scheme);
+                    }
                 }
             }
             for (i, e) in events.iter().enumerate() {
@@ -564,28 +569,9 @@ async fn render_events(
                     current_grades[i] = None;
                     continue;
                 };
-                if let Some(&(enabled, std_id)) = course_scheme.get(&e.context_id) {
-                    if enabled {
-                        // `grading_standard_enabled = true` stores id 0: the default standard
-                        if let Some(sid) = std_id.filter(|&sid| sid != 0) {
-                            // `grading_standard_or_default.score_to_grade(score)`
-                            let gs = canvas_db::gradebook_rows::find_grading_standard(pool, sid)
-                                .await?
-                                .and_then(|g| {
-                                    canvas_db::submissions_grading::GradingStandardData::from_yaml(
-                                        g.data.as_deref(),
-                                        g.version,
-                                        g.points_based,
-                                        g.scaling_factor,
-                                    )
-                                })
-                                .ok_or(Fallback("grade_change override grading_standard data"))?;
-                            current_grades[i] = Some(gs.score_to_grade(*score));
-                            continue;
-                        }
-                        current_grades[i] = Some(default_scheme_grade(*score).to_string());
-                        continue;
-                    }
+                if let Some(scheme) = course_scheme.get(&e.context_id) {
+                    current_grades[i] = Some(scheme.score_to_grade(*score));
+                    continue;
                 }
                 current_grades[i] = Some(format_percentage(*score));
             }
@@ -721,18 +707,10 @@ async fn render_events(
             viewer: me,
             ..AssignmentNeed::default()
         };
-        let mut arows =
-            AssignmentRows::load(pool, &aneed, call.ctx.domain_root_account.id, now).await?;
+        let mut arows = AssignmentRows::load_with_courses(
+            pool, &aneed, call.ctx.domain_root_account.id, now, &existing_courses,
+        ).await?;
         apply_test_mode_utc_default(&mut arows.base, call.ctx.app.test_mode);
-
-        // If an override event references a course that has no assignment in `assignment_ids`,
-        // its course details wouldn't be in `arows.base.course_details`.
-        if existing_courses
-            .iter()
-            .any(|cid| !arows.base.course_details.contains_key(cid))
-        {
-            return Err(Fallback("grade_change mixed override and assignment courses"));
-        }
 
         let existing_assignments: Vec<i64> = assignment_ids
             .iter()
@@ -1007,30 +985,6 @@ fn format_percentage(score: f64) -> String {
     let rounded = (score * 1000.0).round() / 1000.0;
     let s = format!("{rounded}");
     format!("{s}%")
-}
-
-/// `GradingStandard.default_grading_scheme` (`score` is 0..=100).
-fn default_scheme_grade(score: f64) -> &'static str {
-    const SCHEME: &[(&str, f64)] = &[
-        ("A", 94.0),
-        ("A-", 90.0),
-        ("B+", 87.0),
-        ("B", 84.0),
-        ("B-", 80.0),
-        ("C+", 77.0),
-        ("C", 74.0),
-        ("C-", 70.0),
-        ("D+", 67.0),
-        ("D", 64.0),
-        ("D-", 61.0),
-        ("F", 0.0),
-    ];
-    for &(letter, min) in SCHEME {
-        if score >= min {
-            return letter;
-        }
-    }
-    "F"
 }
 
 async fn ask_with_coursework<T>(

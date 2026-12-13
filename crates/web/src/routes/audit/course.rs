@@ -19,7 +19,7 @@ use super::linked::{
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::routes::courses::{Outcome, Perm, require_user, unauthorized, view};
 
-pub async fn for_course(call: Call, raw_course_id: String, lang: Option<String>) -> Outcome {
+pub async fn for_course(call: Call, raw_course_id: String, lang: Option<String>, facts: crate::rescue::RequestFacts) -> Outcome {
     check_request_env(&call, lang.as_deref(), true).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -67,10 +67,14 @@ pub async fn for_course(call: Call, raw_course_id: String, lang: Option<String>)
         &page.current_page,
         next_page.as_deref(),
     );
-    render_compound(&call, &rows, &link).await
+    let action = crate::rescue::Action {
+        controller: "course_audit_api", action: "for_course",
+        path_params: &[("course_id", &raw_course_id)], format_json: true, context: None,
+    };
+    render_compound(&call, &rows, &link, &facts, &action).await
 }
 
-pub async fn for_account(call: Call, raw_account_id: String, lang: Option<String>) -> Outcome {
+pub async fn for_account(call: Call, raw_account_id: String, lang: Option<String>, facts: crate::rescue::RequestFacts) -> Outcome {
     check_request_env(&call, lang.as_deref(), true).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -116,7 +120,11 @@ pub async fn for_account(call: Call, raw_account_id: String, lang: Option<String
         &page.current_page,
         next_page.as_deref(),
     );
-    render_compound(&call, &rows, &link).await
+    let action = crate::rescue::Action {
+        controller: "course_audit_api", action: "for_account",
+        path_params: &[("account_id", &raw_account_id)], format_json: true, context: None,
+    };
+    render_compound(&call, &rows, &link, &facts, &action).await
 }
 
 async fn authorize(call: &Call) -> Result<bool, Fallback> {
@@ -157,14 +165,35 @@ pub async fn find_course(
     }
 }
 
-async fn render_compound(call: &Call, events: &[CourseEventRow], link: &str) -> Outcome {
+async fn render_compound(
+    call: &Call, events: &[CourseEventRow], link: &str,
+    facts: &crate::rescue::RequestFacts, action: &crate::rescue::Action<'_>,
+) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let pv4 = audit_rows::page_views_pv4(pool).await?;
 
     let mut parsed_data: Vec<Value> = Vec::with_capacity(events.len());
     for e in events {
         let v = match &e.data {
-            Some(s) => serde_json::from_str(s).map_err(|_| Fallback("malformed course event data"))?,
+            Some(s) => match serde_json::from_str(s) {
+                Ok(value) => value,
+                Err(err) => {
+                    let (reason, line) = match err.classify() {
+                        serde_json::error::Category::Eof => ("unexpected character", 863),
+                        _ if err.column() == 1 => ("Empty input", 1239),
+                        _ => ("unexpected character", 931),
+                    };
+                    let path = if s.starts_with('[') { "[0]" } else { "" };
+                    let message = format!(
+                        "{reason} (after {path}) at line {}, column {} [parse.c:{line}] in '{s}",
+                        err.line(), err.column().max(1),
+                    );
+                    // Api.paginate already set Link when the event parser raised.
+                    let raised = crate::rescue::Raised { class: "JSON::ParserError", message: &message };
+                    let response = crate::rescue::api_error(call, facts, action, &raised).await?;
+                    return Ok(api::with_link(response, link));
+                }
+            },
             None => Value::Null,
         };
         parsed_data.push(v);
