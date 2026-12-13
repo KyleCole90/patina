@@ -45,7 +45,7 @@ Code commit: 94c275d0339.
   fake Wimba server (HTTP) ran on a private docker network, and the
   outbound calls were compared too.
 - Gate 2 (12 check-suite files, slot 14): the rust mode passed all 647
-  examples. The external mode failed 52 selenium examples and 3 in
+  examples. The external mode failed 49 selenium examples and 3 in
   `groups_api_spec`. Slot 14's Rails server ran the dev JS build, which
   selenium can't use, so those failures don't involve Rust code.
 - Gate 4: disabling the account-assign raise made "assign sub-account
